@@ -1779,6 +1779,8 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
       "[logos-core] route-handle misuse: release of already-released or invalid handle"
     )
     return
+  when defined(lcnStepTrace):
+    let num = l.num # the release's last line comes after the handle may be freed
   stepTrace("release link " & $l.num & " begins")
   let me = getThreadId()
   var abandon: seq[uint64]
@@ -1870,7 +1872,8 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
     last = dropLocked(l)
   if last:
     freeLink(l)
-  stepTrace("release link " & $l.num & " ends")
+  when defined(lcnStepTrace):
+    stepTrace("release link " & $num & " ends")
 
 proc routeObserveSubscriptionEndOp(
     route: ptr LogosRouteHandle, handler: LogosSubscriptionEndHandler, userData: pointer
