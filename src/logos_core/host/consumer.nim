@@ -548,6 +548,27 @@ proc waitFor(o: ptr Outcome) =
     while not o.done:
       wait(cc, cl)
 
+template outcomeTrace(o: ptr Outcome): string =
+  ## [core-pm-stop] a step trace's ending for an outcome
+  (if o.ok: "" else: " (failed " & $o.code & ")")
+
+template answerTrace(a: Answer): string =
+  ## [core-pm-stop] a step trace's ending for an answer
+  (if a.failed: " (failed " & $a.code & ")" else: "")
+
+template tracedWait(what: string, cond: untyped) =
+  ## Under `cl`: waits while `cond`; with `-d:lcnStepTrace`, a wait that
+  ## happens at all is traced [IMPL; core-pm-stop].
+  when defined(lcnStepTrace):
+    if cond:
+      stepTrace(what & ": wait begins")
+      while cond:
+        wait(cc, cl)
+      stepTrace(what & ": wait ends")
+  else:
+    while cond:
+      wait(cc, cl)
+
 proc failureOf(o: ptr Outcome): InvocationFailure =
   ## A copy of the failure, which the caller wipes [DECISIONS G276].
   result = InvocationFailure(code: o.code)
@@ -1460,7 +1481,11 @@ proc routeCallOp(
           break
         p = addr p[].next
       o.failLocked(ecNotReady, "the transport is stopping")
+  stepTrace("call " & bare & " on link " & $l.num & ": result wait begins")
   waitFor(o)
+  stepTrace(
+    "call " & bare & " on link " & $l.num & ": result wait ends" & outcomeTrace(o)
+  )
   if o.ok:
     var value = bytesOf(o.value, o.valueLen)
     result = give(value, outBuf, outLen)
@@ -1500,7 +1525,13 @@ proc routeSubscribeOp(
     return deadLink("subscribe")
   defer:
     dropLink(l)
+  stepTrace("subscribe " & name & " on link " & $l.num & ": admission wait begins")
   let a = l.admit(1, name)
+  stepTrace(
+    "subscribe " & name & " on link " & $l.num & ": admission wait ends" & answerTrace(
+      a
+    )
+  )
   if a.failed:
     return status(failureOf(a))
   let o = newOutcome()
@@ -1529,7 +1560,11 @@ proc routeSubscribeOp(
             break
           p = addr p[].next
         o.failLocked(ecNotReady, "the transport is stopping")
+  stepTrace("subscribe " & name & " on link " & $l.num & ": result wait begins")
   waitFor(o)
+  stepTrace(
+    "subscribe " & name & " on link " & $l.num & ": result wait ends" & outcomeTrace(o)
+  )
   result = (if o.ok: LogosResult() else: status(failureOf(o)))
   freeOutcome(o)
 
@@ -1581,7 +1616,9 @@ proc routeUnsubscribeOp(
           s.unsubscribing = nil
           s.paused = false
           o.failLocked(ecNotReady, "the transport is stopping")
+    stepTrace("unsubscribe on link " & $l.num & ": result wait begins")
     waitFor(o)
+    stepTrace("unsubscribe on link " & $l.num & ": result wait ends" & outcomeTrace(o))
   if ended or o.ok:
     # Gone from the handle: no handler of it runs on another thread when this
     # returns; one running on this thread keeps it until it returns.
@@ -1691,6 +1728,7 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
       "[logos-core] route-handle misuse: release of already-released or invalid handle"
     )
     return
+  stepTrace("release link " & $l.num & " begins")
   let me = getThreadId()
   var abandon: seq[uint64]
   var gone: seq[ptr LSub]
@@ -1703,15 +1741,18 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
       l.obs = obSuppressed
     if l.obs == obRunning and l.obsRunner == me and me != 0:
       selfEnd = true
-    while l.obs == obRunning and l.obsRunner != me:
-      wait(cc, cl)
+    tracedWait(
+      "release link " & $l.num & ": its observer",
+      l.obs == obRunning and l.obsRunner != me,
+    )
     # [SPEC INTERFACE l.1484; G225] No subscription-end report begins after
     # this, and a running one on another thread is waited for.
     l.subEnd.suppress()
     if l.subEnd.runningOn(me):
       selfSubEnd = true
-    while l.subEnd.busyOther(me):
-      wait(cc, cl)
+    tracedWait(
+      "release link " & $l.num & ": its subscription-end report", l.subEnd.busyOther(me)
+    )
     while l.subs != nil:
       let s = l.subs
       l.subs = s.next
@@ -1750,8 +1791,10 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
     for s in gone:
       if s.runner == me and me != 0:
         selfEvent = true
-      while s.runner != 0 and s.runner != me:
-        wait(cc, cl)
+      tracedWait(
+        "release link " & $l.num & ": a subscription's handler",
+        s.runner != 0 and s.runner != me,
+      )
       if s.draining:
         s.gone = true
       else:
@@ -1761,7 +1804,14 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
       "[logos-core] route-handle misuse: route handle released from its own event handler"
     )
   let id = nextId()
-  discard request(toMessage(LcnCarrierRcLinkReleased(id: id, link: l.num)), id)
+  when defined(lcnStepTrace):
+    stepTrace("release link " & $l.num & ": rc_link_released wait begins")
+    let released = request(toMessage(LcnCarrierRcLinkReleased(id: id, link: l.num)), id)
+    stepTrace(
+      "release link " & $l.num & ": rc_link_released wait ends" & answerTrace(released)
+    )
+  else:
+    discard request(toMessage(LcnCarrierRcLinkReleased(id: id, link: l.num)), id)
   var last = false
   withLock cl:
     if l.asyncs == nil:
@@ -1769,6 +1819,7 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
     last = dropLocked(l)
   if last:
     freeLink(l)
+  stepTrace("release link " & $l.num & " ends")
 
 proc routeObserveSubscriptionEndOp(
     route: ptr LogosRouteHandle, handler: LogosSubscriptionEndHandler, userData: pointer

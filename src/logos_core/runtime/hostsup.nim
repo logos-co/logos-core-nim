@@ -64,6 +64,7 @@ import ../transport/io/api except decodeMessage
 import ../transport/io/sock
 import ./[carrier, callside, events, hostio, hostlock, subend]
 import ./plumbing except Request
+import ../host/steptrace
 
 when defined(posix):
   import std/posix
@@ -1565,6 +1566,11 @@ when defined(posix) or defined(windows):
       h.releaseAllRemotes()
 
   proc reply(h: Host, r: sink LcnCarrierRcReply) =
+    stepTrace(
+      "host " & $h.pid & " request " & $r.id & " answered" &
+        (if r.failure.isSome: " (failed " & $r.failure.get.code & ")"
+        else: "")
+    )
     discard h.sendMsg(toMessage(r))
 
   func bytesPtr(b: openArray[byte]): ptr UncheckedArray[uint8] =
@@ -1775,6 +1781,41 @@ when defined(posix) or defined(windows):
     copyMem(addr v[0], outBuf, int(outLen))
     result.value = Opt.some(v)
     rc.vtable.releaseResponse(rc, outBuf, outLen)
+
+  func jobTrace(m: LcnCarrierMessage): string =
+    ## [core-pm-stop] a lane-1 request's kind and id, for the step trace
+    type K = LcnCarrierMessageKind
+    case m.kind
+    of K.lcn_Carrier_rc_call:
+      "rc_call " & $m.arm_lcn_Carrier_rc_call.id
+    of K.lcn_Carrier_rc_subscribe:
+      "rc_subscribe " & $m.arm_lcn_Carrier_rc_subscribe.id
+    of K.lcn_Carrier_rc_unsubscribe:
+      "rc_unsubscribe " & $m.arm_lcn_Carrier_rc_unsubscribe.id
+    of K.lcn_Carrier_rc_connect_remote:
+      "rc_connect_remote " & $m.arm_lcn_Carrier_rc_connect_remote.id
+    of K.lcn_Carrier_rc_release_remote:
+      "rc_release_remote " & $m.arm_lcn_Carrier_rc_release_remote.id
+    of K.lcn_Carrier_rc_publish:
+      "rc_publish " & $m.arm_lcn_Carrier_rc_publish.id
+    of K.lcn_Carrier_rc_deliver:
+      "rc_deliver " & $m.arm_lcn_Carrier_rc_deliver.id
+    of K.lcn_Carrier_rc_prepare:
+      "rc_prepare " & $m.arm_lcn_Carrier_rc_prepare.id
+    of K.lcn_Carrier_rc_async_release:
+      "rc_async_release " & $m.arm_lcn_Carrier_rc_async_release.id
+    of K.lcn_Carrier_rc_materialize:
+      "rc_materialize " & $m.arm_lcn_Carrier_rc_materialize.id
+    of K.lcn_Carrier_rc_link_result:
+      "rc_link_result " & $m.arm_lcn_Carrier_rc_link_result.id
+    of K.lcn_Carrier_rc_link_admit:
+      "rc_link_admit " & $m.arm_lcn_Carrier_rc_link_admit.id
+    of K.lcn_Carrier_rc_link_closed:
+      "rc_link_closed " & $m.arm_lcn_Carrier_rc_link_closed.id
+    of K.lcn_Carrier_rc_link_released:
+      "rc_link_released " & $m.arm_lcn_Carrier_rc_link_released.id
+    else:
+      $m.kind
 
   proc runJob(h: Host, m: LcnCarrierMessage) =
     ## One lane-1 request, through the attempt's own binding.
@@ -2164,8 +2205,11 @@ when defined(posix) or defined(windows):
         dec s.idle
         dec s.queued
       if j.host.enterOp():
+        stepTrace("host " & $j.host.pid & " request " & jobTrace(j.msg) & " runs")
         runJob(j.host, j.msg)
         j.host.leaveOp()
+      else:
+        stepTrace("host " & $j.host.pid & " request " & jobTrace(j.msg) & " dropped")
       dropHost(j.host)
       withLock s.lock:
         inc s.idle
@@ -2185,6 +2229,10 @@ when defined(posix) or defined(windows):
         grow = true
         inc s.workerCount
         inc s.idle
+      stepTrace(
+        "host " & $h.pid & " request " & jobTrace(m) & " received: " & $s.queued &
+          " queued, " & $s.idle & " worker(s) idle of " & $s.workerCount
+      )
     if grow:
       try:
         createThread(s.workers[s.workerCount - 1], workerMain, s)

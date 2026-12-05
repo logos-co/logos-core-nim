@@ -52,7 +52,7 @@ import ../runtime/realizer
 when defined(lcnWipeAudit):
   import logos_sdk_common/base/wipeaudit
 import ../transport/io/sock
-import ./[consumer, endpoint, rcbinding, selected, state]
+import ./[consumer, endpoint, rcbinding, selected, state, steptrace]
 
 when defined(linux):
   proc prctl(
@@ -351,6 +351,16 @@ proc route(f: var seq[byte]) =
     # from the frame.
     carrierLost("a frame does not decode")
   type K = LcnCarrierMessageKind
+  when defined(lcnStepTrace):
+    case m.kind
+    of K.lcn_Carrier_rc_reply:
+      stepTrace("main reads rc_reply " & $m.arm_lcn_Carrier_rc_reply.id)
+    of K.lcn_Carrier_scoped_result:
+      stepTrace("main reads scoped_result " & $m.arm_lcn_Carrier_scoped_result.id)
+    of K.lcn_Carrier_call_cancel:
+      stepTrace("main reads call_cancel " & $m.arm_lcn_Carrier_call_cancel.call)
+    else:
+      stepTrace("main reads " & traceKind(m))
   case m.kind
   of K.lcn_Carrier_init, K.lcn_Carrier_apply, K.lcn_Carrier_release:
     when defined(lcnWipeAudit):

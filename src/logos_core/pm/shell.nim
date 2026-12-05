@@ -194,9 +194,16 @@ proc run(s: Shell, cmds: sink seq[Command]) =
     s.exec(c)
 
 proc drain(s: Shell) =
+  stepTrace("pm drain begins: " & $s.events.len & " event(s) queued")
+  var handled = 0
   while s.events.len > 0 and not s.closed:
     let ev = s.events.popFirst()
     s.run(s.engine.handle(ev))
+    inc handled
+  stepTrace(
+    "pm drain ends: " & $handled & " event(s) handled" &
+      (if s.closed: ", closed" else: "")
+  )
 
 proc drainSoon(arg: pointer) {.gcsafe, raises: [].} =
   let s = cast[Shell](arg)

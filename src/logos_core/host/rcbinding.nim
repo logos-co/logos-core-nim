@@ -498,7 +498,11 @@ proc rcCallOp(
     ),
     id,
   )
-  stepTrace("rc " & $`method` & " answered" & (if a.failed: " (failed)" else: ""))
+  stepTrace(
+    "rc " & $`method` & " answered" & (
+      if a.failed: " (failed " & $a.code & ")" else: ""
+    )
+  )
   if a.failed:
     return statusOf(a)
   # [RUN-0174; plan §2.8] A route's invocation material stays in the host.

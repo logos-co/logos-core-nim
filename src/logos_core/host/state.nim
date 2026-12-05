@@ -27,6 +27,7 @@ elif defined(windows):
 import results
 import logos_sdk_common/iface/outcome
 import ../runtime/carrier
+import ./steptrace
 
 export carrier
 
@@ -149,11 +150,25 @@ proc await*(s: Slot): Answer =
     s.next = hs.free
     hs.free = s
 
+func traceKind*(m: LcnCarrierMessage): string =
+  ## [core-pm-stop] a message's kind, for the step trace
+  const prefix = "lcn_Carrier_"
+  let k = $m.kind
+  if k.len > prefix.len and k[0 ..< prefix.len] == prefix:
+    k[prefix.len .. ^1]
+  else:
+    k
+
 proc request*(m: LcnCarrierMessage, id: uint64): Answer =
   ## Sends `m` (whose request id is `id`) and waits for its reply.
   let s = openSlot(id)
   send(m)
-  s.await()
+  stepTrace("request " & $id & " " & traceKind(m) & ": wait begins")
+  result = s.await()
+  stepTrace(
+    "request " & $id & ": wait ends" &
+      (if result.failed: " (failed " & $result.code & ")" else: "")
+  )
 
 proc answered*(id: uint64, a: sink Answer) =
   ## Main thread: the reply to request `id`. One no request waits for is a
