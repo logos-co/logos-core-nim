@@ -26,9 +26,18 @@ proc moduleHostProgram*(): string =
     if given.len > 0 and fileExists(given):
       absolutePath(given)
     else:
-      buildChild(
-        coreSrcDir / "logos_module_host.nim", "logos-module-host", "module-host"
-      )
+      when defined(lcnStepTrace):
+        # [IMPL] A diagnosis build's step trace (`host/steptrace`), never a test hook.
+        buildChild(
+          coreSrcDir / "logos_module_host.nim",
+          "logos-module-host",
+          "module-host-trace",
+          defines = @["lcnStepTrace"],
+        )
+      else:
+        buildChild(
+          coreSrcDir / "logos_module_host.nim", "logos-module-host", "module-host"
+        )
   built
 
 when defined(macosx) and not defined(ios):

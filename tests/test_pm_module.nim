@@ -330,6 +330,13 @@ when defined(posix) or defined(windows):
         if text in l:
           result.add(l)
 
+  proc tailOf(path: string, n = 60): string =
+    ## The last `n` lines of the module's log at `path`, for a failure's output.
+    if not fileExists(path):
+      return "(no " & path & ")"
+    let lines = readFile(path).strip(leading = false).splitLines
+    path & ", its last lines:\n  " & lines[max(0, lines.len - n) .. ^1].join("\n  ")
+
   # The client's handles: the fake's driver, two routes to the Package Manager, one to the
   # raw-reply fixture. Each is a route of its own, so a hosted provider's ticket is used once
   # (G258).
@@ -891,10 +898,14 @@ when defined(posix) or defined(windows):
       # stay well inside the stop deadline [IMPL].
       const PaceMs = 1500 * min(Slow, 3)
       putEnv("LCN_TEST_EXTRACT_PACE_MS", $PaceMs)
+      # The module thread's route steps, in `stop.log` (`host/steptrace`).
+      putEnv("LCN_TEST_STEP_TRACE", "1")
       defer:
         delEnv("LCN_TEST_EXTRACT_PACE_MS")
+        delEnv("LCN_TEST_STEP_TRACE")
       var cfg = hosted()
       cfg.moduleHostEnv.add("LCN_TEST_EXTRACT_PACE_MS")
+      cfg.moduleHostEnv.add("LCN_TEST_STEP_TRACE")
       let s = setup(cfg, "stop")
       pmA = s.rc.open(pmRoot, pmSchema)
       bAnswer.store(-1)
@@ -943,6 +954,10 @@ when defined(posix) or defined(windows):
       let stopped = s.e.stopTimed()
       joinThread(t)
       checkpoint "the stop took " & $stopped & "; the install's answer " & $bAnswer.load
+      # On a failure: what still held the instance at the stop deadline, and
+      # where its module thread was (the trace's last lines).
+      checkpoint $s.e.diagnostics().filterIt("stop deadline" in it)
+      checkpoint tailOf(s.log)
       check stopped < initDuration(seconds = 5 * Slow)
       check s.e.view("pm").tryGet.failure.isNone
       check not extracting(s.pmDir)

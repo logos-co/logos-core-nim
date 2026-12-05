@@ -31,6 +31,12 @@ proc pmLibrary*(): string =
       @["lcnTestHooks"]
     else:
       @[]
+  # [IMPL] A diagnosis build's step trace (`host/steptrace`), in its own directory.
+  const (trace, dir) =
+    when defined(lcnStepTrace):
+      (@["lcnStepTrace"], "pm-lib-trace")
+    else:
+      (newSeq[string](), "pm-lib")
   built =
     if given.len > 0 and fileExists(given):
       absolutePath(given)
@@ -39,12 +45,12 @@ proc pmLibrary*(): string =
         KitTree(
           sources: @[coreSrcDir],
           generated: @[coreSrcDir / "logos_core" / "pm"],
-          build: absolutePath("build" / "pm-lib"),
+          build: absolutePath("build" / dir),
         ),
         "logos_package_manager.nim",
         "logos_package_manager",
         exports = "logos_package_manager",
-        defines = hooks,
+        defines = hooks & trace,
       )
   built
 

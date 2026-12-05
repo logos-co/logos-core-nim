@@ -2722,6 +2722,26 @@ proc completeStop(st: State, x: Inst) =
   x.current = ""
   st.commit(x)
 
+proc overrunNote(st: State, x: Inst): string =
+  ## [IMPL; core-pm-stop] What still held `x` when its stop deadline passed:
+  ## the calls still inside it, how many of them were marked cancelled and
+  ## how many cancels reached its Module Host (`hostcall`), and its Runtime
+  ## Control handlers still running. Counts only.
+  var calls, cancelled, sent = 0
+  for r in st.routes.values:
+    if r.providerInstance == x.id:
+      for t in r.calls:
+        let ticket = cast[ptr CallTicket](t)
+        inc calls
+        if ticket.cancelled.load:
+          inc cancelled
+        if ticket.cancelSent.load:
+          inc sent
+  "the stop deadline of " & x.id & " passed with " & $calls &
+    " call(s) still inside it (" & $cancelled & " marked cancelled, " & $sent &
+    " cancel(s) sent to its Module Host) and " & $x.rcHandlers &
+    " Runtime Control handler(s) running"
+
 proc recordOverrun(st: State, x: Inst, reason: string) =
   ## [SPEC RUNTIME l.575-577, l.3702, l.3732; P5a §1.1, §1.4] A stop past its
   ## deadline, or still `stopping` when the shutdown grace ends: the instance
@@ -15249,6 +15269,7 @@ proc checkDeadlines(st: State) =
       # [SPEC RUNTIME l.575-577; G61 replaced (P5a)] `stopping` stays, with
       # `cleanup-timeout`; a hosted instance's host is ended, after which the
       # Loader's `release` succeeds and the stop completes `unloaded`.
+      st.diagnose(st.overrunNote(x))
       st.recordOverrun(x, "the stop deadline passed")
   if st.shuttingDown and not st.shutdownDone and now >= st.shutdownDeadline:
     # [SPEC RUNTIME l.3702, l.3732; P5a M11] Release is initiated for every

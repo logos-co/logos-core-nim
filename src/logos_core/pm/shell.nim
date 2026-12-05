@@ -80,6 +80,7 @@ from logos_sdk_common/base/logtext import oneLine
 from logos_sdk_common/cbor/encode import cmpBytes
 import logos_sdk/contracts/generated/lcn_NS_storage_fetch_calls
 import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
+import ../host/steptrace
 import ../durable
 import ../runtime/protinput
 import ../package/[errors, resolver]
@@ -325,6 +326,7 @@ proc establishRoute(s: Shell, binding, instance, key: string) =
     else:
       s.post(establishRefused(binding, key, reasonOf(error)))
     return
+  stepTrace("pm establish " & binding & ": list_modules answered")
   let l = Link(shell: s, binding: binding)
   let opened = s.routeSet.openRoute(
     LcnStorageFetchRoot,
@@ -334,6 +336,10 @@ proc establishRoute(s: Shell, binding, instance, key: string) =
     requestKey = key,
     onRouteEnd = onRouteEnded,
     user = cast[pointer](l),
+  )
+  stepTrace(
+    "pm establish " & binding & ": openRoute returned " &
+      (if opened.isOk: "ok" else: $opened.error.code)
   )
   # The link stays alive as long as a handle may call back into it.
   s.retired.add(l)
@@ -549,13 +555,21 @@ proc exec(s: Shell, c: var Command) =
   ## `c`'s outcome, if it has one, is moved out: a closure can be large.
   case c.kind
   of cmEstablish:
+    stepTrace("pm establish " & c.binding & " begins")
     s.establishRoute(c.binding, c.instance, c.key)
+    stepTrace("pm establish " & c.binding & " ends")
   of cmRenew:
+    stepTrace("pm renew " & c.binding & " begins")
     s.renewLink(c.binding, c.route, c.key)
+    stepTrace("pm renew " & c.binding & " ends")
   of cmRelease:
+    stepTrace("pm release " & c.binding & " begins")
     s.retire(c.binding)
+    stepTrace("pm release " & c.binding & " ends")
   of cmWatch:
+    stepTrace("pm watch " & c.binding & " begins")
     s.watch(c.binding)
+    stepTrace("pm watch " & c.binding & " ends")
   of cmStat, cmRead:
     s.startCall(c)
   of cmTimer:

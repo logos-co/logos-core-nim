@@ -67,7 +67,7 @@ import ../transport/io/loop
 import
   ../runtime/[callcheck, entryframe, firstfresh, hostio, subend],
   logos_sdk_common/contracts/rc_types
-import ./state
+import ./[state, steptrace]
 
 const
   MaxWorkers = 16 ## [IMPL] consumer handlers, observers and completions at once
@@ -1856,6 +1856,7 @@ proc materialize*(
     else:
       takeMaterial(id)
   let rid = nextId()
+  stepTrace("materialize " & id & ": rc_materialize sent")
   let a = request(
     toMessage(
       LcnCarrierRcMaterialize(
@@ -1944,6 +1945,7 @@ proc materialize*(
     withLock cl:
       l.phase = lpClosed
   else:
+    stepTrace("materialize " & id & ": link " & $l.num & " connect wait begins")
     withLock cl:
       while not l.connected and not l.connectFailed:
         wait(cc, cl)
@@ -1952,7 +1954,12 @@ proc materialize*(
       else:
         report.cause = Opt.some(uint8(ord(l.failCause)))
         report.code = Opt.some(uint8(ord(l.failCode)))
+    stepTrace(
+      "materialize " & id & ": link " & $l.num & " connect wait ends " &
+        (if report.cause.isNone: "connected" else: "failed")
+    )
   let b = request(toMessage(report), report.id)
+  stepTrace("materialize " & id & ": rc_link_result answered")
   if b.failed:
     var last = false
     withLock cl:

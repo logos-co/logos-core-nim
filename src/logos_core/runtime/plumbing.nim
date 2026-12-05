@@ -1119,6 +1119,9 @@ type
       ## what a queued scoped delivery names its call by, since the ticket
       ## may be freed before it runs
     cancelled*: Atomic[bool]
+    cancelSent*: Atomic[bool]
+      ## [IMPL] a hosted provider's host was sent the call's `call_cancel`
+      ## (`hostcall`); read only for the stop deadline's diagnostic
     closed*: Atomic[bool]
       ## its invocation-scoped destination is closed: a terminal outcome was
       ## decided (RUNTIME l.1194-1202)

@@ -56,7 +56,7 @@ import logos_sdk_common/iface/[accept, outcome, surface]
 import ../transport/io/api except decodeMessage
 import ../transport/io/[loop, sock]
 import ../runtime/[carrier, entryframe, hostio, native, servedroots]
-import ./[dispatchcount, selected, state]
+import ./[dispatchcount, selected, state, steptrace]
 
 const
   MaxDispatchWorkers = 64 ## [IMPL] as the Runtime's call workers
@@ -794,6 +794,7 @@ proc poolLoop(p: ptr DispatchPool) =
     of jkAdmit:
       d.runAdmitted()
     of jkCancelHook:
+      stepTrace("call " & $d.call & ": request_cancel runs")
       d.runCancelHook() # its entry was claimed when it was queued
     of jkComplete:
       d.runComplete() # its entry was claimed in `completeOp`
@@ -909,6 +910,7 @@ proc cancelCall(call: uint64) =
               hook = p
         break
       p = p.next
+  stepTrace("call_cancel " & $call & (if hook != nil: ": hook posted" else: ""))
   if hook != nil:
     post(hook.system, Job(inv: cast[int](hook), kind: jkCancelHook))
 

@@ -35,7 +35,7 @@ import logos_sdk_common/base/perthread
 import logos_sdk_common/hash/hashinput
 import ../runtime/[entryframe, firstfresh, hostio, subend]
 import ../transport/io/api except decodeMessage
-import ./[consumer, endpoint, selected, state]
+import ./[consumer, endpoint, selected, state, steptrace]
 
 # Statuses ------------------------------------------------------------------------------
 
@@ -486,6 +486,7 @@ proc rcCallOp(
   if `method` == nil or (params == nil and paramsLen != 0):
     return status(ecInvalidParams, "null method or request")
   let id = nextId()
+  stepTrace("rc " & $`method` & " sent")
   let a = request(
     toMessage(
       LcnCarrierRcCall(
@@ -497,6 +498,7 @@ proc rcCallOp(
     ),
     id,
   )
+  stepTrace("rc " & $`method` & " answered" & (if a.failed: " (failed)" else: ""))
   if a.failed:
     return statusOf(a)
   # [RUN-0174; plan §2.8] A route's invocation material stays in the host.

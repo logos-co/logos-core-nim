@@ -126,6 +126,7 @@ proc runHosted*(
         # loop first (`engine.endRoute`, `asyncTerminal`).
         cancelSent = true
         h.notify(toMessage(LcnCarrierCallCancel(call: call)))
+        adm.ticket.cancelSent.store(true)
       sleep(step)
       step = min(step + 1, MaxStepMs)
       continue
