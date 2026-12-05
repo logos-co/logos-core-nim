@@ -3,7 +3,7 @@
 # either, or a program of the host's, is skipped here, and a case is skipped by name in its suite.
 android,ios test_abi_config run
 android,ios test_async run
-android test_async_lt skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp)
+android test_async_lt skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp); the socket layer did run in an app's own process in lcn-node's spike (G925)
 ios test_async_lt skip the platform has no unix-stream profile
 android,ios test_audit run
 android,ios test_authority run
@@ -19,9 +19,9 @@ android,ios test_direct_static run
 android,ios test_engine run
 android,ios test_events run
 android,ios test_events_ca run
-android test_events_ca_lt skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp)
+android test_events_ca_lt skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp); the socket layer did run in an app's own process in lcn-node's spike (G925)
 ios test_events_ca_lt skip the platform has no unix-stream profile
-android test_events_lt skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp)
+android test_events_lt skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp); the socket layer did run in an app's own process in lcn-node's spike (G925)
 ios test_events_lt skip the platform has no unix-stream profile
 android,ios test_evidence run
 android,ios test_gen_current run
@@ -80,9 +80,9 @@ android,ios test_resolver run
 android,ios test_rmap_system run
 android,ios test_routes run
 android,ios test_routes_ca run
-android test_routes_ca_lt skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp)
+android test_routes_ca_lt skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp); the socket layer did run in an app's own process in lcn-node's spike (G925)
 ios test_routes_ca_lt skip the platform has no unix-stream profile
-android test_routes_lt skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp)
+android test_routes_lt skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp); the socket layer did run in an app's own process in lcn-node's spike (G925)
 ios test_routes_lt skip the platform has no unix-stream profile
 android,ios test_runtime_authority run
 android,ios test_slhdsa run
@@ -96,9 +96,9 @@ android,ios test_system_facts run
 android,ios test_system_isolation skip starts logos-module-host, which the host's nim builds, for hosted_dynamic instances a direct-static build refuses (G900)
 android,ios test_transfer run
 android,ios test_transport run
-android test_transport_io skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp)
+android test_transport_io skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp); the socket layer did run in an app's own process in lcn-node's spike (G925)
 ios test_transport_io skip the platform has no unix-stream profile
-android test_transported skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp)
+android test_transported skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp); the socket layer did run in an app's own process in lcn-node's spike (G925)
 ios test_transported skip the platform has no unix-stream profile
 android,ios test_trustdoc run
 android,ios test_windows_profile skip Windows alone: elsewhere it compiles to no case
