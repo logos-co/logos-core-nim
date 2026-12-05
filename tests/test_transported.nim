@@ -832,15 +832,33 @@ template denyRenew(): untyped =
   ## Internal policy that revokes a route on its renewal (G170).
   denying(deny(action = Opt.some(aaRoute), operation = "renew_route"))
 
-type Aside = object ## [G953 case] One materialization, run on a thread of its own.
+type Aside = object
+  ## [G953 case] One materialization, run on a thread of its own.
+  # Plain value fields only: under `--mm:refc`, GC strings allocated on a worker
+  # thread die when `joinThread` tears down its thread-local heap.
   rc: ptr LogosRuntimeControlBinding
-  route: string
-  res: RcResult
+  routeBuf: array[256, char]
+  routeLen: int
+  code: ErrorCode
+  msgBuf: array[256, char]
+  msgLen: int
   h: LogosRouteHandle
+
+proc asideMessage(a: Aside): string =
+  result = newString(a.msgLen)
+  for i in 0 ..< a.msgLen:
+    result[i] = a.msgBuf[i]
 
 proc materializeAside(a: ptr Aside) {.thread.} =
   {.cast(gcsafe).}:
-    a.res = toResult(rawMaterialize(a.rc, a.route, meterRoot, meterSchema, a.h))
+    var route = newString(a.routeLen)
+    for i in 0 ..< a.routeLen:
+      route[i] = a.routeBuf[i]
+    let res = toResult(rawMaterialize(a.rc, route, meterRoot, meterSchema, a.h))
+    a.code = res.code
+    a.msgLen = min(res.message.len, a.msgBuf.len)
+    for i in 0 ..< a.msgLen:
+      a.msgBuf[i] = res.message[i]
 
 type Script = seq[(ErrorCode, string, seq[byte], seq[byte])]
 
@@ -1028,7 +1046,9 @@ suite "run.transported: the caller-side handle (I90 part 4b-2b)":
     let route = rc.establish("k").recordOf.route
     # The provider's side holds the Hello: the engine's own connect wait is the one that runs.
     check e.holdHellosForTests(true).isOk
-    var a = Aside(rc: rc, route: route)
+    var a = Aside(rc: rc, routeLen: min(route.len, 256))
+    for i in 0 ..< a.routeLen:
+      a.routeBuf[i] = route[i]
     var th: Thread[ptr Aside]
     createThread(th, materializeAside, addr a)
     check waitUntil(
@@ -1039,9 +1059,10 @@ suite "run.transported: the caller-side handle (I90 part 4b-2b)":
     check rc.close(route).code == ecOk
     joinThread(th)
     let took = getMonoTime() - at
-    checkpoint "materialize: " & $a.res.code & " " & a.res.message & " after " & $took
-    check a.res.code == ecNotReady
-    check a.res.message == "the route ended while its handle connected"
+    let msg = a.asideMessage()
+    checkpoint "materialize: " & $a.code & " " & msg & " after " & $took
+    check a.code == ecNotReady
+    check msg == "the route ended while its handle connected"
     check took < initDuration(seconds = 5 * Slow)
     # The provider's side reads nothing while its Hello waits for the verdict (`phAdmitting`),
     # so the Hello stays held until the hold ends. Judged then, it is refused, the route
