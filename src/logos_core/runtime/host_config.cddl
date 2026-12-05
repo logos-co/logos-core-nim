@@ -38,6 +38,11 @@ lcn.app_config = {
   ; runtime.stop_deadline_ms. A release inside a Runtime shutdown has none:
   ; shutdown_grace_ms alone bounds it (RUNTIME l.3700, l.3723).
   ? stop_deadlines: [* lcn.app_stop_deadline],
+  ; [G954] true: this library registers the static binding lcn_orchestrator,
+  ; its reference orchestration module, at start, and a host's registration of
+  ; that binding is refused. It selects code only: the role is orchestration's,
+  ; the grants the policy's. false is the same as absent.
+  ? builtin_orchestrator: bool,
 }
 
 lcn.app_runtime = {

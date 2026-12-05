@@ -2,8 +2,8 @@
 ## `kitbuild.buildKitLibrary` builds a kit module: `--app:lib` with this build's
 ## memory manager, mode and sanitizer, its own `--nimMainPrefix` and nimcache,
 ## and `-d:noSignalHandler`.
-## Also compiles `tests/host/embed_main.c` against it, as a program that knows
-## only `logos_runtime.h`.
+## Also compiles host programs against it (`tests/host/embed_main.c`,
+## `tests/host/orch_host.c`), each knowing only `logos_runtime.h`.
 
 import std/[os, osproc, strutils]
 import logos_sdk_common/testing/testdirs, logos_sdk/testing/kitbuild
@@ -68,11 +68,11 @@ proc cCompiler(): string =
   else:
     getEnv("CC", "cc")
 
-proc buildEmbedMain*(library: string): string =
-  ## `tests/host/embed_main.c` as a program linked against `library`, with
-  ## warnings as errors in strict C11.
+proc buildHostProgram*(library, source: string): string =
+  ## `tests/host/<source>.c` as a program linked against `library`, named
+  ## `<source>` next to it, with warnings as errors in strict C11.
   let dir = library.parentDir
-  result = dir / "embed_main"
+  result = dir / source
   when defined(windows):
     result = result.addFileExt(ExeExt)
   var args = @[
@@ -85,7 +85,7 @@ proc buildEmbedMain*(library: string): string =
     "-I" & generatedDir,
     "-o",
     result,
-    root / "tests" / "host" / "embed_main.c",
+    root / "tests" / "host" / (source & ".c"),
   ]
   when sanitizerFlags.len > 0:
     # The runtimes' defaults and suppressions, as every Nim test program has them
@@ -101,4 +101,8 @@ proc buildEmbedMain*(library: string): string =
     args.add(["-L" & dir, "-llogos_runtime", "-Wl,-rpath," & dir])
   args.add(sanitizerFlags)
   let (output, code) = execCmdEx(quoteShellCommand(args))
-  doAssert code == 0, "building embed_main failed:\n" & output
+  doAssert code == 0, "building " & source & " failed:\n" & output
+
+proc buildEmbedMain*(library: string): string =
+  ## `tests/host/embed_main.c`, a program that knows only `logos_runtime.h`.
+  buildHostProgram(library, "embed_main")

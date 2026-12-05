@@ -5,6 +5,7 @@
   "test_engine",
   "test_host",
   "test_host_dylib",
+  "test_host_orchestrator",
   "test_hosted",
   "test_hosted_permissions",
   "test_hosted_routes",

@@ -75,6 +75,11 @@ lcn.app_config = {
   ; runtime.stop_deadline_ms. A release inside a Runtime shutdown has none:
   ; shutdown_grace_ms alone bounds it (RUNTIME l.3700, l.3723).
   ? stop_deadlines: [* lcn.app_stop_deadline],
+  ; [G954] true: this library registers the static binding lcn_orchestrator,
+  ; its reference orchestration module, at start, and a host's registration of
+  ; that binding is refused. It selects code only: the role is orchestration's,
+  ; the grants the policy's. false is the same as absent.
+  ? builtin_orchestrator: bool,
 }
 
 lcn.app_runtime = {
@@ -780,6 +785,49 @@ authority decision's validity (RUNTIME l.2893-2896), and its ticket must be rede
 for a route (l.3068), so the fallback is a backstop that no route reaches, and it never shortens the
 authority's end.
 
+### `builtin_orchestrator`
+
+[IMPL; DECISIONS G954-G956] `true`: at `start` this library registers the static binding
+`lcn_orchestrator`, its reference orchestration module (below), with the table a Nim host registers
+(`orchestratorStaticSymbols()`) and no system mark. `false` is the same as absent: the host registers
+the binding itself if it lists the module, as logosd does. It is for a host that cannot call Nim, such
+as a C, Kotlin or Swift app that links `liblogos_runtime` on a phone. Each of the library's three
+built-in modules is selected in its own way:
+
+| Built-in | Binding | Selected by | The host's own registration of the binding |
+|---|---|---|---|
+| Module Loader | `logos_module_loader` | always: the bootstrap's (BOOTSTRAP l.292) | refused by `register_binding`: "binding logos_module_loader is reserved for the Module Loader" |
+| Capability Authority | `logos_capability_authority` | `policy` of kind `capability-authority` | refused by `start`: "binding logos_capability_authority is this library's Capability Authority" |
+| reference orchestrator | `lcn_orchestrator` | `builtin_orchestrator: true` | refused by `register_binding`, with `LOGOS_ERR_INVALID_PARAMS`: "binding lcn_orchestrator is this library's reference orchestrator, which builtin_orchestrator selects" |
+
+- **It selects code, nothing else.** The role is `orchestration`'s alone (RUNTIME l.180-183): list one
+  instance of module `lcn_orchestrator` on that binding, with its declaration and value as under
+  "Registration" below, and name it in `orchestration`. Its grants are the policy's
+  (`orchestratorNeeds`), which a bootstrap policy must name (RUNTIME l.1555); the flag implies none. An
+  entry on the binding is checked at `start` like any static binding's. Without the flag, an instance on
+  `lcn_orchestrator` that the host did not register fails `start` as before: "module instance … names
+  static binding lcn_orchestrator, which is not registered".
+- **`start` answers when orchestration is ready**, not the modules it starts (RUNTIME l.3838). A host
+  that needs a module waits for its readiness.
+- **Its diagnostics go to standard error** when no sink is set (DECISIONS G955): one write per line,
+  each starting `lcn_orchestrator:`. A host that wants them in its log points standard error there
+  before `create`. A sink a Nim host set (`setOrchestratorDiagnostics`) is kept. There is one sink per
+  process.
+- **A host that is not Nim** (DECISIONS G955):
+  - **Build-time data only.** The module's declaration (`orchestratorDeclaration()`), its value
+    (`encodeSettings`) and its grants (`orchestratorNeeds`) come from core's Nim code, run when the app
+    is built, by a generator that writes the configuration document. There is no run-time path for
+    such a host to build them.
+  - **The generator and the library come from one core revision.** Otherwise a grant the library's
+    module needs may be missing from the policy, and the module stays in bring-up.
+  - **No preparation service (P7).** `logos_runtime_request_shutdown` runs no preparation, and a stop
+    has none. The requester stops or shuts down whatever a report would say (G565), so nothing waits on
+    it.
+- **On a phone, the restart policy** (DECISIONS G956). The package default is back-off. An instance of a
+  module that allows one instance per process lifetime (storage, delivery, rln) gets an override of kind
+  `"disabled"` in the provisioned value. Its failure is then a diagnostic line, "*instance*: the
+  restart policy is disabled: no recovery", and no `recover_module` follows.
+
 ## Module configuration
 
 A module that takes configuration declares it (CONFIG; DECISIONS I87): in `configuration`, a schema
@@ -1006,7 +1054,8 @@ binding it receives at initialization (l.175), never the Module Loader, and runs
 own per instance.
 
 - **Registration.** The host registers the static binding `lcn_orchestrator` with
-  `logos_runtime_register_binding` (in Nim: `orchestratorStaticSymbols()`), and lists one instance:
+  `logos_runtime_register_binding` (in Nim: `orchestratorStaticSymbols()`), or sets
+  `builtin_orchestrator` and the library registers it (above), and lists one instance:
   `{instance, module: "lcn_orchestrator", implementation: {strategy: "direct_static", binding:
   "lcn_orchestrator"}, state_assignment, configuration, provisioned_configuration}`, with
   `orchestration` naming that instance. `configuration` is the module's declaration
@@ -1258,7 +1307,8 @@ lcn_orchestrator.override = {
   it has in flight and calls nothing more. It calls preparation methods only when a host asks (P7). It never stops an instance except by a `stop` default, and
   has no list of excluded instances.
 - **Diagnostics.** Lines start with `lcn_orchestrator:` and go where the host points them
-  (`setOrchestratorDiagnostics` in Nim): each recovery and its attempt, each answer, a refused or
+  (`setOrchestratorDiagnostics` in Nim; with `builtin_orchestrator` and no sink set, standard error,
+  G955): each recovery and its attempt, each answer, a refused or
   invalid value, a failed start's reason, exhausted attempts. Repeated conditions are written at most
   every 30 s.
 - **What its instance needs from the policy** (`orchestratorNeeds`). `list_modules`,

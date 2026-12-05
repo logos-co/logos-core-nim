@@ -4999,6 +4999,49 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Status:** recorded in W3-S C4b; W3-S.3 writes the sentence beside DEPLOYMENT.md's "Upgrading logosd"
   (I172); the pins are built in X0.9-tools (G685); the replacement path is not built.
 
+### G954 — `builtin_orchestrator`: the library registers its reference orchestrator for a host that is not Nim
+- **Kind:** IMPL · **Specs:** RUNTIME l.180-183 (the role is `orchestration`'s), l.1555, l.3838 · **Plan:**
+  `tier5-plans/c1-orchestrator-plan.md` §2 (C1), Fable's constraints K1-K9 and review C1-C6.
+- **Decision:** `? builtin_orchestrator: bool` in `lcn.app_config` (`false` = absent). With it, `start` registers
+  the static binding `lcn_orchestrator` with `orchestratorStaticSymbols()`'s table and no `system` mark, as the
+  Capability Authority's is registered under its policy. One refusal: `register_binding` of `lcn_orchestrator`
+  on a handle created with the flag is `LOGOS_ERR_INVALID_PARAMS`, naming the flag. It selects code only: the
+  role stays `orchestration`'s, the grants the policy's (`orchestratorNeeds`), and nothing keys on a name.
+  Without the flag nothing changes. On every platform, not under any mobile define.
+- **Tests:** `test_host_orchestrator` (a C host, `tests/host/orch_host.c`): killed and started again on one
+  store ×10; both refusals; start answering before a gated module is ready. `stopper`, which asks `stop_module`
+  under its own grant in the test's policy, is a C static binding in the host program, as a C app carries its
+  own modules: no kit test module needed.
+- **Status:** built (C1, stage 1).
+
+### G955 — The built-in orchestrator for a host that is not Nim: diagnostics, build-time data, no P7
+- **Kind:** IMPL · **Plan:** `tier5-plans/c1-orchestrator-plan.md` §3 (Fable C4, N1).
+- **P6.** At `start` with the flag, if no sink is set, the library sets one writing each line to standard error
+  (`standardErrorDiagnostics`); a sink a Nim host set stays (`setOrchestratorDiagnosticsIfNone`). One sink per
+  process.
+- **Build-time data.** The declaration, the value and the grants (`orchestratorDeclaration`, `encodeSettings`,
+  `orchestratorNeeds`) are Nim, run by the app's generator at build time; no run-time path for a C, Kotlin or
+  Swift host. The generator and the library come from one core revision, or a grant is missing and the module
+  stays in bring-up.
+- **P7** is not available to a C host: `logos_runtime_request_shutdown` runs no preparation (G565: the requester
+  stops whatever the report says, so nothing waits on it). Running it would need protected entries in the
+  app-config, a separate decision.
+- **Documents:** HOST-CONFIG.md `builtin_orchestrator`. `docs/MOBILE.md` does not exist yet: M2.8, which writes it,
+  carries these three statements.
+- **Tests:** `test_host_orchestrator` (standard error); `test_orchestration_host` (a Nim host's sink kept).
+- **Status:** built (C1, stage 1).
+
+### G956 — On a phone, a `"disabled"` restart override for storage, delivery and rln
+- **Kind:** IMPL · **Plan:** `tier5-plans/c1-orchestrator-plan.md` §3 (K8, Fable N2).
+- **Decision:** the package default stays back-off and core adds no default: the phone's provisioned value
+  overrides storage's, delivery's and rln's instances with kind `"disabled"`, since each allows one instance per
+  process lifetime and rln has no restart. A failure is then one diagnostic line, "*instance*: the restart policy
+  is disabled: no recovery", and no `recover_module`.
+- **For M2.5 and M2.6 (N2):** an app that provisions nothing gets back-off, so storage's and delivery's wrappers
+  should also refuse a second instance in one process cleanly; that is their row.
+- **Tests:** `test_host_orchestrator` (a failing instance under the override, its twin under back-off).
+- **Status:** built (C1, stage 1); the phone's value is stage 2's (lcn-node).
+
 ## 7. Capability Authority
 
 ### G46 — A running module loses its execution authorization
@@ -17933,6 +17976,9 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G920 | the NDK alone for the Rust SDK's Android checks | IMPL | 12 |
 | G952 | the Rust SDK on macOS: only the module's list decides a desktop module's exports | IMPL | 12 |
 | G953 | a route's end ends a materialization still connecting, and a confined kit's route step with it | IMPL | 12 |
+| G954 | `builtin_orchestrator`: the library registers its reference orchestrator | IMPL | 6 |
+| G955 | the built-in orchestrator for a host that is not Nim: diagnostics, build-time data, no P7 | IMPL | 6 |
+| G956 | on a phone, a `"disabled"` restart override for storage, delivery and rln | IMPL | 6 |
 
 ---
 

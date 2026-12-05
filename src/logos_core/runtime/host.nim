@@ -47,6 +47,9 @@ from ../authority/provider import
   caError, caStaticRegistration, issueProtectedFor, revokeProtectedFor, unwireAuthority,
   wireAuthority
 from ./authscopes import AuthorityModule
+from ../orchestration import
+  OrchestratorBinding, orchestratorStaticSymbols, setOrchestratorDiagnosticsIfNone,
+  standardErrorDiagnostics
 import logos_sdk_common/base/testhooks
 
 export
@@ -95,6 +98,9 @@ type
     config: ptr UncheckedArray[byte]
     configLen: int
     bindings: ptr BindingCopy
+    builtinOrchestrator: bool
+      ## [IMPL-DECISION G954] the configuration's `builtin_orchestrator`, kept
+      ## at `create` for `register_binding`; never changed after
     startAttempted: bool
     shutdownRequested: bool
     shutdownDone: bool
@@ -255,6 +261,7 @@ proc runtimeCreate*(
     box.kidLen = setting.kid.len
   let h = createShared(HostRuntime)
   h.evidence = box
+  h.builtinOrchestrator = c.builtinOrchestrator
   initLock(h.lock)
   initCond(h.cond)
   if n > 0:
@@ -452,6 +459,14 @@ proc runtimeRegisterBinding*(
     # Loader's registration (BOOTSTRAP l.292, K4; LDR-0006).
     return
       answer(ecInvalidParams, "binding " & id & " is reserved for the Module Loader")
+  if h.builtinOrchestrator and id == OrchestratorBinding:
+    # [IMPL-DECISION G954] The configuration selected this library's own
+    # orchestrator, which `start` registers: never a silent winner.
+    return answer(
+      ecInvalidParams,
+      "binding " & id &
+        " is this library's reference orchestrator, which builtin_orchestrator selects",
+    )
   # [SPEC RUNTIME §13.3] RUN-0748, RUN-1084: checked on the copy.
   discard checkStaticRegistration(id, table).valueOr:
     return answer(ecInvalidParams, error)
@@ -529,6 +544,19 @@ proc launch(h: ptr HostRuntime): LogosResult =
     # registration that may use the reserved `logos` names.
     statics.add(caStaticRegistration())
     ids.incl(AuthorityModule)
+  if c.builtinOrchestrator:
+    # [IMPL-DECISION G954] The reference orchestrator, linked into this
+    # library, as a Nim host registers it (P2): the same table, with no
+    # `system` mark. It selects code only: the role is `orchestration`'s and
+    # the grants the policy's (RUNTIME l.180-183).
+    let reg = checkStaticRegistration(OrchestratorBinding, orchestratorStaticSymbols()).valueOr:
+      return
+        answer(ecModule, "the built-in orchestrator's table does not check: " & error)
+    statics.add(reg)
+    ids.incl(OrchestratorBinding)
+    # [IMPL-DECISION G955] P6: its lines go to standard error unless the host
+    # set a sink, before anything of it can run.
+    discard setOrchestratorDiagnosticsIfNone(standardErrorDiagnostics)
   # [IMPL-DECISION S4 changed] A declaration naming a static binding that was
   # never registered: what `create_module` may create (G55) is inconsistent
   # before anything runs. A configured instance's binding is checked by the

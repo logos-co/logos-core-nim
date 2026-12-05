@@ -247,6 +247,22 @@ proc setOrchestratorDiagnostics*(sink: DiagnosticsSink) =
   ## [I94] P6: where the module's diagnostic lines go; nil for nowhere.
   sinkPtr.store(cast[pointer](sink))
 
+proc setOrchestratorDiagnosticsIfNone*(sink: DiagnosticsSink): bool =
+  ## [IMPL-DECISION G955] P6 for a host that set no sink: `sink`, only while
+  ## the lines go nowhere. A sink a host set stays. True when `sink` was set.
+  var none: pointer = nil
+  sinkPtr.compareExchange(none, cast[pointer](sink))
+
+proc standardErrorDiagnostics*(line: string) {.nimcall, gcsafe, raises: [].} =
+  ## [IMPL-DECISION G955] A diagnostic line to the process's standard error, in
+  ## one write: where a C host that cannot set a sink finds them, once it has
+  ## pointed standard error at its log before `logos_runtime_create`.
+  try:
+    stderr.write(line & "\n")
+    stderr.flushFile()
+  except IOError:
+    discard
+
 proc diag*(line: string) =
   ## One diagnostic line, prefixed with the module's name.
   let p = sinkPtr.load

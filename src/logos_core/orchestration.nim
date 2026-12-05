@@ -12,6 +12,9 @@
 ## - P5 `orchestratorNeeds(s)`: what the module calls, for the grants a host
 ##   gives the orchestration instance.
 ## - P6 `setOrchestratorDiagnostics(sink)`: where its diagnostic lines go.
+##   [G955] With `builtin_orchestrator`, `start` points them at standard error
+##   when no sink is set (`setOrchestratorDiagnosticsIfNone`,
+##   `standardErrorDiagnostics`).
 ## - P7 (W3-S; G562-G565) the preparation service: `prepareForStop`,
 ##   `prepareForShutdown`, `undoPreparation`, `endPreparation` and
 ##   `cancelPreparation`, with the entries of `orchestration/prepare.nim`.
@@ -26,7 +29,9 @@ import results
 import ./orchestration/[module, needs, prepare, settings, worker]
 
 export results, settings, needs
-export setOrchestratorDiagnostics, DiagnosticsSink, OrchestratorInstance
+export
+  setOrchestratorDiagnostics, setOrchestratorDiagnosticsIfNone,
+  standardErrorDiagnostics, DiagnosticsSink, OrchestratorInstance
 export
   Preparation, PreparationUndo, PreparationOutcomeKind, PreparationOutcome,
   PreparationReport, validatePreparations, validatePrepareGrace, entryFor,

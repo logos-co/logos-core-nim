@@ -138,6 +138,10 @@ type
       ## [IMPL-DECISION G505] `artifact_adoption`: the dynamic instances whose
       ## retained record may take a new artifact hash at a start, every other
       ## fact equal; empty when the field is absent
+    builtinOrchestrator*: bool
+      ## [IMPL-DECISION G954] `builtin_orchestrator`: `start` registers this
+      ## library's static binding `lcn_orchestrator`, and a host's
+      ## registration of it is refused; false when the field is absent
 
   RemoteConfig* = object
     ## [G408, G412, G415; Tier 5 step 5-7a-2, 5-7b] `remote`, checked: the trust
@@ -1407,6 +1411,10 @@ proc decodeHostConfig*(
       )
   ?checkPackageManagerMark(c, cfg.package_manager)
   ?checkArtifactAdoption(c, cfg.artifact_adoption)
+  # [IMPL-DECISION G954] Selects this library's reference orchestrator, whose
+  # binding `start` registers, as `policy` selects its Capability Authority:
+  # code only, never the role (`orchestration`'s) nor a grant (the policy's).
+  c.builtinOrchestrator = cfg.builtin_orchestrator.get(false)
   ?checkStopDeadlines(c, cfg.stop_deadlines)
   if cfg.call_audit.isSome:
     ?checkCallAudit(c, cfg.call_audit.get)

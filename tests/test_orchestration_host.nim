@@ -569,6 +569,25 @@ suite "orch.host: the reference orchestration module behind the Host Embedding A
     check recovers(flakyInstance(0)) == 1
     rt.finish()
 
+  test "[IMPL-DECISION G954] [IMPL-DECISION G955] with builtin_orchestrator the library registers the module, and a sink the Nim host set is kept":
+    # The host registers flaky only. The lines reach this suite's sink, set
+    # before `start`, not standard error (G955's default for a C host).
+    let dir = work / "builtin"
+    var c = deployment(dir, Opt.some(value(defaults = starts(0))), @[0])
+    c.builtin_orchestrator = Opt.some(true)
+    let rt = create(c)
+    check rt.register("flaky", flakyModuleStaticSymbols()) == ecOk
+    live = rt
+    check runtimeStart(rt).ec == ecOk
+    let e = engineOf(rt)
+    check waitUntil(e.isReady(flakyInstance(0)))
+    check waitUntil(
+      proc(): bool =
+        "lcn_orchestrator: operational" in diagText()
+    )
+    check not setOrchestratorDiagnosticsIfNone(standardErrorDiagnostics)
+    rt.finish()
+
   test "docs/HOST-CONFIG.md carries the module's configuration schema verbatim":
     let doc = readFile(repo / "docs" / "HOST-CONFIG.md")
     check (
