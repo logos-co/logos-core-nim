@@ -713,6 +713,10 @@ type
       spoilTicket: bool
         ## [plan §4.1] the next materialization's Hello carries a ticket the
         ## provider never issued
+      holdHellos: bool
+        ## [core-pm-stop] a Hello on any endpoint but a system one waits,
+        ## unjudged, until the hold ends: a provider that never answers
+      heldHellos: seq[IoEvent] ## [core-pm-stop] the Hellos waiting, in order
       erasureMissing: set[RouteMode]
         ## [4b-3b plan §2.6] path kinds to treat as without erasure
       remoteTicketLife: int64
@@ -2725,9 +2729,11 @@ proc completeStop(st: State, x: Inst) =
 proc overrunNote(st: State, x: Inst): string =
   ## [IMPL; core-pm-stop] What still held `x` when its stop deadline passed:
   ## the calls still inside it, how many of them were marked cancelled and
-  ## how many cancels reached its Module Host (`hostcall`), and its Runtime
-  ## Control handlers still running. Counts only.
-  var calls, cancelled, sent = 0
+  ## how many cancels reached its Module Host (`hostcall`), its Runtime
+  ## Control handlers still running, and its own route handles still
+  ## connecting (G953: a hosted one is listed from its admission, a direct one
+  ## while its materialization waits). Counts only.
+  var calls, cancelled, sent, connecting = 0
   for r in st.routes.values:
     if r.providerInstance == x.id:
       for t in r.calls:
@@ -2737,10 +2743,14 @@ proc overrunNote(st: State, x: Inst): string =
           inc cancelled
         if ticket.cancelSent.load:
           inc sent
+  for l in st.links.values:
+    if l.consumer == x.id and l.state == lkConnecting:
+      inc connecting
   "the stop deadline of " & x.id & " passed with " & $calls &
     " call(s) still inside it (" & $cancelled & " marked cancelled, " & $sent &
-    " cancel(s) sent to its Module Host) and " & $x.rcHandlers &
-    " Runtime Control handler(s) running"
+    " cancel(s) sent to its Module Host), " & $x.rcHandlers &
+    " Runtime Control handler(s) running and " & $connecting &
+    " of its own route handle(s) still connecting"
 
 proc recordOverrun(st: State, x: Inst, reason: string) =
   ## [SPEC RUNTIME l.575-577, l.3702, l.3732; P5a §1.1, §1.4] A stop past its
@@ -10745,8 +10755,13 @@ proc linkConnectFailed(st: State, ev: IoEvent) =
     # [IMPL] With the I/O thread's reason, a fixed text (the close cause, such
     # as `ccHelloTimeout` or `ccPeerClosed`, or a system error), which tells a
     # deadline from a loss; a hosted consumer's host reports none.
+    # [DECISIONS G953] A route that ended meanwhile is the answer's cause, and
+    # its words: the connection's own failure followed from that end (a Hello
+    # on an ended route is refused, and a host stops waiting at it).
     var msg = "the route's handle could not be connected"
-    if ev.failMsg.len > 0:
+    if cause.isSome:
+      msg = "the route ended while its handle connected"
+    elif ev.failMsg.len > 0:
       msg.add(": " & ev.failMsg)
     reply.answerError(cause.get(code), msg)
 
@@ -11046,6 +11061,7 @@ proc linksEnded(st: State, r: Route, remoteSrc = false) {.gcsafe.} =
   if not remoteSrc:
     st.dropMaterial(r.id)
   var firsts: seq[LcnCarrierLinkFirst]
+  var connecting: seq[Link]
   for l in st.links.values:
     if l.route == r.id and l.consumer == r.consumer and l.remoteSrc == remoteSrc:
       l.routeCause = Opt.some(r.endCode)
@@ -11058,6 +11074,18 @@ proc linksEnded(st: State, r: Route, remoteSrc = false) {.gcsafe.} =
             link: l.conn, first: uint8(ord(l.observed.get(r.endCode)))
           )
         )
+      elif l.connecting != nil:
+        connecting.add(l)
+  for l in connecting:
+    # [DECISIONS G953; K42] A materialization still connecting answers the
+    # route's cause now, not at its Hello or `helloTimeout`, and its connection
+    # closes. Its late connect event is ignored (`linkConnected`: not
+    # connecting); a late failure or close only drops the link.
+    let reply = l.connecting
+    l.connecting = nil
+    reply.answerError(r.endCode, "the route ended while its handle connected")
+    st.closeLink(l)
+    l.state = lkClosed
   let x = st.instances.getOrDefault(r.consumer)
   if x != nil and x.hosted and x.hostOf != nil:
     # [plan §2.8; part 4b-3.3] The consumer's host learns the route's cause,
@@ -12957,6 +12985,8 @@ proc handlerReturned(st: State, subscriber: string) {.gcsafe.} =
 # The Runtime thread ---------------------------------------------------------------
 
 when defined(lcnTestHooks):
+  proc hello(st: State, ev: IoEvent) {.gcsafe.}
+
   proc transportHook(st: State, q: Request) =
     ## [4b-2 plan §4.1] `closeSessionsForTests`: the provider side closes every
     ## session of route `q.route` at once, so its handles lose their
@@ -12967,7 +12997,18 @@ when defined(lcnTestHooks):
     ## `setStartupDeadlineForTests`: attempts that begin from now on have
     ## `q.generation` milliseconds; the caller keeps it above the authority's
     ## evaluation deadline (C34(a)), as the configuration would.
+    ## `holdHellosForTests`: Hellos wait unjudged while the hold is on; its end
+    ## judges the ones still open, in order.
     case q.reason
+    of "hold-hellos":
+      st.holdHellos = q.generation != 0
+      if not st.holdHellos:
+        let held = move st.heldHellos
+        for ev in held:
+          st.hello(ev)
+      q.reply.answer(Reply())
+    of "held-hellos":
+      q.reply.answer(Reply(generation: uint64(st.heldHellos.len)))
     of "close-sessions":
       let r = st.route(q.route)
       if r != nil:
@@ -14759,7 +14800,7 @@ when defined(lcnTestHooks):
     else:
       q.reply.answerError(ecInvalidParams, "unknown transport hook")
 
-proc hello(st: State, ev: IoEvent) =
+proc hello(st: State, ev: IoEvent) {.gcsafe.} =
   ## [SPEC TRANSPORT §3.1, §8.1; plan §2.5] `SessionAuthority.hello`: the
   ## Hello checks against the endpoint, then [Rev R9 (e)] the state behind
   ## the binding, then the atomic redemption. The state checks should never
@@ -14970,6 +15011,12 @@ proc ioEvent(st: State, ev: sink IoEvent) =
   of IoEventKind.evServeFailed:
     st.endpointFailed(ev.failedEndpoint, ev.serveError)
   of IoEventKind.evHello:
+    when defined(lcnTestHooks):
+      if st.holdHellos:
+        let e = st.sv.endpoints.getOrDefault(ev.helloEndpoint)
+        if e.isNil or not e.system:
+          st.heldHellos.add(ev)
+          return
     st.hello(ev)
   of IoEventKind.evEstablished:
     st.sv.established(ev.conn)
@@ -14978,6 +15025,9 @@ proc ioEvent(st: State, ev: sink IoEvent) =
   of IoEventKind.evStop:
     st.servedStop(ev.conn, ev.stopId)
   of IoEventKind.evClosed:
+    when defined(lcnTestHooks):
+      # A held Hello's connection closed: nothing is left to judge.
+      st.heldHellos.keepItIf(it.conn != ev.conn)
     if isServed(ev.conn):
       st.servedClosed(ev.conn)
     elif ev.conn in st.sysConns:
@@ -16023,6 +16073,26 @@ when defined(lcnTestHooks):
     if r.error.isSome:
       return err(r.error.get)
     ok()
+
+  proc holdHellosForTests*(e: Engine, on: bool): Result[void, EngineError] =
+    ## A test hook (core-pm-stop): while `on`, the Hello of every connection
+    ## to a provider, the engine's own endpoint's or a Module Host's
+    ## (`io_hello`), waits with no verdict, as from a provider that never
+    ## answers; the consumer's own connect wait runs. Ending the hold judges
+    ## the Hellos still open, in order. System endpoints are not held.
+    let r = e.call(
+      Request(kind: rqTransportHook, reason: "hold-hellos", generation: uint64(ord(on)))
+    )
+    if r.error.isSome:
+      return err(r.error.get)
+    ok()
+
+  proc heldHellosForTests*(e: Engine): int =
+    ## A test hook (core-pm-stop): how many Hellos `holdHellosForTests` holds
+    ## now. A connection's goes once its close is reported; the engine's own
+    ## endpoint reads nothing while a Hello waits for its verdict, so it
+    ## reports none until then.
+    int(e.call(Request(kind: rqTransportHook, reason: "held-hellos")).generation)
 
   proc failNextConnectForTests*(
       e: Engine, cause: ConnectFailure

@@ -970,6 +970,77 @@ when defined(posix) or defined(windows):
       releaseAll()
       s.e.finish()
 
+    test "[IMPL-DECISION G953] [IMPL-DECISION G449] a stop while the module thread waits for its renewed route's Hello, which the provider never answers: the route's end ends the wait, the install's call is cancelled and one line logged, and the stop ends inside its deadline":
+      # G953's test. The path was found by reading while diagnosing CI run 47473251120, and is
+      # not shown to be that red's cause: this is no regression test for it. The renewed
+      # route lists ready once `establish_route` returns, before its materialization has
+      # connected, so a stop can come while the module thread waits for the Hello. Here the
+      # provider's side holds every Hello (`holdHellosForTests`), so that wait would last
+      # `helloTimeout` (60 s), past the stop deadline, unless the route's end ends it. Before
+      # G953 the case gave the red's signature: the stop took the whole deadline (10 s), no
+      # line was logged, and the install's answer was 105 (the host was killed).
+      const PaceMs = 1500 * min(Slow, 3)
+      putEnv("LCN_TEST_EXTRACT_PACE_MS", $PaceMs)
+      putEnv("LCN_TEST_STEP_TRACE", "1")
+      defer:
+        delEnv("LCN_TEST_EXTRACT_PACE_MS")
+        delEnv("LCN_TEST_STEP_TRACE")
+      var cfg = hosted()
+      cfg.moduleHostEnv.add("LCN_TEST_EXTRACT_PACE_MS")
+      cfg.moduleHostEnv.add("LCN_TEST_STEP_TRACE")
+      let s = setup(cfg, "held")
+      pmA = s.rc.open(pmRoot, pmSchema)
+      bAnswer.store(-1)
+      var t: Thread[void]
+      createThread(t, installBig)
+      check waitUntil(
+        proc(): bool =
+          extracting(s.pmDir),
+        Answer,
+      )
+      let firstRoute = s.rc.pmRoute()
+      check firstRoute.isSome
+      # From here no Hello is answered. The client opens no route meanwhile: its own
+      # connect would wait too.
+      check s.e.holdHellosForTests(true).isOk
+      driver.release()
+      driver = LogosRouteHandle()
+      check s.e.stop("hf").isOk
+      check waitUntil(
+        proc(): bool =
+          s.e.view("hf").tryGet.state == msUnloaded
+      )
+      check s.e.start("hf").tryGet.state == msReady
+      check waitUntil(
+        proc(): bool =
+          let r = s.rc.pmRoute()
+          r.isSome and r != firstRoute,
+        Answer,
+      )
+      # The renewed route's Hello has reached the provider: the module thread connects.
+      check waitUntil(
+        proc(): bool =
+          s.e.heldHellosForTests() >= 1,
+        Answer,
+      )
+      check bAnswer.load == -1
+      check extracting(s.pmDir)
+      let stopped = s.e.stopTimed()
+      joinThread(t)
+      check s.e.holdHellosForTests(false).isOk
+      checkpoint "the stop took " & $stopped & "; the install's answer " & $bAnswer.load
+      checkpoint $s.e.diagnostics().filterIt("stop deadline" in it)
+      checkpoint tailOf(s.log)
+      check stopped < initDuration(seconds = 5 * Slow)
+      check s.e.view("pm").tryGet.failure.isNone
+      check not extracting(s.pmDir)
+      check s.log.linesWith("package-manager: install_package cancelled by the Runtime").len ==
+        1
+      check bAnswer.load >= 100
+      check bAnswer.load - 100 in [ord(ecCancelled), ord(ecNotReady), ord(ecTransport)]
+      releaseAll()
+      s.e.finish()
+
     test "[IMPL-DECISION G449] an operation's deadline answers its call while the worker extracts; a stop then ends at the worker's next piece, its directory deleted":
       # The worker holds at the extraction's first write until `hold` exists or the stop
       # (`LCN_TEST_EXTRACT_HOLD_FILE`, `pm/store.nim`), so the deadline passes while it

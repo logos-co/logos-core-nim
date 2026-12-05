@@ -1890,6 +1890,52 @@ when defined(posix) or defined(windows):
       check codeIn(c.run("release 0")) == Opt.some(ecOk)
       e.finish()
 
+    test "[IMPL-DECISION G953] C-7c a hosted consumer's route ends while its handle connects to a provider that never answers the Hello: the materialization answers the route's cause at once, not at helloTimeout, its connection closes, and the consumer's stop ends inside its deadline":
+      let cfg = hosted()
+      var c = cfg.serving()
+      let e = fixtureEngine(cfg)
+      discard e.started(meter(), "m")
+      discard e.started(consumerRecord(), "c")
+      let route = c.establishVia("k")
+      # The provider's side holds the Hello: the host's wait is the one that runs.
+      check e.holdHellosForTests(true).isOk
+      let n = c.post(
+        "materialize 0 " & route & " " & hexOf(meterRoot) & " " & hexOf(meterSchema)
+      )
+      check waitUntil(
+        proc(): bool =
+          e.heldHellosForTests() == 1,
+        Answer,
+      )
+      # The stop's first step ends the consumer's routes; its release waits for the probe's
+      # command thread, which is in the materialization.
+      let at = getMonoTime()
+      check e.stop("c").isOk
+      let line = c.outcome(n)
+      let took = getMonoTime() - at
+      checkpoint "materialize: " & line & " after " & $took
+      check codeIn(line) == Opt.some(ecNotReady)
+      check "the route ended while its handle connected" in line
+      # Well inside `helloTimeout` (`Wait`, 60 s here) and the 10 s stop deadline.
+      check took < initDuration(seconds = 5 * Slow)
+      check waitUntil(
+        proc(): bool =
+          e.view("c").tryGet.state == msUnloaded,
+        Answer,
+      )
+      check e.view("c").tryGet.failure.isNone
+      # Its connection closed: the provider's side saw it go, and has no Hello to judge.
+      check waitUntil(
+        proc(): bool =
+          e.heldHellosForTests() == 0,
+        Answer,
+      )
+      check e.holdHellosForTests(false).isOk
+      # The host's report failed nothing and wrote no misleading line (G953).
+      check not e.diagnostics().anyIt("peer identity mismatch" in it)
+      check not e.diagnostics().anyIt("stop deadline" in it)
+      e.finish()
+
     test "[TXT-0085] C-7b observe_subscription_end under a hosted consumer: one registration per binding and per handle, none called, none on a terminal handle (DECISIONS I105)":
       let cfg = hosted()
       var c = cfg.serving()

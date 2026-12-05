@@ -832,6 +832,16 @@ template denyRenew(): untyped =
   ## Internal policy that revokes a route on its renewal (G170).
   denying(deny(action = Opt.some(aaRoute), operation = "renew_route"))
 
+type Aside = object ## [G953 case] One materialization, run on a thread of its own.
+  rc: ptr LogosRuntimeControlBinding
+  route: string
+  res: RcResult
+  h: LogosRouteHandle
+
+proc materializeAside(a: ptr Aside) {.thread.} =
+  {.cast(gcsafe).}:
+    a.res = toResult(rawMaterialize(a.rc, a.route, meterRoot, meterSchema, a.h))
+
 type Script = seq[(ErrorCode, string, seq[byte], seq[byte])]
 
 proc script(cfg: EngineConfig): Script =
@@ -1005,6 +1015,42 @@ suite "run.transported: the caller-side handle (I90 part 4b-2b)":
     check e.diagnostics().anyIt("peer identity mismatch" in it)
     check rc.renew("r", route).code == ecNotReady
     check rc.materialize(route)[0] == ecNotReady
+    e.finish()
+
+  ltTest "[IMPL-DECISION G953] close_route while the handle connects to a provider that never answers the Hello: the materialization answers the route's cause at once, not at helloTimeout; its connection closes, and its late connect event changes nothing":
+    var cfg = transported()
+    var t = fastConfig()
+    t.helloTimeout = 60_000 * Ms * Slow
+    cfg.transport = Opt.some(t)
+    let e = fixtureEngine(cfg)
+    discard e.started(meter())
+    let (_, rc) = e.startClient()
+    let route = rc.establish("k").recordOf.route
+    # The provider's side holds the Hello: the engine's own connect wait is the one that runs.
+    check e.holdHellosForTests(true).isOk
+    var a = Aside(rc: rc, route: route)
+    var th: Thread[ptr Aside]
+    createThread(th, materializeAside, addr a)
+    check waitUntil(
+      proc(): bool =
+        e.heldHellosForTests() == 1
+    )
+    let at = getMonoTime()
+    check rc.close(route).code == ecOk
+    joinThread(th)
+    let took = getMonoTime() - at
+    checkpoint "materialize: " & $a.res.code & " " & a.res.message & " after " & $took
+    check a.res.code == ecNotReady
+    check a.res.message == "the route ended while its handle connected"
+    check took < initDuration(seconds = 5 * Slow)
+    # The provider's side reads nothing while its Hello waits for the verdict (`phAdmitting`),
+    # so the Hello stays held until the hold ends. Judged then, it is refused, the route
+    # being closed, and that fails nothing; nor does the closed connection's late failure.
+    check e.heldHellosForTests() == 1
+    check e.holdHellosForTests(false).isOk
+    sleep(50 * Slow)
+    check e.routeState == LogosNSRuntimeControlRouteStateKind.Closed
+    check not e.diagnostics().anyIt("peer identity mismatch" in it)
     e.finish()
 
   ltTest "[TRN-0278] [IMPL-DECISION G260] the handle learns its route's end: close_route NOT_READY, revocation NOT_AUTHORISED, a provider stop NOT_READY":

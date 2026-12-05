@@ -7393,6 +7393,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     future; `shell.ask`'s cancel callback cancels the operation in the engine; the call ends; `_MODULE_destroy`
     follows; and the worker's stop flag ends its job within one piece. A stop with an install's call in flight
     took 0.49 s with the API and 10.08 s without it, the second ending at the stop deadline with `cleanup-timeout`.
+    The 0.49 s holds when the module thread is free to run the cancel; a route step on it delays the cancel (G953).
     Both run in hosted direct mode (no routing rule: logosd's default for the Package Manager); local transport
     is not covered.
     **5-6a's kit has the API too** (written into plan §4.11): a synchronous call also holds one of the host's call
@@ -17350,6 +17351,66 @@ their history.
 - **Status:** logos-sdk-rust master `003081d`, merged and pushed with `3e10bba` (2026-12-04, a fast-forward of
   `e7ff6d6`).
 
+### G953 — A route's end ends a materialization still connecting, and a confined kit's route step with it
+- **Kind:** IMPL · **Specs:** none new; K42 (I90 part 4b-2b) applied sooner, not a new requirement from G338. The
+  comments document's `3b136443` already has the remark on a module's own synchronous call at its instance's
+  stop. **Plan:** core-pm-stop (`tier5-plans/core-pm-stop-fix-brief.md`), with Fable's rulings
+  (`tier5-plans/fable-checks/core-pm-stop-red.md`, `core-pm-stop-red-2.md`).
+- **Found by reading while diagnosing core CI 47473251120, and not shown to be that red's cause.** The red: a PM
+  stop that ran to its deadline, with no cancel line and answer 105. The path is real without the red: a provider
+  that never answers the Hello holds a stop for `helloTimeout`, and the default equals the stop deadline. The red
+  stays open and unexplained until a run names what held the module thread.
+- **Decision:**
+  - **K42 at the route's end:** a materialization still connecting is answered with the route's cause when the
+    route ends, not at its Hello or `helloTimeout`, and its connection closes. This holds for the engine's
+    direct consumer (`linksEnded`) and for a hosted consumer's host (`consumer.materialize`, whose wait also ends
+    at the route's end).
+    - The host reports `cfHello`, which never fails a route. Wherever the route ended meanwhile, the Runtime's
+      answer says so: "the route ended while its handle connected".
+    - A late connect event for that connection changes nothing (`linkConnected`: not connecting).
+    - A route's end that the host reads before its module thread has listed the handle is kept until the handle
+      is listed (at most 64 such ends kept).
+  - **A confined kit's synchronous route step on the module thread ends at its route's end.** A stop's first
+    commit ends the instance's routes and invalidates its Runtime Control binding. The Package Manager's steps:
+
+| Step | Its waits on the module thread | What ends each at a stop |
+|---|---|---|
+| `establishRoute` | `list_modules`, `establish_route`, and for a replay `renew_route`/`close_route` | the Runtime's answer, NOT_READY once the binding is invalidated |
+| | `materialize`: `rc_materialize`, then the connect | `rc_materialize`: the Runtime refuses an ended route; the connect: the route's end (above) |
+| `renewLink` | `renew_route`, then `materialize` | as for `establishRoute` |
+| `watch` | `subscribe`: its admission, then the Subscribe's result | the route's end fails a subscribe in progress (`routeEnded`) |
+| `retire` | none: it cancels the link's calls and releases the handle once they end | — |
+
+  - **G449's note gets its condition:** its 0.49 s stop holds when the module thread is free to run the cancel.
+    A route step on that thread delays the cancel by its own length, which the route's end now bounds instead of
+    `helloTimeout`.
+  - **The detector for the next red (always on):** at the stop deadline, one diagnostic says what still held the
+    instance. It gives the calls inside it, how many were marked cancelled, and how many cancels reached its Module
+    Host. It also gives its Runtime Control handlers, and its own route handles still connecting (a hosted one is
+    registered at admission; a direct one has its reply parked). So a red says by itself whether this path was
+    taken.
+  - **The step trace** (`host/steptrace`, opt-in: `-d:lcnStepTrace` and `LCN_TEST_STEP_TRACE`, never in a CI
+    build) is for the evidence runs. It covers:
+    - the PM's route steps and its event drain;
+    - each request a host sends, with its kind, and its answer;
+    - the waits of a call, of a subscription (its admission and its result, apart) and of a handle's release;
+    - each message the host's main thread reads;
+    - the Runtime's receiving, running and answering of each host request.
+- **(b) is held:** the long-extraction case gets no answered operation after its renewal wait. With it, the case
+  would stop only once the module thread is free, and the red could not show again while its cause is unknown.
+  (b) comes once the holder is named.
+- **Limit:** a Runtime Control call parked behind its route's re-authorization (`routeAuthorized`) waits for that
+  evaluation, at most the authority's evaluation deadline (5 s by default). A route's end does not answer it. No
+  run has shown one.
+- **Tests:**
+  - `test_pm_module`, the new G953 case. It is this row's test, not a regression test for the red: a stop while
+    the module thread waits for its renewed route's Hello, which the provider never answers
+    (`holdHellosForTests`). Before the fix it gave the red's signature, 3 of 3 on the Mac: the stop ran to its
+    deadline, no cancel line was logged, and the answer was 105. So the path **can** give the red; it is not shown
+    that it **did**.
+  - `test_hosted_routes` C-7c: a hosted consumer's stop ends its route while its handle connects.
+  - `test_transported`: `close_route` while a direct handle connects.
+
 ## 13. Implementation defaults chosen without a separate question
 
 These were set while writing the plan, are not spec matters, and can be vetoed at any time:
@@ -17871,6 +17932,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G919 | `meter_module` on phones, and the refusal list | IMPL | 12 |
 | G920 | the NDK alone for the Rust SDK's Android checks | IMPL | 12 |
 | G952 | the Rust SDK on macOS: only the module's list decides a desktop module's exports | IMPL | 12 |
+| G953 | a route's end ends a materialization still connecting, and a confined kit's route step with it | IMPL | 12 |
 
 ---
 

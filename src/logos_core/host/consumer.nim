@@ -353,10 +353,21 @@ type
     idle, count, pending: int
     threads: array[MaxWorkers, Thread[void]]
 
+  EarlyEnd = object
+    ## [DECISIONS G953] A route's end the main thread read for a handle not
+    ## yet in `links`: its `rc_materialize` was answered, and the module
+    ## thread had not listed it yet. `materialize` takes it as it lists it.
+    num: uint64
+    code, first: ErrorCode
+    next: ptr EarlyEnd
+
 var
   cl: Lock ## every link, subscription and prepared call
   cc: Cond ## with `cl`: something a waiter waits for changed
   links: ptr HLink
+  earlyEnds: ptr EarlyEnd
+    ## under `cl`, newest first: route ends for handles not listed yet
+  earlyCount: int ## under `cl`
   liveLinks: RawPtrSet
     ## under `cl`: live held `ptr HLink` handles (core hardening A/B/E)
   cloop: Loop ## the consumer's own transport loop, started on first use
@@ -472,6 +483,44 @@ proc findLocked(num: uint64): ptr HLink =
       return p
     p = p.next
   nil
+
+const MaxEarlyEnds = 64
+  ## [IMPL] An end for a handle already released stays until this many newer
+  ## ones push it out; one a materialization waits for is taken at once.
+
+proc noteEarlyLocked(num: uint64, code, first: ErrorCode) =
+  ## Under `cl`: [DECISIONS G953] the route of `num` ended before its handle
+  ## was listed.
+  let e = createShared(EarlyEnd)
+  e.num = num
+  e.code = code
+  e.first = first
+  e.next = earlyEnds
+  earlyEnds = e
+  inc earlyCount
+  if earlyCount > MaxEarlyEnds:
+    var p = earlyEnds
+    while p.next.next != nil:
+      p = p.next
+    freeShared(p.next)
+    p.next = nil
+    dec earlyCount
+
+proc takeEarlyLocked(l: ptr HLink) =
+  ## Under `cl`, as `l` is listed: a route end read before it takes effect now.
+  var p = addr earlyEnds
+  while p[] != nil:
+    let e = p[]
+    if e.num == l.num:
+      l.hasRouteCause = true
+      l.routeCause = e.code
+      l.hasFirst = true
+      l.first = e.first
+      p[] = e.next
+      freeShared(e)
+      dec earlyCount
+      return
+    p = addr e.next
 
 # Commands ---------------------------------------------------------------------------------
 
@@ -726,6 +775,8 @@ proc routeEnded*(m: LcnCarrierRouteEnded) =
     for f in m.links:
       let l = findLocked(f.link)
       if l == nil:
+        # [DECISIONS G953] Its materialization may not have listed it yet.
+        noteEarlyLocked(f.link, code, codeOf(f.first))
         continue
       l.hasRouteCause = true
       l.routeCause = code
@@ -1957,6 +2008,7 @@ proc materialize*(
     if started.isOk:
       l.next = links
       links = l
+      takeEarlyLocked(l)
       # [plan §2.8; R18] The ticket exists only transiently: wiped here and in
       # the command once it is queued.
       cmd = IoCommand(
@@ -1997,17 +2049,33 @@ proc materialize*(
       l.phase = lpClosed
   else:
     stepTrace("materialize " & id & ": link " & $l.num & " connect wait begins")
+    var ended = false
     withLock cl:
-      while not l.connected and not l.connectFailed:
+      # [DECISIONS G953; K42] The route's end ends the wait too: a provider
+      # that never answers the Hello would hold the module thread until
+      # `helloTimeout`, and with it anything queued behind this call, such as
+      # a stop's cancel.
+      while not l.connected and not l.connectFailed and not l.hasRouteCause:
         wait(cc, cl)
       if l.connected:
         l.phase = lpOpen
-      else:
+      elif l.connectFailed:
         report.cause = Opt.some(uint8(ord(l.failCause)))
         report.code = Opt.some(uint8(ord(l.failCode)))
+      else:
+        # The connection goes now. The Runtime answers the route's cause, which
+        # it set before it sent the end; `cfHello` never fails a route.
+        ended = true
+        closeLocked(l)
+        l.phase = lpClosed
+        report.cause = Opt.some(uint8(ord(cfHello)))
+        report.code = Opt.some(uint8(ord(l.routeCause)))
     stepTrace(
-      "materialize " & id & ": link " & $l.num & " connect wait ends " &
-        (if report.cause.isNone: "connected" else: "failed")
+      "materialize " & id & ": link " & $l.num & " connect wait ends " & (
+        if ended: "at the route's end"
+        elif report.cause.isNone: "connected"
+        else: "failed"
+      )
     )
   let b = request(toMessage(report), report.id)
   stepTrace("materialize " & id & ": rc_link_result answered")
