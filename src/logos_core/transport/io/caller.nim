@@ -201,6 +201,62 @@ proc connect*(io: Io, cmd: var IoCommand) =
   io.armHello(c)
   io.tryConnect(c)
 
+proc adoptCaller*(io: Io, cmd: var IoCommand) =
+  ## [Track B; B-C1; LOADER §5.4] `cmdAdoptCaller`: adopts an already-connected
+  ## local-transport socket fd brokered by the Runtime over CarrierFd, verifies
+  ## the peer identity, and sends the Hello with the one-time ticket. The
+  ## ticket in `cmd` is always zeroed; on any error before tracking `c`,
+  ## `cmd.adoptFd` is closed.
+  defer:
+    zeroMem(addr cmd.adoptTicket[0], cmd.adoptTicket.len)
+  if cmd.conn >= AcceptedConnBase or cmd.conn in io.conns:
+    if cmd.adoptFd >= 0:
+      discard fdClose(cmd.adoptFd)
+    io.emit(
+      IoEvent(
+        conn: cmd.conn,
+        kind: evLocalFailure,
+        localCode: ecInvalidParams,
+        localMsg: "the connection id is in use or reserved",
+      )
+    )
+    return
+  if io.stopping:
+    if cmd.adoptFd >= 0:
+      discard fdClose(cmd.adoptFd)
+    io.failNow(cmd.conn, ecTransport, cfShutdown, "the loop is stopping")
+    return
+  if cmd.adoptFd < 0:
+    io.failNow(cmd.conn, ecTransport, cfConnect, "invalid adopted socket fd")
+    return
+  if io.outbound >= io.config.maxOutbound:
+    discard fdClose(cmd.adoptFd)
+    io.failNow(cmd.conn, ecModule, cfCapacity, "maxOutbound connections are open")
+    return
+  let b = io.selectedBoundary(cmd.adoptSelected).valueOr:
+    discard fdClose(cmd.adoptFd)
+    io.failNow(cmd.conn, ecModule, cfContract, "selected contract: " & error)
+    return
+  let hello = helloRequest(
+    cmd.adoptModule, cmd.adoptTicket, cmd.adoptSelected.root, io.config.peerFrameLimit
+  ).valueOr:
+    discard fdClose(cmd.adoptFd)
+    io.failNow(cmd.conn, ecModule, cfHello, "the Hello cannot be encoded")
+    return
+  discard setFlags(cmd.adoptFd)
+  let c = io.newConn(cmd.conn, roCaller, cmd.adoptFd)
+  c.phase = phConnecting
+  c.expected = cmd.adoptExpected
+  c.sent = Hello(module: cmd.adoptModule, schema: cmd.adoptSelected.root)
+  c.selected = b
+  c.firstId = cmd.adoptFirstId
+  c.hello = hello
+  c.outboundCounted = true
+  inc io.outbound
+  io.track(c)
+  io.armHello(c)
+  io.established(c)
+
 proc callOutcome(o: Outcome): CallOutcome =
   if o.ok:
     CallOutcome(ok: true, result: encodeCbor(o.response))

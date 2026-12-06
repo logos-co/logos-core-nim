@@ -240,23 +240,27 @@ func record(m: LcnAppModule | LcnAppDeclaration): Result[ModuleRecord, ConfigErr
     r.artifact = ArtifactRecord(
       id: a.id, localPath: a.local_path, hash: hash, hashSuite: a.hash_suite
     )
-  of LcnAppImplementationKind.Process_hosted_dynamic:
-    # [plan §3] A Module Host realizes it (Tier 4b step 4b-3); RUN-0284 holds
-    # by the shape: there is no static variant.
-    let a = m.implementation.arm_Process_hosted_dynamic.artifact
+  of LcnAppImplementationKind.Process_hosted_dynamic,
+      LcnAppImplementationKind.Sandbox_hosted_dynamic:
+    # [plan §3; Track B] A Module Host realizes it; RUN-0284 holds by shape.
+    let (a, pl) =
+      if m.implementation.kind == LcnAppImplementationKind.Sandbox_hosted_dynamic:
+        (m.implementation.arm_Sandbox_hosted_dynamic.artifact, "sandbox")
+      else:
+        (m.implementation.arm_Process_hosted_dynamic.artifact, "process")
     ?checkPath("an artifact local_path", a.local_path)
     r.strategy = stHostedDynamic
-    r.placement = "process"
+    r.placement = pl
     var hash: array[32, byte]
     for i in 0 ..< hash.len:
       hash[i] = a.hash[i]
     r.artifact = ArtifactRecord(
       id: a.id, localPath: a.local_path, hash: hash, hashSuite: a.hash_suite
     )
-  of LcnAppImplementationKind.Process_package:
-    # [5-8 D1(a), D1(a2)] Package-backed hosted_dynamic selection: artifact,
-    # contracts, requirements, requested_permissions and configuration come
-    # exclusively from the authenticated Package Manager handoff (PM §12).
+  of LcnAppImplementationKind.Process_package, LcnAppImplementationKind.Sandbox_package:
+    # [5-8 D1(a), D1(a2); Track B] Package-backed hosted_dynamic selection:
+    # artifact, contracts, requirements, requested_permissions and configuration
+    # come exclusively from the authenticated Package Manager handoff (PM §12).
     if m.primary_contract.isSome or m.implements.isSome or m.extends.isSome or
         m.requires.isSome or m.requested_permissions.isSome or m.configuration.isSome:
       return err(
@@ -265,12 +269,16 @@ func record(m: LcnAppModule | LcnAppDeclaration): Result[ModuleRecord, ConfigErr
             "requires, requested_permissions or configuration"
         )
       )
-    let p = m.implementation.arm_Process_package.package
+    let (p, pl) =
+      if m.implementation.kind == LcnAppImplementationKind.Sandbox_package:
+        (m.implementation.arm_Sandbox_package.package, "sandbox")
+      else:
+        (m.implementation.arm_Process_package.package, "process")
     let pin = PackagePin(package: p.package, version: p.version)
     checkPackagePin(pin).isOkOr:
       return err(configError(error))
     r.strategy = stHostedDynamic
-    r.placement = "process"
+    r.placement = pl
     r.pendingPackage = Opt.some(pin)
     checkRecord(r).isOkOr:
       return err(configError(error))
@@ -508,10 +516,10 @@ func checkPackageManagerMark(
     return err(configError("package_manager names no instance in modules"))
   if r.module != PackageManagerModule:
     return err(configError("package_manager's module is not " & PackageManagerModule))
-  if r.strategy != stHostedDynamic or r.placement != "process":
+  if r.strategy != stHostedDynamic or r.placement notin ["process", "sandbox"]:
     return err(
       configError(
-        "package_manager must be a hosted_dynamic instance with placement process"
+        "package_manager must be a hosted_dynamic instance with placement process or sandbox"
       )
     )
   if id == c.orchestration:
@@ -583,7 +591,11 @@ proc checkPermissions(
   ## through the precheck (G284).
   if p.isNone:
     return ok()
-  let source = builtinProfile(p.get.profile).valueOr:
+  let profileName =
+    case p.get.profile.kind
+    of LcnAppPermissionsProfileChoiceKind.Case0: ProfileV1
+    of LcnAppPermissionsProfileChoiceKind.Case1: ProfileV2
+  let source = builtinProfile(profileName).valueOr:
     return err(configError("permissions.profile names no profile this library ships"))
   profile = build(source)
   checkProfile(profile).isOkOr:
@@ -630,11 +642,13 @@ proc checkPermissions(
     seen.incl((e.module, instance))
     if e.module == LoaderModuleName or instance == LoaderInstanceId:
       return err(configError(what & " names the reserved Module Loader"))
+    var instPlacement = ""
     if instance.len > 0:
       var found = false
       for m in c.modules:
         if m.instance == instance:
           found = true
+          instPlacement = m.record.placement
           if m.record.module != e.module:
             return err(configError(what & " names an instance of another module"))
       if not found:
@@ -654,7 +668,12 @@ proc checkPermissions(
         )
       )
     for s in xs:
-      if not profile.activeIn(s.permission):
+      let okActive =
+        if instance.len > 0:
+          profile.activeInFor(s.permission, instPlacement)
+        else:
+          profile.activeIn(s.permission)
+      if not okActive:
         return
           err(configError(what & " names " & s.permission & ", which is not enforced"))
     c.initialSettings.add(
@@ -663,11 +682,14 @@ proc checkPermissions(
   ok()
 
 func provisioned(c: HostConfig, profile: PermissionProfile, instance: string): bool =
-  ## [Rev R3] The instance's initial settings hold the profile's minimum.
+  ## [Rev R3; Q2] The instance's initial settings hold the profile's minimum
+  ## for its placement.
   var module = ""
+  var placement = ""
   for m in c.modules:
     if m.instance == instance:
       module = m.record.module
+      placement = m.record.placement
   var settings = Opt.none(seq[PermissionSetting])
   for e in c.initialSettings:
     if e.module == module and e.instance == instance:
@@ -676,7 +698,7 @@ func provisioned(c: HostConfig, profile: PermissionProfile, instance: string): b
     for e in c.initialSettings:
       if e.module == module and e.instance.len == 0:
         settings = Opt.some(e.permissions)
-  profile.missing(settings.get(newSeq[PermissionSetting]())).len == 0
+  profile.missingFor(settings.get(newSeq[PermissionSetting]()), placement).len == 0
 
 proc checkCallAudit(c: var HostConfig, a: LcnAppCallAudit): Result[void, ConfigError] =
   ## [I85; plan §3.2] `call_audit` (CA §9, §9.1).

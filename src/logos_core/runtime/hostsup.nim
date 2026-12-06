@@ -60,6 +60,7 @@ import logos_sdk_common/base/utf8clip
 import logos_sdk_common/iface/[accept, surface]
 from ../coredumps import AllowCoreDumpsFlag
 from ../directstatic import DirectStaticOnly
+import ../sandbox
 import ../transport/io/api except decodeMessage
 import ../transport/io/sock
 import ./[carrier, callside, events, hostio, hostlock, subend]
@@ -187,6 +188,7 @@ const
   TickMs = 50 ## [IMPL; R2] the supervision tick
   MaxProxyWorkers = 64 ## [IMPL] Runtime Control requests in progress at once, per engine
   ProgramName = "logos-module-host"
+  SandboxFlag* = "--sandbox" ## [Track B; B-C2] enables pre-dlopen OS sandbox lockdown
   MaxTransportWords = 64 ## [IMPL] room for `transportWords`
   WinTerminatedExitCode = 0xC000013A'u32
     ## Windows NTSTATUS exit code passed to TerminateJobObject so abnormal kills
@@ -243,6 +245,19 @@ type
     released: bool
     next: ptr ProxyRemoteObj
 
+  RemoteBrokerPath = object
+    ## [Track B; B-C1] Pending remote-leg local socket path for a sandboxed
+    ## host's `connect_route` (consumed once).
+    link: uint64
+    path: cstring
+    next: ptr RemoteBrokerPath
+
+  WinAcGrant = object
+    ## [Track B; B-C7] One filesystem path whose DACL received a per-instance
+    ## AppContainer ACE; revoked when the sandboxed host's Job Object empties.
+    path: cstring
+    next: ptr WinAcGrant
+
   HostObj = object
     sup: HostSupervisor
     refs: Atomic[int]
@@ -255,6 +270,9 @@ type
       winProc: WinSpawnedProcess
       winJob: WinJob
       winExitCode: uint32
+      winAcProfile: cstring
+      winAcSid: cstring
+      winAcGrants: ptr WinAcGrant
     spawned, reaped, groupKilled, confirmed, listed: bool
     waitStatus: cint
     terminating: bool
@@ -295,6 +313,13 @@ type
     system: bool
       ## [G490] the instance the host configuration's `package_manager` marks;
       ## set before the spawn, read by the Loader's thread for `init`
+    sandboxed: bool ## [Track B; G280] private sandbox handoff for `placement: "sandbox"`
+    sandboxBytes: ptr UncheckedArray[byte]
+      ## encoded `LcnCarrierSandbox` template (shared memory, freed in `freeHost`)
+    sandboxLen: int
+    sandboxArtifactPath: cstring ## staged artifact path (set before spawn)
+    sandboxStateDir: cstring ## assigned state_dir (set before spawn, may be nil)
+    remoteBrokerPaths: ptr RemoteBrokerPath ## under `lock`, consumed once
     dispatches: ptr DispatchObj ## under `lock`
     outQ: Channel[seq[byte]] ## lane-2 frames for the sender; empty: stop
     sender: Thread[Host]
@@ -606,6 +631,42 @@ when defined(posix) or defined(windows):
         h.abandon(addr p.call)
       freeShared(p)
 
+  when defined(windows):
+    proc addWinAcGrant(h: Host, path: string) =
+      let node = createShared(WinAcGrant)
+      node.path = sharedCString(path)
+      withLock h.lock:
+        node.next = h.winAcGrants
+        h.winAcGrants = node
+
+    proc cleanupWinSandbox(h: Host) =
+      ## [Track B; B-C7] Revokes all per-instance AppContainer ACEs and deletes
+      ## the ephemeral AppContainer profile once the Job Object is empty.
+      var sidStr = ""
+      var profStr = ""
+      var grants: ptr WinAcGrant
+      withLock h.lock:
+        if h.winAcSid != nil:
+          sidStr = $h.winAcSid
+          deallocShared(h.winAcSid)
+          h.winAcSid = nil
+        if h.winAcProfile != nil:
+          profStr = $h.winAcProfile
+          deallocShared(h.winAcProfile)
+          h.winAcProfile = nil
+        grants = h.winAcGrants
+        h.winAcGrants = nil
+      while grants != nil:
+        let n = grants.next
+        if grants.path != nil:
+          if sidStr.len > 0:
+            revokeAppContainerPath(sidStr, $grants.path)
+          deallocShared(grants.path)
+        freeShared(grants)
+        grants = n
+      if profStr.len > 0:
+        deleteAppContainer(profStr)
+
   proc freeHost(h: Host) =
     # [G711] First what may still call back with `subs` and `asyncs`.
     h.releaseRemoteAsyncs()
@@ -634,6 +695,19 @@ when defined(posix) or defined(windows):
       deallocShared(h.systemPath)
     if h.runtimeId != nil:
       deallocShared(h.runtimeId)
+    if h.sandboxBytes != nil:
+      deallocShared(h.sandboxBytes)
+    if h.sandboxArtifactPath != nil:
+      deallocShared(h.sandboxArtifactPath)
+    if h.sandboxStateDir != nil:
+      deallocShared(h.sandboxStateDir)
+    var rb = h.remoteBrokerPaths
+    while rb != nil:
+      let n = rb.next
+      if rb.path != nil:
+        deallocShared(rb.path)
+      freeShared(rb)
+      rb = n
     var d = h.dispatches
     while d != nil:
       let n = d.next
@@ -647,6 +721,7 @@ when defined(posix) or defined(windows):
     when defined(windows):
       closeProcess(h.winProc)
       closeJob(h.winJob)
+      cleanupWinSandbox(h)
     if h.daemonFd >= 0:
       discard fdClose(h.daemonFd)
     if h.hostFd >= 0:
@@ -725,6 +800,101 @@ when defined(posix) or defined(windows):
     ## [G490] Before the realization: the host loads the marked Package Manager,
     ## so `init` carries `system` and the host accepts its reserved name.
     h.system = true
+
+  proc setSandbox*(h: Host, pol: SandboxPolicy): Result[void, string] =
+    ## [Track B; G280 option (a)] Attaches the compiled OS sandbox policy as a
+    ## private handoff onto `h` before realization. Never appears in public
+    ## Loader descriptors or records.
+    var msg = LcnCarrierSandbox(
+      id: 0'u64,
+      artifact_path: "/",
+      net_outbound_tcp: pol.netOutbound.tcp,
+      net_outbound_udp: pol.netOutbound.udp,
+      net_outbound_scope: uint8(ord(pol.netOutbound.scope)),
+      net_listen_tcp: pol.netListen.tcp,
+      net_listen_udp: pol.netListen.udp,
+      net_listen_scope: uint8(ord(pol.netListen.scope)),
+      process_spawn: pol.processSpawn,
+      max_processes: pol.maxProcesses,
+      max_memory_bytes: pol.maxMemoryBytes,
+      max_open_files: pol.maxOpenFiles,
+      max_file_size_bytes: pol.maxFileSizeBytes,
+      max_cpu_seconds: pol.maxCpuSeconds,
+    )
+    if pol.fsRead.len > 0:
+      msg.fs_read = Opt.some(pol.fsRead)
+    if pol.fsWrite.len > 0:
+      msg.fs_write = Opt.some(pol.fsWrite)
+    if pol.netOutbound.tcpPorts.len > 0:
+      msg.net_outbound_tcp_ports = Opt.some(pol.netOutbound.tcpPorts)
+    if pol.netListen.tcpPorts.len > 0:
+      msg.net_listen_tcp_ports = Opt.some(pol.netListen.tcpPorts)
+    let encoded = ?encode(msg)
+    if h.sandboxBytes != nil:
+      deallocShared(h.sandboxBytes)
+      h.sandboxBytes = nil
+      h.sandboxLen = 0
+    if encoded.len > 0:
+      h.sandboxBytes = cast[ptr UncheckedArray[byte]](allocShared(encoded.len))
+      copyMem(h.sandboxBytes, unsafeAddr encoded[0], encoded.len)
+      h.sandboxLen = encoded.len
+    h.sandboxed = true
+    ok()
+
+  func isSandboxed*(h: Host): bool =
+    h != nil and h.sandboxed
+
+  proc setSandboxPaths*(h: Host, artifactPath, stateDir: string) =
+    if h == nil:
+      return
+    withLock h.lock:
+      if h.sandboxArtifactPath != nil:
+        deallocShared(h.sandboxArtifactPath)
+      h.sandboxArtifactPath = sharedCString(artifactPath)
+      if h.sandboxStateDir != nil:
+        deallocShared(h.sandboxStateDir)
+        h.sandboxStateDir = nil
+      if stateDir.len > 0:
+        h.sandboxStateDir = sharedCString(stateDir)
+
+  proc sandboxMessage*(
+      h: Host, artifactPath: string, stateDir: Opt[string]
+  ): Result[LcnCarrierSandbox, string] =
+    ## Builds the `lcn.carrier_sandbox` frame to send before `init`.
+    if h == nil or not h.sandboxed or h.sandboxBytes == nil or h.sandboxLen == 0:
+      return err("no sandbox policy attached to host")
+    var bytes = newSeq[byte](h.sandboxLen)
+    copyMem(addr bytes[0], h.sandboxBytes, h.sandboxLen)
+    var msg = ?LcnCarrierSandbox.decode(bytes)
+    msg.id = h.nextRequest()
+    msg.artifact_path = artifactPath
+    msg.state_dir = stateDir
+    ok(msg)
+
+  proc putRemoteBrokerPath(h: Host, link: uint64, path: string) =
+    let node = createShared(RemoteBrokerPath)
+    node.link = link
+    node.path = sharedCString(path)
+    withLock h.lock:
+      node.next = h.remoteBrokerPaths
+      h.remoteBrokerPaths = node
+
+  proc takeRemoteBrokerPath(h: Host, link: uint64): Opt[string] =
+    var found: ptr RemoteBrokerPath
+    withLock h.lock:
+      var p = addr h.remoteBrokerPaths
+      while p[] != nil:
+        if p[].link == link:
+          found = p[]
+          p[] = found.next
+          break
+        p = addr p[].next
+    if found == nil:
+      return Opt.none(string)
+    let res = $found.path
+    deallocShared(found.path)
+    freeShared(found)
+    Opt.some(res)
 
   proc setSystemEndpoint*(h: Host, listener: cint, path: string): Result[void, string] =
     ## [G492; TRN-0330, TRN-0333] Before the spawn, after `setSystem` and
@@ -868,6 +1038,17 @@ when defined(posix) or defined(windows):
         if f.isOk:
           trace(f.get)
     h.writer.send(m, alive, h)
+
+  when defined(posix):
+    proc sendMsgWithFd*(
+        h: Host, m: LcnCarrierMessage, passFd: cint
+    ): Result[void, string] =
+      if not alive(h):
+        return err("the Module Host has ended")
+      let f = ?frameOf(m)
+      when defined(lcnTestHooks):
+        trace(f)
+      h.writer.sendFrameWithFd(f, passFd, alive, h)
 
   # Test hooks ------------------------------------------------------------------------------
 
@@ -1063,6 +1244,55 @@ when defined(posix) or defined(windows):
         handles,
         job = job,
         useStdHandles = true,
+        extraFlags = childConsoleFlags(),
+      )
+
+    proc winSpawnSandboxHostProc(
+        program: string,
+        env: openArray[string],
+        carrier: cint,
+        listener: cint,
+        lock: HostLock,
+        system: cint,
+        job: WinJob,
+        acSid: string,
+        allowNetOutbound, allowNetListen, allowSpawn: bool,
+    ): Result[WinSpawnedProcess, string] =
+      if not unixStreamSupported():
+        return err("unix-stream is not supported on this Windows build (§8.2.1)")
+      let rh = ?duplicateRuntimeHandle(inherit = true)
+      defer:
+        discard winCloseHandle(uint(rh))
+      var argv: seq[string] = @[
+        program,
+        ParentFlag & $getCurrentProcessId(),
+        "--parent-handle=" & $rh,
+        SandboxFlag,
+      ]
+      var handles: seq[uint64] = @[rh]
+      if carrier >= 0:
+        argv.add("--carrier=" & $uint64(carrier))
+        handles.add(uint64(carrier))
+      if listener >= 0:
+        argv.add("--listener=" & $uint64(listener))
+        handles.add(uint64(listener))
+      if lock.isValid:
+        argv.add("--lock=" & $uint64(lock))
+        handles.add(uint64(lock))
+      if system >= 0:
+        argv.add("--system=" & $uint64(system))
+        handles.add(uint64(system))
+      let cmdline = quoteShellCommand(argv)
+      spawnSandboxProcessEx(
+        program,
+        cmdline,
+        env,
+        handles,
+        job = job,
+        acSid = acSid,
+        allowNetOutbound = allowNetOutbound,
+        allowNetListen = allowNetListen,
+        allowSpawn = allowSpawn,
         extraFlags = childConsoleFlags(),
       )
 
@@ -1814,6 +2044,8 @@ when defined(posix) or defined(windows):
       "rc_link_closed " & $m.arm_lcn_Carrier_rc_link_closed.id
     of K.lcn_Carrier_rc_link_released:
       "rc_link_released " & $m.arm_lcn_Carrier_rc_link_released.id
+    of K.lcn_Carrier_connect_route:
+      "connect_route " & $m.arm_lcn_Carrier_connect_route.id
     else:
       $m.kind
 
@@ -2122,6 +2354,8 @@ when defined(posix) or defined(windows):
             )
           else:
             let rm = rem.get.get
+            if h.sandboxed:
+              h.putRemoteBrokerPath(rm.conn, rm.path)
             h.reply(
               LcnCarrierRcReply(
                 id: c.id,
@@ -2160,6 +2394,156 @@ when defined(posix) or defined(windows):
       q.failCause = c.cause.get(0)
       q.code = errorCodeOf(c.code.get(0)).get(ecTransport)
       h.reply(h.hostedReply(c.id, q))
+    of K.lcn_Carrier_connect_route:
+      # [Track B; B-C1; LOADER §5.4] Sandboxed consumer host asks Runtime to
+      # connect to the authorized provider endpoint for `c.link` and transfer
+      # the connected socket fd over SCM_RIGHTS (POSIX) or WSADuplicateSocketW
+      # (Windows). Only authorized active links belonging to this consumer
+      # attempt are connected.
+      let c = m.arm_lcn_Carrier_connect_route
+      var targetPath = ""
+      let remotePath = h.takeRemoteBrokerPath(c.link)
+      if remotePath.isSome:
+        targetPath = remotePath.get
+      else:
+        let svc = cast[ptr AttemptServices](h.rc.state)
+        var q = h.hostedRequest(rqHostedConnectPath)
+        q.conn = c.link
+        let rep = svc.engine.call(q)
+        if rep.error.isSome:
+          discard h.sendMsg(
+            toMessage(
+              LcnCarrierConnectRouteReply(
+                id: c.id,
+                failure: Opt.some(
+                  LcnCarrierFailure(
+                    code: uint8(ord(rep.error.get.code)),
+                    message: Opt.some(clip(rep.error.get.message)),
+                  )
+                ),
+              )
+            )
+          )
+          return
+        targetPath = rep.legPath
+      if targetPath.len == 0:
+        discard h.sendMsg(
+          toMessage(
+            LcnCarrierConnectRouteReply(
+              id: c.id,
+              failure: Opt.some(
+                LcnCarrierFailure(
+                  code: uint8(ord(ecNotAuthorised)),
+                  message: Opt.some("no authorized endpoint for route link"),
+                )
+              ),
+            )
+          )
+        )
+        return
+      let fd = unixSocket()
+      if fd < 0:
+        discard h.sendMsg(
+          toMessage(
+            LcnCarrierConnectRouteReply(
+              id: c.id,
+              failure: Opt.some(
+                LcnCarrierFailure(
+                  code: uint8(ord(ecTransport)),
+                  message: Opt.some("broker socket failed"),
+                )
+              ),
+            )
+          )
+        )
+        return
+      var connected = false
+      var connErr = "broker connect failed"
+      var tries = 0
+      while tries < 50:
+        let r = sockConnect(fd, cstring(targetPath))
+        if r == 0:
+          connected = true
+          break
+        when defined(posix):
+          if -r == sock.EINPROGRESS:
+            var p = TPollfd(fd: fd, events: POLLOUT)
+            let pr = posix.poll(addr p, 1, 5000)
+            if pr > 0:
+              let er = connectResult(fd)
+              if er == 0:
+                connected = true
+              else:
+                connErr = "broker connect failed: " & errText(er)
+            else:
+              connErr = "broker connect timed out"
+            break
+        elif defined(windows):
+          if -r == sock.EINPROGRESS or wouldBlock(r):
+            var f = fd
+            var ready: uint8
+            let pr = winPollSockets(0, addr f, 1, 1, 5000, addr ready, nil)
+            if pr > 0 and ready != 0:
+              let er = connectResult(fd)
+              if er == 0:
+                connected = true
+              else:
+                connErr = "broker connect failed: " & errText(er)
+              break
+        if wouldBlock(r):
+          inc tries
+          sleep(10)
+          continue
+        connErr = "broker connect failed: " & errText(r)
+        break
+      if not connected:
+        discard fdClose(fd)
+        discard h.sendMsg(
+          toMessage(
+            LcnCarrierConnectRouteReply(
+              id: c.id,
+              failure: Opt.some(
+                LcnCarrierFailure(
+                  code: uint8(ord(ecTransport)), message: Opt.some(clip(connErr))
+                )
+              ),
+            )
+          )
+        )
+        return
+      when defined(posix):
+        let sent = h.sendMsgWithFd(
+          toMessage(LcnCarrierConnectRouteReply(id: c.id, passed_fd: Opt.some(true))),
+          fd,
+        )
+        discard fdClose(fd)
+        if sent.isErr:
+          discard
+      elif defined(windows):
+        var ph: uint64
+        withLock h.lock:
+          ph = h.winProc.procHandle
+        let dup = duplicateListenerForHost(fd, ph)
+        discard fdClose(fd)
+        if dup.isErr:
+          discard h.sendMsg(
+            toMessage(
+              LcnCarrierConnectRouteReply(
+                id: c.id,
+                failure: Opt.some(
+                  LcnCarrierFailure(
+                    code: uint8(ord(ecTransport)), message: Opt.some(clip(dup.error))
+                  )
+                ),
+              )
+            )
+          )
+        else:
+          discard h.sendMsg(
+            toMessage(
+              LcnCarrierConnectRouteReply(id: c.id, proto_info: Opt.some(dup.get))
+            )
+          )
     of K.lcn_Carrier_rc_link_admit:
       let c = m.arm_lcn_Carrier_rc_link_admit
       var q = h.hostedRequest(rqHostedAdmit)
@@ -2326,6 +2710,14 @@ when defined(posix) or defined(windows):
       h.carrierLost("the carrier to the Module Host failed: a frame does not decode")
       return false
     case m.kind
+    of K.lcn_Carrier_sandbox_ack:
+      if m.arm_lcn_Carrier_sandbox_ack.error.isSome:
+        withLock h.lock:
+          h.orderly = true
+      try:
+        h.lane0.send(f)
+      except Exception:
+        discard
     of K.lcn_Carrier_initialized, K.lcn_Carrier_applied:
       try:
         h.lane0.send(f)
@@ -2350,8 +2742,9 @@ when defined(posix) or defined(windows):
         K.lcn_Carrier_rc_connect_remote, K.lcn_Carrier_rc_release_remote,
         K.lcn_Carrier_rc_publish, K.lcn_Carrier_rc_deliver, K.lcn_Carrier_rc_prepare,
         K.lcn_Carrier_rc_async_release, K.lcn_Carrier_rc_materialize,
-        K.lcn_Carrier_rc_link_result, K.lcn_Carrier_rc_link_admit,
-        K.lcn_Carrier_rc_link_closed, K.lcn_Carrier_rc_link_released:
+        K.lcn_Carrier_connect_route, K.lcn_Carrier_rc_link_result,
+        K.lcn_Carrier_rc_link_admit, K.lcn_Carrier_rc_link_closed,
+        K.lcn_Carrier_rc_link_released:
       s.enqueue(h, move m)
     of K.lcn_Carrier_rc_unsubscribe:
       let u = m.arm_lcn_Carrier_rc_unsubscribe
@@ -2475,6 +2868,8 @@ when defined(posix) or defined(windows):
     when defined(posix):
       discard posix.shutdown(SocketHandle(h.daemonFd), SHUT_RDWR)
     elif defined(windows):
+      if h.sandboxed:
+        cleanupWinSandbox(h)
       discard shutdownBoth(h.daemonFd)
     try:
       h.lane0.send(@[])
@@ -2570,9 +2965,14 @@ when defined(posix) or defined(windows):
             cint(-ECANCELED)
           else:
             let parent = ParentFlag & $getpid() # [G264, amended 2026-11-21]
-            var argv = [cstring(ProgramName), cstring(parent), nil, nil]
+            var argv = [cstring(ProgramName), cstring(parent), nil, nil, nil]
+            var ai = 2
             if s.allowCoreDumps:
-              argv[2] = cstring(AllowCoreDumpsFlag) # [G795] absent when off
+              argv[ai] = cstring(AllowCoreDumpsFlag) # [G795] absent when off
+              inc ai
+            if p.h.sandboxed:
+              argv[ai] = cstring(SandboxFlag) # [Track B; B-C2]
+              inc ai
             lcnHostSpawn(
               s.program,
               cast[cstringArray](addr argv[0]),
@@ -2610,6 +3010,122 @@ when defined(posix) or defined(windows):
         if s.closing.load:
           r = -1
           errMsg = "the Runtime is closing"
+        elif p.h.sandboxed:
+          var msgOpt = Opt.none(LcnCarrierSandbox)
+          if p.h.sandboxBytes != nil and p.h.sandboxLen > 0:
+            var bytes = newSeq[byte](p.h.sandboxLen)
+            copyMem(addr bytes[0], p.h.sandboxBytes, p.h.sandboxLen)
+            let dec = LcnCarrierSandbox.decode(bytes)
+            if dec.isOk:
+              msgOpt = Opt.some(dec.get)
+            else:
+              errMsg = dec.error
+          else:
+            errMsg = "no sandbox policy attached to host"
+          if msgOpt.isNone:
+            r = -1
+          else:
+            let msg = msgOpt.get
+            let profName = "lcn.sandbox." & $getCurrentProcessId() & "." & $p.h.index
+            let sidRes = createAppContainer(profName)
+            if sidRes.isErr:
+              r = -1
+              errMsg = sidRes.error
+            else:
+              let acSid = sidRes.get
+              withLock p.h.lock:
+                p.h.winAcProfile = sharedCString(profName)
+                p.h.winAcSid = sharedCString(acSid)
+              var jobRes = createSandboxJob(
+                msg.max_processes, msg.max_memory_bytes, msg.max_cpu_seconds,
+                msg.process_spawn,
+              )
+              if jobRes.isErr:
+                cleanupWinSandbox(p.h)
+                r = -1
+                errMsg = jobRes.error
+              else:
+                var job = jobRes.get
+                var aclErr = ""
+                proc grant(path: string, mode: cint): bool =
+                  if path.len == 0:
+                    return true
+                  let gr = grantAppContainerPath(acSid, path, mode)
+                  if gr.isErr:
+                    aclErr = gr.error
+                    return false
+                  addWinAcGrant(p.h, path)
+                  true
+
+                var artPath, statePath: string
+                withLock p.h.lock:
+                  if p.h.sandboxArtifactPath != nil:
+                    artPath = $p.h.sandboxArtifactPath
+                  if p.h.sandboxStateDir != nil:
+                    statePath = $p.h.sandboxStateDir
+                var okAcl =
+                  grant($s.program, 0'i32) and grant(parentDir($s.program), 0'i32) and
+                  grant(artPath, 0'i32) and grant(parentDir(artPath), 0'i32)
+                if okAcl and statePath.len > 0:
+                  okAcl = grant(statePath, 2'i32)
+                if okAcl and msg.fs_read.isSome:
+                  for rp in msg.fs_read.get:
+                    if not grant(rp, 1'i32):
+                      okAcl = false
+                      break
+                if okAcl and msg.fs_write.isSome:
+                  for wp in msg.fs_write.get:
+                    if not grant(wp, 2'i32):
+                      okAcl = false
+                      break
+                if not okAcl:
+                  closeJob(job)
+                  cleanupWinSandbox(p.h)
+                  r = -1
+                  errMsg = aclErr
+                else:
+                  var envSeq: seq[string]
+                  var ei = 0
+                  while s.env[ei] != nil:
+                    envSeq.add($s.env[ei])
+                    inc ei
+                  let spawned = winSpawnSandboxHostProc(
+                    $s.program,
+                    envSeq,
+                    p.h.hostFd,
+                    p.listener,
+                    p.lock,
+                    p.system,
+                    job,
+                    acSid,
+                    allowNetOutbound = msg.net_outbound_tcp or msg.net_outbound_udp,
+                    allowNetListen = msg.net_listen_tcp or msg.net_listen_udp,
+                    allowSpawn = msg.process_spawn,
+                  )
+                  if spawned.isErr:
+                    closeJob(job)
+                    cleanupWinSandbox(p.h)
+                    r = -1
+                    errMsg = spawned.error
+                  else:
+                    let wp = spawned.get
+                    let h = p.h
+                    retain(h) # the supervision list's
+                    var late = false
+                    withLock h.lock:
+                      h.winProc = wp
+                      h.winJob = job
+                      h.pid = cint(wp.pid)
+                      h.spawned = true
+                      late = h.terminating
+                    if late:
+                      discard terminateJob(job, WinTerminatedExitCode)
+                    withLock s.lock:
+                      h.listed = true
+                      h.next = s.hosts
+                      s.hosts = h
+                    if s.closing.load:
+                      h.terminate("the Runtime is closing")
         else:
           var jobRes = createKillOnCloseJob()
           if jobRes.isErr:
@@ -2943,6 +3459,20 @@ else:
 
   proc setSystem*(h: Host) =
     discard
+
+  proc setSandbox*(h: Host, pol: SandboxPolicy): Result[void, string] =
+    err(Unsupported)
+
+  func isSandboxed*(h: Host): bool =
+    false
+
+  proc setSandboxPaths*(h: Host, artifactPath, stateDir: string) =
+    discard
+
+  proc sandboxMessage*(
+      h: Host, artifactPath: string, stateDir: Opt[string]
+  ): Result[LcnCarrierSandbox, string] =
+    err(Unsupported)
 
   proc setSystemEndpoint*(h: Host, listener: cint, path: string): Result[void, string] =
     err(Unsupported)

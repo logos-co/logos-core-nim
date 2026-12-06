@@ -150,8 +150,9 @@ from ./tport import
   newTransportPorts, freeTransportPorts, ensureStarted, closeTransport, releaseOwner,
   closing, submit, submitOwner, newConnId, started, setHosted, expectedPeer
 from ../permissions import
-  PermissionProfile, build, selected, checkProfile, checkSettings, checkOrder,
-  checkDefined, activeIn, missing
+  PermissionProfile, PermissionSetting, build, selected, checkProfile, checkSettings,
+  checkOrder, checkDefined, activeIn, activeInFor, missing, missingFor
+import ../sandbox
 import
   ./[
     asynccall, authbinding, authscopes, bell, bindings, callside, dcache, events,
@@ -2593,7 +2594,7 @@ proc settleSettings(st: State, x: Inst) =
   ## instance sets its `failure` to `permission-enforcement-failed` (R7).
   if not st.profiled or x.settings.application != saPending:
     return
-  let to = x.settings.settled(st.remainsOf(x), st.profile).valueOr:
+  let to = x.settings.settled(st.remainsOf(x), st.profile, x.record.placement).valueOr:
     return
   var next = x.settings
   next.application = to
@@ -2640,14 +2641,22 @@ proc settingsRefusal(st: State, x: Inst): Opt[EngineError] =
     kind = fkPermissionEnforcementFailed
     st.diagnose("the permission settings of " & x.id & " failed: its start is refused")
   of saApplied:
-    let lacking = st.profile.missing(x.settings.permissions)
-    if lacking.len == 0:
-      return Opt.none(EngineError)
-    kind = fkAuthorityDenied
-    st.diagnose(
-      "the permission settings of " & x.id & " lack " & lacking.join(", ") &
-        ": its start is refused"
-    )
+    if st.profile.inactive(x.settings.permissions, x.record.placement):
+      kind = fkPermissionEnforcementFailed
+      st.diagnose(
+        "the permission settings of " & x.id & " are not enforceable for placement " &
+          (if x.record.placement.len > 0: x.record.placement else: "direct") &
+          ": its start is refused"
+      )
+    else:
+      let lacking = st.profile.missingFor(x.settings.permissions, x.record.placement)
+      if lacking.len == 0:
+        return Opt.none(EngineError)
+      kind = fkAuthorityDenied
+      st.diagnose(
+        "the permission settings of " & x.id & " lack " & lacking.join(", ") &
+          ": its start is refused"
+      )
   if x.failure.isNone or x.failure.get.kind != kind:
     x.failure = Opt.some(Failure(kind: kind))
     st.commit(x)
@@ -5126,7 +5135,8 @@ proc decideExec(st: State, x: Inst, pe: PendingExec) =
     target: x.id,
     instance: x.id,
     module: x.record.module,
-    hosted: x.hosted, # [plan §2.11] `local-transport` with `process`
+    hosted: x.hosted, # [plan §2.11; Track B] `local-transport` with exact placement
+    placement: x.record.placement,
     permissions:
       if st.profiled:
         x.settings.permissions
@@ -5202,6 +5212,7 @@ proc lookup(st: State, q: Request, operation: string): Result[Inst, EngineError]
         instance: x.id,
         module: x.record.module,
         hosted: x.hosted,
+        placement: x.record.placement,
       )
       if x.packageSelection.isSome:
         let sel = x.packageSelection.get
@@ -5328,6 +5339,8 @@ proc realizeThroughLoader(st: State, a: Attempt) =
     fail("the realize request cannot be encoded")
   let s = a.request.services
   var host: pointer = nil
+  var sandboxDigest: array[64, char]
+  var sandboxDigestLen = 0
   if x.record.strategy == stHostedDynamic and st.shared.hosts != nil:
     # [plan §2.6 step 3; G265] The carrier of the attempt's Module Host, whose
     # every lane-1 request is the attempt's own binding's. The attempt's
@@ -5357,6 +5370,29 @@ proc realizeThroughLoader(st: State, a: Attempt) =
     a.services.adoptHost(h)
     h.forwardSubscriptionEnds()
     host = h
+    if x.record.placement == "sandbox" and sandboxSupported():
+      # [Track B; G280 option (a); B-C3, B-C5] Compile OS sandbox policy from
+      # the installed permission snapshot and attach as a private handoff onto
+      # `h`; never in public Loader descriptors. When `not sandboxSupported()`,
+      # the Loader refuses the unadvertised placement with `unsupported-strategy`.
+      let installed =
+        if x.installed.isSome:
+          x.installed.get
+        else:
+          newSeq[PermissionSetting]()
+      var excluded = @[st.cfg.workDir, st.cfg.endpointDir]
+      if st.cfg.storeDir.isSome:
+        excluded.add(st.cfg.storeDir.get)
+      let pol = compileSandboxPolicy(installed, excluded).valueOr:
+        st.diagnose("the sandbox policy of " & x.id & " cannot be enforced: " & error)
+        fail("the OS sandbox policy cannot be enforced")
+      h.setSandbox(pol).isOkOr:
+        st.diagnose("the sandbox handoff of " & x.id & " cannot be set: " & error)
+        fail("the OS sandbox handoff cannot be set")
+      let sd = sandboxSnapshotDigest(installed)
+      sandboxDigestLen = min(sd.len, sandboxDigest.len)
+      for i in 0 ..< sandboxDigestLen:
+        sandboxDigest[i] = sd[i]
     if st.cfg.packageManager == Opt.some(x.id):
       # [G490] The marked Package Manager's host accepts its reserved name.
       h.setSystem()
@@ -5411,6 +5447,8 @@ proc realizeThroughLoader(st: State, a: Attempt) =
       host: host,
       protectedInput: protectedBytes,
       protectedInputLen: protectedLen,
+      sandboxDigest: sandboxDigest,
+      sandboxDigestLen: sandboxDigestLen,
     ),
   ).isOkOr:
     st.diagnose("the private handoff of " & x.id & " cannot be placed: " & error)
@@ -9032,7 +9070,7 @@ proc profiledSettings(st: State, q: Request, x: Inst) =
   if y.settings.repeats(xs):
     st.settingsAnswer(q, y, update)
     return
-  let next = y.settings.replaced(xs, st.remainsOf(y), st.profile)
+  let next = y.settings.replaced(xs, st.remainsOf(y), st.profile, y.record.placement)
   let failed = st.persistSettings(y, next)
   if failed.isSome:
     q.reply.answerError(failed.get.code, failed.get.message)
@@ -11199,6 +11237,7 @@ proc hostedMaterialize(st: State, q: Request, r: Route) =
     state: lkConnecting,
     hosted: true,
     host: h,
+    targetPath: e.ep.path,
   )
   l.handle = cast[pointer](l) # its pin's identity, never dereferenced
   st.links[l.conn] = l
@@ -11216,6 +11255,22 @@ proc hostedLink(st: State, q: Request): Link =
   if l.isNil or not l.hosted or l.attempt != q.attempt or l.consumer != q.origin.instance:
     return nil
   l
+
+proc hostedConnectPath(st: State, q: Request) =
+  ## [Track B; B-C1; LOADER §5.4] Verifies that `q.conn` is a currently
+  ## connecting hosted link belonging to `q`'s consumer attempt and that its
+  ## route is still active (`rtReady`), then yields `l.targetPath` exactly once
+  ## so the Runtime's proxy worker can connect and transfer the socket fd.
+  let l = st.hostedLink(q)
+  if l.isNil or l.state != lkConnecting or l.brokered or l.targetPath.len == 0:
+    q.reply.answerError(ecNotAuthorised, "no authorized route link to connect")
+    return
+  let r = st.routes.getOrDefault(l.route)
+  if r.isNil or r.state != rtReady:
+    q.reply.answerError(ecNotAuthorised, "the route is no longer active")
+    return
+  l.brokered = true
+  q.reply.answer(Reply(legPath: l.targetPath))
 
 proc hostedResult(st: State, q: Request) =
   ## [plan §2.8; RUN-0800, RUN-0802; K12, Rev R15] The host's connection
@@ -13371,6 +13426,8 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     st.releaseHandle(q)
   of rqHostedResult:
     st.hostedResult(q)
+  of rqHostedConnectPath:
+    st.hostedConnectPath(q)
   of rqHostedAdmit:
     st.hostedAdmit(q)
   of rqHostedClosed:
@@ -15556,7 +15613,7 @@ proc restoreSettings(st: State): Opt[string] =
           "the permission settings of instance " & x.id &
             " name a permission the selected profile does not define as saved"
         )
-      let to = x.settings.settled(st.remainsOf(x), st.profile)
+      let to = x.settings.settled(st.remainsOf(x), st.profile, x.record.placement)
       if to.isSome:
         x.settings.application = to.get
         write = true

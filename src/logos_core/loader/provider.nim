@@ -586,6 +586,12 @@ proc `realize`(
       declareContract: cast[DeclareContractFn](h.declareContract),
     )
   req.protectedDigest = protectedDigestOf(handoff)
+  if handoff.isSome and handoff.get.sandboxDigestLen > 0:
+    let n = min(handoff.get.sandboxDigestLen, handoff.get.sandboxDigest.len)
+    var sd = newString(n)
+    for i in 0 ..< n:
+      sd[i] = handoff.get.sandboxDigest[i]
+    req.sandboxDigest = sd
   let host = (if handoff.isSome: handoff.get.host else: nil)
   if request.configuration.isSome:
     let c = configurationOf(request.configuration.get).valueOr:

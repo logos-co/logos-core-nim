@@ -30,6 +30,8 @@
 ; request it answers.
 
 lcn.carrier_message =
+  lcn.carrier_sandbox /
+  lcn.carrier_sandbox_ack /
   lcn.carrier_init /
   lcn.carrier_apply /
   lcn.carrier_release /
@@ -38,6 +40,8 @@ lcn.carrier_message =
   lcn.carrier_applied /
   lcn.carrier_released /
   lcn.carrier_fatal /
+  lcn.carrier_connect_route /
+  lcn.carrier_connect_route_reply /
   lcn.carrier_rc_call /
   lcn.carrier_rc_subscribe /
   lcn.carrier_rc_unsubscribe /
@@ -98,6 +102,57 @@ lcn.carrier_failure = {
 }
 
 ; Lane 0, the Loader -> the host ---------------------------------------------------
+
+; [Track B; B-C2] Sent before `init` on a `placement: "sandbox"` host so OS
+; sandbox controls are installed on the single-threaded main thread before
+; spawning threads or calling dlopen().
+lcn.carrier_sandbox = {
+  kind: "sandbox",
+  id: uint64,
+  artifact_path: tstr .size (1..4096),
+  ? state_dir: tstr .size (1..4096),
+  ? fs_read: [* tstr .size (1..4096)],
+  ? fs_write: [* tstr .size (1..4096)],
+  net_outbound_tcp: bool,
+  net_outbound_udp: bool,
+  net_outbound_scope: uint8, ; 0=none, 1=loopback, 2=any
+  ? net_outbound_tcp_ports: [* uint16],
+  net_listen_tcp: bool,
+  net_listen_udp: bool,
+  net_listen_scope: uint8, ; 0=none, 1=loopback, 2=any
+  ? net_listen_tcp_ports: [* uint16],
+  process_spawn: bool,
+  max_processes: uint16,
+  max_memory_bytes: uint64,
+  max_open_files: uint32,
+  max_file_size_bytes: uint64,
+  max_cpu_seconds: uint64,
+}
+
+lcn.carrier_sandbox_ack = {
+  kind: "sandbox_ack",
+  id: uint64,
+  ? error: tstr .size (0..512),
+}
+
+; [Track B; B-C1; LOADER §5.4] Carrier-brokered local-transport connection for
+; a sandboxed consumer host. The host passes only the authorized `link` id
+; returned by `rc_materialize`; the Runtime connects to the provider endpoint
+; and transfers the connected socket fd over SCM_RIGHTS (POSIX) or
+; WSADuplicateSocketW (`proto_info` on Windows).
+lcn.carrier_connect_route = {
+  kind: "connect_route",
+  id: uint64,
+  link: uint64,
+}
+
+lcn.carrier_connect_route_reply = {
+  kind: "connect_route_reply",
+  id: uint64,
+  ? passed_fd: bool,
+  ? proto_info: bstr .size (1..2048),
+  ? failure: lcn.carrier_failure,
+}
 
 ; [SPEC LOADER §6] The one initialization: the staged artifact, the state
 ; directory and the configuration input (LOADER §5.2), never in a record.

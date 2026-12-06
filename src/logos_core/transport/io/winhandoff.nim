@@ -51,6 +51,101 @@ when defined(windows):
       return err("CreateJobObject failed: " & errText(r))
     ok(WinJob(handle: uint64(h)))
 
+  proc createSandboxJob*(
+      maxProcesses: uint16,
+      maxMemoryBytes: uint64,
+      maxCpuSeconds: uint64,
+      allowSpawn: bool,
+  ): Result[WinJob, string] =
+    ## [Track B Phase 4] Extended Job Object with ActiveProcessLimit,
+    ## JobMemoryLimit, PerJobUserTimeLimit, and UI restrictions.
+    var h: uint
+    let r = winCreateSandboxJob(
+      maxProcesses,
+      maxMemoryBytes,
+      maxCpuSeconds,
+      (if allowSpawn: 1'i32 else: 0'i32),
+      addr h,
+    )
+    if r < 0:
+      return err("CreateJobObject(sandbox) failed: " & errText(r))
+    ok(WinJob(handle: uint64(h)))
+
+  proc createAppContainer*(profileName: string): Result[string, string] =
+    var buf: array[256, char]
+    let r = winAcCreate(cstring(profileName), addr buf[0], cint(buf.len))
+    if r < 0:
+      return err("CreateAppContainerProfile failed: " & errText(r))
+    ok($cast[cstring](addr buf[0]))
+
+  proc deleteAppContainer*(profileName: string) =
+    discard winAcDelete(cstring(profileName))
+
+  proc grantAppContainerPath*(sid, path: string, mode: cint): Result[void, string] =
+    let r = winAcGrantPath(cstring(sid), cstring(path), mode)
+    if r < 0:
+      return err("AppContainer ACL grant failed for " & path & ": " & errText(r))
+    ok()
+
+  proc revokeAppContainerPath*(sid, path: string) =
+    discard winAcRevokePath(cstring(sid), cstring(path))
+
+  proc spawnSandboxProcessEx*(
+      exe, cmdline: string,
+      env: openArray[string],
+      handles: openArray[uint64],
+      job: WinJob,
+      acSid: string,
+      allowNetOutbound, allowNetListen, allowSpawn: bool,
+      extraFlags = 0'u32,
+  ): Result[WinSpawnedProcess, string] =
+    if not unixStreamSupported():
+      return err("unix-stream is not supported on this Windows build (§8.2.1)")
+    var list: seq[uint]
+    for h in handles:
+      if h != 0'u64:
+        list.add(uint(h))
+    let ptrList =
+      if list.len > 0:
+        addr list[0]
+      else:
+        nil
+    var envPtrs = newSeq[cstring](env.len)
+    for i in 0 ..< env.len:
+      envPtrs[i] = cstring(env[i])
+    let envArr =
+      if env.len > 0:
+        cast[cstringArray](addr envPtrs[0])
+      else:
+        nil
+    var ph, th: uint
+    var pid: uint32
+    let r = winSpawnSandbox(
+      cstring(exe),
+      cstring(cmdline),
+      envArr,
+      cint(env.len),
+      nil,
+      ptrList,
+      cint(list.len),
+      uint(job.handle),
+      1'i32,
+      0,
+      0,
+      0,
+      extraFlags,
+      cstring(acSid),
+      (if allowNetOutbound: 1'i32 else: 0'i32),
+      (if allowNetListen: 1'i32 else: 0'i32),
+      (if allowSpawn: 1'i32 else: 0'i32),
+      addr ph,
+      addr th,
+      addr pid,
+    )
+    if r < 0:
+      return err("CreateProcessW(AppContainer) failed: " & errText(r))
+    ok(WinSpawnedProcess(procHandle: uint64(ph), threadHandle: uint64(th), pid: pid))
+
   proc terminateJob*(j: WinJob, exitCode = 1'u32): Result[void, string] =
     if j.handle == 0'u64:
       return err("invalid job handle")

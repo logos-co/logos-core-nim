@@ -132,12 +132,20 @@ func toRs*(r: ModuleRecord): LcnRsRecord =
   result = LcnRsRecord(module: r.module, state_assignment: r.stateAssignment)
   if r.pendingPackage.isSome:
     let pin = r.pendingPackage.get
-    result.implementation = LcnRsImplementation(
-      kind: LcnRsImplementationKind.Process_package,
-      arm_Process_package: LcnRsImplementationARProcessPackageMap(
-        package: LcnRsPackagePin(package: pin.package, version: pin.version)
-      ),
-    )
+    if r.placement == "sandbox":
+      result.implementation = LcnRsImplementation(
+        kind: LcnRsImplementationKind.Sandbox_package,
+        arm_Sandbox_package: LcnRsImplementationARSandboxPackageMap(
+          package: LcnRsPackagePin(package: pin.package, version: pin.version)
+        ),
+      )
+    else:
+      result.implementation = LcnRsImplementation(
+        kind: LcnRsImplementationKind.Process_package,
+        arm_Process_package: LcnRsImplementationARProcessPackageMap(
+          package: LcnRsPackagePin(package: pin.package, version: pin.version)
+        ),
+      )
     return
   case r.strategy
   of stDirectStatic:
@@ -153,11 +161,18 @@ func toRs*(r: ModuleRecord): LcnRsRecord =
     )
   of stHostedDynamic:
     # [plan §2.13] The selection only: nothing about a Module Host (LDR-0149).
-    result.implementation = LcnRsImplementation(
-      kind: LcnRsImplementationKind.Process_hosted_dynamic,
-      arm_Process_hosted_dynamic:
-        LcnRsImplementationARProcessHostedDynamicMap(artifact: rsArtifact(r.artifact)),
-    )
+    if r.placement == "sandbox":
+      result.implementation = LcnRsImplementation(
+        kind: LcnRsImplementationKind.Sandbox_hosted_dynamic,
+        arm_Sandbox_hosted_dynamic:
+          LcnRsImplementationARSandboxHostedDynamicMap(artifact: rsArtifact(r.artifact)),
+      )
+    else:
+      result.implementation = LcnRsImplementation(
+        kind: LcnRsImplementationKind.Process_hosted_dynamic,
+        arm_Process_hosted_dynamic:
+          LcnRsImplementationARProcessHostedDynamicMap(artifact: rsArtifact(r.artifact)),
+      )
   if r.primaryContract.isSome:
     result.primary_contract = Opt.some(commitment(r.primaryContract.get))
   if r.implements.len > 0:
@@ -216,10 +231,19 @@ func fromRs*(r: LcnRsRecord): Result[ModuleRecord, string] =
     m.strategy = stHostedDynamic
     m.placement = "process"
     m.artifact = ?artifactOf(r.implementation.arm_Process_hosted_dynamic.artifact)
+  of LcnRsImplementationKind.Sandbox_hosted_dynamic:
+    m.strategy = stHostedDynamic
+    m.placement = "sandbox"
+    m.artifact = ?artifactOf(r.implementation.arm_Sandbox_hosted_dynamic.artifact)
   of LcnRsImplementationKind.Process_package:
     let pin = r.implementation.arm_Process_package.package
     m.strategy = stHostedDynamic
     m.placement = "process"
+    m.pendingPackage = Opt.some(PackagePin(package: pin.package, version: pin.version))
+  of LcnRsImplementationKind.Sandbox_package:
+    let pin = r.implementation.arm_Sandbox_package.package
+    m.strategy = stHostedDynamic
+    m.placement = "sandbox"
     m.pendingPackage = Opt.some(PackagePin(package: pin.package, version: pin.version))
   if r.primary_contract.isSome:
     m.primaryContract = Opt.some(?digestOf(r.primary_contract.get))

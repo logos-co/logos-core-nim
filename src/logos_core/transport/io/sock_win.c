@@ -2347,4 +2347,460 @@ int lcn_win_c_enametoolong(void) { return ENAMETOOLONG; }
 int lcn_win_c_sock_stream(void) { return SOCK_STREAM; }
 int lcn_win_c_af_unix(void) { return AF_UNIX; }
 
+/* ---------------------------------------------------------------------------
+   Track B (Phase 4; B-C7): Windows AppContainer + Extended Job Object +
+   Child-Process Restriction + Scoped Package SID ACLs
+   --------------------------------------------------------------------------- */
+
+#ifndef PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES
+#define PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES 0x00020009
+#endif
+#ifndef PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY
+#define PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY 0x0002000E
+#endif
+#ifndef PROCESS_CREATION_CHILD_PROCESS_RESTRICTED
+#define PROCESS_CREATION_CHILD_PROCESS_RESTRICTED 0x01
+#endif
+
+typedef HRESULT(WINAPI *lcn_CreateAppContainerProfile_t)(
+    PCWSTR pszAppContainerName, PCWSTR pszDisplayName, PCWSTR pszDescription,
+    PSID_AND_ATTRIBUTES pCapabilities, DWORD dwCapabilityCount,
+    PSID *ppSidAppContainerSid);
+typedef HRESULT(WINAPI *lcn_DeleteAppContainerProfile_t)(PCWSTR pszAppContainerName);
+typedef HRESULT(WINAPI *lcn_DeriveAppContainerSidFromAppContainerName_t)(
+    PCWSTR pszAppContainerName, PSID *ppsidAppContainerSid);
+
+static int load_userenv_procs(lcn_CreateAppContainerProfile_t *fn_create,
+                              lcn_DeleteAppContainerProfile_t *fn_delete,
+                              lcn_DeriveAppContainerSidFromAppContainerName_t *fn_derive) {
+  HMODULE mod = LoadLibraryW(L"userenv.dll");
+  if (!mod) return 0;
+  lcn_CreateAppContainerProfile_t c =
+      (lcn_CreateAppContainerProfile_t)(void *)GetProcAddress(
+          mod, "CreateAppContainerProfile");
+  lcn_DeleteAppContainerProfile_t d =
+      (lcn_DeleteAppContainerProfile_t)(void *)GetProcAddress(
+          mod, "DeleteAppContainerProfile");
+  lcn_DeriveAppContainerSidFromAppContainerName_t v =
+      (lcn_DeriveAppContainerSidFromAppContainerName_t)(void *)GetProcAddress(
+          mod, "DeriveAppContainerSidFromAppContainerName");
+  if (!c || !d || !v) return 0;
+  if (fn_create) *fn_create = c;
+  if (fn_delete) *fn_delete = d;
+  if (fn_derive) *fn_derive = v;
+  return 1;
+}
+
+int lcn_win_sandbox_probe(void) {
+  return load_userenv_procs(NULL, NULL, NULL);
+}
+
+int lcn_win_create_sandbox_job(uint16_t max_processes, uint64_t max_memory_bytes,
+                               uint64_t max_cpu_seconds, int allow_spawn,
+                               uintptr_t *out_job) {
+  if (!out_job) return -EINVAL;
+  *out_job = 0;
+  HANDLE job = CreateJobObjectW(NULL, NULL);
+  if (!job) return win32_neg(GetLastError());
+
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+  memset(&li, 0, sizeof li);
+  li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if (!allow_spawn) {
+    li.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    li.BasicLimitInformation.ActiveProcessLimit = 1;
+  } else if (max_processes > 0) {
+    li.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    li.BasicLimitInformation.ActiveProcessLimit = (DWORD)max_processes;
+  }
+  if (max_memory_bytes > 0) {
+    li.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+    li.JobMemoryLimit = (SIZE_T)max_memory_bytes;
+  }
+  if (max_cpu_seconds > 0) {
+    li.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_TIME;
+    li.BasicLimitInformation.PerJobUserTimeLimit.QuadPart =
+        (LONGLONG)(max_cpu_seconds * 10000000ULL);
+  }
+  if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li)) {
+    DWORD e = GetLastError();
+    CloseHandle(job);
+    return win32_neg(e);
+  }
+
+  JOBOBJECT_BASIC_UI_RESTRICTIONS ui;
+  memset(&ui, 0, sizeof ui);
+  ui.UIRestrictionsClass =
+      JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_READCLIPBOARD |
+      JOB_OBJECT_UILIMIT_WRITECLIPBOARD | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS |
+      JOB_OBJECT_UILIMIT_DISPLAYSETTINGS | JOB_OBJECT_UILIMIT_GLOBALATOMS |
+      JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_EXITWINDOWS;
+  if (!SetInformationJobObject(job, JobObjectBasicUIRestrictions, &ui, sizeof ui)) {
+    DWORD e = GetLastError();
+    CloseHandle(job);
+    return win32_neg(e);
+  }
+
+  *out_job = (uintptr_t)job;
+  return 0;
+}
+
+int lcn_win_ac_create(const char *profile_name, char *sid_out, int sid_cap) {
+  if (!profile_name || !sid_out || sid_cap < 16) return -EINVAL;
+  lcn_CreateAppContainerProfile_t fn_create = NULL;
+  lcn_DeriveAppContainerSidFromAppContainerName_t fn_derive = NULL;
+  if (!load_userenv_procs(&fn_create, NULL, &fn_derive)) return -ENOSYS;
+
+  WCHAR wname[256];
+  int wr = utf8_to_wide(profile_name, wname, (int)(sizeof wname / sizeof wname[0]));
+  if (wr < 0) return wr;
+
+  PSID sid = NULL;
+  HRESULT hr = fn_create(wname, wname, L"Logos Core Module Host Sandbox", NULL, 0, &sid);
+  if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
+    hr = fn_derive(wname, &sid);
+  }
+  if (FAILED(hr) || !sid) return -EACCES;
+
+  LPSTR str_sid = NULL;
+  if (!ConvertSidToStringSidA(sid, &str_sid) || !str_sid) {
+    FreeSid(sid);
+    return win32_neg(GetLastError());
+  }
+  size_t slen = strlen(str_sid);
+  if ((int)slen + 1 > sid_cap) {
+    LocalFree(str_sid);
+    FreeSid(sid);
+    return -ENAMETOOLONG;
+  }
+  memcpy(sid_out, str_sid, slen + 1);
+  LocalFree(str_sid);
+  FreeSid(sid);
+  return 0;
+}
+
+int lcn_win_ac_delete(const char *profile_name) {
+  if (!profile_name) return -EINVAL;
+  lcn_DeleteAppContainerProfile_t fn_delete = NULL;
+  if (!load_userenv_procs(NULL, &fn_delete, NULL)) return -ENOSYS;
+  WCHAR wname[256];
+  int wr = utf8_to_wide(profile_name, wname, (int)(sizeof wname / sizeof wname[0]));
+  if (wr < 0) return wr;
+  HRESULT hr = fn_delete(wname);
+  return SUCCEEDED(hr) ? 0 : -EIO;
+}
+
+int lcn_win_ac_grant_path(const char *sid_str, const char *path, int access_mode) {
+  if (!sid_str || !path || !path[0]) return -EINVAL;
+  PSID sid = NULL;
+  if (!ConvertStringSidToSidA(sid_str, &sid) || !sid) return win32_neg(GetLastError());
+
+  WCHAR wpath[1024];
+  int wr = utf8_to_wide(path, wpath, (int)(sizeof wpath / sizeof wpath[0]));
+  if (wr < 0) {
+    LocalFree(sid);
+    return wr;
+  }
+
+  DWORD attrs = GetFileAttributesW(wpath);
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    DWORD e = GetLastError();
+    LocalFree(sid);
+    return win32_neg(e);
+  }
+  int is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+  PACL old_dacl = NULL;
+  PSECURITY_DESCRIPTOR sd = NULL;
+  DWORD gr = GetNamedSecurityInfoW(wpath, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                   NULL, NULL, &old_dacl, NULL, &sd);
+  if (gr != ERROR_SUCCESS) {
+    LocalFree(sid);
+    return win32_neg(gr);
+  }
+
+  EXPLICIT_ACCESSW ea;
+  memset(&ea, 0, sizeof ea);
+  if (access_mode == 0) {
+    /* RX for logos-module-host.exe, runtime DLLs, and staged artifact (B-C7). */
+    ea.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+  } else if (access_mode == 1) {
+    /* RO for fs-read. */
+    ea.grfAccessPermissions = FILE_GENERIC_READ;
+  } else {
+    /* Modify without execute for state_dir and fs-write (B-C7). */
+    ea.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE;
+  }
+  ea.grfAccessMode = GRANT_ACCESS;
+  ea.grfInheritance = is_dir ? (SUB_CONTAINERS_AND_OBJECTS_INHERIT) : NO_INHERITANCE;
+  ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+  ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+  ea.Trustee.ptstrName = (LPWSTR)sid;
+
+  PACL new_dacl = NULL;
+  DWORD sr = SetEntriesInAclW(1, &ea, old_dacl, &new_dacl);
+  if (sr == ERROR_SUCCESS) {
+    sr = SetNamedSecurityInfoW(wpath, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                               NULL, NULL, new_dacl, NULL);
+  }
+  if (new_dacl) LocalFree(new_dacl);
+  if (sd) LocalFree(sd);
+  LocalFree(sid);
+  return sr == ERROR_SUCCESS ? 0 : win32_neg(sr);
+}
+
+int lcn_win_ac_revoke_path(const char *sid_str, const char *path) {
+  if (!sid_str || !path || !path[0]) return -EINVAL;
+  PSID sid = NULL;
+  if (!ConvertStringSidToSidA(sid_str, &sid) || !sid) return win32_neg(GetLastError());
+
+  WCHAR wpath[1024];
+  int wr = utf8_to_wide(path, wpath, (int)(sizeof wpath / sizeof wpath[0]));
+  if (wr < 0) {
+    LocalFree(sid);
+    return wr;
+  }
+
+  PACL old_dacl = NULL;
+  PSECURITY_DESCRIPTOR sd = NULL;
+  DWORD gr = GetNamedSecurityInfoW(wpath, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                   NULL, NULL, &old_dacl, NULL, &sd);
+  if (gr != ERROR_SUCCESS) {
+    LocalFree(sid);
+    return win32_neg(gr);
+  }
+
+  EXPLICIT_ACCESSW ea;
+  memset(&ea, 0, sizeof ea);
+  ea.grfAccessMode = REVOKE_ACCESS;
+  ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+  ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+  ea.Trustee.ptstrName = (LPWSTR)sid;
+
+  PACL new_dacl = NULL;
+  DWORD sr = SetEntriesInAclW(1, &ea, old_dacl, &new_dacl);
+  if (sr == ERROR_SUCCESS) {
+    sr = SetNamedSecurityInfoW(wpath, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                               NULL, NULL, new_dacl, NULL);
+  }
+  if (new_dacl) LocalFree(new_dacl);
+  if (sd) LocalFree(sd);
+  LocalFree(sid);
+  return sr == ERROR_SUCCESS ? 0 : win32_neg(sr);
+}
+
+int lcn_win_spawn_sandbox(const char *exe, const char *cmdline,
+                          const char *const *env_entries, int nenv,
+                          const char *workdir, const uintptr_t *handles,
+                          int nhandles, uintptr_t job, int use_std_handles,
+                          uintptr_t stdin_h, uintptr_t stdout_h, uintptr_t stderr_h,
+                          uint32_t extra_flags, const char *ac_sid_str,
+                          int allow_net_outbound, int allow_net_listen,
+                          int allow_spawn, uintptr_t *out_proc,
+                          uintptr_t *out_thread, uint32_t *out_pid) {
+  if (!cmdline || !ac_sid_str || nhandles < 0 || nhandles > 60) return -EINVAL;
+  if (out_proc) *out_proc = 0;
+  if (out_thread) *out_thread = 0;
+  if (out_pid) *out_pid = 0;
+
+  PSID ac_sid = NULL;
+  if (!ConvertStringSidToSidA(ac_sid_str, &ac_sid) || !ac_sid) {
+    return win32_neg(GetLastError());
+  }
+
+  /* Build optional AppContainer network capability SIDs. */
+  SID_AND_ATTRIBUTES caps[3];
+  PSID cap_sids[3] = {NULL, NULL, NULL};
+  DWORD cap_count = 0;
+  const char *want_sids[3];
+  int nwant = 0;
+  if (allow_net_outbound) want_sids[nwant++] = "S-1-15-3-1"; /* internetClient */
+  if (allow_net_listen) want_sids[nwant++] = "S-1-15-3-2";   /* internetClientServer */
+  if (allow_net_outbound || allow_net_listen) {
+    want_sids[nwant++] = "S-1-15-3-3"; /* privateNetworkClientServer */
+  }
+  for (int i = 0; i < nwant; i++) {
+    if (!ConvertStringSidToSidA(want_sids[i], &cap_sids[cap_count]) ||
+        !cap_sids[cap_count]) {
+      DWORD e = GetLastError();
+      for (DWORD j = 0; j < cap_count; j++) LocalFree(cap_sids[j]);
+      LocalFree(ac_sid);
+      return win32_neg(e);
+    }
+    caps[cap_count].Sid = cap_sids[cap_count];
+    caps[cap_count].Attributes = SE_GROUP_ENABLED;
+    cap_count++;
+  }
+
+  SECURITY_CAPABILITIES sc;
+  memset(&sc, 0, sizeof sc);
+  sc.AppContainerSid = ac_sid;
+  sc.Capabilities = cap_count > 0 ? caps : NULL;
+  sc.CapabilityCount = cap_count;
+
+  WCHAR wexe[1024];
+  WCHAR *wexe_ptr = NULL;
+  if (exe && exe[0] != '\0') {
+    int r = utf8_to_wide(exe, wexe, (int)(sizeof wexe / sizeof wexe[0]));
+    if (r < 0) {
+      for (DWORD j = 0; j < cap_count; j++) LocalFree(cap_sids[j]);
+      LocalFree(ac_sid);
+      return r;
+    }
+    wexe_ptr = wexe;
+  }
+  WCHAR wdir[1024];
+  WCHAR *wdir_ptr = NULL;
+  if (workdir && workdir[0] != '\0') {
+    int r = utf8_to_wide(workdir, wdir, (int)(sizeof wdir / sizeof wdir[0]));
+    if (r < 0) {
+      for (DWORD j = 0; j < cap_count; j++) LocalFree(cap_sids[j]);
+      LocalFree(ac_sid);
+      return r;
+    }
+    wdir_ptr = wdir;
+  }
+  int cmd_need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cmdline, -1, NULL, 0);
+  if (cmd_need <= 0) {
+    DWORD e = GetLastError();
+    for (DWORD j = 0; j < cap_count; j++) LocalFree(cap_sids[j]);
+    LocalFree(ac_sid);
+    return win32_neg(e);
+  }
+  WCHAR *wcmd = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (size_t)cmd_need * sizeof(WCHAR));
+  if (!wcmd) {
+    for (DWORD j = 0; j < cap_count; j++) LocalFree(cap_sids[j]);
+    LocalFree(ac_sid);
+    return -ENOMEM;
+  }
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cmdline, -1, wcmd, cmd_need) <= 0) {
+    DWORD e = GetLastError();
+    HeapFree(GetProcessHeap(), 0, wcmd);
+    for (DWORD j = 0; j < cap_count; j++) LocalFree(cap_sids[j]);
+    LocalFree(ac_sid);
+    return win32_neg(e);
+  }
+
+  WCHAR *wenv = NULL;
+  int er = build_wide_env(env_entries, nenv, &wenv);
+  if (er < 0) {
+    HeapFree(GetProcessHeap(), 0, wcmd);
+    for (DWORD j = 0; j < cap_count; j++) LocalFree(cap_sids[j]);
+    LocalFree(ac_sid);
+    return er;
+  }
+
+  STARTUPINFOEXW si;
+  ZeroMemory(&si, sizeof si);
+  si.StartupInfo.cb = sizeof si;
+  PROCESS_INFORMATION pi;
+  ZeroMemory(&pi, sizeof pi);
+
+  HANDLE hlist[64];
+  DWORD saved_flags[64];
+  int hcount = 0;
+  HANDLE nul_in = INVALID_HANDLE_VALUE;
+  int rc = 0;
+
+  for (int i = 0; i < nhandles; i++) {
+    int ar = add_unique_handle(hlist, saved_flags, &hcount, 64, (HANDLE)handles[i]);
+    if (ar < 0) {
+      rc = ar;
+      goto cleanup_handles;
+    }
+  }
+  if (use_std_handles) {
+    HANDLE hi = (HANDLE)stdin_h;
+    HANDLE ho = (HANDLE)stdout_h;
+    HANDLE he = (HANDLE)stderr_h;
+    if (!hi || hi == INVALID_HANDLE_VALUE) {
+      SECURITY_ATTRIBUTES sa;
+      ZeroMemory(&sa, sizeof sa);
+      sa.nLength = sizeof sa;
+      sa.bInheritHandle = TRUE;
+      nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                           OPEN_EXISTING, 0, NULL);
+      if (nul_in != INVALID_HANDLE_VALUE) hi = nul_in;
+    }
+    if (!ho || ho == INVALID_HANDLE_VALUE) ho = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!he || he == INVALID_HANDLE_VALUE) he = GetStdHandle(STD_ERROR_HANDLE);
+    si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = (hi && hi != INVALID_HANDLE_VALUE) ? hi : NULL;
+    si.StartupInfo.hStdOutput = (ho && ho != INVALID_HANDLE_VALUE) ? ho : NULL;
+    si.StartupInfo.hStdError = (he && he != INVALID_HANDLE_VALUE) ? he : NULL;
+    if (si.StartupInfo.hStdInput &&
+        add_unique_handle(hlist, saved_flags, &hcount, 64, si.StartupInfo.hStdInput) < 0)
+      si.StartupInfo.hStdInput = NULL;
+    if (si.StartupInfo.hStdOutput &&
+        add_unique_handle(hlist, saved_flags, &hcount, 64, si.StartupInfo.hStdOutput) < 0)
+      si.StartupInfo.hStdOutput = NULL;
+    if (si.StartupInfo.hStdError &&
+        add_unique_handle(hlist, saved_flags, &hcount, 64, si.StartupInfo.hStdError) < 0)
+      si.StartupInfo.hStdError = NULL;
+  }
+
+  HANDLE hjob = (HANDLE)job;
+  DWORD child_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+  DWORD nattr = 1 /* SECURITY_CAPABILITIES */ + (hcount > 0 ? 1 : 0) +
+                (job != 0 ? 1 : 0) + (!allow_spawn ? 1 : 0);
+  DWORD flags = (DWORD)extra_flags | EXTENDED_STARTUPINFO_PRESENT;
+  if (wenv != NULL) flags |= CREATE_UNICODE_ENVIRONMENT;
+  BOOL inherit = (hcount > 0) ? TRUE : FALSE;
+
+  SIZE_T sz = 0;
+  InitializeProcThreadAttributeList(NULL, nattr, 0, &sz);
+  LPPROC_THREAD_ATTRIBUTE_LIST al =
+      (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, sz);
+  if (!al) {
+    rc = -ENOMEM;
+    goto cleanup_handles;
+  }
+  if (!InitializeProcThreadAttributeList(al, nattr, 0, &sz)) {
+    rc = win32_neg(GetLastError());
+    HeapFree(GetProcessHeap(), 0, al);
+    goto cleanup_handles;
+  }
+  if (!UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                                 &sc, sizeof sc, NULL, NULL) ||
+      (hcount > 0 &&
+       !UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, hlist,
+                                  (SIZE_T)hcount * sizeof(HANDLE), NULL, NULL)) ||
+      (job != 0 && !UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                              &hjob, sizeof hjob, NULL, NULL)) ||
+      (!allow_spawn &&
+       !UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                                  &child_policy, sizeof child_policy, NULL, NULL))) {
+    rc = win32_neg(GetLastError());
+    DeleteProcThreadAttributeList(al);
+    HeapFree(GetProcessHeap(), 0, al);
+    goto cleanup_handles;
+  }
+  si.lpAttributeList = al;
+
+  if (!CreateProcessW(wexe_ptr, wcmd, NULL, NULL, inherit, flags, wenv, wdir_ptr,
+                      &si.StartupInfo, &pi)) {
+    rc = win32_neg(GetLastError());
+  } else {
+    if (out_proc) *out_proc = (uintptr_t)pi.hProcess;
+    else CloseHandle(pi.hProcess);
+    if (out_thread) *out_thread = (uintptr_t)pi.hThread;
+    else CloseHandle(pi.hThread);
+    if (out_pid) *out_pid = (uint32_t)pi.dwProcessId;
+  }
+  DeleteProcThreadAttributeList(al);
+  HeapFree(GetProcessHeap(), 0, al);
+
+cleanup_handles:
+  for (int i = 0; i < hcount; i++) {
+    SetHandleInformation(hlist[i], HANDLE_FLAG_INHERIT,
+                         saved_flags[i] & HANDLE_FLAG_INHERIT);
+  }
+  if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+  if (wenv) HeapFree(GetProcessHeap(), 0, wenv);
+  HeapFree(GetProcessHeap(), 0, wcmd);
+  for (DWORD j = 0; j < cap_count; j++) LocalFree(cap_sids[j]);
+  LocalFree(ac_sid);
+  return rc;
+}
+
 #endif /* _WIN32 */

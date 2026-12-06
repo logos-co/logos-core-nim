@@ -153,6 +153,8 @@ type
     cmdAdmit ## the verdict on an `evHello`
     cmdRespond ## the terminal Response of a dispatched Request
     cmdConnect ## open an outbound connection and run the Hello
+    cmdAdoptCaller
+      ## [Track B; B-C1] adopt an already-connected brokered fd and run the Hello
     cmdCall ## send a Request
     cmdCancel ## send Cancel for a call
     cmdAbandon ## stop awaiting a call (§3.4)
@@ -222,6 +224,13 @@ type
       ticket*: RouteTicket ## taken by value; zeroed once written
       selected*: ContractInput ## the route's selected contract
       firstId*: uint64 ## the first Request id
+    of cmdAdoptCaller:
+      adoptFd*: cint ## already-connected socket fd; the I/O thread owns it
+      adoptExpected*: PeerIdentity
+      adoptModule*: string
+      adoptTicket*: RouteTicket ## taken by value; zeroed once written
+      adoptSelected*: ContractInput ## the route's selected contract
+      adoptFirstId*: uint64 ## the first Request id
     of cmdCall:
       tag*: uint64 ## owner-chosen, unique on the connection
       methodName*: string

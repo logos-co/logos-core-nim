@@ -1,0 +1,13 @@
+; The constraints of logos-core-nim.net-listen (logos-core-nim.permission-profile.v2;
+; CAP-0021, CAP-0083, CAP-0084; docs/PERMISSIONS.md).
+; `protocols` (absent: {"tcp", "udp"}) and `tcp_ports` (absent: unconstrained) are
+; non-empty deterministic-CBOR sets. `scope` (absent: "any") is "loopback" or "any".
+; Containment: narrow protocols subset broad protocols, narrow scope <= broad scope
+; ("loopback" < "any"), and when broad specifies tcp_ports, narrow must specify a
+; subset of them. Absent optional field in broad is unconstrained.
+
+lcn_permissions.net_listen = {
+  ? protocols: [* ("tcp" / "udp")],
+  ? scope: "loopback" / "any",
+  ? tcp_ports: [* uint16],
+}

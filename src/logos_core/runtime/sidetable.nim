@@ -92,6 +92,11 @@ type
       ## engine's copy in shared memory, kept for the instance's life; nil:
       ## none
     protectedInputLen*: int
+    sandboxDigest*: array[64, char]
+      ## [Track B; B-C3] hex BLAKE3-256 of the canonical permission snapshot for
+      ## a `placement: "sandbox"` attempt, included in private-handoff equality
+      ## (`realizer.keyOf` -> `instance-conflict` on mismatch)
+    sandboxDigestLen*: int
 
   OutboundHandoff* = object
     ## [SPEC LOADER l.703] What the Runtime calls an active direct

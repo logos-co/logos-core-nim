@@ -10,7 +10,7 @@
 {.push raises: [], gcsafe.}
 
 import results
-import ../permissions
+import ../[permissions, sandbox]
 import logos_sdk_common/contracts/rc_types, ./store_types
 
 export results
@@ -51,11 +51,17 @@ func initialSettings*(permissions: seq[PermissionSetting]): SettingsState =
   ## them.
   SettingsState(revision: 1, permissions: permissions, application: saApplied)
 
-func inactive*(p: PermissionProfile, xs: openArray[PermissionSetting]): bool =
-  ## [IMPL-DECISION G280] Some setting names a definition no active point
-  ## enforces: it cannot be applied (K25 (c)).
+proc inactive*(
+    p: PermissionProfile, xs: openArray[PermissionSetting], placement = ""
+): bool =
+  ## [IMPL-DECISION G280; CAP-0084; Q2] Some setting names a definition no
+  ## active point enforces for `placement`, or a sandbox constraint the current
+  ## OS sandbox backend cannot enforce: it cannot be applied (K25 (c)).
   for s in xs:
-    if not p.activeIn(s.permission):
+    if not p.activeInFor(s.permission, placement):
+      return true
+  if placement == "sandbox" and xs.len > 0:
+    if checkSandboxEnforceable(xs).isErr:
       return true
   false
 
@@ -75,18 +81,19 @@ func repeats*(s: SettingsState, xs: openArray[PermissionSetting]): bool =
   ## (l.2513).
   s.application != saFailed and s.permissions.sameArray(xs)
 
-func replaced*(
+proc replaced*(
     s: SettingsState,
     xs: seq[PermissionSetting],
     remains: Remains,
     profile: PermissionProfile,
+    placement = "",
 ): SettingsState =
-  ## [SPEC RUNTIME l.2511-2529; G281, G285] A new replacement: the next
+  ## [SPEC RUNTIME l.2511-2529; G281, G285; Q2] A new replacement: the next
   ## revision, and its application status. While a realization remains it is
   ## `pending`, to be reconciled by stopping it; when one may persist with
   ## the old access it is `failed` at once; with none it is `applied`, to be
   ## enforced at the next admission, or `failed` when a named definition is
-  ## inactive.
+  ## inactive or unenforceable for `placement`.
   result = SettingsState(revision: s.revision + 1, permissions: xs)
   result.application =
     case remains
@@ -95,15 +102,16 @@ func replaced*(
     of rmOverrun:
       saFailed
     of rmNone:
-      if profile.inactive(xs): saFailed else: saApplied
+      if profile.inactive(xs, placement): saFailed else: saApplied
 
-func settled*(
-    s: SettingsState, remains: Remains, profile: PermissionProfile
+proc settled*(
+    s: SettingsState, remains: Remains, profile: PermissionProfile, placement = ""
 ): Opt[SettingsApplication] =
-  ## [SPEC RUNTIME l.2519, l.2528; G281, G285] The status `pending` settings
+  ## [SPEC RUNTIME l.2519, l.2528; G281, G285; Q2] The status `pending` settings
   ## settle to now, if they settle: `applied` once no realization remains
-  ## (`failed` for an inactive definition), `failed` once one may persist past
-  ## its stop deadline; none while a stop or cleanup can still complete.
+  ## (`failed` for an inactive or unenforceable definition), `failed` once one
+  ## may persist past its stop deadline; none while a stop or cleanup can still
+  ## complete.
   if s.application != saPending:
     return Opt.none(SettingsApplication)
   case remains
@@ -112,7 +120,7 @@ func settled*(
   of rmOverrun:
     Opt.some(saFailed)
   of rmNone:
-    Opt.some(if profile.inactive(s.permissions): saFailed else: saApplied)
+    Opt.some(if profile.inactive(s.permissions, placement): saFailed else: saApplied)
 
 # Runtime Control values ----------------------------------------------------------------
 

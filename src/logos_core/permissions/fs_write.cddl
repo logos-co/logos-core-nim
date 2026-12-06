@@ -1,0 +1,11 @@
+; The constraints of logos-core-nim.fs-write (logos-core-nim.permission-profile.v2;
+; CAP-0021, CAP-0083, CAP-0084; docs/PERMISSIONS.md).
+; `paths` is a non-empty deterministic-CBOR set of normalized absolute paths
+; (no `..` or `.` segments, no repeated separators, no trailing separator except `/`).
+; Runtime store_dir, work_dir and endpoint_dir are always excluded after realpath
+; canonicalization. Containment: every path in `narrow` is equal to or a subpath of
+; a path in `broad`.
+
+lcn_permissions.fs_write = {
+  paths: [* tstr .size (1..4096)],
+}

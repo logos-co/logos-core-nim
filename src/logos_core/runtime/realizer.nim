@@ -138,6 +138,9 @@ type
     protectedDigest*: string
       ## [G400] the hex BLAKE3-256 of the attempt's protected realization
       ## input, part of the private handoff L l.368-370 compares; empty: none
+    sandboxDigest*: string
+      ## [Track B; B-C3] the hex BLAKE3-256 of the canonical sandbox permission
+      ## snapshot, part of the private handoff L l.368-374 compares; empty: none
 
   RealizationStatus* = enum
     rsActive = "active"
@@ -429,6 +432,9 @@ func keyOf(req: RealizeRequest): string =
   result.add("\0" & req.state.get("-"))
   # [G400] The protected realization input is a private handoff too.
   result.add("\0" & req.protectedDigest)
+  # [Track B; B-C3] The canonical sandbox permission snapshot is a private
+  # handoff too (LOADER §6 l.368-374).
+  result.add("\0" & req.sandboxDigest)
   if req.configuration.isSome:
     # [SPEC LOADER §6] A retry with another snapshot is another request.
     let c = req.configuration.get

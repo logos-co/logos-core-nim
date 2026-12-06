@@ -59,9 +59,45 @@ proc startHosted*(
   let spec = call.spec
   let path = stageArtifact(spec.artifact, spec.dir, spec.name).valueOr:
     return failedWith(error)
+  if h.isSandboxed():
+    h.setSandboxPaths(path, spec.stateDir.get(""))
   h.spawn().isOkOr:
     # [SPEC LOADER l.622] Module Host creation failed.
     return failedWith(realizationFailed("the Module Host was not created: " & error))
+  type K = LcnCarrierMessageKind
+  if h.isSandboxed():
+    # [Track B; B-C2] Send OS sandbox policy BEFORE `init`, while the host is
+    # still single-threaded and has not loaded any module code via dlopen().
+    let sbMsg = h.sandboxMessage(path, spec.stateDir).valueOr:
+      h.endHost("the sandbox policy could not be encoded")
+      return failedWith(realizationFailed("the OS sandbox policy failed: " & error))
+    h.sendMsg(toMessage(sbMsg)).isOkOr:
+      h.endHost("the sandbox message was not sent")
+      return
+        failedWith(realizationFailed("the Module Host ended before sandbox lockdown"))
+    let ack = h.awaitLane0().valueOr:
+      discard h.awaitEnd()
+      return
+        failedWith(realizationFailed("the Module Host ended before sandbox lockdown"))
+    case ack.kind
+    of K.lcn_Carrier_sandbox_ack:
+      let a = ack.arm_lcn_Carrier_sandbox_ack
+      if a.error.isSome:
+        h.endHost("OS sandbox lockdown failed")
+        return
+          failedWith(realizationFailed("OS sandbox lockdown failed: " & a.error.get))
+    of K.lcn_Carrier_fatal:
+      h.endHost("OS sandbox lockdown failed")
+      return failedWith(
+        realizationFailed(
+          "the Module Host failed: " & ack.arm_lcn_Carrier_fatal.message
+        )
+      )
+    else:
+      h.endHost("an unexpected lane-0 message during sandbox lockdown")
+      return failedWith(
+        realizationFailed("the Module Host answered sandbox with " & $ack.kind)
+      )
   var init = LcnCarrierInit(
     id: h.nextRequest(),
     module: spec.module,
@@ -103,7 +139,6 @@ proc startHosted*(
     h.endHost("the init message was not sent")
     return
       failedWith(realizationFailed("the Module Host ended before it was initialized"))
-  type K = LcnCarrierMessageKind
   let m = h.awaitLane0().valueOr:
     discard h.awaitEnd()
     return

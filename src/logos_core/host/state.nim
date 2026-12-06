@@ -69,6 +69,8 @@ type
     path*: string
     hasTicket*: bool ## a remote `rc_materialize`'s one-time local ticket
     ticket*: seq[byte]
+    passedFd*: cint ## [Track B; B-C1] brokered socket fd (-1 if none)
+    protoInfo*: seq[byte] ## [Track B; B-C1] Windows WSAPROTOCOL_INFOW bytes
 
   SlotObj = object
     id: uint64
@@ -192,6 +194,7 @@ proc answered*(id: uint64, a: sink Answer) =
     carrierLost("a reply slot failed")
 
 func answerOf*(r: LcnCarrierRcReply): Answer =
+  result.passedFd = -1
   if r.failure.isSome:
     let f = r.failure.get
     result.failed = true
@@ -230,12 +233,28 @@ func answerOf*(f: LcnCarrierFailure): Answer =
   answerOf(LcnCarrierRcReply(failure: Opt.some(f)))
 
 func answerOf*(r: LcnCarrierScopedResult): Answer =
+  result.passedFd = -1
   if r.failure.isSome:
     return answerOf(r.failure.get)
   result.ready = r.ready.get(false)
   if r.tag.isSome:
     result.hasTag = true
     result.tag = r.tag.get
+
+func answerOf*(r: LcnCarrierConnectRouteReply, fd: cint = -1): Answer =
+  result.passedFd = fd
+  if r.failure.isSome:
+    let f = r.failure.get
+    result.failed = true
+    result.code = f.code
+    if f.message.isSome:
+      result.hasMessage = true
+      result.message = f.message.get
+    if f.detail.isSome:
+      result.hasDetail = true
+      result.detail = f.detail.get
+  elif r.proto_info.isSome:
+    result.protoInfo = r.proto_info.get
 
 func failureOf*(a: Answer): InvocationFailure =
   ## A failed answer's status, as the module reads it.

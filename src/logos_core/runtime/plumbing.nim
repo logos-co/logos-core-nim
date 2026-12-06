@@ -940,6 +940,10 @@ type
     rqHostedResult
       ## [plan §2.8] a hosted consumer's connection for its handle completed
       ## its Hello or failed
+    rqHostedConnectPath
+      ## [Track B; B-C1] a sandboxed consumer host asks the Runtime to verify
+      ## `conn` belongs to an active authorized route of its attempt and return
+      ## the provider endpoint path so the Runtime can connect and pass the fd
     rqHostedAdmit ## [plan §2.8] one operation through a hosted handle
     rqHostedClosed ## [plan §2.8] a hosted handle's connection ended
     rqRemoteCommit

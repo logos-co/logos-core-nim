@@ -1,0 +1,13 @@
+; The constraints of logos-core-nim.resources (logos-core-nim.permission-profile.v2;
+; CAP-0021, CAP-0083, CAP-0084; docs/PERMISSIONS.md).
+; Each present limit is positive; `max_open_files` must be >= 128 because the
+; Module Host moves private descriptors to FirstHighFd (64).
+; Absent optional field in broad is unconstrained.
+; Containment: for each field broad specifies, narrow must specify <= broad.
+
+lcn_permissions.resources = {
+  ? max_memory_bytes: uint64,
+  ? max_open_files: uint32,
+  ? max_file_size_bytes: uint64,
+  ? max_cpu_seconds: uint64,
+}

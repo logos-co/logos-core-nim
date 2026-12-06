@@ -34,6 +34,7 @@ import results
 import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/base/perthread
 import ../runtime/[bell, config, realizer, sidetable]
+import ../sandbox
 
 export realizer, sidetable
 
@@ -563,12 +564,14 @@ proc coreLoop(sh: ptr CoreShared) =
     hostEnded: cfg.hostEnded,
   )
   if cfg.hosted:
-    # [plan §2.5; LOADER §4] Advertised only with a Module Host program (K7:
-    # never `force_release`).
+    # [plan §2.5; LOADER §4; Track B] Advertised only with a Module Host
+    # program (K7: never `force_release`). `sandbox` is advertised only when
+    # the OS sandbox probe succeeds (LDR-0030, LDR-0034, LDR-0051).
+    var placements = @["process"]
+    if sandboxSupported():
+      placements.add("sandbox")
     discard c.r.registerDriver(
-      StrategyDriver(
-        strategy: stHostedDynamic, kind: dkHosted, placements: @["process"]
-      )
+      StrategyDriver(strategy: stHostedDynamic, kind: dkHosted, placements: placements)
     )
   for reg in cfg.statics:
     # [SPEC RUNTIME §13.3] A duplicate binding identifier leaves the first

@@ -46,6 +46,7 @@ import results
 import logos_sdk_common/cbor
 import logos_sdk_common/codegen/common_types
 import ../authority/scopes
+import ../sandbox
 from logos_sdk_common/contracts/rc_types import LogosNSRuntimeControlRouteAccess, decode
 import ./[authz, forwarded]
 
@@ -148,11 +149,16 @@ proc executionScope(
         )
       ]
     ),
-    # [SPEC CA l.320-321; plan §2.11; G272] A hosted execution names its
-    # placement, which needs `local-transport`.
+    # [SPEC CA l.320-321; plan §2.11; G272; Track B] A hosted execution names
+    # its exact placement (`process` or `sandbox`), which needs `local-transport`.
     placements: (
       if q.hosted:
-        Opt.some(@[Placement(kind: PlacementKind.Process)])
+        let pk =
+          case q.placement
+          of "sandbox": PlacementKind.Sandbox
+          of "container": PlacementKind.Container
+          else: PlacementKind.Process
+        Opt.some(@[Placement(kind: pk)])
       else:
         Opt.none(seq[Placement])
     ),
@@ -287,23 +293,49 @@ proc keepsRoute(scopes: openArray[Scope]): bool =
       return true
   false
 
-proc enforceable(s: Scope, profile: PermissionProfile): bool =
-  ## [SPEC CA l.411; CAP-0084, CAP-0068] What this Runtime can enforce. [I93;
-  ## G280] A permission scope whose definition the selected profile has, with
-  ## its active point (Runtime admission).
+proc requestPlacement(scopes: openArray[Scope]): string =
+  for s in scopes:
+    if s.kind == skExecution and s.me.placements.isSome and s.me.placements.get.len == 1:
+      case s.me.placements.get[0].kind
+      of PlacementKind.Sandbox:
+        return "sandbox"
+      of PlacementKind.Process:
+        return "process"
+      of PlacementKind.Container:
+        return "container"
+  ""
+
+proc enforceable(s: Scope, profile: PermissionProfile, reqPlacement = ""): bool =
+  ## [SPEC CA l.411; CAP-0084, CAP-0068; Q2] What this Runtime can enforce for
+  ## `reqPlacement`. Under `sandbox`, only `epOperatingSystem` permissions whose
+  ## constraints are enforceable on this platform are admitted (`host-ambient`
+  ## is rejected). Under `direct` or `process`, only `epRuntimeAdmission`
+  ## permissions are admitted (`epOperatingSystem` is rejected).
   case s.kind
   of skPermission:
-    profile.activeIn(s.pm.permission)
+    if not profile.activeInFor(s.pm.permission, reqPlacement):
+      return false
+    if reqPlacement == "sandbox":
+      return checkSandboxEnforceable(
+        @[PermissionSetting(permission: s.pm.permission, constraints: s.pm.constraints)]
+      ).isOk
+    true
   of skEnrollment:
     false
   of skExecution:
-    # [plan §2.11; G272] `direct`, and since 4b-3 `local-transport` with the
-    # `process` placement, which a Module Host enforces; any other placement
-    # stays unenforceable (I85, G52).
+    # [plan §2.11; G272; Track B] `direct`, `local-transport` with `process`,
+    # and `local-transport` with `sandbox` when the OS sandbox probe succeeded;
+    # `container` (and `sandbox` when unsupported) stays unenforceable.
     var hostedOnly = false
     if s.me.placements.isSome:
       for p in s.me.placements.get:
-        if p.kind != PlacementKind.Process:
+        case p.kind
+        of PlacementKind.Process:
+          discard
+        of PlacementKind.Sandbox:
+          if not sandboxSupported():
+            return false
+        else:
           return false
       hostedOnly = true
     if s.me.modes.isSome:
@@ -348,6 +380,7 @@ proc checkDecision*(
     return err("valid_until does not follow issued_at") # CAP-0111
   if d.allowed_scopes.isSome:
     let allowed = d.allowed_scopes.get
+    let reqPl = requestPlacement(request.scopes)
     for a in allowed:
       # [SPEC CA l.557-559; CAP-0113, CAP-0116, CAP-0117]
       var covered = false
@@ -357,7 +390,7 @@ proc checkDecision*(
           break
       if not covered:
         return err("an allowed scope is not covered by a requested scope")
-      if not enforceable(a, profile):
+      if not enforceable(a, profile, reqPl):
         return err("an allowed scope has no enforcement point here") # CAP-0118
     for q in request.scopes:
       # [CAP-0114]

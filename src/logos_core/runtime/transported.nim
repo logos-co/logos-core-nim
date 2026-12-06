@@ -115,6 +115,11 @@ type
       ## [plan §2.8; part 4b-3.3] a hosted consumer's handle: its connection,
       ## calls, subscriptions and observer are in the consumer's Module Host;
       ## `conn` is the Runtime's number for it, never the I/O thread's
+    targetPath*: string
+      ## [Track B; B-C1] the authorized provider endpoint path for carrier-brokered
+      ## connections on a `placement: "sandbox"` consumer host
+    brokered*: bool
+      ## [Track B; B-C1] true once a brokered socket fd was handed out for `conn`
     host*: pointer ## a hosted link's Module Host (`hostsup.Host`), retained
     observing*: bool
       ## a hosted link's `observe_end` is installed and has not fired: one of

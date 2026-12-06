@@ -42,6 +42,14 @@ when defined(posix):
   proc sockAccept*(fd: cint): cint {.importc: "lcn_accept", cdecl.}
   proc sockSend*(fd: cint, p: pointer, n: csize_t): clong {.importc: "lcn_send", cdecl.}
   proc sockRecv*(fd: cint, p: pointer, n: csize_t): clong {.importc: "lcn_recv", cdecl.}
+  proc sockSendWithFd*(
+    fd: cint, p: pointer, n: csize_t, passFd: cint
+  ): clong {.importc: "lcn_send_with_fd", cdecl.}
+
+  proc sockRecvWithFds*(
+    fd: cint, p: pointer, n: csize_t, fdsOut: ptr cint, maxFds: cint, nfdsOut: ptr cint
+  ): clong {.importc: "lcn_recv_with_fds", cdecl.}
+
   proc shutdownWrite*(fd: cint): cint {.importc: "lcn_shutdown_write", cdecl.}
   proc fdClose*(fd: cint): cint {.importc: "lcn_close", cdecl.}
   proc dupFd*(fd: cint): cint {.importc: "lcn_dup_cloexec", cdecl.}
@@ -403,6 +411,49 @@ elif defined(windows):
     osMajor, osMinor, osBuild, afunixMajor, afunixMinor, afunixBuild, afunixRev:
       ptr uint32
   ): cint {.importc: "lcn_win_build_info", header: winHeader.}
+
+  proc winSandboxProbe*(): cint {.importc: "lcn_win_sandbox_probe", header: winHeader.}
+
+  proc winCreateSandboxJob*(
+    maxProcesses: uint16,
+    maxMemoryBytes: uint64,
+    maxCpuSeconds: uint64,
+    allowSpawn: cint,
+    outJob: ptr uint,
+  ): cint {.importc: "lcn_win_create_sandbox_job", header: winHeader.}
+
+  proc winAcCreate*(
+    profileName: cstring, sidOut: ptr char, sidCap: cint
+  ): cint {.importc: "lcn_win_ac_create", header: winHeader.}
+
+  proc winAcDelete*(
+    profileName: cstring
+  ): cint {.importc: "lcn_win_ac_delete", header: winHeader.}
+
+  proc winAcGrantPath*(
+    sidStr, path: cstring, accessMode: cint
+  ): cint {.importc: "lcn_win_ac_grant_path", header: winHeader.}
+
+  proc winAcRevokePath*(
+    sidStr, path: cstring
+  ): cint {.importc: "lcn_win_ac_revoke_path", header: winHeader.}
+
+  proc winSpawnSandbox*(
+    exe, cmdline: cstring,
+    envEntries: cstringArray,
+    nenv: cint,
+    workdir: cstring,
+    handles: ptr uint,
+    nhandles: cint,
+    job: uint,
+    useStdHandles: cint,
+    stdinH, stdoutH, stderrH: uint,
+    extraFlags: uint32,
+    acSidStr: cstring,
+    allowNetOutbound, allowNetListen, allowSpawn: cint,
+    outProc, outThread: ptr uint,
+    outPid: ptr uint32,
+  ): cint {.importc: "lcn_win_spawn_sandbox", header: winHeader.}
 
   proc cEagain(): cint {.importc: "lcn_win_c_eagain", header: winHeader.}
   proc cEwouldblock(): cint {.importc: "lcn_win_c_ewouldblock", header: winHeader.}

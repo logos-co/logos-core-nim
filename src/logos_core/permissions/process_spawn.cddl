@@ -1,0 +1,8 @@
+; The constraints of logos-core-nim.process-spawn (logos-core-nim.permission-profile.v2;
+; CAP-0021, CAP-0083, CAP-0084; docs/PERMISSIONS.md).
+; `max_processes` (when present): 1..1024. Absent in broad is unconstrained.
+; Containment: when broad specifies max_processes, narrow must specify <= broad.
+
+lcn_permissions.process_spawn = {
+  ? max_processes: uint16,
+}

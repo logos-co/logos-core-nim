@@ -110,6 +110,25 @@ int lcn_win_build_info(uint32_t *os_major, uint32_t *os_minor, uint32_t *os_buil
                        uint32_t *afunix_major, uint32_t *afunix_minor,
                        uint32_t *afunix_build, uint32_t *afunix_rev);
 
+/* Track B (Phase 4; B-C7): AppContainer + extended Job Object + child mitigation */
+int lcn_win_sandbox_probe(void);
+int lcn_win_create_sandbox_job(uint16_t max_processes, uint64_t max_memory_bytes,
+                               uint64_t max_cpu_seconds, int allow_spawn,
+                               uintptr_t *out_job);
+int lcn_win_ac_create(const char *profile_name, char *sid_out, int sid_cap);
+int lcn_win_ac_delete(const char *profile_name);
+int lcn_win_ac_grant_path(const char *sid_str, const char *path, int access_mode);
+int lcn_win_ac_revoke_path(const char *sid_str, const char *path);
+int lcn_win_spawn_sandbox(const char *exe, const char *cmdline,
+                          const char *const *env_entries, int nenv,
+                          const char *workdir, const uintptr_t *handles,
+                          int nhandles, uintptr_t job, int use_std_handles,
+                          uintptr_t stdin_h, uintptr_t stdout_h, uintptr_t stderr_h,
+                          uint32_t extra_flags, const char *ac_sid_str,
+                          int allow_net_outbound, int allow_net_listen,
+                          int allow_spawn, uintptr_t *out_proc,
+                          uintptr_t *out_thread, uint32_t *out_pid);
+
 /* Constants */
 int lcn_win_c_eagain(void);
 int lcn_win_c_ewouldblock(void);

@@ -100,7 +100,9 @@ lcn.rs_implementation =
   { strategy: "direct_static", binding: tstr .size (1..128) } /
   { strategy: "direct_dynamic", artifact: lcn.rs_artifact } /
   { strategy: "hosted_dynamic", placement: "process", artifact: lcn.rs_artifact } /
-  { strategy: "package", placement: "process", package: lcn.rs_package_pin }
+  { strategy: "hosted_dynamic", placement: "sandbox", artifact: lcn.rs_artifact } /
+  { strategy: "package", placement: "process", package: lcn.rs_package_pin } /
+  { strategy: "package", placement: "sandbox", package: lcn.rs_package_pin }
 
 lcn.rs_package_pin = {
   package: tstr .size (1..128),

@@ -99,7 +99,12 @@ type
       ## execution that is already running (`execution_renewal`)
     hosted*: bool
       ## [SPEC CA l.320-321; plan §2.11; G272] an execution in a Module Host:
-      ## mode `local-transport`, placement `process`; false: `direct`
+      ## mode `local-transport` with `placement` (`process` or `sandbox`);
+      ## false: `direct`
+    placement*: string
+      ## [Track B] exact hosted placement (`"process"` or `"sandbox"`); empty
+      ## with `hosted == true` defaults to `"process"` for callers that set
+      ## `hosted` alone
     package*: string
       ## [5-8; PKG-0346, PKG-0512] package name for package-backed `aaExecute`
     version*: string
@@ -250,7 +255,8 @@ func key*(q: AuthzRequest): string =
     q.targetRuntime & "\x1F" & q.module & "\x1F" & q.route & "\x1F" & q.instance & "\x1F" &
     q.provider & "\x1F" & hexOf(q.contract) & "\x1F" & hexOf(q.declaration) & "\x1F" &
     hexOf(q.access) & "\x1F" & $q.providerSelector & "\x1F" & $q.renewal & "\x1F" &
-    $q.filters & "\x1F" & q.package & "\x1F" & q.version & "\x1F" & q.artifact
+    $q.filters & "\x1F" & q.package & "\x1F" & q.version & "\x1F" & q.artifact & "\x1F" &
+    q.placement
 
 proc retain*(a: var Authorizer, answer: AuthzAnswer) =
   ## Keeps one answer for observation, the oldest dropped first.

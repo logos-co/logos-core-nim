@@ -64,6 +64,7 @@ import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/[accept, outcome, surface]
 import ../transport/io/api except decodeMessage
 import ../transport/io/loop
+import ../transport/io/sock
 import
   ../runtime/[callcheck, entryframe, firstfresh, hostio, subend],
   logos_sdk_common/contracts/rc_types
@@ -379,6 +380,9 @@ var
   timerMade: bool ## under `cl`: `timer` was started and not yet joined
   timerStop: bool ## under `cl`: the release ends the timer and arms no other
   timer: Thread[void]
+  sandboxBrokered: Atomic[bool]
+    ## [Track B; B-C1] when true, route connections are brokered over CarrierFd
+    ## instead of calling socket(AF_UNIX)/connect() inside the sandbox
 
 # Workers --------------------------------------------------------------------------------
 
@@ -2006,46 +2010,90 @@ proc materialize*(
   l.refs = 1
   var cmd: IoCommand
   var started: Result[void, string]
-  withLock cl:
-    started = ensureLoop()
-    if started.isOk:
-      l.next = links
-      links = l
-      takeEarlyLocked(l)
-      # [plan §2.8; R18] The ticket exists only transiently: wiped here and in
-      # the command once it is queued.
-      cmd = IoCommand(
-        conn: l.num,
-        kind: IoCommandKind.cmdConnect,
-        path: legPath,
-        expected:
-          when defined(windows):
-            PeerIdentity(
-              uid: 0,
-              runtimeHandle: hs.parentHandle,
-              expectedSid:
-                if a.uid == 0:
-                  $cast[cstring](addr hs.selfSid[0])
-                else:
-                  "S-1-0-0",
-            )
+  var brokerFailed = false
+  let expectedPeer =
+    when defined(windows):
+      PeerIdentity(
+        uid: 0,
+        runtimeHandle: hs.parentHandle,
+        expectedSid:
+          if a.uid == 0:
+            $cast[cstring](addr hs.selfSid[0])
           else:
-            PeerIdentity(uid: a.uid),
-        module: a.module,
-        ticket: legTicket,
-        selected: ContractInput(root: root, schema: input, system: true),
-        firstId: 0,
+            "S-1-0-0",
       )
+    else:
+      PeerIdentity(uid: a.uid)
+  var adoptedFd: cint = -1
+  if sandboxBrokered.load:
+    # [Track B; B-C1; LOADER §5.4] Ask the Runtime to connect to the authorized
+    # provider endpoint for `l.num` and transfer the connected socket fd over
+    # CarrierFd (SCM_RIGHTS on POSIX, WSADuplicateSocketW on Windows).
+    let cid = nextId()
+    let cr = request(toMessage(LcnCarrierConnectRoute(id: cid, link: l.num)), cid)
+    if cr.failed:
+      brokerFailed = true
+    else:
+      when defined(posix):
+        adoptedFd = cr.passedFd
+      elif defined(windows):
+        if cr.protoInfo.len > 0:
+          adoptedFd =
+            winAdoptDuplicatedSocket(unsafeAddr cr.protoInfo[0], cint(cr.protoInfo.len))
+      if adoptedFd < 0:
+        brokerFailed = true
+  withLock cl:
+    if not brokerFailed:
+      started = ensureLoop()
+      if started.isOk:
+        l.next = links
+        links = l
+        takeEarlyLocked(l)
+        # [plan §2.8; R18] The ticket exists only transiently: wiped here and in
+        # the command once it is queued.
+        if sandboxBrokered.load:
+          cmd = IoCommand(
+            conn: l.num,
+            kind: IoCommandKind.cmdAdoptCaller,
+            adoptFd: adoptedFd,
+            adoptExpected: expectedPeer,
+            adoptModule: a.module,
+            adoptTicket: legTicket,
+            adoptSelected: ContractInput(root: root, schema: input, system: true),
+            adoptFirstId: 0,
+          )
+        else:
+          cmd = IoCommand(
+            conn: l.num,
+            kind: IoCommandKind.cmdConnect,
+            path: legPath,
+            expected: expectedPeer,
+            module: a.module,
+            ticket: legTicket,
+            selected: ContractInput(root: root, schema: input, system: true),
+            firstId: 0,
+          )
   zeroMem(addr legTicket[0], sizeof(legTicket))
   var sent = sbStopped
-  if started.isOk:
+  if not brokerFailed and started.isOk:
     sent = cloop.trySubmit(cmd)
     # A queued command was moved, and reset with its ticket; one the loop did
     # not take still holds it.
     if cmd.kind == IoCommandKind.cmdConnect:
       zeroMem(addr cmd.ticket[0], cmd.ticket.len)
+    elif cmd.kind == IoCommandKind.cmdAdoptCaller:
+      zeroMem(addr cmd.adoptTicket[0], cmd.adoptTicket.len)
+      if sent != sbOk and cmd.adoptFd >= 0:
+        discard fdClose(cmd.adoptFd)
+  elif adoptedFd >= 0:
+    discard fdClose(adoptedFd)
   var report = LcnCarrierRcLinkResult(id: nextId(), link: l.num)
-  if started.isErr or sent != sbOk:
+  if brokerFailed:
+    report.cause = Opt.some(uint8(ord(cfConnect)))
+    report.code = Opt.some(uint8(ord(ecTransport)))
+    withLock cl:
+      l.phase = lpClosed
+  elif started.isErr or sent != sbOk:
     report.cause = Opt.some(uint8(ord(cfShutdown)))
     report.code = Opt.some(uint8(ord(ecNotReady)))
     withLock cl:
@@ -2104,6 +2152,11 @@ proc materialize*(
   LogosResult()
 
 # Startup and release ---------------------------------------------------------------------------
+
+proc setConsumerSandboxBrokered*(on: bool) =
+  ## [Track B; B-C1] Enables carrier-brokered route connections on a sandboxed
+  ## host so it never invokes `socket(AF_UNIX)` or `connect()`.
+  sandboxBrokered.store(on)
 
 proc initConsumer*() =
   ## Main thread, at startup.

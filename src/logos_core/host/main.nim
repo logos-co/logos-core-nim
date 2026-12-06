@@ -46,9 +46,11 @@ elif defined(windows):
 
 import results
 import logos_sdk_common/abi/[checks, types]
-import logos_sdk_common/base/[perthread, wipe]
+import logos_sdk_common/base/[perthread, utf8clip, wipe]
 import logos_sdk_common/iface/accept
 import ../runtime/realizer
+import ../sandbox
+from ../runtime/hostsup import SandboxFlag
 when defined(lcnWipeAudit):
   import logos_sdk_common/base/wipeaudit
 import ../transport/io/sock
@@ -92,6 +94,9 @@ var
   lifeCh: ptr Channel[seq[byte]]
   lifeThread: Thread[void]
   maxPayloadDepth: int ## [plan §2.7] what `init` carried, for the endpoint's checks
+  sandboxActive: bool ## [Track B; B-C2] set on main thread before spawning threads
+  sandboxArtifactPath: cstring ## shared immutable copy set before spawning threads
+  sandboxStateDir: cstring ## shared immutable copy (nil: none)
 
 # Lane 0: the lifecycle thread ------------------------------------------------------------
 
@@ -144,6 +149,21 @@ proc initialize(life: var Lifecycle, m: LcnCarrierInit) =
     carrierLost(
       "an init with system_endpoint for a host that is not the marked provider"
     )
+  if sandboxActive:
+    # [Track B; B-C2] Defense-in-depth: verify `init` matches the locked-down
+    # artifact and state_dir authorized in the pre-dlopen sandbox frame.
+    let expectedArt =
+      if sandboxArtifactPath != nil:
+        $sandboxArtifactPath
+      else:
+        ""
+    let expectedState =
+      if sandboxStateDir != nil:
+        Opt.some($sandboxStateDir)
+      else:
+        Opt.none(string)
+    if m.artifact_path != expectedArt or m.state_dir != expectedState:
+      carrierLost("init artifact_path or state_dir does not match sandbox policy")
   maxPayloadDepth = int(min(m.max_payload_depth, uint64(high(int32))))
   # [plan §2.8] A consumer's own connections use the Runtime's limits.
   setConsumerTransport(m.transport.get(@[]), maxPayloadDepth)
@@ -344,7 +364,7 @@ when defined(lcnWipeAudit):
     f = encode(m).valueOr:
       carrierLost("an init does not encode")
 
-proc route(f: var seq[byte]) =
+proc route(f: var seq[byte], receivedFds: var seq[cint]) =
   ## Main thread: one frame to whoever handles its kind.
   var m = decodeMessage(f).valueOr:
     # [SPEC INTERFACE l.375] Not the codec's text: its path may hold a value
@@ -373,6 +393,16 @@ proc route(f: var seq[byte]) =
   of K.lcn_Carrier_rc_reply:
     let r = m.arm_lcn_Carrier_rc_reply
     answered(r.id, answerOf(r))
+  of K.lcn_Carrier_connect_route_reply:
+    let r = m.arm_lcn_Carrier_connect_route_reply
+    var fd: cint = -1
+    if r.passed_fd.get(false):
+      when defined(posix):
+        if receivedFds.len == 0:
+          carrierLost("connect_route_reply missing SCM_RIGHTS fd")
+        fd = receivedFds[0]
+        receivedFds.delete(0)
+    answered(r.id, answerOf(r, fd))
   of K.lcn_Carrier_rc_delivery:
     delivered(f)
   of K.lcn_Carrier_async_done:
@@ -396,20 +426,30 @@ proc route(f: var seq[byte]) =
   else:
     carrierLost("an unexpected message: " & $m.kind)
 
-proc carrierLoop() {.noreturn.} =
-  var reader = newCarrierReader()
+proc carrierLoop(
+    reader: var FrameReader,
+    initialFrames: var seq[seq[byte]],
+    receivedFds: var seq[cint],
+) {.noreturn.} =
+  for f in initialFrames.mitems:
+    route(f, receivedFds)
+  initialFrames.setLen(0)
   var frames: seq[seq[byte]]
   while true:
     when defined(posix):
       var p = TPollfd(fd: hs.fd, events: POLLIN)
       discard posix.poll(addr p, 1, -1)
+      var newFds: seq[cint]
+      let (outcome, why) = readFramesWithFds(hs.fd, reader, frames, newFds)
+      for fd in newFds:
+        receivedFds.add(fd)
     elif defined(windows):
       var fd = hs.fd
       var ready: uint8
       discard winPollSockets(0, addr fd, 1, 0, -1, addr ready, nil)
-    let (outcome, why) = readFrames(hs.fd, reader, frames)
+      let (outcome, why) = readFrames(hs.fd, reader, frames)
     for f in frames.mitems:
-      route(f)
+      route(f, receivedFds)
     frames.setLen(0)
     case outcome
     of roFrames:
@@ -420,6 +460,94 @@ proc carrierLoop() {.noreturn.} =
       carrierLost(why)
     of roFailed:
       carrierLost(why)
+
+proc sharedCopy(s: string): cstring =
+  let p = cast[cstring](allocShared0(s.len + 1))
+  if s.len > 0:
+    copyMem(p, unsafeAddr s[0], s.len)
+  p
+
+proc policyFromMsg(sb: LcnCarrierSandbox): SandboxPolicy =
+  result.fsRead = sb.fs_read.get(@[])
+  result.fsWrite = sb.fs_write.get(@[])
+  result.netOutbound = NetRule(
+    tcp: sb.net_outbound_tcp,
+    udp: sb.net_outbound_udp,
+    scope:
+      case sb.net_outbound_scope
+      of 1'u8: nsLoopback
+      of 2'u8: nsAny
+      else: nsNone
+    ,
+    tcpPorts: sb.net_outbound_tcp_ports.get(@[]),
+  )
+  result.netListen = NetRule(
+    tcp: sb.net_listen_tcp,
+    udp: sb.net_listen_udp,
+    scope:
+      case sb.net_listen_scope
+      of 1'u8: nsLoopback
+      of 2'u8: nsAny
+      else: nsNone
+    ,
+    tcpPorts: sb.net_listen_tcp_ports.get(@[]),
+  )
+  result.processSpawn = sb.process_spawn
+  result.maxProcesses = sb.max_processes
+  result.maxMemoryBytes = sb.max_memory_bytes
+  result.maxOpenFiles = sb.max_open_files
+  result.maxFileSizeBytes = sb.max_file_size_bytes
+  result.maxCpuSeconds = sb.max_cpu_seconds
+
+proc applyInitialSandbox(
+    reader: var FrameReader,
+    remainingFrames: var seq[seq[byte]],
+    receivedFds: var seq[cint],
+) =
+  ## [Track B; B-C2] Runs on the single-threaded main thread immediately after
+  ## `initHostShared`, BEFORE `initBinding()`, `initConsumer()`, `lifeThread`,
+  ## and `mapStaged()` (`dlopen`). Reads the initial `lcn.carrier_sandbox`
+  ## frame, installs OS sandbox controls, and sends `lcn.carrier_sandbox_ack`.
+  ## Any failure fails closed with `exit(70)` before any module code loads.
+  var frames: seq[seq[byte]]
+  while frames.len == 0:
+    when defined(posix):
+      var p = TPollfd(fd: hs.fd, events: POLLIN)
+      discard posix.poll(addr p, 1, -1)
+      var newFds: seq[cint]
+      let (outcome, why) = readFramesWithFds(hs.fd, reader, frames, newFds)
+      for fd in newFds:
+        receivedFds.add(fd)
+    elif defined(windows):
+      var fd = hs.fd
+      var ready: uint8
+      discard winPollSockets(0, addr fd, 1, 0, -1, addr ready, nil)
+      let (outcome, why) = readFrames(hs.fd, reader, frames)
+    if frames.len == 0 and outcome != roFrames:
+      carrierLost(if why.len > 0: why else: "carrier closed before sandbox policy")
+  let first = frames[0]
+  for i in 1 ..< frames.len:
+    remainingFrames.add(frames[i])
+  let m = decodeMessage(first).valueOr:
+    carrierLost("initial sandbox frame does not decode")
+  if m.kind != LcnCarrierMessageKind.lcn_Carrier_sandbox:
+    carrierLost("expected initial sandbox message, got " & $m.kind)
+  let sb = m.arm_lcn_Carrier_sandbox
+  let pol = policyFromMsg(sb)
+  let applied = applySandbox(sb.artifact_path, sb.state_dir, pol)
+  if applied.isErr:
+    hs.stopping.store(true)
+    send(
+      toMessage(
+        LcnCarrierSandboxAck(id: sb.id, error: Opt.some(clipUtf8(applied.error, 512)))
+      )
+    )
+    exitnow(ExitCarrierLost)
+  sandboxActive = true
+  sandboxArtifactPath = sharedCopy(sb.artifact_path)
+  if sb.state_dir.isSome:
+    sandboxStateDir = sharedCopy(sb.state_dir.get)
+  send(toMessage(LcnCarrierSandboxAck(id: sb.id)))
 
 # Startup ---------------------------------------------------------------------------------
 
@@ -486,12 +614,14 @@ from logos_sdk_common/base/parentwatch import bindToParent, parentArg
 
 proc runHost*() {.noreturn.} =
   ## The whole program.
+  let args = commandLineParams()
+  let sandboxFlag = SandboxFlag in args
   when defined(posix):
     discard signal(SIGPIPE, SIG_IGN)
     # [G264, amended 2026-11-21] The parent watch first, then the parent the
     # Runtime named compared with this process's: a Runtime that ended before
     # the watch was set is noticed here.
-    let parent = parentArg(commandLineParams()).valueOr:
+    let parent = parentArg(args).valueOr:
       notStarted("no --parent=<pid> argument")
     let bound = bindToParent(parent)
     if bound.isErr:
@@ -504,11 +634,12 @@ proc runHost*() {.noreturn.} =
   elif defined(windows):
     if not unixStreamSupported():
       notStarted("hosted placement is not supported on this Windows build")
-    disableBackupPrivileges().isOkOr:
-      notStarted(error)
+    if not sandboxFlag:
+      # [B-C7] AppContainer tokens do not hold SeBackupPrivilege/SeRestorePrivilege.
+      disableBackupPrivileges().isOkOr:
+        notStarted(error)
     ignoreConsoleSignals().isOkOr:
       notStarted(error)
-    let args = commandLineParams()
     let parent = parentArg(args).valueOr:
       notStarted("no --parent=<pid> argument")
     let parentH = parseU64Flag(args, "--parent-handle=").valueOr:
@@ -549,16 +680,25 @@ proc runHost*() {.noreturn.} =
       carrierLost("the parent " & $parent & " is gone or does not match parent handle")
     if not wouldBlock(winWaitProcess(uint(parentH), 0'u32, nil)):
       carrierLost("the parent " & $parent & " is gone")
-    try:
-      createThread(parentWatchThread, parentWatcherMain, parentH)
-    except Exception:
-      carrierLost("the parent watcher thread cannot start")
     var sidBuf: array[256, char]
     let sidLen = winSelfSidRaw(addr sidBuf[0], cint(sidBuf.len))
     if sidLen <= 0:
       carrierLost("cannot read current user SID")
     let selfSid = $cast[cstring](addr sidBuf[0])
     initHostShared(fd, parentHandle = parentH, selfSid = selfSid)
+  var reader = newCarrierReader()
+  var initialFrames: seq[seq[byte]]
+  var receivedFds: seq[cint]
+  if sandboxFlag:
+    # [Track B; B-C2] Single-threaded pre-dlopen OS sandbox lockdown BEFORE
+    # starting any threads (`parentWatchThread`, `lifeThread`) or binding/dlopen.
+    applyInitialSandbox(reader, initialFrames, receivedFds)
+    setConsumerSandboxBrokered(true)
+  when defined(windows):
+    try:
+      createThread(parentWatchThread, parentWatcherMain, hs.parentHandle)
+    except Exception:
+      carrierLost("the parent watcher thread cannot start")
   initBinding()
   initConsumer()
   lifeCh = createShared(Channel[seq[byte]])
@@ -567,4 +707,4 @@ proc runHost*() {.noreturn.} =
     createThread(lifeThread, lifecycleMain)
   except Exception:
     carrierLost("the lifecycle thread cannot start")
-  carrierLoop()
+  carrierLoop(reader, initialFrames, receivedFds)

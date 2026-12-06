@@ -67,6 +67,13 @@ template arm(T: typedesc, k, field: untyped) =
   func toMessage*(x: sink T): LcnCarrierMessage =
     LcnCarrierMessage(kind: LcnCarrierMessageKind.k, field: x)
 
+arm(LcnCarrierSandbox, lcn_Carrier_sandbox, arm_lcn_Carrier_sandbox)
+arm(LcnCarrierSandboxAck, lcn_Carrier_sandbox_ack, arm_lcn_Carrier_sandbox_ack)
+arm(LcnCarrierConnectRoute, lcn_Carrier_connect_route, arm_lcn_Carrier_connect_route)
+arm(
+  LcnCarrierConnectRouteReply, lcn_Carrier_connect_route_reply,
+  arm_lcn_Carrier_connect_route_reply,
+)
 arm(LcnCarrierInit, lcn_Carrier_init, arm_lcn_Carrier_init)
 arm(LcnCarrierApply, lcn_Carrier_apply, arm_lcn_Carrier_apply)
 arm(LcnCarrierRelease, lcn_Carrier_release, arm_lcn_Carrier_release)
@@ -254,6 +261,38 @@ proc sendFrame*(
   withLock w.lock:
     result = sendAll(w.fd, f, alive, ctx)
 
+when defined(posix):
+  proc sendFrameWithFd*(
+      w: var CarrierWriter,
+      f: openArray[byte],
+      passFd: cint,
+      alive: AliveFn = nil,
+      ctx: pointer = nil,
+  ): Result[void, string] =
+    ## [Track B; B-C1] Sends one whole frame under `w.lock`, attaching `passFd`
+    ## via `SCM_RIGHTS` to the first chunk so the receiver's `SCM_RIGHTS` queue
+    ## matches `connect_route_reply(passed_fd: true)` frames in exact FIFO order.
+    if f.len == 0 or passFd < 0:
+      return err("invalid frame or fd for SCM_RIGHTS")
+    withLock w.lock:
+      var off = 0
+      while off == 0:
+        let n = sockSendWithFd(w.fd, unsafeAddr f[0], csize_t(f.len), passFd)
+        if n > 0:
+          off = int(n)
+          break
+        let retry = wouldBlock(n) or cint(-n) == posix.EINTR
+        if n == 0 or not retry:
+          return err("the carrier is closed (" & $(-n) & ")")
+        var p = TPollfd(fd: w.fd, events: POLLOUT)
+        discard posix.poll(addr p, 1, WriteStepMs)
+        if alive != nil and not alive(ctx):
+          return err("the other side has ended")
+      if off < f.len:
+        result = sendAll(w.fd, f.toOpenArray(off, f.high), alive, ctx)
+      else:
+        result = ok()
+
 # Reading -------------------------------------------------------------------------------
 
 type ReadOutcome* = enum
@@ -291,3 +330,36 @@ proc readFrames*(
   for f in got.get:
     frames.add(f)
   (roFrames, "")
+
+when defined(posix):
+  proc readFramesWithFds*(
+      fd: cint, r: var FrameReader, frames: var seq[seq[byte]], passedFds: var seq[cint]
+  ): (ReadOutcome, string) =
+    ## [Track B; B-C1] One `recvmsg` on a readable carrier: completes frames
+    ## and appends any received `SCM_RIGHTS` fds to `passedFds` in FIFO order.
+    var buf: array[65536, byte]
+    var fds: array[8, cint]
+    var nfds: cint = 0
+    let n = sockRecvWithFds(
+      fd, addr buf[0], csize_t(buf.len), addr fds[0], cint(fds.len), addr nfds
+    )
+    for i in 0 ..< int(nfds):
+      passedFds.add(fds[i])
+    if n == 0:
+      return (roClosed, "the carrier was closed")
+    if n < 0:
+      let retry = wouldBlock(n) or cint(-n) == posix.EINTR
+      if retry:
+        return (roFrames, "")
+      if cint(-n) == posix.ECONNRESET:
+        return (roClosed, "the carrier was closed")
+      return (roFailed, "the carrier failed (" & $(-n) & ")")
+    let got = r.feed(buf.toOpenArray(0, int(n) - 1))
+    if got.isErr:
+      return (
+        roFailed,
+        "a carrier frame of " & $got.error.declared & " bytes is over the limit",
+      )
+    for f in got.get:
+      frames.add(f)
+    (roFrames, "")

@@ -161,6 +161,8 @@ when unixStream:
       io.release(c, cmd.releaseBytes)
     of cmdConnect:
       io.connect(cmd)
+    of cmdAdoptCaller:
+      io.adoptCaller(cmd)
     of cmdCall:
       io.call(c, cmd)
     of cmdCancel:
@@ -206,6 +208,19 @@ else:
       )
     of cmdConnect:
       zeroMem(addr cmd.ticket[0], cmd.ticket.len)
+      io.emit(
+        IoEvent(
+          conn: cmd.conn,
+          kind: evConnectFailed,
+          failCode: ecTransport,
+          failCause: cfUnsupported,
+          failMsg: "unix-stream is not supported on this platform",
+        )
+      )
+    of cmdAdoptCaller:
+      zeroMem(addr cmd.adoptTicket[0], cmd.adoptTicket.len)
+      if cmd.adoptFd >= 0:
+        discard fdClose(cmd.adoptFd)
       io.emit(
         IoEvent(
           conn: cmd.conn,

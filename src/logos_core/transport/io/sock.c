@@ -192,6 +192,103 @@ long lcn_recv(int fd, void *p, size_t n) {
   }
 }
 
+/* [Track B; B-C1; LOADER §5.4] Sends bytes [p, p+n) with one ancillary socket
+   fd via SCM_RIGHTS on an AF_UNIX stream socket. Returns bytes sent (>0) or
+   negated errno. On EAGAIN/EWOULDBLOCK nothing (neither bytes nor fd) was sent. */
+long lcn_send_with_fd(int sock, const void *p, size_t n, int pass_fd) {
+  if (n == 0 || pass_fd < 0) return -EINVAL;
+  struct iovec iov;
+  iov.iov_base = (void *)p;
+  iov.iov_len = n;
+  union {
+    char buf[CMSG_SPACE(sizeof(int))];
+    struct cmsghdr align;
+  } cmsg_u;
+  memset(&cmsg_u, 0, sizeof cmsg_u);
+  struct msghdr msg;
+  memset(&msg, 0, sizeof msg);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = cmsg_u.buf;
+  msg.msg_controllen = sizeof cmsg_u.buf;
+  struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+  cm->cmsg_level = SOL_SOCKET;
+  cm->cmsg_type = SCM_RIGHTS;
+  cm->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
+#ifdef MSG_NOSIGNAL
+  const int flags = MSG_NOSIGNAL;
+#else
+  const int flags = 0;
+#endif
+  for (;;) {
+    ssize_t r = sendmsg(sock, &msg, flags);
+    if (r >= 0) return (long)r;
+    if (errno != EINTR) return neg();
+  }
+}
+
+/* [Track B; B-C1] Receives bytes into [p, p+n) and extracts any SCM_RIGHTS
+   descriptors into fds_out[0..max_fds-1], writing the count to *nfds_out.
+   Every received fd gets O_NONBLOCK, FD_CLOEXEC and SO_NOSIGPIPE. */
+long lcn_recv_with_fds(int sock, void *p, size_t n, int *fds_out, int max_fds,
+                       int *nfds_out) {
+  if (nfds_out) *nfds_out = 0;
+  struct iovec iov;
+  iov.iov_base = p;
+  iov.iov_len = n;
+  union {
+    char buf[CMSG_SPACE(sizeof(int) * 8)];
+    struct cmsghdr align;
+  } cmsg_u;
+  memset(&cmsg_u, 0, sizeof cmsg_u);
+  struct msghdr msg;
+  memset(&msg, 0, sizeof msg);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = cmsg_u.buf;
+  msg.msg_controllen = sizeof cmsg_u.buf;
+#ifdef MSG_CMSG_CLOEXEC
+  const int flags = MSG_CMSG_CLOEXEC;
+#else
+  const int flags = 0;
+#endif
+  ssize_t r;
+  for (;;) {
+    r = recvmsg(sock, &msg, flags);
+    if (r >= 0) break;
+    if (errno != EINTR) return neg();
+  }
+  int count = 0;
+  for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL;
+       cm = CMSG_NXTHDR(&msg, cm)) {
+    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+      size_t payload = 0;
+      if (cm->cmsg_len >= CMSG_LEN(0)) {
+        payload = cm->cmsg_len - CMSG_LEN(0);
+      }
+      int nf = (int)(payload / sizeof(int));
+      const unsigned char *data = CMSG_DATA(cm);
+      for (int i = 0; i < nf; i++) {
+        int fd = -1;
+        memcpy(&fd, data + (size_t)i * sizeof(int), sizeof(int));
+        if (fd < 0) continue;
+        if (fds_out && count < max_fds) {
+          if (set_flags(fd) < 0) {
+            close(fd);
+            continue;
+          }
+          fds_out[count++] = fd;
+        } else {
+          close(fd);
+        }
+      }
+    }
+  }
+  if (nfds_out) *nfds_out = count;
+  return (long)r;
+}
+
 int lcn_shutdown_write(int fd) { return shutdown(fd, SHUT_WR) < 0 ? neg() : 0; }
 
 int lcn_close(int fd) { return close(fd) < 0 ? neg() : 0; }

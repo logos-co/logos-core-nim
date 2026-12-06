@@ -1,0 +1,545 @@
+## Desktop OS sandboxing (`placement: "sandbox"`; Track B; CAP-0084, LDR-0030,
+## LDR-0051, LDR-0067, LDR-0141, SEC-0021, SEC-0037, SEC-0039).
+##
+## - Startup probe (`sandboxCapabilities`) detects whether this OS/kernel/build
+##   can enforce `placement: "sandbox"` and which optional constraints it can
+##   enforce. Loader advertises `sandbox: true` ONLY when `supported == true`.
+## - `compileSandboxPolicy` parses the installed `epOperatingSystem` permission
+##   snapshot, enforces platform capability checks (fail-closed on unsupported
+##   constraints, B-C6/Q3/Q7), canonicalizes all filesystem paths via `realpath`
+##   (B-C5), and verifies no `fs-write` grant aliases or encloses Runtime
+##   `store_dir`, `work_dir`, or `endpoint_dir`.
+## - `applySandbox` installs OS controls on the single-threaded Module Host
+##   BEFORE spawning any threads or calling `dlopen()` (B-C2).
+
+{.push raises: [], gcsafe.}
+
+import std/[algorithm, os, strutils]
+import results
+import logos_sdk_common/cbor
+import logos_sdk_common/crypto/blake3
+import ./[directstatic, permissions]
+
+when defined(posix):
+  proc cRealpath(
+    path: cstring, resolved: cstring
+  ): cstring {.importc: "realpath", header: "<stdlib.h>".}
+
+  proc cFree(p: pointer) {.importc: "free", header: "<stdlib.h>".}
+
+when defined(linux) and not defined(android) and not DirectStaticOnly:
+  {.compile: "host/sandbox_linux.c".}
+  const SandboxLinuxHeader = currentSourcePath().parentDir / "host/sandbox_linux.h"
+
+  type SandboxLinuxCfg {.
+    importc: "lcn_sandbox_linux_cfg_t", header: SandboxLinuxHeader, bycopy
+  .} = object
+    artifact_path: cstring
+    state_dir: cstring
+    fs_read: cstringArray
+    fs_read_len: cint
+    fs_write: cstringArray
+    fs_write_len: cint
+    net_outbound_tcp: cint
+    net_outbound_udp: cint
+    net_outbound_scope: cint
+    net_outbound_tcp_ports: ptr uint16
+    net_outbound_tcp_ports_len: cint
+    net_listen_tcp: cint
+    net_listen_udp: cint
+    net_listen_scope: cint
+    net_listen_tcp_ports: ptr uint16
+    net_listen_tcp_ports_len: cint
+    process_spawn: cint
+    max_processes: uint16
+    max_memory_bytes: uint64
+    max_open_files: uint32
+    max_file_size_bytes: uint64
+    max_cpu_seconds: uint64
+
+  proc cSandboxLinuxProbe(): cint {.
+    importc: "lcn_sandbox_linux_probe", header: SandboxLinuxHeader
+  .}
+
+  proc cSandboxLinuxApply(
+    cfg: ptr SandboxLinuxCfg, errbuf: ptr char, errcap: cint
+  ): cint {.importc: "lcn_sandbox_linux_apply", header: SandboxLinuxHeader.}
+
+elif defined(macosx) and not defined(ios) and not DirectStaticOnly:
+  {.compile: "host/sandbox_darwin.c".}
+  const SandboxDarwinHeader = currentSourcePath().parentDir / "host/sandbox_darwin.h"
+
+  type SandboxDarwinCfg {.
+    importc: "lcn_sandbox_darwin_cfg_t", header: SandboxDarwinHeader, bycopy
+  .} = object
+    artifact_path: cstring
+    state_dir: cstring
+    fs_read: cstringArray
+    fs_read_len: cint
+    fs_write: cstringArray
+    fs_write_len: cint
+    net_outbound_tcp: cint
+    net_outbound_udp: cint
+    net_outbound_scope: cint
+    net_outbound_tcp_ports: ptr uint16
+    net_outbound_tcp_ports_len: cint
+    net_listen_tcp: cint
+    net_listen_udp: cint
+    net_listen_scope: cint
+    net_listen_tcp_ports: ptr uint16
+    net_listen_tcp_ports_len: cint
+    process_spawn: cint
+    max_processes: uint16
+    max_memory_bytes: uint64
+    max_open_files: uint32
+    max_file_size_bytes: uint64
+    max_cpu_seconds: uint64
+
+  proc cSandboxDarwinProbe(): cint {.
+    importc: "lcn_sandbox_darwin_probe", header: SandboxDarwinHeader
+  .}
+
+  proc cSandboxDarwinApply(
+    cfg: ptr SandboxDarwinCfg, errbuf: ptr char, errcap: cint
+  ): cint {.importc: "lcn_sandbox_darwin_apply", header: SandboxDarwinHeader.}
+
+elif defined(windows) and not DirectStaticOnly:
+  from ./transport/io/sock import unixStreamSupported, winFinalPathRaw, winSandboxProbe
+
+export results
+
+type
+  SandboxCapabilities* = object
+    supported*: bool
+    backend*: string
+    landlockAbi*: int
+    supportsTcpPorts*: bool
+    supportsLoopbackScope*: bool
+    supportsMemoryLimit*: bool
+    supportsMaxProcesses*: bool
+    supportsOpenFilesLimit*: bool
+    supportsFileSizeLimit*: bool
+    supportsCpuLimit*: bool
+
+  NetScope* = enum
+    nsNone = 0
+    nsLoopback = 1
+    nsAny = 2
+
+  NetRule* = object
+    tcp*: bool
+    udp*: bool
+    scope*: NetScope
+    tcpPorts*: seq[uint16] ## empty = unconstrained
+
+  SandboxPolicy* = object
+    fsRead*: seq[string]
+    fsWrite*: seq[string]
+    netOutbound*: NetRule
+    netListen*: NetRule
+    processSpawn*: bool
+    maxProcesses*: uint16
+    maxMemoryBytes*: uint64
+    maxOpenFiles*: uint32
+    maxFileSizeBytes*: uint64
+    maxCpuSeconds*: uint64
+
+when defined(lcnTestHooks):
+  import std/atomics
+
+  var forceUnsupportedForTests: Atomic[bool]
+
+  proc setSandboxUnsupportedForTests*(on: bool) =
+    forceUnsupportedForTests.store(on)
+
+proc sandboxCapabilities*(): SandboxCapabilities =
+  ## Probes OS sandbox capability for the current process/deployment.
+  when defined(lcnTestHooks):
+    if forceUnsupportedForTests.load:
+      return SandboxCapabilities(supported: false, backend: "forced-unsupported")
+  when DirectStaticOnly:
+    SandboxCapabilities(supported: false, backend: "none")
+  elif defined(linux) and not defined(android):
+    let abi = int(cSandboxLinuxProbe())
+    if abi >= 1:
+      SandboxCapabilities(
+        supported: true,
+        backend: "linux-landlock-seccomp",
+        landlockAbi: abi,
+        supportsTcpPorts: abi >= 4,
+        supportsLoopbackScope: false,
+        supportsMemoryLimit: false,
+        supportsMaxProcesses: false,
+        supportsOpenFilesLimit: true,
+        supportsFileSizeLimit: true,
+        supportsCpuLimit: true,
+      )
+    else:
+      SandboxCapabilities(supported: false, backend: "none")
+  elif defined(macosx) and not defined(ios):
+    if cSandboxDarwinProbe() != 0:
+      SandboxCapabilities(
+        supported: true,
+        backend: "darwin-seatbelt",
+        supportsTcpPorts: true,
+        supportsLoopbackScope: true,
+        supportsMemoryLimit: false,
+        supportsMaxProcesses: false,
+        supportsOpenFilesLimit: true,
+        supportsFileSizeLimit: true,
+        supportsCpuLimit: true,
+      )
+    else:
+      SandboxCapabilities(supported: false, backend: "none")
+  elif defined(windows):
+    if unixStreamSupported() and winSandboxProbe() != 0:
+      SandboxCapabilities(
+        supported: true,
+        backend: "windows-appcontainer",
+        supportsTcpPorts: false,
+        supportsLoopbackScope: false,
+        supportsMemoryLimit: true,
+        supportsMaxProcesses: true,
+        supportsOpenFilesLimit: false,
+        supportsFileSizeLimit: false,
+        supportsCpuLimit: true,
+      )
+    else:
+      SandboxCapabilities(supported: false, backend: "none")
+  else:
+    SandboxCapabilities(supported: false, backend: "none")
+
+proc sandboxSupported*(): bool =
+  sandboxCapabilities().supported
+
+proc realpathCanonical*(path: string): Result[string, string] =
+  ## [B-C5] Resolves symlinks (such as macOS `/var -> /private/var`,
+  ## `/tmp -> /private/tmp`) to the canonical path. Fails closed if the path
+  ## cannot be resolved.
+  if path.len == 0 or '\0' in path:
+    return err("empty or invalid path")
+  when defined(posix):
+    let p = cRealpath(cstring(path), nil)
+    if p == nil:
+      return err("cannot canonicalize path: " & path)
+    let s = $p
+    cFree(p)
+    ok(s)
+  elif defined(windows):
+    var buf: array[4096, char]
+    let n = winFinalPathRaw(cstring(path), addr buf[0], cint(buf.len))
+    if n <= 0:
+      return err("cannot canonicalize path: " & path)
+    var s = newString(n)
+    copyMem(addr s[0], addr buf[0], n)
+    ok(s)
+  else:
+    ok(path)
+
+proc parseNetRule(v: CborValue): Result[NetRule, string] =
+  var r = NetRule(tcp: true, udp: true, scope: nsAny)
+  let protos = v.lookup("protocols")
+  if protos.isSome:
+    if protos.get.kind != ckArray or protos.get.items.len == 0:
+      return err("invalid net protocols")
+    r.tcp = false
+    r.udp = false
+    for item in protos.get.items:
+      if item.kind != ckText:
+        return err("invalid protocol entry")
+      case item.text
+      of "tcp":
+        r.tcp = true
+      of "udp":
+        r.udp = true
+      else:
+        return err("unknown protocol " & item.text)
+  let sc = v.lookup("scope")
+  if sc.isSome:
+    if sc.get.kind != ckText:
+      return err("invalid net scope")
+    case sc.get.text
+    of "loopback":
+      r.scope = nsLoopback
+    of "any":
+      r.scope = nsAny
+    else:
+      return err("unsupported net scope " & sc.get.text)
+  let ports = v.lookup("tcp_ports")
+  if ports.isSome:
+    if ports.get.kind != ckArray or ports.get.items.len == 0:
+      return err("invalid tcp_ports")
+    for item in ports.get.items:
+      if item.kind != ckUint or item.uint > uint64(high(uint16)):
+        return err("tcp port out of range")
+      r.tcpPorts.add(uint16(item.uint))
+  ok(r)
+
+proc parseSandboxPolicy*(
+    settings: openArray[PermissionSetting]
+): Result[SandboxPolicy, string] =
+  ## Parses an instance's installed sandbox permission settings into a
+  ## `SandboxPolicy`. Rejects `host-ambient` or any non-OS permission.
+  var pol = SandboxPolicy()
+  for s in settings:
+    let v = decodeCbor(s.constraints).valueOr:
+      return err("cannot decode constraints of " & s.permission)
+    case s.permission
+    of FsRead:
+      let arr = v.lookup("paths")
+      if arr.isNone or arr.get.kind != ckArray or arr.get.items.len == 0:
+        return err("fs-read requires non-empty paths")
+      for item in arr.get.items:
+        if item.kind != ckText or not isNormalizedAbsPath(item.text):
+          return err("fs-read contains invalid path")
+        pol.fsRead.add(item.text)
+    of FsWrite:
+      let arr = v.lookup("paths")
+      if arr.isNone or arr.get.kind != ckArray or arr.get.items.len == 0:
+        return err("fs-write requires non-empty paths")
+      for item in arr.get.items:
+        if item.kind != ckText or not isNormalizedAbsPath(item.text):
+          return err("fs-write contains invalid path")
+        pol.fsWrite.add(item.text)
+    of NetOutbound:
+      pol.netOutbound = ?parseNetRule(v)
+    of NetListen:
+      pol.netListen = ?parseNetRule(v)
+    of ProcessSpawn:
+      pol.processSpawn = true
+      let mp = v.lookup("max_processes")
+      if mp.isSome:
+        if mp.get.kind != ckUint or mp.get.uint < 1'u64 or
+            mp.get.uint > uint64(MaxSandboxProcesses):
+          return err("max_processes out of range")
+        pol.maxProcesses = uint16(mp.get.uint)
+    of Resources:
+      let mem = v.lookup("max_memory_bytes")
+      if mem.isSome:
+        if mem.get.kind != ckUint or mem.get.uint < 1'u64:
+          return err("max_memory_bytes must be positive")
+        pol.maxMemoryBytes = mem.get.uint
+      let ofiles = v.lookup("max_open_files")
+      if ofiles.isSome:
+        if ofiles.get.kind != ckUint or ofiles.get.uint < uint64(MinSandboxOpenFiles) or
+            ofiles.get.uint > uint64(high(uint32)):
+          return err("max_open_files must be at least 128")
+        pol.maxOpenFiles = uint32(ofiles.get.uint)
+      let fsize = v.lookup("max_file_size_bytes")
+      if fsize.isSome:
+        if fsize.get.kind != ckUint or fsize.get.uint < 1'u64:
+          return err("max_file_size_bytes must be positive")
+        pol.maxFileSizeBytes = fsize.get.uint
+      let cpu = v.lookup("max_cpu_seconds")
+      if cpu.isSome:
+        if cpu.get.kind != ckUint or cpu.get.uint < 1'u64:
+          return err("max_cpu_seconds must be positive")
+        pol.maxCpuSeconds = cpu.get.uint
+    of HostAmbient:
+      return err("logos-core-nim.host-ambient is forbidden under placement 'sandbox'")
+    else:
+      return err(
+        "permission " & s.permission & " is not enforceable under placement 'sandbox'"
+      )
+  ok(pol)
+
+proc checkPolicyEnforceable*(
+    pol: SandboxPolicy, caps = sandboxCapabilities()
+): Result[void, string] =
+  ## [CAP-0084, SEC-0021, B-C2, B-C6, Q3, Q7] Fails closed whenever the current
+  ## OS sandbox backend cannot enforce a requested constraint.
+  if not caps.supported:
+    return err("OS sandboxing is not supported in this deployment")
+  if pol.netOutbound.scope == nsLoopback and not caps.supportsLoopbackScope:
+    return err("net-outbound scope 'loopback' is not enforceable on " & caps.backend)
+  if pol.netListen.scope == nsLoopback and not caps.supportsLoopbackScope:
+    return err("net-listen scope 'loopback' is not enforceable on " & caps.backend)
+  if pol.netOutbound.tcpPorts.len > 0 and not caps.supportsTcpPorts:
+    return err("net-outbound tcp_ports is not enforceable on " & caps.backend)
+  if pol.netListen.tcpPorts.len > 0 and not caps.supportsTcpPorts:
+    return err("net-listen tcp_ports is not enforceable on " & caps.backend)
+  if pol.maxProcesses > 0 and not caps.supportsMaxProcesses:
+    return err("process-spawn max_processes is not enforceable on " & caps.backend)
+  if pol.maxMemoryBytes > 0 and not caps.supportsMemoryLimit:
+    return err("resources max_memory_bytes is not enforceable on " & caps.backend)
+  if pol.maxOpenFiles > 0:
+    if pol.maxOpenFiles < MinSandboxOpenFiles:
+      return err("resources max_open_files must be at least 128")
+    if not caps.supportsOpenFilesLimit:
+      return err("resources max_open_files is not enforceable on " & caps.backend)
+  if pol.maxFileSizeBytes > 0 and not caps.supportsFileSizeLimit:
+    return err("resources max_file_size_bytes is not enforceable on " & caps.backend)
+  if pol.maxCpuSeconds > 0 and not caps.supportsCpuLimit:
+    return err("resources max_cpu_seconds is not enforceable on " & caps.backend)
+  ok()
+
+proc checkSandboxEnforceable*(
+    settings: openArray[PermissionSetting], caps = sandboxCapabilities()
+): Result[void, string] =
+  let pol = ?parseSandboxPolicy(settings)
+  checkPolicyEnforceable(pol, caps)
+
+func pathsOverlap(a, b: string): bool =
+  ## True when `a` is inside/equal to `b`, OR `b` is inside/equal to `a` (so
+  ## granting write on `a` would grant write on `b`).
+  pathSubpath(a, b) or pathSubpath(b, a)
+
+proc compileSandboxPolicy*(
+    settings: openArray[PermissionSetting],
+    excludedWriteDirs: openArray[string],
+    caps = sandboxCapabilities(),
+): Result[SandboxPolicy, string] =
+  ## [B-C5, B-C6] Parses settings, checks platform enforceability, resolves all
+  ## granted paths via `realpath`, and rejects any `fs-write` grant that aliases
+  ## or encloses Runtime `store_dir`, `work_dir`, or `endpoint_dir`.
+  var pol = ?parseSandboxPolicy(settings)
+  ?checkPolicyEnforceable(pol, caps)
+
+  var canonExcluded: seq[string]
+  for d in excludedWriteDirs:
+    if d.len == 0:
+      continue
+    let r = realpathCanonical(d)
+    if r.isOk:
+      canonExcluded.add(r.get)
+    else:
+      canonExcluded.add(normalizedPath(d))
+
+  var canonRead: seq[string]
+  for p in pol.fsRead:
+    let c = ?realpathCanonical(p)
+    if c notin canonRead:
+      canonRead.add(c)
+  canonRead.sort()
+  pol.fsRead = canonRead
+
+  var canonWrite: seq[string]
+  for p in pol.fsWrite:
+    let c = ?realpathCanonical(p)
+    for ex in canonExcluded:
+      if pathsOverlap(c, ex):
+        return err("fs-write path " & p & " overlaps protected Runtime directory")
+    if c notin canonWrite:
+      canonWrite.add(c)
+  canonWrite.sort()
+  pol.fsWrite = canonWrite
+
+  ok(pol)
+
+proc canonicalSnapshotBytes*(settings: openArray[PermissionSetting]): seq[byte] =
+  ## [B-C3] Canonical deterministic-CBOR encoding of an ordered permission
+  ## snapshot, used as part of private-handoff equality in the Loader.
+  var items: seq[CborValue]
+  for s in settings:
+    items.add(
+      cborMap(
+        (cbor("constraints"), cbor(s.constraints)),
+        (cbor("permission"), cbor(s.permission)),
+      )
+    )
+  encodeCbor(CborValue(kind: ckArray, items: items))
+
+proc sandboxSnapshotDigest*(settings: openArray[PermissionSetting]): string =
+  ## [B-C3] Hex BLAKE3-256 of the canonical permission snapshot for a sandboxed
+  ## attempt, prefixed so an empty sandbox snapshot differs from non-sandbox.
+  let bytes = canonicalSnapshotBytes(settings)
+  let d = blake3(bytes)
+  result = newStringOfCap(64)
+  for b in d:
+    result.add(toHex(int(b), 2).toLowerAscii)
+
+proc applySandbox*(
+    artifactPath: string, stateDir: Opt[string], pol: SandboxPolicy
+): Result[void, string] =
+  ## [B-C2] Installs OS sandbox controls on the current (single-threaded)
+  ## Module Host process BEFORE spawning any threads or calling `dlopen()`.
+  when DirectStaticOnly:
+    err("sandboxing is not supported in direct-static-only builds")
+  elif defined(linux) and not defined(android):
+    var readArr = newSeq[cstring](pol.fsRead.len)
+    for i in 0 ..< pol.fsRead.len:
+      readArr[i] = cstring(pol.fsRead[i]) # into `pol.fsRead`, not a loop copy (ORC)
+    var writeArr = newSeq[cstring](pol.fsWrite.len)
+    for i in 0 ..< pol.fsWrite.len:
+      writeArr[i] = cstring(pol.fsWrite[i]) # into `pol.fsWrite`, not a loop copy (ORC)
+    var outPorts = pol.netOutbound.tcpPorts
+    var inPorts = pol.netListen.tcpPorts
+    let sd = stateDir.get("")
+    var cfg = SandboxLinuxCfg(
+      artifact_path: cstring(artifactPath),
+      state_dir: (if stateDir.isSome: cstring(sd) else: nil),
+      fs_read: (if readArr.len > 0: cast[cstringArray](addr readArr[0])
+      else: nil),
+      fs_read_len: cint(readArr.len),
+      fs_write: (if writeArr.len > 0: cast[cstringArray](addr writeArr[0])
+      else: nil),
+      fs_write_len: cint(writeArr.len),
+      net_outbound_tcp: cint(if pol.netOutbound.tcp: 1 else: 0),
+      net_outbound_udp: cint(if pol.netOutbound.udp: 1 else: 0),
+      net_outbound_scope: cint(ord(pol.netOutbound.scope)),
+      net_outbound_tcp_ports: (if outPorts.len > 0: addr outPorts[0]
+      else: nil),
+      net_outbound_tcp_ports_len: cint(outPorts.len),
+      net_listen_tcp: cint(if pol.netListen.tcp: 1 else: 0),
+      net_listen_udp: cint(if pol.netListen.udp: 1 else: 0),
+      net_listen_scope: cint(ord(pol.netListen.scope)),
+      net_listen_tcp_ports: (if inPorts.len > 0: addr inPorts[0] else: nil),
+      net_listen_tcp_ports_len: cint(inPorts.len),
+      process_spawn: cint(if pol.processSpawn: 1 else: 0),
+      max_processes: pol.maxProcesses,
+      max_memory_bytes: pol.maxMemoryBytes,
+      max_open_files: pol.maxOpenFiles,
+      max_file_size_bytes: pol.maxFileSizeBytes,
+      max_cpu_seconds: pol.maxCpuSeconds,
+    )
+    var errBuf: array[512, char]
+    if cSandboxLinuxApply(addr cfg, addr errBuf[0], cint(errBuf.len)) != 0:
+      return err($cast[cstring](addr errBuf[0]))
+    ok()
+  elif defined(macosx) and not defined(ios):
+    var readArr = newSeq[cstring](pol.fsRead.len)
+    for i in 0 ..< pol.fsRead.len:
+      readArr[i] = cstring(pol.fsRead[i]) # into `pol.fsRead`, not a loop copy (ORC)
+    var writeArr = newSeq[cstring](pol.fsWrite.len)
+    for i in 0 ..< pol.fsWrite.len:
+      writeArr[i] = cstring(pol.fsWrite[i]) # into `pol.fsWrite`, not a loop copy (ORC)
+    var outPorts = pol.netOutbound.tcpPorts
+    var inPorts = pol.netListen.tcpPorts
+    let sd = stateDir.get("")
+    var cfg = SandboxDarwinCfg(
+      artifact_path: cstring(artifactPath),
+      state_dir: (if stateDir.isSome: cstring(sd) else: nil),
+      fs_read: (if readArr.len > 0: cast[cstringArray](addr readArr[0])
+      else: nil),
+      fs_read_len: cint(readArr.len),
+      fs_write: (if writeArr.len > 0: cast[cstringArray](addr writeArr[0])
+      else: nil),
+      fs_write_len: cint(writeArr.len),
+      net_outbound_tcp: cint(if pol.netOutbound.tcp: 1 else: 0),
+      net_outbound_udp: cint(if pol.netOutbound.udp: 1 else: 0),
+      net_outbound_scope: cint(ord(pol.netOutbound.scope)),
+      net_outbound_tcp_ports: (if outPorts.len > 0: addr outPorts[0]
+      else: nil),
+      net_outbound_tcp_ports_len: cint(outPorts.len),
+      net_listen_tcp: cint(if pol.netListen.tcp: 1 else: 0),
+      net_listen_udp: cint(if pol.netListen.udp: 1 else: 0),
+      net_listen_scope: cint(ord(pol.netListen.scope)),
+      net_listen_tcp_ports: (if inPorts.len > 0: addr inPorts[0] else: nil),
+      net_listen_tcp_ports_len: cint(inPorts.len),
+      process_spawn: cint(if pol.processSpawn: 1 else: 0),
+      max_processes: pol.maxProcesses,
+      max_memory_bytes: pol.maxMemoryBytes,
+      max_open_files: pol.maxOpenFiles,
+      max_file_size_bytes: pol.maxFileSizeBytes,
+      max_cpu_seconds: pol.maxCpuSeconds,
+    )
+    var errBuf: array[512, char]
+    if cSandboxDarwinApply(addr cfg, addr errBuf[0], cint(errBuf.len)) != 0:
+      return err($cast[cstring](addr errBuf[0]))
+    ok()
+  elif defined(windows):
+    # On Windows, AppContainer + Job Object + Mitigation Policy are installed by
+    # the parent Runtime at CreateProcessW time.
+    ok()
+  else:
+    err("OS sandboxing is not supported on this platform")
