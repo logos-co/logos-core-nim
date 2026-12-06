@@ -168,15 +168,18 @@ lcn.app_transport = {
 }
 
 ; Remote transport (RUNTIME §9.3.9; Tier 5 step 5-7a-2; DECISIONS G125 (b),
-; G408, G412, G415; docs/REMOTE.md). Either logosd's compose supplies `snapshot`
-; with `runtime.remote_program` and the in-process remote hooks, or a mobile /
-; direct-static host built with `lcnInProcessRemote` supplies `in_process` with
-; `snapshot` or `snapshot_file`.
-; snapshot / snapshot_file: exactly one of the two; this start's trust snapshot,
-; one deterministic-CBOR lcn.rch_snapshot (remote/carrier.cddl). snapshot_file
-; is a regular non-symlink file owned by the current user with mode 0600 (POSIX).
-; listeners and exports: the deployment's records (RUNTIME l.3319-3321),
-; held as Runtime Control holds them (lcn.rc_x is logos.runtime_control.x and
+; G408, G412, G415; docs/REMOTE.md). Only the embedding host sets it (logosd's
+; compose, or a mobile/direct-static app configuring in_process).
+; Exactly one of snapshot and snapshot_file is required: one deterministic-CBOR
+; lcn.rch_snapshot (remote/carrier.cddl); its Runtimes with an active record
+; are the enrolled ones. snapshot_file names a regular non-symlink file owned
+; by the current effective user with mode 0600.
+; in_process configures the in-process logos.remote.tls-tcp realization inside
+; liblogos_runtime (mutually exclusive with runtime.remote_program; requires
+; lcnInProcessRemote, policy.kind == "capability-authority", runtime.store_dir,
+; and an explicit canonical lowercase UUIDv4 runtime.runtime_instance_id).
+; listeners and exports: the deployment's records (RUNTIME l.3319-3321), held
+; as Runtime Control holds them (lcn.rc_x is logos.runtime_control.x and
 ; lcn.rt_x is logos.runtime.x, generated from the mirrored contract), each
 ; address at most once and each export naming a listener here, validated as
 ; Runtime Control validates them.
@@ -191,13 +194,10 @@ lcn.app_remote = {
   ? max_continuation_hops: uint8,
 }
 
-; In-process remote transport credentials for mobile / direct-static builds
-; (DECISIONS G125 (b); requires lcnInProcessRemote, capability-authority,
-; runtime.store_dir, and canonical lowercase UUIDv4 runtime.runtime_instance_id;
-; mutually exclusive with runtime.remote_program).
-; key_file: PKCS#8 DER P-256 private key (regular non-symlink file, mode 0600,
-; owned by the current user; SPKI must match the certificate).
-; certificate / certificate_file: exactly one of the two; DER X.509 certificate.
+; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.
+; key_file: PKCS#8 DER P-256 private key (regular non-symlink, mode 0600,
+; owned by current uid, SPKI matching certificate). Exactly one of certificate
+; and certificate_file (DER X.509 certificate) is required.
 lcn.app_remote_in_process = {
   key_file: lcn.app_path,
   ? certificate: bstr .size (1..16384),

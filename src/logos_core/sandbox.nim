@@ -191,7 +191,7 @@ proc sandboxCapabilities*(): SandboxCapabilities =
       )
     else:
       SandboxCapabilities(supported: false, backend: "none")
-  elif defined(windows):
+  elif defined(windows) and not DirectStaticOnly:
     if unixStreamSupported() and winSandboxProbe() != 0:
       SandboxCapabilities(
         supported: true,
@@ -225,7 +225,7 @@ proc realpathCanonical*(path: string): Result[string, string] =
     let s = $p
     cFree(p)
     ok(s)
-  elif defined(windows):
+  elif defined(windows) and not DirectStaticOnly:
     var buf: array[4096, char]
     let n = winFinalPathRaw(cstring(path), addr buf[0], cint(buf.len))
     if n <= 0:
@@ -594,7 +594,7 @@ proc applySandbox*(
     if cSandboxDarwinApply(addr cfg, addr errBuf[0], cint(errBuf.len)) != 0:
       return err($cast[cstring](addr errBuf[0]))
     ok()
-  elif defined(windows):
+  elif defined(windows) and not DirectStaticOnly:
     # On Windows, AppContainer + Job Object + Mitigation Policy are installed by
     # the parent Runtime at CreateProcessW time.
     ok()

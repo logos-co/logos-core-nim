@@ -1274,6 +1274,8 @@ suite "orch: resumption when permissions become available (RUNTIME l.3663-3666) 
         # mismatched instance
       ("engine.nim", "failureKind"),
         # CA §8: what an ended authorization's stop records
+      ("engine.nim", "initPermSettings"),
+        # CAP-0084: initial permission settings unenforceable for instance placement
       ("engine.nim", "profiledSettings"), # G281: a replacement failed while unloaded
       ("engine.nim", "restoreSettings"), # G281: pending settings settled failed at open
       ("engine.nim", "selectConfig"),

@@ -5832,6 +5832,15 @@ proc undoRetire(st: State, u: RetireUndo) =
   if u.tombstone:
     st.tombstones.del(u.inst.id)
 
+proc initPermSettings(st: State, x: Inst, id: string, pkg: bool) =
+  x.settings = initialSettings(
+    st.initialFor(x.record.module, id, packageBacked = pkg),
+    st.profile,
+    x.record.placement,
+  )
+  if x.settings.application == saFailed:
+    x.failure = Opt.some(Failure(kind: fkPermissionEnforcementFailed))
+
 proc createInst(
     st: State,
     record: ModuleRecord,
@@ -5948,13 +5957,7 @@ proc createInst(
     # before the snapshot names it, as its configuration is: the protected
     # provisioning, else revision 1 with none (G281). Never from
     # `requested_permissions` (RUN-0894).
-    x.settings = initialSettings(
-      st.initialFor(record.module, id, packageBacked = effectivePin.isSome),
-      st.profile,
-      record.placement,
-    )
-    if x.settings.application == saFailed:
-      x.failure = Opt.some(Failure(kind: fkPermissionEnforcementFailed))
+    st.initPermSettings(x, id, effectivePin.isSome)
     let written = block:
       let bytes = prmBytes(x.settings)
       if bytes.isErr:

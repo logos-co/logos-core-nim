@@ -696,7 +696,8 @@ suite "wipe: channel messages (W-12)":
       @[
         "IoCommand.contract.root", "IoCommand.verdict.binding.contract",
         "IoCommand.verdict.earlier.vResultPrivate.root", "IoCommand.ticket",
-        "IoCommand.selected.root",
+        "IoCommand.selected.root", "IoCommand.adoptTicket",
+        "IoCommand.adoptSelected.root",
       ]
     check inlineArrays(ioapi.IoEvent) == @["IoEvent.binding.contract"]
     check inlineArrays(ioapi.CallOutcome).len == 0
