@@ -1655,6 +1655,12 @@ proc runWorker(sh: ptr Shared) =
     w.takeAnswers()
     if sh.quit.load:
       break
+    # [IMPL-DECISION G565] Serve queued or active preparation requests before
+    # periodic reconciliation/resync so a bounded preparation or undo does not
+    # wait behind a full resync pass.
+    if w.phase notin {phaseIdentity, phaseHalted} and
+        (w.run.active or w.requestWaiting()):
+      w.servePreparations()
     case w.phase
     of phaseIdentity:
       if now >= w.nextTry:
@@ -1727,6 +1733,13 @@ proc keptBound(kept: SharedBytes, instance: string): int64 =
       return d
   0
 
+proc handoffBound(): int64 =
+  when defined(lcnTestHooks):
+    let ms = handoffMsForTests()
+    if ms > 0:
+      return ms
+  HandoffMs
+
 proc requestPreparation*(
     runtimeId: string,
     kind: RequestKind,
@@ -1779,7 +1792,7 @@ proc requestPreparation*(
             kind: kind,
             order: sh.nextOrder,
             requestedAt: now,
-            deadlineAt: now + max(bound, 0) + HandoffMs,
+            deadlineAt: now + max(bound, 0) + handoffBound(),
             payload: sharedCopy(payload),
           )
           r.waiters[0] = bell

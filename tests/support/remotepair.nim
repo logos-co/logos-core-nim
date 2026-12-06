@@ -478,6 +478,7 @@ when defined(posix) or defined(windows):
     # test hook; with TSan's 10 an unanswered call would wait 30 s at the
     # default freshness)
     setRefreshCapForTests(5_000 * min(Slow, 3))
+    setOpenTimeoutForTests(15_000 * min(Slow, 3))
     let rExe = remoteProgram()
     let meterSet = acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet
     let meterRoot = meterSet.primary.root

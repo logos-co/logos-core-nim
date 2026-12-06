@@ -6026,23 +6026,6 @@ proc shutdownStep(st: State) =
         st.stopInstance(x, nil, keepIntent = true)
         progress = true
 
-proc shutdownComplete(st: State): bool =
-  let keepLoader = st.loaderOwns() or (st.ldr.inst != nil and st.ldr.inst.inflight > 0)
-  for x in st.instances.values:
-    if st.isLoader(x) and x.state == msReady and keepLoader:
-      # [plan §2.10 (R3)] Shutdown completes with the failure; the Loader
-      # stays, narrowed to `release` and `get_status`.
-      continue
-    if x.state in {msLoaded, msReady, msStopping} or x.apply != nil:
-      # [I87] An application in flight is waited for as a call is.
-      return false
-    if st.isLoader(x) and x.teardown != 0:
-      # [G60 extended; I91] A lost Loader's own release, begun once it owns
-      # nothing (plan §2.11), stays `error` and is never stopped here; it is
-      # waited for as any release in progress is, the grace bounding it.
-      return false
-  true
-
 proc shutdownOutcome(st: State): Opt[EngineError] =
   ## [G60, made precise] Shutdown completed with every realization released,
   ## or with some cleanup unresolved or failed: an attempt or a release still
@@ -6071,6 +6054,34 @@ proc shutdownOutcome(st: State): Opt[EngineError] =
     # [IMPL-DECISION G249; plan §2.11 step 6] S4b1-1 (a): a C host learns here.
     message.add("; the Module Loader failed: the host process must end")
   Opt.some(engineError(ecModule, message))
+
+proc shutdownComplete(st: State): bool =
+  let keepLoader = st.loaderOwns() or (st.ldr.inst != nil and st.ldr.inst.inflight > 0)
+  for x in st.instances.values:
+    if st.isLoader(x) and x.state == msReady and keepLoader:
+      # [plan §2.10 (R3)] Shutdown completes with the failure; the Loader
+      # stays, narrowed to `release` and `get_status`.
+      continue
+    if x.state in {msLoaded, msReady, msStopping} or x.apply != nil:
+      # [I87] An application in flight is waited for as a call is.
+      return false
+    if st.isLoader(x) and x.teardown != 0:
+      # [G60 extended; I91] A lost Loader's own release, begun once it owns
+      # nothing (plan §2.11), stays `error` and is never stopped here; it is
+      # waited for as any release in progress is, the grace bounding it.
+      return false
+  if st.busy + st.callBusy + st.evalBusy + st.renewBusy + st.rcBusy > 0 and
+      st.shutdownOutcome().isNone:
+    # [SPEC RUNTIME §13.2, §13.4] A clean shutdown (`LOGOS_OK`) waits for
+    # in-flight worker bookkeeping (such as an event worker's final
+    # `rqRcDeliver` / `rqLinkNext` drain) to clear before declaring itself
+    # complete, so an immediate `logos_runtime_destroy` does not fail with
+    # NOT_READY ("module code is still running"). When an instance already has
+    # unresolved cleanup (`shutdownOutcome().isSome`), shutdown completes with
+    # MODULE_ERROR as before and `destroy` stays refused while module code
+    # runs (RUN-0733, RUN-0734, RUN-0761).
+    return false
+  true
 
 proc finishShutdown(st: State) =
   ## [IMPL] The Runtime thread keeps running after shutdown: it refuses new
@@ -12334,6 +12345,8 @@ proc linkNext(st: State, q: Request) =
       ls.served = 0
       if q.gated and ls.deliverable and x != nil and l.routeCause.isNone:
         st.dispatchLinkDrain(ls)
+    if st.shuttingDown and not st.shutdownDone and st.shutdownComplete():
+      st.finishShutdown()
     return
   inc ls.served
   let e = ls.queue.popFirst()
@@ -12913,6 +12926,8 @@ proc deliverRc(st: State, q: Request) =
       rec.served >= st.limits.rcDrainQuota:
     st.endDrain(rec)
     q.reply.answer(Reply(drained: true))
+    if st.shuttingDown and not st.shutdownDone and st.shutdownComplete():
+      st.finishShutdown()
     return
   inc rec.served
   let e = rec.queue.popFirst()

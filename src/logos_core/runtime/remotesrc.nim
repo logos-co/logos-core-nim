@@ -58,7 +58,9 @@ when defined(lcnTestHooks):
 
   testHooksMarker("remotesrc")
 
-  var refreshCapForTests: Atomic[int]
+  var
+    refreshCapForTests: Atomic[int]
+    openTimeoutForTests: Atomic[int]
 
   proc setRefreshCapForTests*(ms: int) =
     ## [IMPL; D27, G797] A test build's most for each call of a facade's
@@ -69,6 +71,21 @@ when defined(lcnTestHooks):
   proc refreshCap(): int =
     let ms = refreshCapForTests.load
     if ms > 0: ms else: 5_000
+
+  proc setOpenTimeoutForTests*(ms: int) =
+    ## [IMPL; D27, G797] A test build's bound waiting for target
+    ## `open_rc` / `open_session`, in place of `OpenTimeoutMs` (15 s), for a
+    ## sanitized build on a slow host; 0 gives `OpenTimeoutMs` back. A release
+    ## build has no such setting.
+    openTimeoutForTests.store(ms)
+
+  proc openTimeoutMs(): int =
+    let ms = openTimeoutForTests.load
+    if ms > 0: ms else: OpenTimeoutMs
+
+else:
+  template openTimeoutMs(): int =
+    OpenTimeoutMs
 
 type
   BindingPhase = enum
@@ -1781,7 +1798,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       return true
     inc st.nextConnId
     let connId = st.nextConnId
-    let deadline = getMonoTime() + times.initDuration(milliseconds = OpenTimeoutMs)
+    let deadline = getMonoTime() + times.initDuration(milliseconds = openTimeoutMs())
     st.openWaiters[(run, connId)] = OpenWaiter(
       consumer: m.textB,
       attempt: m.textC,
@@ -1836,7 +1853,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       consumer: m.textC,
       attempt: m.textD,
       cause: flTimedOut,
-      deadline: getMonoTime() + times.initDuration(milliseconds = OpenTimeoutMs),
+      deadline: getMonoTime() + times.initDuration(milliseconds = openTimeoutMs()),
       reply: m.reply,
     )
     m.reply = nil

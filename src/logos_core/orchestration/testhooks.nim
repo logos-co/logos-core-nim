@@ -59,6 +59,7 @@ when defined(lcnTestHooks):
     stallGate: Atomic[bool]
     stalledCount: Atomic[int]
     quiesceLimit: Atomic[int64]
+    handoffMs: Atomic[int64]
     halted: Atomic[int]
     recordLock: Lock
     recorded: ptr array[MaxRecorded, Recorded]
@@ -82,6 +83,7 @@ when defined(lcnTestHooks):
     pausedCount.store(0)
     stalledCount.store(0)
     quiesceLimit.store(0)
+    handoffMs.store(0)
     halted.store(0)
     withLock recordLock:
       recordedLen = 0
@@ -95,6 +97,16 @@ when defined(lcnTestHooks):
   proc quiesceLimitForTests*(): int64 =
     ## 0: the module's own limit.
     quiesceLimit.load
+
+  proc setHandoffMsForTests*(ms: int64) =
+    ## [IMPL; D27] A test build's handoff budget beyond a preparation request's
+    ## bound, in place of `HandoffMs` (1 s), for a sanitized build on a slow
+    ## host; 0 restores `HandoffMs`.
+    handoffMs.store(ms)
+
+  proc handoffMsForTests*(): int64 =
+    ## 0: the module's own `HandoffMs`.
+    handoffMs.load
 
   proc openStallForTests*() =
     stallGate.store(false)

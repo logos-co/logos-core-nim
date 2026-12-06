@@ -1924,13 +1924,13 @@ when defined(posix) or defined(windows):
         Answer,
       )
       check e.view("c").tryGet.failure.isNone
-      # Its connection closed: the provider's side saw it go, and has no Hello to judge.
-      check waitUntil(
-        proc(): bool =
-          e.heldHellosForTests() == 0,
-        Answer,
-      )
+      # The provider's side reads nothing while its Hello waits for the verdict
+      # (`phAdmitting`), so the Hello stays held until the hold ends. Judged
+      # then, it is refused, the route having ended with the consumer, and that
+      # fails nothing.
+      check e.heldHellosForTests() == 1
       check e.holdHellosForTests(false).isOk
+      check e.heldHellosForTests() == 0
       # The host's report failed nothing and wrote no misleading line (G953).
       check not e.diagnostics().anyIt("peer identity mismatch" in it)
       check not e.diagnostics().anyIt("stop deadline" in it)

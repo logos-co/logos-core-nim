@@ -831,11 +831,14 @@ proc prepPolicy(route: bool): host_config_types.LcnAuthorityPolicy =
     policyBytes(@[allowRule(subject(modules = @[OrchestratorModule]), scopes)])
   host_config_types.LcnAuthorityPolicy.fromCbor(decodeCbor(bytes).tryGet).tryGet
 
+const PrepHandoffMs = HandoffMs * Slow
+
 suite "orch.host: the preparation service (W3-S) [IMPL-DECISION G562] [IMPL-DECISION G563] [IMPL-DECISION G564] [IMPL-DECISION G565]":
   setup:
     resetFlaky()
     resetStopper()
     clearOrchestratorFaultsForTests()
+    setHandoffMsForTests(PrepHandoffMs)
     clearDiag()
 
   teardown:
@@ -928,8 +931,11 @@ suite "orch.host: the preparation service (W3-S) [IMPL-DECISION G562] [IMPL-DECI
     check e.state(s0) == msReady
     check "undo stopper-0 resume: prepared" in diagText()
     let again = undoPreparation(RtId, StopperModule, s0)
-    check again.outcomeOf(s0).get.kind == poNotApplicable
-    check again.outcomeOf(s0).get.note == "no preparation to undo"
+    require again.available
+    let againOut = again.outcomeOf(s0)
+    require againOut.isSome
+    check againOut.get.kind == poNotApplicable
+    check againOut.get.note == "no preparation to undo"
     check stopper[0].resumes.load == 1
     check prepareForStop(RtId, StopperModule, s1, es).kindOf(s1) == Opt.some(poPrepared)
     let none = undoPreparation(RtId, StopperModule, s1)
@@ -948,7 +954,7 @@ suite "orch.host: the preparation service (W3-S) [IMPL-DECISION G562] [IMPL-DECI
     let t0 = getMonoTime()
     let r = prepareForStop(RtId, StopperModule, s0, [slow])
     check r.kindOf(s0) == Opt.some(poTimedOut)
-    check (getMonoTime() - t0).inMilliseconds < ms(1_500) + HandoffMs + 2_000 * Slow
+    check (getMonoTime() - t0).inMilliseconds < ms(1_500) + PrepHandoffMs + 2_000 * Slow
     check waitUntil(
       proc(): bool =
         stopper[0].cancelled.load == 1
@@ -962,7 +968,10 @@ suite "orch.host: the preparation service (W3-S) [IMPL-DECISION G562] [IMPL-DECI
     # The worker either has seen the stop, which ends the kept preparation
     # (Fable's check §9), or not yet, and the undo finds the instance gone.
     let u = undoPreparation(RtId, StopperModule, s0)
-    let k = u.outcomeOf(s0).get
+    require u.available
+    let uOut = u.outcomeOf(s0)
+    require uOut.isSome
+    let k = uOut.get
     check k.kind == poNotReady or
       (k.kind == poNotApplicable and k.note == "no preparation to undo")
     check "undo stopper-0 resume: not-ready" in diagText() or
@@ -983,8 +992,8 @@ suite "orch.host: the preparation service (W3-S) [IMPL-DECISION G562] [IMPL-DECI
     let t0 = getMonoTime()
     let u = undoPreparation(RtId, StopperModule, s0)
     let took = (getMonoTime() - t0).inMilliseconds
-    check took >= ms(1_500) + HandoffMs - 5 and
-      took < ms(1_500) + HandoffMs + 2_000 * Slow
+    check took >= ms(1_500) + PrepHandoffMs - 5 and
+      took < ms(1_500) + PrepHandoffMs + 2_000 * Slow
     check u.available and u.kindOf(s0) == Opt.some(poTimedOut)
     openStallForTests()
     # The undo began: the entry is no longer kept, and nothing was called.
@@ -1046,7 +1055,7 @@ suite "orch.host: the preparation service (W3-S) [IMPL-DECISION G562] [IMPL-DECI
     )
     let took = (getMonoTime() - t0).inMilliseconds
     check r.kindOf(stopperInstance(0)) == Opt.some(poTimedOut)
-    check took >= ms(1_500) - 5 and took < ms(1_500) + HandoffMs + 2_000 * Slow
+    check took >= ms(1_500) - 5 and took < ms(1_500) + PrepHandoffMs + 2_000 * Slow
     check waitUntil(
       proc(): bool =
         stopper[0].cancelled.load == 1
@@ -1063,7 +1072,8 @@ suite "orch.host: the preparation service (W3-S) [IMPL-DECISION G562] [IMPL-DECI
     let t0 = getMonoTime()
     let r = prepareForShutdown(RtId, [stopperPrep()], prepareGraceMs = ms(300))
     let took = (getMonoTime() - t0).inMilliseconds
-    check took >= ms(300) + HandoffMs - 5 and took < ms(300) + HandoffMs + 2_000 * Slow
+    check took >= ms(300) + PrepHandoffMs - 5 and
+      took < ms(300) + PrepHandoffMs + 2_000 * Slow
     check r.available and r.outcomes.len == 2
     for o in r.outcomes:
       check o.kind == poTimedOut
