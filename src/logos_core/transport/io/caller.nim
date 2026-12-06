@@ -202,16 +202,23 @@ proc connect*(io: Io, cmd: var IoCommand) =
   io.tryConnect(c)
 
 proc adoptCaller*(io: Io, cmd: var IoCommand) =
-  ## [Track B; B-C1; LOADER §5.4] `cmdAdoptCaller`: adopts an already-connected
-  ## local-transport socket fd brokered by the Runtime over CarrierFd, verifies
-  ## the peer identity, and sends the Hello with the one-time ticket. The
-  ## ticket in `cmd` is always zeroed; on any error before tracking `c`,
-  ## `cmd.adoptFd` is closed.
+  ## [Track B; B-C1; LOADER §5.4; G125 (b)] `cmdAdoptCaller`: adopts an
+  ## already-connected socket fd — either a brokered local-transport fd from
+  ## CarrierFd (verifying peer identity via `io.established`) or, when
+  ## `cmd.adoptSelfPeer` is true, an in-process `socketpair` leg from the
+  ## in-process remote supervisor (bypassing `verifyPeer` where XNU
+  ## `getpeereid` returns `EINVAL`, populating `selfPeerCred()`). Owns
+  ## `cmd.adoptFd` and always zeroes `cmd.adoptTicket` before returning.
   defer:
     zeroMem(addr cmd.adoptTicket[0], cmd.adoptTicket.len)
+  var fd = cmd.adoptFd
+  template closeFd() =
+    if fd >= 0:
+      discard fdClose(fd)
+      fd = -1
+
   if cmd.conn >= AcceptedConnBase or cmd.conn in io.conns:
-    if cmd.adoptFd >= 0:
-      discard fdClose(cmd.adoptFd)
+    closeFd()
     io.emit(
       IoEvent(
         conn: cmd.conn,
@@ -222,31 +229,30 @@ proc adoptCaller*(io: Io, cmd: var IoCommand) =
     )
     return
   if io.stopping:
-    if cmd.adoptFd >= 0:
-      discard fdClose(cmd.adoptFd)
+    closeFd()
     io.failNow(cmd.conn, ecTransport, cfShutdown, "the loop is stopping")
     return
-  if cmd.adoptFd < 0:
+  if fd < 0:
     io.failNow(cmd.conn, ecTransport, cfConnect, "invalid adopted socket fd")
     return
   if io.outbound >= io.config.maxOutbound:
-    discard fdClose(cmd.adoptFd)
+    closeFd()
     io.failNow(cmd.conn, ecModule, cfCapacity, "maxOutbound connections are open")
     return
   let b = io.selectedBoundary(cmd.adoptSelected).valueOr:
-    discard fdClose(cmd.adoptFd)
+    closeFd()
     io.failNow(cmd.conn, ecModule, cfContract, "selected contract: " & error)
     return
   let hello = helloRequest(
     cmd.adoptModule, cmd.adoptTicket, cmd.adoptSelected.root, io.config.peerFrameLimit
   ).valueOr:
-    discard fdClose(cmd.adoptFd)
+    closeFd()
     io.failNow(cmd.conn, ecModule, cfHello, "the Hello cannot be encoded")
     return
-  discard setFlags(cmd.adoptFd)
-  let c = io.newConn(cmd.conn, roCaller, cmd.adoptFd)
-  c.phase = phConnecting
-  c.expected = cmd.adoptExpected
+  if not cmd.adoptSelfPeer:
+    discard setFlags(fd)
+  let c = io.newConn(cmd.conn, roCaller, fd)
+  fd = -1 # owned by `c` from here
   c.sent = Hello(module: cmd.adoptModule, schema: cmd.adoptSelected.root)
   c.selected = b
   c.firstId = cmd.adoptFirstId
@@ -255,7 +261,26 @@ proc adoptCaller*(io: Io, cmd: var IoCommand) =
   inc io.outbound
   io.track(c)
   io.armHello(c)
-  io.established(c)
+  if cmd.adoptSelfPeer:
+    c.phase = phHello
+    c.peer = Opt.some(selfPeerCred())
+    if not c.register():
+      zero(c.hello)
+      c.hello = @[]
+      io.closeConn(
+        c,
+        ccPeerClosed,
+        failure = fail(ecTransport, cfConnect, "the dispatcher refused the fd"),
+      )
+      return
+    discard io.commit(c, c.hello, fcControl)
+    zero(c.hello)
+    c.hello = @[]
+    io.updateReading(c)
+  else:
+    c.phase = phConnecting
+    c.expected = cmd.adoptExpected
+    io.established(c)
 
 proc callOutcome(o: Outcome): CallOutcome =
   if o.ok:

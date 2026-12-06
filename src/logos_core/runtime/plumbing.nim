@@ -515,6 +515,7 @@ type
     stopFacade*: RemoteFacadeStop ## [5-7b]
     rcEvent*: RemoteRcEventFn ## [5-7b] nil: no remote RC subscriber sink
     rcSubEnd*: RemoteRcSubEndFn ## [5-7b] nil: no remote RC subscriber sink
+    inProcess*: bool ## [G125 (b)] true when realized in-process (`remoteinproc`)
 
   HostedRemoteMaterialize* = object
     ## [G573] Outcome of materializing a remote route for a hosted consumer:
@@ -1237,6 +1238,8 @@ type
     legPath*: string
       ## [G414] rqRemoteRouteHello: the provider's endpoint the leg connects
       ## to; `bytes` is the leg's Hello and `id` the session's token
+    legFdAdopted*: bool
+      ## [G125 (b)] true once `materializeRemote` took ownership of `Request.legFd`
     handoff*: Opt[InstanceHandoffInfo]
       ## [5-8] rqInstanceHandoff: verified handoff info of a package-backed instance
     facadeEstablish*: FacadeEstablishWork
@@ -1311,6 +1314,8 @@ type
     failCause*: uint8 ## [plan §2.8] rqHostedResult: its `ConnectFailure`
     code*: ErrorCode ## [plan §2.8] rqHostedResult, rqHostedClosed: its code
     legPath*: string ## [G416] rqMaterializeRemote: target process local-leg path
+    hasLegFd*: bool ## [G125 (b)] rqMaterializeRemote: adopt `legFd` instead of `legPath`
+    legFd*: cint ## [G125 (b)] rqMaterializeRemote: pre-connected `socketpair` fd
     localTicket*: seq[byte] ## [G416] rqMaterializeRemote: 32-byte one-time local ticket
     accessBytes*: seq[byte] ## [G416] rqMaterializeRemote: encoded route_access
     expiresAt*: Opt[uint64] ## [G416] rqMaterializeRemote: remote route expiry

@@ -145,7 +145,7 @@ from ../transport/hello import
   SystemPurpose, helloRequest
 from ../pm/contractset import pmContractSet
 from ../transport/io/endpoint import checkEndpointBase, protectEndpointBase
-from ../transport/io/sock import unixStreamSupported
+from ../transport/io/sock import fdClose, unixStreamSupported
 from ./tport import
   newTransportPorts, freeTransportPorts, ensureStarted, closeTransport, releaseOwner,
   closing, submit, submitOwner, newConnId, started, setHosted, expectedPeer
@@ -7104,6 +7104,13 @@ proc servedEndpoint(st: State, y: Inst): Result[ServedEndpoint, string] =
   # endpoint takes too (`servedroots`): an earlier contract is served, and
   # its input comes with each session that selects it (`hello`).
   let served = ?servedContracts(y.realization.contracts)
+  let inProcOnly =
+    st.cfg.remote.isSome and st.cfg.remote.get.driver.inProcess and
+    not anyTransported(st.cfg.routing) and st.shared.hosts == nil
+  if inProcOnly:
+    return st.sv.openInProcessEndpoint(
+      key, y.id, y.providerId, y.record.module, served.roots, served.primary
+    )
   st.sv.openEndpoint(
     key, y.id, y.providerId, y.record.module, served.roots, served.primary
   )
@@ -11464,24 +11471,37 @@ proc connectRemoteAuth(st: State, q: Request) =
   q.reply.answer(Reply(answers: d))
 
 proc materializeRemote(st: State, q: Request) =
-  ## [G416, G573] Records a source-side remote route in `st.srcRoutes` and
-  ## either connects a direct local-leg `Link` to the target process's unix
-  ## socket or creates a hosted `Link` returning `(conn, uid, module)` so the
-  ## Module Host connects directly to the target process.
+  ## [G416, G573, G125 (b)] Records a source-side remote route in `st.srcRoutes`
+  ## and either connects a direct local-leg `Link` to the target process's unix
+  ## socket, adopts a pre-connected in-process `socketpair` fd (`cmdAdoptCaller`),
+  ## or creates a hosted `Link` returning `(conn, uid, module)` so the Module Host
+  ## connects directly to the target process.
+  var adoptedFd: cint = if q.hasLegFd: q.legFd else: -1
+  template failAdopted(code: ErrorCode, msg: string) =
+    if adoptedFd >= 0:
+      discard fdClose(adoptedFd)
+      adoptedFd = -1
+    q.reply.answer(
+      Reply(error: Opt.some(engineError(code, msg)), legFdAdopted: q.hasLegFd)
+    )
+
   let x = st.caller(q).valueOr:
-    q.reply.answerError(error.code, error.message)
+    failAdopted(error.code, error.message)
     return
-  st.requireReady(q)
+  let notReady = st.originReady(q)
+  if notReady.isSome:
+    failAdopted(notReady.get.code, notReady.get.message)
+    return
   let set = acceptSchemaResponse(q.payload, AcceptOptions(system: true)).valueOr:
-    q.reply.answerError(ecInvalidParams, "invalid construction input: " & error)
+    failAdopted(ecInvalidParams, "invalid construction input: " & error)
     return
   if set.primary.root != q.root or not q.rebuilt:
-    q.reply.answerError(
+    failAdopted(
       ecVersionMismatch, "the expected contract root is not the route's contract"
     )
     return
   let access = LogosNSRuntimeControlRouteAccess.decode(q.accessBytes).valueOr:
-    q.reply.answerError(ecModule, "cannot decode remote route access")
+    failAdopted(ecModule, "cannot decode remote route access")
     return
   let sel = selectContractFromSet(set, q.root, q.module, st.ctx)
   let k = (x.id, q.route)
@@ -11502,7 +11522,7 @@ proc materializeRemote(st: State, q: Request) =
   elif r.isTerminal:
     # [SPEC RUNTIME l.3342, l.3548; RUN-1049] An ended route is never set back
     # to ready; its handles and links ended with it.
-    q.reply.answerError(r.endCode, "the remote route is " & $r.state)
+    failAdopted(r.endCode, "the remote route is " & $r.state)
     return
   else:
     r.provider = q.module
@@ -11511,9 +11531,12 @@ proc materializeRemote(st: State, q: Request) =
     r.expiresAt = q.expiresAt
     r.consumerAttempt = q.attempt
   if q.hosted:
+    if adoptedFd >= 0:
+      discard fdClose(adoptedFd)
+      adoptedFd = -1
     let h = x.hostOf
     if h.isNil:
-      q.reply.answerError(ecNotReady, "the consumer's Module Host is gone")
+      failAdopted(ecNotReady, "the consumer's Module Host is gone")
       return
     retain(h)
     let l = Link(
@@ -11529,7 +11552,14 @@ proc materializeRemote(st: State, q: Request) =
     )
     l.handle = cast[pointer](l)
     st.links[l.conn] = l
-    q.reply.answer(Reply(conn: l.conn, uid: st.shared.tport.euid, module: q.module))
+    q.reply.answer(
+      Reply(
+        conn: l.conn,
+        uid: st.shared.tport.euid,
+        module: q.module,
+        legFdAdopted: q.hasLegFd,
+      )
+    )
     return
   let h = cast[ptr HandleState](q.handle)
   let conn = st.shared.tport.newConnId()
@@ -11547,26 +11577,44 @@ proc materializeRemote(st: State, q: Request) =
   st.links[conn] = l
   if q.localTicket.len != sizeof(RouteTicket):
     st.links.del(conn)
-    q.reply.answerError(ecModule, "invalid local ticket length")
+    failAdopted(ecModule, "invalid local ticket length")
     return
   var rt: RouteTicket
   copyMem(addr rt[0], unsafeAddr q.localTicket[0], sizeof(RouteTicket))
-  var cmd = IoCommand(
-    conn: conn,
-    kind: IoCommandKind.cmdConnect,
-    path: q.legPath,
-    expected: st.shared.tport.expectedPeer(),
-    module: q.module,
-    ticket: rt,
-    selected: ContractInput(root: h.root, schema: q.payload, system: true),
-    firstId: 0,
-  )
-  zeroMem(addr rt[0], sizeof(rt))
-  let sent = st.shared.tport.submitOwner(cmd)
-  zeroMem(addr cmd.ticket[0], sizeof(cmd.ticket))
+  var sent: SubmitResult
+  if q.hasLegFd:
+    var cmd = IoCommand(
+      conn: conn,
+      kind: IoCommandKind.cmdAdoptCaller,
+      adoptFd: adoptedFd,
+      adoptSelfPeer: true,
+      adoptModule: q.module,
+      adoptTicket: rt,
+      adoptSelected: ContractInput(root: h.root, schema: q.payload, system: true),
+      adoptFirstId: 0,
+    )
+    zeroMem(addr rt[0], sizeof(rt))
+    sent = st.shared.tport.submitOwner(cmd)
+    zeroMem(addr cmd.adoptTicket[0], sizeof(cmd.adoptTicket))
+    if sent == SubmitResult.sbOk:
+      adoptedFd = -1 # owned by the transport I/O thread from here
+  else:
+    var cmd = IoCommand(
+      conn: conn,
+      kind: IoCommandKind.cmdConnect,
+      path: q.legPath,
+      expected: st.shared.tport.expectedPeer(),
+      module: q.module,
+      ticket: rt,
+      selected: ContractInput(root: h.root, schema: q.payload, system: true),
+      firstId: 0,
+    )
+    zeroMem(addr rt[0], sizeof(rt))
+    sent = st.shared.tport.submitOwner(cmd)
+    zeroMem(addr cmd.ticket[0], sizeof(cmd.ticket))
   if sent != SubmitResult.sbOk:
     st.links.del(conn)
-    q.reply.answerError(ecNotReady, "the transport is stopping")
+    failAdopted(ecNotReady, "the transport is stopping")
 
 proc closeRemoteRoute(st: State, q: Request) =
   ## [G416] Marks a source-side remote route closed and ends its links.
@@ -15783,26 +15831,31 @@ func endpointBase(cfg: EngineConfig): string =
     cfg.workDir / "endpoints"
 
 proc startTransportFor(s: ptr Shared, cfg: EngineConfig): Opt[EngineError] =
-  ## [I90; plan §2.3] On the Runtime thread at open, when some routing rule
-  ## selects local transport: the endpoint directory (made 0700 when missing,
-  ## and it must pass the endpoint base check), then the I/O thread. A failure
-  ## fails the open.
-  let base = endpointBase(cfg)
-  try:
-    if not dirExists(base):
-      createDir(base)
-      when defined(posix):
-        setFilePermissions(base, {fpUserRead, fpUserWrite, fpUserExec})
-      protectEndpointBase(base).isOkOr:
-        return Opt.some(engineError(ecModule, "the endpoint directory: " & error.msg))
-  except OSError, IOError:
-    return Opt.some(
-      engineError(
-        ecModule, "the endpoint directory cannot be made: " & getCurrentExceptionMsg()
+  ## [I90; plan §2.3; G125 (b)] On the Runtime thread at open, when some routing
+  ## rule selects local transport, Module Hosts are enabled, or remote transport
+  ## is active: the endpoint directory (skipped when starting exclusively for
+  ## in-process remote, which uses socketless virtual endpoints and anonymous
+  ## `socketpair` legs), then the I/O thread. A failure fails the open.
+  let inProcOnly =
+    not anyTransported(cfg.routing) and s.hosts == nil and cfg.remote.isSome and
+    cfg.remote.get.driver.inProcess
+  if not inProcOnly:
+    let base = endpointBase(cfg)
+    try:
+      if not dirExists(base):
+        createDir(base)
+        when defined(posix):
+          setFilePermissions(base, {fpUserRead, fpUserWrite, fpUserExec})
+        protectEndpointBase(base).isOkOr:
+          return Opt.some(engineError(ecModule, "the endpoint directory: " & error.msg))
+    except OSError, IOError:
+      return Opt.some(
+        engineError(
+          ecModule, "the endpoint directory cannot be made: " & getCurrentExceptionMsg()
+        )
       )
-    )
-  checkEndpointBase(base).isOkOr:
-    return Opt.some(engineError(ecModule, "the endpoint directory: " & error.msg))
+    checkEndpointBase(base).isOkOr:
+      return Opt.some(engineError(ecModule, "the endpoint directory: " & error.msg))
   if s.hosts != nil:
     # [G273] Every host's loop reports as the Runtime's own does, and orders
     # for a hosted connection go to its host.

@@ -73,6 +73,34 @@ proc serve*(io: Io, cmd: IoCommand) =
   io.serveByKey[s.key] = s
   io.emit(IoEvent(kind: evListening, listening: s.id))
 
+proc serveVirtual*(io: Io, cmd: IoCommand) =
+  ## [G125 (b)] Registers a socketless virtual served endpoint (`s.fd = -1`)
+  ## for in-process remote provider sessions, bypassing `adoptListener`.
+  if io.stopping:
+    io.failServe(cmd.endpoint, -1, "the loop is stopping")
+    return
+  if cmd.endpoint in io.serves:
+    io.failServe(cmd.endpoint, -1, "the endpoint id is already served")
+    return
+  let set = acceptSchemaResponse(
+    cmd.contract.schema, cmd.contract.root, AcceptOptions(system: cmd.contract.system)
+  ).valueOr:
+    io.failServe(cmd.endpoint, -1, "contract input: " & error)
+    return
+  let s = Serve(
+    key: io.newKey(),
+    id: cmd.endpoint,
+    fd: -1,
+    system: cmd.serveSystem,
+    served: cmd.served,
+    contracts: set,
+  )
+  if s.system:
+    io.hasSystem = true
+  io.serves[s.id] = s
+  io.serveByKey[s.key] = s
+  io.emit(IoEvent(kind: evListening, listening: s.id))
+
 proc stopServing*(io: Io, id: EndpointId, closePending = true) =
   ## Stops accepting and closes the I/O thread's listener fd; it never unlinks
   ## (`removeEndpoint` is the owner's). Established connections stay. Hellos
@@ -82,9 +110,10 @@ proc stopServing*(io: Io, id: EndpointId, closePending = true) =
   if not io.serves.pop(id, s):
     return
   io.serveByKey.del(s.key)
-  watchRemoveAccept(s.fd)
-  watchUnregister(s.fd)
-  discard fdClose(s.fd)
+  if s.fd >= 0:
+    watchRemoveAccept(s.fd)
+    watchUnregister(s.fd)
+    discard fdClose(s.fd)
   if closePending:
     var pend: seq[Conn]
     for c in io.conns.values:
@@ -101,6 +130,37 @@ proc refuse(fd: cint) =
   let f = framed(protocolErrorBody(ecModule))
   discard sockSend(fd, unsafeAddr f[0], csize_t(f.len))
   discard fdClose(fd)
+
+proc adoptCallee*(io: Io, cmd: IoCommand) =
+  ## [G125 (b)] Adopts a pre-connected in-process `socketpair` fd onto served
+  ## endpoint `cmd.adoptEndpoint` under the standard `maxInbound` and
+  ## `maxPendingHellos` caps, with self `PeerCred`.
+  let fd = cmd.adoptCalleeFd
+  if fd < 0:
+    return
+  let s = io.serves.getOrDefault(cmd.adoptEndpoint)
+  if io.stopping or s.isNil:
+    discard fdClose(fd)
+    return
+  if io.inbound >= io.config.maxInbound or io.pendingHellos >= io.config.maxPendingHellos:
+    refuse(fd)
+    return
+  let c = io.newConn(io.nextAccepted, roCallee, fd)
+  inc io.nextAccepted
+  c.endpoint = s.id
+  c.system = s.system
+  c.phase = phHello
+  c.peer = Opt.some(selfPeerCred())
+  if not c.register():
+    discard fdClose(fd)
+    return
+  c.inbound = true
+  inc io.inbound
+  c.pendingHello = true
+  inc io.pendingHellos
+  io.track(c)
+  io.armHello(c)
+  io.updateReading(c)
 
 proc onAcceptable(arg: pointer) {.gcsafe, raises: [].} =
   let io = theIo

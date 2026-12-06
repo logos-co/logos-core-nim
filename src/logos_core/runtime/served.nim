@@ -53,6 +53,9 @@ type
       ## [G492; TRN-0330] the system-service endpoint of a marked Package
       ## Manager: every session accepted here is a system-service session,
       ## judged against the system ticket store alone
+    inProcess*: bool
+      ## [G125 (b)] socketless virtual endpoint served via `cmdServeVirtual` +
+      ## `cmdAdoptCallee` (anonymous `socketpair` legs, no filesystem socket)
 
   Session* = ref object
     ## One accepted connection, from its Hello verdict until `evClosed`.
@@ -163,6 +166,46 @@ proc openEndpoint*(
   sv.byRealization[realization] = e.id
   ok(e)
 
+proc openInProcessEndpoint*(
+    sv: Served,
+    realization, instance, provider, module: string,
+    contracts: seq[Digest],
+    primary: ContractInput,
+): Result[ServedEndpoint, string] =
+  ## [G125 (b)] Registers a socketless virtual served endpoint (`inproc:<id>`)
+  ## on the I/O thread via `cmdServeVirtual` so in-process remote provider
+  ## sessions can adopt anonymous `socketpair` legs without creating any
+  ## filesystem unix-stream socket (works on iOS and Android SELinux shell).
+  inc sv.nextEndpoint
+  let id = sv.nextEndpoint
+  let virtualPath = "inproc:" & $id
+  let e = ServedEndpoint(
+    id: id,
+    realization: realization,
+    instance: instance,
+    provider: provider,
+    module: module,
+    ep: Endpoint(path: virtualPath, listener: -1),
+    callee:
+      CalleeEndpoint(endpoint: virtualPath, provider: module, contracts: contracts),
+    state: esServing,
+    inProcess: true,
+  )
+  let r = sv.tport.submitOwner(
+    IoCommand(
+      kind: cmdServeVirtual,
+      endpoint: e.id,
+      listener: -1,
+      served: e.callee,
+      contract: primary,
+    )
+  )
+  if r != sbOk:
+    return err("the transport is stopping")
+  sv.endpoints[e.id] = e
+  sv.byRealization[realization] = e.id
+  ok(e)
+
 proc openHosted*(
     sv: Served, id: EndpointId, realization, instance, provider, module: string
 ): Result[ServedEndpoint, string] =
@@ -243,7 +286,8 @@ proc maybeRemove(sv: Served, e: ServedEndpoint) =
   sv.endpoints.del(e.id)
   if sv.byRealization.getOrDefault(e.realization) == e.id:
     sv.byRealization.del(e.realization)
-  discard removeEndpoint(e.ep)
+  if not e.inProcess:
+    discard removeEndpoint(e.ep)
 
 proc listening*(sv: Served, id: EndpointId) =
   let e = sv.endpoints.getOrDefault(id)
@@ -288,7 +332,8 @@ proc removeAll*(sv: Served) =
   ## [plan §2.9] At close: every endpoint still present is removed; the I/O
   ## thread has stopped.
   for e in sv.endpoints.values:
-    discard removeEndpoint(e.ep)
+    if not e.inProcess:
+      discard removeEndpoint(e.ep)
   sv.endpoints.clear()
   sv.byRealization.clear()
   sv.sessions.clear()

@@ -12,6 +12,8 @@
 
 import results
 import ./[api, sock]
+when defined(posix):
+  from std/posix import getegid, getpid
 
 export results
 
@@ -117,3 +119,12 @@ proc effectiveUid*(): uint32 =
   ## This process's effective uid: the identity of a Runtime that creates
   ## endpoints, and what its callers expect (G58).
   geteuid()
+
+proc selfPeerCred*(): PeerCred =
+  ## [G125 (b)] Credentials of this process itself, used when adopting an
+  ## in-process anonymous `socketpair` leg where XNU `getpeereid` returns
+  ## `EINVAL`.
+  when defined(posix):
+    PeerCred(uid: geteuid(), gid: uint32(getegid()), pid: Opt.some(int32(getpid())))
+  else:
+    PeerCred()

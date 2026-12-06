@@ -167,22 +167,41 @@ lcn.app_transport = {
   ? max_in_flight: uint32,
 }
 
-; Remote transport (RUNTIME §9.3.9; Tier 5 step 5-7a-2; DECISIONS G408, G412,
-; G415; docs/REMOTE.md). Only the embedding host sets it (logosd's compose).
-; snapshot: this start's trust snapshot, one deterministic-CBOR lcn.rch_snapshot
-; (remote/carrier.cddl); its Runtimes with an active record are the enrolled
-; ones. listeners and exports: the deployment's records (RUNTIME l.3319-3321),
+; Remote transport (RUNTIME §9.3.9; Tier 5 step 5-7a-2; DECISIONS G125 (b),
+; G408, G412, G415; docs/REMOTE.md). Either logosd's compose supplies `snapshot`
+; with `runtime.remote_program` and the in-process remote hooks, or a mobile /
+; direct-static host built with `lcnInProcessRemote` supplies `in_process` with
+; `snapshot` or `snapshot_file`.
+; snapshot / snapshot_file: exactly one of the two; this start's trust snapshot,
+; one deterministic-CBOR lcn.rch_snapshot (remote/carrier.cddl). snapshot_file
+; is a regular non-symlink file owned by the current user with mode 0600 (POSIX).
+; listeners and exports: the deployment's records (RUNTIME l.3319-3321),
 ; held as Runtime Control holds them (lcn.rc_x is logos.runtime_control.x and
 ; lcn.rt_x is logos.runtime.x, generated from the mirrored contract), each
 ; address at most once and each export naming a listener here, validated as
 ; Runtime Control validates them.
 lcn.app_remote = {
-  snapshot: bstr .size (1..16842752),
+  ? snapshot: bstr .size (1..16842752),
+  ? snapshot_file: lcn.app_path,
+  ? in_process: lcn.app_remote_in_process,
   ? listeners: [* lcn.rc_remote_listener_record],
   ? exports: [* lcn.rc_provider_export_record],
   ? facades: [* lcn.app_remote_facade],
   ? facade_freshness_ms: uint32,
   ? max_continuation_hops: uint8,
+}
+
+; In-process remote transport credentials for mobile / direct-static builds
+; (DECISIONS G125 (b); requires lcnInProcessRemote, capability-authority,
+; runtime.store_dir, and canonical lowercase UUIDv4 runtime.runtime_instance_id;
+; mutually exclusive with runtime.remote_program).
+; key_file: PKCS#8 DER P-256 private key (regular non-symlink file, mode 0600,
+; owned by the current user; SPKI must match the certificate).
+; certificate / certificate_file: exactly one of the two; DER X.509 certificate.
+lcn.app_remote_in_process = {
+  key_file: lcn.app_path,
+  ? certificate: bstr .size (1..16384),
+  ? certificate_file: lcn.app_path,
 }
 
 ; [5-7b; RUN-0286, RUN-0529, RUN-0530, RUN-0603, RUN-0604, RUN-1175]
@@ -777,9 +796,39 @@ input that must stay unread.
 ### `remote`
 
 The remote trust snapshot and the deployment's listener and export records (RUNTIME §9.3.9; DECISIONS
-G408, G412, G414), set only by an embedding host that also sets the remote hooks: logosd's compose
-does ([REMOTE.md](REMOTE.md)). A provider is reachable from another Runtime only through an enabled
-export through an enabled listener, and only for a consumer the capability authority allows (G415).
+G125 (b), G408, G412, G414). On desktop, an embedding host such as logosd's compose supplies
+`remote.snapshot`, `runtime.remote_program`, and the in-process remote hooks ([REMOTE.md](REMOTE.md)).
+On mobile / direct-static builds (`lcnInProcessRemote`, enabled by default with `lcnDirectStaticOnly`),
+the host may instead configure `remote.in_process` to run `logos.remote.tls-tcp` in-process inside
+`liblogos_runtime` with zero spawned helper processes:
+
+- **Trust snapshot (`snapshot` XOR `snapshot_file`):** Exactly one must be present. `snapshot_file`
+  names a regular, non-symlink file owned by the current user with mode `0600` (POSIX) holding one
+  deterministic-CBOR `lcn.rch_snapshot`.
+- **In-process credentials (`remote.in_process`):**
+  - Requires a build with `lcnInProcessRemote` (desktop default refuses it so desktop `liblogos_runtime`
+    and `logosd` stay free of `libssl`, G409), `policy.kind == "capability-authority"` (`allow-all` is
+    refused), BOTH `runtime.store_dir` and an explicit canonical lowercase UUIDv4
+    `runtime.runtime_instance_id`, and is mutually exclusive with `runtime.remote_program`.
+  - `key_file` names a regular, non-symlink file owned by the current user with mode `0600` holding a
+    PKCS#8 DER P-256 private key whose SPKI matches the certificate. Its raw bytes are wiped after
+    loading and the in-memory `P256Key` is freed on `logos_runtime_destroy`.
+  - Exactly one of `certificate` (inline DER bytes) or `certificate_file` (regular non-symlink DER file,
+    owned by the current user, not group/world-writable) must be present.
+  - Only `logos.remote.tls-tcp` is supported (`quic` listeners and `quic` facade targets are refused).
+  - **Durable trust continuity and exposure persistence (`store_dir`):** Before the snapshot becomes
+    effective at `logos_runtime_start`, `liblogos_runtime` validates the snapshot against
+    `<store_dir>/remote-trust-mark.cbor` (rejecting snapshot rollbacks, same-revision conflicts, omitted
+    retained enrollments, and enrollment-revision rollbacks; synthesizing `conflicting` on same-revision
+    conflicting records at a higher snapshot revision, G408) and persists the updated mark atomically
+    under the exclusive store lock. Runtime Control `set_remote_listener` and `set_provider_export`
+    disables are persisted to `<store_dir>/remote-exposure.cbor` and re-applied on restart (G412).
+  - **Backup exclusion (required on mobile):** Mobile hosts must store `key_file`, `snapshot_file`, and
+    `store_dir` in app-private internal storage excluded from OS backups (`isExcludedFromBackup = true`
+    on iOS; Android Auto Backup disabled, `docs/MOBILE.md` §4).
+
+A provider is reachable from another Runtime only through an enabled export through an enabled listener,
+and only for a consumer the capability authority allows (G415).
 
 A remote route (`remote-transport`, step 5-7a-3) has no setting here. Its `expires_at` is the end of its
 authority decision's validity (RUNTIME l.2893-2896), and its ticket must be redeemed within 60 s
@@ -996,8 +1045,9 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   `implements`/`extends`, `target`, optional `started`) with strictly no local realization fields (`RUN-0286`).
   Provider ids must be unique, must not start with `logos_` or match a Runtime-assigned name form, and must not
   collide with any local instance or provider id. `target.runtime_instance_id` must be a canonical lowercase
-  UUIDv4 distinct from this Runtime's id; `started: true` requires `runtime.remote_program` and a `tls-tcp`
-  target address. `facade_freshness_ms` bounds reflected-state validity (100 ms–3,600,000 ms, default
+  `target.runtime_instance_id` must be a canonical lowercase UUIDv4 distinct from this Runtime's id;
+  `started: true` requires either `runtime.remote_program` or `remote.in_process` and a `tls-tcp` target
+  address. `facade_freshness_ms` bounds reflected-state validity (100 ms–3,600,000 ms, default
   30,000 ms); `max_continuation_hops` bounds transparent continuation resolution (1–16, default 4).
 - **Results.** A result's message and detail stay in the calling thread's storage until that
   thread's next call into the library, or until the thread exits (our reading where RUNTIME l.3953
@@ -1435,9 +1485,9 @@ iOS and off everywhere else, so it also holds for a project of another tree that
   realizes direct_static alone (lcnDirectStaticOnly)":
   - a `modules` entry ("module instance …: direct_dynamic …") or a declaration ("declaration …:
     hosted_dynamic …") of another strategy, a package-backed one included;
-  - `runtime.module_host` and `runtime.remote_program`, whatever the path names. Without the remote
-    program no listener is enabled and no facade started. Remote transport runs in a program of its own
-    today; a form of it for phones is open (DECISIONS G125).
+  - `runtime.module_host` and `runtime.remote_program`, whatever the path names. To use remote transport
+    in a direct-static build without spawning `logos_remote`, configure `remote.in_process` (DECISIONS
+    G125 (b); above under `remote`).
 - **No rule for `package_manager`.** Its mark needs a `hosted_dynamic` instance (G490), and that check
   alone answers for it. Whether a phone runs a Package Manager is open (DECISIONS G105).
 - `module_host_env` and `allow_core_dumps` are accepted and have no effect.

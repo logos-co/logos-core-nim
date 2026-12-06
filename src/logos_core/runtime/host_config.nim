@@ -36,7 +36,8 @@ import ../transport/tls/trust
 import logos_sdk_common/contracts/rc_types
 from ./rcaddress import mismatching
 from ./remoterecords import addressKey, isQuic
-from ../directstatic import DirectStaticOnly, DirectStaticRule
+from ./remotepersist import MaxRemoteTrustBytes, readPrivateFile
+from ../directstatic import DirectStaticOnly, DirectStaticRule, InProcessRemote
 
 export results
 
@@ -143,12 +144,20 @@ type
       ## library's static binding `lcn_orchestrator`, and a host's
       ## registration of it is refused; false when the field is absent
 
+  RemoteInProcessConfig* = object
+    ## [G125 (b)] In-process `logos.remote.tls-tcp` credential configuration.
+    keyFile*: string
+    certificate*: Opt[seq[byte]]
+    certificateFile*: Opt[string]
+
   RemoteConfig* = object
-    ## [G408, G412, G415; Tier 5 step 5-7a-2, 5-7b] `remote`, checked: the trust
-    ## snapshot as the remote processes take it, the Runtimes it actively
-    ## enrolls, the deployment's listener and export records as Runtime Control
-    ## holds them, and the configured remote-module facade provider records.
+    ## [G408, G412, G415, G125 (b); Tier 5 step 5-7a-2, 5-7b] `remote`, checked:
+    ## the trust snapshot as the remote processes take it, the Runtimes it
+    ## actively enrolls, optional in-process credentials, the deployment's
+    ## listener and export records as Runtime Control holds them, and the
+    ## configured remote-module facade provider records.
     snapshot*: seq[byte] ## the `lcn.rch_snapshot` body
+    inProcess*: Opt[RemoteInProcessConfig]
     enrolled*: seq[string] ## ascending
     listeners*: seq[LogosNSRuntimeControlRemoteListenerRecord]
     exports*: seq[LogosNSRuntimeControlProviderExportRecord]
@@ -967,17 +976,73 @@ proc checkRemote(
   if r.isNone:
     return ok()
   let x = r.get
-  let m = LcnRchMessage.decode(x.snapshot).valueOr:
+  if x.snapshot.isSome == x.snapshot_file.isSome:
+    return err(configError("remote requires exactly one of snapshot and snapshot_file"))
+  var snapBytes: seq[byte]
+  if x.snapshot_file.isSome:
+    ?checkPath("remote.snapshot_file", x.snapshot_file.get)
+    snapBytes = readPrivateFile(
+      "remote.snapshot_file", x.snapshot_file.get, MaxRemoteTrustBytes
+    ).valueOr:
+      return err(configError(error))
+  else:
+    snapBytes = x.snapshot.get
+  let m = LcnRchMessage.decode(snapBytes).valueOr:
     return err(configError("remote.snapshot: " & error))
   if m.kind != LcnRchMessageKind.lcn_Rch_snapshot:
     return err(configError("remote.snapshot is not a trust snapshot"))
   let t = snapshotOf(m.arm_lcn_Rch_snapshot).valueOr:
     return err(configError("remote.snapshot: " & error))
   var rc = RemoteConfig(
-    snapshot: x.snapshot,
+    snapshot: snapBytes,
     facadeFreshnessMs: DefaultFacadeFreshnessMs,
     maxContinuationHops: DefaultMaxContinuationHops,
   )
+  if x.in_process.isSome:
+    if not InProcessRemote:
+      return err(
+        configError(
+          "remote.in_process is not supported by this build (lcnInProcessRemote)"
+        )
+      )
+    if c.remoteProgram.isSome:
+      return err(
+        configError(
+          "remote.in_process and runtime.remote_program are mutually exclusive"
+        )
+      )
+    if c.authority.isNone:
+      return err(
+        configError(
+          "remote.in_process is refused under policy.kind allow-all; capability-authority is required"
+        )
+      )
+    if c.storeDir.isNone:
+      return err(configError("remote.in_process requires runtime.store_dir"))
+    if c.runtimeInstanceId.len == 0 or not isRuntimeIdV4(c.runtimeInstanceId):
+      return err(
+        configError(
+          "remote.in_process requires an explicit canonical lowercase UUIDv4 runtime.runtime_instance_id"
+        )
+      )
+    let ip = x.in_process.get
+    ?checkPath("remote.in_process.key_file", ip.key_file)
+    if ip.certificate.isSome == ip.certificate_file.isSome:
+      return err(
+        configError(
+          "remote.in_process requires exactly one of certificate and certificate_file"
+        )
+      )
+    if ip.certificate_file.isSome:
+      ?checkPath("remote.in_process.certificate_file", ip.certificate_file.get)
+    rc.inProcess = Opt.some(
+      RemoteInProcessConfig(
+        keyFile: ip.key_file,
+        certificate: ip.certificate,
+        certificateFile: ip.certificate_file,
+      )
+    )
+  let hasRemoteBackend = c.remoteProgram.isSome or rc.inProcess.isSome
   if x.facade_freshness_ms.isSome:
     let ms = x.facade_freshness_ms.get
     if ms < MinFacadeFreshnessMs or ms > MaxFacadeFreshnessMs:
@@ -1016,10 +1081,10 @@ proc checkRemote(
       return err(configError("remote.listeners: an address is given twice"))
     seen.incl(key)
     if v.enabled:
-      if c.remoteProgram.isNone:
+      if not hasRemoteBackend:
         return err(
           configError(
-            "remote.listeners: an enabled listener needs runtime.remote_program"
+            "remote.listeners: an enabled listener needs runtime.remote_program or remote.in_process"
           )
         )
       if v.address.isQuic:
@@ -1106,9 +1171,12 @@ proc checkRemote(
           )
         seenContracts.incl(d)
       let started = f.started.get(false)
-      if started and c.remoteProgram.isNone:
-        return
-          err(configError(what & ": a started facade needs runtime.remote_program"))
+      if started and not hasRemoteBackend:
+        return err(
+          configError(
+            what & ": a started facade needs runtime.remote_program or remote.in_process"
+          )
+        )
       if started and tAddr.isQuic:
         return err(
           configError(

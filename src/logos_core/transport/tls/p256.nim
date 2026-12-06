@@ -28,8 +28,10 @@ export boringssl, results
 # whose NDK has only libc++; it is linked statically, so a binary needs no
 # libc++_shared.so beside it (DECISIONS I44, I46).
 when defined(android):
+  {.compile: "hidden.c".}
   {.passl: "-lc++_static -lc++abi".}
 elif defined(linux):
+  {.compile: "hidden.c".}
   {.passl: "-lstdc++".}
 
 # macOS sanitizer builds compile with Xcode's clang (`config.nims`), but the Nix shell's SDKROOT

@@ -458,3 +458,38 @@ as local execution intent (`RUN-0286`, `RUN-0628`, `RUN-0992`, `RUN-1050`).
   closable directly on the consumer's local Runtime Control binding (direct and hosted), and stay independent of
   traversed intermediate facades (`TXT-0186`, `TXT-0187`). Over a `connect_remote` binding, `resp.continuations`
   is passed through unchanged to the module (`TXT-0188`).
+
+## In-process realization for mobile / direct-static builds (G125 (b))
+
+On mobile and other direct-static builds where `lcnInProcessRemote` is enabled (on by default with
+`lcnDirectStaticOnly`, off on desktop builds so desktop `liblogos_runtime` and `logosd` keep zero `libssl`
+symbols per G409), `logos.remote.tls-tcp` can run in-process inside `liblogos_runtime` by configuring
+`remote.in_process` in `logos-core-nim.app-config.v1` ([HOST-CONFIG.md](HOST-CONFIG.md), `remote`):
+
+- **Thread and signing layout:** One chronos event-loop thread (`inprocThread`) runs the shared TLS 1.3
+  listener and target cores (`remote/listener_core.nim`, `remote/target_core.nim`) over `SO_NOSIGPIPE`
+  TCP sockets (on Darwin/iOS) with `BORINGSSL_ZERO_RECORD_BUFFERS` enabled (G327) and `remotemarked.refusesMarked`
+  enforced unconditionally (`TRANSPORT §8.4 l.1188`). A dedicated signing thread (`signThread`) answers
+  CertificateVerify requests via `transport/tls/signsvc.nim` with `checkSignInput` and independent per-listener
+  and per-target rate limits, freeing and wiping key material on `logos_runtime_destroy`.
+- **Anonymous `socketpair` local legs and virtual `ServedEndpoint`:** Provider sessions never bind or
+  connect filesystem unix-stream sockets. Inbound legs adopt anonymous `socketpair(AF_UNIX, SOCK_STREAM)`
+  descriptors into virtual `inproc:<id>` endpoints (`cmdServeVirtual`, `cmdAdoptCallee`, `cmdAdoptCaller`),
+  populating self `PeerCred` without `getpeereid` so both iOS and Android SELinux domains work identically
+  with zero spawned processes.
+- **Durable trust-mark and exposure persistence (`store_dir`):** `remote.in_process` requires BOTH
+  `runtime.store_dir` and an explicit canonical lowercase UUIDv4 `runtime.runtime_instance_id`, under
+  `capability-authority`. Before the trust snapshot (`remote.snapshot` XOR `remote.snapshot_file`, mode `0600`)
+  becomes effective at `logos_runtime_start`, `liblogos_runtime` validates it against
+  `<store_dir>/remote-trust-mark.cbor` (rejecting snapshot rollbacks, same-revision conflicts, omitted retained
+  enrollments, and enrollment-revision rollbacks; synthesizing `conflicting` on conflicting records at a higher
+  snapshot revision, G408) and commits the mark atomically under the store lock. Runtime Control
+  `set_remote_listener` and `set_provider_export` disables are persisted in `<store_dir>/remote-exposure.cbor`
+  and re-applied on restart (G412).
+- **Immediate teardown and clean shutdown:** Disabling a listener or export, revoking a route, hitting a
+  stop deadline (G575), or revoking a peer immediately closes both the active TLS streams and their
+  `socketpair` legs. `logos_runtime_destroy` stops all tasks, closes the chronos dispatcher descriptor cleanly,
+  drains channels, and joins both threads with zero leaked file descriptors and without altering host signal
+  dispositions (G340).
+- **`logos.remote.quic` remains deferred:** QUIC listeners and QUIC facade targets are refused in
+  `remote.in_process` configurations.

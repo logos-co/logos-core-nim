@@ -149,12 +149,17 @@ type
     ## nothing to reset.
     cmdShutdown ## internal: `stopTransport`
     cmdServe ## accept on `listener` for `served`
+    cmdServeVirtual
+      ## [G125 (b)] register a socketless virtual endpoint for in-process remote legs
+    cmdAdoptCallee
+      ## [G125 (b)] adopt a pre-connected in-process `socketpair` fd on a served endpoint
     cmdStopServing ## stop accepting; established connections stay
     cmdAdmit ## the verdict on an `evHello`
     cmdRespond ## the terminal Response of a dispatched Request
     cmdConnect ## open an outbound connection and run the Hello
     cmdAdoptCaller
-      ## [Track B; B-C1] adopt an already-connected brokered fd and run the Hello
+      ## [Track B; B-C1; G125 (b)] adopt an already-connected fd (brokered
+      ## local-transport socket or in-process `socketpair` leg) and run Hello
     cmdCall ## send a Request
     cmdCancel ## send Cancel for a call
     cmdAbandon ## stop awaiting a call (§3.4)
@@ -198,14 +203,17 @@ type
         ## NOT_READY for a readiness end (§8.1 l.977); any other value,
         ## the zero default included, is an authority end: NOT_AUTHORISED
       termPhase*: TermPhase
-    of cmdServe:
+    of cmdServe, cmdServeVirtual:
       endpoint*: EndpointId
-      listener*: cint ## an adopted listening fd; the I/O thread owns this copy
+      listener*: cint ## an adopted listening fd (`cmdServe`); -1 for `cmdServeVirtual`
       served*: CalleeEndpoint
       contract*: ContractInput ## the provider's primary contract
       serveSystem*: bool
         ## [DECISIONS G504; PKG-0559] system-service listener: reserves output
         ## headroom in both pools for connections accepted here
+    of cmdAdoptCallee:
+      adoptEndpoint*: EndpointId
+      adoptCalleeFd*: cint
     of cmdStopServing:
       stopEndpoint*: EndpointId
     of cmdAdmit:
@@ -227,6 +235,10 @@ type
     of cmdAdoptCaller:
       adoptFd*: cint ## already-connected socket fd; the I/O thread owns it
       adoptExpected*: PeerIdentity
+      adoptSelfPeer*: bool
+        ## true for in-process `socketpair` legs (G125 (b)): bypasses
+        ## `verifyPeer` (`getpeereid` returns `EINVAL` on XNU `socketpair`)
+        ## and populates `selfPeerCred()`
       adoptModule*: string
       adoptTicket*: RouteTicket ## taken by value; zeroed once written
       adoptSelected*: ContractInput ## the route's selected contract

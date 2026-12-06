@@ -21,5 +21,12 @@ const
   DirectStaticOnly* {.booldefine: "lcnDirectStaticOnly".} =
     defined(android) or defined(ios)
 
+  InProcessRemote* {.booldefine: "lcnInProcessRemote".} = DirectStaticOnly
+    ## [IMPL; DECISIONS G125 (b), G409] Realizes `logos.remote.tls-tcp` in-process
+    ## inside `liblogos_runtime` without spawning `logos_remote` or `logos_keyholder`.
+    ## Follows `DirectStaticOnly` by default (on for Android/iOS, off for desktop so
+    ## desktop `liblogos_runtime` and `logosd` stay free of `libssl`, G409).
+    ## `-d:lcnInProcessRemote` turns it on for desktop tests.
+
   DirectStaticRule* = "this build realizes direct_static alone (lcnDirectStaticOnly)"
     ## The reason in every refusal of the configuration.

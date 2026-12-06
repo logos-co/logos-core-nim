@@ -1,0 +1,304 @@
+## Shared async core of the `logos.remote.tls-tcp` listener (DECISIONS G411,
+## G413, G414, G571, G125 (b)).
+##
+## Owns no OS-process assumptions (`commandLineParams`, `parentwatch`, `signal`,
+## `writePid`, `exitnow`, `quit`): both the `logos_remote listener` subprocess
+## (`listener.nim`) and the in-process mobile remote supervisor
+## (`runtime/remoteinproc.nim`) drive this core on their chronos event loop.
+
+{.push raises: [].}
+
+import std/[monotimes, tables]
+import chronos
+import results
+import logos_sdk_common/cbor
+import logos_sdk_common/iface/outcome
+from ../transport/envelope import Message, MessageKind, toCbor
+import ../transport/tls/[engine, params, signing, stream, trust, verify]
+import ./[carrier, failfold, leg]
+
+export results, chronos, carrier, failfold, leg, stream, trust, params, signing
+
+type
+  ListenerEmitFn* = proc(m: LcnRchMessage) {.gcsafe, raises: [].}
+  ListenerOpenLegFn* = proc(leg: LcnRchLeg): Future[Result[LegTransport, LegFailure]] {.
+    async: (raises: [CancelledError]), gcsafe
+  .}
+  ListenerSayFn* = proc(msg: string) {.gcsafe, raises: [].}
+
+  ListenerConn = ref object
+    id: uint64
+    s: TlsStream
+    verdict: Future[Opt[seq[byte]]].Raising([CancelledError])
+      ## some: admitted, with the Hello response; none: refused or stopping
+    refusal: seq[byte] ## the ProtocolError to send when refused; empty: none
+    leg: Opt[LcnRchLeg] ## [G414] the local leg an admit named, until opened
+    legConn: LegTransport ## [G414] the open leg; nil: none
+    ended: bool ## `close_conn` arrived
+
+  ListenerCore* = ref object
+    listener*: TlsListener
+    legLimit*: uint32 ## [G414] the largest frame a leg may relay: the peer's
+    closeWaitMs*: int
+    conns: Table[uint64, ListenerConn]
+    next: uint64
+    fold: FailFold ## [G571] failed handshakes not yet reported
+    foldTimer: TimerCallback ## the fold's next window end; nil: none armed
+    foldAt: int64 ## when `foldTimer` fires
+    emit: ListenerEmitFn
+    openLeg: ListenerOpenLegFn
+    say: ListenerSayFn
+    closing: bool
+
+func protocolError(code: ErrorCode): seq[byte] =
+  encodeCbor(
+    toCbor(Message(kind: mkProtocolError, protocolError: InvocationFailure(code: code)))
+  )
+
+proc nowMs(): int64 =
+  getMonoTime().ticks div 1_000_000
+
+proc sendReports(c: ListenerCore, reports: openArray[FoldReport]) =
+  for x in reports:
+    c.emit(handshakeFailed(x.failure, x.count))
+
+proc armFold(c: ListenerCore) {.gcsafe.} =
+  ## [G571] The timer for the fold's next window end, moved earlier when a
+  ## new key's window ends first.
+  if c.closing:
+    return
+  let due = c.fold.due()
+  if due.isNone:
+    return
+  if c.foldTimer != nil:
+    if c.foldAt <= due.get:
+      return
+    clearTimer(c.foldTimer)
+    c.foldTimer = nil
+  c.foldAt = due.get
+  c.foldTimer = setTimer(
+    Moment.fromNow(milliseconds(max(due.get - nowMs(), 0))),
+    proc(udata: pointer) {.gcsafe, raises: [].} =
+      c.foldTimer = nil
+      c.sendReports(c.fold.tick(nowMs()))
+      c.armFold(),
+  )
+
+proc failed(c: ListenerCore, f: HandshakeFailure) =
+  ## [RUN-0587; G571] One failed handshake, or a connection closed unread.
+  let now = c.fold.add(f, nowMs())
+  if now.isSome:
+    c.sendReports([now.get])
+  c.armFold()
+
+proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
+  ## One accepted, authenticated connection: its Hello judged by the Runtime,
+  ## then its frames relayed. The listener closes the stream when this returns.
+  inc core.next
+  let c = ListenerConn(
+    id: core.next,
+    s: s,
+    verdict: Future[Opt[seq[byte]]].Raising([CancelledError]).init("remote.verdict"),
+  )
+  core.conns[c.id] = c
+  block serve:
+    var first: Result[Opt[TlsFrame], string]
+    try:
+      first = await s.readFrame()
+    except CancelledError:
+      break serve
+    if first.isErr or first.get.isNone:
+      break serve
+    let binding = s.takeChannelBinding().valueOr:
+      break serve
+    let peer = s.peer
+    core.emit(
+      toMessage(
+        LcnRchHelloJudge(
+          id: c.id,
+          runtime: peer.runtime,
+          revision: peer.revision,
+          binding: binding,
+          hello: first.get.get.body,
+        )
+      )
+    )
+    var v = Opt.none(seq[byte])
+    try:
+      v = await c.verdict
+    except CancelledError:
+      break serve
+    if v.isNone:
+      if c.refusal.len > 0:
+        try:
+          discard await s.writeFrame(c.refusal)
+        except CancelledError:
+          discard
+      break serve
+    if c.leg.isSome:
+      # [G414] A remote provider session: the leg answers the Hello.
+      let l = c.leg.get
+      c.leg = Opt.none(LcnRchLeg)
+      var t: Result[LegTransport, LegFailure]
+      try:
+        t = await core.openLeg(l)
+      except CancelledError:
+        break serve
+      if t.isErr:
+        # [SPEC TRANSPORT §8.2] A peer mismatch is reported as TRANSPORT_ERROR
+        # (TRN-0190). `conn_closed` below then ends the session in the Runtime,
+        # which revokes the leg's unused ticket (TRN-0191).
+        var answer = v.get
+        if t.error.mismatch:
+          if core.say != nil:
+            core.say("a provider session's local leg was refused: " & t.error.msg)
+          answer = protocolError(ecTransport)
+        try:
+          discard await s.writeFrame(answer)
+        except CancelledError:
+          discard
+        break serve
+      if c.ended or s.isClosed:
+        await t.get.closeWait()
+        break serve
+      c.legConn = t.get
+      await relay(s, t.get, l.hello, core.legLimit)
+      break serve
+    var sent: Result[void, string]
+    try:
+      sent = await s.writeFrame(v.get)
+    except CancelledError:
+      break serve
+    if sent.isErr:
+      break serve
+    while true:
+      var f: Result[Opt[TlsFrame], string]
+      try:
+        f = await s.readFrame()
+      except CancelledError:
+        break
+      if f.isErr or f.get.isNone:
+        break
+      core.emit(toMessage(LcnRchRcIn(id: c.id, frame: f.get.get.body)))
+  if c.legConn != nil:
+    let lc = c.legConn
+    c.legConn = nil
+    await lc.closeWait()
+  core.conns.del(c.id)
+  if not core.closing:
+    core.emit(toMessage(LcnRchConnClosed(id: c.id)))
+
+proc relayOut(s: TlsStream, frame: seq[byte]) {.async: (raises: []).} =
+  ## One `rc_out` frame on its connection; called at once, so frames keep the
+  ## order the Runtime sent them in (`writeFrame` seals before it returns). A
+  ## failed write ends the connection.
+  try:
+    if (await s.writeFrame(frame)).isErr:
+      await s.close()
+  except CancelledError:
+    discard
+
+proc startAdopted*(
+    fd: cint,
+    ctx: TlsContext,
+    trust: TrustSnapshot,
+    signer: Signer,
+    cfg: TlsConfig,
+    emit: ListenerEmitFn,
+    openLeg: ListenerOpenLegFn,
+    say: ListenerSayFn = nil,
+): Result[ListenerCore, string] =
+  let core = ListenerCore(
+    legLimit: cfg.peerFrameLimit,
+    closeWaitMs: cfg.closeWaitMs,
+    emit: emit,
+    openLeg: openLeg,
+    say: say,
+  )
+  let handler = proc(s: TlsStream): Future[void] {.async: (raises: []), gcsafe.} =
+    await core.serveConn(s)
+  core.listener = ?serveAdopted(fd, ctx, anyEnrolled(trust), signer, cfg, handler)
+  # Set before any accept: the acceptor runs only once this returns.
+  core.listener.onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
+    core.failed(f)
+  ok(core)
+
+proc admitHello*(core: ListenerCore, a: LcnRchHelloAdmit) =
+  let c = core.conns.getOrDefault(a.id)
+  if c != nil and not c.verdict.finished:
+    c.leg = a.leg
+    c.verdict.complete(Opt.some(a.response))
+
+proc refuseHello*(core: ListenerCore, a: LcnRchHelloRefuse) =
+  let c = core.conns.getOrDefault(a.id)
+  if c != nil and not c.verdict.finished:
+    c.refusal = a.response
+    c.verdict.complete(Opt.none(seq[byte]))
+
+proc sendRcOut*(core: ListenerCore, a: LcnRchRcOut) =
+  let c = core.conns.getOrDefault(a.id)
+  if c != nil and not c.s.isClosed:
+    asyncSpawn relayOut(c.s, a.frame)
+
+proc closeConn*(core: ListenerCore, id: uint64) =
+  ## [G125 (b) A-C7] Immediately closes both the active TLS stream and its
+  ## local leg (`socketpair` or unix-stream).
+  let c = core.conns.getOrDefault(id)
+  if c != nil:
+    c.ended = true
+    if not c.verdict.finished:
+      c.verdict.complete(Opt.none(seq[byte]))
+    asyncSpawn c.s.close()
+    if c.legConn != nil:
+      let lc = c.legConn
+      c.legConn = nil
+      asyncSpawn lc.closeWait()
+
+proc closePeer*(
+    core: ListenerCore, runtime: string
+): Future[int] {.async: (raises: []).} =
+  ## [SPEC TRANSPORT §8.4.1 l.1261-1262; A-C7] Immediately closes every open
+  ## TLS stream and local leg belonging to `runtime`.
+  if core == nil or core.listener == nil:
+    return 0
+  var victims: seq[ListenerConn]
+  for c in core.conns.values:
+    if c.s != nil and c.s.peer.runtime == runtime:
+      victims.add(c)
+  for c in victims:
+    c.ended = true
+    if not c.verdict.finished:
+      c.verdict.complete(Opt.none(seq[byte]))
+    if c.legConn != nil:
+      let lc = c.legConn
+      c.legConn = nil
+      await lc.closeWait()
+    await c.s.close()
+  discard await core.listener.registry.closePeer(runtime)
+  victims.len
+
+proc stop*(core: ListenerCore) {.async: (raises: []).} =
+  ## [plan §3.1 item 5; G571; A-C7] An orderly end: no new connection, all open
+  ## TLS streams and local legs closed, fold flushed.
+  if core == nil or core.closing:
+    return
+  core.closing = true
+  var conns: seq[ListenerConn]
+  for c in core.conns.values:
+    conns.add(c)
+  for c in conns:
+    c.ended = true
+    if not c.verdict.finished:
+      c.verdict.complete(Opt.none(seq[byte]))
+    if c.legConn != nil:
+      let lc = c.legConn
+      c.legConn = nil
+      asyncSpawn lc.closeWait()
+  if core.listener != nil:
+    await core.listener.close()
+  if core.foldTimer != nil:
+    clearTimer(core.foldTimer)
+    core.foldTimer = nil
+  core.sendReports(core.fold.flush())
+
+{.pop.}

@@ -117,6 +117,10 @@ when unixStream:
     case cmd.kind
     of cmdServe:
       io.serve(cmd)
+    of cmdServeVirtual:
+      io.serveVirtual(cmd)
+    of cmdAdoptCallee:
+      io.adoptCallee(cmd)
     of cmdStopServing:
       io.stopServing(cmd.stopEndpoint)
     of cmdAdmit:
@@ -197,8 +201,9 @@ else:
     ## placement and connect fails closed, and no fd is opened.
     io.uncharge(charge(cmd))
     case cmd.kind
-    of cmdServe:
-      discard fdClose(cmd.listener)
+    of cmdServe, cmdServeVirtual:
+      if cmd.listener >= 0:
+        discard fdClose(cmd.listener)
       io.emit(
         IoEvent(
           kind: evServeFailed,
@@ -206,6 +211,9 @@ else:
           serveError: "unix-stream is not supported on this platform",
         )
       )
+    of cmdAdoptCallee:
+      if cmd.adoptCalleeFd >= 0:
+        discard fdClose(cmd.adoptCalleeFd)
     of cmdConnect:
       zeroMem(addr cmd.ticket[0], cmd.ticket.len)
       io.emit(
@@ -227,7 +235,7 @@ else:
           kind: evConnectFailed,
           failCode: ecTransport,
           failCause: cfUnsupported,
-          failMsg: "unix-stream is not supported on this platform",
+          failMsg: "caller adoption is not supported on this platform",
         )
       )
     of cmdCall:

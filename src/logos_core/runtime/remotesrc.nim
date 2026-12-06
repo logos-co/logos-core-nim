@@ -37,6 +37,7 @@ import logos_sdk_common/iface/[accept, outcome, payload, provider, surface]
 import ../remote/[carrier, failfold]
 import ../transport/[boundary, envelope, hello, limits, session]
 from ../transport/tls/trust import isRuntimeId
+from ../transport/io/sock import fdClose
 import
   ./[plumbing, rcaddress, rccallbacks, remotemarked, remoterecords, remotesup, routes]
 from ./routing import RuntimeControlModule
@@ -220,6 +221,8 @@ type
 
   OpenedSession* = object
     legPath*: string
+    hasLegFd*: bool
+    legFd*: cint
     localTicket*: seq[byte]
     provider*: string
     accessBytes*: seq[byte]
@@ -2877,6 +2880,21 @@ proc openRouteSession*(
     r.sup.releaseTarget(rt, run, key = targetKey)
     return err(InvocationFailure(code: opened.code, message: Opt.some(opened.msg)))
   let connId = opened.u64
+  var hasLegFd = false
+  var legFd: cint = -1
+  if r.sup.isInProcess:
+    legFd = r.sup.takeSessionFd(run, connId)
+    if legFd < 0:
+      wipe(localTicket)
+      r.sup.post(run, [toMessage(LcnRchCloseConn(id: connId))])
+      r.sup.releaseTarget(rt, run, key = targetKey)
+      return err(
+        InvocationFailure(
+          code: ecTransport,
+          message: Opt.some("in-process local leg descriptor unavailable"),
+        )
+      )
+    hasLegFd = true
   let recorded = r.ask(
     SrcMsg(
       kind: smRecordSession,
@@ -2889,12 +2907,16 @@ proc openRouteSession*(
     )
   )
   if not recorded.ok:
+    if hasLegFd and legFd >= 0:
+      discard fdClose(legFd)
     wipe(localTicket)
     return err(recorded.failure)
   let accBytes = encode(access).get(newSeq[byte]())
   ok(
     OpenedSession(
       legPath: legPath,
+      hasLegFd: hasLegFd,
+      legFd: legFd,
       localTicket: move localTicket,
       provider: provider,
       accessBytes: accBytes,

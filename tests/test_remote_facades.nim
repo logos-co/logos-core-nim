@@ -489,7 +489,7 @@ when defined(posix) or defined(windows):
       ],
       remote: Opt.some(
         LcnAppRemote(
-          snapshot: snapshotMessage(enrolled([partyB])).encode.get,
+          snapshot: Opt.some(snapshotMessage(enrolled([partyB])).encode.get),
           facades: Opt.some(@[fac]),
           facade_freshness_ms: freshness,
           max_continuation_hops: maxHops,

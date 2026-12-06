@@ -469,12 +469,12 @@ int lcn_socketpair(int *fds) {
   int r = socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
   if (r < 0) return neg();
   for (int i = 0; i < 2; i++) {
-    int fdf = fcntl(fds[i], F_GETFD, 0);
-    if (fdf < 0 || fcntl(fds[i], F_SETFD, fdf | FD_CLOEXEC) < 0) return neg();
-#ifdef SO_NOSIGPIPE
-    int one = 1;
-    setsockopt(fds[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-#endif
+    int f = set_flags(fds[i]);
+    if (f < 0) {
+      close(fds[0]);
+      close(fds[1]);
+      return f;
+    }
   }
   return 0;
 }

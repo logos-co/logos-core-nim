@@ -73,6 +73,7 @@ android,ios test_realizer run
 android,ios test_recovery run
 android,ios test_remote_continuations skip starts logos_remote and logos-module-host, which the host's nim builds; a direct-static build refuses remote_program (G900)
 android,ios test_remote_facades skip starts logos_remote and logos-module-host, which the host's nim builds; a direct-static build refuses remote_program (G900)
+android,ios test_remote_inproc run
 android,ios test_remote_routes skip starts logos_remote and logos-module-host, which the host's nim builds; a direct-static build refuses remote_program (G900)
 android,ios test_remote_source skip starts logos_remote and logos-module-host, which the host's nim builds; a direct-static build refuses remote_program (G900)
 android,ios test_remote_tls run

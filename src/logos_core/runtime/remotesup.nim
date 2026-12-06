@@ -56,10 +56,12 @@ import logos_sdk_common/base/utf8clip
 import logos_sdk_common/crypto/blake3
 import logos_sdk_common/iface/outcome
 from ../coredumps import AllowCoreDumpsFlag
-from ../directstatic import DirectStaticOnly
+from ../directstatic import DirectStaticOnly, InProcessRemote
 import ../remote/carrier
 import ../transport/tls/params
 import ./plumbing except Request
+when InProcessRemote:
+  import ./remoteinproc
 when not (defined(posix) or defined(windows)):
   from ./hostsup import nil # compiles hostspawn.c, whose spawn this module calls
 from ./sanitizervars import SanitizerVars # [G442, G560] the one list
@@ -297,6 +299,8 @@ type
     outbound: RemoteOutbound
     posts: Channel[Post]
     engine: Engine ## [G571] where failed handshakes are recorded; nil: nowhere
+    when InProcessRemote:
+      inproc: InProcSupervisor
 
   RemoteSupervisor* = ptr RemoteSupervisorObj
 
@@ -1585,27 +1589,85 @@ proc newRemoteSupervisor*(
   else:
     nil
 
+when InProcessRemote:
+  proc newInProcessRemoteSupervisor*(
+      snapshot: seq[byte], hooks: RemoteHooks
+  ): RemoteSupervisor =
+    ## [G125 (b)] Starts an in-process remote supervisor (1 chronos loop thread
+    ## + 1 signing thread, zero spawned processes, anonymous `socketpair` legs).
+    let ip = newInProcSupervisor(
+      snapshot, hooks.certificate, hooks.sign, hooks.signData, hooks.signEnd,
+      hooks.note, hooks.noteData,
+    )
+    if ip == nil:
+      return nil
+    let s = createShared(RemoteSupervisorObj)
+    s.hooks = hooks
+    s.inproc = ip
+    s
+
+func isInProcess*(s: RemoteSupervisor): bool =
+  when InProcessRemote:
+    s != nil and s.inproc != nil
+  else:
+    false
+
+proc takeSessionFd*(s: RemoteSupervisor, run, connId: uint64): cint =
+  ## [G125 (b)] Extracts the caller-side `socketpair` fd of an outbound
+  ## in-process provider session; -1 for subprocess supervisors or unknown ids.
+  when InProcessRemote:
+    if s != nil and s.inproc != nil:
+      return s.inproc.takeSessionFd(run, connId)
+  -1
+
+proc closePeer*(s: RemoteSupervisor, runtime: string): int =
+  ## [SPEC TRANSPORT §8.4.1 l.1261-1262; A-C7] Closes every active TLS stream
+  ## and local leg belonging to `runtime` on an in-process supervisor.
+  when InProcessRemote:
+    if s != nil and s.inproc != nil:
+      return s.inproc.closePeer(runtime)
+  0
+
 proc setInbound*(s: RemoteSupervisor, inbound: RemoteInbound) =
   ## [G413] Before the first start.
   if s != nil:
     s.inbound = inbound
+    when InProcessRemote:
+      if s.inproc != nil:
+        s.inproc.setInbound(
+          InProcInbound(data: inbound.data, frame: inbound.frame, ended: inbound.ended)
+        )
 
 proc setOutbound*(s: RemoteSupervisor, outbound: RemoteOutbound) =
   ## [G416, G572] Before the first outbound use.
   if s != nil:
     s.outbound = outbound
+    when InProcessRemote:
+      if s.inproc != nil:
+        s.inproc.setOutbound(
+          InProcOutbound(
+            data: outbound.data, frame: outbound.frame, ended: outbound.ended
+          )
+        )
 
 proc setEngine*(s: RemoteSupervisor, e: Engine) =
   ## [RUN-0587; G571] The engine whose diagnostics record the listener
   ## processes' failed handshakes. Before the first start.
   if s != nil:
     s.engine = e
+    when InProcessRemote:
+      if s.inproc != nil:
+        s.inproc.setEngine(e)
 
 proc post*(s: RemoteSupervisor, run: uint64, msgs: openArray[LcnRchMessage]) =
   ## [G413] Control-channel messages for the process run `run`, sent after
   ## every earlier one; dropped once that run has ended. Any thread.
   if s == nil:
     return
+  when InProcessRemote:
+    if s.inproc != nil:
+      s.inproc.post(run, msgs)
+      return
   var frames: seq[seq[byte]]
   for m in msgs:
     let f = frameOf(m)
@@ -1623,6 +1685,9 @@ proc startListener*(
   if s == nil:
     return
       err(engineError(ecModule, "remote transport is not supported by this Runtime"))
+  when InProcessRemote:
+    if s.inproc != nil:
+      return s.inproc.startListener(key, host, port)
   let r = createShared(StartReply)
   s.jobs.send(Job(kind: jkStart, key: key, host: host, port: port, reply: r))
   s.wake()
@@ -1643,6 +1708,10 @@ proc stopListener*(s: RemoteSupervisor, key: seq[byte]) =
   ## [SPEC RUNTIME l.3303] Returns at once; the process ends on the
   ## supervision thread.
   if s != nil:
+    when InProcessRemote:
+      if s.inproc != nil:
+        s.inproc.stopListener(key)
+        return
     s.jobs.send(Job(kind: jkStop, key: key))
     s.wake()
 
@@ -1655,6 +1724,9 @@ proc acquireTarget*(
   if s == nil:
     return
       err(engineError(ecModule, "remote transport is not supported by this Runtime"))
+  when InProcessRemote:
+    if s.inproc != nil:
+      return s.inproc.acquireTarget(runtime, key)
   let r = createShared(StartReply)
   s.jobs.send(Job(kind: jkTargetAcquire, targetKey: key, runtime: runtime, reply: r))
   s.wake()
@@ -1679,6 +1751,10 @@ proc releaseTarget*(s: RemoteSupervisor, runtime: string, run: uint64, key = "")
   ## [G572, 5-7b] Releases one use of the target process; when uses reach 0 and
   ## it is not pinned by a started facade, the 2 s idle grace starts.
   if s != nil:
+    when InProcessRemote:
+      if s.inproc != nil:
+        s.inproc.releaseTarget(runtime, run, key)
+        return
     s.jobs.send(Job(kind: jkTargetRelease, targetKey: key, runtime: runtime, run: run))
     s.wake()
 
@@ -1690,6 +1766,9 @@ proc startFacadeProc*(
   if s == nil:
     return
       err(engineError(ecModule, "remote transport is not supported by this Runtime"))
+  when InProcessRemote:
+    if s.inproc != nil:
+      return s.inproc.startFacade(provider, targetRuntime, facadeTargetKey(provider))
   let r = createShared(StartReply)
   s.jobs.send(
     Job(
@@ -1719,6 +1798,10 @@ proc stopFacadeProc*(s: RemoteSupervisor, provider: string) =
   ## [5-7b; B1/B4] Unpins and stops the dedicated target process for facade
   ## `provider`.
   if s != nil:
+    when InProcessRemote:
+      if s.inproc != nil:
+        s.inproc.stopFacade(facadeTargetKey(provider))
+        return
     s.jobs.send(
       Job(
         kind: jkFacadeStop,
@@ -1731,6 +1814,10 @@ proc stopFacadeProc*(s: RemoteSupervisor, provider: string) =
 proc killTargetForTest*(s: RemoteSupervisor, runtime: string) =
   ## [RUN-0045] Kills the target process for `runtime` with SIGKILL (tests).
   if s != nil:
+    when InProcessRemote:
+      if s.inproc != nil:
+        s.inproc.dropTargetForTest(runtime, isFacade = false)
+        return
     s.jobs.send(Job(kind: jkTargetKill, runtime: runtime))
     s.wake()
 
@@ -1738,6 +1825,12 @@ proc killFacadeForTest*(s: RemoteSupervisor, provider: string) =
   ## [5-7b; RUN-0607, RUN-0608] Kills the facade process for `provider` with
   ## SIGKILL to trigger `facade-failed` (tests).
   if s != nil:
+    when InProcessRemote:
+      if s.inproc != nil:
+        s.inproc.dropTargetForTest(
+          facadeTargetKey(provider), isFacade = true, provider = provider
+        )
+        return
     s.jobs.send(
       Job(
         kind: jkFacadeKill,
@@ -1808,6 +1901,7 @@ proc driver*(s: RemoteSupervisor): RemoteDriver =
     stopFacade: driverStopFacade,
     rcEvent: driverRcEvent,
     rcSubEnd: driverRcSubEnd,
+    inProcess: s.isInProcess,
   )
 
 proc drainClose[T](ch: var Channel[T]) =
@@ -1829,6 +1923,13 @@ proc closeRemoteSupervisor*(s: RemoteSupervisor) =
   ## joined. Idempotent on nil.
   if s == nil:
     return
+  when InProcessRemote:
+    if s.inproc != nil:
+      closeInProcSupervisor(s.inproc)
+      s.inproc = nil
+      `=destroy`(s[])
+      freeShared(s)
+      return
   s.closing.store(true)
   s.wake()
   joinThread(s.thread)

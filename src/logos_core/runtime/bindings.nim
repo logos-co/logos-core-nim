@@ -34,6 +34,7 @@ import
     rccallbacks, remotesrc, subend,
   ]
 import ./transported
+from ../transport/io/sock import fdClose
 
 export callside.AttemptServices
 
@@ -570,6 +571,8 @@ proc materializeRemoteHandle(
 ): LogosResult =
   let src = cast[RemoteSrc](engine.remoteSrc)
   let set = acceptSchemaResponse(schema, AcceptOptions(system: true)).valueOr:
+    if opened.hasLegFd and opened.legFd >= 0:
+      discard fdClose(opened.legFd)
     src.closeSession(opened)
     return status(ecInvalidParams, "invalid construction input: " & error)
   let schemaPtr =
@@ -599,6 +602,8 @@ proc materializeRemoteHandle(
       handle: h,
       module: opened.provider,
       legPath: opened.legPath,
+      hasLegFd: opened.hasLegFd,
+      legFd: opened.legFd,
       localTicket: opened.localTicket,
       accessBytes: opened.accessBytes,
       expiresAt: opened.expiresAt,
@@ -967,6 +972,8 @@ proc hookMaterializeHosted(
       hosted: true,
       module: opened.provider,
       legPath: opened.legPath,
+      hasLegFd: opened.hasLegFd,
+      legFd: opened.legFd,
       localTicket: opened.localTicket,
       accessBytes: opened.accessBytes,
       expiresAt: opened.expiresAt,

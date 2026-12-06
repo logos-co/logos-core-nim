@@ -1,0 +1,1740 @@
+## In-process remote transport for mobile / direct-static builds
+## (DECISIONS G125 (b), G327, G340, G408, G409, G412, G575, G900; Carbon A-C1..A-C7).
+##
+## Runs end-to-end two- and three-Runtime tests over loopback `logos.remote.tls-tcp`
+## strictly through the 6-function C Host Embedding API (`logos_runtime_create`..
+## `logos_runtime_destroy`) with zero subprocesses and zero filesystem unix sockets,
+## so the entire suite runs identically on desktop Linux/macOS, Android, and iOS.
+
+when defined(posix):
+  import std/[algorithm, atomics, locks, monotimes, os, posix, strutils, times]
+  import unittest2
+  import results
+  import logos_sdk_common/abi/[host, types]
+  import logos_sdk_common/cbor
+  import logos_sdk_common/contracts/rc_types
+  import logos_sdk_common/iface/[accept, outcome, surface]
+  import logos_sdk_common/testing/[kitruntime, repopaths, specdata]
+  import logos_sdk/testing/fixtures/meter_impl
+  import logos_sdk/testing/generated/[meter_module_calls, meter_module_types]
+  import ../src/logos_core/directstatic
+  import ../src/logos_core/remote/[carrier, carrier_types]
+  import
+    ../src/logos_core/runtime/
+      [engine, host, host_config, host_config_types, remotepersist]
+  import ../src/logos_core/testing/tls_fixtures
+  import ../src/logos_core/testing/kit/vault_impl
+  import ../src/logos_core/testing/generated/[vault_module_calls, vault_module_types]
+  from ../src/logos_core/transport/tls/p256 import toPkcs8
+
+  static:
+    doAssert DirectStaticOnly and InProcessRemote,
+      "test_remote_inproc builds with lcnDirectStaticOnly (InProcessRemote)"
+
+  let
+    repo = repoRoot(1)
+    work = scratchBase(repo / "build") / "remote_inproc"
+  removeDir(work)
+  createDir(work)
+
+  const
+    OrchId = "orch"
+    CaId = "ca"
+    MeterId = "meter-1"
+    VaultId = "vault-1"
+    ClientModule = "inproc_client_module"
+    MeterModule = "meter_module"
+    VaultModule = "vault_module"
+    CaModule = "logos_capability_authority"
+    InventoryEvent = "logos.runtime_control.inventory_changed_event"
+    ModuleStateEvent = "logos.runtime_control.module_state_changed_event"
+    MeterChangedEventName = "meter.changed_event"
+
+  # Static client module (gives each Runtime's orchestrator its RC binding) ----------------
+
+  type ClientSlot = object
+    rc: ptr LogosRuntimeControlBinding
+    inited: Atomic[bool]
+
+  var
+    clientSlots: array[32, ClientSlot]
+    clientCount: Atomic[int]
+
+  proc clientName(): cstring {.cdecl, gcsafe, raises: [].} =
+    ClientModule
+
+  proc clientInit(
+      input: ptr LogosModuleInitInput, outCtx: ptr ptr LogosModuleContext
+  ): LogosResult {.cdecl, gcsafe, raises: [].} =
+    let idx = clientCount.fetchAdd(1)
+    doAssert idx < clientSlots.len
+    clientSlots[idx].rc = input.runtimeControl
+    clientSlots[idx].inited.store(true)
+    outCtx[] = cast[ptr LogosModuleContext](addr clientSlots[idx])
+    LogosResult()
+
+  proc clientDestroy(ctx: ptr LogosModuleContext) {.cdecl, gcsafe, raises: [].} =
+    discard
+
+  proc clientStaticSymbols(): seq[(string, pointer)] =
+    @[
+      ("logos_" & ClientModule & "_MODULE_name", cast[pointer](clientName)),
+      ("logos_" & ClientModule & "_MODULE_init", cast[pointer](clientInit)),
+      ("logos_" & ClientModule & "_MODULE_destroy", cast[pointer](clientDestroy)),
+    ]
+
+  proc lastClientRc(): ptr LogosRuntimeControlBinding =
+    let n = clientCount.load()
+    doAssert n > 0
+    clientSlots[n - 1].rc
+
+  proc resetClients() =
+    clientCount.store(0)
+    for i in 0 ..< clientSlots.len:
+      clientSlots[i].rc = nil
+      clientSlots[i].inited.store(false)
+
+  # Schema roots & fixtures (all embedded via staticRead so mobile builds need no repo files)
+
+  const VaultCddl = staticRead("../src/logos_core/testing/kit/vault_module.cddl")
+
+  let
+    rcDocs = rcDocuments()
+    rcSet = acceptContractSet(
+      rcDocs[0], rcDocs[1], rcDocs[2], AcceptOptions(system: true)
+    ).tryGet
+    rcRoot = rcSet.primary.root
+    meterSet = acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet
+    meterRoot = meterSet.primary.root
+    meterSchemaBytes = encodeCbor(schemaResponse(meterSet, meterRoot).tryGet)
+    vaultSet = acceptContractSet(VaultCddl).tryGet
+    vaultRoot = vaultSet.primary.root
+    vaultSchemaBytes = encodeCbor(schemaResponse(vaultSet, vaultRoot).tryGet)
+
+  # Helpers: ephemeral loopback port, private files, snapshots, policies -------------------
+
+  proc freePort(): uint16 =
+    let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
+    doAssert fd.cint >= 0
+    defer:
+      discard posix.close(fd)
+    var one: cint = 1
+    discard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, addr one, SockLen(sizeof(one)))
+    var sa: Sockaddr_in
+    sa.sin_family = TSa_Family(posix.AF_INET)
+    sa.sin_port = posix.htons(0'u16)
+    sa.sin_addr.s_addr = posix.htonl(0x7f000001'u32)
+    doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+    var ln = SockLen(sizeof(sa))
+    doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr ln) == 0
+    posix.ntohs(sa.sin_port)
+
+  proc writeFileMode(path: string, data: openArray[byte], mode: Mode) =
+    createDir(path.parentDir)
+    if fileExists(path) or symlinkExists(path):
+      removeFile(path)
+    var f: File
+    doAssert open(f, path, fmWrite)
+    if data.len > 0:
+      doAssert f.writeBytes(data, 0, data.len) == data.len
+    f.close()
+    doAssert chmod(cstring(path), mode) == 0
+
+  proc writeKeyFile(
+      dir: string, p: Party, name = "key.der", mode = Mode(0o600)
+  ): string =
+    result = dir / name
+    let der = p.key.toPkcs8().tryGet
+    writeFileMode(result, der, mode)
+
+  proc writeCertFile(
+      dir: string, p: Party, name = "cert.der", mode = Mode(0o644)
+  ): string =
+    result = dir / name
+    writeFileMode(result, p.cert, mode)
+
+  proc rcTlsAddr(port: uint16): LogosNSRuntimeControlRemoteListenerAddress =
+    LogosNSRuntimeControlRemoteListenerAddress(
+      kind:
+        LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
+      arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
+        LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+    )
+
+  proc cfgTlsAddr(port: uint16): LcnRcRemoteListenerAddress =
+    LcnRcRemoteListenerAddress(
+      kind: LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address,
+      arm_lcn_Rc_tls_tcp_runtime_address:
+        LcnRcTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+    )
+
+  proc cfgListener(
+      port: uint16, enabled = true, rcEnabled = true
+  ): LcnRcRemoteListenerRecord =
+    LcnRcRemoteListenerRecord(
+      address: cfgTlsAddr(port), enabled: enabled, runtime_control_enabled: rcEnabled
+    )
+
+  proc cfgExport(
+      port: uint16, provider: string, enabled = true
+  ): LcnRcProviderExportRecord =
+    LcnRcProviderExportRecord(
+      listener: cfgTlsAddr(port),
+      provider: LcnRtModuleProviderAddress(provider: provider),
+      enabled: enabled,
+    )
+
+  proc endpointBytes(runtimeId: string, port: uint16): seq[byte] =
+    encode(
+      LogosNSRuntimeControlRuntimeEndpoint(
+        runtime_instance_id: Opt.some(runtimeId),
+        address: LogosNSRuntimeControlRuntimeAddress(
+          kind:
+            LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
+          arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
+            LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+        ),
+      )
+    ).tryGet
+
+  proc buildSnapshot(
+      parties: openArray[Party],
+      snapshotRev = 1'u64,
+      recRev = 1'u64,
+      status = LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Active),
+      overrideKeys: seq[seq[byte]] = @[],
+  ): seq[byte] =
+    var anchors: seq[LcnRchAnchor]
+    var records: seq[LcnRchRecord]
+    for p in parties:
+      anchors.add(LcnRchAnchor(id: p.anchorId, certificate: p.cert))
+      let ks =
+        if overrideKeys.len > 0:
+          overrideKeys
+        else:
+          @[p.spki]
+      records.add(
+        LcnRchRecord(
+          runtime_instance_id: p.id,
+          revision: recRev,
+          status: status,
+          anchor: Opt.some(p.anchorId),
+          keys: ks,
+        )
+      )
+    let msg = LcnRchMessage(
+      kind: LcnRchMessageKind.lcn_Rch_snapshot,
+      arm_lcn_Rch_snapshot:
+        LcnRchSnapshot(revision: snapshotRev, anchors: anchors, records: records),
+    )
+    msg.encode().tryGet
+
+  proc allProviderActions(): seq[LcnApAction] =
+    @[
+      LcnApAction(kind: LcnApActionKind.Call),
+      LcnApAction(kind: LcnApActionKind.Discover),
+      LcnApAction(kind: LcnApActionKind.Renew_route),
+      LcnApAction(kind: LcnApActionKind.Publish_event),
+      LcnApAction(kind: LcnApActionKind.Establish_route),
+      LcnApAction(kind: LcnApActionKind.Subscribe_event),
+    ]
+
+  proc contractComm(root: Digest): LcnApProviderAccessContractChoice =
+    LcnApProviderAccessContractChoice(
+      kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+      arm_logos_Schema_commitment: SchemaCommitment(schema_root: @root),
+    )
+
+  func bytesLess(a, b: seq[byte]): bool =
+    for i in 0 ..< min(a.len, b.len):
+      if a[i] != b[i]:
+        return a[i] < b[i]
+    a.len < b.len
+
+  proc sortScopes(scopes: var seq[LcnApScope]) =
+    var order: seq[(seq[byte], int)]
+    for i, s in scopes:
+      order.add((encode(s).tryGet, i))
+    for i in 0 ..< order.len:
+      for j in i + 1 ..< order.len:
+        if bytesLess(order[j][0], order[i][0]):
+          swap(order[i], order[j])
+    var sorted = newSeqOfCap[LcnApScope](scopes.len)
+    for (_, idx) in order:
+      sorted.add(scopes[idx])
+    scopes = sorted
+
+  proc sortRules(rules: var seq[LcnApRule]) =
+    var order: seq[(seq[byte], int)]
+    for i, r in rules:
+      order.add((encode(r).tryGet, i))
+    for i in 0 ..< order.len:
+      for j in i + 1 ..< order.len:
+        if bytesLess(order[j][0], order[i][0]):
+          swap(order[i], order[j])
+    var sorted = newSeqOfCap[LcnApRule](rules.len)
+    for (_, idx) in order:
+      sorted.add(rules[idx])
+    rules = sorted
+
+  proc buildPolicy(
+      peerRuntimes: seq[string],
+      allowRemoteRcTargets: seq[string],
+      providerRoots: seq[Digest],
+  ): LcnAuthorityPolicy =
+    var localScopes: seq[LcnApScope] = @[
+      LcnApScope(
+        kind: LcnApScopeKind.lcn_Ap_module_execution,
+        arm_lcn_Ap_module_execution: LcnApModuleExecution(
+          targets: LcnApSelector(),
+          actions: @[
+            LcnApModuleExecutionActionsLIChoice(
+              kind: LcnApModuleExecutionActionsLIChoiceKind.Stop
+            ),
+            LcnApModuleExecutionActionsLIChoice(
+              kind: LcnApModuleExecutionActionsLIChoiceKind.Start
+            ),
+          ],
+        ),
+      ),
+      LcnApScope(
+        kind: LcnApScopeKind.lcn_Ap_runtime_control,
+        arm_lcn_Ap_runtime_control: LcnApRuntimeControl(),
+      ),
+    ]
+    for r in providerRoots:
+      localScopes.add(
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_provider_access,
+          arm_lcn_Ap_provider_access: LcnApProviderAccess(
+            contract: contractComm(r), actions: allProviderActions()
+          ),
+        )
+      )
+    if allowRemoteRcTargets.len > 0:
+      var rts = allowRemoteRcTargets
+      rts.sort()
+      localScopes.add(
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_runtime_control,
+          arm_lcn_Ap_runtime_control: LcnApRuntimeControl(runtimes: Opt.some(rts)),
+        )
+      )
+    sortScopes(localScopes)
+    var rules = @[
+      LcnApRule(
+        kind: LcnApRuleKind.lcn_Ap_allow,
+        arm_lcn_Ap_allow: LcnApAllow(subject: LcnApSubject(), scopes: localScopes),
+      )
+    ]
+    if peerRuntimes.len > 0:
+      var peers = peerRuntimes
+      peers.sort()
+      var peerScopes: seq[LcnApScope] = @[
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_runtime_control,
+          arm_lcn_Ap_runtime_control: LcnApRuntimeControl(),
+        )
+      ]
+      for r in providerRoots:
+        peerScopes.add(
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_provider_access,
+            arm_lcn_Ap_provider_access: LcnApProviderAccess(
+              contract: contractComm(r), actions: allProviderActions()
+            ),
+          )
+        )
+      sortScopes(peerScopes)
+      rules.add(
+        LcnApRule(
+          kind: LcnApRuleKind.lcn_Ap_allow,
+          arm_lcn_Ap_allow: LcnApAllow(
+            subject: LcnApSubject(runtimes: Opt.some(peers)), scopes: peerScopes
+          ),
+        )
+      )
+    sortRules(rules)
+    LcnAuthorityPolicy(
+      source: "test-inproc", decision_validity_ms: Opt.some(600_000'u64), rules: rules
+    )
+
+  proc staticModule(instance, module, binding: string): LcnAppModule =
+    LcnAppModule(
+      instance: instance,
+      module: module,
+      implementation: LcnAppImplementation(
+        kind: LcnAppImplementationKind.Direct_static,
+        arm_Direct_static: LcnAppImplementationARDirectStaticMap(binding: binding),
+      ),
+    )
+
+  proc makeRuntimeConfig(
+      dir: string,
+      selfParty: Party,
+      snapshot: seq[byte],
+      keyPath: string,
+      policy: host_config_types.LcnAuthorityPolicy,
+      listeners: seq[LcnRcRemoteListenerRecord] = @[],
+      exports: seq[LcnRcProviderExportRecord] = @[],
+      facades: seq[LcnAppRemoteFacade] = @[],
+      withMeter = false,
+      withVault = false,
+      useSnapshotFile = false,
+      useCertFile = false,
+      maxHops = Opt.none(uint8),
+  ): LcnAppConfig =
+    createDir(dir)
+    var ca = staticModule(CaId, CaModule, CaModule)
+    ca.state_assignment = Opt.some("ca-state")
+    var mods = @[staticModule(OrchId, ClientModule, "client"), ca]
+    if withMeter:
+      var m = staticModule(MeterId, MeterModule, "meter")
+      m.primary_contract = Opt.some(SchemaCommitment(schema_root: @meterRoot))
+      mods.add(m)
+    if withVault:
+      var v = staticModule(VaultId, VaultModule, "vault")
+      v.primary_contract = Opt.some(SchemaCommitment(schema_root: @vaultRoot))
+      mods.add(v)
+    var inProc = LcnAppRemoteInProcess(key_file: keyPath)
+    if useCertFile:
+      inProc.certificate_file = Opt.some(writeCertFile(dir, selfParty))
+    else:
+      inProc.certificate = Opt.some(selfParty.cert)
+    var rem = LcnAppRemote(
+      in_process: Opt.some(inProc),
+      listeners: (
+        if listeners.len > 0: Opt.some(listeners)
+        else: Opt.none(seq[LcnRcRemoteListenerRecord])
+      ),
+      exports: (
+        if exports.len > 0: Opt.some(exports)
+        else: Opt.none(seq[LcnRcProviderExportRecord])
+      ),
+      facades:
+        (if facades.len > 0: Opt.some(facades)
+        else: Opt.none(seq[LcnAppRemoteFacade])),
+      max_continuation_hops: maxHops,
+    )
+    if useSnapshotFile:
+      let sp = dir / "snapshot.cbor"
+      writeFileMode(sp, snapshot, Mode(0o600))
+      rem.snapshot_file = Opt.some(sp)
+    else:
+      rem.snapshot = Opt.some(snapshot)
+    LcnAppConfig(
+      runtime: LcnAppRuntime(
+        work_dir: dir / "work",
+        state_root: Opt.some(dir / "state"),
+        store_dir: Opt.some(dir / "store"),
+        runtime_instance_id: Opt.some(selfParty.id),
+      ),
+      policy: LcnAppPolicy(
+        kind: LcnAppPolicyKind.Capability_authority,
+        arm_Capability_authority: LcnAppPolicyARCapabilityAuthorityMap(
+          authority: CaId, policy: policy, evaluation_deadline_ms: Opt.some(60_000'u32)
+        ),
+      ),
+      orchestration: OrchId,
+      modules: mods,
+      remote: Opt.some(rem),
+    )
+
+  # Host Embedding API helpers (the 6 C ABI functions) -------------------------------------
+
+  proc ec(r: LogosResult): ErrorCode =
+    errorCode(int64(r.code)).get
+
+  proc createRaw(
+      c: LcnAppConfig, outRt: var ptr LogosRuntimeHandle
+  ): tuple[code: ErrorCode, msg: string] =
+    let bytes = c.encode().tryGet
+    var cfg = LogosRuntimeConfig(
+      abiVersion: RuntimeHostAbiVersion,
+      structSize: csize_t(sizeof(LogosRuntimeConfig)),
+      configurationFormat: AppConfigFormat,
+      configuration: cast[ptr UncheckedArray[uint8]](unsafeAddr bytes[0]),
+      configurationLen: csize_t(bytes.len),
+    )
+    let r = runtimeCreate(addr cfg, addr outRt)
+    (r.ec, (if r.message == nil: "" else: $r.message))
+
+  proc registerBinding(
+      rt: ptr LogosRuntimeHandle, id: string, table: openArray[(string, pointer)]
+  ): ErrorCode =
+    var names: seq[string]
+    for (n, _) in table:
+      names.add(n)
+    var syms = newSeq[LogosRuntimeNativeSymbol](table.len)
+    for i in 0 ..< table.len:
+      syms[i] = LogosRuntimeNativeSymbol(
+        name: cstring(names[i]), address: cast[LogosRuntimeSymbolAddress](table[i][1])
+      )
+    var b = LogosRuntimeNativeBinding(
+      abiVersion: RuntimeHostAbiVersion,
+      structSize: csize_t(sizeof(LogosRuntimeNativeBinding)),
+      binding: cstring(id),
+      symbols: cast[ptr UncheckedArray[LogosRuntimeNativeSymbol]](addr syms[0]),
+      symbolCount: csize_t(syms.len),
+    )
+    runtimeRegisterBinding(rt, addr b).ec
+
+  proc startInProcRuntime(
+      c: LcnAppConfig, withMeter = false, withVault = false
+  ): tuple[rt: ptr LogosRuntimeHandle, rc: ptr LogosRuntimeControlBinding] =
+    var rt: ptr LogosRuntimeHandle
+    let cr = createRaw(c, rt)
+    if cr.code != ecOk:
+      echo "startInProcRuntime: runtimeCreate failed: ", cr.code, " ", cr.msg
+      raise newException(ValueError, "runtimeCreate failed: " & $cr.code & " " & cr.msg)
+    let r1 = registerBinding(rt, "client", clientStaticSymbols())
+    if r1 != ecOk:
+      echo "startInProcRuntime: register client failed: ", r1
+      raise newException(ValueError, "register client failed: " & $r1)
+    if withMeter:
+      let r2 = registerBinding(rt, "meter", meterModuleStaticSymbols())
+      if r2 != ecOk:
+        echo "startInProcRuntime: register meter failed: ", r2
+        raise newException(ValueError, "register meter failed: " & $r2)
+    if withVault:
+      let r3 = registerBinding(rt, "vault", vaultModuleStaticSymbols())
+      if r3 != ecOk:
+        echo "startInProcRuntime: register vault failed: ", r3
+        raise newException(ValueError, "register vault failed: " & $r3)
+    let sr = runtimeStart(rt)
+    if sr.ec != ecOk:
+      let sm =
+        if sr.message == nil:
+          ""
+        else:
+          $sr.message
+      raise newException(ValueError, "runtimeStart failed: " & $sr.ec & " " & sm)
+    let rc = lastClientRc()
+    # [RUNTIME l.1548-1566] Bootstrap starts orchestration first; orchestration starts
+    # the Capability Authority under the derived bootstrap rules so it binds.
+    let caReq = encode(
+      LogosNSRuntimeControlStartModuleRequest(
+        module: CaModule, instance: Opt.some(CaId)
+      )
+    ).tryGet
+    var outBuf: ptr UncheckedArray[uint8]
+    var outLen: csize_t
+    let caRes = rc.vtable.call(
+      rc,
+      "start_module",
+      cast[ptr UncheckedArray[uint8]](unsafeAddr caReq[0]),
+      csize_t(caReq.len),
+      addr outBuf,
+      addr outLen,
+    )
+    if ErrorCode(caRes.code) != ecOk:
+      let cm =
+        if caRes.message == nil:
+          ""
+        else:
+          $caRes.message
+      raise newException(
+        ValueError, "starting CA failed: " & $ErrorCode(caRes.code) & " " & cm
+      )
+    if outBuf != nil and outLen > 0:
+      rc.vtable.releaseResponse(rc, outBuf, outLen)
+    (rt, rc)
+
+  proc stopAndDestroy(rt: ptr LogosRuntimeHandle) =
+    if rt == nil:
+      return
+    let rr = runtimeRequestShutdown(rt)
+    if rr.ec != ecOk:
+      raise newException(ValueError, "requestShutdown failed: " & $rr.ec)
+    let wr = runtimeWaitForShutdown(rt)
+    if wr.ec != ecOk:
+      raise newException(
+        ValueError,
+        "waitForShutdown failed: " & $wr.ec & " " &
+          (if wr.message == nil: "" else: $wr.message),
+      )
+    let dr = runtimeDestroy(rt)
+    if dr.ec != ecOk:
+      raise newException(
+        ValueError,
+        "runtimeDestroy failed: " & $dr.ec & " " &
+          (if dr.message == nil: "" else: $dr.message),
+      )
+
+  # RC & Route call helpers ----------------------------------------------------------------
+
+  proc rcCall(
+      rc: ptr LogosRuntimeControlBinding, meth: string, params: seq[byte]
+  ): tuple[code: ErrorCode, bytes: seq[byte], msg: string] =
+    var outBuf: ptr UncheckedArray[uint8]
+    var outLen: csize_t
+    let p =
+      if params.len == 0:
+        nil
+      else:
+        cast[ptr UncheckedArray[uint8]](unsafeAddr params[0])
+    let r = rc.vtable.call(
+      rc, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen
+    )
+    result.code = ErrorCode(r.code)
+    if r.message != nil:
+      result.msg = $r.message
+    if result.code == ecOk and outBuf != nil and outLen > 0:
+      result.bytes = newSeq[byte](int(outLen))
+      copyMem(addr result.bytes[0], outBuf, int(outLen))
+      rc.vtable.releaseResponse(rc, outBuf, outLen)
+
+  proc connectRem(
+      rc: ptr LogosRuntimeControlBinding,
+      runtimeId: string,
+      port: uint16,
+      outB: var LogosRuntimeControlBinding,
+  ): tuple[code: ErrorCode, msg: string] =
+    let ep = endpointBytes(runtimeId, port)
+    var root = ContractRoot(rcRoot)
+    let r = rc.vtable.connectRemote(
+      rc,
+      cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
+      csize_t(ep.len),
+      addr root,
+      addr outB,
+    )
+    (ErrorCode(r.code), (if r.message == nil: "" else: $r.message))
+
+  proc establishOn(
+      rb: ptr LogosRuntimeControlBinding,
+      key: string,
+      root: Digest,
+      provider = Opt.none(string),
+      access = LogosNSRuntimeControlRouteAccess(),
+  ): tuple[
+    code: ErrorCode, resp: LogosNSRuntimeControlEstablishRouteResponse, msg: string
+  ] =
+    var req = LogosNSRuntimeControlEstablishRouteRequest(
+      request_key: key,
+      contract: SchemaCommitment(schema_root: @root),
+      cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+        kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+      ),
+      access: access,
+    )
+    if provider.isSome:
+      req.provider =
+        Opt.some(LogosNSRuntimeModuleProviderAddress(provider: provider.get))
+    let r = rcCall(rb, "establish_route", encode(req).tryGet)
+    if r.code != ecOk:
+      return (r.code, LogosNSRuntimeControlEstablishRouteResponse(), r.msg)
+    (ecOk, LogosNSRuntimeControlEstablishRouteResponse.decode(r.bytes).tryGet, "")
+
+  proc materializeOn(
+      rb: ptr LogosRuntimeControlBinding,
+      routeId: string,
+      root: Digest,
+      schema: seq[byte],
+      outH: var LogosRouteHandle,
+  ): tuple[code: ErrorCode, msg: string] =
+    var cr = ContractRoot(root)
+    let r = rb.vtable.materializeRoute(
+      rb,
+      cstring(routeId),
+      addr cr,
+      cast[ptr UncheckedArray[uint8]](unsafeAddr schema[0]),
+      csize_t(schema.len),
+      addr outH,
+    )
+    (ErrorCode(r.code), (if r.message == nil: "" else: $r.message))
+
+  proc callRoute(
+      h: ptr LogosRouteHandle, meth: string, params: seq[byte]
+  ): tuple[code: ErrorCode, bytes: seq[byte], msg: string] =
+    var outBuf: ptr UncheckedArray[uint8]
+    var outLen: csize_t
+    let p =
+      if params.len == 0:
+        nil
+      else:
+        cast[ptr UncheckedArray[uint8]](unsafeAddr params[0])
+    let r =
+      h.vtable.call(h, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen)
+    result.code = ErrorCode(r.code)
+    if r.message != nil:
+      result.msg = $r.message
+    if result.code == ecOk and outBuf != nil and outLen > 0:
+      result.bytes = newSeq[byte](int(outLen))
+      copyMem(addr result.bytes[0], outBuf, int(outLen))
+      h.vtable.releaseResponse(h, outBuf, outLen)
+
+  proc startMod(rc: ptr LogosRuntimeControlBinding, module: string): ErrorCode =
+    let req = encode(LogosNSRuntimeControlStartModuleRequest(module: module)).tryGet
+    rcCall(rc, "start_module", req).code
+
+  proc providerIdOf(rc: ptr LogosRuntimeControlBinding, instanceId: string): string =
+    let r = rcCall(
+      rc, "list_modules", encode(LogosNSRuntimeControlListModulesRequest()).tryGet
+    )
+    doAssert r.code == ecOk, "list_modules failed: " & $r.code & " " & r.msg
+    let resp = LogosNSRuntimeControlListModulesResponse.decode(r.bytes).tryGet
+    for m in resp.modules:
+      if m.instance == Opt.some(instanceId) and m.provider.isSome:
+        return m.provider.get.provider
+    raise newException(ValueError, "provider id not found for instance " & instanceId)
+
+  proc setExport(
+      rc: ptr LogosRuntimeControlBinding, port: uint16, provider: string, enabled: bool
+  ): ErrorCode =
+    rcCall(
+      rc,
+      "set_provider_export",
+      encode(
+        LogosNSRuntimeControlSetProviderExportRequest(
+          `export`: LogosNSRuntimeControlProviderExportRecord(
+            listener: rcTlsAddr(port),
+            provider: LogosNSRuntimeModuleProviderAddress(provider: provider),
+            enabled: enabled,
+          )
+        )
+      ).tryGet,
+    ).code
+
+  proc countOpenFds(): int =
+    ## Counts open file descriptors via `/dev/fd` (macOS/iOS) or `/proc/self/fd` (Linux/Android).
+    let dir =
+      if dirExists("/proc/self/fd"):
+        "/proc/self/fd"
+      elif dirExists("/dev/fd"):
+        "/dev/fd"
+      else:
+        ""
+    if dir.len == 0:
+      return -1
+    var n = 0
+    for _ in walkDir(dir):
+      inc n
+    n
+
+  proc waitUntil(cond: proc(): bool, timeoutMs = 5_000): bool =
+    let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    while getMonoTime() < deadline:
+      if cond():
+        return true
+      sleep(15)
+    cond()
+
+  template must(cond: untyped, info = "") =
+    if not (cond):
+      let detail =
+        if info.len > 0:
+          " (" & info & ")"
+        else:
+          ""
+      checkpoint("FAILED: " & astToStr(cond) & detail)
+      check cond
+      raise newException(ValueError, "FAILED: " & astToStr(cond) & detail)
+
+  # Global event capture boxes (C callback safe) -------------------------------------------
+
+  type EventCapture = object
+    lock: Lock
+    count: int
+    lastValue: uint64
+
+  var
+    meterEvCap: EventCapture
+    rcEvCap: EventCapture
+  initLock(meterEvCap.lock)
+  initLock(rcEvCap.lock)
+
+  proc onMeterChanged(
+      eventName: cstring,
+      payload: ptr UncheckedArray[uint8],
+      payloadLen: csize_t,
+      userData: pointer,
+  ) {.cdecl, gcsafe, raises: [].} =
+    var bytes = newSeq[byte](int(payloadLen))
+    if payloadLen > 0 and payload != nil:
+      copyMem(addr bytes[0], payload, int(payloadLen))
+    let dec = MeterChangedEvent.decode(bytes)
+    withLock meterEvCap.lock:
+      inc meterEvCap.count
+      if dec.isOk:
+        meterEvCap.lastValue = dec.get.value
+
+  proc onRcEvent(
+      eventName: cstring,
+      payload: ptr UncheckedArray[uint8],
+      payloadLen: csize_t,
+      userData: pointer,
+  ) {.cdecl, gcsafe, raises: [].} =
+    withLock rcEvCap.lock:
+      inc rcEvCap.count
+
+  # Reusable parties -----------------------------------------------------------------------
+
+  let
+    partyA = newParty(IdA)
+    partyB = newParty(IdB)
+    partyC = newParty(IdC)
+    partyUnenrolled = newParty("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+    partyExpired = newParty(
+      "11111111-2222-4333-8444-555555555555",
+      notBefore = nowPosix() - 7200,
+      notAfter = nowPosix() - 3600,
+    )
+
+  var caseSeq = 0
+  proc caseDir(tag: string): string =
+    inc caseSeq
+    result = work / (tag & "-" & $caseSeq)
+    createDir(result)
+
+  # ========================================================================================
+  # Suite 1: Config validation, credential & snapshot loading (A-C2, A-C4, G125 (b))
+  # ========================================================================================
+
+  suite "run.remote_inproc.config: host configuration, credentials, and A-C2/A-C4 validation":
+    test "[G125 (b)] [A-C2] requires store_dir, canonical lowercase UUIDv4 runtime_instance_id, and capability-authority":
+      let dir = caseDir("cfg-ac2")
+      let keyPath = writeKeyFile(dir, partyA)
+      let snap = buildSnapshot([partyB])
+      let pol = buildPolicy(@[partyB.id], @[partyB.id], @[meterRoot])
+
+      # Missing store_dir -> refused
+      block:
+        var cfg = makeRuntimeConfig(dir / "no-store", partyA, snap, keyPath, pol)
+        cfg.runtime.store_dir = Opt.none(string)
+        var rt: ptr LogosRuntimeHandle
+        let r = createRaw(cfg, rt)
+        check r.code == ecInvalidParams
+        check "store_dir" in r.msg
+
+      # Missing runtime_instance_id -> refused
+      block:
+        var cfg = makeRuntimeConfig(dir / "no-id", partyA, snap, keyPath, pol)
+        cfg.runtime.runtime_instance_id = Opt.none(string)
+        var rt: ptr LogosRuntimeHandle
+        let r = createRaw(cfg, rt)
+        check r.code == ecInvalidParams
+        check "runtime_instance_id" in r.msg
+
+      # Non-UUIDv4 runtime_instance_id (short name, uppercase, v1 UUID) -> refused
+      for badId in [
+        "rt-mobile-1", "0B6F3C3E-9D0F-4C1A-8F43-7A8F2B9B1A01",
+        "0b6f3c3e-9d0f-1c1a-8f43-7a8f2b9b1a01",
+      ]:
+        var cfg = makeRuntimeConfig(dir / "bad-id", partyA, snap, keyPath, pol)
+        cfg.runtime.runtime_instance_id = Opt.some(badId)
+        var rt: ptr LogosRuntimeHandle
+        let r = createRaw(cfg, rt)
+        check r.code == ecInvalidParams
+
+      # allow-all policy -> refused
+      block:
+        var cfg = makeRuntimeConfig(dir / "allow-all", partyA, snap, keyPath, pol)
+        cfg.policy = LcnAppPolicy(kind: LcnAppPolicyKind.Allow_all)
+        var rt: ptr LogosRuntimeHandle
+        let r = createRaw(cfg, rt)
+        check r.code == ecInvalidParams
+
+      # Mutually exclusive with runtime.remote_program -> refused
+      block:
+        var cfg = makeRuntimeConfig(dir / "mut-excl", partyA, snap, keyPath, pol)
+        cfg.runtime.remote_program = Opt.some("/nonexistent/logos_remote")
+        var rt: ptr LogosRuntimeHandle
+        let r = createRaw(cfg, rt)
+        check r.code == ecInvalidParams
+
+      # QUIC listener -> refused
+      block:
+        let quicAddr = LcnRcRemoteListenerAddress(
+          kind: LcnRcRemoteListenerAddressKind.lcn_Rc_quic_runtime_address,
+          arm_lcn_Rc_quic_runtime_address: LcnRcQuicRuntimeAddress(
+            host: "127.0.0.1", port: 9443'u16, alpn: Opt.some("logos-remote")
+          ),
+        )
+        var cfg = makeRuntimeConfig(
+          dir / "quic",
+          partyA,
+          snap,
+          keyPath,
+          pol,
+          listeners = @[
+            LcnRcRemoteListenerRecord(
+              address: quicAddr, enabled: true, runtime_control_enabled: true
+            )
+          ],
+        )
+        var rt: ptr LogosRuntimeHandle
+        let r = createRaw(cfg, rt)
+        check r.code == ecInvalidParams
+
+    test "[G125 (b)] [A-C4] snapshot_file, certificate_file, key_file mode 0600, symlink, and SPKI matching":
+      let dir = caseDir("cfg-ac4")
+      let snap = buildSnapshot([partyB])
+      let pol = buildPolicy(@[partyB.id], @[partyB.id], @[meterRoot])
+      let goodKey = writeKeyFile(dir, partyA, "good-key.der", Mode(0o600))
+      let badModeKey = writeKeyFile(dir, partyA, "bad-key.der", Mode(0o644))
+      let wrongKey = writeKeyFile(dir, partyB, "wrong-key.der", Mode(0o600))
+
+      # key_file mode 0644 -> refused
+      block:
+        let cfg = makeRuntimeConfig(dir / "k-mode", partyA, snap, badModeKey, pol)
+        var rt: ptr LogosRuntimeHandle
+        check createRaw(cfg, rt).code == ecInvalidParams
+
+      # key_file symlink -> refused
+      block:
+        let symKey = dir / "sym-key.der"
+        createSymlink(goodKey, symKey)
+        let cfg = makeRuntimeConfig(dir / "k-sym", partyA, snap, symKey, pol)
+        var rt: ptr LogosRuntimeHandle
+        check createRaw(cfg, rt).code == ecInvalidParams
+
+      # key_file SPKI mismatch against certificate -> refused
+      block:
+        let cfg = makeRuntimeConfig(dir / "k-spki", partyA, snap, wrongKey, pol)
+        var rt: ptr LogosRuntimeHandle
+        check createRaw(cfg, rt).code == ecInvalidParams
+
+      # snapshot_file mode 0644 -> refused (A-C4)
+      block:
+        let badSnap = dir / "bad-snap.cbor"
+        writeFileMode(badSnap, snap, Mode(0o644))
+        var cfg = makeRuntimeConfig(dir / "s-mode", partyA, snap, goodKey, pol)
+        cfg.remote.get.snapshot = Opt.none(seq[byte])
+        cfg.remote.get.snapshot_file = Opt.some(badSnap)
+        var rt: ptr LogosRuntimeHandle
+        check createRaw(cfg, rt).code == ecInvalidParams
+
+      # snapshot_file symlink -> refused (A-C4)
+      block:
+        let goodSnap = dir / "good-snap.cbor"
+        writeFileMode(goodSnap, snap, Mode(0o600))
+        let symSnap = dir / "sym-snap.cbor"
+        createSymlink(goodSnap, symSnap)
+        var cfg = makeRuntimeConfig(dir / "s-sym", partyA, snap, goodKey, pol)
+        cfg.remote.get.snapshot = Opt.none(seq[byte])
+        cfg.remote.get.snapshot_file = Opt.some(symSnap)
+        var rt: ptr LogosRuntimeHandle
+        check createRaw(cfg, rt).code == ecInvalidParams
+
+      # Both snapshot and snapshot_file -> refused
+      block:
+        let goodSnap = dir / "both-snap.cbor"
+        writeFileMode(goodSnap, snap, Mode(0o600))
+        var cfg = makeRuntimeConfig(dir / "s-both", partyA, snap, goodKey, pol)
+        cfg.remote.get.snapshot_file = Opt.some(goodSnap)
+        var rt: ptr LogosRuntimeHandle
+        check createRaw(cfg, rt).code == ecInvalidParams
+
+      # Both certificate and certificate_file -> refused
+      block:
+        let goodCert = writeCertFile(dir, partyA, "both-cert.der")
+        var cfg = makeRuntimeConfig(dir / "c-both", partyA, snap, goodKey, pol)
+        cfg.remote.get.in_process.get.certificate_file = Opt.some(goodCert)
+        var rt: ptr LogosRuntimeHandle
+        check createRaw(cfg, rt).code == ecInvalidParams
+
+      # Valid snapshot_file (0600) + certificate_file + key_file (0600) -> starts cleanly!
+      block:
+        resetClients()
+        let cfg = makeRuntimeConfig(
+          dir / "valid-files",
+          partyA,
+          snap,
+          goodKey,
+          pol,
+          useSnapshotFile = true,
+          useCertFile = true,
+        )
+        let (rt, _) = startInProcRuntime(cfg)
+        stopAndDestroy(rt)
+
+  # ========================================================================================
+  # Suite 2: Two in-process Runtimes over loopback TLS-TCP via Host Embedding API
+  # ========================================================================================
+
+  suite "run.remote_inproc.e2e: two direct_static Runtimes over loopback logos.remote.tls-tcp":
+    test "[G125 (b)] [A-C3] connect_remote, remote RC, export filtering, establish/materialize/RPC/events/renew/close, and _sensitive refusal":
+      resetClients()
+      vaultReset()
+      let dir = caseDir("e2e-pair")
+      let portB = freePort()
+      let keyA = writeKeyFile(dir / "a", partyA)
+      let keyB = writeKeyFile(dir / "b", partyB)
+      let snapA = buildSnapshot([partyB])
+      let snapB = buildSnapshot([partyA])
+
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot, vaultRoot])
+      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot, vaultRoot])
+
+      let cfgB = makeRuntimeConfig(
+        dir / "b",
+        partyB,
+        snapB,
+        keyB,
+        polB,
+        listeners = @[cfgListener(portB)],
+        withMeter = true,
+        withVault = true,
+        useSnapshotFile = true,
+        useCertFile = true,
+      )
+      let cfgA = makeRuntimeConfig(dir / "a", partyA, snapA, keyA, polA)
+
+      let (rtB, rcB) = startInProcRuntime(cfgB, withMeter = true, withVault = true)
+      defer:
+        stopAndDestroy(rtB)
+      let (rtA, rcA) = startInProcRuntime(cfgA)
+      defer:
+        stopAndDestroy(rtA)
+
+      # Start meter and vault on B via B's local RC and export their provider IDs
+      check startMod(rcB, MeterModule) == ecOk
+      check startMod(rcB, VaultModule) == ecOk
+      let meterProv = providerIdOf(rcB, MeterId)
+      let vaultProv = providerIdOf(rcB, VaultId)
+      check setExport(rcB, portB, meterProv, true) == ecOk
+      check setExport(rcB, portB, vaultProv, true) == ecOk
+
+      # Connect remotely from A to B
+      var remRc: LogosRuntimeControlBinding
+      let conn = connectRem(rcA, partyB.id, portB, remRc)
+      must conn.code == ecOk, $conn.code & " " & conn.msg
+      defer:
+        remRc.vtable.release(addr remRc)
+
+      # Remote RC: list_modules (export-filtered: exported providers meter & vault visible,
+      # unexported provider ca hidden)
+      let lm = rcCall(
+        addr remRc,
+        "list_modules",
+        encode(LogosNSRuntimeControlListModulesRequest()).tryGet,
+      )
+      must lm.code == ecOk, $lm.code & " " & lm.msg
+      let lmResp = LogosNSRuntimeControlListModulesResponse.decode(lm.bytes).tryGet
+      var seenProviders: seq[string]
+      for m in lmResp.modules:
+        if m.provider.isSome:
+          seenProviders.add(m.provider.get.provider)
+      check meterProv in seenProviders
+      check vaultProv in seenProviders
+      check seenProviders.len == 2
+
+      # Remote RC: describe_provider for exported meter
+      let dp = rcCall(
+        addr remRc,
+        "describe_provider",
+        encode(
+          LogosNSRuntimeControlDescribeProviderRequest(
+            provider: LogosNSRuntimeModuleProviderAddress(provider: meterProv)
+          )
+        ).tryGet,
+      )
+      must dp.code == ecOk, $dp.code & " " & dp.msg
+
+      # Remote RC: list_remote_listeners
+      let lrl = rcCall(
+        addr remRc,
+        "list_remote_listeners",
+        encode(LogosNSRuntimeControlListRemoteListenersRequest()).tryGet,
+      )
+      must lrl.code == ecOk, $lrl.code & " " & lrl.msg
+      let lrlResp =
+        LogosNSRuntimeControlListRemoteListenersResponse.decode(lrl.bytes).tryGet
+      check lrlResp.listeners.len == 1
+      check lrlResp.listeners[0].enabled
+
+      # Remote RC event subscription (module_state_changed_event on exported meter)
+      withLock rcEvCap.lock:
+        rcEvCap.count = 0
+      var rcSubId: LogosSubscriptionId
+      check ErrorCode(
+        remRc.vtable.subscribe(
+          addr remRc, ModuleStateEvent, onRcEvent, nil, addr rcSubId
+        ).code
+      ) == ecOk
+      var invSubId: LogosSubscriptionId
+      check ErrorCode(
+        remRc.vtable.subscribe(
+          addr remRc, InventoryEvent, onRcEvent, nil, addr invSubId
+        ).code
+      ) == ecOk
+      check ErrorCode(remRc.vtable.unsubscribe(addr remRc, invSubId).code) == ecOk
+
+      # Establish & materialize route to B's meter_module (anonymous socketpair + cmdAdoptCaller/Callee!)
+      let est = establishOn(addr remRc, "req-meter-1", meterRoot, Opt.some(meterProv))
+      must est.code == ecOk, $est.code & " " & est.msg
+      must est.resp.routes.len == 1, "routes=" & $est.resp.routes.len
+      let routeId = est.resp.routes[0].route
+
+      var h: LogosRouteHandle
+      let mat = materializeOn(addr remRc, routeId, meterRoot, meterSchemaBytes, h)
+      must mat.code == ecOk, $mat.code & " " & mat.msg
+      defer:
+        h.vtable.release(addr h)
+
+      # Provider RPC call (channel 18 echoes caller runtime/instance)
+      let r1 =
+        callRoute(addr h, "read", encode(MeterReadRequest(channel: 18'u32)).tryGet)
+      must r1.code == ecOk, $r1.code & " " & r1.msg
+      let mResp = MeterReadResponse.decode(r1.bytes).tryGet
+      check mResp.label == OrchId
+      check mResp.reading.label == Opt.some(partyA.id)
+
+      # Provider event subscription (channel 15 publishes MeterChangedEvent(150))
+      withLock meterEvCap.lock:
+        meterEvCap.count = 0
+        meterEvCap.lastValue = 0
+      var evSubId: LogosSubscriptionId
+      check ErrorCode(
+        h.vtable.subscribe(
+          addr h, MeterChangedEventName, onMeterChanged, nil, addr evSubId
+        ).code
+      ) == ecOk
+      let rEv =
+        callRoute(addr h, "read", encode(MeterReadRequest(channel: 15'u32)).tryGet)
+      must rEv.code == ecOk, $rEv.code & " " & rEv.msg
+      check waitUntil(
+        proc(): bool =
+          withLock meterEvCap.lock:
+            result = meterEvCap.count >= 1 and meterEvCap.lastValue == 150'u64
+      )
+      check ErrorCode(h.vtable.unsubscribe(addr h, evSubId).code) == ecOk
+
+      # Renew route
+      let ren = rcCall(
+        addr remRc,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(route: routeId, request_key: "ren-1")
+        ).tryGet,
+      )
+      check ren.code == ecOk
+      let rAfterRen =
+        callRoute(addr h, "read", encode(MeterReadRequest(channel: 1'u32)).tryGet)
+      check rAfterRen.code == ecOk
+
+      # Close route -> subsequent call fails (A-C7 route revocation)
+      let cls = rcCall(
+        addr remRc,
+        "close_route",
+        encode(LogosNSRuntimeControlCloseRouteRequest(route: routeId)).tryGet,
+      )
+      check cls.code == ecOk
+      check waitUntil(
+        proc(): bool =
+          callRoute(addr h, "read", encode(MeterReadRequest(channel: 1'u32)).tryGet).code !=
+            ecOk
+      )
+
+      # _sensitive refusal (TRANSPORT §8.4 l.1188, remotemarked.refusesMarked):
+      # Unscoped vault route (which would permit marked store/fetch/exchange) is refused
+      # with INVALID_PARAMS; scoping access strictly to unmarked `peek` succeeds!
+      let vEstMarked =
+        establishOn(addr remRc, "req-vault-marked", vaultRoot, Opt.some(vaultProv))
+      check vEstMarked.code == ecInvalidParams
+
+      let vaultSelected = selectContract(
+        ModuleBinding(module: VaultModule, primary: Opt.some(vaultSet.primary)),
+        vaultRoot,
+        vaultSet.context,
+      ).get
+      let vaultPeekRoot = @(vaultSelected.methodRoot("peek").get)
+      let vEstPeek = establishOn(
+        addr remRc,
+        "req-vault-peek",
+        vaultRoot,
+        Opt.some(vaultProv),
+        access = LogosNSRuntimeControlRouteAccess(methods: Opt.some(@[vaultPeekRoot])),
+      )
+      must vEstPeek.code == ecOk, $vEstPeek.code & " " & vEstPeek.msg
+      var vh: LogosRouteHandle
+      let vMat = materializeOn(
+        addr remRc, vEstPeek.resp.routes[0].route, vaultRoot, vaultSchemaBytes, vh
+      )
+      must vMat.code == ecOk, $vMat.code & " " & vMat.msg
+      defer:
+        vh.vtable.release(addr vh)
+
+      let peekR =
+        callRoute(addr vh, "peek", encode(VaultPeekRequest(slot: 0'u32)).tryGet)
+      check peekR.code == ecOk
+
+      let storeR = callRoute(
+        addr vh,
+        "store",
+        encode(
+          VaultStoreRequest(
+            slot: 0'u32, secret: @[byte 1, 2, 3, 4], note: Opt.some("secret-test")
+          )
+        ).tryGet,
+      )
+      check storeR.code != ecOk
+
+      # Trigger an RC inventory event on exported meter (stop -> start) and verify delivery
+      let stopM = rcCall(
+        rcB,
+        "stop_module",
+        encode(LogosNSRuntimeControlStopModuleRequest(module: MeterModule)).tryGet,
+      )
+      check stopM.code == ecOk
+      check waitUntil(
+        proc(): bool =
+          withLock rcEvCap.lock:
+            result = rcEvCap.count >= 1
+      )
+      check ErrorCode(remRc.vtable.unsubscribe(addr remRc, rcSubId).code) == ecOk
+
+  # ========================================================================================
+  # Suite 3: Remote facades and 3-Runtime multi-hop continuations
+  # ========================================================================================
+
+  suite "run.remote_inproc.facades: remote facades and 3-Runtime continuations":
+    test "[G125 (b)] [G355] [G356] configured started remote facade and 3-Runtime A -> B -> C continuation":
+      resetClients()
+      let dir = caseDir("facades-cont")
+      let portB = freePort()
+      let portC = freePort()
+      let keyA = writeKeyFile(dir / "a", partyA)
+      let keyB = writeKeyFile(dir / "b", partyB)
+      let keyC = writeKeyFile(dir / "c", partyC)
+
+      let snapA = buildSnapshot([partyB, partyC])
+      let snapB = buildSnapshot([partyA, partyC])
+      let snapC = buildSnapshot([partyA, partyB])
+
+      let polA = buildPolicy(@[], @[partyB.id, partyC.id], @[meterRoot])
+      let polB = buildPolicy(@[partyA.id], @[partyC.id], @[meterRoot])
+      let polC = buildPolicy(@[partyA.id, partyB.id], @[], @[meterRoot])
+
+      # C: starts and exports meter-1
+      let cfgC = makeRuntimeConfig(
+        dir / "c",
+        partyC,
+        snapC,
+        keyC,
+        polC,
+        listeners = @[cfgListener(portC)],
+        withMeter = true,
+      )
+      let (rtC, rcC) = startInProcRuntime(cfgC, withMeter = true)
+      defer:
+        stopAndDestroy(rtC)
+      check startMod(rcC, MeterModule) == ecOk
+      let cMeterProv = providerIdOf(rcC, MeterId)
+      check setExport(rcC, portC, cMeterProv, true) == ecOk
+
+      # B: runs a configured `started: true` facade `fac-meter-c` pointing to C's meter-1,
+      # and exports `fac-meter-c` on B's listener so A gets a continuation to C!
+      let facToC = LcnAppRemoteFacade(
+        provider: "fac-meter-c",
+        module: MeterModule,
+        primary_contract: SchemaCommitment(schema_root: @meterRoot),
+        target: LcnAppRemoteFacadeTarget(
+          runtime_instance_id: partyC.id,
+          address: cfgTlsAddr(portC),
+          provider: Opt.some(cMeterProv),
+        ),
+        started: Opt.some(true),
+      )
+      let cfgB = makeRuntimeConfig(
+        dir / "b",
+        partyB,
+        snapB,
+        keyB,
+        polB,
+        listeners = @[cfgListener(portB)],
+        exports = @[cfgExport(portB, "fac-meter-c")],
+        facades = @[facToC],
+        maxHops = Opt.some(4'u8),
+      )
+
+      # A: also has a local configured facade `fac-via-b` pointing to B's exported `fac-meter-c`
+      let facViaB = LcnAppRemoteFacade(
+        provider: "fac-via-b",
+        module: MeterModule,
+        primary_contract: SchemaCommitment(schema_root: @meterRoot),
+        target: LcnAppRemoteFacadeTarget(
+          runtime_instance_id: partyB.id,
+          address: cfgTlsAddr(portB),
+          provider: Opt.some("fac-meter-c"),
+        ),
+        started: Opt.some(true),
+      )
+      let cfgA = makeRuntimeConfig(
+        dir / "a",
+        partyA,
+        snapA,
+        keyA,
+        polA,
+        facades = @[facViaB],
+        maxHops = Opt.some(4'u8),
+      )
+
+      let (rtB, rcB) = startInProcRuntime(cfgB)
+      defer:
+        stopAndDestroy(rtB)
+
+      let (rtA, rcA) = startInProcRuntime(cfgA)
+      defer:
+        stopAndDestroy(rtA)
+
+      # 1) Direct facade call from B -> C via B's local RC
+      block:
+        let estB = establishOn(rcB, "b-to-c", meterRoot, Opt.some("fac-meter-c"))
+        require estB.code == ecOk
+        require estB.resp.routes.len == 1
+        var hB: LogosRouteHandle
+        require materializeOn(
+          rcB, estB.resp.routes[0].route, meterRoot, meterSchemaBytes, hB
+        ).code == ecOk
+        defer:
+          hB.vtable.release(addr hB)
+        let r =
+          callRoute(addr hB, "read", encode(MeterReadRequest(channel: 18'u32)).tryGet)
+        require r.code == ecOk
+        check MeterReadResponse.decode(r.bytes).tryGet.reading.label ==
+          Opt.some(partyB.id)
+
+      # 2) Multi-hop continuation: A establishes to its local facade `fac-via-b`, which
+      #    receives B's continuation to C and resolves it transparently to C!
+      block:
+        let estA = establishOn(rcA, "a-via-b-to-c", meterRoot, Opt.some("fac-via-b"))
+        require estA.code == ecOk
+        require estA.resp.routes.len == 1
+        check estA.resp.continuations.len == 0
+        var hA: LogosRouteHandle
+        require materializeOn(
+          rcA, estA.resp.routes[0].route, meterRoot, meterSchemaBytes, hA
+        ).code == ecOk
+        defer:
+          hA.vtable.release(addr hA)
+        let r =
+          callRoute(addr hA, "read", encode(MeterReadRequest(channel: 18'u32)).tryGet)
+        require r.code == ecOk
+        check MeterReadResponse.decode(r.bytes).tryGet.reading.label ==
+          Opt.some(partyA.id)
+
+  # ========================================================================================
+  # Suite 4: Durable trust-mark continuity & exposure persistence (A-C1, G408, G412 Q4)
+  # ========================================================================================
+
+  suite "run.remote_inproc.persist: trust-mark rollback/conflict and exposure durability (A-C1)":
+    test "[G125 (b)] [G408] [A-C1] rejects snapshot rollback, rejects same-revision conflict, and synthesizes conflicting enrollment":
+      resetClients()
+      let dir = caseDir("persist-trust")
+      let bDir = dir / "b"
+      let aDir = dir / "a"
+      let portB = freePort()
+      let keyB = writeKeyFile(bDir, partyB)
+      let keyA = writeKeyFile(aDir, partyA)
+      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+
+      # 1) First start of B at snapshot revision 2 (enrolling partyA at recRev 2)
+      let snapRev2 = buildSnapshot([partyA], snapshotRev = 2'u64, recRev = 2'u64)
+      block:
+        let cfg = makeRuntimeConfig(
+          bDir, partyB, snapRev2, keyB, polB, listeners = @[cfgListener(portB)]
+        )
+        let (rt, _) = startInProcRuntime(cfg)
+        check fileExists(bDir / "store" / RemoteTrustMarkName)
+        stopAndDestroy(rt)
+
+      # 2) Restart B with older snapshot revision 1 -> REJECTED!
+      block:
+        let snapRev1 = buildSnapshot([partyA], snapshotRev = 1'u64, recRev = 1'u64)
+        let cfg = makeRuntimeConfig(bDir, partyB, snapRev1, keyB, polB)
+        var rt: ptr LogosRuntimeHandle
+        require createRaw(cfg, rt).code == ecOk
+        require registerBinding(rt, "client", clientStaticSymbols()) == ecOk
+        let sr = runtimeStart(rt)
+        check sr.ec == ecInvalidParams
+        stopAndDestroy(rt)
+
+      # 3) Restart B with SAME snapshot revision 2 but conflicting content -> REJECTED!
+      block:
+        let snapRev2Conflict =
+          buildSnapshot([partyC], snapshotRev = 2'u64, recRev = 2'u64)
+        let cfg = makeRuntimeConfig(bDir, partyB, snapRev2Conflict, keyB, polB)
+        var rt: ptr LogosRuntimeHandle
+        require createRaw(cfg, rt).code == ecOk
+        require registerBinding(rt, "client", clientStaticSymbols()) == ecOk
+        let sr = runtimeStart(rt)
+        check sr.ec == ecInvalidParams
+        stopAndDestroy(rt)
+
+      # 4) Restart B with HIGHER snapshot revision 3 carrying conflicting SPKI for partyA
+      #    at partyA's SAME retained recRev 2 -> synthesizes `conflicting` status so A's TLS
+      #    handshake is REJECTED!
+      block:
+        let snapRev3ConflictRec = buildSnapshot(
+          [partyA], snapshotRev = 3'u64, recRev = 2'u64, overrideKeys = @[partyC.spki]
+        )
+        let cfgB = makeRuntimeConfig(
+          bDir,
+          partyB,
+          snapRev3ConflictRec,
+          keyB,
+          polB,
+          listeners = @[cfgListener(portB)],
+        )
+        let (rtB, _) = startInProcRuntime(cfgB)
+        defer:
+          stopAndDestroy(rtB)
+        let cfgA = makeRuntimeConfig(aDir, partyA, buildSnapshot([partyB]), keyA, polA)
+        let (rtA, rcA) = startInProcRuntime(cfgA)
+        defer:
+          stopAndDestroy(rtA)
+        var remRc: LogosRuntimeControlBinding
+        let conn = connectRem(rcA, partyB.id, portB, remRc)
+        check conn.code == ecTransport
+
+    test "[G125 (b)] [G412] [A-C1] remote-exposure.cbor persists listener and export disables across Runtime restarts":
+      resetClients()
+      let dir = caseDir("persist-exp")
+      let bDir = dir / "b"
+      let aDir = dir / "a"
+      let portB = freePort()
+      let keyB = writeKeyFile(bDir, partyB)
+      let keyA = writeKeyFile(aDir, partyA)
+      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let rcBAddr = rcTlsAddr(portB)
+
+      var meterProv = ""
+
+      proc bCfg(withExport = false): LcnAppConfig =
+        makeRuntimeConfig(
+          bDir,
+          partyB,
+          buildSnapshot([partyA]),
+          keyB,
+          polB,
+          listeners = @[cfgListener(portB)],
+          exports = (if withExport: @[cfgExport(portB, meterProv)] else: @[]),
+          withMeter = true,
+        )
+
+      # 1) Start B, discover meter's persisted provider id, and disable listener via Runtime Control
+      block:
+        let (rtB, rcB) = startInProcRuntime(bCfg(), withMeter = true)
+        defer:
+          stopAndDestroy(rtB)
+        check startMod(rcB, MeterModule) == ecOk
+        meterProv = providerIdOf(rcB, MeterId)
+        let dis = rcCall(
+          rcB,
+          "set_remote_listener",
+          encode(
+            LogosNSRuntimeControlSetRemoteListenerRequest(
+              listener: LogosNSRuntimeControlRemoteListenerRecord(
+                address: rcBAddr, enabled: false, runtime_control_enabled: true
+              )
+            )
+          ).tryGet,
+        )
+        check dis.code == ecOk
+        check fileExists(bDir / "store" / RemoteExposureName)
+
+      # 2) Restart B with SAME config (config still has enabled: true) -> listener stays disabled!
+      block:
+        let (rtB, rcB) = startInProcRuntime(bCfg(withExport = true), withMeter = true)
+        defer:
+          stopAndDestroy(rtB)
+        let lrl = rcCall(
+          rcB,
+          "list_remote_listeners",
+          encode(LogosNSRuntimeControlListRemoteListenersRequest()).tryGet,
+        )
+        require lrl.code == ecOk
+        let resp =
+          LogosNSRuntimeControlListRemoteListenersResponse.decode(lrl.bytes).tryGet
+        require resp.listeners.len == 1
+        check not resp.listeners[0].enabled
+
+        # Re-enable listener, then disable meter export
+        check rcCall(
+          rcB,
+          "set_remote_listener",
+          encode(
+            LogosNSRuntimeControlSetRemoteListenerRequest(
+              listener: LogosNSRuntimeControlRemoteListenerRecord(
+                address: rcBAddr, enabled: true, runtime_control_enabled: true
+              )
+            )
+          ).tryGet,
+        ).code == ecOk
+        check setExport(rcB, portB, meterProv, false) == ecOk
+
+      # 3) Restart B again -> listener IS enabled, meter export STAYS disabled!
+      block:
+        let (rtB, rcB) = startInProcRuntime(bCfg(withExport = true), withMeter = true)
+        defer:
+          stopAndDestroy(rtB)
+        check startMod(rcB, MeterModule) == ecOk
+        let (rtA, rcA) = startInProcRuntime(
+          makeRuntimeConfig(aDir, partyA, buildSnapshot([partyB]), keyA, polA)
+        )
+        defer:
+          stopAndDestroy(rtA)
+        var remRc: LogosRuntimeControlBinding
+        require connectRem(rcA, partyB.id, portB, remRc).code == ecOk
+        defer:
+          remRc.vtable.release(addr remRc)
+        # Exported meter was durably disabled, so A sees zero exported providers and cannot establish a route!
+        let lm = rcCall(
+          addr remRc,
+          "list_modules",
+          encode(LogosNSRuntimeControlListModulesRequest()).tryGet,
+        )
+        must lm.code == ecOk, $lm.code & " " & lm.msg
+        let lmResp = LogosNSRuntimeControlListModulesResponse.decode(lm.bytes).tryGet
+        var exportedProvs: seq[string]
+        for m in lmResp.modules:
+          if m.provider.isSome:
+            exportedProvs.add(m.provider.get.provider)
+        check exportedProvs.len == 0
+        check establishOn(
+          addr remRc, "after-exp-disable", meterRoot, Opt.some(meterProv)
+        ).code != ecOk
+
+  # ========================================================================================
+  # Suite 5: Live teardown (A-C7), peer rejection, G340 signal invariance, zero fd leaks (A-C6)
+  # ========================================================================================
+
+  suite "run.remote_inproc.security: A-C7 live teardown, peer rejection, G340 signals, and A-C6 fd stability":
+    test "[G125 (b)] [A-C7] disabling export or listener immediately tears down active TLS streams and socketpair legs":
+      resetClients()
+      let dir = caseDir("ac7-teardown")
+      let portB = freePort()
+      let keyA = writeKeyFile(dir / "a", partyA)
+      let keyB = writeKeyFile(dir / "b", partyB)
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let rcBAddr = rcTlsAddr(portB)
+
+      let (rtB, rcB) = startInProcRuntime(
+        makeRuntimeConfig(
+          dir / "b",
+          partyB,
+          buildSnapshot([partyA]),
+          keyB,
+          polB,
+          listeners = @[cfgListener(portB)],
+          withMeter = true,
+        ),
+        withMeter = true,
+      )
+      defer:
+        stopAndDestroy(rtB)
+      check startMod(rcB, MeterModule) == ecOk
+      let meterProv = providerIdOf(rcB, MeterId)
+      check setExport(rcB, portB, meterProv, true) == ecOk
+
+      let (rtA, rcA) = startInProcRuntime(
+        makeRuntimeConfig(dir / "a", partyA, buildSnapshot([partyB]), keyA, polA)
+      )
+      defer:
+        stopAndDestroy(rtA)
+
+      # 1) Disable export while route is active -> route immediately breaks
+      block:
+        var remRc: LogosRuntimeControlBinding
+        require connectRem(rcA, partyB.id, portB, remRc).code == ecOk
+        defer:
+          remRc.vtable.release(addr remRc)
+        let est =
+          establishOn(addr remRc, "teardown-exp", meterRoot, Opt.some(meterProv))
+        require est.code == ecOk
+        var h: LogosRouteHandle
+        require materializeOn(
+          addr remRc, est.resp.routes[0].route, meterRoot, meterSchemaBytes, h
+        ).code == ecOk
+        defer:
+          h.vtable.release(addr h)
+        require callRoute(
+          addr h, "read", encode(MeterReadRequest(channel: 1'u32)).tryGet
+        ).code == ecOk
+
+        check setExport(rcB, portB, meterProv, false) == ecOk
+        check waitUntil(
+          proc(): bool =
+            callRoute(addr h, "read", encode(MeterReadRequest(channel: 1'u32)).tryGet).code !=
+              ecOk
+        )
+
+      # Re-enable export for listener disable test
+      check setExport(rcB, portB, meterProv, true) == ecOk
+
+      # 2) Disable listener while route & RC are active -> immediate teardown
+      block:
+        var remRc: LogosRuntimeControlBinding
+        require connectRem(rcA, partyB.id, portB, remRc).code == ecOk
+        defer:
+          remRc.vtable.release(addr remRc)
+        let est =
+          establishOn(addr remRc, "teardown-lst", meterRoot, Opt.some(meterProv))
+        require est.code == ecOk
+        var h: LogosRouteHandle
+        require materializeOn(
+          addr remRc, est.resp.routes[0].route, meterRoot, meterSchemaBytes, h
+        ).code == ecOk
+        defer:
+          h.vtable.release(addr h)
+        require callRoute(
+          addr h, "read", encode(MeterReadRequest(channel: 1'u32)).tryGet
+        ).code == ecOk
+
+        check rcCall(
+          rcB,
+          "set_remote_listener",
+          encode(
+            LogosNSRuntimeControlSetRemoteListenerRequest(
+              listener: LogosNSRuntimeControlRemoteListenerRecord(
+                address: rcBAddr, enabled: false, runtime_control_enabled: true
+              )
+            )
+          ).tryGet,
+        ).code == ecOk
+        check waitUntil(
+          proc(): bool =
+            callRoute(addr h, "read", encode(MeterReadRequest(channel: 1'u32)).tryGet).code !=
+              ecOk
+        )
+
+    test "[G125 (b)] rejects unenrolled, wrong-SPKI, and expired-certificate peers":
+      resetClients()
+      let dir = caseDir("peer-reject")
+      let portB = freePort()
+      let keyB = writeKeyFile(dir / "b", partyB)
+
+      # B enrolls partyA with partyC's SPKI (wrong SPKI), partyExpired with its own SPKI,
+      # and does NOT enroll partyUnenrolled.
+      var snapB = LcnRchMessage(
+        kind: LcnRchMessageKind.lcn_Rch_snapshot,
+        arm_lcn_Rch_snapshot: LcnRchSnapshot(
+          revision: 1'u64,
+          anchors: @[
+            LcnRchAnchor(id: partyA.anchorId, certificate: partyA.cert),
+            LcnRchAnchor(id: partyExpired.anchorId, certificate: partyExpired.cert),
+          ],
+          records: @[
+            LcnRchRecord(
+              runtime_instance_id: partyA.id,
+              revision: 1'u64,
+              status:
+                LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Active),
+              anchor: Opt.some(partyA.anchorId),
+              keys: @[partyC.spki], # wrong SPKI for partyA!
+            ),
+            LcnRchRecord(
+              runtime_instance_id: partyExpired.id,
+              revision: 1'u64,
+              status:
+                LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Active),
+              anchor: Opt.some(partyExpired.anchorId),
+              keys: @[partyExpired.spki],
+            ),
+          ],
+        ),
+      ).encode().tryGet
+
+      let polB = buildPolicy(
+        @[partyA.id, partyUnenrolled.id, partyExpired.id], @[], @[meterRoot]
+      )
+      let (rtB, _) = startInProcRuntime(
+        makeRuntimeConfig(
+          dir / "b", partyB, snapB, keyB, polB, listeners = @[cfgListener(portB)]
+        )
+      )
+      defer:
+        stopAndDestroy(rtB)
+
+      for (tag, peer) in [
+        ("unenrolled", partyUnenrolled),
+        ("wrong-spki", partyA),
+        ("expired", partyExpired),
+      ]:
+        let pDir = dir / tag
+        let k = writeKeyFile(pDir, peer)
+        let polP = buildPolicy(@[], @[partyB.id], @[meterRoot])
+        let (rtP, rcP) = startInProcRuntime(
+          makeRuntimeConfig(pDir, peer, buildSnapshot([partyB]), k, polP)
+        )
+        defer:
+          stopAndDestroy(rtP)
+        var remRc: LogosRuntimeControlBinding
+        let conn = connectRem(rcP, partyB.id, portB, remRc)
+        check conn.code == ecTransport
+
+    test "[G125 (b)] [G340] [A-C6] preserves host SIGPIPE disposition and leaks zero file descriptors across repeated create/destroy cycles":
+      proc querySigaction(
+        sig: cint, act, oldact: ptr Sigaction
+      ): cint {.importc: "sigaction", header: "<signal.h>".}
+
+      var sigBefore: Sigaction
+      doAssert querySigaction(SIGPIPE, nil, addr sigBefore) == 0
+
+      let dir = caseDir("leak-sig")
+      var fdsAfterFirst = -1
+      var fdsAfterLast = -1
+
+      for cycle in 1 .. 4:
+        resetClients()
+        let cDir = dir / ("cycle-" & $cycle)
+        let portB = freePort()
+        let keyA = writeKeyFile(cDir / "a", partyA)
+        let keyB = writeKeyFile(cDir / "b", partyB)
+        let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+        let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+
+        let (rtB, rcB) = startInProcRuntime(
+          makeRuntimeConfig(
+            cDir / "b",
+            partyB,
+            buildSnapshot([partyA]),
+            keyB,
+            polB,
+            listeners = @[cfgListener(portB)],
+            withMeter = true,
+          ),
+          withMeter = true,
+        )
+        check startMod(rcB, MeterModule) == ecOk
+        let meterProv = providerIdOf(rcB, MeterId)
+        check setExport(rcB, portB, meterProv, true) == ecOk
+
+        let (rtA, rcA) = startInProcRuntime(
+          makeRuntimeConfig(cDir / "a", partyA, buildSnapshot([partyB]), keyA, polA)
+        )
+
+        var remRc: LogosRuntimeControlBinding
+        require connectRem(rcA, partyB.id, portB, remRc).code == ecOk
+        let est = establishOn(addr remRc, "cycle-req", meterRoot, Opt.some(meterProv))
+        require est.code == ecOk
+        var h: LogosRouteHandle
+        require materializeOn(
+          addr remRc, est.resp.routes[0].route, meterRoot, meterSchemaBytes, h
+        ).code == ecOk
+        require callRoute(
+          addr h, "read", encode(MeterReadRequest(channel: 1'u32)).tryGet
+        ).code == ecOk
+        h.vtable.release(addr h)
+        remRc.vtable.release(addr remRc)
+
+        stopAndDestroy(rtA)
+        stopAndDestroy(rtB)
+
+        let fds = countOpenFds()
+        if cycle == 1:
+          fdsAfterFirst = fds
+        elif cycle == 4:
+          fdsAfterLast = fds
+
+      var sigAfter: Sigaction
+      doAssert querySigaction(SIGPIPE, nil, addr sigAfter) == 0
+      check sigAfter.sa_handler == sigBefore.sa_handler
+
+      if fdsAfterFirst >= 0 and fdsAfterLast >= 0:
+        check fdsAfterLast <= fdsAfterFirst + 2

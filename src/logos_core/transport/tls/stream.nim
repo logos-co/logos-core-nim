@@ -481,6 +481,28 @@ proc writeFrame*(
 
 # Connecting --------------------------------------------------------------------------
 
+when defined(posix):
+  from std/posix as px import nil
+
+  when defined(macosx) or defined(ios):
+    var SO_NOSIGPIPE {.importc: "SO_NOSIGPIPE", header: "<sys/socket.h>".}: cint
+
+  proc setNoSigpipe(fd: cint) =
+    ## [G340, G125 (b)] On Darwin/iOS, keep TCP writes from raising SIGPIPE
+    ## without altering the process's signal disposition.
+    when defined(macosx) or defined(ios):
+      if fd >= 0:
+        var one: cint = 1
+        discard px.setsockopt(
+          px.SocketHandle(fd),
+          px.SOL_SOCKET,
+          SO_NOSIGPIPE,
+          addr one,
+          px.SockLen(sizeof(one)),
+        )
+    else:
+      discard fd
+
 proc connectTcp(
     address: TlsTcpAddress
 ): Future[Result[StreamTransport, string]] {.async: (raises: [CancelledError]).} =
@@ -494,6 +516,8 @@ proc connectTcp(
   for ta in addrs:
     try:
       let tr = await connect(ta, flags = {SocketFlags.TcpNoDelay})
+      when defined(posix):
+        setNoSigpipe(cint(tr.fd))
       return ok(tr)
     except TransportError as x:
       last = "cannot connect to " & $ta & ": " & x.msg
@@ -611,6 +635,8 @@ proc acceptLoop(l: TlsListener) {.async: (raises: []).} =
     if l.closing:
       await tr.closeWait()
       return
+    when defined(posix):
+      setNoSigpipe(cint(tr.fd))
     if l.handshaking.len >= l.cfg.maxHandshakes or l.tasks.len >= l.cfg.maxConnections:
       # Over a bound (TRANSPORT §8.6): closed at once, unread.
       inc l.refusedOverBound
@@ -625,8 +651,6 @@ proc acceptLoop(l: TlsListener) {.async: (raises: []).} =
     )
 
 when defined(posix):
-  from std/posix as px import nil
-
   proc readable(
       fd: AsyncFD
   ): Future[void] {.async: (raw: true, raises: [CancelledError]).} =
@@ -660,6 +684,7 @@ when defined(posix):
         discard px.setsockopt(
           c, px.IPPROTO_TCP, px.TCP_NODELAY, unsafeAddr one, px.SockLen(sizeof(one))
         )
+        setNoSigpipe(cint(c))
         discard px.fcntl(cint(c), px.F_SETFD, px.FD_CLOEXEC)
         # Linux does not pass O_NONBLOCK on from the listening socket.
         let fl = px.fcntl(cint(c), px.F_GETFL)

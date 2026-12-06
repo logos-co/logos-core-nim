@@ -100,6 +100,11 @@ let
         runHook preInstall
         ${auditAndroid abi} ${refuse} --exports ${api}/logos_runtime.exports \
           build/lib/liblogos_runtime.so
+        # [G934, G939, G125 (b)] Verify BoringSSL weak allocator hooks are closed (absent from .dynsym).
+        if ${ndk}/bin/llvm-nm -D build/lib/liblogos_runtime.so | grep -q 'OPENSSL_memory_'; then
+          echo "ERROR: OPENSSL_memory_* leaked into dynamic symbol table of liblogos_runtime.so" >&2
+          exit 1
+        fi
         install -Dm755 -t $out/lib build/lib/liblogos_runtime.so
         cp -r ${api}/include $out/include
         runHook postInstall

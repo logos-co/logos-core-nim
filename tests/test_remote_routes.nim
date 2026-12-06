@@ -2630,7 +2630,9 @@ when defined(posix) or defined(windows):
           ],
           remote: Opt.some(
             LcnAppRemote(
-              listeners: Opt.some(lcs), exports: Opt.some(ecs), snapshot: snapshot
+              listeners: Opt.some(lcs),
+              exports: Opt.some(ecs),
+              snapshot: Opt.some(snapshot),
             )
           ),
         )

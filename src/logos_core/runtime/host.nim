@@ -37,8 +37,17 @@ import logos_sdk_common/iface/outcome
 import
   ./[
     bindings, callside, engine, evidence, host_config, native, plumbing, remoterc,
-    remotesrc, remotesup,
+    remotepersist, remotesrc, remotesup,
   ]
+from ../directstatic import InProcessRemote
+when InProcessRemote:
+  import std/tables
+  import logos_sdk_common/base/wipe
+  from ../transport/tls/p256 import P256Key, fromPkcs8, spkiDer, free
+  from ../transport/tls/signing import TlsRole, SignResult
+  from ../transport/tls/signsvc import
+    ProcessSigning, SignCount, newProcessSigning, signWith, monoNs
+  from ../transport/tls/x509 import readCertificate
 from ./remoterecords import addressKey, addressText, isQuic, tlsTcp
 from ../crypto/cose import MaxCoseKidBytes
 from ../authority/facts import SharedFacts, newSharedFacts, freeSharedFacts
@@ -92,6 +101,21 @@ type
     kid: array[MaxCoseKidBytes, byte]
     kidLen: int
 
+  InProcCredBox = object
+    ## [G125 (b); CAP-0230, CAP-0401] In-process `logos.remote.tls-tcp`
+    ## credential loaded and validated at `create`; key freed/wiped at `destroy`.
+    when InProcessRemote:
+      key: P256Key
+      certificate: seq[byte]
+
+  InProcSignBox = object
+    ## [G125 (b) A-C5] Per-process signing rate-limit table owned by the
+    ## in-process remote supervisor's `signThread` and cleared on `signEnd`.
+    when InProcessRemote:
+      key: P256Key ## borrowed from `HostRuntime.inProcCred`
+      limits: Table[uint64, ProcessSigning]
+      count: SignCount
+
   HostRuntime = object
     lock: Lock
     cond: Cond
@@ -138,6 +162,10 @@ type
     remoteSrc: RemoteSrc
       ## [G416, G572, G575] the source-side remote routes & target supervision
       ## state, made once the engine exists; closed after `remote`, before engine
+    when InProcessRemote:
+      inProcCred: ptr InProcCredBox
+      inProcSign: ptr InProcSignBox
+      inProcExposure: InProcExposureSink
 
 # Per-thread results ---------------------------------------------------------------
 
@@ -259,8 +287,61 @@ proc runtimeCreate*(
     for i, b in setting.kid:
       box.kid[i] = b
     box.kidLen = setting.kid.len
+  when InProcessRemote:
+    var credBox: ptr InProcCredBox = nil
+    if c.remote.isSome and c.remote.get.inProcess.isSome:
+      let ip = c.remote.get.inProcess.get
+      let certBytes =
+        if ip.certificate.isSome:
+          ip.certificate.get
+        else:
+          readCertificateFile(
+            "remote.in_process.certificate_file", ip.certificateFile.get, 16384
+          ).valueOr:
+            if box != nil:
+              clear(box.key)
+              freeShared(box)
+            return answer(ecInvalidParams, error)
+      let certInfo = readCertificate(certBytes).valueOr:
+        if box != nil:
+          clear(box.key)
+          freeShared(box)
+        return answer(ecInvalidParams, "remote.in_process certificate: " & error)
+      var keyBytes = readPrivateFile("remote.in_process.key_file", ip.keyFile, 1024).valueOr:
+        if box != nil:
+          clear(box.key)
+          freeShared(box)
+        return answer(ecInvalidParams, error)
+      let keyRes = fromPkcs8(keyBytes)
+      wipe(keyBytes)
+      if keyRes.isErr:
+        if box != nil:
+          clear(box.key)
+          freeShared(box)
+        return answer(ecInvalidParams, "remote.in_process.key_file: " & keyRes.error)
+      let pkey = keyRes.get
+      let keySpki = spkiDer(pkey).valueOr:
+        pkey.free()
+        if box != nil:
+          clear(box.key)
+          freeShared(box)
+        return answer(ecInvalidParams, "remote.in_process.key_file: " & error)
+      if keySpki != certInfo.spki:
+        pkey.free()
+        if box != nil:
+          clear(box.key)
+          freeShared(box)
+        return answer(
+          ecInvalidParams,
+          "remote.in_process.key_file public key does not match certificate SPKI",
+        )
+      credBox = createShared(InProcCredBox)
+      credBox.key = pkey
+      credBox.certificate = certBytes
   let h = createShared(HostRuntime)
   h.evidence = box
+  when InProcessRemote:
+    h.inProcCred = credBox
   h.builtinOrchestrator = c.builtinOrchestrator
   initLock(h.lock)
   initCond(h.cond)
@@ -516,6 +597,23 @@ proc privateDir(path: string): Result[void, string] =
   except CatchableError as e:
     err(e.msg)
 
+when InProcessRemote:
+  proc inProcSignHook(
+      data: pointer, process: uint64, role: TlsRole, alg: uint16, input: seq[byte]
+  ): SignResult {.nimcall, gcsafe, raises: [].} =
+    ## [G125 (b) A-C5] Runs on the in-process supervisor's `signThread`;
+    ## maintains an independent `ProcessSigning` rate limit per `process` id.
+    let sb = cast[ptr InProcSignBox](data)
+    {.cast(gcsafe).}:
+      var p = sb.limits.getOrDefault(process, newProcessSigning(role))
+      result = signWith(sb.key, p.role, alg, input, p.limit, sb.count, signsvc.monoNs())
+      sb.limits[process] = p
+
+  proc inProcSignEndHook(data: pointer) {.nimcall, gcsafe, raises: [].} =
+    let sb = cast[ptr InProcSignBox](data)
+    {.cast(gcsafe).}:
+      reset(sb.limits)
+
 proc launch(h: ptr HostRuntime): LogosResult =
   ## `start` after its call-order checks.
   var bytes = newSeq[byte](h.configLen)
@@ -619,25 +717,70 @@ proc launch(h: ptr HostRuntime): LogosResult =
     retireData: h.retireData,
   )
   var sup: RemoteSupervisor = nil
+  var effectiveSnapshot: seq[byte]
+  var effectiveEnrolled: seq[string]
+  var effectiveListeners: seq[LogosNSRuntimeControlRemoteListenerRecord]
+  var trustPlan: TrustPlan
+  var expPlan: ExposurePlan
+  var hasInProcPersistence = false
   if c.remote.isSome:
-    # [G411, G412] The records as the host configuration checked them, and
-    # with a remote program and the host's hooks the supervisor that serves
-    # them. Without either no listener can be enabled (G298), so an enabled
-    # one in the configuration fails the start.
+    # [G411, G412, G125 (b)] The records as the host configuration checked them,
+    # with either a subprocess supervisor (`remote_program` + host hooks) or
+    # the in-process mobile supervisor (`remote.in_process`). Without either no
+    # listener can be enabled (G298), so an enabled one in the configuration
+    # fails the start.
     let rc = c.remote.get
-    if c.remoteProgram.isSome and h.remoteHooked:
+    effectiveSnapshot = rc.snapshot
+    effectiveEnrolled = rc.enrolled
+    effectiveListeners = rc.listeners
+    var effectiveExports = rc.exports
+    when InProcessRemote:
+      if rc.inProcess.isSome:
+        if h.inProcCred == nil:
+          return answer(ecModule, "in-process remote credential was not loaded")
+        let storeDir = c.storeDir.get
+        trustPlan = planTrustMark(storeDir, rc.snapshot).valueOr:
+          return answer(ecInvalidParams, error)
+        expPlan = planExposure(storeDir, rc.listeners, rc.exports).valueOr:
+          return answer(ecModule, error)
+        effectiveSnapshot = trustPlan.effectiveSnapshot
+        effectiveEnrolled = trustPlan.effectiveEnrolled
+        effectiveListeners = expPlan.listeners
+        effectiveExports = expPlan.exports
+        hasInProcPersistence = true
+        let sb = createShared(InProcSignBox)
+        sb.key = h.inProcCred.key
+        let expSink = newInProcExposureSink(storeDir, expPlan.digests)
+        let hooks = RemoteHooks(
+          certificate: h.inProcCred.certificate,
+          sign: inProcSignHook,
+          signData: sb,
+          signEnd: inProcSignEndHook,
+          persist: expSink.persist,
+          persistData: expSink,
+        )
+        sup = newInProcessRemoteSupervisor(effectiveSnapshot, hooks)
+        if sup == nil:
+          closeInProcExposureSink(expSink)
+          `=destroy`(sb[])
+          freeShared(sb)
+          return answer(ecModule, "the in-process remote supervision cannot start")
+        withLock h.lock:
+          h.inProcSign = sb
+          h.inProcExposure = expSink
+    if sup == nil and c.remoteProgram.isSome and h.remoteHooked:
       sup = newRemoteSupervisor(
         c.remoteProgram.get,
         c.workDir,
-        rc.snapshot,
+        effectiveSnapshot,
         h.remoteHooks,
         endpointDir = c.endpointDir,
         allowCoreDumps = c.allowCoreDumps,
       )
       if sup == nil:
         return answer(ecModule, "the remote supervision cannot start")
-    else:
-      for l in rc.listeners:
+    elif sup == nil:
+      for l in effectiveListeners:
         if l.enabled:
           return answer(
             ecModule,
@@ -653,8 +796,8 @@ proc launch(h: ptr HostRuntime): LogosResult =
           )
     cfg.remote = Opt.some(
       RemoteSetup(
-        listeners: rc.listeners,
-        exports: rc.exports,
+        listeners: effectiveListeners,
+        exports: effectiveExports,
         facades: rc.facades,
         facadeFreshnessMs: rc.facadeFreshnessMs,
         maxContinuationHops: rc.maxContinuationHops,
@@ -678,32 +821,47 @@ proc launch(h: ptr HostRuntime): LogosResult =
     instances.add(bi)
   var e: Engine
   var failed = Opt.none(EngineError)
+  var earlyCancelled = false
   withLock h.lock:
     if h.shutdownRequested:
       # [IMPL] R1: a request that overlapped `start` before the engine existed.
-      return answer(ecCancelled, "shutdown was requested before bootstrap completed")
-    # Bootstrap policy is the engine's from its first request (RUN-0305).
-    # [IMPL] A store the configuration names another identity for is
-    # INVALID_PARAMS; one that cannot be used is MODULE_ERROR (I82).
-    let opened = openEngine(cfg)
-    if opened.isErr:
       h.remote = nil
-      failed = Opt.some(opened.error)
+      earlyCancelled = true
     else:
-      e = opened.get
-      h.engine = e
-      broadcast(h.cond) # a waiter parked before the engine existed
+      # Bootstrap policy is the engine's from its first request (RUN-0305).
+      # [IMPL] A store the configuration names another identity for is
+      # INVALID_PARAMS; one that cannot be used is MODULE_ERROR (I82).
+      let opened = openEngine(cfg)
+      if opened.isErr:
+        h.remote = nil
+        failed = Opt.some(opened.error)
+      else:
+        e = opened.get
+        h.engine = e
+        broadcast(h.cond) # a waiter parked before the engine existed
+  if earlyCancelled:
+    closeRemoteSupervisor(sup)
+    return answer(ecCancelled, "shutdown was requested before bootstrap completed")
   if failed.isSome:
     closeRemoteSupervisor(sup) # nothing of it reached the engine
     return answer(failed.get.code, failed.get.message)
+  if hasInProcPersistence:
+    # [G125 (b) A-C1] Under the exclusive store lock, durably persist the trust
+    # continuity mark (and drop any stale exposure entries) BEFORE the snapshot
+    # becomes effective for listeners, targets, or modules.
+    let storeDir = c.storeDir.get
+    commitTrustMark(storeDir, trustPlan).isOkOr:
+      return answer(ecModule, "cannot persist remote trust mark: " & error)
+    commitExposurePlan(storeDir, expPlan).isOkOr:
+      return answer(ecModule, "cannot persist remote exposure: " & error)
   let runtimeId = e.runtimeInstanceId()
   h.producer = copyText(runtimeId)
   if sup != nil:
     # [G413] Inbound Runtime Control, before any listener can relay a Hello.
-    let rrc = newRemoteRc(e, sup, c.remote.get.snapshot)
+    let rrc = newRemoteRc(e, sup, effectiveSnapshot)
     if rrc == nil:
       return answer(ecModule, "the remote Runtime Control cannot start")
-    let rsrc = newRemoteSrc(e, sup, runtimeId, c.remote.get.enrolled)
+    let rsrc = newRemoteSrc(e, sup, runtimeId, effectiveEnrolled)
     e.remoteSrc = rsrc
     e.remoteSrcHooks = makeRemoteSrcHooks()
     withLock h.lock:
@@ -712,7 +870,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
     # [SPEC RUNTIME l.3291-3292, l.3319-3321] The configuration's enabled
     # listeners activated before anything runs, as Runtime Control would;
     # one that cannot listen fails the start (TRANSPORT_ERROR).
-    for l in c.remote.get.listeners:
+    for l in effectiveListeners:
       if l.enabled and not l.address.isQuic:
         let t = l.address.tlsTcp
         sup.startListener(addressKey(l.address), t.host, uint16(t.port)).isOkOr:
@@ -748,7 +906,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
         facts: h.facts,
         enrolled:
           if c.remote.isSome:
-            c.remote.get.enrolled
+            effectiveEnrolled
           else:
             @[],
         profile: c.permissions,
@@ -860,8 +1018,10 @@ proc runtimeDestroy*(rt: ptr LogosRuntimeHandle): LogosResult =
         h.engine.tryClose().isOkOr:
           return answer(ecNotReady, error.message)
         h.engine = nil
-    freeRemoteSrc(h.remoteSrc)
-    h.remoteSrc = nil
+  # Ensure remote supervision is closed even if destroy was called without wait_for_shutdown.
+  h.closeRemote()
+  freeRemoteSrc(h.remoteSrc)
+  h.remoteSrc = nil
   # [C9] Every instance is destroyed: no thread reads the wiring or the facts.
   if h.wired != nil:
     unwireAuthority($h.wired)
@@ -870,6 +1030,21 @@ proc runtimeDestroy*(rt: ptr LogosRuntimeHandle): LogosResult =
   if h.evidence != nil:
     clear(h.evidence.key)
     freeShared(h.evidence)
+  when InProcessRemote:
+    if h.inProcSign != nil:
+      `=destroy`(h.inProcSign[])
+      freeShared(h.inProcSign)
+      h.inProcSign = nil
+    if h.inProcExposure != nil:
+      closeInProcExposureSink(h.inProcExposure)
+      h.inProcExposure = nil
+    if h.inProcCred != nil:
+      if h.inProcCred.key != nil:
+        h.inProcCred.key.free()
+      wipe(h.inProcCred.certificate)
+      `=destroy`(h.inProcCred[])
+      freeShared(h.inProcCred)
+      h.inProcCred = nil
   if h.producer != nil:
     deallocShared(h.producer)
   freeBindings(h.bindings)

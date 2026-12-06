@@ -1,50 +1,12 @@
 ## The listener role of `logos_remote` (Tier 5 step 5-7a-2; DECISIONS G411,
 ## G413; 5-7a plan §3.1, §3.9) [IMPL]. One process per enabled listener
-## record. It runs no module code and holds no engine state (owner decision
-## B1): it serves TLS on the listening socket logosd bound, authenticates each
-## peer against the trust snapshot of logosd's start, and relays the Hello
-## judgment and every Runtime Control frame to logosd over its control
-## channel. No module payload crosses that channel (plan §3.16).
-##
-## Descriptors (`hostspawn.c`): fd 3 the control channel (a socket pair), fd 4
-## the TCP listener, fd 5 the restart lock, into which the process writes its
-## pid. Arguments: `listener --parent=<logosd's pid>`, and
-## `--allow-core-dumps` when the configuration allows them (G795).
-##
-## Its end (plan §3.1 items 1, 2 and 5):
-## - first thing, the parent watch is registered and then compared
-##   (`parentwatch.watchParent`); a parent already gone ends the process;
-## - a watcher thread blocks on that watch (macOS: the parent's `NOTE_EXIT`;
-##   Linux: a hang-up of fd 3, beside the parent-death signal) and ends the
-##   process with `_exit`, so a wedged event loop cannot keep it alive;
-## - EOF or an error on fd 3 ends it at once, its TLS connections dropped
-##   unflushed (the kernel closes them);
-## - `stop` ends it in order: no new connection, the open ones closed.
-##
-## Messages, in order: `snapshot`, `test_key` (tests only: a build with
-## `-d:logosTestSigning` and `-d:lcnTestHooks`), `listen`; the process then
-## answers `listening` and serves. Each connection's first frame goes to
-## logosd as `hello_judge`, and nothing more is read from it until
-## `hello_admit` (its response sent, then every frame relayed as `rc_in`) or
-## `hello_refuse` (its ProtocolError sent, if any, and the connection closed).
-## [G414; step 5-7a-3] A `hello_admit` that names a local leg admitted a
-## remote provider session: the process opens the leg and relays the
-## connection to it (`leg.nim`), and sends the admit's response only when the
-## leg cannot be opened; a leg whose endpoint is not the Runtime's is answered
-## with TRANSPORT_ERROR (G740). Nothing of such a connection goes to logosd but
-## its `conn_closed`. `rc_out` frames go back on their connection; `close_conn`
-## ends one, its leg with it; the process reports each end as `conn_closed`.
-## Anything else, or a frame that does not decode, ends the process.
-##
-## [RUN-0587; G571] Each failed handshake, and each connection closed unread
-## over a bound, goes to logosd as `handshake_failed`: its cause and the TLS
-## verifier's step, folded per (cause, step) (`failfold.nim`), and nothing
-## of the peer. A handshake the stop ended is not reported; what the fold
-## holds is sent at the stop, before the process exits.
+## record. Process-only lifecycle (`commandLineParams`, `watchParent`,
+## `posix.signal`, `writePid`, `exitnow`, `quit`) lives here; the TLS,
+## framing, FailFold, Hello, RC and session relay core is shared with
+## `runtime/remoteinproc.nim` via `listener_core.nim`.
 
 {.push raises: [].}
 
-import std/[monotimes, tables]
 from std/os import getEnv, sleep, getCurrentProcessId
 from std/cmdline import commandLineParams
 when defined(posix):
@@ -56,12 +18,9 @@ elif defined(windows):
 import chronos
 import results
 import logos_sdk_common/base/[parentwatch, testhooks]
-import logos_sdk_common/cbor
-import logos_sdk_common/iface/outcome
-from ../transport/envelope import Message, MessageKind, toCbor
 import ../transport/io/peercred
-import ../transport/tls/[engine, params, signing, stream, trust, verify]
-import ./[carrier, failfold, leg]
+import ../transport/tls/[engine, params, signing, trust]
+import ./[carrier, leg, listener_core]
 
 const TestKey = defined(logosTestSigning) and defined(lcnTestHooks)
 
@@ -90,16 +49,6 @@ type
     phListen ## waiting for `test_key` or `listen`
     phServing
 
-  Conn = ref object
-    id: uint64
-    s: TlsStream
-    verdict: Future[Opt[seq[byte]]].Raising([CancelledError])
-      ## some: admitted, with the Hello response; none: refused or stopping
-    refusal: seq[byte] ## the ProtocolError to send when refused; empty: none
-    leg: Opt[LcnRchLeg] ## [G414] the local leg an admit named, until opened
-    legConn: LegTransport ## [G414] the open leg; nil: none
-    ended: bool ## `close_conn` arrived
-
   Remote = ref object
     ctl: LegTransport
     listenFd: cint
@@ -107,14 +56,8 @@ type
     phase: Phase
     trust: TrustSnapshot
     client: SignClient
-    listener: TlsListener
-    legLimit: uint32 ## [G414] the largest frame a leg may relay: the peer's
+    core: ListenerCore
     legPeer: LegPeer ## [G740] whom a leg's endpoint must be
-    conns: Table[uint64, Conn]
-    next: uint64
-    fold: FailFold ## [G571] failed handshakes not yet reported
-    foldTimer: TimerCallback ## the fold's next window end; nil: none armed
-    foldAt: int64 ## when `foldTimer` fires
     lastWrite: Future[int].Raising([TransportError, CancelledError])
     closeWaitMs: int ## the served limits' (`listen`)
     when TestKey:
@@ -198,146 +141,6 @@ proc send(r: Remote, m: LcnRchMessage) =
         lost("the control channel failed")
   )
 
-func protocolError(code: ErrorCode): seq[byte] =
-  encodeCbor(
-    toCbor(Message(kind: mkProtocolError, protocolError: InvocationFailure(code: code)))
-  )
-
-proc nowMs(): int64 =
-  getMonoTime().ticks div 1_000_000
-
-proc sendReports(r: Remote, reports: openArray[FoldReport]) =
-  for x in reports:
-    r.send(handshakeFailed(x.failure, x.count))
-
-proc armFold(r: Remote) {.gcsafe.} =
-  ## [G571] The timer for the fold's next window end, moved earlier when a
-  ## new key's window ends first.
-  let due = r.fold.due()
-  if due.isNone:
-    return
-  if r.foldTimer != nil:
-    if r.foldAt <= due.get:
-      return
-    clearTimer(r.foldTimer)
-    r.foldTimer = nil
-  r.foldAt = due.get
-  r.foldTimer = setTimer(
-    Moment.fromNow(milliseconds(max(due.get - nowMs(), 0))),
-    proc(udata: pointer) {.gcsafe, raises: [].} =
-      r.foldTimer = nil
-      r.sendReports(r.fold.tick(nowMs()))
-      r.armFold(),
-  )
-
-proc failed(r: Remote, f: HandshakeFailure) =
-  ## [RUN-0587; G571] One failed handshake, or a connection closed unread.
-  let now = r.fold.add(f, nowMs())
-  if now.isSome:
-    r.sendReports([now.get])
-  r.armFold()
-
-proc serveConn(r: Remote, s: TlsStream) {.async: (raises: []).} =
-  ## One accepted, authenticated connection: its Hello judged by logosd, then
-  ## its frames relayed. The listener closes the stream when this returns.
-  inc r.next
-  let c = Conn(
-    id: r.next,
-    s: s,
-    verdict: Future[Opt[seq[byte]]].Raising([CancelledError]).init("remote.verdict"),
-  )
-  r.conns[c.id] = c
-  block serve:
-    var first: Result[Opt[TlsFrame], string]
-    try:
-      first = await s.readFrame()
-    except CancelledError:
-      break serve
-    if first.isErr or first.get.isNone:
-      break serve
-    let binding = s.takeChannelBinding().valueOr:
-      break serve
-    let peer = s.peer
-    r.send(
-      toMessage(
-        LcnRchHelloJudge(
-          id: c.id,
-          runtime: peer.runtime,
-          revision: peer.revision,
-          binding: binding,
-          hello: first.get.get.body,
-        )
-      )
-    )
-    var v = Opt.none(seq[byte])
-    try:
-      v = await c.verdict
-    except CancelledError:
-      break serve
-    if v.isNone:
-      if c.refusal.len > 0:
-        try:
-          discard await s.writeFrame(c.refusal)
-        except CancelledError:
-          discard
-      break serve
-    if c.leg.isSome:
-      # [G414] A remote provider session: the leg answers the Hello.
-      let l = c.leg.get
-      c.leg = Opt.none(LcnRchLeg)
-      var t: Result[LegTransport, LegFailure]
-      try:
-        t = await openLeg(l.path, r.legPeer)
-      except CancelledError:
-        break serve
-      if t.isErr:
-        # [SPEC TRANSPORT §8.2] A peer mismatch is reported as TRANSPORT_ERROR
-        # (TRN-0190). `conn_closed` below then ends the session in the Runtime,
-        # which revokes the leg's unused ticket (TRN-0191).
-        var answer = v.get
-        if t.error.mismatch:
-          say("a provider session's local leg was refused: " & t.error.msg)
-          answer = protocolError(ecTransport)
-        try:
-          discard await s.writeFrame(answer)
-        except CancelledError:
-          discard
-        break serve
-      if c.ended or s.isClosed:
-        await t.get.closeWait()
-        break serve
-      c.legConn = t.get
-      await relay(s, t.get, l.hello, r.legLimit)
-      break serve
-    var sent: Result[void, string]
-    try:
-      sent = await s.writeFrame(v.get)
-    except CancelledError:
-      break serve
-    if sent.isErr:
-      break serve
-    while true:
-      var f: Result[Opt[TlsFrame], string]
-      try:
-        f = await s.readFrame()
-      except CancelledError:
-        break
-      if f.isErr or f.get.isNone:
-        break
-      r.send(toMessage(LcnRchRcIn(id: c.id, frame: f.get.get.body)))
-  r.conns.del(c.id)
-  r.send(toMessage(LcnRchConnClosed(id: c.id)))
-
-proc relayOut(s: TlsStream, frame: seq[byte]) {.async: (raises: []).} =
-  ## One `rc_out` frame on its connection; called at once, so frames keep the
-  ## order logosd sent them in (`writeFrame` seals before it returns). A
-  ## failed write ends the connection.
-  try:
-    if (await s.writeFrame(frame)).isErr:
-      await s.close()
-  except CancelledError:
-    discard
-
 proc listen(r: Remote, m: LcnRchListen) =
   let cfg = configOf(m.limits).valueOr:
     lost("listen: " & error)
@@ -349,15 +152,20 @@ proc listen(r: Remote, m: LcnRchListen) =
       sign = keySigner(r.key, tlsServer)
   if sign == nil:
     sign = r.client.signer
-  let handler = proc(s: TlsStream): Future[void] {.async: (raises: []), gcsafe.} =
-    await r.serveConn(s)
-  r.legLimit = cfg.peerFrameLimit
   r.closeWaitMs = cfg.closeWaitMs
-  r.listener = serveAdopted(r.listenFd, ctx, anyEnrolled(r.trust), sign, cfg, handler).valueOr:
+  let peer = r.legPeer
+  let emitFn: ListenerEmitFn = proc(msg: LcnRchMessage) {.gcsafe, raises: [].} =
+    r.send(msg)
+  let openLegFn: ListenerOpenLegFn = proc(
+      l: LcnRchLeg
+  ): Future[Result[LegTransport, LegFailure]] {.
+      async: (raises: [CancelledError]), gcsafe
+  .} =
+    await openLeg(l.path, peer)
+  let sayFn: ListenerSayFn = proc(msg: string) {.gcsafe, raises: [].} =
+    say(msg)
+  r.core = startAdopted(r.listenFd, ctx, r.trust, sign, cfg, emitFn, openLegFn, sayFn).valueOr:
     lost("listen: " & error)
-  # Set before any accept: the acceptor runs only once this returns.
-  r.listener.onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
-    r.failed(f)
   r.send(toMessage(LcnRchListening()))
   when defined(lcnTestHooks):
     let wedge = getEnv(WedgeVar)
@@ -377,15 +185,8 @@ proc stop(r: Remote) {.async: (raises: []).} =
   ## [plan §3.1 item 5] An orderly end: no new connection, those open closed;
   ## then [G571] what the fold holds is sent, and the last write waited for
   ## (within `closeWaitMs`), so the process exits with it delivered.
-  for c in r.conns.values:
-    if not c.verdict.finished:
-      c.verdict.complete(Opt.none(seq[byte]))
-  if r.listener != nil:
-    await r.listener.close()
-  if r.foldTimer != nil:
-    clearTimer(r.foldTimer)
-    r.foldTimer = nil
-  r.sendReports(r.fold.flush())
+  if r.core != nil:
+    await r.core.stop()
   if r.lastWrite != nil and not r.lastWrite.finished:
     try:
       discard await r.lastWrite.withTimeout(milliseconds(r.closeWaitMs))
@@ -420,31 +221,13 @@ proc handle(r: Remote, m: LcnRchMessage): bool =
       if not r.client.deliver(m.answerId, m.answerOf):
         lost("logosd answered a sign request this process never sent")
     of K.lcn_Rch_hello_admit:
-      let a = m.arm_lcn_Rch_hello_admit
-      let c = r.conns.getOrDefault(a.id)
-      if c != nil and not c.verdict.finished:
-        c.leg = a.leg
-        c.verdict.complete(Opt.some(a.response))
+      r.core.admitHello(m.arm_lcn_Rch_hello_admit)
     of K.lcn_Rch_hello_refuse:
-      let a = m.arm_lcn_Rch_hello_refuse
-      let c = r.conns.getOrDefault(a.id)
-      if c != nil and not c.verdict.finished:
-        c.refusal = a.response
-        c.verdict.complete(Opt.none(seq[byte]))
+      r.core.refuseHello(m.arm_lcn_Rch_hello_refuse)
     of K.lcn_Rch_rc_out:
-      let a = m.arm_lcn_Rch_rc_out
-      let c = r.conns.getOrDefault(a.id)
-      if c != nil and not c.s.isClosed:
-        asyncSpawn relayOut(c.s, a.frame)
+      r.core.sendRcOut(m.arm_lcn_Rch_rc_out)
     of K.lcn_Rch_close_conn:
-      let c = r.conns.getOrDefault(m.arm_lcn_Rch_close_conn.id)
-      if c != nil:
-        c.ended = true
-        if not c.verdict.finished:
-          c.verdict.complete(Opt.none(seq[byte]))
-        asyncSpawn c.s.close()
-        if c.legConn != nil:
-          asyncSpawn c.legConn.closeWait()
+      r.core.closeConn(m.arm_lcn_Rch_close_conn.id)
     of K.lcn_Rch_stop:
       return true
     else:
