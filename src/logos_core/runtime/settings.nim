@@ -65,6 +65,15 @@ proc inactive*(
       return true
   false
 
+proc initialSettings*(
+    permissions: seq[PermissionSetting], profile: PermissionProfile, placement = ""
+): SettingsState =
+  ## [SPEC RUNTIME l.2468-2470; CAP-0084; Track B Fix 4] A new instance's
+  ## settings: revision 1, `applied`, or `failed` (`enforcement-failed`) if any
+  ## provisioned permission is inactive or unenforceable for `placement`.
+  let app = if profile.inactive(permissions, placement): saFailed else: saApplied
+  SettingsState(revision: 1, permissions: permissions, application: app)
+
 func sameArray*(a, b: openArray[PermissionSetting]): bool =
   ## The same complete array: the same names and constraints, in order.
   if a.len != b.len:

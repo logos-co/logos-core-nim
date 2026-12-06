@@ -502,6 +502,29 @@ static int install_seccomp(const lcn_sandbox_linux_cfg_t *cfg,
 #endif
 }
 
+static int self_maps_nix_store(void) {
+  FILE *f = fopen("/proc/self/maps", "r");
+  if (!f) return 0;
+  char line[512];
+  int found = 0;
+  while (fgets(line, sizeof line, f)) {
+    if (strstr(line, "/nix/store/") != NULL) {
+      found = 1;
+      break;
+    }
+  }
+  fclose(f);
+  return found;
+}
+
+static int path_is_subpath(const char *child, const char *parent) {
+  if (!child || !parent || !child[0] || !parent[0]) return 0;
+  if (strcmp(parent, "/") == 0) return child[0] == '/';
+  size_t plen = strlen(parent);
+  if (strncmp(child, parent, plen) != 0) return 0;
+  return child[plen] == '\0' || child[plen] == '/';
+}
+
 int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
                             char *errbuf, int errcap) {
   if (!cfg || !cfg->artifact_path || !cfg->artifact_path[0]) {
@@ -515,7 +538,7 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
     return -1;
   }
 
-  /* [B-C6 / Q7] Fail closed on constraints Linux cannot enforce without cgroup v2. */
+  /* [B-C6 / Q7 / CAP-0084] Fail closed on constraints Linux cannot enforce. */
   if (cfg->max_memory_bytes > 0) {
     set_err(errbuf, errcap, "max_memory_bytes is not enforceable on Linux without cgroup v2");
     return -1;
@@ -536,6 +559,60 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
       abi < 4) {
     set_err(errbuf, errcap, "tcp_ports requires Linux Landlock ABI >= 4");
     return -1;
+  }
+  if (cfg->net_listen_udp && !cfg->net_outbound_udp) {
+    set_err(errbuf, errcap,
+            "net-listen UDP without net-outbound UDP is not enforceable on Linux");
+    return -1;
+  }
+  if (cfg->net_outbound_udp && cfg->net_listen_tcp && !cfg->net_listen_udp) {
+    set_err(errbuf, errcap,
+            "net-outbound UDP with TCP-only net-listen is not enforceable on Linux");
+    return -1;
+  }
+  if (abi < 4 && (cfg->net_outbound_tcp != cfg->net_listen_tcp) &&
+      (cfg->net_outbound_udp || cfg->net_listen_udp)) {
+    set_err(errbuf, errcap,
+            "asymmetric TCP direction with UDP requires Linux Landlock ABI >= 4");
+    return -1;
+  }
+
+  /* W^X defense-in-depth: Landlock rights are additive, so granting EXECUTE on
+     fs-read when process-spawn is enabled must fail closed if any canonical
+     fs-read path equals or encloses state_dir or any canonical fs-write path. */
+  if (cfg->process_spawn && cfg->fs_read_len > 0) {
+    char state_real[PATH_MAX];
+    state_real[0] = '\0';
+    if (cfg->state_dir && cfg->state_dir[0]) {
+      if (!realpath(cfg->state_dir, state_real)) {
+        set_err_errno(errbuf, errcap, "realpath(state_dir)", errno);
+        return -1;
+      }
+    }
+    for (int i = 0; i < cfg->fs_read_len; i++) {
+      char r_real[PATH_MAX];
+      if (!cfg->fs_read[i] || !realpath(cfg->fs_read[i], r_real)) {
+        set_err_errno(errbuf, errcap, "realpath(fs_read)", errno);
+        return -1;
+      }
+      if (state_real[0] && path_is_subpath(state_real, r_real)) {
+        set_err(errbuf, errcap,
+                "process-spawn with fs-read enclosing state_dir violates W^X");
+        return -1;
+      }
+      for (int j = 0; j < cfg->fs_write_len; j++) {
+        char w_real[PATH_MAX];
+        if (!cfg->fs_write[j] || !realpath(cfg->fs_write[j], w_real)) {
+          set_err_errno(errbuf, errcap, "realpath(fs_write)", errno);
+          return -1;
+        }
+        if (path_is_subpath(w_real, r_real)) {
+          set_err(errbuf, errcap,
+                  "process-spawn with fs-read enclosing fs-write violates W^X");
+          return -1;
+        }
+      }
+    }
   }
 
   /* 1. Apply POSIX rlimits before NO_NEW_PRIVS/seccomp. */
@@ -645,7 +722,8 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
     self_exe[0] = '\0';
   }
   if (strncmp(art_dir, "/nix/store/", 11) == 0 ||
-      strncmp(self_exe, "/nix/store/", 11) == 0) {
+      strncmp(self_exe, "/nix/store/", 11) == 0 ||
+      self_maps_nix_store()) {
     if (add_ll_path(rs, "/nix/store", acc_rx, handled_fs, 0, errbuf, errcap) != 0) {
       close(rs);
       return -1;
@@ -692,9 +770,12 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
     }
   }
 
-  /* Explicit fs-read grants (required; fail-closed). */
+  /* Explicit fs-read grants (required; fail-closed). Grant EXECUTE when
+     process-spawn is enabled (W^X overlap with state_dir/fs-write already
+     refused above). */
+  const uint64_t fs_read_acc = cfg->process_spawn ? acc_rx : acc_ro;
   for (int i = 0; i < cfg->fs_read_len; i++) {
-    if (add_ll_path(rs, cfg->fs_read[i], acc_ro, handled_fs, 1, errbuf, errcap) != 0) {
+    if (add_ll_path(rs, cfg->fs_read[i], fs_read_acc, handled_fs, 1, errbuf, errcap) != 0) {
       close(rs);
       return -1;
     }

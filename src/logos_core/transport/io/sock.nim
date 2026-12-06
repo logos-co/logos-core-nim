@@ -47,7 +47,13 @@ when defined(posix):
   ): clong {.importc: "lcn_send_with_fd", cdecl.}
 
   proc sockRecvWithFds*(
-    fd: cint, p: pointer, n: csize_t, fdsOut: ptr cint, maxFds: cint, nfdsOut: ptr cint
+    fd: cint,
+    p: pointer,
+    n: csize_t,
+    fdsOut: ptr cint,
+    maxFds: cint,
+    nfdsOut: ptr cint,
+    ctruncOut: ptr cint,
   ): clong {.importc: "lcn_recv_with_fds", cdecl.}
 
   proc shutdownWrite*(fd: cint): cint {.importc: "lcn_shutdown_write", cdecl.}

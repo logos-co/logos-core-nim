@@ -228,12 +228,15 @@ long lcn_send_with_fd(int sock, const void *p, size_t n, int pass_fd) {
   }
 }
 
-/* [Track B; B-C1] Receives bytes into [p, p+n) and extracts any SCM_RIGHTS
-   descriptors into fds_out[0..max_fds-1], writing the count to *nfds_out.
-   Every received fd gets O_NONBLOCK, FD_CLOEXEC and SO_NOSIGPIPE. */
+/* [Track B; B-C1; Fix 6] Receives bytes into [p, p+n) and extracts any
+   SCM_RIGHTS descriptors into fds_out[0..max_fds-1], writing the count to
+   *nfds_out. Sets *ctrunc_out = 1 when MSG_CTRUNC occurred or an ancillary fd
+   was dropped (e.g. RLIMIT_NOFILE or set_flags failure). Every received fd
+   gets O_NONBLOCK, FD_CLOEXEC and SO_NOSIGPIPE. */
 long lcn_recv_with_fds(int sock, void *p, size_t n, int *fds_out, int max_fds,
-                       int *nfds_out) {
+                       int *nfds_out, int *ctrunc_out) {
   if (nfds_out) *nfds_out = 0;
+  if (ctrunc_out) *ctrunc_out = 0;
   struct iovec iov;
   iov.iov_base = p;
   iov.iov_len = n;
@@ -260,6 +263,7 @@ long lcn_recv_with_fds(int sock, void *p, size_t n, int *fds_out, int max_fds,
     if (errno != EINTR) return neg();
   }
   int count = 0;
+  int ctrunc = ((msg.msg_flags & MSG_CTRUNC) != 0) ? 1 : 0;
   for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL;
        cm = CMSG_NXTHDR(&msg, cm)) {
     if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
@@ -276,16 +280,19 @@ long lcn_recv_with_fds(int sock, void *p, size_t n, int *fds_out, int max_fds,
         if (fds_out && count < max_fds) {
           if (set_flags(fd) < 0) {
             close(fd);
+            ctrunc = 1;
             continue;
           }
           fds_out[count++] = fd;
         } else {
           close(fd);
+          ctrunc = 1;
         }
       }
     }
   }
   if (nfds_out) *nfds_out = count;
+  if (ctrunc_out) *ctrunc_out = ctrunc;
   return (long)r;
 }
 

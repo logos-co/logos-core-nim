@@ -625,10 +625,11 @@ func fromRs(x: LcnRsInstance): Result[StoredInstance, string] =
         "instance " & x.instance &
           ": package_selection identity differs from package_pin"
       )
-    if s.record.strategy != stHostedDynamic or s.record.placement != "process":
+    if s.record.strategy != stHostedDynamic or
+        s.record.placement notin ["process", "sandbox"]:
       return err(
         "instance " & x.instance &
-          ": package-backed instance must use hosted_dynamic with placement process"
+          ": package-backed instance must use hosted_dynamic with placement process or sandbox"
       )
     if s.record.module.startsWith("logos_"):
       return err(

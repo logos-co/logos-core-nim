@@ -31,6 +31,7 @@ when defined(posix) or defined(windows):
   import ../src/logos_core/testing/sanitizerenv
   import ../src/logos_core/permissions
   import ../src/logos_core/sandbox
+  import ../src/logos_core/authority/facts
   import ../src/logos_core/runtime/engine
   import ../src/logos_core/runtime/[hostsup, settings, store]
   import ../src/logos_core/loader/core
@@ -573,6 +574,131 @@ when defined(posix) or defined(windows):
       check sandboxSnapshotDigest(@[]) !=
         sandboxSnapshotDigest(@[fsReadSetting([base / "allowed"])])
 
+      # [Fix 2] Additive-exec W^X fail-closed checks on Linux & Windows when
+      # process-spawn is combined with fs-read enclosing state_dir or fs-write.
+      let linuxAbi4 = SandboxCapabilities(
+        supported: true,
+        backend: "linux-landlock-seccomp",
+        landlockAbi: 4,
+        supportsTcpPorts: true,
+        supportsLoopbackScope: false,
+        supportsOpenFilesLimit: true,
+        supportsFileSizeLimit: true,
+        supportsCpuLimit: true,
+      )
+      let linuxAbi3 = SandboxCapabilities(
+        supported: true,
+        backend: "linux-landlock-seccomp",
+        landlockAbi: 3,
+        supportsTcpPorts: false,
+        supportsLoopbackScope: false,
+        supportsOpenFilesLimit: true,
+        supportsFileSizeLimit: true,
+        supportsCpuLimit: true,
+      )
+      let winCaps = SandboxCapabilities(
+        supported: true,
+        backend: "windows-appcontainer",
+        supportsTcpPorts: false,
+        supportsLoopbackScope: false,
+        supportsMemoryLimit: true,
+        supportsMaxProcesses: true,
+        supportsCpuLimit: true,
+      )
+      let wxDir = base / "wx_root"
+      let wxState = wxDir / "state"
+      let wxWrite = wxDir / "write"
+      let wxRead = base / "wx_read_only"
+      createDir(wxState)
+      createDir(wxWrite)
+      createDir(wxRead)
+      # Disjoint fs-read + fs-write + process-spawn succeeds on Linux & Windows
+      check compileSandboxPolicy(
+        @[fsReadSetting([wxRead]), fsWriteSetting([wxWrite]), processSpawnSetting()],
+        protected,
+        linuxAbi4,
+        stateDir = wxState,
+      ).isOk
+      check compileSandboxPolicy(
+        @[fsReadSetting([wxRead]), fsWriteSetting([wxWrite]), processSpawnSetting()],
+        protected,
+        winCaps,
+        stateDir = wxState,
+      ).isOk
+      # fs-read enclosing state_dir with process-spawn fails closed on Linux & Windows
+      check compileSandboxPolicy(
+        @[fsReadSetting([wxDir]), processSpawnSetting()],
+        protected,
+        linuxAbi4,
+        stateDir = wxState,
+      ).isErr
+      check compileSandboxPolicy(
+        @[fsReadSetting([wxDir]), processSpawnSetting()],
+        protected,
+        winCaps,
+        stateDir = wxState,
+      ).isErr
+      # fs-read enclosing fs-write with process-spawn fails closed on Linux & Windows
+      check compileSandboxPolicy(
+        @[fsReadSetting([wxDir]), fsWriteSetting([wxWrite]), processSpawnSetting()],
+        protected,
+        linuxAbi4,
+      ).isErr
+      check compileSandboxPolicy(
+        @[fsReadSetting([wxDir]), fsWriteSetting([wxWrite]), processSpawnSetting()],
+        protected,
+        winCaps,
+      ).isErr
+
+      # [Fix 5] Unenforceable Linux & Windows UDP / asymmetric-protocol combinations
+      # Linux ABI 4:
+      # - net-listen UDP without net-outbound UDP -> fail closed
+      check checkSandboxEnforceable(@[netSetting(NetListen, ["udp"], "any")], linuxAbi4).isErr
+      check checkSandboxEnforceable(
+        @[netSetting(NetListen, ["tcp", "udp"], "any")], linuxAbi4
+      ).isErr
+      # - net-outbound UDP + TCP-only net-listen -> fail closed
+      check checkSandboxEnforceable(
+        @[
+          netSetting(NetListen, ["tcp"], "any"), netSetting(NetOutbound, ["udp"], "any")
+        ],
+        linuxAbi4,
+      ).isErr
+      # - symmetric UDP (outbound + listen) -> allowed
+      check checkSandboxEnforceable(
+        @[
+          netSetting(NetListen, ["udp"], "any"), netSetting(NetOutbound, ["udp"], "any")
+        ],
+        linuxAbi4,
+      ).isOk
+      # Linux ABI < 4: asymmetric TCP direction combined with UDP -> fail closed
+      check checkSandboxEnforceable(
+        @[netSetting(NetOutbound, ["tcp", "udp"], "any")], linuxAbi3
+      ).isErr
+      check checkSandboxEnforceable(
+        @[
+          netSetting(NetListen, ["tcp", "udp"], "any"),
+          netSetting(NetOutbound, ["tcp", "udp"], "any"),
+        ],
+        linuxAbi3,
+      ).isOk
+      # Windows: TCP-only, UDP-only, or net-listen without net-outbound -> fail closed
+      check checkSandboxEnforceable(@[netSetting(NetOutbound, ["tcp"], "any")], winCaps).isErr
+      check checkSandboxEnforceable(@[netSetting(NetOutbound, ["udp"], "any")], winCaps).isErr
+      check checkSandboxEnforceable(
+        @[netSetting(NetListen, ["tcp", "udp"], "any")], winCaps
+      ).isErr
+      check checkSandboxEnforceable(
+        @[netSetting(NetOutbound, ["tcp", "udp"], "any")], winCaps
+      ).isOk
+      check checkSandboxEnforceable(
+        @[
+          netSetting(NetListen, ["tcp", "udp"], "any"),
+          netSetting(NetOutbound, ["tcp", "udp"], "any"),
+        ],
+        winCaps,
+      ).isOk
+
   # ======================================================================================
   # Suite 2: Fail-closed CAP-0084, LDR-0067, B-C3 (runs even inside Nix macOS sandbox!)
   # ======================================================================================
@@ -582,13 +708,16 @@ when defined(posix) or defined(windows):
       leftover()
       check noHostLeft()
 
-    test "CAP-0084: host-ambient refused on sandbox; fs-read refused on process and direct":
-      # host-ambient is inactive on sandbox: admission fails closed with
-      # NOT_AUTHORISED (failure: permission-enforcement-failed) AND
+    test "CAP-0084 & Fix 4: initialSettings with inactive placement permissions report failed before start":
+      # host-ambient is inactive on sandbox: initial settings are marked `failed`
+      # BEFORE start, admission fails closed with NOT_AUTHORISED, and
       # update_permission_settings replacing [] -> [host-ambient] settles `failed`.
       var cfg = sbConfig(probeSettings = @[ambientSetting()])
       let e = fixtureEngine(cfg)
+      let (_, rc) = e.startClient("client")
       discard e.create(sbProbeRecord(placement = "sandbox"), "probe").tryGet
+      let pre = settingsOf(rc, e, "probe")
+      check ($pre.application.kind).toLowerAscii == "failed"
       let r1 = e.start("probe")
       check r1.isErr and r1.error.code == ecNotAuthorised
       check e.view("probe").tryGet.state == msUnloaded
@@ -605,13 +734,16 @@ when defined(posix) or defined(windows):
       check ($st1b.application.kind).toLowerAscii == "failed"
       e1b.finish()
 
-      # fs-read on placement: "process" fails closed (CAP-0084); note UTF-8
-      # ascending order: logos-core-nim.fs-read < logos-core-nim.host-ambient.
+      # fs-read on placement: "process" fails closed (CAP-0084) before start too;
+      # note UTF-8 ascending order: logos-core-nim.fs-read < logos-core-nim.host-ambient.
       let dir = work / "cap0084_dir"
       createDir(dir)
       var cfg2 = sbConfig(probeSettings = @[fsReadSetting([dir]), ambientSetting()])
       let e2 = fixtureEngine(cfg2)
+      let (_, rc2) = e2.startClient("client")
       discard e2.create(sbProbeRecord(placement = "process"), "probe").tryGet
+      let pre2 = settingsOf(rc2, e2, "probe")
+      check ($pre2.application.kind).toLowerAscii == "failed"
       let r2 = e2.start("probe")
       check r2.isErr and r2.error.code == ecNotAuthorised
       check e2.view("probe").tryGet.state == msUnloaded
@@ -628,6 +760,55 @@ when defined(posix) or defined(windows):
       )
       check ($st2b.application.kind).toLowerAscii == "failed"
       e2b.finish()
+
+    test "Fix 3: package-backed placement: sandbox records Sandbox in CA SharedFacts and get_execution_summary":
+      let facts = newSharedFacts(RuntimeId)
+      defer:
+        freeSharedFacts(facts)
+      var cfg = sbConfig()
+      cfg.facts = facts
+      let e = fixtureEngine(cfg)
+      let (_, rc) = e.startClient("client")
+      let pkgRec = ModuleRecord(
+        module: ProbeModule,
+        strategy: stHostedDynamic,
+        placement: "sandbox",
+        pendingPackage: Opt.some(PackagePin(package: "logos.sbpkg", version: "1.0.0")),
+        stateAssignment: Opt.some("pkgsp"),
+      )
+      discard e.create(pkgRec, "pkg_inst").tryGet
+      # 1. Verify CA SharedFacts attribute source reports Sandbox (not Process!)
+      let fl = facts.lookup("pkg_inst")
+      check fl.kind == flFound
+      if fl.kind == flFound:
+        check fl.facts.selection.isSome
+        if fl.facts.selection.isSome:
+          let impl = fl.facts.selection.get.implementation
+          check impl.kind ==
+            LogosNSRuntimeControlExecutionSelectionImplementationChoiceKind.Hosted_dynamic
+          check impl.arm_Hosted_dynamic.placement.kind ==
+            LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoiceKind.Sandbox
+      # 2. Verify get_execution_summary reports Sandbox as well
+      let sumRes = rcCall(
+        rc,
+        "get_execution_summary",
+        encode(
+          LogosNSRuntimeControlGetExecutionSummaryRequest(target: e.target("pkg_inst"))
+        ).tryGet,
+      )
+      check sumRes.code == ecOk
+      if sumRes.code == ecOk:
+        let sum = LogosNSRuntimeControlGetExecutionSummaryResponse.decode(
+          sumRes.response
+        ).tryGet
+        check sum.selection.isSome
+        if sum.selection.isSome:
+          let impl = sum.selection.get.implementation
+          check impl.kind ==
+            LogosNSRuntimeControlExecutionSelectionImplementationChoiceKind.Hosted_dynamic
+          check impl.arm_Hosted_dynamic.placement.kind ==
+            LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoiceKind.Sandbox
+      e.finish()
 
     test "LDR-0067: when OS sandbox is unsupported, Loader omits sandbox and returns loader-unsupported-strategy":
       setSandboxUnsupportedForTests(true)
@@ -1057,17 +1238,56 @@ when defined(posix) or defined(windows):
         check lines2[0].startsWith("tcp-listen ok port=")
         e2.finish()
 
-      test "process-spawn allows fork while state_dir stays noexec":
+      test "process-spawn allows fork and fs-read binary exec while state_dir and fs-write stay noexec [Fix 1, Fix 2]":
         if not sandboxSupported():
           skip()
           return
-        var cfg = sbConfig(probeSettings = @[processSpawnSetting()])
+        let base = work / "proc_spawn_wx"
+        let readBinDir = base / "read_bin"
+        let writeDir = base / "write_dir"
+        createDir(readBinDir)
+        createDir(writeDir)
+        # On macOS prefer /usr/bin/true (links only /usr/lib, zero /nix/store
+        # dependency); on Linux use findExe("true") (works both inside and
+        # outside Nix sandbox).
+        let trueExe =
+          when defined(macosx):
+            if fileExists("/usr/bin/true"):
+              "/usr/bin/true"
+            else:
+              findExe("true")
+          else:
+            findExe("true")
+        doAssert trueExe.len > 0, "true executable required for process-spawn exec test"
+        # Keep basename "true" so multicall coreutils (e.g. Nixpkgs Linux)
+        # recognizes argv[0] and exits 0.
+        let readBin = readBinDir / "true"
+        let writeBin = writeDir / "true"
+        copyFileWithPermissions(trueExe, readBin)
+        copyFileWithPermissions(trueExe, writeBin)
+        inclFilePermissions(readBin, {fpUserExec, fpGroupExec, fpOthersExec})
+        inclFilePermissions(writeBin, {fpUserExec, fpGroupExec, fpOthersExec})
+
+        var cfg = sbConfig(
+          probeSettings = @[
+            fsReadSetting([readBinDir]),
+            fsWriteSetting([writeDir]),
+            processSpawnSetting(),
+          ]
+        )
         let stateDir = cfg.stateRoot.get / "sp"
         createDir(stateDir)
-        let scriptPath = stateDir / "runme2.sh"
-        writeFile(scriptPath, "#!/bin/sh\nexit 0\n")
-        inclFilePermissions(scriptPath, {fpUserExec, fpGroupExec, fpOthersExec})
-        discard writeCmds(cfg, "sp", "fork", "spawn-exec " & scriptPath)
+        let stateBin = stateDir / "true"
+        copyFileWithPermissions(trueExe, stateBin)
+        inclFilePermissions(stateBin, {fpUserExec, fpGroupExec, fpOthersExec})
+        discard writeCmds(
+          cfg,
+          "sp",
+          "fork",
+          "spawn-exec " & stateBin,
+          "spawn-exec " & writeBin,
+          "spawn-exec " & readBin,
+        )
 
         let e = fixtureEngine(cfg)
         discard
@@ -1075,11 +1295,16 @@ when defined(posix) or defined(windows):
         discard e.start("probe").tryGet
         check e.view("probe").tryGet.state == msReady
         let lines = readLinesSafe(stateDir / "sandbox.out")
-        check lines.len == 2
+        check lines.len == 4
         check lines[0] == "fork ok"
         # state_dir is ALWAYS noexec even when process-spawn is granted!
         check lines[1].startsWith("spawn-exec err ")
         check parseErrno(lines[1]) in [int(EACCES), int(EPERM)]
+        # fs-write is ALWAYS noexec even when process-spawn is granted (Fix 1)!
+        check lines[2].startsWith("spawn-exec err ")
+        check parseErrno(lines[2]) in [int(EACCES), int(EPERM)]
+        # Real binary inside fs-read outside /nix/store executes when process-spawn is granted (Fix 2)!
+        check lines[3] == "spawn-exec ok exit=0"
         e.finish()
 
       test "resources: max_open_files=256 succeeds; unenforceable max_memory_bytes fails closed [B-C6, Q7]":

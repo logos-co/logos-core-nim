@@ -746,3 +746,46 @@ when defined(posix):
         check frames == @[@[1'u8]]
         check readFrames(fds[0], here, frames) == (roClosed, "the carrier was closed")
         check posix.close(fds[0]) == 0
+
+    test "[Track B; Fix 6] SCM_RIGHTS delivery sets ctrunc=0; truncated/dropped ancillary fd sets ctrunc=1":
+      var pair: array[2, cint]
+      check socketPair(addr pair) == 0
+      defer:
+        discard posix.close(pair[0])
+        discard posix.close(pair[1])
+      var payload: array[2, cint]
+      check socketPair(addr payload) == 0
+      defer:
+        discard posix.close(payload[0])
+        discard posix.close(payload[1])
+      # Normal delivery via readFramesWithFds
+      let msg =
+        toMessage(LcnCarrierConnectRouteReply(id: 99'u64, passed_fd: Opt.some(true)))
+      let frame = frameOf(msg).tryGet
+      var w: CarrierWriter
+      w.initWriter(pair[1])
+      defer:
+        w.deinitWriter()
+      check w.sendFrameWithFd(frame, payload[0]).isOk
+      var reader = newCarrierReader()
+      var frames: seq[seq[byte]]
+      var gotFds: seq[cint]
+      var ctruncCount = 0
+      check readFramesWithFds(pair[0], reader, frames, gotFds, ctruncCount) ==
+        (roFrames, "")
+      check frames.len == 1
+      check gotFds.len == 1
+      check ctruncCount == 0
+      for fd in gotFds:
+        discard posix.close(fd)
+      # Dropped ancillary fd (maxFds == 0) sets ctruncOut = 1 without losing stream bytes
+      check w.sendFrameWithFd(frame, payload[0]).isOk
+      var rawBuf: array[4096, byte]
+      var nfds: cint = 0
+      var ctrunc: cint = 0
+      let n = sockRecvWithFds(
+        pair[0], addr rawBuf[0], csize_t(rawBuf.len), nil, 0'i32, addr nfds, addr ctrunc
+      )
+      check n == clong(frame.len)
+      check nfds == 0
+      check ctrunc == 1

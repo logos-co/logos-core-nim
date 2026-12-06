@@ -333,16 +333,31 @@ proc readFrames*(
 
 when defined(posix):
   proc readFramesWithFds*(
-      fd: cint, r: var FrameReader, frames: var seq[seq[byte]], passedFds: var seq[cint]
+      fd: cint,
+      r: var FrameReader,
+      frames: var seq[seq[byte]],
+      passedFds: var seq[cint],
+      ctruncCount: var int,
   ): (ReadOutcome, string) =
-    ## [Track B; B-C1] One `recvmsg` on a readable carrier: completes frames
-    ## and appends any received `SCM_RIGHTS` fds to `passedFds` in FIFO order.
+    ## [Track B; B-C1; Fix 6] One `recvmsg` on a readable carrier: completes
+    ## frames, appends any received `SCM_RIGHTS` fds to `passedFds` in FIFO
+    ## order, and increments `ctruncCount` when ancillary fds were truncated or
+    ## dropped (e.g. `RLIMIT_NOFILE`).
     var buf: array[65536, byte]
     var fds: array[8, cint]
     var nfds: cint = 0
+    var ctrunc: cint = 0
     let n = sockRecvWithFds(
-      fd, addr buf[0], csize_t(buf.len), addr fds[0], cint(fds.len), addr nfds
+      fd,
+      addr buf[0],
+      csize_t(buf.len),
+      addr fds[0],
+      cint(fds.len),
+      addr nfds,
+      addr ctrunc,
     )
+    if ctrunc != 0:
+      inc ctruncCount
     for i in 0 ..< int(nfds):
       passedFds.add(fds[i])
     if n == 0:

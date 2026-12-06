@@ -625,60 +625,87 @@ proc checkPermissions(
           )
         )
     c.defaultPackagePermissions = Opt.some(xs)
-  if p.get.initial.isNone:
-    return ok()
-  let initial = p.get.initial.get
-  if initial.len == 0:
-    return err(configError("permissions.initial is present but empty"))
-  var seen = initHashSet[(string, string)]()
-  for e in initial:
-    let instance = e.instance.get("")
-    let what =
-      "permissions.initial entry for " &
-      (if instance.len > 0: "instance " & instance
-      else: "module " & e.module)
-    if (e.module, instance) in seen:
-      return err(configError(what & " is listed twice"))
-    seen.incl((e.module, instance))
-    if e.module == LoaderModuleName or instance == LoaderInstanceId:
-      return err(configError(what & " names the reserved Module Loader"))
-    var instPlacement = ""
-    if instance.len > 0:
-      var found = false
-      for m in c.modules:
-        if m.instance == instance:
-          found = true
-          instPlacement = m.record.placement
-          if m.record.module != e.module:
-            return err(configError(what & " names an instance of another module"))
-      if not found:
-        return err(configError(what & " names no instance in modules"))
-    var xs: seq[PermissionSetting]
-    for s in e.permissions:
-      xs.add(PermissionSetting(permission: s.permission, constraints: s.constraints))
-    profile.checkSettings(xs).isOkOr:
-      return err(
-        configError(
-          what & (
-            case error
-            of peUnordered: " is not ascending by permission name"
-            of peUnknown: " names a permission the profile does not define"
-            of peInvalid: " has constraints the permission does not admit"
+  if p.get.initial.isSome:
+    let initial = p.get.initial.get
+    if initial.len == 0:
+      return err(configError("permissions.initial is present but empty"))
+    var seen = initHashSet[(string, string)]()
+    for e in initial:
+      let instance = e.instance.get("")
+      let what =
+        "permissions.initial entry for " &
+        (if instance.len > 0: "instance " & instance
+        else: "module " & e.module)
+      if (e.module, instance) in seen:
+        return err(configError(what & " is listed twice"))
+      seen.incl((e.module, instance))
+      if e.module == LoaderModuleName or instance == LoaderInstanceId:
+        return err(configError(what & " names the reserved Module Loader"))
+      var instPlacement = ""
+      if instance.len > 0:
+        var found = false
+        for m in c.modules:
+          if m.instance == instance:
+            found = true
+            instPlacement = m.record.placement
+            if m.record.module != e.module:
+              return err(configError(what & " names an instance of another module"))
+        if not found:
+          return err(configError(what & " names no instance in modules"))
+      var xs: seq[PermissionSetting]
+      for s in e.permissions:
+        xs.add(PermissionSetting(permission: s.permission, constraints: s.constraints))
+      profile.checkSettings(xs).isOkOr:
+        return err(
+          configError(
+            what & (
+              case error
+              of peUnordered: " is not ascending by permission name"
+              of peUnknown: " names a permission the profile does not define"
+              of peInvalid: " has constraints the permission does not admit"
+            )
           )
         )
+      for s in xs:
+        let okActive =
+          if instance.len > 0:
+            profile.activeInFor(s.permission, instPlacement)
+          else:
+            profile.activeIn(s.permission)
+        if not okActive:
+          return err(
+            configError(what & " names " & s.permission & ", which is not enforced")
+          )
+      c.initialSettings.add(
+        InitialSettings(module: e.module, instance: instance, permissions: xs)
       )
-    for s in xs:
-      let okActive =
-        if instance.len > 0:
-          profile.activeInFor(s.permission, instPlacement)
-        else:
-          profile.activeIn(s.permission)
-      if not okActive:
-        return
-          err(configError(what & " names " & s.permission & ", which is not enforced"))
-    c.initialSettings.add(
-      InitialSettings(module: e.module, instance: instance, permissions: xs)
-    )
+  # [CAP-0084; Track B Fix 4] Verify every configured module instance's
+  # resolved initial settings (instance override, else module-level entry, else
+  # default_package_permissions) are active for its placement.
+  for m in c.modules:
+    var resolved = Opt.none(seq[PermissionSetting])
+    for e in c.initialSettings:
+      if e.module == m.record.module and e.instance == m.instance:
+        resolved = Opt.some(e.permissions)
+        break
+    if resolved.isNone:
+      for e in c.initialSettings:
+        if e.module == m.record.module and e.instance.len == 0:
+          resolved = Opt.some(e.permissions)
+          break
+    if resolved.isNone and m.record.pendingPackage.isSome and
+        c.defaultPackagePermissions.isSome:
+      resolved = Opt.some(c.defaultPackagePermissions.get)
+    if resolved.isSome:
+      for s in resolved.get:
+        if not profile.activeInFor(s.permission, m.record.placement):
+          return err(
+            configError(
+              "permissions for instance " & m.instance & " name " & s.permission &
+                ", which is not enforced for placement " &
+                (if m.record.placement.len > 0: m.record.placement else: "direct")
+            )
+          )
   ok()
 
 func provisioned(c: HostConfig, profile: PermissionProfile, instance: string): bool =

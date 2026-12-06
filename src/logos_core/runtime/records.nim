@@ -132,9 +132,10 @@ func checkRecord*(r: ModuleRecord): Result[void, string] =
     checkModuleName(r.module, system = false).isOkOr:
       return err(error)
     ?checkPackagePin(r.pendingPackage.get)
-    if r.strategy != stHostedDynamic or r.placement != "process":
-      return
-        err("a package-backed record must use hosted_dynamic with placement process")
+    if r.strategy != stHostedDynamic or r.placement notin ["process", "sandbox"]:
+      return err(
+        "a package-backed record must use hosted_dynamic with placement process or sandbox"
+      )
     if r.primaryContract.isSome or r.implements.len > 0 or r.extends.len > 0 or
         r.requires.len > 0 or r.requestedPermissions.len > 0 or r.configuration.isSome:
       return

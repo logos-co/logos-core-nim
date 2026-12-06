@@ -78,10 +78,41 @@ static void sb_appendf(sbpl_buf_t *b, const char *fmt, ...) {
   b->len += (size_t)need;
 }
 
+static void sb_append_quoted(sbpl_buf_t *b, const char *s) {
+  /* Emit an SBPL double-quoted string with \ and " escaped. */
+  sb_appendf(b, "\"");
+  if (s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+      if (*p == '\\' || *p == '"') {
+        sb_appendf(b, "\\%c", (char)*p);
+      } else {
+        sb_appendf(b, "%c", (char)*p);
+      }
+    }
+  }
+  sb_appendf(b, "\"");
+}
+
+static void sb_append_subpath(sbpl_buf_t *b, const char *prefix, const char *path,
+                              const char *suffix) {
+  sb_appendf(b, "%s(subpath ", prefix);
+  sb_append_quoted(b, path);
+  sb_appendf(b, ")%s", suffix);
+}
+
+static void sb_append_subpath_and_literal(sbpl_buf_t *b, const char *prefix,
+                                          const char *path, const char *suffix) {
+  sb_appendf(b, "%s(subpath ", prefix);
+  sb_append_quoted(b, path);
+  sb_appendf(b, ") (literal ");
+  sb_append_quoted(b, path);
+  sb_appendf(b, ")%s", suffix);
+}
+
 static int path_safe_for_sbpl(const char *p) {
   if (!p || p[0] != '/') return 0;
   for (const unsigned char *s = (const unsigned char *)p; *s; s++) {
-    if (*s < 0x20 || *s == 0x7f || *s == '"' || *s == '\\') return 0;
+    if (*s < 0x20 || *s == 0x7f) return 0;
   }
   return 1;
 }
@@ -229,9 +260,8 @@ int lcn_sandbox_darwin_apply(const lcn_sandbox_darwin_cfg_t *cfg,
              "  (literal \"/dev/zero\")\n"
              "  (literal \"/dev/urandom\")\n"
              "  (literal \"/dev/random\"))\n"
-             "(allow file-write* (literal \"/dev/null\"))\n"
-             "(allow file-read* file-map-executable (subpath \"%s\"))\n",
-             art_dir);
+             "(allow file-write* (literal \"/dev/null\"))\n");
+  sb_append_subpath(&sb, "(allow file-read* file-map-executable ", art_dir, ")\n");
 
   /* Allow /nix/store RX when host or artifact uses Nix libraries. */
   if (strncmp(art_dir, "/nix/store/", 11) == 0 ||
@@ -243,37 +273,65 @@ int lcn_sandbox_darwin_apply(const lcn_sandbox_darwin_cfg_t *cfg,
     sb_appendf(&sb, "(allow file-read* file-map-executable (subpath \"/opt/homebrew/lib\"))\n");
   }
 
-  /* Assigned state_dir: RW, NO file-map-executable, NO process-exec. */
-  if (state_real[0]) {
+  /* Process spawn: emitted BEFORE final state_dir / fs-write deny rules because
+     Apple SBPL (version 1) is last-match-wins. dyld opens literal "/" on exec
+     to resolve the shared cache volume UUID. */
+  if (cfg->process_spawn) {
     sb_appendf(&sb,
-               "(allow file-read* file-write* (subpath \"%s\"))\n"
-               "(deny file-map-executable (subpath \"%s\"))\n"
-               "(deny process-exec (subpath \"%s\"))\n",
-               state_real, state_real, state_real);
+               "(allow process-fork)\n"
+               "(allow process-exec)\n"
+               "(allow file-read-data (literal \"/\"))\n");
   }
 
-  /* Explicit fs-read paths (realpath-canonicalized, B-C5). */
+  /* Assigned state_dir: RW (noexec enforced at the end of the profile). */
+  if (state_real[0]) {
+    sb_append_subpath_and_literal(&sb, "(allow file-read* file-write* ", state_real, ")\n");
+  }
+
+  /* Explicit fs-read paths (realpath-canonicalized, B-C5). When process-spawn
+     is granted, allow file-map-executable on fs-read paths so non-Nix binaries
+     under fs-read can execute; trailing W^X denies still protect state_dir and
+     fs-write. */
   for (int i = 0; i < cfg->fs_read_len; i++) {
     char p[PATH_MAX];
     if (resolve_path(cfg->fs_read[i], p, errbuf, errcap) != 0) {
       free(sb.data);
       return -1;
     }
-    sb_appendf(&sb, "(allow file-read* (subpath \"%s\") (literal \"%s\"))\n", p, p);
+    if (cfg->process_spawn) {
+      sb_append_subpath_and_literal(&sb, "(allow file-read* file-map-executable ", p, ")\n");
+    } else {
+      sb_append_subpath_and_literal(&sb, "(allow file-read* ", p, ")\n");
+    }
   }
 
-  /* Explicit fs-write paths (realpath-canonicalized, B-C5; NO exec). */
-  for (int i = 0; i < cfg->fs_write_len; i++) {
-    char p[PATH_MAX];
-    if (resolve_path(cfg->fs_write[i], p, errbuf, errcap) != 0) {
+  /* Resolve and allow explicit fs-write paths (realpath-canonicalized, B-C5). */
+  char **write_reals = NULL;
+  if (cfg->fs_write_len > 0) {
+    write_reals = (char **)calloc((size_t)cfg->fs_write_len, sizeof(char *));
+    if (!write_reals) {
       free(sb.data);
+      set_err(errbuf, errcap, "out of memory resolving fs-write paths");
       return -1;
     }
-    sb_appendf(&sb,
-               "(allow file-read* file-write* (subpath \"%s\") (literal \"%s\"))\n"
-               "(deny file-map-executable (subpath \"%s\"))\n"
-               "(deny process-exec (subpath \"%s\"))\n",
-               p, p, p, p);
+    for (int i = 0; i < cfg->fs_write_len; i++) {
+      char p[PATH_MAX];
+      if (resolve_path(cfg->fs_write[i], p, errbuf, errcap) != 0) {
+        for (int j = 0; j < i; j++) free(write_reals[j]);
+        free(write_reals);
+        free(sb.data);
+        return -1;
+      }
+      write_reals[i] = strdup(p);
+      if (!write_reals[i]) {
+        for (int j = 0; j < i; j++) free(write_reals[j]);
+        free(write_reals);
+        free(sb.data);
+        set_err(errbuf, errcap, "out of memory duplicating fs-write path");
+        return -1;
+      }
+      sb_append_subpath_and_literal(&sb, "(allow file-read* file-write* ", write_reals[i], ")\n");
+    }
   }
 
   /* Network outbound (never permits AF_UNIX; B-C1). */
@@ -328,13 +386,19 @@ int lcn_sandbox_darwin_apply(const lcn_sandbox_darwin_cfg_t *cfg,
     }
   }
 
-  /* Process spawn. */
-  if (cfg->process_spawn) {
-    sb_appendf(&sb, "(allow process-fork)\n(allow process-exec)\n");
-    if (state_real[0]) {
-      sb_appendf(&sb, "(deny process-exec (subpath \"%s\"))\n", state_real);
-    }
+  /* Final W^X denies (last-match-wins in SBPL v1): ALWAYS forbid mapping or
+     executing anything inside state_dir or any fs-write path, even when
+     process-spawn is granted or an fs-read path encloses them. */
+  if (state_real[0]) {
+    sb_append_subpath_and_literal(&sb, "(deny file-map-executable ", state_real, ")\n");
+    sb_append_subpath_and_literal(&sb, "(deny process-exec ", state_real, ")\n");
   }
+  for (int i = 0; i < cfg->fs_write_len; i++) {
+    sb_append_subpath_and_literal(&sb, "(deny file-map-executable ", write_reals[i], ")\n");
+    sb_append_subpath_and_literal(&sb, "(deny process-exec ", write_reals[i], ")\n");
+    free(write_reals[i]);
+  }
+  free(write_reals);
 
   if (sb.oom || !sb.data) {
     free(sb.data);

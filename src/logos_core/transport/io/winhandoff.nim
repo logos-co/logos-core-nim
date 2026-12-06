@@ -32,6 +32,11 @@ type
     handle*: uint64
 
 when defined(windows):
+  import std/locks
+
+  var winAcDaclLock: Lock
+  initLock(winAcDaclLock)
+
   proc createCarrierPair*(protectedDir: string): Result[array[2, cint], string] =
     ## [DECISIONS G108, G331; Q12] Creates a connected AF_UNIX stream pair inside
     ## `protectedDir` and unlinks the temporary socket path immediately.
@@ -82,13 +87,18 @@ when defined(windows):
     discard winAcDelete(cstring(profileName))
 
   proc grantAppContainerPath*(sid, path: string, mode: cint): Result[void, string] =
-    let r = winAcGrantPath(cstring(sid), cstring(path), mode)
+    ## [Track B; Fix 7] Serialized across concurrent spawns/cleanups to avoid
+    ## lost updates in NTFS DACL read-modify-write.
+    var r: cint
+    withLock winAcDaclLock:
+      r = winAcGrantPath(cstring(sid), cstring(path), mode)
     if r < 0:
       return err("AppContainer ACL grant failed for " & path & ": " & errText(r))
     ok()
 
   proc revokeAppContainerPath*(sid, path: string) =
-    discard winAcRevokePath(cstring(sid), cstring(path))
+    withLock winAcDaclLock:
+      discard winAcRevokePath(cstring(sid), cstring(path))
 
   proc spawnSandboxProcessEx*(
       exe, cmdline: string,

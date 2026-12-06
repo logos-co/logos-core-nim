@@ -4601,6 +4601,14 @@ proc putFacts(st: State, x: Inst, refresh = false) =
   var instFacts = InstanceFacts(module: x.record.module)
   if x.packagePin.isSome:
     let pin = x.packagePin.get
+    type P =
+      LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoiceKind
+
+    let placement =
+      case x.record.placement
+      of "sandbox": P.Sandbox
+      of "container": P.Container
+      else: P.Process
     instFacts.selection = Opt.some(
       ExecutionSelection(
         implementation: LogosNSRuntimeControlExecutionSelectionImplementationChoice(
@@ -4608,8 +4616,7 @@ proc putFacts(st: State, x: Inst, refresh = false) =
             LogosNSRuntimeControlExecutionSelectionImplementationChoiceKind.Hosted_dynamic,
           arm_Hosted_dynamic: LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicMap(
             placement: LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoice(
-              kind:
-                LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoiceKind.Process
+              kind: placement
             )
           ),
         ),
@@ -5383,7 +5390,12 @@ proc realizeThroughLoader(st: State, a: Attempt) =
       var excluded = @[st.cfg.workDir, st.cfg.endpointDir]
       if st.cfg.storeDir.isSome:
         excluded.add(st.cfg.storeDir.get)
-      let pol = compileSandboxPolicy(installed, excluded).valueOr:
+      let instStateDir =
+        if x.record.stateAssignment.isSome and st.cfg.stateRoot.isSome:
+          st.cfg.stateRoot.get / x.record.stateAssignment.get
+        else:
+          ""
+      let pol = compileSandboxPolicy(installed, excluded, stateDir = instStateDir).valueOr:
         st.diagnose("the sandbox policy of " & x.id & " cannot be enforced: " & error)
         fail("the OS sandbox policy cannot be enforced")
       h.setSandbox(pol).isOkOr:
@@ -5937,8 +5949,12 @@ proc createInst(
     # provisioning, else revision 1 with none (G281). Never from
     # `requested_permissions` (RUN-0894).
     x.settings = initialSettings(
-      st.initialFor(record.module, id, packageBacked = effectivePin.isSome)
+      st.initialFor(record.module, id, packageBacked = effectivePin.isSome),
+      st.profile,
+      record.placement,
     )
+    if x.settings.application == saFailed:
+      x.failure = Opt.some(Failure(kind: fkPermissionEnforcementFailed))
     let written = block:
       let bytes = prmBytes(x.settings)
       if bytes.isErr:

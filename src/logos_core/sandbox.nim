@@ -371,6 +371,33 @@ proc checkPolicyEnforceable*(
     return err("resources max_file_size_bytes is not enforceable on " & caps.backend)
   if pol.maxCpuSeconds > 0 and not caps.supportsCpuLimit:
     return err("resources max_cpu_seconds is not enforceable on " & caps.backend)
+
+  # [CAP-0084; Fix 5] Fail closed on unenforceable Linux & Windows UDP /
+  # asymmetric-protocol combinations.
+  if caps.backend == "linux-landlock-seccomp":
+    if pol.netListen.udp and not pol.netOutbound.udp:
+      return err(
+        "net-listen UDP without net-outbound UDP is not enforceable on " & caps.backend
+      )
+    if pol.netOutbound.udp and pol.netListen.tcp and not pol.netListen.udp:
+      return err(
+        "net-outbound UDP with TCP-only net-listen is not enforceable on " & caps.backend
+      )
+    if caps.landlockAbi < 4 and (pol.netOutbound.tcp != pol.netListen.tcp) and
+        (pol.netOutbound.udp or pol.netListen.udp):
+      return err(
+        "asymmetric TCP direction combined with UDP requires Linux Landlock ABI >= 4"
+      )
+  elif caps.backend == "windows-appcontainer":
+    let outAny = pol.netOutbound.tcp or pol.netOutbound.udp
+    let inAny = pol.netListen.tcp or pol.netListen.udp
+    if (outAny and (pol.netOutbound.tcp != pol.netOutbound.udp)) or
+        (inAny and (pol.netListen.tcp != pol.netListen.udp)):
+      return
+        err("protocol-specific TCP/UDP filtering is not enforceable on " & caps.backend)
+    if inAny and not outAny:
+      return
+        err("net-listen without net-outbound is not enforceable on " & caps.backend)
   ok()
 
 proc checkSandboxEnforceable*(
@@ -388,10 +415,14 @@ proc compileSandboxPolicy*(
     settings: openArray[PermissionSetting],
     excludedWriteDirs: openArray[string],
     caps = sandboxCapabilities(),
+    stateDir = "",
 ): Result[SandboxPolicy, string] =
   ## [B-C5, B-C6] Parses settings, checks platform enforceability, resolves all
-  ## granted paths via `realpath`, and rejects any `fs-write` grant that aliases
-  ## or encloses Runtime `store_dir`, `work_dir`, or `endpoint_dir`.
+  ## granted paths via `realpath`, rejects any `fs-write` grant that aliases
+  ## or encloses Runtime `store_dir`, `work_dir`, or `endpoint_dir`, and on
+  ## additive-exec platforms (Linux Landlock, Windows NTFS) rejects
+  ## `process-spawn` combined with an `fs-read` path enclosing `state_dir` or
+  ## any `fs-write` path (W^X).
   var pol = ?parseSandboxPolicy(settings)
   ?checkPolicyEnforceable(pol, caps)
 
@@ -423,6 +454,32 @@ proc compileSandboxPolicy*(
       canonWrite.add(c)
   canonWrite.sort()
   pol.fsWrite = canonWrite
+
+  # [CAP-0084; Fix 2] Additive-exec platforms (Linux Landlock, Windows NTFS):
+  # granting RX on fs-read when process-spawn is enabled must fail closed if
+  # any fs-read path equals or encloses state_dir or any fs-write path.
+  if pol.processSpawn and pol.fsRead.len > 0 and
+      caps.backend in ["linux-landlock-seccomp", "windows-appcontainer"]:
+    var canonState = ""
+    if stateDir.len > 0:
+      let sr = realpathCanonical(stateDir)
+      canonState =
+        if sr.isOk:
+          sr.get
+        else:
+          normalizedPath(stateDir)
+    for rp in pol.fsRead:
+      if canonState.len > 0 and pathSubpath(canonState, rp):
+        return err(
+          "process-spawn with fs-read enclosing state_dir violates W^X on " &
+            caps.backend
+        )
+      for wp in pol.fsWrite:
+        if pathSubpath(wp, rp):
+          return err(
+            "process-spawn with fs-read enclosing fs-write violates W^X on " &
+              caps.backend
+          )
 
   ok(pol)
 

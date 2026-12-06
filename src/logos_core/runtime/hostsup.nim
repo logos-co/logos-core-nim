@@ -71,6 +71,7 @@ when defined(posix):
   import std/posix
 elif defined(windows):
   import std/[strutils, sysrand]
+  from ../permissions import pathSubpath
   import ../transport/io/winhandoff
 
 export carrier, hostio, hostlock
@@ -2856,6 +2857,13 @@ when defined(posix) or defined(windows):
     h.stopSender()
     when defined(lcnTestHooks):
       recordEnd(e)
+    when defined(windows):
+      # [Track B; B-C7; Fix 7] `reapStep` has confirmed `jobActiveCount == 0`;
+      # revoke per-instance AppContainer ACEs and delete the ephemeral profile
+      # BEFORE `onEnd` / `h.confirmed = true` so callers observing confirmed end
+      # see cleaned ACLs and no race with a subsequent re-realization.
+      if h.sandboxed:
+        cleanupWinSandbox(h)
     # [R27] The Runtime hears of the end before the Loader's waits return, so
     # the end is handled before any answer the Loader gives because of it.
     if s.onEnd != nil:
@@ -2868,8 +2876,6 @@ when defined(posix) or defined(windows):
     when defined(posix):
       discard posix.shutdown(SocketHandle(h.daemonFd), SHUT_RDWR)
     elif defined(windows):
-      if h.sandboxed:
-        cleanupWinSandbox(h)
       discard shutdownBoth(h.daemonFd)
     try:
       h.lane0.send(@[])
@@ -3069,8 +3075,25 @@ when defined(posix) or defined(windows):
                 if okAcl and statePath.len > 0:
                   okAcl = grant(statePath, 2'i32)
                 if okAcl and msg.fs_read.isSome:
+                  let readMode = if msg.process_spawn: 0'i32 else: 1'i32
                   for rp in msg.fs_read.get:
-                    if not grant(rp, 1'i32):
+                    if msg.process_spawn:
+                      # [Track B; Fix 2] W^X defense-in-depth on additive NTFS ACLs.
+                      if statePath.len > 0 and pathSubpath(statePath, rp):
+                        aclErr =
+                          "process-spawn with fs-read enclosing state_dir violates W^X"
+                        okAcl = false
+                        break
+                      if msg.fs_write.isSome:
+                        for wp in msg.fs_write.get:
+                          if pathSubpath(wp, rp):
+                            aclErr =
+                              "process-spawn with fs-read enclosing fs-write violates W^X"
+                            okAcl = false
+                            break
+                        if not okAcl:
+                          break
+                    if not grant(rp, readMode):
                       okAcl = false
                       break
                 if okAcl and msg.fs_write.isSome:

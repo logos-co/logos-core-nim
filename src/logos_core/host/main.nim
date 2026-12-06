@@ -364,7 +364,7 @@ when defined(lcnWipeAudit):
     f = encode(m).valueOr:
       carrierLost("an init does not encode")
 
-proc route(f: var seq[byte], receivedFds: var seq[cint]) =
+proc route(f: var seq[byte], receivedFds: var seq[cint], ctruncCount: var int) =
   ## Main thread: one frame to whoever handles its kind.
   var m = decodeMessage(f).valueOr:
     # [SPEC INTERFACE l.375] Not the codec's text: its path may hold a value
@@ -398,10 +398,17 @@ proc route(f: var seq[byte], receivedFds: var seq[cint]) =
     var fd: cint = -1
     if r.passed_fd.get(false):
       when defined(posix):
-        if receivedFds.len == 0:
+        if receivedFds.len > 0:
+          fd = receivedFds[0]
+          receivedFds.delete(0)
+        elif ctruncCount > 0:
+          # [Track B; Fix 6] Ancillary SCM_RIGHTS fd was truncated/dropped
+          # (e.g. RLIMIT_NOFILE exhausted): fail only this materialize cleanly
+          # with TRANSPORT_ERROR instead of killing the entire Module Host.
+          dec ctruncCount
+          fd = -1
+        else:
           carrierLost("connect_route_reply missing SCM_RIGHTS fd")
-        fd = receivedFds[0]
-        receivedFds.delete(0)
     answered(r.id, answerOf(r, fd))
   of K.lcn_Carrier_rc_delivery:
     delivered(f)
@@ -430,9 +437,10 @@ proc carrierLoop(
     reader: var FrameReader,
     initialFrames: var seq[seq[byte]],
     receivedFds: var seq[cint],
+    ctruncCount: var int,
 ) {.noreturn.} =
   for f in initialFrames.mitems:
-    route(f, receivedFds)
+    route(f, receivedFds, ctruncCount)
   initialFrames.setLen(0)
   var frames: seq[seq[byte]]
   while true:
@@ -440,7 +448,7 @@ proc carrierLoop(
       var p = TPollfd(fd: hs.fd, events: POLLIN)
       discard posix.poll(addr p, 1, -1)
       var newFds: seq[cint]
-      let (outcome, why) = readFramesWithFds(hs.fd, reader, frames, newFds)
+      let (outcome, why) = readFramesWithFds(hs.fd, reader, frames, newFds, ctruncCount)
       for fd in newFds:
         receivedFds.add(fd)
     elif defined(windows):
@@ -449,7 +457,7 @@ proc carrierLoop(
       discard winPollSockets(0, addr fd, 1, 0, -1, addr ready, nil)
       let (outcome, why) = readFrames(hs.fd, reader, frames)
     for f in frames.mitems:
-      route(f, receivedFds)
+      route(f, receivedFds, ctruncCount)
     frames.setLen(0)
     case outcome
     of roFrames:
@@ -503,6 +511,7 @@ proc applyInitialSandbox(
     reader: var FrameReader,
     remainingFrames: var seq[seq[byte]],
     receivedFds: var seq[cint],
+    ctruncCount: var int,
 ) =
   ## [Track B; B-C2] Runs on the single-threaded main thread immediately after
   ## `initHostShared`, BEFORE `initBinding()`, `initConsumer()`, `lifeThread`,
@@ -515,7 +524,7 @@ proc applyInitialSandbox(
       var p = TPollfd(fd: hs.fd, events: POLLIN)
       discard posix.poll(addr p, 1, -1)
       var newFds: seq[cint]
-      let (outcome, why) = readFramesWithFds(hs.fd, reader, frames, newFds)
+      let (outcome, why) = readFramesWithFds(hs.fd, reader, frames, newFds, ctruncCount)
       for fd in newFds:
         receivedFds.add(fd)
     elif defined(windows):
@@ -689,10 +698,11 @@ proc runHost*() {.noreturn.} =
   var reader = newCarrierReader()
   var initialFrames: seq[seq[byte]]
   var receivedFds: seq[cint]
+  var ctruncCount = 0
   if sandboxFlag:
     # [Track B; B-C2] Single-threaded pre-dlopen OS sandbox lockdown BEFORE
     # starting any threads (`parentWatchThread`, `lifeThread`) or binding/dlopen.
-    applyInitialSandbox(reader, initialFrames, receivedFds)
+    applyInitialSandbox(reader, initialFrames, receivedFds, ctruncCount)
     setConsumerSandboxBrokered(true)
   when defined(windows):
     try:
@@ -707,4 +717,4 @@ proc runHost*() {.noreturn.} =
     createThread(lifeThread, lifecycleMain)
   except Exception:
     carrierLost("the lifecycle thread cannot start")
-  carrierLoop(reader, initialFrames, receivedFds)
+  carrierLoop(reader, initialFrames, receivedFds, ctruncCount)
