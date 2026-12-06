@@ -26,6 +26,7 @@ when defined(posix) or defined(windows):
   when defined(linux):
     import ../src/logos_core/testing/corelimits
   import ../src/logos_core/runtime/engine
+  import ../src/logos_core/sandbox
   import ../src/logos_core/runtime/[hostlock, hostsup, store]
   import logos_sdk_common/abi/types
   import logos_sdk_common/cbor
@@ -634,9 +635,10 @@ when defined(posix) or defined(windows):
       check noHostLeft()
 
     test "[LDR-0067] [LDR-0068] S-6 a placement the Loader did not advertise, or no host program, fails `loader-unsupported-strategy` before any code is loaded":
-      for (host, placement) in [
-        (true, "sandbox"), (true, "container"), (false, "process")
-      ]:
+      var cases = @[(true, "container"), (false, "process"), (false, "sandbox")]
+      if not sandboxSupported():
+        cases.add((true, "sandbox"))
+      for (host, placement) in cases:
         let cfg = hostedConfig(host)
         let dir = cfg.prepare()
         let e = fixtureEngine(cfg)

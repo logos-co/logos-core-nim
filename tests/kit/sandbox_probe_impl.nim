@@ -1,0 +1,237 @@
+## `sandbox_probe_module`: native consumer module for Track B sandbox breakout
+## tests. Reads `<state_dir>/sandbox.cmd` during `_MODULE_init` and appends one
+## result line per command to `<state_dir>/sandbox.out`.
+
+{.push raises: [].}
+
+import std/[os, strutils]
+import logos_sdk_common/abi/types
+import logos_sdk/codegen/kitrt
+
+when defined(posix):
+  {.compile: "sandbox_probe_ops.c".}
+  const OpsHeader = currentSourcePath().parentDir / "sandbox_probe_ops.h"
+
+  proc cReadFile(
+    path: cstring, outErrno, outBytes: ptr cint
+  ): cint {.importc: "lcn_probe_read_file", header: OpsHeader.}
+
+  proc cWriteFile(
+    path, data: cstring, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_write_file", header: OpsHeader.}
+
+  proc cUnixConnect(
+    path: cstring, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_unix_connect", header: OpsHeader.}
+
+  proc cInetSocket(
+    isUdp: cint, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_inet_socket", header: OpsHeader.}
+
+  proc cNetlinkRoute(
+    outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_netlink_route", header: OpsHeader.}
+
+  proc cTcpConnect(
+    ip: cstring, port: uint16, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_tcp_connect", header: OpsHeader.}
+
+  proc cTcpListen(
+    ip: cstring, port: uint16, outPort: ptr uint16, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_tcp_listen", header: OpsHeader.}
+
+  proc cFork(outErrno: ptr cint): cint {.importc: "lcn_probe_fork", header: OpsHeader.}
+
+  proc cSpawnExec(
+    path: cstring, outErrno, outExit: ptr cint
+  ): cint {.importc: "lcn_probe_spawn_exec", header: OpsHeader.}
+
+  proc cPthread(
+    outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_pthread", header: OpsHeader.}
+
+type SandboxProbe = object
+  dirBuf: array[1024, char]
+  dirLen: int
+
+func hex(p: ptr UncheckedArray[uint8], n: csize_t): string =
+  const Digits = "0123456789abcdef"
+  result = newString(int(n) * 2)
+  for i in 0 ..< int(n):
+    let b = p[i]
+    result[i * 2] = Digits[int(b shr 4)]
+    result[i * 2 + 1] = Digits[int(b and 0x0F)]
+
+proc probeName(): cstring {.
+    exportc: "logos_sandbox_probe_module_MODULE_name",
+    dynlib,
+    cdecl,
+    lcnNoNimHeap: "a static string"
+.} =
+  "sandbox_probe_module"
+
+proc probeInit(
+    input: ptr LogosModuleInitInput, outContext: ptr ptr LogosModuleContext
+): LogosResult {.exportc: "logos_sandbox_probe_module_MODULE_init", dynlib, cdecl.} =
+  kitEnter()
+  let p = cast[ptr SandboxProbe](allocShared0(sizeof(SandboxProbe)))
+  var dir = ""
+  if input.stateDir != nil:
+    dir = $input.stateDir
+    p.dirLen = min(dir.len, p.dirBuf.len)
+    for i in 0 ..< p.dirLen:
+      p.dirBuf[i] = dir[i]
+  var lines: seq[string]
+  if dir.len > 0:
+    var cmds: seq[string]
+    try:
+      cmds = readFile(dir / "sandbox.cmd").splitLines
+    except IOError, OSError:
+      discard
+    for raw in cmds:
+      let line = raw.strip
+      if line.len == 0:
+        continue
+      let parts = line.splitWhitespace
+      let cmd = parts[0]
+      when defined(posix):
+        var errn: cint = 0
+        case cmd
+        of "read":
+          var bytes: cint = 0
+          let path =
+            if parts.len > 1:
+              parts[1]
+            else:
+              ""
+          if cReadFile(cstring(path), addr errn, addr bytes) == 0:
+            lines.add("read ok bytes=" & $bytes)
+          else:
+            lines.add("read err errno=" & $errn)
+        of "write":
+          let path =
+            if parts.len > 1:
+              parts[1]
+            else:
+              ""
+          let payload =
+            if parts.len > 2:
+              parts[2]
+            else:
+              "x"
+          if cWriteFile(cstring(path), cstring(payload), addr errn) == 0:
+            lines.add("write ok")
+          else:
+            lines.add("write err errno=" & $errn)
+        of "unix-connect":
+          let path =
+            if parts.len > 1:
+              parts[1]
+            else:
+              ""
+          if cUnixConnect(cstring(path), addr errn) == 0:
+            lines.add("unix-connect ok")
+          else:
+            lines.add("unix-connect err errno=" & $errn)
+        of "inet-tcp":
+          if cInetSocket(0, addr errn) == 0:
+            lines.add("inet-tcp ok")
+          else:
+            lines.add("inet-tcp err errno=" & $errn)
+        of "inet-udp":
+          if cInetSocket(1, addr errn) == 0:
+            lines.add("inet-udp ok")
+          else:
+            lines.add("inet-udp err errno=" & $errn)
+        of "netlink-route":
+          if cNetlinkRoute(addr errn) == 0:
+            lines.add("netlink-route ok")
+          else:
+            lines.add("netlink-route err errno=" & $errn)
+        of "tcp-connect":
+          let ip =
+            if parts.len > 1:
+              parts[1]
+            else:
+              "127.0.0.1"
+          var port: uint16 = 0
+          if parts.len > 2:
+            try:
+              port = uint16(parseUInt(parts[2]))
+            except ValueError:
+              port = 0
+          if cTcpConnect(cstring(ip), port, addr errn) == 0:
+            lines.add("tcp-connect ok")
+          else:
+            lines.add("tcp-connect err errno=" & $errn)
+        of "tcp-listen":
+          let ip =
+            if parts.len > 1:
+              parts[1]
+            else:
+              "127.0.0.1"
+          var port: uint16 = 0
+          if parts.len > 2:
+            try:
+              port = uint16(parseUInt(parts[2]))
+            except ValueError:
+              port = 0
+          var boundPort: uint16 = 0
+          if cTcpListen(cstring(ip), port, addr boundPort, addr errn) == 0:
+            lines.add("tcp-listen ok port=" & $boundPort)
+          else:
+            lines.add("tcp-listen err errno=" & $errn)
+        of "fork":
+          if cFork(addr errn) == 0:
+            lines.add("fork ok")
+          else:
+            lines.add("fork err errno=" & $errn)
+        of "spawn-exec":
+          let path =
+            if parts.len > 1:
+              parts[1]
+            else:
+              ""
+          var ex: cint = -1
+          if cSpawnExec(cstring(path), addr errn, addr ex) == 0:
+            lines.add("spawn-exec ok exit=" & $ex)
+          else:
+            lines.add("spawn-exec err errno=" & $errn)
+        of "pthread":
+          if cPthread(addr errn) == 0:
+            lines.add("pthread ok")
+          else:
+            lines.add("pthread err errno=" & $errn)
+        of "rc-perms":
+          var outBuf: ptr UncheckedArray[uint8]
+          var outLen: csize_t
+          let empty = [0xA0'u8]
+          let r = input.runtimeControl.vtable.call(
+            input.runtimeControl,
+            "get_execution_permissions",
+            cast[ptr UncheckedArray[uint8]](unsafeAddr empty[0]),
+            1,
+            addr outBuf,
+            addr outLen,
+          )
+          if int64(r.code) == 0:
+            lines.add("rc-perms ok " & hex(outBuf, outLen))
+            input.runtimeControl.vtable.releaseResponse(
+              input.runtimeControl, outBuf, outLen
+            )
+          else:
+            lines.add("rc-perms err code=" & $int64(r.code))
+        else:
+          lines.add(cmd & " unknown")
+    try:
+      writeFile(dir / "sandbox.out", lines.join("\n") & "\n")
+    except IOError, OSError:
+      discard
+  outContext[] = cast[ptr LogosModuleContext](p)
+
+proc probeDestroy(
+    module: ptr LogosModuleContext
+) {.exportc: "logos_sandbox_probe_module_MODULE_destroy", dynlib, cdecl.} =
+  kitEnter()
+  if module != nil:
+    deallocShared(cast[ptr SandboxProbe](module))

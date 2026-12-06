@@ -275,6 +275,37 @@ proc samples(): seq[LcnCarrierMessage] =
         tag: Opt.some(3'u64),
       )
     ),
+    toMessage(
+      LcnCarrierSandbox(
+        id: 25,
+        artifact_path: "/staged/mod.so",
+        state_dir: Opt.some("/state/inst"),
+        fs_read: Opt.some(@["/data/read"]),
+        fs_write: Opt.some(@["/data/write"]),
+        net_outbound_tcp: true,
+        net_outbound_udp: false,
+        net_outbound_scope: 2'u8,
+        net_outbound_tcp_ports: Opt.some(@[443'u16]),
+        net_listen_tcp: false,
+        net_listen_udp: false,
+        net_listen_scope: 0'u8,
+        process_spawn: false,
+        max_processes: 0'u16,
+        max_memory_bytes: 0'u64,
+        max_open_files: 256'u32,
+        max_file_size_bytes: 0'u64,
+        max_cpu_seconds: 0'u64,
+      )
+    ),
+    toMessage(LcnCarrierSandboxAck(id: 25)),
+    toMessage(LcnCarrierSandboxAck(id: 26, error: Opt.some("sandbox failed"))),
+    toMessage(LcnCarrierConnectRoute(id: 27, link: 4'u64)),
+    toMessage(LcnCarrierConnectRouteReply(id: 27, passed_fd: Opt.some(true))),
+    toMessage(
+      LcnCarrierConnectRouteReply(
+        id: 28, passed_fd: Opt.some(false), failure: Opt.some(failure())
+      )
+    ),
   ]
 
 proc bodyOf(m: LcnCarrierMessage): seq[byte] =

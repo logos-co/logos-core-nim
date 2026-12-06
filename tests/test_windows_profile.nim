@@ -16,6 +16,7 @@ when defined(windows):
   from ../src/logos_core/durable import ensurePrivateDir
   import ../src/logos_core/loader/logos_module_loader_types
   import ../src/logos_core/runtime/[engine, hostsup]
+  import ../src/logos_core/sandbox
   from ../src/logos_core/runtime/artifact import ArtifactRecord
   from ../src/logos_core/runtime/routing import RoutingRule, rmLocalTransport
   from ../src/logos_core/transport/io/watch import
@@ -337,7 +338,8 @@ when defined(windows):
         check ch.hosted_dynamic.isSome
         if ch.hosted_dynamic.isSome:
           check ch.hosted_dynamic.get.process == Opt.some(true)
-          check ch.hosted_dynamic.get.sandbox.isNone
+          check ch.hosted_dynamic.get.sandbox ==
+            (if sandboxSupported(): Opt.some(true) else: Opt.none(bool))
           check ch.hosted_dynamic.get.container.isNone
 
       let marker = work / "marker"
@@ -351,7 +353,10 @@ when defined(windows):
       defer:
         e.shutdown()
         check e.close(initDuration(seconds = 30))
-      for placement in ["sandbox", "container"]:
+      var unsupPlacements = @["container"]
+      if not sandboxSupported():
+        unsupPlacements.add("sandbox")
+      for placement in unsupPlacements:
         let id = "h-" & placement
         check e.create(hosted(placement), id).isOk
         let s = e.start(id)

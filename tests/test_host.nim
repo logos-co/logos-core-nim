@@ -1347,8 +1347,8 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
                 f[1].entries.anyIt(it[0].text == "placement"):
               f[1] = f[1].withEntry("binding", cbor("probe"))
     check parseValue(cv).rejects("lcn.app_config")
-    # Without its placement, or with a placement other than `process`.
-    for placement in ["sandbox", "container"]:
+    # With a placement not accepted by lcn.app_config (`container`), or without placement.
+    for placement in ["container"]:
       var pv = toCbor(c)
       for e in pv.entries.mitems:
         if e[0].text == "modules":

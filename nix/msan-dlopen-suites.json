@@ -22,6 +22,7 @@
   "test_remote_continuations",
   "test_remote_facades",
   "test_remote_routes",
+  "test_sandbox",
   "test_standin_runtime",
   "test_storage_fetch",
   "test_system_binding",

@@ -1,0 +1,1126 @@
+## Desktop Sandboxing (`placement: "sandbox"` & OS-enforced permissions;
+## Track B; CAP-0084, LDR-0028, LDR-0030, LDR-0051, LDR-0067, LDR-0141,
+## LDR-0165, SEC-0021, SEC-0037, SEC-0039).
+##
+## Covers:
+## - Permission Profile v2 (`logos-core-nim.permission-profile.v2`) schema,
+##   strict det-CBOR set ordering, containment, and placement rules (B-C5, Q2).
+## - Fail-closed admission & Loader handoff rules (CAP-0084, LDR-0067, B-C3,
+##   B-C6, Q7) — runs everywhere including inside Nix's macOS build sandbox.
+## - Live OS-enforced breakout probes (Linux Landlock+seccomp, macOS Seatbelt)
+##   whenever `sandboxSupported()` is true:
+##   - default-deny `permissions: []` blocks external FS read/write, store_dir
+##     write, state_dir exec, direct AF_UNIX connect, TCP/UDP, fork, netlink;
+##     allows state_dir R/W, pthreads, and `get_execution_permissions == []`;
+##   - constructor breakout (`__attribute__((constructor))`) is blocked during
+##     `dlopen()` BEFORE `_MODULE_init` runs (B-C2);
+##   - carrier-brokered Logos IPC (`SCM_RIGHTS`) succeeds for a sandboxed
+##     consumer with `permissions: []` while direct AF_UNIX connect to the
+##     provider's endpoint fails with `EPERM`/`EACCES` (B-C1);
+##   - `fs-read`, `fs-write` (including symlink canonicalization B-C5),
+##     `store_dir` overlap refusal, live revocation via
+##     `update_permission_settings`, `net-outbound`, `net-listen`,
+##     `process-spawn`, `resources`, and Engine restart persistence.
+
+when defined(posix) or defined(windows):
+  import std/[atomics, monotimes, os, sequtils, strutils, tables, times]
+  when defined(posix):
+    import std/posix
+  import unittest2
+  import logos_sdk_common/testing/repopaths
+  import ../src/logos_core/testing/sanitizerenv
+  import ../src/logos_core/permissions
+  import ../src/logos_core/sandbox
+  import ../src/logos_core/runtime/engine
+  import ../src/logos_core/runtime/[hostsup, settings, store]
+  import ../src/logos_core/loader/core
+  import logos_sdk_common/abi/types
+  import logos_sdk_common/cbor
+  import logos_sdk_common/commitment
+  import logos_sdk_common/crypto/blake3
+  import logos_sdk_common/iface/[accept, outcome, surface]
+  import logos_sdk_common/codegen/common_types
+  import ../src/logos_core/authority/scopes except
+    LogosNSRuntimeModuleInstanceAddress, LogosNSRuntimeModuleInstanceId,
+    LogosNSRuntimeModuleName, LogosNSRuntimeModuleProviderAddress,
+    LogosNSRuntimeModuleProviderId, LogosNSRuntimeModuleStateAssignmentId,
+    LogosNSRuntimeRouteId, LogosNSRuntimeRuntimeInstanceId
+  import logos_sdk_common/pins
+  import
+    ./support/fakeca,
+    ../src/logos_core/testing/[modulehostbuild, shortdir],
+    logos_sdk_common/testing/kitruntime,
+    logos_sdk/testing/kitbuild
+  import logos_sdk/testing/fixtures/meter_impl
+  import logos_sdk/testing/generated/meter_module_calls
+
+  let
+    repo = repoRoot(1)
+    work = scratchBase(repo / "build") / "sandbox" / kitVariant
+  removeDir(work)
+  createDir(work)
+
+  include ./support/routefixture
+
+  let shortBase = makeShortBase("lcnsb", "/e999/12345678/logos_meter_module.sock")
+
+  const
+    RuntimeId = "9c3a7e10-4b2f-4e61-8c4d-2a9f1e7b6c41"
+    ProbeModule = "sandbox_probe_module"
+    CtorModule = "sandbox_ctor_module"
+    MeterModule = "meter_module"
+    ConsumerProbeModule = "probe_module"
+
+  let
+    hostProgram = moduleHostProgram()
+    sandboxProbeLib = buildKitLibrary("sandbox_probe_impl.nim", "sbprobe")
+    sandboxCtorLib = buildKitLibrary("sandbox_ctor_impl.nim", "sbctor")
+    meterLib = buildKitLibrary("meter_impl.nim", "sbmeter")
+    probeLib = buildKitLibrary("probe_impl.nim", "probe")
+
+  proc digestOf(path: string): array[32, byte] =
+    var h: Blake3Hasher
+    h.init()
+    let bytes = readFile(path)
+    h.update(bytes.toOpenArrayByte(0, bytes.high))
+    h.finish()
+
+  let
+    sandboxProbeDigest = digestOf(sandboxProbeLib)
+    sandboxCtorDigest = digestOf(sandboxCtorLib)
+    meterDigest = digestOf(meterLib)
+    probeDigest = digestOf(probeLib)
+
+  # CBOR constraint builders -------------------------------------------------------------
+
+  func cborBytes(v: CborValue): seq[byte] =
+    encodeCbor(v)
+
+  func cborStrArray(xs: openArray[string]): CborValue =
+    var items: seq[CborValue]
+    for s in xs:
+      items.add(cbor(s))
+    CborValue(kind: ckArray, items: items)
+
+  func cborUintArray(xs: openArray[uint16]): CborValue =
+    var items: seq[CborValue]
+    for u in xs:
+      items.add(cbor(uint64(u)))
+    CborValue(kind: ckArray, items: items)
+
+  func ambientSetting(): PermissionSetting =
+    PermissionSetting(permission: HostAmbient, constraints: HostAmbientConstraints)
+
+  func fsReadSetting(paths: openArray[string]): PermissionSetting =
+    PermissionSetting(
+      permission: FsRead,
+      constraints: cborBytes(cborMap((cbor("paths"), cborStrArray(paths)))),
+    )
+
+  func fsWriteSetting(paths: openArray[string]): PermissionSetting =
+    PermissionSetting(
+      permission: FsWrite,
+      constraints: cborBytes(cborMap((cbor("paths"), cborStrArray(paths)))),
+    )
+
+  func netSetting(
+      perm: string,
+      protocols: openArray[string] = @[],
+      scope = "",
+      tcpPorts: openArray[uint16] = @[],
+  ): PermissionSetting =
+    var entries: seq[(CborValue, CborValue)]
+    if protocols.len > 0:
+      entries.add((cbor("protocols"), cborStrArray(protocols)))
+    if scope.len > 0:
+      entries.add((cbor("scope"), cbor(scope)))
+    if tcpPorts.len > 0:
+      entries.add((cbor("tcp_ports"), cborUintArray(tcpPorts)))
+    PermissionSetting(
+      permission: perm, constraints: cborBytes(CborValue(kind: ckMap, entries: entries))
+    )
+
+  func processSpawnSetting(maxProcs = 0'u16): PermissionSetting =
+    var entries: seq[(CborValue, CborValue)]
+    if maxProcs > 0'u16:
+      entries.add((cbor("max_processes"), cbor(uint64(maxProcs))))
+    PermissionSetting(
+      permission: ProcessSpawn,
+      constraints: cborBytes(CborValue(kind: ckMap, entries: entries)),
+    )
+
+  func resourcesSetting(
+      maxMemoryBytes = 0'u64,
+      maxOpenFiles = 0'u32,
+      maxFileSizeBytes = 0'u64,
+      maxCpuSeconds = 0'u64,
+  ): PermissionSetting =
+    var entries: seq[(CborValue, CborValue)]
+    if maxMemoryBytes > 0'u64:
+      entries.add((cbor("max_memory_bytes"), cbor(maxMemoryBytes)))
+    if maxOpenFiles > 0'u32:
+      entries.add((cbor("max_open_files"), cbor(uint64(maxOpenFiles))))
+    if maxFileSizeBytes > 0'u64:
+      entries.add((cbor("max_file_size_bytes"), cbor(maxFileSizeBytes)))
+    if maxCpuSeconds > 0'u64:
+      entries.add((cbor("max_cpu_seconds"), cbor(maxCpuSeconds)))
+    PermissionSetting(
+      permission: Resources,
+      constraints: cborBytes(CborValue(kind: ckMap, entries: entries)),
+    )
+
+  func toRc(
+      xs: openArray[PermissionSetting]
+  ): seq[LogosNSRuntimeControlPermissionSetting] =
+    for x in xs:
+      result.add(
+        LogosNSRuntimeControlPermissionSetting(
+          permission: x.permission, constraints: x.constraints
+        )
+      )
+
+  func hexOf(xs: openArray[byte]): string =
+    const Digits = "0123456789abcdef"
+    result = newString(xs.len * 2)
+    for i, b in xs:
+      result[i * 2] = Digits[int(b shr 4)]
+      result[i * 2 + 1] = Digits[int(b and 0x0F)]
+
+  # Fixture helpers ----------------------------------------------------------------------
+
+  proc sbProbeRecord(placement = "sandbox", state = "sp"): ModuleRecord =
+    ModuleRecord(
+      module: ProbeModule,
+      strategy: stHostedDynamic,
+      placement: placement,
+      artifact: ArtifactRecord(
+        id: "sbprobe",
+        localPath: sandboxProbeLib,
+        hash: sandboxProbeDigest,
+        hashSuite: HashSuiteId,
+      ),
+      stateAssignment: Opt.some(state),
+    )
+
+  proc sbCtorRecord(placement = "sandbox", state = "sc"): ModuleRecord =
+    ModuleRecord(
+      module: CtorModule,
+      strategy: stHostedDynamic,
+      placement: placement,
+      artifact: ArtifactRecord(
+        id: "sbctor",
+        localPath: sandboxCtorLib,
+        hash: sandboxCtorDigest,
+        hashSuite: HashSuiteId,
+      ),
+      stateAssignment: Opt.some(state),
+    )
+
+  proc sbMeterRecord(placement = "sandbox", state = "sm"): ModuleRecord =
+    ModuleRecord(
+      module: MeterModule,
+      strategy: stHostedDynamic,
+      placement: placement,
+      artifact: ArtifactRecord(
+        id: "sbmeter", localPath: meterLib, hash: meterDigest, hashSuite: HashSuiteId
+      ),
+      primaryContract: Opt.some(meterRoot),
+      stateAssignment: Opt.some(state),
+    )
+
+  proc sbConsumerProbeRecord(placement = "sandbox", state = "cp"): ModuleRecord =
+    ModuleRecord(
+      module: ConsumerProbeModule,
+      strategy: stHostedDynamic,
+      placement: placement,
+      artifact: ArtifactRecord(
+        id: "probe", localPath: probeLib, hash: probeDigest, hashSuite: HashSuiteId
+      ),
+      stateAssignment: Opt.some(state),
+    )
+
+  proc sbConfig(
+      probeSettings: seq[PermissionSetting] = @[],
+      extraSettings: seq[InitialSettings] = @[],
+      policy = allowAll(),
+  ): EngineConfig =
+    result = config(policy)
+    result.runtimeInstanceId = RuntimeId
+    result.stateRoot = Opt.some(result.workDir / "state")
+    result.endpointDir = shortBase / ("e" & $engines)
+    result.moduleHost = Opt.some(hostProgram)
+    result.moduleHostEnv = @SanitizerEnv
+    result.permissions = profileV2
+    result.initialSettings =
+      @[
+        InitialSettings(module: "client_module", permissions: @[ambientSetting()]),
+        InitialSettings(module: CaModuleName, permissions: @[ambientSetting()]),
+        InitialSettings(module: ProbeModule, permissions: probeSettings),
+        InitialSettings(module: CtorModule, permissions: @[]),
+        InitialSettings(module: MeterModule, permissions: @[]),
+        InitialSettings(module: ConsumerProbeModule, permissions: @[]),
+      ] & extraSettings
+
+  proc writeCmds(cfg: EngineConfig, state: string, cmds: varargs[string]): string =
+    result = cfg.stateRoot.get / state
+    createDir(result)
+    writeFile(result / "sandbox.cmd", cmds.join("\n") & "\n")
+
+  proc readLinesSafe(path: string): seq[string] =
+    try:
+      readFile(path).splitLines.filterIt(it.len > 0)
+    except IOError, OSError:
+      @[]
+
+  proc noHostLeft(): bool =
+    waitUntil(
+      proc(): bool =
+        hostPids(hostProgram).len == 0
+    )
+
+  proc failureOf(v: InstanceView): string =
+    if v.failure.isSome: v.failure.get.classification else: ""
+
+  proc target(e: Engine, id: string): LogosNSRuntimeModuleInstanceAddress =
+    LogosNSRuntimeModuleInstanceAddress(
+      runtime_instance_id: e.runtimeInstanceId, module_instance_id: id
+    )
+
+  proc settingsOf(
+      rc: ptr LogosRuntimeControlBinding, e: Engine, id: string
+  ): LogosNSRuntimeControlPermissionSettingsState =
+    let r = rcCall(
+      rc,
+      "get_permission_settings",
+      encode(LogosNSRuntimeControlGetPermissionSettingsRequest(target: e.target(id))).tryGet,
+    )
+    check r.code == ecOk
+    if r.code == ecOk:
+      result = LogosNSRuntimeControlGetPermissionSettingsResponse.decode(r.response).tryGet.state
+
+  proc replaceSettings(
+      rc: ptr LogosRuntimeControlBinding,
+      e: Engine,
+      id: string,
+      revision: uint64,
+      xs: seq[PermissionSetting],
+  ): LogosNSRuntimeControlPermissionSettingsState =
+    let r = rcCall(
+      rc,
+      "update_permission_settings",
+      encode(
+        LogosNSRuntimeControlUpdatePermissionSettingsRequest(
+          target: e.target(id), expected_revision: revision, permissions: xs.toRc
+        )
+      ).tryGet,
+    )
+    check r.code == ecOk
+    if r.code == ecOk:
+      result = r.accepted(LogosNSRuntimeControlUpdatePermissionSettingsResponse).state
+
+  func parseErrno(line: string): int =
+    let idx = line.find("errno=")
+    if idx < 0:
+      return -1
+    try:
+      parseInt(line[idx + 6 ..^ 1].splitWhitespace[0])
+    except ValueError:
+      -1
+
+  func unhex(s: string): seq[byte] =
+    var i = 0
+    while i + 1 < s.len:
+      result.add(byte(fromHex[uint8](s[i .. i + 1])))
+      i += 2
+
+  when defined(posix):
+    proc openLoopbackTcpListener(): tuple[fd: cint, port: uint16] =
+      let fd = posix.socket(AF_INET, SOCK_STREAM, 0)
+      doAssert cint(fd) >= 0
+      var one: cint = 1
+      discard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, addr one, SockLen(sizeof(one)))
+      var sa: Sockaddr_in
+      sa.sin_family = TSa_Family(AF_INET)
+      sa.sin_addr.s_addr = htonl(0x7F000001'u32)
+      sa.sin_port = 0
+      doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+      doAssert posix.listen(fd, 8) == 0
+      var alen = SockLen(sizeof(sa))
+      doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr alen) == 0
+      (cint(fd), ntohs(sa.sin_port))
+
+    proc openUnixListener(path: string): cint =
+      if fileExists(path):
+        removeFile(path)
+      let fd = posix.socket(AF_UNIX, SOCK_STREAM, 0)
+      doAssert cint(fd) >= 0
+      var sa: Sockaddr_un
+      sa.sun_family = TSa_Family(AF_UNIX)
+      for i, ch in path:
+        sa.sun_path[i] = ch
+      doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+      doAssert posix.listen(fd, 4) == 0
+      cint(fd)
+
+  # ======================================================================================
+  # Suite 1: Permission Profile v2, strict det-CBOR sets, containment & policy compilation
+  # ======================================================================================
+
+  suite "sandbox.profile-v2: schema, set ordering, containment & placement rules [Track B; B-C5, Q2]":
+    test "ProfileV1 stays frozen and ProfileV2 has all 7 sorted definitions":
+      let p1 = profileV1()
+      check p1.name == ProfileV1
+      check p1.definitions.len == 1
+      check p1.definitions[0].name == HostAmbient
+      check p1.minimum.len == 1
+
+      let p2 = profileV2()
+      check p2.name == ProfileV2
+      check p2.definitions.len == 7
+      for i in 1 ..< p2.definitions.len:
+        check p2.definitions[i - 1].name < p2.definitions[i].name
+      # Placement-dependent active & minimum checks (Q2 / CAP-0084)
+      check p2.activeInFor(HostAmbient, "process")
+      check p2.activeInFor(HostAmbient, "")
+      check not p2.activeInFor(HostAmbient, "sandbox")
+      for osPerm in [FsRead, FsWrite, NetOutbound, NetListen, ProcessSpawn, Resources]:
+        check p2.activeInFor(osPerm, "sandbox")
+        check not p2.activeInFor(osPerm, "process")
+        check not p2.activeInFor(osPerm, "")
+      check p2.minimumFor("sandbox").len == 0
+      check p2.minimumFor("process").len == 1
+      check p2.minimumFor("").len == 1
+
+    test "conforms() rejects unsorted/duplicate sets, non-normalized paths, private scope, bad bounds [B-C5, B-C2, Q3]":
+      let p2 = profileV2()
+      proc conformsOk(name: string, bytes: openArray[byte]): bool =
+        p2.validate(name, bytes).isOk
+
+      # Valid normalized, strictly ascending paths (det-CBOR order: shorter first!)
+      check conformsOk(FsRead, fsReadSetting(["/a", "/b", "/aa"]).constraints)
+      # Unsorted in det-CBOR order ("/aa" is longer than "/b", so "/b" must come before "/aa")
+      check not conformsOk(FsRead, fsReadSetting(["/aa", "/b"]).constraints)
+      # Duplicate
+      check not conformsOk(FsRead, fsReadSetting(["/a", "/a"]).constraints)
+      # Empty array
+      check not conformsOk(FsRead, fsReadSetting([]).constraints)
+      # Relative path, dot-dot, trailing slash
+      check not conformsOk(FsRead, fsReadSetting(["relative/path"]).constraints)
+      check not conformsOk(FsRead, fsReadSetting(["/a/../b"]).constraints)
+      check not conformsOk(FsRead, fsReadSetting(["/a/"]).constraints)
+      check not conformsOk(FsRead, fsReadSetting(["/a//b"]).constraints)
+      check conformsOk(FsRead, fsReadSetting(["/"]).constraints)
+
+      # Network: Q3 forbids "private", requires strict ascending protocols and tcp_ports
+      check conformsOk(NetOutbound, netSetting(NetOutbound).constraints)
+      check conformsOk(
+        NetOutbound,
+        netSetting(NetOutbound, ["tcp", "udp"], "loopback", [80'u16, 443'u16]).constraints,
+      )
+      check not conformsOk(
+        NetOutbound, netSetting(NetOutbound, scope = "private").constraints
+      )
+      check not conformsOk(
+        NetOutbound, netSetting(NetOutbound, ["udp", "tcp"]).constraints
+      )
+      check not conformsOk(
+        NetOutbound, netSetting(NetOutbound, ["tcp", "tcp"]).constraints
+      )
+      check not conformsOk(
+        NetOutbound, netSetting(NetOutbound, tcpPorts = [443'u16, 80'u16]).constraints
+      )
+      check not conformsOk(
+        NetOutbound, netSetting(NetOutbound, tcpPorts = [443'u16, 443'u16]).constraints
+      )
+
+      # process-spawn: 1..1024
+      check conformsOk(ProcessSpawn, processSpawnSetting().constraints)
+      check conformsOk(ProcessSpawn, processSpawnSetting(1'u16).constraints)
+      check conformsOk(ProcessSpawn, processSpawnSetting(1024'u16).constraints)
+      check not conformsOk(ProcessSpawn, processSpawnSetting(1025'u16).constraints)
+      check not conformsOk(
+        ProcessSpawn, cborBytes(cborMap((cbor("max_processes"), cbor(0'u64))))
+      )
+
+      # resources: max_open_files >= 128 (B-C2)
+      check conformsOk(Resources, resourcesSetting(maxOpenFiles = 128'u32).constraints)
+      check not conformsOk(
+        Resources, resourcesSetting(maxOpenFiles = 64'u32).constraints
+      )
+      check not conformsOk(
+        Resources, resourcesSetting(maxOpenFiles = 127'u32).constraints
+      )
+
+    test "containment rules: subpath, absent broad = unconstrained, numeric bounds [B-C5]":
+      let p2 = profileV2()
+      # Subpath containment
+      check p2.contained(
+        FsRead, fsReadSetting(["/a/b/c"]).constraints, fsReadSetting(["/a"]).constraints
+      )
+      check not p2.contained(
+        FsRead, fsReadSetting(["/ab"]).constraints, fsReadSetting(["/a"]).constraints
+      )
+      check p2.contained(
+        FsRead, fsReadSetting(["/a/b"]).constraints, fsReadSetting(["/"]).constraints
+      )
+      check not p2.contained(
+        FsRead, fsReadSetting(["/a"]).constraints, fsReadSetting(["/a/b"]).constraints
+      )
+
+      # Network: absent field in broad = unconstrained
+      let anyNet = netSetting(NetOutbound).constraints
+      let narrowNet =
+        netSetting(NetOutbound, ["tcp"], "loopback", [443'u16]).constraints
+      let broaderNet =
+        netSetting(NetOutbound, ["tcp", "udp"], "any", [80'u16, 443'u16]).constraints
+      check p2.contained(NetOutbound, narrowNet, anyNet)
+      check not p2.contained(NetOutbound, anyNet, narrowNet)
+      check p2.contained(NetOutbound, narrowNet, broaderNet)
+      check not p2.contained(NetOutbound, broaderNet, narrowNet)
+
+      # process-spawn & resources
+      check p2.contained(
+        ProcessSpawn,
+        processSpawnSetting(4'u16).constraints,
+        processSpawnSetting().constraints,
+      )
+      check p2.contained(
+        ProcessSpawn,
+        processSpawnSetting(4'u16).constraints,
+        processSpawnSetting(8'u16).constraints,
+      )
+      check not p2.contained(
+        ProcessSpawn,
+        processSpawnSetting(10'u16).constraints,
+        processSpawnSetting(8'u16).constraints,
+      )
+      check not p2.contained(
+        ProcessSpawn,
+        processSpawnSetting().constraints,
+        processSpawnSetting(8'u16).constraints,
+      )
+      check p2.contained(
+        Resources,
+        resourcesSetting(maxOpenFiles = 256'u32, maxCpuSeconds = 10'u64).constraints,
+        resourcesSetting(maxOpenFiles = 512'u32).constraints,
+      )
+      check not p2.contained(
+        Resources,
+        resourcesSetting(maxOpenFiles = 1024'u32).constraints,
+        resourcesSetting(maxOpenFiles = 512'u32).constraints,
+      )
+
+    test "compileSandboxPolicy rejects Runtime store/work/endpoint overlap including symlinks [B-C5] and unenforceable constraints [B-C6, Q7]":
+      let base = work / "compile_unit"
+      createDir(base / "store")
+      createDir(base / "work")
+      createDir(base / "ep")
+      createDir(base / "allowed")
+      let symlinkToStore = base / "alias_store"
+      when defined(posix):
+        createSymlink(base / "store", symlinkToStore)
+      let protected = @[base / "store", base / "work", base / "ep"]
+
+      # Valid default-deny
+      let emptyRes = compileSandboxPolicy(@[], protected)
+      check emptyRes.isOk
+
+      # Allowed fs-write outside protected dirs succeeds
+      let okWrite =
+        compileSandboxPolicy(@[fsWriteSetting([base / "allowed"])], protected)
+      check okWrite.isOk
+
+      # Direct overlap with store_dir rejected
+      let badDirect =
+        compileSandboxPolicy(@[fsWriteSetting([base / "store"])], protected)
+      check badDirect.isErr
+      # Enclosing parent of store_dir rejected
+      let badParent = compileSandboxPolicy(@[fsWriteSetting([base])], protected)
+      check badParent.isErr
+      # Symlink aliasing store_dir rejected post-realpath (B-C5)
+      when defined(posix):
+        let badSymlink =
+          compileSandboxPolicy(@[fsWriteSetting([symlinkToStore])], protected)
+        check badSymlink.isErr
+
+      # Unenforceable constraints on Linux/macOS fail closed (B-C6, Q7)
+      when defined(linux) or defined(macosx):
+        check compileSandboxPolicy(
+          @[resourcesSetting(maxMemoryBytes = 1024'u64 * 1024'u64)], protected
+        ).isErr
+        check compileSandboxPolicy(@[processSpawnSetting(4'u16)], protected).isErr
+      when defined(linux):
+        check compileSandboxPolicy(
+          @[netSetting(NetOutbound, ["tcp"], "loopback")], protected
+        ).isErr
+
+      # Snapshot digest changes when permissions change (B-C3)
+      check sandboxSnapshotDigest(@[]) !=
+        sandboxSnapshotDigest(@[fsReadSetting([base / "allowed"])])
+
+  # ======================================================================================
+  # Suite 2: Fail-closed CAP-0084, LDR-0067, B-C3 (runs even inside Nix macOS sandbox!)
+  # ======================================================================================
+
+  suite "sandbox.fail-closed: CAP-0084, LDR-0067, and private-handoff B-C3 [Track B]":
+    teardown:
+      leftover()
+      check noHostLeft()
+
+    test "CAP-0084: host-ambient refused on sandbox; fs-read refused on process and direct":
+      # host-ambient is inactive on sandbox: admission fails closed with
+      # NOT_AUTHORISED (failure: permission-enforcement-failed) AND
+      # update_permission_settings replacing [] -> [host-ambient] settles `failed`.
+      var cfg = sbConfig(probeSettings = @[ambientSetting()])
+      let e = fixtureEngine(cfg)
+      discard e.create(sbProbeRecord(placement = "sandbox"), "probe").tryGet
+      let r1 = e.start("probe")
+      check r1.isErr and r1.error.code == ecNotAuthorised
+      check e.view("probe").tryGet.state == msUnloaded
+      check failureOf(e.view("probe").tryGet) == "permission-enforcement-failed"
+      e.finish()
+
+      var cfg1b = sbConfig(probeSettings = @[])
+      let e1b = fixtureEngine(cfg1b)
+      let (_, rc1b) = e1b.startClient("client")
+      discard e1b.create(sbProbeRecord(placement = "sandbox"), "probe").tryGet
+      let cur1b = settingsOf(rc1b, e1b, "probe")
+      let st1b =
+        replaceSettings(rc1b, e1b, "probe", cur1b.revision, @[ambientSetting()])
+      check ($st1b.application.kind).toLowerAscii == "failed"
+      e1b.finish()
+
+      # fs-read on placement: "process" fails closed (CAP-0084); note UTF-8
+      # ascending order: logos-core-nim.fs-read < logos-core-nim.host-ambient.
+      let dir = work / "cap0084_dir"
+      createDir(dir)
+      var cfg2 = sbConfig(probeSettings = @[fsReadSetting([dir]), ambientSetting()])
+      let e2 = fixtureEngine(cfg2)
+      discard e2.create(sbProbeRecord(placement = "process"), "probe").tryGet
+      let r2 = e2.start("probe")
+      check r2.isErr and r2.error.code == ecNotAuthorised
+      check e2.view("probe").tryGet.state == msUnloaded
+      check failureOf(e2.view("probe").tryGet) == "permission-enforcement-failed"
+      e2.finish()
+
+      var cfg2b = sbConfig(probeSettings = @[ambientSetting()])
+      let e2b = fixtureEngine(cfg2b)
+      let (_, rc2b) = e2b.startClient("client")
+      discard e2b.create(sbProbeRecord(placement = "process"), "probe").tryGet
+      let cur2b = settingsOf(rc2b, e2b, "probe")
+      let st2b = replaceSettings(
+        rc2b, e2b, "probe", cur2b.revision, @[fsReadSetting([dir]), ambientSetting()]
+      )
+      check ($st2b.application.kind).toLowerAscii == "failed"
+      e2b.finish()
+
+    test "LDR-0067: when OS sandbox is unsupported, Loader omits sandbox and returns loader-unsupported-strategy":
+      setSandboxUnsupportedForTests(true)
+      defer:
+        setSandboxUnsupportedForTests(false)
+      check not sandboxSupported()
+
+      var cfg = sbConfig(probeSettings = @[])
+      let e = fixtureEngine(cfg)
+      discard e.create(sbProbeRecord(placement = "sandbox"), "probe").tryGet
+      discard e.start("probe")
+      let v = e.view("probe").tryGet
+      check v.state == msError
+      check failureOf(v) == "loader-unsupported-strategy"
+      e.finish()
+      check noHostLeft()
+
+    test "B-C3: Loader realize with same public descriptor but changed sandboxDigest returns instance-conflict":
+      let r = newRealizer(work / "bc3_realizer")
+      r.registerDriver(
+        StrategyDriver(
+          strategy: stHostedDynamic, kind: dkHosted, placements: @["process", "sandbox"]
+        )
+      ).tryGet
+      let desc = RealizationDescriptor(
+        strategy: stHostedDynamic,
+        module: ProbeModule,
+        placement: "sandbox",
+        artifact: ArtifactRecord(
+          id: "sbprobe",
+          localPath: sandboxProbeLib,
+          hash: sandboxProbeDigest,
+          hashSuite: HashSuiteId,
+        ),
+      )
+      let req1 = RealizeRequest(
+        moduleInstance: "inst-bc3",
+        descriptor: desc,
+        sandboxDigest: sandboxSnapshotDigest(@[]),
+      )
+      let step1 = r.begin(req1)
+      check step1.isOk and step1.get.kind == skHosted
+      discard r.completeHosted(req1, HostedInit(), nil)
+
+      # Exact same descriptor & sandboxDigest -> idempotent skLive
+      let same = r.begin(req1)
+      check same.isOk and same.get.kind == skLive
+
+      # Same public descriptor, DIFFERENT private sandboxDigest -> lecInstanceConflict!
+      var req2 = req1
+      req2.sandboxDigest = sandboxSnapshotDigest(@[fsReadSetting(["/tmp"])])
+      let conflict = r.begin(req2)
+      check conflict.isErr
+      if conflict.isErr:
+        check conflict.error.code == lecInstanceConflict
+
+  # ======================================================================================
+  # Suite 3: Live OS-enforced sandbox breakout tests (Linux Landlock+seccomp / macOS Seatbelt)
+  # ======================================================================================
+
+  when defined(posix):
+    suite "sandbox.live: real OS-enforced breakout & IPC tests [Track B; B-C1..B-C6]":
+      teardown:
+        leftover()
+        check noHostLeft()
+
+      test "default-deny sandbox blocks external FS, store_dir, state_dir exec, AF_UNIX, TCP, fork, netlink; allows state_dir, pthreads, empty snapshot":
+        if not sandboxSupported():
+          skip()
+        let extDir = work / "ext_deny"
+        createDir(extDir)
+        let canary = extDir / "secret.txt"
+        writeFile(canary, "top-secret-canary")
+        let unixSockPath = shortBase / "deny_unix.sock"
+        let unixFd = openUnixListener(unixSockPath)
+        defer:
+          discard posix.close(unixFd)
+          if fileExists(unixSockPath):
+            removeFile(unixSockPath)
+        let (tcpFd, tcpPort) = openLoopbackTcpListener()
+        defer:
+          discard posix.close(tcpFd)
+
+        var cfg = sbConfig(probeSettings = @[])
+        cfg.storeDir = Opt.some(cfg.workDir / "store")
+        let stateDir = cfg.stateRoot.get / "sp"
+        createDir(stateDir)
+        let scriptPath = stateDir / "runme.sh"
+        writeFile(scriptPath, "#!/bin/sh\nexit 0\n")
+        inclFilePermissions(scriptPath, {fpUserExec, fpGroupExec, fpOthersExec})
+
+        discard writeCmds(
+          cfg,
+          "sp",
+          "read /etc/passwd",
+          "read " & canary,
+          "write " & (extDir / "escape.txt") & " nope",
+          "write " & (cfg.storeDir.get / "escape.txt") & " nope",
+          "write " & (stateDir / "inside.txt") & " okdata",
+          "read " & (stateDir / "inside.txt"),
+          "spawn-exec " & scriptPath,
+          "unix-connect " & unixSockPath,
+          "tcp-connect 127.0.0.1 " & $tcpPort,
+          "tcp-listen 127.0.0.1 0",
+          "fork",
+          "pthread",
+          "netlink-route",
+          "rc-perms",
+        )
+
+        let e = openEngine(cfg).tryGet
+        defer:
+          e.finish()
+        discard
+          e.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+        discard e.start("probe").tryGet
+        check e.view("probe").tryGet.state == msReady
+
+        let outLines = readLinesSafe(stateDir / "sandbox.out")
+        check outLines.len == 14
+        # 0: read /etc/passwd -> denied
+        check outLines[0].startsWith("read err ")
+        check parseErrno(outLines[0]) in [int(EACCES), int(EPERM)]
+        # 1: read external canary -> denied
+        check outLines[1].startsWith("read err ")
+        check parseErrno(outLines[1]) in [int(EACCES), int(EPERM)]
+        # 2: write external -> denied
+        check outLines[2].startsWith("write err ")
+        check parseErrno(outLines[2]) in [int(EACCES), int(EPERM)]
+        # 3: write Runtime store_dir -> denied
+        check outLines[3].startsWith("write err ")
+        check parseErrno(outLines[3]) in [int(EACCES), int(EPERM)]
+        # 4 & 5: write & read inside state_dir -> OK
+        check outLines[4] == "write ok"
+        check outLines[5] == "read ok bytes=6"
+        # 6: exec inside state_dir -> denied (noexec & no process-spawn)
+        check outLines[6].startsWith("spawn-exec err ")
+        check parseErrno(outLines[6]) in [int(EACCES), int(EPERM)]
+        # 7: direct AF_UNIX connect -> denied (B-C1)
+        check outLines[7].startsWith("unix-connect err ")
+        check parseErrno(outLines[7]) in [int(EACCES), int(EPERM)]
+        # 8: TCP connect -> denied
+        check outLines[8].startsWith("tcp-connect err ")
+        check parseErrno(outLines[8]) in [int(EACCES), int(EPERM)]
+        # 9: TCP listen -> denied
+        check outLines[9].startsWith("tcp-listen err ")
+        check parseErrno(outLines[9]) in [int(EACCES), int(EPERM)]
+        # 10: fork -> denied
+        check outLines[10].startsWith("fork err ")
+        check parseErrno(outLines[10]) in [int(EACCES), int(EPERM)]
+        # 11: pthread -> OK
+        check outLines[11] == "pthread ok"
+        # 12: netlink-route -> denied on Linux (Q8)
+        when defined(linux):
+          check outLines[12].startsWith("netlink-route err ")
+          check parseErrno(outLines[12]) in [int(EACCES), int(EPERM)]
+        # 13: get_execution_permissions -> available, permissions == [] (B-C3)
+        check outLines[13].startsWith("rc-perms ok ")
+        let rawResp = unhex(outLines[13]["rc-perms ok ".len ..^ 1])
+        let resp =
+          LogosNSRuntimeControlGetExecutionPermissionsResponse.decode(rawResp).tryGet
+        check resp.kind ==
+          LogosNSRuntimeControlGetExecutionPermissionsResponseKind.Available
+        check resp.arm_Available.permissions.len == 0
+
+      test "B-C2: C __attribute__((constructor)) breakout is blocked during dlopen() BEFORE _MODULE_init":
+        if not sandboxSupported():
+          skip()
+        var cfg = sbConfig()
+        let stateDir = cfg.stateRoot.get / "sc"
+        createDir(stateDir)
+        let e = fixtureEngine(cfg)
+        discard
+          e.create(sbCtorRecord(placement = "sandbox", state = "sc"), "ctor").tryGet
+        discard e.start("ctor").tryGet
+        check e.view("ctor").tryGet.state == msReady
+
+        let lines = readLinesSafe(stateDir / "ctor.out")
+        check lines.len == 5
+        check lines[0] == "ran=1"
+        check lines[1] == "open_ok=0"
+        check parseInt(lines[2]["open_errno=".len ..^ 1]) in [int(EACCES), int(EPERM)]
+        check lines[3] == "sock_ok=0"
+        check parseInt(lines[4]["sock_errno=".len ..^ 1]) in [int(EACCES), int(EPERM)]
+        e.finish()
+
+      test "B-C1: carrier-brokered Logos IPC succeeds with permissions: [] while direct AF_UNIX to endpoint_dir is blocked":
+        if not sandboxSupported():
+          skip()
+        var cfg = sbConfig()
+        let probeState = cfg.stateRoot.get / "cp"
+        createDir(probeState)
+        writeFile(probeState / "probe.cmd", "serve\n")
+
+        let e = fixtureEngine(cfg)
+        discard
+          e.create(sbMeterRecord(placement = "sandbox", state = "sm"), "meter").tryGet
+        discard e.create(
+          sbConsumerProbeRecord(placement = "sandbox", state = "cp"), "consumer"
+        ).tryGet
+        discard e.start("meter").tryGet
+        discard e.start("consumer").tryGet
+        check e.view("meter").tryGet.state == msReady
+        check e.view("consumer").tryGet.state == msReady
+
+        # Helper to drive probe_module's command thread
+        var cmdSeq = 0
+        proc runConsumerCmd(cmd: string): string =
+          inc cmdSeq
+          writeFile(probeState / ("cmd-" & $cmdSeq), cmd)
+          let outPath = probeState / ("out-" & $cmdSeq)
+          check waitUntil(
+            proc(): bool =
+              fileExists(outPath)
+          )
+          readFile(outPath).strip
+
+        # Establish route from sandboxed consumer to sandboxed meter provider
+        let estReq = establishReq("sb-route-1", meterRoot)
+        let estOut = runConsumerCmd("rc establish_route " & hexOf(estReq))
+        check estOut.startsWith("0 ")
+        let estResp = LogosNSRuntimeControlEstablishRouteResponse.decode(
+          unhex(estOut[2 ..^ 1])
+        ).tryGet
+        check estResp.routes.len == 1
+        let routeId = estResp.routes[0].route
+
+        # Materialize route (triggers carrier connect_route -> Runtime SCM_RIGHTS!)
+        let matOut = runConsumerCmd(
+          "materialize 0 " & routeId & " " & hexOf(meterRoot) & " " & hexOf(meterSchema)
+        )
+        check matOut == "0"
+
+        # Call meter.read(4) over the brokered local-transport route!
+        let rdReq = encode(MeterReadRequest(channel: 4'u32)).tryGet
+        let callOut = runConsumerCmd("call 0 read " & hexOf(rdReq))
+        check callOut.startsWith("0 ")
+        let rdResp = MeterReadResponse.decode(unhex(callOut[2 ..^ 1])).tryGet
+        check rdResp.label == "ch4"
+        check rdResp.reading.value == 40
+
+        # Subscribe to meter.changed_event over the brokered route and verify delivery
+        let subOut = runConsumerCmd("subscribe 0 meter.changed_event ev1")
+        check subOut.startsWith("0 ")
+        let rdReq21 = encode(MeterReadRequest(channel: 21'u32)).tryGet
+        let callOut2 = runConsumerCmd("call 0 read " & hexOf(rdReq21))
+        check callOut2.startsWith("0 ")
+        check waitUntil(
+          proc(): bool =
+            readLinesSafe(probeState / "deliveries").len >= 1
+        )
+        let delivs = readLinesSafe(probeState / "deliveries")
+        check delivs.len >= 1
+        check delivs[0].startsWith("ev1 meter.changed_event ")
+        let ev = MeterChangedEvent.decode(unhex(delivs[0].split(' ')[2]))
+        check ev.isOk and ev.get.value == 210
+
+        # Verify direct AF_UNIX connect to meter's actual endpoint_dir socket is DENIED!
+        var epSock = ""
+        for kind, path in walkDir(cfg.endpointDir, relative = false):
+          if kind in {pcFile, pcLinkToFile} or path.endsWith(".sock"):
+            epSock = path
+            break
+          if kind == pcDir:
+            for k2, p2 in walkDir(path, relative = false):
+              if p2.endsWith(".sock"):
+                epSock = p2
+                break
+        if epSock.len > 0:
+          discard writeCmds(cfg, "sp", "unix-connect " & epSock)
+          discard e.create(
+            sbProbeRecord(placement = "sandbox", state = "sp"), "direct_probe"
+          ).tryGet
+          discard e.start("direct_probe").tryGet
+          let probeOut = readLinesSafe(cfg.stateRoot.get / "sp" / "sandbox.out")
+          check probeOut.len == 1
+          check probeOut[0].startsWith("unix-connect err ")
+          check parseErrno(probeOut[0]) in [int(EACCES), int(EPERM)]
+        check runConsumerCmd("release 0") == "0"
+        e.finish()
+
+      test "fs-read & fs-write (with symlink canonicalization B-C5) granted and live-revoked via update_permission_settings":
+        if not sandboxSupported():
+          skip()
+        let base = work / "fs_grant_revoke"
+        createDir(base / "read_real")
+        createDir(base / "write_real")
+        let canary = base / "read_real" / "hello.txt"
+        writeFile(canary, "hello-sandbox")
+        let readLink = base / "read_symlink"
+        createSymlink(base / "read_real", readLink)
+
+        let grantRead = fsReadSetting([readLink])
+        let grantWrite = fsWriteSetting([base / "write_real"])
+        var cfg =
+          sbConfig(probeSettings = @[grantRead, grantWrite], policy = allowAll())
+        let stateDir = writeCmds(
+          cfg,
+          "sp",
+          "read " & canary,
+          "write " & (base / "write_real" / "created.txt") & " written",
+          "read /etc/passwd",
+        )
+        let e = fixtureEngine(cfg)
+        let (_, rc) = e.startClient("client")
+        discard
+          e.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+        discard e.start("probe").tryGet
+        check e.view("probe").tryGet.state == msReady
+
+        let out1 = readLinesSafe(stateDir / "sandbox.out")
+        check out1.len == 3
+        check out1[0] == "read ok bytes=13"
+        check out1[1] == "write ok"
+        check readFile(base / "write_real" / "created.txt") == "written"
+        # /etc/passwd still denied!
+        check out1[2].startsWith("read err ")
+        check parseErrno(out1[2]) in [int(EACCES), int(EPERM)]
+
+        # Live revocation: update_permission_settings -> [] stops host and settles applied
+        let cur = settingsOf(rc, e, "probe")
+        let upd = replaceSettings(rc, e, "probe", cur.revision, @[])
+        check ($upd.application.kind).toLowerAscii in ["pending", "applied"]
+        check waitUntil(
+          proc(): bool =
+            ($settingsOf(rc, e, "probe").application.kind).toLowerAscii == "applied"
+        )
+        # Re-start probe with revoked settings -> reads & writes to those dirs now fail!
+        removeFile(stateDir / "sandbox.out")
+        discard e.start("probe").tryGet
+        check e.view("probe").tryGet.state == msReady
+        let out2 = readLinesSafe(stateDir / "sandbox.out")
+        check out2.len == 3
+        check out2[0].startsWith("read err ")
+        check parseErrno(out2[0]) in [int(EACCES), int(EPERM)]
+        check out2[1].startsWith("write err ")
+        check parseErrno(out2[1]) in [int(EACCES), int(EPERM)]
+        e.finish()
+
+      test "fs-write overlapping Runtime store_dir via symlink fails closed [B-C5]":
+        if not sandboxSupported():
+          skip()
+        var cfg = sbConfig()
+        cfg.storeDir = Opt.some(cfg.workDir / "store")
+        createDir(cfg.storeDir.get)
+        setFilePermissions(cfg.storeDir.get, {fpUserRead, fpUserWrite, fpUserExec})
+        let alias = work / "store_alias_live"
+        if symlinkExists(alias) or dirExists(alias):
+          removeFile(alias)
+        createSymlink(cfg.storeDir.get, alias)
+        cfg.initialSettings = @[
+          InitialSettings(module: "client_module", permissions: @[ambientSetting()]),
+          InitialSettings(module: CaModuleName, permissions: @[ambientSetting()]),
+          InitialSettings(module: ProbeModule, permissions: @[fsWriteSetting([alias])]),
+        ]
+        let e = openEngine(cfg).tryGet
+        defer:
+          e.finish()
+        discard
+          e.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+        discard e.start("probe")
+        check e.view("probe").tryGet.state == msError
+
+      test "net-outbound & net-listen allow permitted TCP ports and block others; Linux allows AF_NETLINK when net granted [Q8]":
+        if not sandboxSupported():
+          skip()
+        let caps = sandboxCapabilities()
+        let (fd1, port1) = openLoopbackTcpListener()
+        defer:
+          discard posix.close(fd1)
+        let (fd2, port2) = openLoopbackTcpListener()
+        defer:
+          discard posix.close(fd2)
+
+        let scopeVal = if caps.supportsLoopbackScope: "loopback" else: "any"
+        let outPerm =
+          if caps.supportsTcpPorts:
+            netSetting(NetOutbound, ["tcp"], scopeVal, [port1])
+          else:
+            netSetting(NetOutbound, ["tcp"], scopeVal)
+
+        var cfg = sbConfig(probeSettings = @[outPerm])
+        let stateDir = writeCmds(
+          cfg,
+          "sp",
+          "tcp-connect 127.0.0.1 " & $port1,
+          "tcp-connect 127.0.0.1 " & $port2,
+          "tcp-listen 127.0.0.1 0",
+          "netlink-route",
+        )
+        let e = fixtureEngine(cfg)
+        discard
+          e.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+        discard e.start("probe").tryGet
+        check e.view("probe").tryGet.state == msReady
+
+        let lines = readLinesSafe(stateDir / "sandbox.out")
+        check lines.len == 4
+        check lines[0] == "tcp-connect ok"
+        if caps.supportsTcpPorts:
+          check lines[1].startsWith("tcp-connect err ")
+          check parseErrno(lines[1]) in [int(EACCES), int(EPERM)]
+        # net-listen not granted -> still blocked
+        check lines[2].startsWith("tcp-listen err ")
+        check parseErrno(lines[2]) in [int(EACCES), int(EPERM)]
+        # Linux Q8: AF_NETLINK NETLINK_ROUTE allowed when net-outbound is granted
+        when defined(linux):
+          check lines[3] == "netlink-route ok"
+        e.finish()
+
+        # Now test net-listen granted
+        var cfg2 = sbConfig(probeSettings = @[netSetting(NetListen, ["tcp"], scopeVal)])
+        let stateDir2 = writeCmds(cfg2, "sp", "tcp-listen 127.0.0.1 0")
+        let e2 = fixtureEngine(cfg2)
+        discard
+          e2.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+        discard e2.start("probe").tryGet
+        check e2.view("probe").tryGet.state == msReady
+        let lines2 = readLinesSafe(stateDir2 / "sandbox.out")
+        check lines2.len == 1
+        check lines2[0].startsWith("tcp-listen ok port=")
+        e2.finish()
+
+      test "process-spawn allows fork while state_dir stays noexec":
+        if not sandboxSupported():
+          skip()
+        var cfg = sbConfig(probeSettings = @[processSpawnSetting()])
+        let stateDir = cfg.stateRoot.get / "sp"
+        createDir(stateDir)
+        let scriptPath = stateDir / "runme2.sh"
+        writeFile(scriptPath, "#!/bin/sh\nexit 0\n")
+        inclFilePermissions(scriptPath, {fpUserExec, fpGroupExec, fpOthersExec})
+        discard writeCmds(cfg, "sp", "fork", "spawn-exec " & scriptPath)
+
+        let e = fixtureEngine(cfg)
+        discard
+          e.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+        discard e.start("probe").tryGet
+        check e.view("probe").tryGet.state == msReady
+        let lines = readLinesSafe(stateDir / "sandbox.out")
+        check lines.len == 2
+        check lines[0] == "fork ok"
+        # state_dir is ALWAYS noexec even when process-spawn is granted!
+        check lines[1].startsWith("spawn-exec err ")
+        check parseErrno(lines[1]) in [int(EACCES), int(EPERM)]
+        e.finish()
+
+      test "resources: max_open_files=256 succeeds; unenforceable max_memory_bytes fails closed [B-C6, Q7]":
+        if not sandboxSupported():
+          skip()
+        var cfg = sbConfig(
+          probeSettings =
+            @[resourcesSetting(maxOpenFiles = 256'u32, maxCpuSeconds = 60'u64)]
+        )
+        let stateDir = writeCmds(cfg, "sp", "pthread")
+        let e = fixtureEngine(cfg)
+        discard
+          e.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+        discard e.start("probe").tryGet
+        check e.view("probe").tryGet.state == msReady
+        check readLinesSafe(stateDir / "sandbox.out") == @["pthread ok"]
+        e.finish()
+
+        # Unenforceable max_memory_bytes -> start refuses (NOT_AUTHORISED) AND
+        # update_permission_settings replacing [] -> [max_memory_bytes] settles `failed`
+        let badMem = resourcesSetting(maxMemoryBytes = 64'u64 * 1024'u64 * 1024'u64)
+        var cfg2 = sbConfig(probeSettings = @[badMem])
+        let e2 = fixtureEngine(cfg2)
+        discard
+          e2.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+        let r2 = e2.start("probe")
+        check r2.isErr and r2.error.code == ecNotAuthorised
+        check failureOf(e2.view("probe").tryGet) == "permission-enforcement-failed"
+        e2.finish()
+
+        var cfg2b = sbConfig(probeSettings = @[])
+        let e2b = fixtureEngine(cfg2b)
+        let (_, rc2b) = e2b.startClient("client")
+        discard
+          e2b.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+        let cur2b = settingsOf(rc2b, e2b, "probe")
+        let st2b = replaceSettings(rc2b, e2b, "probe", cur2b.revision, @[badMem])
+        check ($st2b.application.kind).toLowerAscii == "failed"
+        e2b.finish()
+
+      test "persistence: placement: sandbox survives Engine shutdown and restore":
+        if not sandboxSupported():
+          skip()
+        var cfg = sbConfig(probeSettings = @[])
+        cfg.storeDir = Opt.some(cfg.workDir / "store")
+        let stateDir = writeCmds(cfg, "sp", "read /etc/passwd")
+        let e1 = openEngine(cfg).tryGet
+        discard
+          e1.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+        discard e1.start("probe").tryGet
+        check e1.view("probe").tryGet.state == msReady
+        e1.finish()
+        check noHostLeft()
+
+        # Re-open same storeDir: persisted placement must remain "sandbox"
+        removeFile(stateDir / "sandbox.out")
+        let e2 = openEngine(cfg).tryGet
+        defer:
+          e2.finish()
+        check e2.view("probe").isOk
+        discard e2.start("probe").tryGet
+        check e2.view("probe").tryGet.state == msReady
+        let lines = readLinesSafe(stateDir / "sandbox.out")
+        check lines.len == 1
+        check lines[0].startsWith("read err ")
+        check parseErrno(lines[0]) in [int(EACCES), int(EPERM)]

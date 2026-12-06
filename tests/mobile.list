@@ -85,6 +85,7 @@ ios test_routes_ca_lt skip the platform has no unix-stream profile
 android test_routes_lt skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp); the socket layer did run in an app's own process in lcn-node's spike (G925)
 ios test_routes_lt skip the platform has no unix-stream profile
 android,ios test_runtime_authority run
+android,ios test_sandbox skip starts logos-module-host, which the host's nim builds, for hosted_dynamic sandbox instances a direct-static build refuses (G900)
 android,ios test_slhdsa run
 android,ios test_smoke run
 android,ios test_standin_runtime skip maps module libraries the host's nim builds when it starts, and runs the stand-in in child processes

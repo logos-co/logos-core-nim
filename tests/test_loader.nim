@@ -14,6 +14,7 @@ import unittest2
 import logos_sdk_common/testing/repopaths
 import logos_sdk_common/cbor
 from ../src/logos_core/directstatic import DirectStaticOnly
+import ../src/logos_core/sandbox
 from ../src/logos_core/runtime/callside import nil
 from ../src/logos_core/runtime/config import liveConfigBlobs
 from ../src/logos_core/runtime/plumbing import CallTicket
@@ -279,7 +280,9 @@ suite "ldr.module: capabilities (LOADER §4)":
       check c.hosted_dynamic.isSome
       let p = c.hosted_dynamic.get
       check p.process == Opt.some(true)
-      check p.sandbox.isNone and p.container.isNone
+      check p.sandbox == (if sandboxSupported(): Opt.some(true)
+      else: Opt.none(bool))
+      check p.container.isNone
       check c.force_release.isNone
 
 suite "ldr.module: realize (LOADER §6, §7, §10)":
