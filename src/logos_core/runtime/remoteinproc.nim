@@ -576,48 +576,47 @@ proc startOneListener(
       st.sup.answerReply(reply, ecTransport, message = fdRes.error)
       return
     let listenFd = fdRes.get
+    inc st.nextRunId
+    let runId = st.nextRunId
+    let lst = InProcListener(id: runId, key: key, name: host & ":" & $port)
+    let sup = st.sup
+    lst.client = newSignClient(
+      tlsServer,
+      proc(id: uint64, alg: uint16, input: seq[byte]): bool {.gcsafe, raises: [].} =
+        if sup.closing.load(moAcquire) or lst.stopping:
+          return false
+        sup.signJobs.send(
+          InProcSignJob(procId: runId, role: tlsServer, id: id, alg: alg, input: input)
+        )
+        true,
+    )
+    let emitFn: ListenerEmitFn = proc(m: LcnRchMessage) {.gcsafe, raises: [].} =
+      st.handleListenerEmit(lst, m)
+    let openLegFn: ListenerOpenLegFn = proc(
+        l: LcnRchLeg
+    ): Future[Result[LegTransport, LegFailure]] {.
+        async: (raises: [CancelledError]), gcsafe
+    .} =
+      await sup.openInProcLeg(l)
+    let sayFn: ListenerSayFn = proc(msg: string) {.gcsafe, raises: [].} =
+      sup.note(msg)
+    let coreRes = startAdopted(
+      listenFd, st.serverCtx, st.trust, lst.client.signer, sup.tls, emitFn, openLegFn,
+      sayFn,
+    )
+    if coreRes.isErr:
+      discard fdClose(listenFd)
+      lst.client.close()
+      st.sup.answerReply(reply, ecTransport, message = coreRes.error)
+      return
+    lst.core = coreRes.get
+    st.listeners[key] = lst
+    st.listenerByRun[runId] = lst
+    st.sup.answerReply(reply, ecOk, run = runId)
   else:
     st.sup.answerReply(
       reply, ecTransport, message = "in-process listeners require POSIX"
     )
-    return
-  inc st.nextRunId
-  let runId = st.nextRunId
-  let lst = InProcListener(id: runId, key: key, name: host & ":" & $port)
-  let sup = st.sup
-  lst.client = newSignClient(
-    tlsServer,
-    proc(id: uint64, alg: uint16, input: seq[byte]): bool {.gcsafe, raises: [].} =
-      if sup.closing.load(moAcquire) or lst.stopping:
-        return false
-      sup.signJobs.send(
-        InProcSignJob(procId: runId, role: tlsServer, id: id, alg: alg, input: input)
-      )
-      true,
-  )
-  let emitFn: ListenerEmitFn = proc(m: LcnRchMessage) {.gcsafe, raises: [].} =
-    st.handleListenerEmit(lst, m)
-  let openLegFn: ListenerOpenLegFn = proc(
-      l: LcnRchLeg
-  ): Future[Result[LegTransport, LegFailure]] {.
-      async: (raises: [CancelledError]), gcsafe
-  .} =
-    await sup.openInProcLeg(l)
-  let sayFn: ListenerSayFn = proc(msg: string) {.gcsafe, raises: [].} =
-    sup.note(msg)
-  let coreRes = startAdopted(
-    listenFd, st.serverCtx, st.trust, lst.client.signer, sup.tls, emitFn, openLegFn,
-    sayFn,
-  )
-  if coreRes.isErr:
-    discard fdClose(listenFd)
-    lst.client.close()
-    st.sup.answerReply(reply, ecTransport, message = coreRes.error)
-    return
-  lst.core = coreRes.get
-  st.listeners[key] = lst
-  st.listenerByRun[runId] = lst
-  st.sup.answerReply(reply, ecOk, run = runId)
 
 proc acquireOneTarget(
     st: LoopState,
