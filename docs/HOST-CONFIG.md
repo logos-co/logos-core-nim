@@ -216,7 +216,7 @@ lcn.app_remote_facade_target = {
 ; is ascending by permission name and names only defined permissions the
 ; Runtime enforces; it may be empty.
 lcn.app_permissions = {
-  profile: "logos-core-nim.permission-profile.v1",
+  profile: "logos-core-nim.permission-profile.v1" / "logos-core-nim.permission-profile.v2",
   ? initial: [* lcn.app_initial_settings],
   ; [5-8] Protected fallback initial settings for package-backed instances that
   ; have no instance or module entry in `initial` (R l.2468-2470; Batch D4/D1).
@@ -277,13 +277,16 @@ lcn.app_module = {
 lcn.app_configuration = bstr .size (1..16777216)
 
 ; logos.module_loader.direct_static, direct_dynamic and hosted_dynamic with
-; the process placement (LOADER §3), or package-backed hosted_dynamic selection
-; pinned to an exact installed package identity (RUNTIME l.3483, PM §12; 5-8).
+; the process or sandbox placement (LOADER §3), or package-backed
+; hosted_dynamic selection pinned to an exact installed package identity
+; (RUNTIME l.3483, PM §12; 5-8).
 lcn.app_implementation =
   { strategy: "direct_static", binding: tstr .size (1..128) } /
   { strategy: "direct_dynamic", artifact: lcn.app_artifact } /
   { strategy: "hosted_dynamic", placement: "process", artifact: lcn.app_artifact } /
-  { strategy: "package", placement: "process", package: lcn.app_package_pin }
+  { strategy: "hosted_dynamic", placement: "sandbox", artifact: lcn.app_artifact } /
+  { strategy: "package", placement: "process", package: lcn.app_package_pin } /
+  { strategy: "package", placement: "sandbox", package: lcn.app_package_pin }
 
 ; Exact package pin (PM §5, §12): package name and exact SemVer 2.0.0 version.
 lcn.app_package_pin = {

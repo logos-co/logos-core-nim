@@ -7,14 +7,18 @@ deployment document for the profile this repository ships (CA l.388, l.404; BCP 
 the Runtime applies an instance's permission settings (RUNTIME §9.3 l.2450-2532). DECISIONS I93
 records how it is built; G110, G279, G280 and G283 record the choices.
 
-## The profile
+## The profiles
 
-| | |
-|---|---|
-| Identifier | `logos-core-nim.permission-profile.v1` (G279) |
-| Selected by | the host, in protected configuration: `app-config.v1` `permissions.profile` (`docs/HOST-CONFIG.md`, `permissions`); logosd always selects it (step 4b-6) |
-| Definitions | one: `logos-core-nim.host-ambient` |
-| Minimum | `logos-core-nim.host-ambient`: every realization's settings must hold it (G110) |
+This repository ships two built-in permission profiles, selected by `app-config.v1` `permissions.profile` (`docs/HOST-CONFIG.md`, `permissions`):
+
+| | `logos-core-nim.permission-profile.v1` (frozen, G279) | `logos-core-nim.permission-profile.v2` |
+|---|---|---|
+| Definitions | one: `logos-core-nim.host-ambient` | seven: `fs-read`, `fs-write`, `host-ambient`, `net-listen`, `net-outbound`, `process-spawn`, `resources` (all prefixed `logos-core-nim.`) |
+| Minimum (`direct_*`, `hosted_dynamic(process)`) | `logos-core-nim.host-ambient` | `logos-core-nim.host-ambient` |
+| Minimum (`hosted_dynamic(sandbox)`) | N/A (`v1` defines no sandbox permissions) | `[]` (empty — default-deny OS sandbox) |
+| Placement enforcement | Runtime admission only | Runtime admission (`host-ambient` on `direct_*` / `process`); OS sandbox backend (six `epOperatingSystem` permissions on `sandbox` only — CAP-0084) |
+
+`logos-core-nim.permission-profile.v1` is frozen and unchanged.
 
 With no profile selected, no permission is defined: the Capability Authority answers every
 permission scope `unknown-permission`, and the Runtime keeps the constant form of permission settings
@@ -23,6 +27,48 @@ permission scope `unknown-permission`, and the Runtime keeps the constant form o
 The minimum is not CA l.341's "every required permission scope": under the interim of G217 an
 execution decision covers every permission the instance's saved settings name, and the minimum is
 what the settings themselves must hold before the Runtime asks for that decision.
+
+## OS-enforced sandbox permissions (`logos-core-nim.permission-profile.v2`)
+
+When an instance is realized with `placement: "sandbox"`, the Module Host installs operating-system
+confinement on its single-threaded main thread **before** spawning worker threads or calling
+`dlopen()` (so native library constructors run already confined). The Runtime compiles the
+installed permission snapshot into an OS policy and passes it privately to the Module Host over
+the carrier (`lcn.carrier_sandbox`); public Module Loader descriptors carry no policy or grant data.
+Sandboxed consumer hosts never access `runtime.endpoint_dir` or call `connect(AF_UNIX)`: the
+Runtime brokers authorized local-transport route connections over the carrier (`SCM_RIGHTS` on
+POSIX, `WSADuplicateSocketW` on Windows).
+
+All six OS-enforced definitions have `enforcement = epOperatingSystem`, `containment = true`,
+`unenforceable = ueFailOperation` (fail closed), and `revoked = rvStopExecution`. They are **refused**
+on `direct_*` and `hosted_dynamic(process)` placements (`CAP-0084`), and `logos-core-nim.host-ambient`
+is **refused** on `hosted_dynamic(sandbox)`.
+
+All set arrays (`paths`, `protocols`, `tcp_ports`) must be non-empty, duplicate-free, and strictly
+ascending in Logos deterministic-CBOR order. Every absent optional field in a broader constraint is
+unconstrained for containment.
+
+| Name | Supporting schema | Constraints & Containment |
+|---|---|---|
+| `logos-core-nim.fs-read` | `permissions/fs_read.cddl` | `{ paths: [* tstr] }` — normalized absolute paths (no `..`, no trailing `/`). Canonicalized via `realpath` before OS enforcement. Containment: every narrow path equals or is a subpath of a broad path. |
+| `logos-core-nim.fs-write` | `permissions/fs_write.cddl` | `{ paths: [* tstr] }` — same form & containment as `fs-read`, with no-execute enforcement. Fails closed if any canonicalized path overlaps or encloses Runtime `store_dir`, `work_dir`, or `endpoint_dir`. |
+| `logos-core-nim.net-outbound` | `permissions/net_outbound.cddl` | `{ ? protocols: [* ("tcp" / "udp")], ? scope: "loopback" / "any", ? tcp_ports: [* uint16] }`. Containment: `loopback <= any`, protocol/port subset, absent broad field unconstrained. |
+| `logos-core-nim.net-listen` | `permissions/net_listen.cddl` | Same constraints and containment as `net-outbound`. |
+| `logos-core-nim.process-spawn` | `permissions/process_spawn.cddl` | `{ ? max_processes: uint16 }` (`1..1024`). Containment: `narrow.max_processes <= broad.max_processes` (absent broad = unconstrained). |
+| `logos-core-nim.resources` | `permissions/resources.cddl` | `{ ? max_memory_bytes: uint64, ? max_open_files: uint32 (>= 128), ? max_file_size_bytes: uint64, ? max_cpu_seconds: uint64 }`. Containment: per-field `<=` (absent broad = unconstrained). |
+
+### Platform enforcement matrix & fail-closed boundaries
+
+The Module Loader advertises `placement: "sandbox"` **only** when the startup platform probe succeeds;
+when unavailable (for example, Linux kernels without Landlock, or macOS already running inside an outer
+Seatbelt sandbox such as Nix builds), the Loader omits `sandbox` and `realize` fails closed with
+`unsupported-strategy` (`LDR-0067`) without loading module code.
+
+| Platform | Mechanism | Enforced | Fails closed (unenforceable) |
+|---|---|---|---|
+| **Linux** (x86_64, aarch64) | Landlock LSM (ABI v1–v6+) + `NO_NEW_PRIVS` + seccomp-bpf (with `AUDIT_ARCH_*` check) + `setrlimit` | Default-deny FS + `state_dir` RW/noexec, `fs-read`, `fs-write`, `AF_UNIX` blocked, `net-outbound`/`net-listen` (`scope: "any"`, `tcp_ports` on ABI >= 4, `AF_NETLINK` `NETLINK_ROUTE` only when net granted), `process-spawn` (threads allowed via `CLONE_THREAD`, `clone3` returns `ENOSYS`), `RLIMIT_NOFILE`/`FSIZE`/`CPU`, ABI v6 abstract-socket/signal scoping | `scope: "loopback"`, `tcp_ports` on Landlock ABI < 4, `max_memory_bytes`, `max_processes` |
+| **macOS** | Seatbelt (`sandbox_init`, probed via `sandbox_check`) + `setrlimit` | Default-deny FS + `state_dir` RW/noexec, `fs-read`, `fs-write` (all `realpath`-canonicalized), `AF_UNIX` blocked, `net-outbound`/`net-listen` (`protocols`, `scope: "loopback" / "any"`, `tcp_ports`), `process-spawn`, `RLIMIT_NOFILE`/`FSIZE`/`CPU` | Nested Seatbelt (`sandbox_check != 0` omits `sandbox`), `max_memory_bytes`, `max_processes` |
+| **Windows** | AppContainer (`CreateAppContainerProfile` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`) + extended Job Object + child-process mitigation + scoped DACLs (revoked & profile deleted after Job Object empties) | Default-deny FS + per-instance DACLs (`fs-read` RO, `fs-write`/`state_dir` Modify/noexec), `net-outbound`/`net-listen` (`internetClient` / `internetClientServer` + `privateNetworkClientServer`), `process-spawn` + `max_processes`, `max_memory_bytes`, `max_cpu_seconds` | `scope: "loopback"`, `tcp_ports`, `max_open_files`, `max_file_size_bytes` |
 
 ## `logos-core-nim.host-ambient`
 
@@ -142,10 +188,12 @@ admission (DECISIONS I93, part 4b-4c):
 - **A host nothing ends.** When a release fails and the Loader still holds the realization
   (`cleanup-failed`), or an answer is lost while the Loader stays bound, the host may live on with its
   old access, as a direct realization may. The settings are then `failed`.
-- **Not enforced in 4b.** The host is a separate address space, not a sandbox: it gets the same
-  operating-system access as any process of the Runtime's user, so host-ambient means the same thing
-  there (SECURITY l.207-210). No constraint crosses to the Loader or the host (G280). Sandbox,
-  container and operating-system enforcement are outside Tier 5 (DECISIONS D16).
+- **Process vs sandbox placement.** A `placement: "process"` host is a separate address space, not a
+  sandbox: it gets the same operating-system access as any process of the Runtime's user, so
+  `host-ambient` means the same thing there (SECURITY l.207-210), and OS-enforced permissions are
+  refused on it (`CAP-0084`). A `placement: "sandbox"` host under `permission-profile.v2` enforces
+  the installed `epOperatingSystem` snapshot at the OS kernel boundary before `dlopen()`, claims
+  containment for the six sandbox permissions, and refuses `host-ambient`.
 
 ## A trap
 
