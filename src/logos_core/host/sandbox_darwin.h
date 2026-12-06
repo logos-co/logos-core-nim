@@ -9,9 +9,9 @@
 typedef struct {
   const char *artifact_path;
   const char *state_dir; /* NULL if none */
-  const char *const *fs_read;
+  char *const *fs_read;
   int fs_read_len;
-  const char *const *fs_write;
+  char *const *fs_write;
   int fs_write_len;
   int net_outbound_tcp;
   int net_outbound_udp;
