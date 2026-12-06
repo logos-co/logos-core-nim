@@ -10,45 +10,42 @@ import logos_sdk/codegen/kitrt
 
 when defined(posix):
   {.compile: "sandbox_probe_ops.c".}
-  const OpsHeader = currentSourcePath().parentDir / "sandbox_probe_ops.h"
 
   proc cReadFile(
     path: cstring, outErrno, outBytes: ptr cint
-  ): cint {.importc: "lcn_probe_read_file", header: OpsHeader.}
+  ): cint {.importc: "lcn_probe_read_file", cdecl.}
 
   proc cWriteFile(
     path, data: cstring, outErrno: ptr cint
-  ): cint {.importc: "lcn_probe_write_file", header: OpsHeader.}
+  ): cint {.importc: "lcn_probe_write_file", cdecl.}
 
   proc cUnixConnect(
     path: cstring, outErrno: ptr cint
-  ): cint {.importc: "lcn_probe_unix_connect", header: OpsHeader.}
+  ): cint {.importc: "lcn_probe_unix_connect", cdecl.}
 
   proc cInetSocket(
     isUdp: cint, outErrno: ptr cint
-  ): cint {.importc: "lcn_probe_inet_socket", header: OpsHeader.}
+  ): cint {.importc: "lcn_probe_inet_socket", cdecl.}
 
   proc cNetlinkRoute(
     outErrno: ptr cint
-  ): cint {.importc: "lcn_probe_netlink_route", header: OpsHeader.}
+  ): cint {.importc: "lcn_probe_netlink_route", cdecl.}
 
   proc cTcpConnect(
     ip: cstring, port: uint16, outErrno: ptr cint
-  ): cint {.importc: "lcn_probe_tcp_connect", header: OpsHeader.}
+  ): cint {.importc: "lcn_probe_tcp_connect", cdecl.}
 
   proc cTcpListen(
     ip: cstring, port: uint16, outPort: ptr uint16, outErrno: ptr cint
-  ): cint {.importc: "lcn_probe_tcp_listen", header: OpsHeader.}
+  ): cint {.importc: "lcn_probe_tcp_listen", cdecl.}
 
-  proc cFork(outErrno: ptr cint): cint {.importc: "lcn_probe_fork", header: OpsHeader.}
+  proc cFork(outErrno: ptr cint): cint {.importc: "lcn_probe_fork", cdecl.}
 
   proc cSpawnExec(
     path: cstring, outErrno, outExit: ptr cint
-  ): cint {.importc: "lcn_probe_spawn_exec", header: OpsHeader.}
+  ): cint {.importc: "lcn_probe_spawn_exec", cdecl.}
 
-  proc cPthread(
-    outErrno: ptr cint
-  ): cint {.importc: "lcn_probe_pthread", header: OpsHeader.}
+  proc cPthread(outErrno: ptr cint): cint {.importc: "lcn_probe_pthread", cdecl.}
 
 type SandboxProbe = object
   dirBuf: array[1024, char]

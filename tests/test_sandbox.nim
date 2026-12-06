@@ -521,37 +521,52 @@ when defined(posix) or defined(windows):
         createSymlink(base / "store", symlinkToStore)
       let protected = @[base / "store", base / "work", base / "ep"]
 
+      # Test policy compilation using an explicit supported capability set so
+      # this pure unit test runs identically inside Nix's outer macOS sandbox.
+      let unitCaps = SandboxCapabilities(
+        supported: true,
+        backend: "unit",
+        supportsLoopbackScope: defined(macosx),
+        supportsTcpPorts: true,
+        supportsMemoryLimit: false,
+        supportsMaxProcesses: false,
+        supportsOpenFilesLimit: true,
+        supportsFileSizeLimit: true,
+        supportsCpuLimit: true,
+      )
+
       # Valid default-deny
-      let emptyRes = compileSandboxPolicy(@[], protected)
+      let emptyRes = compileSandboxPolicy(@[], protected, unitCaps)
       check emptyRes.isOk
 
       # Allowed fs-write outside protected dirs succeeds
       let okWrite =
-        compileSandboxPolicy(@[fsWriteSetting([base / "allowed"])], protected)
+        compileSandboxPolicy(@[fsWriteSetting([base / "allowed"])], protected, unitCaps)
       check okWrite.isOk
 
       # Direct overlap with store_dir rejected
       let badDirect =
-        compileSandboxPolicy(@[fsWriteSetting([base / "store"])], protected)
+        compileSandboxPolicy(@[fsWriteSetting([base / "store"])], protected, unitCaps)
       check badDirect.isErr
       # Enclosing parent of store_dir rejected
-      let badParent = compileSandboxPolicy(@[fsWriteSetting([base])], protected)
+      let badParent =
+        compileSandboxPolicy(@[fsWriteSetting([base])], protected, unitCaps)
       check badParent.isErr
       # Symlink aliasing store_dir rejected post-realpath (B-C5)
       when defined(posix):
         let badSymlink =
-          compileSandboxPolicy(@[fsWriteSetting([symlinkToStore])], protected)
+          compileSandboxPolicy(@[fsWriteSetting([symlinkToStore])], protected, unitCaps)
         check badSymlink.isErr
 
       # Unenforceable constraints on Linux/macOS fail closed (B-C6, Q7)
       when defined(linux) or defined(macosx):
         check compileSandboxPolicy(
-          @[resourcesSetting(maxMemoryBytes = 1024'u64 * 1024'u64)], protected
+          @[resourcesSetting(maxMemoryBytes = 1024'u64 * 1024'u64)], protected, unitCaps
         ).isErr
-        check compileSandboxPolicy(@[processSpawnSetting(4'u16)], protected).isErr
+        check compileSandboxPolicy(@[processSpawnSetting(4'u16)], protected, unitCaps).isErr
       when defined(linux):
         check compileSandboxPolicy(
-          @[netSetting(NetOutbound, ["tcp"], "loopback")], protected
+          @[netSetting(NetOutbound, ["tcp"], "loopback")], protected, unitCaps
         ).isErr
 
       # Snapshot digest changes when permissions change (B-C3)
@@ -682,6 +697,7 @@ when defined(posix) or defined(windows):
       test "default-deny sandbox blocks external FS, store_dir, state_dir exec, AF_UNIX, TCP, fork, netlink; allows state_dir, pthreads, empty snapshot":
         if not sandboxSupported():
           skip()
+          return
         let extDir = work / "ext_deny"
         createDir(extDir)
         let canary = extDir / "secret.txt"
@@ -781,6 +797,7 @@ when defined(posix) or defined(windows):
       test "B-C2: C __attribute__((constructor)) breakout is blocked during dlopen() BEFORE _MODULE_init":
         if not sandboxSupported():
           skip()
+          return
         var cfg = sbConfig()
         let stateDir = cfg.stateRoot.get / "sc"
         createDir(stateDir)
@@ -802,6 +819,7 @@ when defined(posix) or defined(windows):
       test "B-C1: carrier-brokered Logos IPC succeeds with permissions: [] while direct AF_UNIX to endpoint_dir is blocked":
         if not sandboxSupported():
           skip()
+          return
         var cfg = sbConfig()
         let probeState = cfg.stateRoot.get / "cp"
         createDir(probeState)
@@ -897,6 +915,7 @@ when defined(posix) or defined(windows):
       test "fs-read & fs-write (with symlink canonicalization B-C5) granted and live-revoked via update_permission_settings":
         if not sandboxSupported():
           skip()
+          return
         let base = work / "fs_grant_revoke"
         createDir(base / "read_real")
         createDir(base / "write_real")
@@ -955,6 +974,7 @@ when defined(posix) or defined(windows):
       test "fs-write overlapping Runtime store_dir via symlink fails closed [B-C5]":
         if not sandboxSupported():
           skip()
+          return
         var cfg = sbConfig()
         cfg.storeDir = Opt.some(cfg.workDir / "store")
         createDir(cfg.storeDir.get)
@@ -979,6 +999,7 @@ when defined(posix) or defined(windows):
       test "net-outbound & net-listen allow permitted TCP ports and block others; Linux allows AF_NETLINK when net granted [Q8]":
         if not sandboxSupported():
           skip()
+          return
         let caps = sandboxCapabilities()
         let (fd1, port1) = openLoopbackTcpListener()
         defer:
@@ -1039,6 +1060,7 @@ when defined(posix) or defined(windows):
       test "process-spawn allows fork while state_dir stays noexec":
         if not sandboxSupported():
           skip()
+          return
         var cfg = sbConfig(probeSettings = @[processSpawnSetting()])
         let stateDir = cfg.stateRoot.get / "sp"
         createDir(stateDir)
@@ -1063,6 +1085,7 @@ when defined(posix) or defined(windows):
       test "resources: max_open_files=256 succeeds; unenforceable max_memory_bytes fails closed [B-C6, Q7]":
         if not sandboxSupported():
           skip()
+          return
         var cfg = sbConfig(
           probeSettings =
             @[resourcesSetting(maxOpenFiles = 256'u32, maxCpuSeconds = 60'u64)]
@@ -1101,6 +1124,7 @@ when defined(posix) or defined(windows):
       test "persistence: placement: sandbox survives Engine shutdown and restore":
         if not sandboxSupported():
           skip()
+          return
         var cfg = sbConfig(probeSettings = @[])
         cfg.storeDir = Opt.some(cfg.workDir / "store")
         let stateDir = writeCmds(cfg, "sp", "read /etc/passwd")

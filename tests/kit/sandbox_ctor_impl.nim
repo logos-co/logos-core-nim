@@ -10,11 +10,10 @@ import logos_sdk/codegen/kitrt
 
 when defined(posix):
   {.compile: "sandbox_ctor_ops.c".}
-  const CtorHeader = currentSourcePath().parentDir / "sandbox_ctor_ops.h"
 
   proc cCtorResults(
     outRan, outOpenOk, outOpenErrno, outSockOk, outSockErrno: ptr cint
-  ) {.importc: "lcn_sandbox_ctor_results", header: CtorHeader.}
+  ) {.importc: "lcn_sandbox_ctor_results", cdecl.}
 
 type CtorProbe = object
   dummy: int
