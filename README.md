@@ -58,4 +58,5 @@ nimble --useSystemNim regen
 - [docs/AUTHORITY-POLICY.md](docs/AUTHORITY-POLICY.md) — Capability Authority policy format.
 - [docs/PERMISSIONS.md](docs/PERMISSIONS.md) — permission profile.
 - [docs/REMOTE.md](docs/REMOTE.md) — remote Runtime transport (`tls-tcp`).
+- [docs/MOBILE.md](docs/MOBILE.md) — mobile embedding guide (Android and iOS), host rules, floors, limits, and module matrix.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — architectural and design decisions.

@@ -17353,6 +17353,329 @@ their history.
 - **Status:** logos-sdk-rust master `e7ff6d6` (merged and pushed 2026-12-04, a fast-forward of `c21aac0`), CI
   green.
 
+### G921 — The M2.2 spike's interim orchestration (`spike_module`) and C1 decision
+- **Kind:** IMPL · **Specs:** RUNTIME l.174-185, l.3648, l.3838, l.3972. **Plan:** mobile M2.2 (superseded for
+  mobile apps by C1, G954–G956).
+- **Decision:**
+  - Startup completes when the initial orchestration instance is `ready`. Because the Host Embedding API exposes no
+    call surface (`RUNTIME` l.3971-3972), M2.2 initially used a plain `lcn-gen kit` module (`spike_module`) with one
+    extra export (`lcn_spike_run`) as its interim orchestration instance.
+  - Decided on 2026-12-05 (C1, G954–G956): core's phone library provides its built-in reference orchestrator
+    (`builtin_orchestrator: true`) directly to non-Nim hosts, removing `start_module` from `spike_module` (C1 stage 2,
+    `logos-node-nim` `a1c51fb4`) and `demo_module` (M2.7, G944).
+
+### G922 — The M2.2 desktop spike (`spike-desktop`) and storage's unreachable BoringSSL (C2)
+- **Kind:** IMPL · **Specs:** RUNTIME §9.3, §13. **Plan:** mobile M2.2 (a).
+- **Decision:**
+  - One program (`spike_host.c`) links `liblogos_runtime`, `spike_module`, and the four desktop module libraries
+    (`storage_module`, `delivery_module`, `rln_module`, `openmetrics_module`) as built, registering each
+    `direct_static` via `lcn-common static-table` (G905) with zero `dlopen`/`dlsym`, and runs §5 steps 1–5 and 8
+    against a second `logosd` peer over QUIC (no RLN).
+  - **§5 step 8 TLS clause (C2):** `storage_module` at `a3ffa137` builds a TCP+Noise switch only
+    (`withTcpTransport`, `addrutils.nim` l.79); its BoringSSL/lsquic symbols enter via `nim-libp2p`'s `builders.nim`
+    import and are unreachable without patching upstream storage. Thus delivery's QUIC handshake is the sole reachable
+    BoringSSL TLS path today; storage's step 8 test is a concurrent network fetch of a 32 MiB object from a second
+    storage node (bootstrapped via SPR so DHT manifest lookup resolves) overlapping delivery's QUIC exchange.
+    Whenever storage's pin moves, re-check for `withQuicTransport` so the TLS clause returns for storage.
+  - **Verified:** `SPIKE_DESKTOP_OK` on both `x86_64-linux` and `aarch64-darwin` (`logos-node-nim` `a1c51fb4`).
+
+### G923 — Process-sharing isolation (G106), BoringSSL weak hooks (C3), and load-time `srand()`
+- **Kind:** IMPL · **Specs:** G106, G340. **Plan:** mobile M2.2.
+- **Decision:**
+  - Isolation is verified identically on desktop and phones (`llvm-nm`/`llvm-readelf` on ELF, `nm`/`otool` on
+    Mach-O): every library's exports equal its linker list, zero undefined symbols clash with another library's
+    exports, only platform NEEDED libraries are linked, and signal dispositions 1–31 remain equal before `create`,
+    after `start`, while running, and after `destroy` (G340).
+  - **BoringSSL weak allocator hooks on ELF (C3):** On ELF (`__ELF__ && __GNUC__`), BoringSSL's `crypto/mem.cc` leaves
+    `OPENSSL_memory_{alloc,free,get_size}` weak undefined in the dynamic table. Linking a tiny `hidden.c` object
+    declaring the three symbols `weak` and `visibility("hidden")` beside each module's version script removes all
+    three from `.dynsym` cleanly under both `ld.bfd` and NDK `lld` without touching any other weak symbol (unlike
+    `--defsym`, which crashes under `ld.bfd`, or `-z nodynamic-undefined-weak`). Mach-O does not declare these hooks.
+    Adopted in `storage_module` (G934) and `delivery_module` (G939).
+  - **Load-time `srand()`:** Both `storage_module` and `delivery_module` link `lsquic`, whose `lsquic_global_init`
+    calls `srand()` with a BoringSSL seed during `NimMainInit` at load. Documented in `docs/MOBILE.md` and both
+    module READMEs; no audit rule is added (upstream remedy).
+
+### G924 — The M2.2 phone spike (`spike-android`, `build-ios-spike`), primary contracts, and host rules
+- **Kind:** IMPL · **Specs:** RUNTIME l.1368, G340. **Plan:** mobile M2.2 (b).
+- **Decision:**
+  - Verified `liblogos_runtime` + `meter_module` (Rust) + `greeter_module` (C++) + `spike_module` (`direct_static`)
+    on both Android API 35 `x86_64` emulator (`adb shell`, `run-as`, and `untrusted_app` process) and iOS 27.2
+    Simulator (`simctl spawn`), under both `allow-all` and real `capability-authority` policy (`logos-node-nim`
+    `a1c51fb4`: `SPIKE_ANDROID_OK`, `SPIKE_IOS_OK`).
+  - **Primary contracts in `app-config.v1`:** Route candidate discovery requires each provider instance entry to carry
+    its `primary_contract` (and `implements`) `logos.schema_commitment` computed from the shipped CDDL documents.
+  - **Measured host defaults -> mandatory host rules:**
+    - On Android, `SIGPIPE` defaults to terminate in app threads (`RLIMIT_NOFILE` 32768/32768); both Android and iOS
+      hosts must install `SIG_IGN` for `SIGPIPE` before `logos_runtime_create` (documented in `docs/MOBILE.md`,
+      enforced in G945).
+    - On iOS Simulator, soft `RLIMIT_NOFILE` starts at 256 (hard unlimited); iOS hosts must raise soft `RLIMIT_NOFILE`
+      before `logos_runtime_create` (G945).
+
+### G925 — Local unix-stream transport on Android (`logos.local.unix-stream`)
+- **Kind:** IMPL · **Specs:** TRANSPORT §8.2 (l.1100-1106), G904. **Plan:** mobile M2.2, verified in M2.7.
+- **Decision:**
+  - Android keeps the `logos.local.unix-stream` profile: while `adb shell` (`u:r:shell:s0`) cannot bind unix sockets
+    in `/data/local/tmp` (so core's seven unix-stream suites skip under `adb shell` in `tests/mobile.list`), inside
+    `untrusted_app` and `runas_app` all four moves (create `0700` dir, `SO_ACCEPTCONN`, connect, `SO_PEERCRED`) pass.
+  - **Endpoint base rule:** The Android framework creates an app's `files` directory with mode `0771`, which core's
+    `checkBase` properly refuses (`logos_runtime_start` code 3). Apps using local transport on Android must use a
+    `0700` app-owned subdirectory under `files` — such as the Runtime's default `<work_dir>/endpoints`, which the
+    Runtime creates with mode `0700` (and sockets `0600`). Exercised end-to-end in both M2.2 (`spike_module ->
+    meter_module`) and M2.7 (`demo_module -> openmetrics_module`, G946, G948).
+
+### G926 — `mkLogosRustModule`: mobile profile, `panic="unwind"` check, vendoring, phone tests, and iOS `-dead_strip_dylibs`
+- **Kind:** IMPL · **Specs:** G784, G910, G916–G919. **Plan:** mobile M2.3.
+- **Decision:**
+  - `logos-sdk-rust` (`d2d9560`, desktop checks byte-identical to `3e10bba`, CI green) extends `mkLogosRustModule` with
+    `profile ? "release"`, `cargoLock` vendoring, `CC_<target>`/`AR_<target>` cross-C toolchains, `tests ? false`
+    phone test builds, and crate-only link arguments (`cargo rustc --lib -- ...`) so `cdylib` dependencies (zerokit's
+    `rln`) do not inherit the module's export list.
+  - Every phone library runs `panic_check` (`rustc --print=cfg`) and fails unless `panic="unwind"` is active (planted
+    controls with `profile = "release"` fail on both Android and iOS without writing any library).
+  - On iOS (`nix/build-ios-module.sh`), `-Wl,-dead_strip_dylibs` drops unused `LC_LOAD_DYLIB` entries such as
+    `/usr/lib/libiconv.2.dylib` emitted unconditionally by `libc` 0.2 on Apple targets while keeping `mobile-audit`'s
+    `IOS_NEEDED` allowlist strict.
+
+### G927 — `rln_module` on phones: four targets, audits, and sizes
+- **Kind:** IMPL · **Specs:** D5, G103 (b), G784, G910. **Plan:** mobile M2.3.
+- **Decision:**
+  - `logos-rln-modules` (`b6776af`, `logos-rln-module/` only; `lez_rln_module` is out of M2): `build.rs` links Android
+    like Linux (no glibc floor) and iOS like macOS (link line only; macOS Keychain stays behind
+    `cfg(target_os = "macos")`). `Cargo.toml` adds `[profile.mobile]` (`inherits = "release"`, `panic = "unwind"`);
+    desktop builds keep `[profile.release]` (`panic = "abort"`, G784, G786).
+  - **Not supported on mobile (D5, G103 (b)):** built and loaded in M2's demo only; no reachable registry on phones.
+  - All four targets record `panic="unwind"`, export the exact 21 symbols of `rln_module` (0 `ffi_*`), and pass
+    `mobile-audit`: Android `x86_64` (5.83 MiB, 65 undef, `libdl/libm/libc`), Android `arm64` (5.73 MiB, 65 undef),
+    iOS device (5.17 MiB, 86 undef, `libSystem.B.dylib`), iOS simulator (5.18 MiB, 86 undef).
+
+### G928 — `rln_module` unwind containment on phones
+- **Kind:** IMPL · **Specs:** G784, plan §4 M2.3 [F4]. **Plan:** mobile M2.3.
+- **Decision:**
+  - All three conditions of [F4] are met (`logos-rln-modules` `b6776af`):
+    1. Under `#[cfg(panic = "unwind")]` only, the three existing `catch_unwind` sites (`poller.rs`, `roots.rs`,
+       `lib.rs` warm-up) and a new catch around `body()` in `worker.rs::spawn_into` (preserving worker-count decrement
+       and `done` flag) call `fail_instance`; `lib.rs::lock` is unchanged. Verified by
+       `a_worker_panic_fails_the_instance` on both Android and iOS.
+    2. `quiet_panics` (`HookScope::WholeLibrary`) is installed during `RlnAdapter::init`, verified by
+       `a_panic_prints_no_message` on both phones.
+    3. `logos-rln-module/logos_module/README.md` documents non-support on mobile, single-instance process lifetime,
+       no restart policy, and panics that still abort (double-panic, unguarded `extern "C"`, OOM).
+
+### G929 — `rln_module` crate tests on the Android emulator and iOS simulator
+- **Kind:** IMPL · **Specs:** G124 (a), G904. **Plan:** mobile M2.3.
+- **Decision:**
+  - All four Cargo test targets (`logos_rln_module`, `one_dispatch_per_call`, `destroy_while_waiting_for_funds`,
+    `destroy_with_a_read_out`) are listed `run` in `logos_module/nix/mobile.list` and verified by
+    `rust_mobile_tests.py`: **225 / 225 passed** (0 failed, 0 ignored) on both Android API 35 `x86_64` emulator and
+    iOS 27.2 Simulator (`aarch64-linux-android` and `aarch64-apple-ios` test binaries built and statically checked).
+
+### G930 — RLN Groth16 proof timing and peak memory on phones
+- **Kind:** IMPL · **Specs:** plan §4 M2.3. **Plan:** mobile M2.3.
+- **Decision:**
+  - Measured inside `tests/one_dispatch_per_call.rs` (whole `rln_module` against a scripted `lez_rln_module`, `mobile`
+    profile) sampling RSS every 1 ms:
+    - Android API 35 `x86_64` emulator: `generate_proof 0` **398.0 ms** (6.3 -> 12.8 MiB, +6.5 MiB), `generate_proof 1`
+      **349.0 ms** (11.7 -> 13.0 MiB, +1.3 MiB), process HWM **69.8 MiB** (Argon2id keystore unlock).
+    - iOS 27.2 `arm64` Simulator: `generate_proof 0` **264.6 ms** (10.4 -> 17.2 MiB, +6.9 MiB), `generate_proof 1`
+      **283.4 ms** (17.2 -> 17.3 MiB, +0.1 MiB), process HWM **73.1 MiB**.
+
+### G931 — `mkLogosCppModule` takes a phone target
+- **Kind:** IMPL · **Specs:** G106 (a), G900, G910–G915. **Plan:** mobile M2.4.
+- **Decision:**
+  - `logos-sdk-cpp` (`25e33c3`, desktop derivations byte-identical to `20e32b3`, CI green) adds `target ? null` to
+    `mkLogosCppModule` using the Rust SDK's target names (`x86_64-linux-android`, `aarch64-linux-android`,
+    `aarch64-apple-ios`, `aarch64-apple-ios-sim`), with `preConfigure` hooks (`LOGOS_CC`, `LOGOS_AR`,
+    `LOGOS_TARGET_CFLAGS`, `LOGOS_DEPS_PREFIX`, `cmakeFlagsArray`) for cross-building module native dependencies.
+  - iOS builds emit signed ad-hoc `.framework` bundles (`@rpath/<libName>.framework/<libName>`, `MinimumOSVersion`
+    15.0) verified with `codesign --verify --strict` and `mobile-audit`. Planted `fork()` controls fail cleanly on
+    both Android and iOS without emitting a library.
+
+### G932 — `openmetrics_module` on phones
+- **Kind:** IMPL · **Specs:** D5, G103 (b), G910, G931. **Plan:** mobile M2.4.
+- **Decision:**
+  - `openmetrics-module` (`17ac4ff`) builds `openmetrics-module-android-{x86_64,arm64}` and
+    `build-ios-openmetrics-module` via G931, cross-building static `libmicrohttpd` 1.0.2 (`--disable-https`, HTTP only)
+    from nixpkgs' source in `preConfigure` without patches.
+  - **Not supported on mobile (D5, G103 (b)):** built and loaded in M2's demo only.
+  - All four targets export the exact 10 module symbols (libmicrohttpd hidden) and pass `mobile-audit`: Android
+    `x86_64` (1.01 MiB stripped, 130 undef), Android `arm64` (0.98 MiB stripped, 132 undef), iOS device (885 KiB, 179
+    undef), iOS simulator (863 KiB, 179 undef).
+
+### G933 — `openmetrics_module` phone contract test (`openmetrics_mobile_host`)
+- **Kind:** IMPL · **Specs:** G905, G124 (a). **Plan:** mobile M2.4 (Option A).
+- **Decision:**
+  - `logos_module/tests/openmetrics_mobile_host.cpp` links `liblogos_runtime` / `LogosRuntime.framework`,
+    `openmetrics_module`, and two audited C++ mock `lcn.metrics_source` providers (`direct_static` via `lcn-common
+    static-table`, zero `dlopen`/`dlsym`), verifying `get_info`, `scrape` (data + text), plain-socket HTTP
+    `/health`/`/metrics`/404, `stop`/`start` lifecycle, and slow-scrape `stop` (< 5 s: 78 ms Android, 53 ms iOS),
+    beside `test_openmetrics_format` (26/26). Passed on Android API 35 emulator (`OPENMETRICS_ANDROID_OK`), iOS 27.2
+    Simulator (`OPENMETRICS_IOS_OK`), and Linux/macOS desktop.
+
+### G934 — `storage_module`: BoringSSL allocator hooks closed on every ELF target
+- **Kind:** IMPL · **Specs:** G106, G910, G923. **Plan:** mobile M2.5.
+- **Decision:**
+  - `logos-storage-nim` (`0f294a16`, `logos_module/` only) links `logos_module/link/hidden.c` beside the version
+    script on every ELF target (Linux desktop, Android `x86_64`, Android `arm64`), removing all three weak
+    `OPENSSL_memory_*` entries from `.dynsym` (verified by `link/closed-hooks.sh` and `mobile-audit`, plus 4 planted
+    controls on `ld.bfd`, NDK `lld`, desktop library, and Android library). Mach-O reports zero `OPENSSL_memory_*`
+    symbols. Load-time `srand()` from `lsquic_global_init` is documented in `logos_module/README.md`.
+
+### G935 — `storage_module`: second live instance in one process refused cleanly
+- **Kind:** IMPL · **Specs:** G111 (a), plan §6. **Plan:** mobile M2.5.
+- **Decision:**
+  - `src/storage_module.nim` guards `_init` with a module-global `Atomic[bool]` taken via CAS before touching state,
+    returning `LOGOS_ERR_MODULE` (`another instance is live in this process`) on concurrent second `_init` while
+    leaving the first instance untouched, and releasing the guard after `_destroy` (so sequential test instances in
+    one process remain allowed). Tested (`5/5 OK`) on Linux, macOS, Android API 35 emulator, and iOS 27.2 Simulator.
+
+### G936 — `storage_module`: Android build (`storage-module-android-{x86_64,arm64}`)
+- **Kind:** IMPL · **Specs:** I46, G124 (a), G910. **Plan:** mobile M2.5.
+- **Decision:**
+  - Built in `logos_module/nix/android.nix` (API 33, NDK 29.0.14206865, no upstream patches): `--mm:refc -d:release
+    -d:disableMarchNative`, `--passC:-DSQLITE_OMIT_LOAD_EXTENSION` (removes SQLite's `dlopen`/`dlsym`), static C++
+    (`-lc++_static -lc++abi`), `-Wl,-z,max-page-size=16384`, LevelDB stub `build/Makefile`, `hidden.o` (G934), and an
+    unwrapped `androidNim` config wrapper (avoiding nixpkgs `nim-wrapper`'s hardcoded host `os="Linux"`/`cpu="amd64"`
+    that broke `-lstdc++` and `arm64` `-mssse3`).
+  - Measured: `x86_64` **25.7 MiB** (48 exports, 277 undef), `arm64` **24.8 MiB** (48 exports, 279 undef); both pass
+    `closed-hooks.sh` and `mobile-audit` (`libm/liblog/libdl/libc`).
+
+### G937 — `storage_module`: iOS build (`build-ios-storage-module`)
+- **Kind:** IMPL · **Specs:** I47, D31, G910. **Plan:** mobile M2.5.
+- **Decision:**
+  - `logos_module/nix/ios.nix` builds `LogosStorageModule.framework` for `arm64-apple-ios15.0` (21.9 MiB, 48 exports,
+    332 undef) and `arm64-apple-ios15.0-simulator` (22.1 MiB, 48 exports, 331 undef) with Xcode, `-DSQLITE_OMIT_LOAD_EXTENSION`,
+    and `Security.framework`/`libSystem.B.dylib`/`libc++.1.dylib` only. Both pass `mobile-audit` (`STORAGE_IOS_OK`).
+
+### G938 — `storage_module`: phone contract tests (`tests/mobile.list`)
+- **Kind:** IMPL · **Specs:** G124 (a), G904. **Plan:** mobile M2.5.
+- **Decision:**
+  - `test_storage_module` (`refc-release`) runs via `logos-sdk-common`'s `t.android` and `t.ios` runners: `5/5 OK` on
+    Android API 35 `x86_64` emulator (4.37 s; `arm64` binary built & checked) and `5/5 OK` on iOS 27.2 Simulator
+    (4.28 s; `iphoneos` binary built & checked). All desktop checks pass on Linux and macOS.
+
+### G939 — `delivery_module`: BoringSSL allocator hooks closed on ELF and reachable BoringSSL carried
+- **Kind:** IMPL · **Specs:** G106, G910, G923. **Plan:** mobile M2.6.
+- **Decision:**
+  - `logos-delivery` (`3a9c90ab`, `logos_module/` only) carries its own statically linked BoringSSL (1 local
+    `SSL_do_handshake` before strip on all four phone targets) and exercises it via `/quic-v1`.
+  - Links `logos_module/link/hidden.c` beside `delivery_module_kit.map` on every ELF target (Linux desktop, Android
+    `x86_64`, Android `arm64`), verified by `hook_check` and 3 relinked planted controls naming all three
+    `OPENSSL_memory_*` hooks. Mach-O reports zero `OPENSSL_memory_*` symbols. Load-time `srand()` documented in
+    `logos_module/README.md`.
+
+### G940 — `delivery_module`: second instance in one process lifetime refused cleanly
+- **Kind:** IMPL · **Specs:** G531, plan §6. **Plan:** mobile M2.6.
+- **Decision:**
+  - `logos_module/src/delivery_module.nim` guards `_init` with a module-global `processClaimed: Atomic[bool]` kept for
+    the process's lifetime once past route setup (only early pre-state init failures release it), returning
+    `LOGOS_ERR_MODULE` (`delivery_module runs one instance per process lifetime (G531)`) on any second `_init`,
+    leaving a live first instance running. Verified on Linux, macOS, Android API 35 emulator, and iOS 27.2 Simulator.
+
+### G941 — `delivery_module`: Android build (`delivery-module-android-{x86_64,arm64}`)
+- **Kind:** IMPL · **Specs:** I46, G124 (a), G532, G910. **Plan:** mobile M2.6.
+- **Decision:**
+  - Built in `logos_module/nix/delivery-module.nix` (API 33, NDK 29.0.14206865, unwrapped `androidNim` wrapper, no
+    upstream patches): `-lc++_static -lc++abi`, `-Wl,-z,max-page-size=16384`, `-DSQLITE_OMIT_LOAD_EXTENSION`,
+    Leopard-RS without OpenMP (`-DANDROID` on `arm64`; `-mssse3` without `-DANDROID` on `x86_64` because Leopard-RS'
+    mobile branch lacks `sse2neon` on x86), 41/41 RLN stubs (G532), `hidden.o` (G939), `constscan` (I160).
+  - Measured: `x86_64` **28.3 MiB** (19 exports, 214 undef), `arm64` **27.4 MiB** (19 exports, 216 undef); both pass
+    `hook_check`, planted controls, and `mobile-audit` (`libm/liblog/libdl/libc`).
+
+### G942 — `delivery_module`: iOS build (`ios-delivery-module`)
+- **Kind:** IMPL · **Specs:** I47, D31, G532, G910. **Plan:** mobile M2.6.
+- **Decision:**
+  - `logos_module/nix/phone.nix` + `ios.sh` build `LogosDeliveryModule.framework` for `arm64-apple-ios15.0` (24.8 MiB,
+    19 exports, 257 undef) and `arm64-apple-ios15.0-simulator` (25.0 MiB, 19 exports, 256 undef) with Xcode,
+    `-DSQLITE_OMIT_LOAD_EXTENSION`, iOS Leopard-RS flags, 41/41 RLN stubs, and `mobile-audit` (`Security.framework`,
+    `libSystem.B.dylib`, `libc++.1.dylib`).
+
+### G943 — `delivery_module`: phone contract suites and desktop checks
+- **Kind:** IMPL · **Specs:** G124 (a), G939–G942. **Plan:** mobile M2.6.
+- **Decision:**
+  - `test_contract_delivery` (10 cases including G940 second-instance refusal and two-node BoringSSL `/quic-v1`
+    loopback) ran across all three host memory-manager modes (`orc`, `orc-release`, `refc`): **30/30 OK** on Android
+    API 35 `x86_64` emulator (`TEST_ANDROID_DELIVERY_OK`, `arm64` binaries built & checked) and **30/30 OK** on iOS
+    27.2 Simulator (`IOS_DELIVERY_OK`, `iphoneos` binary built & checked). All 9 desktop checks green on Linux and
+    macOS.
+
+### G944 — `demo_module` and shared `app-config.v1` generator for M2.7 demo apps
+- **Kind:** IMPL · **Specs:** RUNTIME l.3971-3972, G954–G956. **Plan:** mobile M2.7 (`logos-node-nim` `b96f7c08`).
+- **Decision:**
+  - Both Android and iOS demo apps embed a confined Nim caller module (`mobile/demo/demo_module.nim`, `lcn-gen kit
+    --module:demo_module` + `lcn-gen calls` for `storage`, `delivery`, `rln`, `openmetrics`), realized `direct_static`
+    and exporting only its ABI + `lcn_demo_run` (4 exports total, audited on all four phone targets). It never calls
+    `start_module`; `waitReady` continues polling across restored `Error(host-terminated, "... without completing
+    shutdown")` until `builtin_orchestrator`'s post-`SIGKILL` `recover_module` pass completes.
+  - One shared `mobile/demo/demo_config.nim` (compiled against `logos-core-nim` `78857917`, G955) writes
+    `logos-core-nim.app-config.v1` for both platforms: `builtin_orchestrator: true`, real `capability-authority`
+    policy (`logos_capability_authority`, never `allow-all`), `"disabled"` restart overrides for `storage`,
+    `delivery`, and `rln` (G956), `--android-transport` adding one Android `logos.local.unix-stream` route
+    (`demo_module -> openmetrics_module`, G925), and `--storage-store-kind sqlite` on iOS Simulator to avoid
+    `storage_module`'s `fs` datastore 2-char case-sensitive Base58 shard collisions (`blocks/ug` vs `blocks/Ug`) on
+    macOS APFS Case-insensitive filesystems.
+
+### G945 — Shared mobile host rules (`demo_host.c`)
+- **Kind:** IMPL · **Specs:** G340, plan §4 M2.7 [F2], [F3]. **Plan:** mobile M2.7 (`logos-node-nim` `b96f7c08`).
+- **Decision:**
+  - `mobile/demo/demo_host.c` enforces all mandatory host rules on both Android and iOS: `stderr` redirected via
+    `dup2` before `logos_runtime_create`; `SIGPIPE` set to `SIG_IGN` before `create` [F3]; soft `RLIMIT_NOFILE` raised
+    on iOS before `create` (`256 -> 4096`); `app-config.cbor` loaded strictly from read-only APK `assets/`
+    (`AAssetManager`) or `Bundle.main`; single Runtime per process lifetime guard [F2]; clean shutdown via
+    `request_shutdown` -> `wait_for_shutdown` -> `logos_runtime_destroy` -> `_exit(0)` (never `exit()` or return from
+    `main`, [F2]); zero `dlopen`/`dlsym`/`dlvsym`/`android_dlopen_ext`. Documented in `docs/MOBILE.md`.
+
+### G946 — Android M2.7 demo APK (`demo-android-{x86_64,arm64}`, `demo-android`)
+- **Kind:** IMPL · **Specs:** I46, G106, G910, G925. **Plan:** mobile M2.7 (`logos-node-nim` `b96f7c08`).
+- **Decision:**
+  - Built purely from pinned `logos-sdk-common` `android-sdk` / `android-ndk` (`aapt2`, `javac --release 11`, `d8
+    --min-api 33`, `zipalign -f -P 16 4`, `apksigner`, debug key — zero Gradle) with unwrapped `androidNim`.
+  - `MainActivity` starts `DemoService` (`android:foregroundServiceType="dataSync"`), which owns the single Runtime
+    lifetime so it outlives `MainActivity` [F2] and reads read-only `assets/app-config.cbor` via `AAssetManager`.
+  - Both `x86_64` and `arm64-v8a` passed `mobile-audit` (`liblogos_demo_module.so`: 4 exports, 63 platform undef),
+    `libdemo_jni.so` export/zero-`dlopen` check, APK `zipalign`/`apksigner verify`, and full `G106` isolation across
+    all 6 `.so` libraries (`G106_ISOLATION_x86_64_OK`, `G106_ISOLATION_arm64_OK`, 0 cross-library clashes).
+
+### G947 — iOS M2.7 demo Swift app (`demo-ios-kit`, `build-ios-demo`)
+- **Kind:** IMPL · **Specs:** I47, D31, G106, G910. **Plan:** mobile M2.7 (`logos-node-nim` `b96f7c08`).
+- **Decision:**
+  - Minimal Swift UIKit app (`mobile/demo/ios/DemoApp.swift`, `UIApplicationSceneManifest` + `UISceneDelegate` for
+    iOS 27.2 SDK) compiled with Xcode `swiftc` + `clang` (`CODE_SIGNING_ALLOWED=NO`, `minos 15.0`,
+    `-Xfrontend -disable-autolinking-runtime-compatibility*` so `nm -u DemoApp` has 0 `_dlopen`/`_dlsym`/`_dlvsym`),
+    embedding all 6 audited libraries under `DemoApp.app/Frameworks/` and read-only `Bundle.main/app-config.cbor`.
+  - Sets and verifies `URLResourceValues.isExcludedFromBackup = true` on `<container>/Library/Application Support/lcn`
+    (`0700`) before `logos_runtime_create`.
+  - Both `iphoneos` (`arm64`) and `iphonesimulator` (`arm64`) passed `mobile-audit` and full `G106` isolation across
+    all 6 libraries (`ISOLATION_IPHONEOS_OK`, `ISOLATION_IPHONESIMULATOR_OK`, 0 cross-library clashes).
+
+### G948 — Full M2 §5 acceptance measurements (Android API 35 emulator & iOS 27.2 simulator)
+- **Kind:** IMPL · **Specs:** plan §5 steps 1–8, G106, G340, [F2], [F3]. **Plan:** mobile M2.7 (`logos-node-nim`
+  `b96f7c08`, desktop derivations outside `mobile/` unchanged, zero local paths in `mobile/flake.lock`).
+- **Decision:**
+  - Every §5 step (1–8) passed end-to-end on both Android API 35 `x86_64` KVM emulator (`DEMO_ANDROID_OK`) and iOS
+    27.2 `arm64` Simulator (`DEMO_IOS_OK`):
+    - **Step 1:** All 5 instances + `ca` + `orch` reached `running` under real `capability-authority` policy (`1.94 s`
+      Android, `1.30 s` iOS).
+    - **Step 2:** 1 MiB storage put + byte-for-byte local read-back (`78 ms` Android `fs`, `251 ms` iOS `sqlite`).
+    - **Step 3 & Step 8 (C2):** Bidirectional delivery QUIC exchange with host `logosd` (no RLN) overlapped an 8 MiB
+      storage network fetch (`16/128 -> 112/128 -> 128/128` Android, `46/128 -> 128/128` iOS; all 8,388,608 bytes
+      verified); `G340` signal dispositions 1–31 equal across all snapshots.
+    - **Step 4:** `rln_module` keystore unlocked (0 registries), `validate_proof` answered `Not_ready/Not_ready`.
+    - **Step 5:** Plain native TCP `GET 127.0.0.1:<port>/metrics` returned `106,121 B` (Android, over G925 local
+      unix-stream `0700` dir / `0600` `.sock`) and `106,126 B` (iOS), both containing `module="storage"` and
+      `module="delivery"`.
+    - **Step 6a:** 60 s background/resume passed on both platforms (1 MiB verify + fresh bidirectional delivery
+      exchange), plus `[F3]` run stopping host `logosd` mid-background survived socket drop with zero `SIGPIPE` crash
+      and verified 1 MiB on resume.
+    - **Step 6b:** `10/10` clean `_exit(0)` shutdowns on both platforms with 0 `logcat` crashes/tombstones (Android)
+      and 0 `DiagnosticReports` crashes (iOS).
+    - **Step 6c (`[F2]`):** `10/10` abrupt kills (`am force-stop` / `kill -9`) mid-run followed by restart, all 5
+      instances `running`, and exact 1 MiB storage read-back (`53–56 ms` Android, `72–78 ms` iOS).
+    - **Step 7:** Android idle PSS `157,504 KiB` (RSS `275,044 KiB`), `153` fds, `60` threads, limit `32768` -> after
+      Step 3 PSS `179,377 KiB` (RSS `297,940 KiB`), `153` fds, `60` threads. iOS idle RSS `290,336 KiB`, `49` fds,
+      `58` threads, limit `256 -> 4096 -> 6400` -> after Step 3 RSS `318,304 KiB`, `49` fds, `53` threads.
+- **Status:** `logos-node-nim` `main` `b96f7c08` (merged and pushed 2026-12-06).
+
 ### G952 — The Rust SDK on macOS: only the module's list decides a desktop module's exports
 - **Kind:** IMPL · **Specs:** none for what the platforms' linkers do. **Plan:** M1.8's first follow-up (G918's
   fault on the desktop macOS build), ruled by planning on 2026-12-04 to come before M2.3; Fable read the branch.
@@ -17974,6 +18297,34 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G918 | the Rust SDK's iOS build | IMPL | 12 |
 | G919 | `meter_module` on phones, and the refusal list | IMPL | 12 |
 | G920 | the NDK alone for the Rust SDK's Android checks | IMPL | 12 |
+| G921 | the M2.2 spike's interim orchestration (`spike_module`) and C1 decision | IMPL | 12 |
+| G922 | the M2.2 desktop spike (`spike-desktop`) and storage's unreachable BoringSSL (C2) | IMPL | 12 |
+| G923 | process-sharing isolation (G106), BoringSSL weak hooks (C3), and load-time `srand()` | IMPL | 12 |
+| G924 | the M2.2 phone spike (`spike-android`, `build-ios-spike`), primary contracts, and host rules | IMPL | 12 |
+| G925 | local unix-stream transport on Android (`logos.local.unix-stream`) | IMPL | 12 |
+| G926 | `mkLogosRustModule`: mobile profile, `panic="unwind"` check, vendoring, phone tests, and iOS `-dead_strip_dylibs` | IMPL | 12 |
+| G927 | `rln_module` on phones: four targets, audits, and sizes | IMPL | 12 |
+| G928 | `rln_module` unwind containment on phones | IMPL | 12 |
+| G929 | `rln_module` crate tests on the Android emulator and iOS simulator | IMPL | 12 |
+| G930 | RLN Groth16 proof timing and peak memory on phones | IMPL | 12 |
+| G931 | `mkLogosCppModule` takes a phone target | IMPL | 12 |
+| G932 | `openmetrics_module` on phones | IMPL | 12 |
+| G933 | `openmetrics_module` phone contract test (`openmetrics_mobile_host`) | IMPL | 12 |
+| G934 | `storage_module`: BoringSSL allocator hooks closed on every ELF target | IMPL | 12 |
+| G935 | `storage_module`: second live instance in one process refused cleanly | IMPL | 12 |
+| G936 | `storage_module`: Android build (`storage-module-android-{x86_64,arm64}`) | IMPL | 12 |
+| G937 | `storage_module`: iOS build (`build-ios-storage-module`) | IMPL | 12 |
+| G938 | `storage_module`: phone contract tests (`tests/mobile.list`) | IMPL | 12 |
+| G939 | `delivery_module`: BoringSSL allocator hooks closed on ELF and reachable BoringSSL carried | IMPL | 12 |
+| G940 | `delivery_module`: second instance in one process lifetime refused cleanly | IMPL | 12 |
+| G941 | `delivery_module`: Android build (`delivery-module-android-{x86_64,arm64}`) | IMPL | 12 |
+| G942 | `delivery_module`: iOS build (`ios-delivery-module`) | IMPL | 12 |
+| G943 | `delivery_module`: phone contract suites and desktop checks | IMPL | 12 |
+| G944 | `demo_module` and shared `app-config.v1` generator for M2.7 demo apps | IMPL | 12 |
+| G945 | shared mobile host rules (`demo_host.c`) | IMPL | 12 |
+| G946 | Android M2.7 demo APK (`demo-android-{x86_64,arm64}`, `demo-android`) | IMPL | 12 |
+| G947 | iOS M2.7 demo Swift app (`demo-ios-kit`, `build-ios-demo`) | IMPL | 12 |
+| G948 | full M2 §5 acceptance measurements (Android API 35 emulator & iOS 27.2 simulator) | IMPL | 12 |
 | G952 | the Rust SDK on macOS: only the module's list decides a desktop module's exports | IMPL | 12 |
 | G953 | a route's end ends a materialization still connecting, and a confined kit's route step with it | IMPL | 12 |
 | G954 | `builtin_orchestrator`: the library registers its reference orchestrator | IMPL | 6 |

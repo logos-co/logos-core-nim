@@ -70,7 +70,7 @@ table (each unit with its reason: the workspace's `tier5-plans/step5-0-pkg-recou
 | F | Remote Runtimes (RUNTIME §9, §9.3; INTERFACE §5.2) | RUN 126; IFC 20 | 5-7a, 5-7b |
 | G | Windows local transport (TRANSPORT §8.2.1) | TRN 17; **claimed by 5-4 (TRN-0352) and 5-9 (TRN-0351, TRN-0353..0367; I177)** | 5-4 (spike, G329-G333), 5-9 |
 | H | The reverse mapper (INTERFACE §3) | IFC 152, and IFC-0887, IFC-0904 to re-evidence; **claimed by 5-1 (I98)** | 5-1 |
-| K | iOS baseline (SEC-0044); sandbox and container placements and OS-enforced permissions have no gated unit | SEC 1 | outside Tier 5: M12 |
+| K | Mobile baseline (`SEC-0044` retired at `6cac8335`; M1/M2 direct-static builds and demo acceptance documented in [docs/MOBILE.md](MOBILE.md) with no mobile conformance claim); sandbox and container placements, OS-enforced permissions, mobile Package Manager (`G105`/`G490`), and mobile remote transport (`G125`) stay outside Tier 5 | SEC 0 (retired) | outside Tier 5: M12 |
 | | **Total** | **676**: PKG 308, RUN 133, IFC 172, TRN 58, BCP 4, SEC 1 | |
 
 The 308 PKG units by step (`PKG-` omitted):
