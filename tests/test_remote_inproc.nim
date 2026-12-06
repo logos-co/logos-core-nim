@@ -1367,10 +1367,10 @@ when defined(posix):
       # 4) Restart B with HIGHER snapshot revision 3 carrying conflicting SPKI for partyA
       #    at partyA's SAME retained recRev 2 -> synthesizes `conflicting` status so A's TLS
       #    handshake is REJECTED!
+      let snapRev3ConflictRec = buildSnapshot(
+        [partyA], snapshotRev = 3'u64, recRev = 2'u64, overrideKeys = @[partyC.spki]
+      )
       block:
-        let snapRev3ConflictRec = buildSnapshot(
-          [partyA], snapshotRev = 3'u64, recRev = 2'u64, overrideKeys = @[partyC.spki]
-        )
         let cfgB = makeRuntimeConfig(
           bDir,
           partyB,
@@ -1389,6 +1389,50 @@ when defined(posix):
         var remRc: LogosRuntimeControlBinding
         let conn = connectRem(rcA, partyB.id, portB, remRc)
         check conn.code == ecTransport
+
+      # 5) Restart B a 2nd time with the SAME `snapRev3ConflictRec` (idempotent restart
+      #    after synthesized `conflicting` record: must start cleanly and still reject A!)
+      block:
+        let cfgB = makeRuntimeConfig(
+          bDir,
+          partyB,
+          snapRev3ConflictRec,
+          keyB,
+          polB,
+          listeners = @[cfgListener(portB)],
+        )
+        let (rtB, _) = startInProcRuntime(cfgB)
+        defer:
+          stopAndDestroy(rtB)
+        let cfgA = makeRuntimeConfig(aDir, partyA, buildSnapshot([partyB]), keyA, polA)
+        let (rtA, rcA) = startInProcRuntime(cfgA)
+        defer:
+          stopAndDestroy(rtA)
+        var remRc: LogosRuntimeControlBinding
+        let conn = connectRem(rcA, partyB.id, portB, remRc)
+        check conn.code == ecTransport
+
+      # 6) Restart B keeping `snapshotRev = 3` (unchanged anchor-set revision) while
+      #    bumping partyA's enrollment to `recRev = 3` (Active with partyA.spki):
+      #    independent enrollment revision advances and A's TLS handshake succeeds!
+      block:
+        let snapRev3Resolved =
+          buildSnapshot([partyA], snapshotRev = 3'u64, recRev = 3'u64)
+        let cfgB = makeRuntimeConfig(
+          bDir, partyB, snapRev3Resolved, keyB, polB, listeners = @[cfgListener(portB)]
+        )
+        let (rtB, _) = startInProcRuntime(cfgB)
+        defer:
+          stopAndDestroy(rtB)
+        let cfgA = makeRuntimeConfig(aDir, partyA, buildSnapshot([partyB]), keyA, polA)
+        let (rtA, rcA) = startInProcRuntime(cfgA)
+        defer:
+          stopAndDestroy(rtA)
+        var remRc: LogosRuntimeControlBinding
+        let conn = connectRem(rcA, partyB.id, portB, remRc)
+        check conn.code == ecOk
+        if conn.code == ecOk:
+          remRc.vtable.release(addr remRc)
 
     test "[G125 (b)] [G412] [A-C1] remote-exposure.cbor persists listener and export disables across Runtime restarts":
       resetClients()

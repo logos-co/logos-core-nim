@@ -11531,9 +11531,11 @@ proc materializeRemote(st: State, q: Request) =
     r.expiresAt = q.expiresAt
     r.consumerAttempt = q.attempt
   if q.hosted:
-    if adoptedFd >= 0:
-      discard fdClose(adoptedFd)
-      adoptedFd = -1
+    if q.hasLegFd:
+      failAdopted(
+        ecModule, "in-process remote transport supports direct consumers only"
+      )
+      return
     let h = x.hostOf
     if h.isNil:
       failAdopted(ecNotReady, "the consumer's Module Host is gone")

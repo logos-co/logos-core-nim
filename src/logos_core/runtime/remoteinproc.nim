@@ -57,6 +57,9 @@ type
 
   InProcSignEndFn* = proc(data: pointer) {.nimcall, gcsafe, raises: [].}
 
+  InProcSignDropFn* =
+    proc(data: pointer, process: uint64) {.nimcall, gcsafe, raises: [].}
+
   InProcNoteFn* = proc(data: pointer, text: string) {.nimcall, gcsafe, raises: [].}
 
   InProcInbound* = object
@@ -130,6 +133,7 @@ type
 
   InProcSignJob = object
     stop: bool
+    dropProc: bool
     procId: uint64
     role: TlsRole
     id: uint64
@@ -191,6 +195,7 @@ type
     signFn: InProcSignFn
     signData: pointer
     signEndFn: InProcSignEndFn
+    signDropFn: InProcSignDropFn
     noteFn: InProcNoteFn
     noteData: pointer
     inbound: InProcInbound
@@ -376,6 +381,10 @@ proc signMain(s: InProcSupervisor) {.thread.} =
       if s.signEndFn != nil:
         s.signEndFn(s.signData)
       return
+    if j.dropProc:
+      if s.signDropFn != nil:
+        s.signDropFn(s.signData, j.procId)
+      continue
     let r =
       if s.signFn == nil:
         unavailable()
@@ -507,6 +516,7 @@ proc stopOneListener(st: LoopState, lst: InProcListener) {.async: (raises: []).}
     lst.client.close()
   if lst.core != nil:
     await lst.core.stop()
+  st.sup.signJobs.send(InProcSignJob(dropProc: true, procId: lst.id))
   if st.listeners.getOrDefault(lst.key) == lst:
     st.listeners.del(lst.key)
   st.listenerByRun.del(lst.id)
@@ -528,6 +538,7 @@ proc stopOneTarget(
     tgt.client.close()
   if tgt.core != nil:
     await tgt.core.stop()
+  st.sup.signJobs.send(InProcSignJob(dropProc: true, procId: tgt.id))
   if st.targets.getOrDefault(tgt.key) == tgt:
     st.targets.del(tgt.key)
   st.targetByRun.del(tgt.id)
@@ -946,6 +957,7 @@ proc newInProcSupervisor*(
     signFn: InProcSignFn,
     signData: pointer,
     signEndFn: InProcSignEndFn,
+    signDropFn: InProcSignDropFn,
     noteFn: InProcNoteFn,
     noteData: pointer,
 ): InProcSupervisor =
@@ -966,6 +978,7 @@ proc newInProcSupervisor*(
   s.signFn = signFn
   s.signData = signData
   s.signEndFn = signEndFn
+  s.signDropFn = signDropFn
   s.noteFn = noteFn
   s.noteData = noteData
   var inprocStarted = false

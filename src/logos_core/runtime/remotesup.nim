@@ -115,6 +115,9 @@ type
     ## thread is freed there, since under refc no thread frees memory another
     ## thread's heap made.
 
+  RemoteSignDrop* = proc(data: pointer, process: uint64) {.nimcall, gcsafe, raises: [].}
+    ## Drops per-process signing rate-limit state once a listener or target stops.
+
   RemoteNote* = proc(data: pointer, text: string) {.nimcall, gcsafe, raises: [].}
     ## One line for the host's log (a process's end, a restart).
 
@@ -163,6 +166,7 @@ type
     sign*: RemoteSign
     signData*: pointer
     signEnd*: RemoteSignEnd ## nil: `sign` keeps nothing between calls
+    signDrop*: RemoteSignDrop ## nil: per-process rate-limit entries stay until `signEnd`
     persist*: RemotePersist ## [Q4] nil: nothing is recorded across a restart
     persistData*: pointer
     note*: RemoteNote
@@ -1597,7 +1601,7 @@ when InProcessRemote:
     ## + 1 signing thread, zero spawned processes, anonymous `socketpair` legs).
     let ip = newInProcSupervisor(
       snapshot, hooks.certificate, hooks.sign, hooks.signData, hooks.signEnd,
-      hooks.note, hooks.noteData,
+      hooks.signDrop, hooks.note, hooks.noteData,
     )
     if ip == nil:
       return nil

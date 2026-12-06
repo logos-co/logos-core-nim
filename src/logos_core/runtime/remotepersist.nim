@@ -375,60 +375,59 @@ proc planTrustMark*(
         "remote trust rollback refused: snapshot revision " & $snap.revision &
           " is below retained revision " & $mark.revision
       )
-    elif snap.revision == mark.revision:
-      if not sameAnchorList(canonAnchors, mark.anchors) or
-          not sameMarkRecordList(incoming, mark.records):
+    if snap.revision == mark.revision and not sameAnchorList(canonAnchors, mark.anchors):
+      return err(
+        "remote trust conflict refused: trust-anchor set at retained revision " &
+          $snap.revision & " differs from retained trust mark"
+      )
+    # Trust-anchor set revision is independent of per-(runtime, profile) enrollment
+    # revisions (RUNTIME §9.3.7 l.2650-2656, G408): always merge retained enrollment
+    # records when `snap.revision >= mark.revision`, preserving idempotency across
+    # restarts after a synthesized `conflicting` record and allowing enrollment
+    # updates without bumping the anchor-set revision.
+    var byKey = initTable[(string, string), LcnRchRecord]()
+    for mr in incoming:
+      byKey[(mr.rec.runtime_instance_id, mr.profile)] = mr.rec
+    var seen = initTable[(string, string), bool]()
+    for oldMr in mark.records:
+      let k = (oldMr.rec.runtime_instance_id, oldMr.profile)
+      seen[k] = true
+      if k notin byKey:
         return err(
-          "remote trust conflict refused: snapshot at retained revision " &
-            $snap.revision & " differs from retained trust mark"
+          "remote trust refused: retained enrollment for Runtime " & k[0] & " (" & k[1] &
+            ") is missing from snapshot revision " & $snap.revision
         )
-      effectiveRecords = incoming
-      needsWrite = false
-    else:
-      # snap.revision > mark.revision: enforce per-(runtime, profile) monotonicity
-      # and conflict rules (RUNTIME §9.3.7 l.2650-2656, G408).
-      var byKey = initTable[(string, string), LcnRchRecord]()
-      for mr in incoming:
-        byKey[(mr.rec.runtime_instance_id, mr.profile)] = mr.rec
-      var seen = initTable[(string, string), bool]()
-      for oldMr in mark.records:
-        let k = (oldMr.rec.runtime_instance_id, oldMr.profile)
-        seen[k] = true
-        if k notin byKey:
-          return err(
-            "remote trust refused: retained enrollment for Runtime " & k[0] & " (" & k[
-              1
-            ] & ") is missing from snapshot revision " & $snap.revision
-          )
-        let newRec = byKey.getOrDefault(k)
-        if newRec.revision < oldMr.rec.revision:
-          return err(
-            "remote trust rollback refused: enrollment revision for Runtime " & k[0] &
-              " decreased from " & $oldMr.rec.revision & " to " & $newRec.revision
-          )
-        elif newRec.revision == oldMr.rec.revision:
-          if sameRecord(oldMr.rec, newRec):
-            effectiveRecords.add(oldMr)
-          else:
-            # Conflict at same enrollment revision (RUNTIME l.2653-2654):
-            # reject this identity until a higher enrollment revision arrives.
-            let merged = LcnRchRecord(
-              runtime_instance_id: k[0],
-              revision: oldMr.rec.revision,
-              status:
-                LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Conflicting),
-              anchor: Opt.none(string),
-              keys: unionKeys(oldMr.rec.keys, newRec.keys),
-            )
-            effectiveRecords.add(MarkRecord(profile: k[1], rec: merged))
+      let newRec = byKey.getOrDefault(k)
+      if newRec.revision < oldMr.rec.revision:
+        return err(
+          "remote trust rollback refused: enrollment revision for Runtime " & k[0] &
+            " decreased from " & $oldMr.rec.revision & " to " & $newRec.revision
+        )
+      elif newRec.revision == oldMr.rec.revision:
+        if sameRecord(oldMr.rec, newRec):
+          effectiveRecords.add(oldMr)
         else:
-          effectiveRecords.add(MarkRecord(profile: k[1], rec: newRec))
-      for mr in incoming:
-        let k = (mr.rec.runtime_instance_id, mr.profile)
-        if k notin seen:
-          effectiveRecords.add(mr)
-      effectiveRecords.sort(cmpMarkRecord)
-      needsWrite = true
+          # Conflict at same enrollment revision (RUNTIME l.2653-2654):
+          # reject this identity until a higher enrollment revision arrives.
+          let merged = LcnRchRecord(
+            runtime_instance_id: k[0],
+            revision: oldMr.rec.revision,
+            status:
+              LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Conflicting),
+            anchor: Opt.none(string),
+            keys: unionKeys(oldMr.rec.keys, newRec.keys),
+          )
+          effectiveRecords.add(MarkRecord(profile: k[1], rec: merged))
+      else:
+        effectiveRecords.add(MarkRecord(profile: k[1], rec: newRec))
+    for mr in incoming:
+      let k = (mr.rec.runtime_instance_id, mr.profile)
+      if k notin seen:
+        effectiveRecords.add(mr)
+    effectiveRecords.sort(cmpMarkRecord)
+    needsWrite =
+      (snap.revision > mark.revision) or
+      not sameMarkRecordList(effectiveRecords, mark.records)
 
   var effSnapRecs: seq[LcnRchRecord]
   for mr in effectiveRecords:

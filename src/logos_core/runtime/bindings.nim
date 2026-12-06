@@ -611,6 +611,8 @@ proc materializeRemoteHandle(
     )
   )
   if reply.error.isSome:
+    if opened.hasLegFd and not reply.legFdAdopted and opened.legFd >= 0:
+      discard fdClose(opened.legFd)
     src.closeSession(opened)
     freeHandle(h)
     return status(reply.error.get)
@@ -955,6 +957,8 @@ proc hookMaterializeHosted(
       )
     )
   let set = acceptSchemaResponse(schema, AcceptOptions(system: true)).valueOr:
+    if opened.hasLegFd and opened.legFd >= 0:
+      discard fdClose(opened.legFd)
     r.closeSession(opened)
     return Opt.some(
       Result[HostedRemoteMaterialize, EngineError].err(
@@ -981,6 +985,8 @@ proc hookMaterializeHosted(
     )
   )
   if reply.error.isSome:
+    if opened.hasLegFd and not reply.legFdAdopted and opened.legFd >= 0:
+      discard fdClose(opened.legFd)
     r.closeSession(opened)
     return Opt.some(Result[HostedRemoteMaterialize, EngineError].err(reply.error.get))
   Opt.some(

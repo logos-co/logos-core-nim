@@ -614,6 +614,37 @@ when InProcessRemote:
     {.cast(gcsafe).}:
       reset(sb.limits)
 
+  proc inProcSignDropHook(
+      data: pointer, process: uint64
+  ) {.nimcall, gcsafe, raises: [].} =
+    let sb = cast[ptr InProcSignBox](data)
+    {.cast(gcsafe).}:
+      sb.limits.del(process)
+
+proc sameListenerRecords(
+    a, b: openArray[LogosNSRuntimeControlRemoteListenerRecord]
+): bool =
+  if a.len != b.len:
+    return false
+  for i in 0 ..< a.len:
+    if a[i].enabled != b[i].enabled or
+        a[i].runtime_control_enabled != b[i].runtime_control_enabled or
+        addressKey(a[i].address) != addressKey(b[i].address):
+      return false
+  true
+
+proc sameExportRecords(
+    a, b: openArray[LogosNSRuntimeControlProviderExportRecord]
+): bool =
+  if a.len != b.len:
+    return false
+  for i in 0 ..< a.len:
+    if a[i].enabled != b[i].enabled or a[i].provider.provider != b[i].provider.provider or
+        a[i].provider.runtime_instance_id != b[i].provider.runtime_instance_id or
+        addressKey(a[i].listener) != addressKey(b[i].listener):
+      return false
+  true
+
 proc launch(h: ptr HostRuntime): LogosResult =
   ## `start` after its call-order checks.
   var bytes = newSeq[byte](h.configLen)
@@ -720,8 +751,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
   var effectiveSnapshot: seq[byte]
   var effectiveEnrolled: seq[string]
   var effectiveListeners: seq[LogosNSRuntimeControlRemoteListenerRecord]
-  var trustPlan: TrustPlan
-  var expPlan: ExposurePlan
+  var effectiveExports: seq[LogosNSRuntimeControlProviderExportRecord]
   var hasInProcPersistence = false
   if c.remote.isSome:
     # [G411, G412, G125 (b)] The records as the host configuration checked them,
@@ -733,15 +763,15 @@ proc launch(h: ptr HostRuntime): LogosResult =
     effectiveSnapshot = rc.snapshot
     effectiveEnrolled = rc.enrolled
     effectiveListeners = rc.listeners
-    var effectiveExports = rc.exports
+    effectiveExports = rc.exports
     when InProcessRemote:
       if rc.inProcess.isSome:
         if h.inProcCred == nil:
           return answer(ecModule, "in-process remote credential was not loaded")
         let storeDir = c.storeDir.get
-        trustPlan = planTrustMark(storeDir, rc.snapshot).valueOr:
+        let trustPlan = planTrustMark(storeDir, rc.snapshot).valueOr:
           return answer(ecInvalidParams, error)
-        expPlan = planExposure(storeDir, rc.listeners, rc.exports).valueOr:
+        let expPlan = planExposure(storeDir, rc.listeners, rc.exports).valueOr:
           return answer(ecModule, error)
         effectiveSnapshot = trustPlan.effectiveSnapshot
         effectiveEnrolled = trustPlan.effectiveEnrolled
@@ -756,6 +786,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
           sign: inProcSignHook,
           signData: sb,
           signEnd: inProcSignEndHook,
+          signDrop: inProcSignDropHook,
           persist: expSink.persist,
           persistData: expSink,
         )
@@ -846,13 +877,28 @@ proc launch(h: ptr HostRuntime): LogosResult =
     closeRemoteSupervisor(sup) # nothing of it reached the engine
     return answer(failed.get.code, failed.get.message)
   if hasInProcPersistence:
-    # [G125 (b) A-C1] Under the exclusive store lock, durably persist the trust
-    # continuity mark (and drop any stale exposure entries) BEFORE the snapshot
-    # becomes effective for listeners, targets, or modules.
+    # [G125 (b) A-C1] Under the exclusive store lock (held by `openEngine`),
+    # re-plan against the locked store to close the TOCTOU window, verify that
+    # the effective trust and exposure state still match what `sup` and
+    # `cfg.remote` were initialized with, and durably persist BEFORE listeners,
+    # targets, or modules become active.
     let storeDir = c.storeDir.get
-    commitTrustMark(storeDir, trustPlan).isOkOr:
+    let rc = c.remote.get
+    let lockedTrust = planTrustMark(storeDir, rc.snapshot).valueOr:
+      return answer(ecInvalidParams, error)
+    let lockedExp = planExposure(storeDir, rc.listeners, rc.exports).valueOr:
+      return answer(ecModule, error)
+    if lockedTrust.effectiveSnapshot != effectiveSnapshot or
+        lockedTrust.effectiveEnrolled != effectiveEnrolled or
+        not sameListenerRecords(lockedExp.listeners, effectiveListeners) or
+        not sameExportRecords(lockedExp.exports, effectiveExports):
+      return answer(
+        ecInvalidParams,
+        "remote trust or exposure state changed concurrently before the store lock was acquired",
+      )
+    commitTrustMark(storeDir, lockedTrust).isOkOr:
       return answer(ecModule, "cannot persist remote trust mark: " & error)
-    commitExposurePlan(storeDir, expPlan).isOkOr:
+    commitExposurePlan(storeDir, lockedExp).isOkOr:
       return answer(ecModule, "cannot persist remote exposure: " & error)
   let runtimeId = e.runtimeInstanceId()
   h.producer = copyText(runtimeId)
