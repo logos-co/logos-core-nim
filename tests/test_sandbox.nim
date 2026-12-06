@@ -1021,7 +1021,10 @@ when defined(posix) or defined(windows):
         var cmdSeq = 0
         proc runConsumerCmd(cmd: string): string =
           inc cmdSeq
-          writeFile(probeState / ("cmd-" & $cmdSeq), cmd)
+          let tmpPath = probeState / (".cmd-" & $cmdSeq & ".tmp")
+          let cmdPath = probeState / ("cmd-" & $cmdSeq)
+          writeFile(tmpPath, cmd)
+          moveFile(tmpPath, cmdPath)
           let outPath = probeState / ("out-" & $cmdSeq)
           check waitUntil(
             proc(): bool =

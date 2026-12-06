@@ -478,7 +478,9 @@ when defined(posix) or defined(windows):
     # test hook; with TSan's 10 an unanswered call would wait 30 s at the
     # default freshness)
     setRefreshCapForTests(5_000 * min(Slow, 3))
-    setOpenTimeoutForTests(15_000 * min(Slow, 3))
+    setOpenTimeoutForTests(15_000 * min(Slow, 4))
+    var pairTls = defaultTlsConfig()
+    pairTls.handshakeTimeoutMs = 10_000 * min(Slow, 3)
     let rExe = remoteProgram()
     let meterSet = acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet
     let meterRoot = meterSet.primary.root
@@ -515,7 +517,7 @@ when defined(posix) or defined(windows):
       note: pairNoteHook,
     )
     let dstSup = newRemoteSupervisor(
-      rExe, dstDir, dstSnap, dstHooks, endpointDir = shortBase / "dst"
+      rExe, dstDir, dstSnap, dstHooks, endpointDir = shortBase / "dst", tls = pairTls
     )
     doAssert dstSup != nil
     let dstFacts = newSharedFacts(dstParty.id)
@@ -648,7 +650,7 @@ when defined(posix) or defined(windows):
       note: pairNoteHook,
     )
     let srcSup = newRemoteSupervisor(
-      rExe, srcDir, srcSnap, srcHooks, endpointDir = shortBase / "src"
+      rExe, srcDir, srcSnap, srcHooks, endpointDir = shortBase / "src", tls = pairTls
     )
     doAssert srcSup != nil
     var srcCfg = defaultConfig(srcDir)

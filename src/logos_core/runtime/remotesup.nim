@@ -1541,6 +1541,7 @@ proc newRemoteSupervisor*(
     hooks: RemoteHooks,
     endpointDir = "",
     allowCoreDumps = false,
+    tls = defaultTlsConfig(),
 ): RemoteSupervisor =
   ## Starts the supervision thread, which spawns every remote process. Nil on
   ## unqualified Windows builds, with `lcnDirectStaticOnly` (G900), or when the
@@ -1582,7 +1583,7 @@ proc newRemoteSupervisor*(
       else:
         workDir / "ep"
     s.snapshot = snapshot
-    s.tls = defaultTlsConfig()
+    s.tls = tls
     s.hooks = hooks
     try:
       createThread(s.thread, superviseMain, s)

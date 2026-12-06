@@ -1782,3 +1782,6 @@ when defined(posix):
 
       if fdsAfterFirst >= 0 and fdsAfterLast >= 0:
         check fdsAfterLast <= fdsAfterFirst + 2
+
+  for p in [partyA, partyB, partyC, partyUnenrolled, partyExpired]:
+    p.free()
