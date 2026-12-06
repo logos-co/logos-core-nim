@@ -241,5 +241,5 @@ suite "run.direct-static: logos_runtime_create (RUNTIME §13.3) [IMPL] [IMPL-DEC
     check c.parse.isOk
     c.package_manager = Opt.some("pm")
     check c.parse.rejects(
-      "package_manager must be a hosted_dynamic instance with placement process"
+      "package_manager must be a hosted_dynamic instance with placement process or sandbox"
     )

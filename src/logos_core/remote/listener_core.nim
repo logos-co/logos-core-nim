@@ -17,6 +17,9 @@ from ../transport/envelope import Message, MessageKind, toCbor
 import ../transport/tls/[engine, params, signing, stream, trust, verify]
 import ./[carrier, failfold, leg]
 
+when defined(windows):
+  import ../transport/io/winasync
+
 export results, chronos, carrier, failfold, leg, stream, trust, params, signing
 
 type
