@@ -11,15 +11,14 @@ when defined(posix):
   import std/[atomics, monotimes, os, sequtils, strutils, tables, times, typedthreads]
   import unittest2
   import logos_sdk_common/testing/repopaths
-  import ../src/logos_core/runtime/engine
-  import ../src/logos_core/runtime/[host_config, host_config_types]
+  import
+    ../src/logos_core/runtime/[engine, host, host_config, host_config_types, sidetable]
   import logos_sdk_common/abi/[checks, types]
   import logos_sdk_common/cbor
   import logos_sdk_common/crypto/blake3
   import logos_sdk_common/iface/outcome
   import logos_sdk_common/codegen/common_types
   import logos_sdk_common/pins
-  from logos_sdk_common/abi/host import AppConfigFormat
   import
     ../src/logos_core/testing/[modulehostbuild, sanitizerenv, shortdir],
     logos_sdk_common/testing/kitruntime,
@@ -28,7 +27,7 @@ when defined(posix):
   import logos_sdk/testing/generated/meter_module_calls
   from ../src/logos_core/runtime/hostsup import traceMarkers, traced
   from ../src/logos_core/runtime/protinput import
-    ProtectedInputName, writeProtectedInput, readProtectedInput
+    ProtectedInputName, MaxProtectedInputBytes, writeProtectedInput, readProtectedInput
   from ../src/logos_core/runtime/statexfer import copyTree
 
   let
@@ -284,3 +283,241 @@ when defined(posix):
         "protected_inputs: a has no state_assignment"
       check refusal(@[input, input], @[module("a")]) ==
         "protected_inputs: a has two entries"
+
+  suite "SideTable.replaceProtected & runtimeReplaceProtectedInput (BC-C7 / O-BC1 / BC-C6)":
+    const
+      MarkerV2 = "lcn-protected-input-marker-updated-9f12e30b"
+      MarkerV3 = "lcn-protected-input-marker-host-c481a72d"
+
+    test "(BC-C7) SideTable.replaceProtected atomically updates or inserts and refuses active inbound handoffs":
+      let st = newSideTable()
+      defer:
+        freeSideTable(st)
+      check st.addProtected("pm", bytesOf(Marker)).isOk
+      block:
+        let (p, n) = st.protectedOf("pm")
+        check p != nil and n == Marker.len
+        check @(p.toOpenArray(0, n - 1)) == bytesOf(Marker)
+      # Refuses empty data and out-of-bounds instance id.
+      check st.replaceProtected("pm", @[]).isErr
+      check st.replaceProtected("", bytesOf(MarkerV2)).isErr
+      check st.replaceProtected("a".repeat(129), bytesOf(MarkerV2)).isErr
+      # Refuses while an inbound handoff is active (prevents dangling pointer in realization).
+      check st.putInbound("pm", InboundHandoff()).isOk
+      check st.replaceProtected("pm", bytesOf(MarkerV2)).isErr
+      block:
+        let (p, n) = st.protectedOf("pm")
+        check @(p.toOpenArray(0, n - 1)) == bytesOf(Marker)
+      check st.withdrawInbound("pm").isSome
+      # Succeeds once no inbound handoff is active.
+      check st.replaceProtected("pm", bytesOf(MarkerV2)).isOk
+      block:
+        let (p, n) = st.protectedOf("pm")
+        check p != nil and n == MarkerV2.len
+        check @(p.toOpenArray(0, n - 1)) == bytesOf(MarkerV2)
+      # Inserts cleanly when the instance had no prior protected input.
+      check st.replaceProtected("fresh", bytesOf(MarkerV3)).isOk
+      block:
+        let (p, n) = st.protectedOf("fresh")
+        check p != nil and n == MarkerV3.len
+        check @(p.toOpenArray(0, n - 1)) == bytesOf(MarkerV3)
+
+    for hosted in [false, true]:
+      let placement = (if hosted: "hosted" else: "direct")
+      test "(BC-C7) " & placement &
+        ": engine.replaceProtectedInput refuses while ready, succeeds while unloaded, and next start reads new bytes":
+        let cfg = piConfig(hosted)
+        let dir = cfg.prepare("protected")
+        if hosted:
+          traceMarkers([bytesOf(Marker), bytesOf(MarkerV2)])
+        let e = fixtureEngine(cfg)
+        discard e.started(probe(hosted), "pi")
+        check lines(dir, "protected") == @["file " & hex(Marker)]
+
+        # Refused with ecNotReady while instance is msReady.
+        let whileReady = e.replaceProtectedInput("pi", bytesOf(MarkerV2))
+        check whileReady.isErr
+        check whileReady.error.code == ecNotReady
+
+        # Refused with ecNotReady for unknown instance.
+        let unknown = e.replaceProtectedInput("no-such-instance", bytesOf(MarkerV2))
+        check unknown.isErr
+        check unknown.error.code == ecNotReady
+
+        # Refused with ecInvalidParams for empty or oversize bytes.
+        let emptyRes = e.replaceProtectedInput("pi", @[])
+        check emptyRes.isErr
+        check emptyRes.error.code == ecInvalidParams
+
+        # Stop instance -> msUnloaded: replaceProtectedInput now succeeds.
+        check e.stop("pi").tryGet.state == msUnloaded
+        check e.replaceProtectedInput("pi", bytesOf(MarkerV2)).isOk
+
+        # Next start delivers the updated protected input bytes.
+        check e.start("pi").tryGet.state == msReady
+        check lines(dir, "protected") ==
+          @["file " & hex(Marker), "file " & hex(MarkerV2)]
+        check reservedLeft(dir).len == 0
+        for d in e.diagnostics():
+          check Marker notin d
+          check MarkerV2 notin d
+        e.finish()
+        if hosted:
+          let (frames, hits) = traced()
+          check frames > 0
+          check hits == 0
+          traceMarkers([])
+          check noHostLeft()
+
+    test "(BC-C7) engine.replaceProtectedInput refuses an instance without state_assignment":
+      let cfg = piConfig(false, input = Opt.none(string))
+      let e = fixtureEngine(cfg)
+      var rec = probe(false)
+      rec.stateAssignment = Opt.none(string)
+      discard e.create(rec, "no-state").tryGet
+      let r = e.replaceProtectedInput("no-state", bytesOf(MarkerV2))
+      check r.isErr
+      check r.error.code == ecInvalidParams
+      e.finish()
+
+    test "(BC-C7) host.runtimeReplaceProtectedInput enforces unloaded state and delivers new bytes on next start_module":
+      # Null handle is ecInvalidParams.
+      let nilRes = runtimeReplaceProtectedInput(nil, "pi", bytesOf(MarkerV3))
+      check nilRes.isErr
+      check nilRes.error.code == ecInvalidParams
+
+      let hostWork = work / "host-replace"
+      let hostState = hostWork / "state"
+      removeDir(hostWork)
+      let piDir = hostState / "p"
+      createDir(piDir)
+      writeFile(piDir / "probe.cmd", "protected\n")
+
+      let appCfg = LcnAppConfig(
+        runtime:
+          LcnAppRuntime(work_dir: hostWork / "w", state_root: Opt.some(hostState)),
+        policy: LcnAppPolicy(),
+        orchestration: "client",
+        modules: @[
+          LcnAppModule(
+            instance: "client",
+            module: "client_module",
+            implementation: LcnAppImplementation(
+              kind: LcnAppImplementationKind.Direct_static,
+              arm_Direct_static:
+                LcnAppImplementationARDirectStaticMap(binding: "client"),
+            ),
+          ),
+          LcnAppModule(
+            instance: "pi",
+            module: "probe_module",
+            state_assignment: Opt.some("p"),
+            implementation: LcnAppImplementation(
+              kind: LcnAppImplementationKind.Direct_dynamic,
+              arm_Direct_dynamic: LcnAppImplementationARDirectDynamicMap(
+                artifact: LcnAppArtifact(
+                  id: "probe",
+                  local_path: probeLib,
+                  hash: @probeDigest,
+                  hash_suite: HashSuiteId,
+                )
+              ),
+            ),
+          ),
+        ],
+        protected_inputs:
+          Opt.some(@[LcnAppProtectedInput(instance: "pi", input: bytesOf(Marker))]),
+      )
+
+      let cfgBytes = appCfg.encode.tryGet
+      var rCfg = LogosRuntimeConfig(
+        abiVersion: RuntimeHostAbiVersion,
+        structSize: csize_t(sizeof(LogosRuntimeConfig)),
+        configurationFormat: cstring(AppConfigFormat),
+        configuration: cast[ptr UncheckedArray[uint8]](unsafeAddr cfgBytes[0]),
+        configurationLen: csize_t(cfgBytes.len),
+      )
+      var rt: ptr LogosRuntimeHandle
+      check ErrorCode(runtimeCreate(addr rCfg, addr rt).code) == ecOk
+
+      # Before runtimeStart: ecNotReady.
+      let beforeStart = runtimeReplaceProtectedInput(rt, "pi", bytesOf(MarkerV3))
+      check beforeStart.isErr
+      check beforeStart.error.code == ecNotReady
+
+      let syms = clientTable()
+      var symNames: seq[string]
+      for (n, _) in syms:
+        symNames.add(n)
+      var cSyms = newSeq[LogosRuntimeNativeSymbol](syms.len)
+      for i in 0 ..< syms.len:
+        cSyms[i] = LogosRuntimeNativeSymbol(
+          name: cstring(symNames[i]),
+          address: cast[LogosRuntimeSymbolAddress](syms[i][1]),
+        )
+      var bnd = LogosRuntimeNativeBinding(
+        abiVersion: RuntimeHostAbiVersion,
+        structSize: csize_t(sizeof(LogosRuntimeNativeBinding)),
+        binding: cstring("client"),
+        symbols: cast[ptr UncheckedArray[LogosRuntimeNativeSymbol]](addr cSyms[0]),
+        symbolCount: csize_t(cSyms.len),
+      )
+      check ErrorCode(runtimeRegisterBinding(rt, addr bnd).code) == ecOk
+      let prevInits = clientInits.load
+      check ErrorCode(runtimeStart(rt).code) == ecOk
+      defer:
+        discard runtimeRequestShutdown(rt)
+        discard runtimeWaitForShutdown(rt)
+        discard runtimeDestroy(rt)
+
+      check clientInits.load > prevInits
+      let rc = cast[ptr LogosRuntimeControlBinding](clients[
+        (clientInits.load - 1) mod MaxClients
+      ].load)
+      check rc != nil
+
+      # Start `pi` -> reads initial Marker.
+      let startReq = encode(
+        LogosNSRuntimeControlStartModuleRequest(
+          module: "probe_module", instance: Opt.some("pi")
+        )
+      ).tryGet
+      check rcCall(rc, "start_module", startReq).isAccepted
+      check lines(piDir, "protected") == @["file " & hex(Marker)]
+
+      # Refused while msReady (ecNotReady).
+      let whileReady = runtimeReplaceProtectedInput(rt, "pi", bytesOf(MarkerV3))
+      check whileReady.isErr
+      check whileReady.error.code == ecNotReady
+
+      # Stop `pi` -> msUnloaded, replace protected input, restart -> reads MarkerV3.
+      let stopReq = encode(
+        LogosNSRuntimeControlStopModuleRequest(
+          module: "probe_module", instance: Opt.some("pi")
+        )
+      ).tryGet
+      check rcCall(rc, "stop_module", stopReq).isAccepted
+      check runtimeReplaceProtectedInput(rt, "pi", bytesOf(MarkerV3)).isOk
+
+      check rcCall(rc, "start_module", startReq).isAccepted
+      check lines(piDir, "protected") ==
+        @["file " & hex(Marker), "file " & hex(MarkerV3)]
+      check reservedLeft(piDir).len == 0
+
+    test "[RUN-0849] (BC-C6) liblogos_runtime keeps strictly its 6 canonical RUN §13.3 exports":
+      let src = readFile(repo / "src" / "liblogos_runtime.nim")
+      var exported: seq[string] = @[]
+      for line in src.splitLines:
+        let tag = "{.exportc: \""
+        let pos = line.find(tag)
+        if pos >= 0 and "dynlib" in line:
+          let start = pos + tag.len
+          let stop = line.find('"', start)
+          if stop > start:
+            exported.add(line[start ..< stop])
+      check exported ==
+        @[
+          "logos_runtime_create", "logos_runtime_register_binding",
+          "logos_runtime_start", "logos_runtime_request_shutdown",
+          "logos_runtime_wait_for_shutdown", "logos_runtime_destroy",
+        ]

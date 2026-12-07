@@ -22,10 +22,11 @@
 ##   asynchronous entries, its context, whether it declares events). The
 ##   Loader writes it when a realization becomes active and withdraws it once
 ##   `_MODULE_destroy` has returned (LDR-0152).
-## - **Protected inputs** ([IMPL-DECISION G400]), keyed by module instance:
-##   each instance's protected realization input, copied in once when the
-##   engine is made, before any thread starts, and freed with the table. Each
-##   attempt's inbound entry points at its instance's copy.
+## - **Protected inputs** ([IMPL-DECISION G400]; [BC-C7]), keyed by module
+##   instance: each instance's protected realization input, copied in once when
+##   the engine is made (or atomically replaced via `replaceProtected` while
+##   the instance is `unloaded` with no inbound handoff active), and freed with
+##   the table. Each attempt's inbound entry points at its instance's copy.
 ## - **Journal** (a test hook, only under `lcnTestHooks`; plan §2.12): each
 ##   request the Loader served, as plain values, in order.
 
@@ -192,7 +193,10 @@ proc freeSideTable*(t: SideTable) =
   var q = t.protected
   while q != nil:
     let n = q.next
-    deallocShared(q.data)
+    if q.data != nil:
+      if q.len > 0:
+        zeroMem(q.data, q.len)
+      deallocShared(q.data)
     freeShared(q)
     q = n
   when defined(lcnTestHooks):
@@ -245,6 +249,57 @@ proc addProtected*(
   withLock t.lock:
     e.next = t.protected
     t.protected = e
+  ok()
+
+proc replaceProtected*(
+    t: SideTable, instance: string, data: openArray[byte]
+): Result[void, string] =
+  ## [BC-C7; O-BC1] Atomically replaces (or inserts) `instance`'s protected
+  ## realization input bytes. Refuses while an inbound handoff is active for
+  ## `instance` so a realization in flight never observes a freed buffer.
+  let k = toKey(instance).valueOr:
+    return err("the module instance id has 1 to 128 bytes")
+  if data.len == 0:
+    return err("the protected input is empty")
+  let buf = cast[ptr UncheckedArray[byte]](allocShared(data.len))
+  copyMem(buf, unsafeAddr data[0], data.len)
+  let fresh = createShared(ProtEntry)
+  var
+    busy = false
+    usedFresh = false
+    old: ptr UncheckedArray[byte] = nil
+    oldLen = 0
+  withLock t.lock:
+    if t.findIn(k) != nil:
+      busy = true
+    else:
+      var p = t.protected
+      while p != nil:
+        if p.key == k:
+          old = p.data
+          oldLen = p.len
+          p.data = buf
+          p.len = data.len
+          break
+        p = p.next
+      if p == nil:
+        fresh.key = k
+        fresh.data = buf
+        fresh.len = data.len
+        fresh.next = t.protected
+        t.protected = fresh
+        usedFresh = true
+  if busy:
+    zeroMem(buf, data.len)
+    deallocShared(buf)
+    freeShared(fresh)
+    return err("the instance has an active inbound handoff")
+  if not usedFresh:
+    freeShared(fresh)
+  if old != nil:
+    if oldLen > 0:
+      zeroMem(old, oldLen)
+    deallocShared(old)
   ok()
 
 proc protectedOf*(t: SideTable, instance: string): (ptr UncheckedArray[byte], int) =

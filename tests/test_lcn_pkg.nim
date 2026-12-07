@@ -689,3 +689,412 @@ acme.widget_config.config = {
     check catalogFromCmd("main", "12", @[packagePath], badOut) == 1
     check catalogFromCmd("main", "12", @[packagePath & "=zzzz"], badOut) == 1
     check not fileExists(badOut)
+
+suite "pkg.cli: lcn-pkg pack convenience flags (--resource, --data, --schema, --permissions)":
+  const
+    uiBackendCddl = """
+_module = "demo_ui_backend"
+
+acme.demo_ui.get_state_request = {}
+acme.demo_ui.get_state_response = {
+  ready: bool,
+  title: tstr .size (1..64),
+}
+"""
+    uiSupportCddl = """
+acme.uishared.tag = tstr .size (1..32)
+"""
+    uiIfaceCddl = """
+_interface = "acme.uihealth"
+
+acme.uihealth.ping_request = {}
+acme.uihealth.ping_response = {
+  tag: acme.uishared.tag,
+}
+"""
+
+  let
+    uiWork = work / "ui-app"
+    uiBin = uiWork / "libdemo_ui_backend.so"
+    uiCddlPath = uiWork / "demo_ui_backend.cddl"
+    uiLcnbdPath = uiWork / "demo_ui_backend.lcnbd"
+    uiMetaPath = uiWork / "basecamp-app.cbor"
+    uiQmlPath = uiWork / "Main.qml"
+    uiIconPath = uiWork / "icon.svg"
+    uiPermsPath = uiWork / "permissions.cbor"
+    uiEmptyPermsPath = uiWork / "permissions-empty.cbor"
+    uiTrustPath = uiWork / "trust.json"
+
+    uiBinding = acceptBinding(
+      "demo_ui_backend", Opt.some(uiBackendCddl), [], [], AcceptOptions()
+    ).get
+    uiLcnbdBytes = describe(described(uiBinding)).get
+    uiMetaBytes = encodeCbor(
+      cborMap(
+        (cbor("display_name"), cbor("Demo UI")),
+        (cbor("main_qml"), cbor("resources/Main.qml")),
+        (cbor("icon"), cbor("resources/icon.svg")),
+        (cbor("backend_module"), cbor("demo_ui_backend")),
+      )
+    )
+    netConstraints = encodeCbor(
+      cborMap(
+        (cbor("protocols"), cborArray(cbor("tcp"))),
+        (cbor("scope"), cbor("any")),
+        (cbor("tcp_ports"), cborArray(cbor(443'u64))),
+      )
+    )
+    resConstraints = encodeCbor(cborMap((cbor("max_open_files"), cbor(256'u64))))
+    # Intentionally unsorted permission order to verify canonicalization.
+    uiPermsBytes = encodeCbor(
+      cborArray(
+        cborMap(
+          (cbor("permission"), cbor(Resources)),
+          (cbor("constraints"), cbor(resConstraints)),
+          (cbor("reason"), cbor("bounded file descriptors")),
+        ),
+        cborMap(
+          (cbor("permission"), cbor(NetOutbound)),
+          (cbor("constraints"), cbor(netConstraints)),
+          (cbor("reason"), cbor("fetch remote metadata over HTTPS")),
+        ),
+      )
+    )
+
+  put(uiBin, "DEMO-UI-BACKEND-ELF")
+  put(uiCddlPath, uiBackendCddl)
+  put(uiLcnbdPath, str(uiLcnbdBytes))
+  put(uiMetaPath, str(uiMetaBytes))
+  put(uiQmlPath, "import QtQuick\nItem { property string title: \"Demo\" }\n")
+  put(uiIconPath, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n")
+  put(uiPermsPath, str(uiPermsBytes))
+  put(uiEmptyPermsPath, str(encodeCbor(cborArray())))
+
+  test "packs a signed UI app .lgx v1 with module-binary, schema (.cddl), data (.lcnbd + metadata), resources, and permissions":
+    let
+      outLgx = uiWork / "demo-ui-1.0.0.lgx"
+      pub = publicKey(keyOf(keyPath))
+    trustFile(uiTrustPath, pub, @["acme.demo_ui"])
+
+    # Pass IDs in intentionally unsorted order to confirm ascending artifact id sorting.
+    check packCmd(
+      package = "acme.demo_ui",
+      version = "1.0.0",
+      module = "demo_ui_backend",
+      binary = uiBin,
+      contract = uiCddlPath,
+      supports = @[],
+      implements = @[],
+      extends = @[],
+      configDecl = "",
+      configDefault = "",
+      permissions = @[],
+      reason = "",
+      platformText = "linux/x86_64",
+      kidText = "dev-1",
+      keyPath = keyPath,
+      output = outLgx,
+      stageOnly = "",
+      resources = @["ui-icon=" & uiIconPath, "qml-main=" & uiQmlPath],
+      dataArtifacts =
+        @["basecamp-app-meta=" & uiMetaPath, "backend-lcnbd=" & uiLcnbdPath],
+      schemas = @["backend-cddl=" & uiCddlPath],
+      permissionsFile = uiPermsPath,
+    ) == 0
+    check verifyCmd(outLgx, uiTrustPath, "linux/x86_64/gnu") == 0
+
+    var trust: TrustInput
+    check trust.addAnchor(b("dev-1"), @pub, @["acme.demo_ui"]).isOk
+    let plat = Platform(os: "linux", architecture: "x86_64", abi: Opt.some("gnu"))
+    let opened = openLgx(b(readFile(outLgx)), trust, plat)
+    check opened.isOk
+    let inspected = inspectLgx(fileSource(outLgx), trust, plat)
+    check inspected.isOk
+
+    let
+      pkg = opened.get
+      m = pkg.verified.manifest
+    var ids: seq[string] = @[]
+    var kinds: seq[ArtifactKind] = @[]
+    for a in pkg.variant.artifacts:
+      ids.add(a.id)
+      kinds.add(a.kind)
+    check ids ==
+      @[
+        "backend-cddl", "backend-lcnbd", "basecamp-app-meta", "demo_ui_backend",
+        "qml-main", "ui-icon",
+      ]
+    check kinds == @[akSchema, akData, akData, akModuleBinary, akResource, akResource]
+    check:
+      m.contractDocuments.len == 1
+      m.contractDocuments[0].schemaArtifact == "backend-cddl"
+      encodeCbor(m.contractDocuments[0].commitment) ==
+        encodeCbor(schemaCommitment(uiBinding.primary.get.root))
+      pkg.contracts.len == 1
+      m.modules.len == 1
+      m.modules[0].requestedPermissions.len == 2
+      m.modules[0].requestedPermissions[0].permission == NetOutbound
+      m.modules[0].requestedPermissions[0].constraints == netConstraints
+      m.modules[0].requestedPermissions[0].reason ==
+        Opt.some("fetch remote metadata over HTTPS")
+      m.modules[0].requestedPermissions[1].permission == Resources
+      m.modules[0].requestedPermissions[1].constraints == resConstraints
+      m.modules[0].requestedPermissions[1].reason == Opt.some(
+        "bounded file descriptors"
+      )
+
+  test "supports multi-document --schema with supporting + interface + module CDDL and empty --permissions":
+    let
+      ifaceSet =
+        acceptContractSet(uiIfaceCddl, [], [uiSupportCddl], AcceptOptions()).get
+      modWithIfaceCddl =
+        "_module = \"demo_ui_backend\"\n" & "_implements = [h'" &
+        ifaceSet.primary.root.toHex & "']\n\n" & "acme.demo_ui.get_state_request = {}\n" &
+        "acme.demo_ui.get_state_response = { tag: acme.uishared.tag }\n"
+      suppPath = uiWork / "uishared.cddl"
+      ifacePath = uiWork / "uihealth.cddl"
+      modPath = uiWork / "demo_ui_with_iface.cddl"
+      outLgx = uiWork / "demo-ui-multi-1.0.0.lgx"
+      pub = publicKey(keyOf(keyPath))
+    put(suppPath, uiSupportCddl)
+    put(ifacePath, uiIfaceCddl)
+    put(modPath, modWithIfaceCddl)
+
+    check packCmd(
+      package = "acme.demo_ui",
+      version = "1.1.0",
+      module = "demo_ui_backend",
+      binary = uiBin,
+      contract = modPath,
+      supports = @[suppPath],
+      implements = @[ifacePath],
+      extends = @[],
+      configDecl = "",
+      configDefault = "",
+      permissions = @[],
+      reason = "",
+      platformText = "linux/x86_64",
+      kidText = "dev-1",
+      keyPath = keyPath,
+      output = outLgx,
+      stageOnly = "",
+      schemas =
+        @["mod-cddl=" & modPath, "iface-cddl=" & ifacePath, "supp-cddl=" & suppPath],
+      permissionsFile = uiEmptyPermsPath,
+    ) == 0
+
+    var trust: TrustInput
+    check trust.addAnchor(b("dev-1"), @pub, @["acme.demo_ui"]).isOk
+    let opened = openLgx(
+      b(readFile(outLgx)),
+      trust,
+      Platform(os: "linux", architecture: "x86_64", abi: Opt.some("gnu")),
+    )
+    check opened.isOk
+    let pkg = opened.get
+    check:
+      pkg.verified.manifest.contractDocuments.len == 2
+      pkg.contracts.len == 2
+      pkg.verified.manifest.modules[0].requestedPermissions.len == 0
+
+  test "rejects binary .lcnbd or non-UTF-8 bytes in --schema, duplicate artifact IDs, and bad --permissions":
+    let
+      badOut = uiWork / "rejected.lgx"
+      rawBinCddl = uiWork / "binary_disguised.cddl"
+      badCddl = uiWork / "broken.cddl"
+      badPermsCbor = uiWork / "bad-perms.cbor"
+      badV2PermsCbor = uiWork / "bad-v2-perms.cbor"
+    put(rawBinCddl, "\xff\xfe\x00\x01not-utf8")
+    put(badCddl, "this is not valid cddl {{{")
+    put(badPermsCbor, "\xff\xff")
+    put(
+      badV2PermsCbor,
+      str(
+        encodeCbor(
+          cborArray(
+            cborMap(
+              (cbor("permission"), cbor(NetOutbound)),
+              (
+                cbor("constraints"),
+                cbor(encodeCbor(cborMap((cbor("bogus"), cbor(1'u64))))),
+              ),
+            )
+          )
+        )
+      ),
+    )
+
+    # 1. Binary .lcnbd passed to --schema is rejected (must use --data).
+    check packCmd(
+      package = "acme.demo_ui",
+      version = "1.0.0",
+      module = "demo_ui_backend",
+      binary = uiBin,
+      contract = uiCddlPath,
+      supports = @[],
+      implements = @[],
+      extends = @[],
+      configDecl = "",
+      configDefault = "",
+      permissions = @[],
+      reason = "",
+      platformText = "linux/x86_64",
+      kidText = "dev-1",
+      keyPath = keyPath,
+      output = badOut,
+      stageOnly = "",
+      schemas = @["backend-lcnbd=" & uiLcnbdPath],
+    ) == 1
+    check not fileExists(badOut)
+
+    # 2. Non-UTF-8 binary bytes disguised as .cddl passed to --schema are rejected.
+    check packCmd(
+      package = "acme.demo_ui",
+      version = "1.0.0",
+      module = "demo_ui_backend",
+      binary = uiBin,
+      contract = uiCddlPath,
+      supports = @[],
+      implements = @[],
+      extends = @[],
+      configDecl = "",
+      configDefault = "",
+      permissions = @[],
+      reason = "",
+      platformText = "linux/x86_64",
+      kidText = "dev-1",
+      keyPath = keyPath,
+      output = badOut,
+      stageOnly = "",
+      schemas = @["bad-bin=" & rawBinCddl],
+    ) == 1
+
+    # 3. Syntactically invalid CDDL passed to --schema is rejected.
+    check packCmd(
+      package = "acme.demo_ui",
+      version = "1.0.0",
+      module = "demo_ui_backend",
+      binary = uiBin,
+      contract = uiCddlPath,
+      supports = @[],
+      implements = @[],
+      extends = @[],
+      configDecl = "",
+      configDefault = "",
+      permissions = @[],
+      reason = "",
+      platformText = "linux/x86_64",
+      kidText = "dev-1",
+      keyPath = keyPath,
+      output = badOut,
+      stageOnly = "",
+      schemas = @["broken=" & badCddl],
+    ) == 1
+
+    # 4. Duplicate artifact IDs across flags (or colliding with module id) are rejected.
+    check packCmd(
+      package = "acme.demo_ui",
+      version = "1.0.0",
+      module = "demo_ui_backend",
+      binary = uiBin,
+      contract = uiCddlPath,
+      supports = @[],
+      implements = @[],
+      extends = @[],
+      configDecl = "",
+      configDefault = "",
+      permissions = @[],
+      reason = "",
+      platformText = "linux/x86_64",
+      kidText = "dev-1",
+      keyPath = keyPath,
+      output = badOut,
+      stageOnly = "",
+      resources = @["dup-id=" & uiQmlPath],
+      dataArtifacts = @["dup-id=" & uiMetaPath],
+    ) == 1
+    check packCmd(
+      package = "acme.demo_ui",
+      version = "1.0.0",
+      module = "demo_ui_backend",
+      binary = uiBin,
+      contract = uiCddlPath,
+      supports = @[],
+      implements = @[],
+      extends = @[],
+      configDecl = "",
+      configDefault = "",
+      permissions = @[],
+      reason = "",
+      platformText = "linux/x86_64",
+      kidText = "dev-1",
+      keyPath = keyPath,
+      output = badOut,
+      stageOnly = "",
+      resources = @["demo_ui_backend=" & uiQmlPath],
+    ) == 1
+
+    # 5. Malformed ID=PATH spec is rejected.
+    check packCmd(
+      package = "acme.demo_ui",
+      version = "1.0.0",
+      module = "demo_ui_backend",
+      binary = uiBin,
+      contract = uiCddlPath,
+      supports = @[],
+      implements = @[],
+      extends = @[],
+      configDecl = "",
+      configDefault = "",
+      permissions = @[],
+      reason = "",
+      platformText = "linux/x86_64",
+      kidText = "dev-1",
+      keyPath = keyPath,
+      output = badOut,
+      stageOnly = "",
+      resources = @["no-equals-sign"],
+    ) == 1
+
+    # 6. Malformed CBOR or non-conforming v2 constraints in --permissions are rejected.
+    check packCmd(
+      package = "acme.demo_ui",
+      version = "1.0.0",
+      module = "demo_ui_backend",
+      binary = uiBin,
+      contract = uiCddlPath,
+      supports = @[],
+      implements = @[],
+      extends = @[],
+      configDecl = "",
+      configDefault = "",
+      permissions = @[],
+      reason = "",
+      platformText = "linux/x86_64",
+      kidText = "dev-1",
+      keyPath = keyPath,
+      output = badOut,
+      stageOnly = "",
+      permissionsFile = badPermsCbor,
+    ) == 1
+    check packCmd(
+      package = "acme.demo_ui",
+      version = "1.0.0",
+      module = "demo_ui_backend",
+      binary = uiBin,
+      contract = uiCddlPath,
+      supports = @[],
+      implements = @[],
+      extends = @[],
+      configDecl = "",
+      configDefault = "",
+      permissions = @[],
+      reason = "",
+      platformText = "linux/x86_64",
+      kidText = "dev-1",
+      keyPath = keyPath,
+      output = badOut,
+      stageOnly = "",
+      permissionsFile = badV2PermsCbor,
+    ) == 1
+    check not fileExists(badOut)

@@ -13378,6 +13378,37 @@ proc handle(st: State, q: Request) {.gcsafe.} =
         info.implements = x.record.implements
         info.extends = x.record.extends
       q.reply.answer(Reply(handoff: Opt.some(info)))
+  of rqReplaceProtected:
+    # [BC-C7; O-BC1] Replace an instance's protected realization input strictly
+    # while it is unloaded with no active transition or stop in flight.
+    if st.shuttingDown:
+      q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    elif q.payload.len == 0 or q.payload.len > MaxProtectedInputBytes:
+      q.reply.answerError(
+        ecInvalidParams,
+        "the protected input has 1 to " & $MaxProtectedInputBytes & " bytes",
+      )
+    else:
+      let x = st.instances.getOrDefault(q.instance)
+      if x.isNil:
+        q.reply.answerError(ecNotReady, "unknown module instance")
+      elif x.record.stateAssignment.isNone:
+        q.reply.answerError(
+          ecInvalidParams, "the module instance has no state_assignment"
+        )
+      elif x.state != msUnloaded or x.attempt != nil or x.teardown != 0 or
+          x.realization != nil or x.inflight > 0 or x.stopWaiters.len > 0 or
+          x.pendingExec != nil or x.reconciling or x.pending or x.prevHost:
+        q.reply.answerError(
+          ecNotReady,
+          "protected input can only be replaced while the module instance is unloaded",
+        )
+      else:
+        let rep = st.side.replaceProtected(x.id, q.payload)
+        if rep.isErr:
+          q.reply.answerError(ecNotReady, rep.error)
+        else:
+          q.reply.answer(Reply())
   of rqCreate:
     st.create(q)
   of rqStart:
@@ -16771,6 +16802,19 @@ proc instanceHandoff*(
     err(engineError(ecModule, "missing handoff info"))
   else:
     ok(r.handoff.get)
+
+proc replaceProtectedInput*(
+    e: Engine, instance: string, data: openArray[byte]
+): Result[void, EngineError] =
+  ## [BC-C7; O-BC1] Protected in-process host call: atomically replaces
+  ## `instance`'s protected realization input bytes while the instance is
+  ## `unloaded` with no active transition or stop in flight, so the next
+  ## `start_module` delivers the updated input.
+  let r = e.call(Request(kind: rqReplaceProtected, instance: instance, payload: @data))
+  if r.error.isSome:
+    err(r.error.get)
+  else:
+    ok()
 
 proc activateConfiguredFacade*(
     e: Engine, provider: string, run: uint64

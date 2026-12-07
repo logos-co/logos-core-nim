@@ -19,10 +19,11 @@
 ##   entries, `{"identity": {"package": ..., "version": ...}, "source": {"kind":
 ##   "lgx", "storage": BINDING, "object": h'LOCATOR'}}`, in any order.
 
-import std/[algorithm, json, os, parseopt, strutils, tables]
+import std/[algorithm, json, os, parseopt, sets, strutils, tables]
 import results
 import logos_sdk_common/base/hex
 import logos_sdk_common/cbor
+import logos_sdk_common/cbor/utf8
 import logos_sdk_common/codegen/describe
 import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/crypto/blake3
@@ -48,7 +49,8 @@ Usage:
                --contract:CONTRACT.{cddl,lcnbd} [--support:SUPPORT.{cddl,lcnbd}]...
                [--implements:IFACE.{cddl,lcnbd}]... [--extends:BASE.{cddl,lcnbd}]...
                [--config-decl:DECLARATION.cbor [--config-default:DEFAULT.cbor]]
-               [--permission:host-ambient]... [--reason:TEXT]
+               [--permission:host-ambient]... [--permissions:FILE.cbor] [--reason:TEXT]
+               [--resource:ID=PATH]... [--data:ID=PATH]... [--schema:ID=PATH]...
                [--platform:OS/ARCH[/ABI]]
                (--kid:KID --key:KEY --out:PACKAGE.lgx | --stage-only:DIR)
                [--json]
@@ -572,6 +574,98 @@ proc artifactMap(id, kind, path: string, data: openArray[byte]): CborValue =
     (cbor("hash"), cbor(blake3(data))),
   )
 
+proc parseArtifactSpec(flag, spec: string): Result[(string, string), string] =
+  let eq = spec.find('=')
+  if eq <= 0 or eq == spec.high:
+    return err("--" & flag & " must be ID=PATH: " & spec)
+  let id = spec[0 ..< eq]
+  let path = spec[eq + 1 .. ^1]
+  if id.len > 128:
+    return err("--" & flag & " artifact id exceeds 128 bytes: " & id)
+  if not isValidUtf8(id) or '\0' in id:
+    return err("--" & flag & " artifact id must be valid UTF-8 without NUL: " & id)
+  if path.len == 0:
+    return err("--" & flag & " missing path for " & id)
+  ok((id, path))
+
+func isUtf8Text(data: openArray[byte]): bool =
+  ## Non-empty valid UTF-8 text without NUL or binary control bytes.
+  if data.len == 0:
+    return false
+  var s = newString(data.len)
+  for i, b in data:
+    if b == 0'u8 or (b < 0x20'u8 and b notin {0x09'u8, 0x0a'u8, 0x0d'u8}):
+      return false
+    s[i] = char(b)
+  isValidUtf8(s)
+
+func bytesToString(data: openArray[byte]): string =
+  result = newString(data.len)
+  for i, b in data:
+    result[i] = char(b)
+
+proc loadPermissionsFile(
+    path: string, seenPerms: var Table[string, bool], permItems: var seq[CborValue]
+): Result[void, string] =
+  ## [BC-C4; PM §4] Validates a deterministic CBOR array of
+  ## `logos.package_manifest.requested_permission` maps and appends them.
+  let raw = ?readBytes(path)
+  let v = decodeCbor(raw).valueOr:
+    return err(path & ": not Logos deterministic CBOR: " & $error)
+  if v.kind != ckArray:
+    return err(path & ": expected a CBOR array of requested_permission maps")
+  let v2 = profileV2()
+  for i, item in v.items:
+    if item.kind != ckMap:
+      return err(path & ": entry " & $i & " is not a CBOR map")
+    for (k, _) in item.entries:
+      let kt = k.getText
+      if kt.isNone or kt.get notin ["permission", "constraints", "reason"]:
+        return err(path & ": entry " & $i & " has unknown or non-text key")
+    let permVal = item.lookup("permission")
+    if permVal.isNone or permVal.get.getText.isNone:
+      return err(path & ": entry " & $i & " missing text 'permission'")
+    let permName = permVal.get.getText.get
+    if permName.len == 0 or permName.len > MaxPermissionName or not isValidUtf8(
+      permName
+    ):
+      return err(path & ": entry " & $i & " has invalid 'permission' name")
+    if permName in seenPerms:
+      return err(path & ": duplicate permission '" & permName & "'")
+    let consVal = item.lookup("constraints")
+    if consVal.isNone or consVal.get.getBytes.isNone:
+      return
+        err(path & ": entry " & $i & " (" & permName & ") missing bstr 'constraints'")
+    let cBytes = consVal.get.getBytes.get
+    if cBytes.len == 0 or cBytes.len > MaxConstraintsBytes:
+      return
+        err(path & ": entry " & $i & " (" & permName & ") constraints out of bounds")
+    decodeCbor(cBytes).isOkOr:
+      return err(
+        path & ": entry " & $i & " (" & permName &
+          ") constraints are not Logos deterministic CBOR: " & $error
+      )
+    if v2.defines(permName):
+      v2.validate(permName, cBytes).isOkOr:
+        return err(
+          path & ": entry " & $i & " (" & permName &
+            ") constraints do not conform to permission-profile.v2: " & $error
+        )
+    var pe =
+      @[(cbor("permission"), cbor(permName)), (cbor("constraints"), cbor(cBytes))]
+    let reasonVal = item.lookup("reason")
+    if reasonVal.isSome:
+      if reasonVal.get.getText.isNone:
+        return err(path & ": entry " & $i & " (" & permName & ") 'reason' must be text")
+      let rText = reasonVal.get.getText.get
+      if rText.len == 0 or rText.len > 512 or not isValidUtf8(rText):
+        return
+          err(path & ": entry " & $i & " (" & permName & ") 'reason' out of bounds")
+      pe.add((cbor("reason"), cbor(rText)))
+    seenPerms[permName] = true
+    permItems.add(cborMap(pe))
+  ok()
+
 proc readLgxManifest(path: string): Result[(Manifest, seq[byte]), string] =
   let data = ?readBytes(path)
   let archive = readLgx(data).valueOr:
@@ -604,6 +698,10 @@ proc packCmd*(
     reason, platformText: string,
     kidText, keyPath, output, stageOnly: string,
     asJson = false,
+    resources: seq[string] = @[],
+    dataArtifacts: seq[string] = @[],
+    schemas: seq[string] = @[],
+    permissionsFile = "",
 ): int =
   if package.len == 0:
     return fail("pack needs --package\n" & usage)
@@ -680,6 +778,10 @@ proc packCmd*(
   var files: seq[(string, seq[byte])] = @[(libRel, binBytes)]
   var artifacts: seq[CborValue] =
     @[artifactMap(module, "module-binary", libRel, binBytes)]
+  var seenIds = initHashSet[string]()
+  var seenPaths = initHashSet[string]()
+  seenIds.incl(module)
+  seenPaths.incl(libRel)
   var cfgField = Opt.none(CborValue)
 
   if configDecl.len > 0:
@@ -692,6 +794,10 @@ proc packCmd*(
     const
       schemaRel = "config/schema.cddl"
       defaultRel = "config/default.cbor"
+    if seenIds.containsOrIncl("config-schema"):
+      return fail("duplicate artifact id: config-schema")
+    if seenPaths.containsOrIncl(schemaRel):
+      return fail("duplicate artifact path in variant: " & schemaRel)
     let schemaBytes = bytesOf(decl.schema.document)
     files.add((schemaRel, schemaBytes))
     artifacts.add(artifactMap("config-schema", "schema", schemaRel, schemaBytes))
@@ -701,12 +807,20 @@ proc packCmd*(
       (cbor("schema_commitment"), schemaCommitment(cfgRoot)),
     ]
     if configDefault.len > 0:
+      if seenIds.containsOrIncl("config-default"):
+        return fail("duplicate artifact id: config-default")
+      if seenPaths.containsOrIncl(defaultRel):
+        return fail("duplicate artifact path in variant: " & defaultRel)
       let defBytes = readBytes(configDefault).valueOr:
         return fail(error)
       files.add((defaultRel, defBytes))
       artifacts.add(artifactMap("config-default", "data", defaultRel, defBytes))
       cfgEntries.add((cbor("default_artifact"), cbor("config-default")))
     elif decl.default_value.isSome:
+      if seenIds.containsOrIncl("config-default"):
+        return fail("duplicate artifact id: config-default")
+      if seenPaths.containsOrIncl(defaultRel):
+        return fail("duplicate artifact path in variant: " & defaultRel)
       let defBytes = decl.default_value.get
       files.add((defaultRel, defBytes))
       artifacts.add(artifactMap("config-default", "data", defaultRel, defBytes))
@@ -714,6 +828,166 @@ proc packCmd*(
     if decl.schema.live_reconfiguration.get(false):
       cfgEntries.add((cbor("live_reconfiguration"), cbor(true)))
     cfgField = Opt.some(cborMap(cfgEntries))
+
+  # Extra artifacts: --resource, --data, --schema (BC-C4).
+  for spec in resources:
+    let (id, srcPath) = parseArtifactSpec("resource", spec).valueOr:
+      return fail(error)
+    if seenIds.containsOrIncl(id):
+      return fail("duplicate artifact id: " & id)
+    let fileName = srcPath.extractFilename
+    if fileName.len == 0:
+      return fail("--resource " & id & " has no file name: " & srcPath)
+    let rel = "resources/" & fileName
+    checkArtifactPath(rel).isOkOr:
+      return fail(error)
+    checkArchivePath(VariantsDir & "/" & vid & "/" & rel).isOkOr:
+      return fail(error)
+    if seenPaths.containsOrIncl(rel):
+      return fail("duplicate artifact path in variant: " & rel)
+    let data = readBytes(srcPath).valueOr:
+      return fail(error)
+    files.add((rel, data))
+    artifacts.add(artifactMap(id, "resource", rel, data))
+
+  for spec in dataArtifacts:
+    let (id, srcPath) = parseArtifactSpec("data", spec).valueOr:
+      return fail(error)
+    if seenIds.containsOrIncl(id):
+      return fail("duplicate artifact id: " & id)
+    let fileName = srcPath.extractFilename
+    if fileName.len == 0:
+      return fail("--data " & id & " has no file name: " & srcPath)
+    let rel = "data/" & fileName
+    checkArtifactPath(rel).isOkOr:
+      return fail(error)
+    checkArchivePath(VariantsDir & "/" & vid & "/" & rel).isOkOr:
+      return fail(error)
+    if seenPaths.containsOrIncl(rel):
+      return fail("duplicate artifact path in variant: " & rel)
+    let data = readBytes(srcPath).valueOr:
+      return fail(error)
+    files.add((rel, data))
+    artifacts.add(artifactMap(id, "data", rel, data))
+
+  var
+    suppSchemas: seq[(string, string)] = @[]
+    ifaceSchemas: seq[(string, string)] = @[]
+    modSchemas: seq[(string, string)] = @[]
+  for spec in schemas:
+    let (id, srcPath) = parseArtifactSpec("schema", spec).valueOr:
+      return fail(error)
+    if seenIds.containsOrIncl(id):
+      return fail("duplicate artifact id: " & id)
+    if srcPath.endsWith(DescriptionExt):
+      return fail(
+        "--schema " & id & ": binary " & DescriptionExt &
+          " files are not schemas; use --data " & id & "=" & srcPath & " instead"
+      )
+    let fileName = srcPath.extractFilename
+    if fileName.len == 0:
+      return fail("--schema " & id & " has no file name: " & srcPath)
+    let rel = "contracts/" & fileName
+    checkArtifactPath(rel).isOkOr:
+      return fail(error)
+    checkArchivePath(VariantsDir & "/" & vid & "/" & rel).isOkOr:
+      return fail(error)
+    if seenPaths.containsOrIncl(rel):
+      return fail("duplicate artifact path in variant: " & rel)
+    let data = readBytes(srcPath).valueOr:
+      return fail(error)
+    if not isUtf8Text(data):
+      return fail(
+        "--schema " & id & ": must be a UTF-8 CDDL document, not binary bytes " &
+          "(use --data " & id & "=" & srcPath & " for binary artifacts such as .lcnbd)"
+      )
+    let srcText = bytesToString(data)
+    case declaredRole(srcText)
+    of srSupporting:
+      suppSchemas.add((id, srcText))
+    of srInterface:
+      ifaceSchemas.add((id, srcText))
+    of srModule:
+      modSchemas.add((id, srcText))
+    of srCommon:
+      return fail(
+        "--schema " & id & ": reserved common schema cannot be packaged as a contract"
+      )
+    files.add((rel, data))
+    artifacts.add(artifactMap(id, "schema", rel, data))
+
+  var contractDocs: seq[CborValue] = @[]
+  if suppSchemas.len > 0 or ifaceSchemas.len > 0 or modSchemas.len > 0:
+    let schemaOpts = AcceptOptions(byOwnName: true)
+    var
+      suppIds: seq[string] = @[]
+      suppSrcs: seq[string] = @[]
+      ifaceIds: seq[string] = @[]
+      ifaceSrcs: seq[string] = @[]
+      seenCommitments = initHashSet[seq[byte]]()
+    for (id, srcText) in suppSchemas:
+      let doc = acceptDocument(srcText, pinnedContext(), schemaOpts).valueOr:
+        return fail("--schema " & id & ": invalid CDDL supporting schema: " & error)
+      if doc.model.role != srSupporting:
+        return fail("--schema " & id & ": expected supporting schema")
+      suppIds.add(id)
+      suppSrcs.add(srcText)
+    for (id, srcText) in ifaceSchemas:
+      ifaceIds.add(id)
+      ifaceSrcs.add(srcText)
+      var
+        usedInputs: seq[string] = @[]
+        setRes = acceptContractSet(srcText, [], [], schemaOpts)
+      if setRes.isErr and suppSrcs.len > 0:
+        setRes = acceptContractSet(srcText, [], suppSrcs, schemaOpts)
+        usedInputs = suppIds
+      let cset = setRes.valueOr:
+        return fail("--schema " & id & ": invalid CDDL interface contract: " & error)
+      let comm = schemaCommitment(cset.primary.root)
+      if seenCommitments.containsOrIncl(encodeCbor(comm)):
+        return fail("--schema " & id & ": duplicate contract_documents commitment")
+      var cdEntries = @[(cbor("commitment"), comm), (cbor("schema_artifact"), cbor(id))]
+      if usedInputs.len > 0:
+        var inpVals: seq[CborValue] = @[]
+        for x in usedInputs:
+          inpVals.add(cbor(x))
+        cdEntries.add(
+          (cbor("input_artifacts"), CborValue(kind: ckArray, items: inpVals))
+        )
+      contractDocs.add(cborMap(cdEntries))
+    for (id, srcText) in modSchemas:
+      var
+        usedInputs: seq[string] = @[]
+        setRes = acceptContractSet(srcText, [], [], schemaOpts)
+      if setRes.isErr and suppSrcs.len > 0:
+        let alt = acceptContractSet(srcText, [], suppSrcs, schemaOpts)
+        if alt.isOk:
+          setRes = alt
+          usedInputs = suppIds
+      if setRes.isErr and ifaceSrcs.len > 0:
+        let alt = acceptContractSet(srcText, ifaceSrcs, [], schemaOpts)
+        if alt.isOk:
+          setRes = alt
+          usedInputs = ifaceIds
+      if setRes.isErr and ifaceSrcs.len > 0 and suppSrcs.len > 0:
+        let alt = acceptContractSet(srcText, ifaceSrcs, suppSrcs, schemaOpts)
+        if alt.isOk:
+          setRes = alt
+          usedInputs = ifaceIds & suppIds
+      let cset = setRes.valueOr:
+        return fail("--schema " & id & ": invalid CDDL module contract: " & error)
+      let comm = schemaCommitment(cset.primary.root)
+      if seenCommitments.containsOrIncl(encodeCbor(comm)):
+        return fail("--schema " & id & ": duplicate contract_documents commitment")
+      var cdEntries = @[(cbor("commitment"), comm), (cbor("schema_artifact"), cbor(id))]
+      if usedInputs.len > 0:
+        var inpVals: seq[CborValue] = @[]
+        for x in usedInputs:
+          inpVals.add(cbor(x))
+        cdEntries.add(
+          (cbor("input_artifacts"), CborValue(kind: ckArray, items: inpVals))
+        )
+      contractDocs.add(cborMap(cdEntries))
 
   var permItems: seq[CborValue] = @[]
   var seenPerms = initTable[string, bool]()
@@ -731,6 +1005,9 @@ proc packCmd*(
       permItems.add(cborMap(pe))
     else:
       return fail("unknown permission '" & p & "' (supported: host-ambient)")
+  if permissionsFile.len > 0:
+    loadPermissionsFile(permissionsFile, seenPerms, permItems).isOkOr:
+      return fail(error)
 
   var modEntries = @[(cbor("module"), cbor(module)), (cbor("artifact"), cbor(module))]
   if binding.primary.isSome:
@@ -764,12 +1041,17 @@ proc packCmd*(
     (cbor("platform"), cborMap(platEntries)),
     (cbor("artifacts"), CborValue(kind: ckArray, items: artifacts)),
   )
-  let manifestVal = cborMap(
+  var manifestEntries = @[
     (cbor("package"), cbor(package)),
     (cbor("version"), cbor(version)),
     (cbor("modules"), cborArray(cborMap(modEntries))),
     (cbor("variants"), cborArray(variantEntry)),
-  )
+  ]
+  if contractDocs.len > 0:
+    manifestEntries.add(
+      (cbor("contract_documents"), CborValue(kind: ckArray, items: contractDocs))
+    )
+  let manifestVal = cborMap(manifestEntries)
   canonicalize(manifestVal)
   let m = decodeManifest(encodeCbor(manifestVal)).valueOr:
     return fail($error)
@@ -1066,17 +1348,30 @@ proc main(): int =
   var
     args: seq[string] = @[]
     opts: seq[(string, string)] = @[]
+    pendingOpt = ""
+  const spaceValOpts = ["resource", "data", "schema", "permissions"]
   for kind, key, val in getopt():
     case kind
     of cmdArgument:
-      args.add(key)
+      if pendingOpt.len > 0:
+        opts.add((pendingOpt, key))
+        pendingOpt = ""
+      else:
+        args.add(key)
     of cmdLongOption, cmdShortOption:
+      if pendingOpt.len > 0:
+        return fail("option --" & pendingOpt & " requires a value")
       if key in ["help", "h"]:
         echo usage
         return 0
-      opts.add((key, val))
+      if val.len == 0 and key in spaceValOpts:
+        pendingOpt = key
+      else:
+        opts.add((key, val))
     of cmdEnd:
       discard
+  if pendingOpt.len > 0:
+    return fail("option --" & pendingOpt & " requires a value")
   proc opt(name: string): string =
     for (k, v) in opts:
       if k == name:
@@ -1099,8 +1394,8 @@ proc main(): int =
     "out", "variants", "kid", "key", "emit-tbs", "attach-sig", "manifest", "cose",
     "trust", "platform", "sequence", "package", "version", "module", "binary",
     "contract", "support", "implements", "extends", "config-decl", "config-default",
-    "permission", "reason", "stage-only", "stage", "dir", "storage", "objects-dir",
-    "entry", "json",
+    "permission", "permissions", "reason", "resource", "data", "schema", "stage-only",
+    "stage", "dir", "storage", "objects-dir", "entry", "json",
   ]
   for (k, _) in opts:
     if k notin known:
@@ -1183,6 +1478,10 @@ proc main(): int =
       opt("out"),
       opt("stage-only"),
       hasOpt("json"),
+      optAll("resource"),
+      optAll("data"),
+      optAll("schema"),
+      opt("permissions"),
     )
   of "merge-stages":
     mergeStagesCmd(optAll("stage"), opt("out"), hasOpt("json"))

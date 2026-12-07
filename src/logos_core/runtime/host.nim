@@ -62,9 +62,9 @@ from ../orchestration import
 import logos_sdk_common/base/testhooks
 
 export
-  host, outcome.ErrorCode, plumbing.TerminationHook, plumbing.RetireHook,
-  plumbing.InstanceHandoffInfo, CallRecordSink, Diagnostic, PackagePin,
-  RetainedPackageSelection
+  host, outcome.ErrorCode, plumbing.EngineError, plumbing.TerminationHook,
+  plumbing.RetireHook, plumbing.InstanceHandoffInfo, CallRecordSink, Diagnostic,
+  PackagePin, RetainedPackageSelection
 export
   remotesup.RemoteHooks, RemoteSign, RemoteNote, remoteLockDir, lockFileName,
   plumbing.RemotePersist, plumbing.ExposureField
@@ -1199,6 +1199,20 @@ proc runtimeInstanceHandoff*(
   if e == nil:
     return err(engineError(ecNotReady, "the Runtime has not started"))
   e.instanceHandoff(instance)
+
+proc runtimeReplaceProtectedInput*(
+    rt: ptr LogosRuntimeHandle, instance: string, data: openArray[byte]
+): Result[void, EngineError] =
+  ## [BC-C7; O-BC1] In-process hosts only (not exported in `liblogos_runtime`):
+  ## atomically replaces `instance`'s protected realization input bytes while
+  ## the instance is `unloaded` with no active transition or stop in flight, so
+  ## the next `start_module` delivers the updated input.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.replaceProtectedInput(instance, data)
 
 proc runtimeIssueProtectedGrant*(
     rt: ptr LogosRuntimeHandle,
