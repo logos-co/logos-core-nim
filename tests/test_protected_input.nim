@@ -490,13 +490,24 @@ when defined(posix):
       check whileReady.isErr
       check whileReady.error.code == ecNotReady
 
-      # Stop `pi` -> msUnloaded, replace protected input, restart -> reads MarkerV3.
+      # Stop `pi` -> wait for msUnloaded, replace protected input, restart -> reads MarkerV3.
       let stopReq = encode(
         LogosNSRuntimeControlStopModuleRequest(
           module: "probe_module", instance: Opt.some("pi")
         )
       ).tryGet
       check rcCall(rc, "stop_module", stopReq).isAccepted
+      let listReq =
+        encode(LogosNSRuntimeControlListModulesRequest(instance: Opt.some("pi"))).tryGet
+      check waitUntil(
+        proc(): bool =
+          let l = rcCall(rc, "list_modules", listReq)
+          if l.code != ecOk:
+            return false
+          let dec = LogosNSRuntimeControlListModulesResponse.decode(l.response)
+          dec.isOk and dec.get.modules.len == 1 and
+            dec.get.modules[0].state.kind == LogosNSRuntimeControlStateKind.Unloaded
+      )
       check runtimeReplaceProtectedInput(rt, "pi", bytesOf(MarkerV3)).isOk
 
       check rcCall(rc, "start_module", startReq).isAccepted

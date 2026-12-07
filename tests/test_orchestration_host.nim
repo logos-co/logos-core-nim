@@ -664,6 +664,8 @@ proc prepDeployment(
       result.runtime.module_host = Opt.some(moduleHostProgram())
       result.runtime.module_host_env = Opt.some(@SanitizerEnv)
       result.runtime.endpoint_dir = Opt.some(shortBase / ("e" & $bases))
+      result.transport =
+        Opt.some(LcnAppTransport(hello_timeout_ms: Opt.some(uint32(ms(10_000)))))
       createDir(dir / "state" / "hm-state")
       result.modules.add(
         LcnAppModule(

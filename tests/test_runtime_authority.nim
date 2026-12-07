@@ -850,7 +850,10 @@ suite "run.authority: parked operations (CA §8; I75)":
     check parkedCode(0) == ecOk
     check parkedCode(1) == ecOk
     check parkedCode(2) == ecOk
-    check e.view("m2").tryGet.state == msUnloaded
+    check waitUntil(
+      proc(): bool =
+        e.view("m2").tryGet.state == msUnloaded
+    )
     check e.routes().filterIt(it.route == closing).allIt(
       it.state.kind != LogosNSRuntimeControlRouteStateKind.Ready
     )
