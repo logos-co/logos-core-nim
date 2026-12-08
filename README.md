@@ -52,6 +52,7 @@ nimble --useSystemNim regen
 
 ## Documentation
 
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — comprehensive architecture guide: mental model, subsystem deep dives, Mermaid diagrams, and exact specification traceability across all 12 Logos Core specs.
 - [docs/STANDALONE-APP.md](docs/STANDALONE-APP.md) — step-by-step tutorial on hosting Logos Core inside a standalone C++20 application with Nix, Rust and C++20 modules, and remote Runtimes.
 - [docs/SPEC-STATUS.md](docs/SPEC-STATUS.md) — spec status and roadmap.
 - [docs/CONFORMANCE.md](docs/CONFORMANCE.md) — conformance claims and verification.
