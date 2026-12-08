@@ -29,6 +29,7 @@ android,ios test_host run
 android,ios test_host_authority run
 android,ios test_host_dylib skip builds liblogos_runtime and module libraries with the host's nim, maps them, and compiles C programs against them
 android,ios test_host_orchestrator skip builds liblogos_runtime with the host's nim, compiles a C program against it, and starts that program
+android,ios test_host_tutorial skip builds liblogos_runtime and module libraries from docs/STANDALONE-APP.md with the host's nim, compiles the C++20 host program, and runs local and remote examples
 android,ios test_hosted skip starts logos-module-host, which the host's nim builds, for hosted_dynamic instances a direct-static build refuses (G900)
 android,ios test_hosted_permissions skip starts logos-module-host, which the host's nim builds, for hosted_dynamic instances a direct-static build refuses (G900)
 android,ios test_hosted_routes skip starts logos-module-host, which the host's nim builds, for hosted_dynamic instances a direct-static build refuses (G900)

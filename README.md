@@ -52,6 +52,7 @@ nimble --useSystemNim regen
 
 ## Documentation
 
+- [docs/STANDALONE-APP.md](docs/STANDALONE-APP.md) — step-by-step tutorial on hosting Logos Core inside a standalone C++20 application with Nix, Rust and C++20 modules, and remote Runtimes.
 - [docs/SPEC-STATUS.md](docs/SPEC-STATUS.md) — spec status and roadmap.
 - [docs/CONFORMANCE.md](docs/CONFORMANCE.md) — conformance claims and verification.
 - [docs/HOST-CONFIG.md](docs/HOST-CONFIG.md) — host configuration and orchestrator.
