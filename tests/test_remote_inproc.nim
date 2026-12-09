@@ -23,6 +23,7 @@ when defined(posix):
     ../src/logos_core/runtime/
       [engine, host, host_config, host_config_types, remotepersist]
   import ../src/logos_core/testing/tls_fixtures
+  import ../src/logos_core/testing/slowdown
   from ../src/logos_core/runtime/bindings import
     bindingLegClosesForTests, resetBindingLegClosesForTests
   import ../src/logos_core/testing/kit/vault_impl
@@ -714,7 +715,9 @@ when defined(posix):
       inc n
     n
 
-  proc waitUntil(cond: proc(): bool, timeoutMs = 5_000): bool =
+  proc waitUntil(cond: proc(): bool, timeoutMs = 5_000 * Slow): bool =
+    ## [G1008] The bound only limits how long a case waits for what will
+    ## happen, so a sanitizer build gets `Slow` times as long.
     let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
     while getMonoTime() < deadline:
       if cond():
@@ -1574,6 +1577,22 @@ when defined(posix):
           LogosNSRuntimeControlListRemoteListenersResponse.decode(lrl.bytes).tryGet
         require resp.listeners.len == 1
         check not resp.listeners[0].enabled
+        # [G1008] Nothing listens: a connection is refused, not only the listing
+        # changed.
+        block:
+          let (rtA, rcA) = startInProcRuntime(
+            makeRuntimeConfig(aDir, partyA, buildSnapshot([partyB]), keyA, polA)
+          )
+          defer:
+            stopAndDestroy(rtA)
+          var remRc: LogosRuntimeControlBinding
+          let refused = connectRem(rcA, partyB.id, portB, remRc)
+          checkpoint(
+            "connect to the disabled listener: " & $refused.code & " " & refused.msg
+          )
+          check refused.code == ecTransport
+          if refused.code == ecOk:
+            remRc.vtable.release(addr remRc)
 
         # Re-enable listener, then disable meter export
         check rcCall(
@@ -1887,6 +1906,73 @@ when defined(posix):
         var remRc: LogosRuntimeControlBinding
         let conn = connectRem(rcP, partyB.id, portB, remRc)
         check conn.code == ecTransport
+
+    test "[G125 (b)] [G1008] a revoked enrollment is refused, inbound at the handshake and outbound before it, and the same peer active is accepted":
+      resetClients()
+      let dir = caseDir("revoked")
+      let portB = freePort()
+      let keyA = writeKeyFile(dir / "a", partyA)
+      let keyB = writeKeyFile(dir / "b", partyB)
+      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      proc revokedSnapshot(p: Party): seq[byte] =
+        LcnRchMessage(
+          kind: LcnRchMessageKind.lcn_Rch_snapshot,
+          arm_lcn_Rch_snapshot: LcnRchSnapshot(
+            revision: 1,
+            anchors: @[LcnRchAnchor(id: p.anchorId, certificate: p.cert)],
+            records: @[
+              LcnRchRecord(
+                runtime_instance_id: p.id,
+                revision: 1,
+                status:
+                  LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Revoked),
+                keys: @[],
+              )
+            ],
+          ),
+        ).encode().tryGet
+
+      proc startB(sub: string, snapshot: seq[byte]): ptr LogosRuntimeHandle =
+        startInProcRuntime(
+          makeRuntimeConfig(
+            dir / sub, partyB, snapshot, keyB, polB, listeners = @[cfgListener(portB)]
+          )
+        )[0]
+
+      proc tryConnect(
+          aSnapshot: seq[byte], aDir: string
+      ): tuple[code: ErrorCode, msg: string] =
+        let (rtA, rcA) = startInProcRuntime(
+          makeRuntimeConfig(dir / aDir, partyA, aSnapshot, keyA, polA)
+        )
+        defer:
+          stopAndDestroy(rtA)
+        var remRc: LogosRuntimeControlBinding
+        result = connectRem(rcA, partyB.id, portB, remRc)
+        if result.code == ecOk:
+          remRc.vtable.release(addr remRc)
+
+      # Inbound: B holds A revoked, A holds B active.
+      block:
+        let rtB = startB("b-revoked", revokedSnapshot(partyA))
+        defer:
+          stopAndDestroy(rtB)
+        let inbound = tryConnect(buildSnapshot([partyB]), "a-in")
+        checkpoint("inbound, A revoked at B: " & $inbound.code & " " & inbound.msg)
+        check inbound.code == ecTransport
+      # Outbound: A holds B revoked; B, holding A active, would accept. A revoked
+      # record is not enrolled, so `connect_remote` refuses it before any
+      # handshake, with the non-revealing NOT_AUTHORISED (RUNTIME l.2655).
+      block:
+        let rtB = startB("b-active", buildSnapshot([partyA]))
+        defer:
+          stopAndDestroy(rtB)
+        let outbound = tryConnect(revokedSnapshot(partyB), "a-out")
+        checkpoint("outbound, B revoked at A: " & $outbound.code & " " & outbound.msg)
+        check outbound.code == ecNotAuthorised
+        let accepted = tryConnect(buildSnapshot([partyB]), "a-ok")
+        check accepted.code == ecOk
 
     test "[G125 (b)] [G340] [A-C6] preserves host SIGPIPE disposition and leaks zero file descriptors across repeated create/destroy cycles":
       proc querySigaction(
