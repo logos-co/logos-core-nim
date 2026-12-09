@@ -74,7 +74,16 @@ when defined(linux) or defined(macosx):
     else:
       getEnv("CXX", "c++")
 
-  proc sanitizerNimFlags(): seq[string] =
+  proc sanitizerNimFlags(source: string): seq[string] =
+    ## [IMPL] A source under the checkout reads the root config.nims, which turns `-d:asan`
+    ## or `-d:tsan` into the sanitizer flags and compiles `tests/support/sanitizers.c`
+    ## itself (hostbuild and kitbuild pass only the define for that reason). Naming
+    ## sanitizers.c here too linked it twice ("multiple definition of
+    ## `__asan_default_options'"). A source outside the checkout (`LCN_TMP_DIR`
+    ## elsewhere) reads no such file and gets the flags from here.
+    when defined(asan) or defined(tsan):
+      if source.absolutePath.isRelativeTo(repo):
+        return @[(when defined(asan): "-d:asan" else: "-d:tsan")]
     when defined(asan):
       @[
         "-d:asan",
@@ -1508,7 +1517,8 @@ int main(int argc, char** argv) {
             "-d:lcnInProcessRemote",
             "--noNimblePath",
             "--nimcache:" & (work / "nc-runtime"),
-          ] & sanitizerNimFlags() & macosXcodeNimFlags() & nimPaths
+          ] & sanitizerNimFlags(repo / "src" / "liblogos_runtime.nim") &
+          macosXcodeNimFlags() & nimPaths
         when defined(release):
           rtCmd.add("-d:release")
         when defined(macosx):
@@ -1538,7 +1548,7 @@ int main(int argc, char** argv) {
               "-d:noSignalHandler",
               "--noNimblePath",
               "--nimcache:" & (work / ("nc-" & stem)),
-            ] & sanitizerNimFlags() & macosXcodeNimFlags() & nimPaths
+            ] & sanitizerNimFlags(work / src) & macosXcodeNimFlags() & nimPaths
           when defined(release):
             args.add("-d:release")
           if linkFlag.len > 0:
