@@ -1971,6 +1971,9 @@ when defined(posix):
         let outbound = tryConnect(revokedSnapshot(partyB), "a-out")
         checkpoint("outbound, B revoked at A: " & $outbound.code & " " & outbound.msg)
         check outbound.code == ecNotAuthorised
+        # Refused at enrollment, before the handshake: there the verifier's own
+        # refusal (step 3, "is revoked") would read "peer check failed: ...".
+        check outbound.msg == "not authorised"
         let accepted = tryConnect(buildSnapshot([partyB]), "a-ok")
         check accepted.code == ecOk
 
