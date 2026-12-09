@@ -5,7 +5,8 @@ permission is a name that a selected **permission profile** defines, with one de
 **constraints** value its definition's CDDL admits (CA §3.5 l.383-388). This page is the
 deployment document for the profile this repository ships (CA l.388, l.404; BCP l.369), and for how
 the Runtime applies an instance's permission settings (RUNTIME §9.3 l.2450-2532). DECISIONS I93
-records how it is built; G110, G279, G280 and G283 record the choices.
+records how it is built; G110, G279, G280 and G283 record the choices, and G990 to G999 the
+sandbox placement (Track B, with the fixes of Fable's review of 2026-12-09).
 
 ## The profiles
 
@@ -39,6 +40,16 @@ Sandboxed consumer hosts never access `runtime.endpoint_dir` or call `connect(AF
 Runtime brokers authorized local-transport route connections over the carrier (`SCM_RIGHTS` on
 POSIX, `WSADuplicateSocketW` on Windows).
 
+The Module Loader's start checks that the host carries a sandbox policy exactly when the placement
+is `sandbox`, and fails the realization `realization-failed` otherwise, before anything is staged or
+spawned (LOADER l.428, l.665-666; G996). The operating system is probed once per process; the
+Loader's advertisement, the Runtime's policy and the authority's `enforceable` use that one answer.
+
+**Granting a v2 permission takes two writes.** The instance's permission settings name it, and,
+under `capability-authority`, an authority rule or grant the operator writes allows it: the
+bootstrap rules carry only the ambient scope (`compose.nim`), so without such a rule a sandboxed
+instance whose settings name `fs-read` is refused at admission.
+
 All six OS-enforced definitions have `enforcement = epOperatingSystem`, `containment = true`,
 `unenforceable = ueFailOperation` (fail closed), and `revoked = rvStopExecution`. They are **refused**
 on `direct_*` and `hosted_dynamic(process)` placements (`CAP-0084`), and `logos-core-nim.host-ambient`
@@ -50,8 +61,8 @@ unconstrained for containment.
 
 | Name | Supporting schema | Constraints & Containment |
 |---|---|---|
-| `logos-core-nim.fs-read` | `permissions/fs_read.cddl` | `{ paths: [* tstr] }` — normalized absolute paths (no `..`, no trailing `/`). Canonicalized via `realpath` before OS enforcement. Containment: every narrow path equals or is a subpath of a broad path. |
-| `logos-core-nim.fs-write` | `permissions/fs_write.cddl` | `{ paths: [* tstr] }` — same form & containment as `fs-read`, with no-execute enforcement. Fails closed if any canonicalized path overlaps or encloses Runtime `store_dir`, `work_dir`, or `endpoint_dir`. |
+| `logos-core-nim.fs-read` | `permissions/fs_read.cddl` | `{ paths: [* tstr] }` — normalized absolute paths (no `..`, no trailing `/`). At each start every path must be its own canonical form (`realpath`): a path with a symbolic link on it is refused, by the Runtime and again by the Module Host at lockdown (G997). On macOS write `/private/var/...`, not `/var/...`. Containment: every narrow path equals or is a subpath of a broad path, compared as text, which the canonical rule makes a comparison of what is reached. |
+| `logos-core-nim.fs-write` | `permissions/fs_write.cddl` | `{ paths: [* tstr] }` — same form, canonical rule & containment as `fs-read`, with no-execute enforcement. Fails closed if any path overlaps or encloses Runtime `store_dir`, `work_dir`, or `endpoint_dir`. |
 | `logos-core-nim.net-outbound` | `permissions/net_outbound.cddl` | `{ ? protocols: [* ("tcp" / "udp")], ? scope: "loopback" / "any", ? tcp_ports: [* uint16] }`. Containment: `loopback <= any`, protocol/port subset, absent broad field unconstrained. |
 | `logos-core-nim.net-listen` | `permissions/net_listen.cddl` | Same constraints and containment as `net-outbound`. |
 | `logos-core-nim.process-spawn` | `permissions/process_spawn.cddl` | `{ ? max_processes: uint16 }` (`1..1024`). Containment: `narrow.max_processes <= broad.max_processes` (absent broad = unconstrained). |
@@ -60,15 +71,47 @@ unconstrained for containment.
 ### Platform enforcement matrix & fail-closed boundaries
 
 The Module Loader advertises `placement: "sandbox"` **only** when the startup platform probe succeeds;
-when unavailable (for example, Linux kernels without Landlock, or macOS already running inside an outer
-Seatbelt sandbox such as Nix builds), the Loader omits `sandbox` and `realize` fails closed with
-`unsupported-strategy` (`LDR-0067`) without loading module code.
+when unavailable (for example, Linux kernels without Landlock, macOS already running inside an outer
+Seatbelt sandbox such as Nix builds, and Windows, see below), the Loader omits `sandbox` and `realize`
+fails closed with `unsupported-strategy` (`LDR-0067`) without loading module code.
+
+"Enforced" below is what the backend sets; "tested" is what a live case of `tests/test_sandbox.nim`
+shows on that system. CI's Linux `nimble` jobs (x86_64) set `LCN_SANDBOX_LIVE_REQUIRED=1`, so
+those cases fail there when they would be skipped (G999); on macOS they run in the `nimble` jobs
+without that setting, and are skipped inside Nix builds, which already run in a Seatbelt sandbox.
 
 | Platform | Mechanism | Enforced | Fails closed (unenforceable) |
 |---|---|---|---|
-| **Linux** (x86_64, aarch64) | Landlock LSM (ABI v1–v6+) + `NO_NEW_PRIVS` + seccomp-bpf (with `AUDIT_ARCH_*` check) + `setrlimit` | Default-deny FS + `state_dir` RW/noexec, `fs-read` (`RX` when `process-spawn` is granted), `fs-write` (noexec), `AF_UNIX` blocked, `net-outbound`/`net-listen` (`scope: "any"`, `tcp_ports` on ABI >= 4, `AF_NETLINK` `NETLINK_ROUTE` only when net granted), `process-spawn` (threads allowed via `CLONE_THREAD`, `clone3` returns `ENOSYS`), `RLIMIT_NOFILE`/`FSIZE`/`CPU`, ABI v6 abstract-socket/signal scoping | `scope: "loopback"`, `tcp_ports` on Landlock ABI < 4, `max_memory_bytes`, `max_processes`, `net-listen` UDP without `net-outbound` UDP, `net-outbound` UDP with TCP-only `net-listen`, asymmetric TCP direction with UDP on Landlock ABI < 4, `process-spawn` with `fs-read` enclosing `state_dir` or `fs-write` (W^X) |
-| **macOS** | Seatbelt (`sandbox_init`, probed via `sandbox_check`) + `setrlimit` | Default-deny FS + `state_dir` RW/noexec, `fs-read` (`file-map-executable` when `process-spawn` is granted), `fs-write` (trailing W^X `noexec`), all `realpath`-canonicalized & SBPL-escaped, `AF_UNIX` blocked, `net-outbound`/`net-listen` (`protocols`, `scope: "loopback" / "any"`, `tcp_ports`), `process-spawn`, `RLIMIT_NOFILE`/`FSIZE`/`CPU` | Nested Seatbelt (`sandbox_check != 0` omits `sandbox`), `max_memory_bytes`, `max_processes` |
-| **Windows** | AppContainer (`CreateAppContainerProfile` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`) + extended Job Object + child-process mitigation + serialized scoped DACLs (revoked & profile deleted before end confirmation) | Default-deny FS + per-instance DACLs (`fs-read` RO or RX when `process-spawn` is granted, `fs-write`/`state_dir` Modify/noexec), `net-outbound`/`net-listen` (`internetClient` / `internetClientServer` + `privateNetworkClientServer`), `process-spawn` + `max_processes`, `max_memory_bytes`, `max_cpu_seconds` | `scope: "loopback"`, `tcp_ports`, protocol-specific TCP-only or UDP-only filtering, `net-listen` without `net-outbound`, `max_open_files`, `max_file_size_bytes`, `process-spawn` with `fs-read` enclosing `state_dir` or `fs-write` (W^X) |
+| **Linux** (x86_64, aarch64) | Landlock LSM (ABI v1–v6+) + `NO_NEW_PRIVS` + seccomp-bpf (with `AUDIT_ARCH_*` check) + `setrlimit` | Default-deny FS + `state_dir` RW/noexec, `fs-read` (`RX` when `process-spawn` is granted), `fs-write` (noexec), `AF_UNIX` blocked, `net-outbound`/`net-listen` (`scope: "any"`, `tcp_ports` on ABI >= 4, `AF_NETLINK` `NETLINK_ROUTE` only when net granted), `process-spawn` (threads allowed via `CLONE_THREAD`, `clone3` returns `ENOSYS`), `RLIMIT_NOFILE`/`FSIZE`/`CPU`, ABI v6 abstract-socket scoping. The filter also refuses: x32 call numbers on x86_64; `kill`, `tkill`, `tgkill`, `rt_(tg)sigqueueinfo`, `pidfd_open`, `prlimit64`, `F_SETOWN` aimed anywhere but the host itself, and `F_SETOWN_EX`, `FIOSETOWN`, `SIOCSPGRP` (from ABI 6 with `process-spawn`, Landlock's signal scope confines the signals instead); a file's mode, owner, extended attributes and times by path (`chmod`, `chown`, `*xattr`, `utime(n)sat` with a path, …), the descriptor forms staying; `truncate` by path below ABI 3; `TIOCSTI` and `TIOCLINUX` on any descriptor (G996). Granted paths must be canonical (G997). | `scope: "loopback"`, `tcp_ports` on Landlock ABI < 4, `max_memory_bytes`, `max_processes`, `net-listen` UDP without `net-outbound` UDP, `net-outbound` UDP with TCP-only `net-listen`, asymmetric TCP direction with UDP on Landlock ABI < 4, `process-spawn` with `fs-read` enclosing `state_dir` or `fs-write` (W^X), a granted path with a symbolic link on it |
+| **macOS** | Seatbelt (`sandbox_init`, probed via `sandbox_check`) + `setrlimit` | Default-deny FS + `state_dir` RW/noexec, `fs-read` (`file-map-executable` when `process-spawn` is granted), `fs-write` (trailing W^X `noexec`), all canonical (G997) & SBPL-escaped, `AF_UNIX` blocked, `net-outbound`/`net-listen` (`protocols`, `scope: "loopback" / "any"`, `tcp_ports`), `process-spawn`, `RLIMIT_NOFILE`/`FSIZE`/`CPU`, signals to the host itself only, metadata writes outside the grants denied (default deny) | Nested Seatbelt (`sandbox_check != 0` omits `sandbox`), `max_memory_bytes`, `max_processes`, a granted path with a symbolic link on it |
+| **Windows** | **Not advertised** (G998). An AppContainer backend exists (`CreateAppContainerProfile` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, an extended Job Object, child-process mitigation, scoped DACLs), but it has never passed a live suite, and Fable's review found four defects (W1–W4). The probe answers "unsupported" unless the build sets `-d:lcnWindowsSandbox`. | Nothing: no Windows deployment claims sandbox enforcement. | `placement: "sandbox"` itself: `realize` fails `unsupported-strategy` |
+
+### What the Linux sandbox does not confine
+
+Listed so that no document claims more (Fable's review, findings 2, 4, 6, 7, 10 to 12; G996):
+
+- **Metadata reads and watches**: `stat`, `access`, `readlink`, `getxattr`, `listxattr`, `statfs`
+  and `inotify` work on any path, so a module learns which files exist, their sizes, owners, modes and
+  times, and when they change.
+- **Children below ABI 6.** With `process-spawn` on a kernel below Landlock ABI 6 (Linux 6.12), a
+  child inherits the filter with the host's process id in it: it may signal the host but not itself,
+  so `raise()` and `abort()` in a child do not deliver their signal.
+- **Other processes' scheduling**: `setpriority`, `sched_setaffinity` and `sched_setscheduler` on
+  another process of the user (within what an unprivileged user may do) are not filtered.
+- **`socketpair`** is not filtered: a datagram socket of the pair can send to any path-named datagram
+  socket, such as the journal's.
+- **No execute** means no `execve` from the state directory and `fs-write` paths; mapping a written
+  file as code is not stopped.
+- **Staged libraries.** The sandbox reads and executes the directory of its staged library, which
+  every hosted module shares, so it can read the other modules' libraries.
+- **Guard rails on granted paths** cover `fs-write` on the work, endpoint and store directories only:
+  `fs-read` on those, or `fs-write` on the state root, another instance's state or the directory of the
+  host program, is not refused. These paths come from the operator's settings.
+- **The inherited standard output and error** stay the Runtime's: a module can write to them.
+
+On macOS Seatbelt's default deny covers signals (to the host itself only) and metadata writes; the
+metadata reads, staged libraries and guard rails above hold there as well. The other items were not
+checked on macOS.
 
 ## `logos-core-nim.host-ambient`
 
@@ -89,13 +132,16 @@ constraints are the empty map, so a profile entry for "network only" or "this di
 not exist here (G283). A module in a direct implementation runs in the host's address space, so
 nothing between the module and the host's facilities could hold such a limit (SECURITY l.203-205).
 
-**What is not enforced.**
-- No per-class or per-resource limit, no sandbox, container or operating-system enforcement (outside Tier 5:
-  DECISIONS D16).
+**What is not enforced** for an instance holding `host-ambient` (`direct_*` and
+`hosted_dynamic(process)`; a `sandbox` instance cannot hold it):
+- No per-class or per-resource limit, no sandbox, container or operating-system enforcement: those
+  belong to `permission-profile.v2` under `placement: "sandbox"` (G990), and containers to no
+  profile.
 - No per-module device restriction: the profile claims none, so CA l.406-407 do not apply (CAP-0292,
   CAP-0293).
-- No permission is enforced by a module provider (CA l.417-420 do not apply, G286).
-- The Module Loader enforces nothing of its own (G280): it receives no decision, grant or settings.
+- No permission is enforced by a module provider (CA l.417-420 do not apply, G286 as amended by G993).
+- The Module Loader enforces nothing of its own for these placements (G280): it receives no decision,
+  grant or settings. For `sandbox` the Loader and the Module Host enforce the compiled policy (G990).
 
 ## In policy
 
@@ -173,9 +219,9 @@ admission (DECISIONS I93, part 4b-4c):
 
 - **Admission** (CA l.345-349; CAP-0065, CAP-0066). The Runtime refuses a start before the Loader is
   asked to realize the host's process, exactly as above. The execution decision's execution scope
-  names the mode `local-transport` and the placement `process` (G272), beside the permission scopes.
-  `process` is the only placement in 4b; a decision allowing a sandbox or a container is an
-  evaluation failure.
+  names the mode `local-transport` and the placement the instance's record selects (G272, amended by
+  G992), beside the permission scopes. A decision allowing `sandbox` is enforceable only when the
+  operating-system probe succeeded; a container is always an evaluation failure.
 - **The snapshot.** A module in a host calls `get_execution_permissions` through its own Runtime
   Control binding and gets its realization's snapshot, as in process.
 - **Reconciliation.** A replacement stops the hosted instance; its host is released and ends, then

@@ -70,7 +70,7 @@ table (each unit with its reason: the workspace's `tier5-plans/step5-0-pkg-recou
 | F | Remote Runtimes (RUNTIME §9, §9.3; INTERFACE §5.2) | RUN 126; IFC 20 | 5-7a, 5-7b |
 | G | Windows local transport (TRANSPORT §8.2.1) | TRN 17; **claimed by 5-4 (TRN-0352) and 5-9 (TRN-0351, TRN-0353..0367; I177)** | 5-4 (spike, G329-G333), 5-9 |
 | H | The reverse mapper (INTERFACE §3) | IFC 152, and IFC-0887, IFC-0904 to re-evidence; **claimed by 5-1 (I98)** | 5-1 |
-| K | Mobile baseline (`SEC-0044` retired at `6cac8335`; M1/M2 direct-static builds and demo acceptance documented in [docs/MOBILE.md](MOBILE.md) with no mobile conformance claim); sandbox and container placements, OS-enforced permissions, mobile Package Manager (`G105`/`G490`), and mobile remote transport (`G125`) stay outside Tier 5 | SEC 0 (retired) | outside Tier 5: M12 |
+| K | Mobile baseline (`SEC-0044` retired at `6cac8335`; M1/M2 direct-static builds and demo acceptance documented in [docs/MOBILE.md](MOBILE.md) with no mobile conformance claim). The `sandbox` placement with OS-enforced permissions (`permission-profile.v2`) is built after Tier 5 on Linux and macOS (Track B and its fixes, G990-G999; Windows does not advertise it, G998), claimed through the CAP inspection items re-read for it; container placement, mobile Package Manager (`G105`/`G490`), and mobile remote transport (`G125`) stay outside Tier 5 | SEC 0 (retired) | outside Tier 5: M12; `sandbox`: Track B |
 | | **Total** | **676**: PKG 308, RUN 133, IFC 172, TRN 58, BCP 4, SEC 1 | |
 
 The 308 PKG units by step (`PKG-` omitted):
@@ -162,10 +162,11 @@ TF-54 to TF-62 (DECISIONS, "Open items"). TL-01, TL-02, TF-04, TF-12, TF-14 and 
 
 ### Inspection items that hold only while a feature is absent
 
-- CAP-0075 to CAP-0082 (one permission, `logos-core-nim.host-ambient`; G283) and CAP-0292 to CAP-0297
-  (not applicable; G286): re-checked only if a finer permission profile, OS enforcement or a sandbox or
-  container placement is built, which is area K, outside Tier 5. LOADER has no such item: an
-  unadvertised placement is absent (LOADER l.255).
+- CAP-0075 to CAP-0082 (the permission profiles; G283, G991) and CAP-0292 to CAP-0297 (not applicable;
+  G286 as amended by G993): re-read for `permission-profile.v2` and the `sandbox` placement (Track B,
+  G990-G999), and re-checked again only if a container placement, another enforcement point, another
+  profile or Windows sandbox enforcement is built. LOADER has no such item: an unadvertised placement
+  is absent (LOADER l.255), as `sandbox` is on Windows (G998).
 - RUN-0488 (facades come with remote transport) and the claimed RUN units whose evidence shows only that
   there is no remote: step 5-7 re-opens them.
 - `docs/DEPLOYMENT.md`'s `None` and `Not supported` rows that name Tier 5 change with the step that builds
