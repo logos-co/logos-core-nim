@@ -84,6 +84,10 @@ when defined(posix):
     path: cstring, outErrno: ptr cint
   ): cint {.importc: "lcn_probe_fd_meta", cdecl.}
 
+  proc cFileSetattr(
+    path: cstring, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_file_setattr", cdecl.}
+
   proc cTtyIoctl(
     linuxConsole: cint, outErrno: ptr cint
   ): cint {.importc: "lcn_probe_tty_ioctl", cdecl.}
@@ -261,7 +265,7 @@ proc probeInit(
           )
         of "setown-parent":
           lines.add(outcome(cmd, cSetownParent(addr errn), errn))
-        of "chmod", "chown", "utimes", "setxattr", "fd-meta":
+        of "chmod", "chown", "utimes", "setxattr", "fd-meta", "file-setattr":
           let path =
             if parts.len > 1:
               parts[1]
@@ -277,6 +281,8 @@ proc probeInit(
               cUtimes(cstring(path), addr errn)
             of "setxattr":
               cSetxattr(cstring(path), addr errn)
+            of "file-setattr":
+              cFileSetattr(cstring(path), addr errn)
             else:
               cFdMeta(cstring(path), addr errn)
           lines.add(outcome(cmd, rc, errn))

@@ -31,9 +31,20 @@ typedef struct {
   uint64_t max_cpu_seconds;
 } lcn_sandbox_linux_cfg_t;
 
-/* Returns detected Landlock ABI version (>= 1) when Landlock + seccomp are
-   available on this kernel and architecture, or 0 if unsupported. */
+/* [G996; owner 2026-12-09, "Kernel 6.2+ only"] The lowest Landlock ABI the
+   sandbox runs on. Below ABI 3 truncation is not a right Landlock handles, so
+   open(path, O_RDONLY | O_TRUNC) empties a file the module may only read: the
+   Runtime does not advertise `sandbox` there, and the host refuses to apply. */
+#define LCN_SANDBOX_LINUX_MIN_ABI 3
+
+/* The detected Landlock ABI (>= 1) when Landlock and seccomp are available on
+   this kernel and architecture, else 0. The raw value: the caller compares it
+   with LCN_SANDBOX_LINUX_MIN_ABI (lcn_sandbox_linux_abi_check). */
 int lcn_sandbox_linux_probe(void);
+
+/* 0 when `abi` reaches LCN_SANDBOX_LINUX_MIN_ABI; else -1 with the reason in
+   errbuf. lcn_sandbox_linux_apply calls it first. */
+int lcn_sandbox_linux_abi_check(int abi, char *errbuf, int errcap);
 
 /* Installs setrlimit, PR_SET_NO_NEW_PRIVS, Landlock FS/Net/Scope rules, and
    seccomp-bpf on the current (single-threaded) process. Returns 0 on success,

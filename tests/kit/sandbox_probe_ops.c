@@ -347,6 +347,21 @@ int lcn_probe_setxattr(const char *path, int *out_errno) {
 #endif
 }
 
+int lcn_probe_file_setattr(const char *path, int *out_errno) {
+#ifdef __linux__
+  /* file_setattr(AT_FDCWD, path, &attr, sizeof attr, 0), Linux 6.17 (469 on
+     every architecture); a kernel without it answers ENOSYS, the filter
+     EPERM. The attributes are all zero. */
+  unsigned char attr[24];
+  memset(attr, 0, sizeof attr);
+  return probe_result((int)syscall(469, AT_FDCWD, path, attr, sizeof attr, 0), out_errno);
+#else
+  (void)path;
+  if (out_errno) *out_errno = 0;
+  return -2;
+#endif
+}
+
 int lcn_probe_fd_meta(const char *path, int *out_errno) {
   /* The descriptor forms on a file the module may open: fchmod, futimens. */
   int fd = open(path, O_RDONLY);

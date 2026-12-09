@@ -72,6 +72,9 @@
 #ifndef __NR_removexattrat
 #define __NR_removexattrat 466
 #endif
+#ifndef __NR_file_setattr
+#define __NR_file_setattr 469 /* Linux 6.17 */
+#endif
 
 /* x86_64's x32 ABI: the same AUDIT_ARCH_X86_64, with bit 30 of the call
    number set (the kernel's __X32_SYSCALL_BIT). */
@@ -157,6 +160,22 @@ int lcn_sandbox_linux_probe(void) {
 #endif
 }
 
+int lcn_sandbox_linux_abi_check(int abi, char *errbuf, int errcap) {
+  if (abi < 1) {
+    set_err(errbuf, errcap, "Landlock LSM is unavailable on this kernel");
+    return -1;
+  }
+  if (abi < LCN_SANDBOX_LINUX_MIN_ABI) {
+    if (errbuf && errcap > 0)
+      snprintf(errbuf, (size_t)errcap,
+               "Landlock ABI %d is below %d, the sandbox's floor (Linux 6.2): "
+               "below it open() with O_TRUNC empties a file the module may only read",
+               abi, LCN_SANDBOX_LINUX_MIN_ABI);
+    return -1;
+  }
+  return 0;
+}
+
 static int apply_rlimit(int res, uint64_t limit, const char *name,
                         char *errbuf, int errcap) {
   struct rlimit cur;
@@ -231,7 +250,9 @@ static int add_ll_path(int ruleset_fd, const char *path, uint64_t access,
     snprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", fd);
     ssize_t n = readlink(fdpath, actual, sizeof actual - 1);
     if (n >= 0) actual[n] = '\0';
-    if (S_ISLNK(st.st_mode) || (n >= 0 && strcmp(actual, path) != 0)) {
+    /* [G997; Fable's Track B fixes review, finding 5] What cannot be read
+       back cannot be shown to be the granted path: refused too. */
+    if (S_ISLNK(st.st_mode) || n < 0 || strcmp(actual, path) != 0) {
       close(fd);
       return grant_not_canonical(errbuf, errcap);
     }
@@ -616,6 +637,9 @@ static int install_seccomp(const lcn_sandbox_linux_cfg_t *cfg, int abi,
 #endif
   bpf_deny_nr(&b, __NR_setxattrat, ret_eperm);
   bpf_deny_nr(&b, __NR_removexattrat, ret_eperm);
+  /* [G996] The path form of the inode's fs attributes (Linux 6.17), named in
+     Fable's Track B fixes review, finding 4. */
+  bpf_deny_nr(&b, __NR_file_setattr, ret_eperm);
 #ifdef __NR_utime
   bpf_deny_nr(&b, __NR_utime, ret_eperm);
 #endif
@@ -636,12 +660,6 @@ static int install_seccomp(const lcn_sandbox_linux_cfg_t *cfg, int abi,
   bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
   bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_eperm));
 #endif
-  /* Below Landlock ABI 3 truncation is not a handled right: truncate() by
-     path is refused there; ftruncate() needs a descriptor opened for write. */
-#ifdef __NR_truncate
-  if (abi < 3) bpf_deny_nr(&b, __NR_truncate, ret_eperm);
-#endif
-
   /* Always-blocked dangerous syscalls. */
 #ifdef __NR_ptrace
   bpf_deny_nr(&b, __NR_ptrace, ret_eperm);
@@ -794,10 +812,7 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
   }
 
   int abi = lcn_sandbox_linux_probe();
-  if (abi < 1) {
-    set_err(errbuf, errcap, "Landlock LSM is unavailable on this kernel");
-    return -1;
-  }
+  if (lcn_sandbox_linux_abi_check(abi, errbuf, errcap) != 0) return -1;
 
   /* [B-C6 / Q7 / CAP-0084] Fail closed on constraints Linux cannot enforce. */
   if (cfg->max_memory_bytes > 0) {
@@ -903,8 +918,9 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
       LCN_LL_FS_MAKE_CHAR | LCN_LL_FS_MAKE_DIR | LCN_LL_FS_MAKE_REG |
       LCN_LL_FS_MAKE_SOCK | LCN_LL_FS_MAKE_FIFO | LCN_LL_FS_MAKE_BLOCK |
       LCN_LL_FS_MAKE_SYM;
-  if (abi >= 2) handled_fs |= LCN_LL_FS_REFER;
-  if (abi >= 3) handled_fs |= LCN_LL_FS_TRUNCATE;
+  /* [G996] apply refuses below LCN_SANDBOX_LINUX_MIN_ABI (3), so REFER (ABI 2)
+     and TRUNCATE (ABI 3) are always handled. */
+  handled_fs |= LCN_LL_FS_REFER | LCN_LL_FS_TRUNCATE;
   if (abi >= 5) handled_fs |= LCN_LL_FS_IOCTL_DEV;
 
   uint64_t handled_net = 0;

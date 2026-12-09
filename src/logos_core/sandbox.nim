@@ -68,6 +68,29 @@ when defined(linux) and not defined(android) and not DirectStaticOnly:
     importc: "lcn_sandbox_linux_probe", header: SandboxLinuxHeader
   .}
 
+  var cSandboxLinuxMinAbi {.
+    importc: "LCN_SANDBOX_LINUX_MIN_ABI", header: SandboxLinuxHeader
+  .}: cint
+
+  proc cSandboxLinuxAbiCheck(
+    abi: cint, errbuf: ptr char, errcap: cint
+  ): cint {.importc: "lcn_sandbox_linux_abi_check", header: SandboxLinuxHeader.}
+
+  proc minLandlockAbi*(): int =
+    ## [G996; owner 2026-12-09, "Kernel 6.2+ only"] The lowest Landlock ABI
+    ## the sandbox runs on (`LCN_SANDBOX_LINUX_MIN_ABI`, one value for the
+    ## Runtime's probe and the host's apply).
+    int(cSandboxLinuxMinAbi)
+
+  proc landlockAbiCheck*(abi: int): Result[void, string] =
+    ## [G996] The host's check before it applies anything: the reason when
+    ## `abi` is below the floor.
+    var buf: array[256, char]
+    if cSandboxLinuxAbiCheck(cint(abi), addr buf[0], cint(buf.len)) == 0:
+      ok()
+    else:
+      err($cast[cstring](addr buf[0]))
+
   proc cSandboxLinuxApply(
     cfg: ptr SandboxLinuxCfg, errbuf: ptr char, errcap: cint
   ): cint {.importc: "lcn_sandbox_linux_apply", header: SandboxLinuxHeader.}
@@ -155,6 +178,7 @@ import std/atomics
 
 when defined(lcnTestHooks):
   var forceUnsupportedForTests: Atomic[bool]
+  var landlockAbiForTests: Atomic[int]
   var skipGrantCheckForTests: Atomic[bool]
   var dropPolicyForTests: Atomic[bool]
 
@@ -163,6 +187,12 @@ when defined(lcnTestHooks):
     ## excepted when it was made earlier: a test makes the two disagree with
     ## it (Fable's finding 3).
     forceUnsupportedForTests.store(on)
+
+  proc setLandlockAbiForTests*(abi: int) =
+    ## [G996] The Landlock ABI the Runtime's probe answers from now on, in
+    ## place of the kernel's; 0 restores the kernel's. The host process is not
+    ## affected: it probes for itself.
+    landlockAbiForTests.store(abi)
 
   proc setSkipGrantCheckForTests*(on: bool) =
     ## The Runtime passes a non-canonical granted path through, as it is, so a
@@ -209,8 +239,13 @@ proc sandboxCapabilities*(): SandboxCapabilities =
   when DirectStaticOnly:
     SandboxCapabilities(supported: false, backend: "none")
   elif defined(linux) and not defined(android):
-    let abi = probeOnce()
-    if abi >= 1:
+    var abi = probeOnce()
+    when defined(lcnTestHooks):
+      if landlockAbiForTests.load != 0:
+        abi = landlockAbiForTests.load
+    # [G996; owner 2026-12-09, "Kernel 6.2+ only"] Below the floor (ABI 3,
+    # Linux 6.2) `sandbox` is not advertised, and a `sandbox` start is refused.
+    if abi >= minLandlockAbi():
       SandboxCapabilities(
         supported: true,
         backend: "linux-landlock-seccomp",
@@ -224,7 +259,7 @@ proc sandboxCapabilities*(): SandboxCapabilities =
         supportsCpuLimit: true,
       )
     else:
-      SandboxCapabilities(supported: false, backend: "none")
+      SandboxCapabilities(supported: false, backend: "none", landlockAbi: abi)
   elif defined(macosx) and not defined(ios):
     if probeOnce() != 0:
       SandboxCapabilities(

@@ -884,6 +884,46 @@ when defined(posix) or defined(windows):
             LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoiceKind.Sandbox
       e.finish()
 
+    when defined(linux) and not defined(android):
+      test "[G996] below Landlock ABI 3 the probe does not advertise sandbox, the Loader omits it, and a sandbox start is refused":
+        # Owner 2026-12-09, "Kernel 6.2+ only": the floor is ABI 3.
+        check minLandlockAbi() == 3
+        for abi in [1, 2]:
+          setLandlockAbiForTests(abi)
+          defer:
+            setLandlockAbiForTests(0)
+          let caps = sandboxCapabilities()
+          checkpoint("forced ABI " & $abi & ": " & $caps)
+          check not caps.supported
+          check caps.backend == "none"
+          check caps.landlockAbi == abi
+          check not sandboxSupported()
+          var cfg = sbConfig(probeSettings = @[])
+          let e = fixtureEngine(cfg)
+          discard e.create(sbProbeRecord(placement = "sandbox"), "probe").tryGet
+          discard e.start("probe")
+          let v = e.view("probe").tryGet
+          check v.state == msError
+          check failureOf(v) == "loader-unsupported-strategy"
+          e.finish()
+          check noHostLeft()
+        setLandlockAbiForTests(3)
+        check sandboxCapabilities().supported
+        check sandboxCapabilities().backend == "linux-landlock-seccomp"
+        setLandlockAbiForTests(0)
+
+      test "[G996] the host's check refuses a Landlock ABI below 3, naming the floor":
+        check landlockAbiCheck(0).isErr
+        check "unavailable" in landlockAbiCheck(0).error
+        for abi in [1, 2]:
+          let r = landlockAbiCheck(abi)
+          check r.isErr
+          if r.isErr:
+            check ("Landlock ABI " & $abi & " is below 3") in r.error
+            check "O_TRUNC" in r.error
+        for abi in [3, 4, 8]:
+          check landlockAbiCheck(abi).isOk
+
     test "LDR-0067: when OS sandbox is unsupported, Loader omits sandbox and returns loader-unsupported-strategy":
       setSandboxUnsupportedForTests(true)
       defer:
@@ -1448,7 +1488,7 @@ when defined(posix) or defined(windows):
         const Cmds = [
           "x32-socket", "kill-parent", "kill-self", "tgkill-self", "prlimit-parent",
           "prlimit-self", "setown-parent", "chmod", "chown", "utimes", "setxattr",
-          "chmod", "utimes", "fd-meta", "tiocsti", "tioclinux",
+          "chmod", "utimes", "fd-meta", "tiocsti", "tioclinux", "file-setattr",
         ]
         # Without process-spawn the filter confines signals at every Landlock ABI;
         # with it, below ABI 6 the filter still does and from ABI 6 Landlock's
@@ -1484,6 +1524,7 @@ when defined(posix) or defined(windows):
             "fd-meta " & inside,
             Cmds[14],
             Cmds[15],
+            "file-setattr " & canary,
           )
           let e = fixtureEngine(cfg)
           discard
@@ -1522,12 +1563,16 @@ when defined(posix) or defined(windows):
               check lines[12].refusedBy("utimes", [int(EPERM)])
               check lines[14].refusedBy("tiocsti", [int(EPERM)])
               check lines[15].refusedBy("tioclinux", [int(EPERM)])
+              # [G996] file_setattr by path: EPERM from the filter, also on a
+              # kernel without the call (which would answer ENOSYS).
+              check lines[16].refusedBy("file-setattr", [int(EPERM)])
             elif defined(macosx):
               # Seatbelt: signals to self only, writes outside the grants denied.
               check lines[1].refusedBy("kill-parent", [int(EPERM)])
               check lines[7].refusedBy("chmod", [int(EPERM), int(EACCES)])
               check lines[9].refusedBy("utimes", [int(EPERM), int(EACCES)])
               check lines[14].startsWith("tiocsti err ")
+              check lines[16] == "file-setattr n/a"
           e.finish()
         check getFilePermissions(canary) == {fpUserRead, fpUserWrite}
         check getLastModificationTime(canary) == canaryTime
