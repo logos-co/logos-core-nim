@@ -2841,9 +2841,14 @@ proc failAttempt(st: State, a: Attempt, f: Failure, cause = Opt.none(AbiFailure)
   x.endAttempted()
   x.state = msError
   x.failure = Opt.some(f)
-  if f.kind == fkLoader and f.loader == lecArtifactIntegrityFailed and f.reason.len > 0:
+  if f.kind == fkLoader and
+      f.loader in {lecArtifactIntegrityFailed, lecRealizationFailed} and f.reason.len > 0:
     # [IMPL-DECISION G505] The bytes the record expected, for the host's log: after an
     # adoption it says why the new library did not start. The reason stays internal.
+    # [G505 widened, Fable's Track B fixes review finding 8] A failed realization's
+    # reason too (LOADER l.633: diagnostic text only): a sandbox start check, a
+    # lockdown failure or a Module Host that was not created is otherwise
+    # `loader-realization-failed` with no word of why.
     let by = (if st.ldr.inst.isNil: LoaderModuleName else: st.ldr.inst.id)
     st.diagnose(
       "the realization of " & x.id & " failed: " & f.classification & ": " &

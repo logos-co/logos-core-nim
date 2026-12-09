@@ -1605,6 +1605,17 @@ when defined(posix) or defined(windows):
           checkpoint(seen)
           check v.state != msReady
           check failureOf(v) == "loader-realization-failed"
+          # [G505 widened; Fable's Track B fixes review, finding 8] The host's
+          # log says why, in the Loader's words.
+          let diag = e.diagnostics.filterIt("the realization of probe failed: " in it)
+          checkpoint("diagnostics: " & $diag)
+          # The Loader's words are quoted and attributed to it (BCP l.558).
+          check diag.anyIt(
+            (
+              "loader-realization-failed: \"the sandbox placement came with no OS " &
+              "sandbox policy\" (text from "
+            ) in it
+          )
           # The module never ran: unsandboxed, it would have read /etc/passwd.
           check not fileExists(stateDir / "sandbox.out")
           e.finish()
