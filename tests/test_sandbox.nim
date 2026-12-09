@@ -17,10 +17,18 @@
 ##   - carrier-brokered Logos IPC (`SCM_RIGHTS`) succeeds for a sandboxed
 ##     consumer with `permissions: []` while direct AF_UNIX connect to the
 ##     provider's endpoint fails with `EPERM`/`EACCES` (B-C1);
-##   - `fs-read`, `fs-write` (including symlink canonicalization B-C5),
-##     `store_dir` overlap refusal, live revocation via
+##   - `fs-read`, `fs-write`, `store_dir` overlap refusal, live revocation via
 ##     `update_permission_settings`, `net-outbound`, `net-listen`,
-##     `process-spawn`, `resources`, and Engine restart persistence.
+##     `process-spawn`, `resources`, and Engine restart persistence;
+##   - what Fable's Track B review (2026-12-09) added: x32 call numbers,
+##     signals and limits outside the host, metadata by path and
+##     `TIOCSTI`/`TIOCLINUX` refused (findings 1, 2, 4, 6); a `sandbox` start
+##     whose host carries no policy fails (finding 3); a granted path with a
+##     symbolic link on it refused by the Runtime and again by the host
+##     (finding 5).
+## - `LCN_SANDBOX_LIVE_REQUIRED=1` turns a live case's skip into a failure:
+##   CI's Linux `nimble` jobs set it (G999), so a probe that wrongly says
+##   "unsupported" cannot leave the run green (finding 10).
 
 when defined(posix) or defined(windows):
   import std/[atomics, monotimes, os, sequtils, strutils, tables, times]
@@ -57,9 +65,12 @@ when defined(posix) or defined(windows):
 
   let
     repo = repoRoot(1)
-    work = scratchBase(repo / "build") / "sandbox" / kitVariant
-  removeDir(work)
-  createDir(work)
+    work0 = scratchBase(repo / "build") / "sandbox" / kitVariant
+  removeDir(work0)
+  createDir(work0)
+  let work = realpathCanonical(work0).tryGet
+    ## [Fable's finding 5] a granted path must be canonical, and macOS's `/var`
+    ## and `/tmp` are links
 
   include ./support/routefixture
 
@@ -319,6 +330,20 @@ when defined(posix) or defined(windows):
     if r.code == ecOk:
       result = r.accepted(LogosNSRuntimeControlUpdatePermissionSettingsResponse).state
 
+  template requireLive() =
+    ## A live case needs the OS sandbox. Without it the case is skipped, or
+    ## fails when `LCN_SANDBOX_LIVE_REQUIRED` is set (Fable's finding 10).
+    if not sandboxSupported():
+      if existsEnv("LCN_SANDBOX_LIVE_REQUIRED"):
+        checkpoint(
+          "LCN_SANDBOX_LIVE_REQUIRED is set, and the OS sandbox probe says " &
+            "unsupported (" & sandboxCapabilities().backend & ")"
+        )
+        fail()
+      else:
+        skip()
+      return
+
   func parseErrno(line: string): int =
     let idx = line.find("errno=")
     if idx < 0:
@@ -327,6 +352,9 @@ when defined(posix) or defined(windows):
       parseInt(line[idx + 6 ..^ 1].splitWhitespace[0])
     except ValueError:
       -1
+
+  func refusedBy(line, cmd: string, errnos: openArray[int]): bool =
+    line.startsWith(cmd & " err ") and parseErrno(line) in errnos
 
   func unhex(s: string): seq[byte] =
     var i = 0
@@ -511,6 +539,18 @@ when defined(posix) or defined(windows):
         resourcesSetting(maxOpenFiles = 512'u32).constraints,
       )
 
+    test "[Fable's findings 3, 8] one probe answers every caller; Windows does not advertise sandbox":
+      let first = sandboxCapabilities()
+      check sandboxCapabilities() == first
+      check sandboxSupported() == first.supported
+      when defined(windows) and not defined(lcnWindowsSandbox):
+        check not first.supported
+        check first.backend == "none"
+      when defined(linux) and not defined(android):
+        echo "sandbox: ", first.backend, ", Landlock ABI ", first.landlockAbi
+      elif defined(macosx):
+        echo "sandbox: ", first.backend
+
     test "compileSandboxPolicy rejects Runtime store/work/endpoint overlap including symlinks [B-C5] and unenforceable constraints [B-C6, Q7]":
       let base = work / "compile_unit"
       createDir(base / "store")
@@ -558,6 +598,37 @@ when defined(posix) or defined(windows):
         let badSymlink =
           compileSandboxPolicy(@[fsWriteSetting([symlinkToStore])], protected, unitCaps)
         check badSymlink.isErr
+
+      # [Fable's finding 5] A granted path with a symbolic link on it is refused
+      # though it overlaps nothing: whoever can replace a directory on it would
+      # move the grant. Its canonical form is granted.
+      when defined(posix):
+        let aliasAllowed = base / "alias_allowed"
+        createSymlink(base / "allowed", aliasAllowed)
+        for setting in [fsReadSetting([aliasAllowed]), fsWriteSetting([aliasAllowed])]:
+          let viaLink = compileSandboxPolicy(@[setting], protected, unitCaps)
+          check viaLink.isErr
+          if viaLink.isErr:
+            check "is not canonical" in viaLink.error
+        # A link on a parent directory counts as well.
+        createDir(base / "allowed" / "inner")
+        let viaParentLink = compileSandboxPolicy(
+          @[fsReadSetting([aliasAllowed / "inner"])], protected, unitCaps
+        )
+        check viaParentLink.isErr
+        if viaParentLink.isErr:
+          check "is not canonical" in viaParentLink.error
+        let direct = compileSandboxPolicy(
+          @[
+            fsReadSetting([base / "allowed"]),
+            fsWriteSetting([base / "allowed" / "inner"]),
+          ],
+          protected,
+          unitCaps,
+        )
+        check direct.isOk
+        if direct.isOk:
+          check direct.get.fsRead == @[base / "allowed"]
 
       # Unenforceable constraints on Linux/macOS fail closed (B-C6, Q7)
       when defined(linux) or defined(macosx):
@@ -876,9 +947,7 @@ when defined(posix) or defined(windows):
         check noHostLeft()
 
       test "default-deny sandbox blocks external FS, store_dir, state_dir exec, AF_UNIX, TCP, fork, netlink; allows state_dir, pthreads, empty snapshot":
-        if not sandboxSupported():
-          skip()
-          return
+        requireLive()
         let extDir = work / "ext_deny"
         createDir(extDir)
         let canary = extDir / "secret.txt"
@@ -976,9 +1045,7 @@ when defined(posix) or defined(windows):
         check resp.arm_Available.permissions.len == 0
 
       test "B-C2: C __attribute__((constructor)) breakout is blocked during dlopen() BEFORE _MODULE_init":
-        if not sandboxSupported():
-          skip()
-          return
+        requireLive()
         var cfg = sbConfig()
         let stateDir = cfg.stateRoot.get / "sc"
         createDir(stateDir)
@@ -998,9 +1065,7 @@ when defined(posix) or defined(windows):
         e.finish()
 
       test "B-C1: carrier-brokered Logos IPC succeeds with permissions: [] while direct AF_UNIX to endpoint_dir is blocked":
-        if not sandboxSupported():
-          skip()
-          return
+        requireLive()
         var cfg = sbConfig()
         let probeState = cfg.stateRoot.get / "cp"
         createDir(probeState)
@@ -1096,19 +1161,16 @@ when defined(posix) or defined(windows):
         check runConsumerCmd("release 0") == "0"
         e.finish()
 
-      test "fs-read & fs-write (with symlink canonicalization B-C5) granted and live-revoked via update_permission_settings":
-        if not sandboxSupported():
-          skip()
-          return
+      test "fs-read & fs-write granted and live-revoked via update_permission_settings":
+        requireLive()
         let base = work / "fs_grant_revoke"
         createDir(base / "read_real")
         createDir(base / "write_real")
         let canary = base / "read_real" / "hello.txt"
         writeFile(canary, "hello-sandbox")
-        let readLink = base / "read_symlink"
-        createSymlink(base / "read_real", readLink)
 
-        let grantRead = fsReadSetting([readLink])
+        # [Fable's finding 5] the canonical path; a link is refused (below).
+        let grantRead = fsReadSetting([base / "read_real"])
         let grantWrite = fsWriteSetting([base / "write_real"])
         var cfg =
           sbConfig(probeSettings = @[grantRead, grantWrite], policy = allowAll())
@@ -1156,9 +1218,7 @@ when defined(posix) or defined(windows):
         e.finish()
 
       test "fs-write overlapping Runtime store_dir via symlink fails closed [B-C5]":
-        if not sandboxSupported():
-          skip()
-          return
+        requireLive()
         var cfg = sbConfig()
         cfg.storeDir = Opt.some(cfg.workDir / "store")
         createDir(cfg.storeDir.get)
@@ -1181,9 +1241,7 @@ when defined(posix) or defined(windows):
         check e.view("probe").tryGet.state == msError
 
       test "net-outbound & net-listen allow permitted TCP ports and block others; Linux allows AF_NETLINK when net granted [Q8]":
-        if not sandboxSupported():
-          skip()
-          return
+        requireLive()
         let caps = sandboxCapabilities()
         let (fd1, port1) = openLoopbackTcpListener()
         defer:
@@ -1242,9 +1300,7 @@ when defined(posix) or defined(windows):
         e2.finish()
 
       test "process-spawn allows fork and fs-read binary exec while state_dir and fs-write stay noexec [Fix 1, Fix 2]":
-        if not sandboxSupported():
-          skip()
-          return
+        requireLive()
         let base = work / "proc_spawn_wx"
         let readBinDir = base / "read_bin"
         let writeDir = base / "write_dir"
@@ -1311,9 +1367,7 @@ when defined(posix) or defined(windows):
         e.finish()
 
       test "resources: max_open_files=256 succeeds; unenforceable max_memory_bytes fails closed [B-C6, Q7]":
-        if not sandboxSupported():
-          skip()
-          return
+        requireLive()
         var cfg = sbConfig(
           probeSettings =
             @[resourcesSetting(maxOpenFiles = 256'u32, maxCpuSeconds = 60'u64)]
@@ -1350,9 +1404,7 @@ when defined(posix) or defined(windows):
         e2b.finish()
 
       test "persistence: placement: sandbox survives Engine shutdown and restore":
-        if not sandboxSupported():
-          skip()
-          return
+        requireLive()
         var cfg = sbConfig(probeSettings = @[])
         cfg.storeDir = Opt.some(cfg.workDir / "store")
         let stateDir = writeCmds(cfg, "sp", "read /etc/passwd")
@@ -1376,3 +1428,169 @@ when defined(posix) or defined(windows):
         check lines.len == 1
         check lines[0].startsWith("read err ")
         check parseErrno(lines[0]) in [int(EACCES), int(EPERM)]
+
+      # ----------------------------------------------------------------------------------
+      # Fable's Track B code review (tier5-plans/fable-checks/track-b-code-review.md, §4)
+      # ----------------------------------------------------------------------------------
+
+      test "[Fable's findings 1, 2, 4, 6] x32 calls, signals and limits outside the host, metadata by path and TIOCSTI/TIOCLINUX are refused; the host's own and descriptor forms are not":
+        requireLive()
+        let caps = sandboxCapabilities()
+        let base = work / "filter_cases"
+        createDir(base)
+        let canary = base / "outside.txt"
+        writeFile(canary, "canary")
+        setFilePermissions(canary, {fpUserRead, fpUserWrite})
+        let canaryTime = getLastModificationTime(canary)
+        const Cmds = [
+          "x32-socket", "kill-parent", "kill-self", "tgkill-self", "prlimit-parent",
+          "prlimit-self", "setown-parent", "chmod", "chown", "utimes", "setxattr",
+          "chmod", "utimes", "fd-meta", "tiocsti", "tioclinux",
+        ]
+        # Without process-spawn the filter confines signals at every Landlock ABI;
+        # with it, below ABI 6 the filter still does and from ABI 6 Landlock's
+        # signal scope alone.
+        for spawnGranted in [false, true]:
+          var cfg = sbConfig(
+            probeSettings =
+              if spawnGranted:
+                @[processSpawnSetting()]
+              else:
+                @[]
+          )
+          let stateDir = cfg.stateRoot.get / "sp"
+          createDir(stateDir)
+          let inside = stateDir / "inside.txt"
+          writeFile(inside, "inside")
+          discard writeCmds(
+            cfg,
+            "sp",
+            Cmds[0],
+            Cmds[1],
+            Cmds[2],
+            Cmds[3],
+            Cmds[4],
+            Cmds[5],
+            Cmds[6],
+            "chmod " & canary,
+            "chown " & canary,
+            "utimes " & canary,
+            "setxattr " & canary,
+            "chmod " & inside,
+            "utimes " & inside,
+            "fd-meta " & inside,
+            Cmds[14],
+            Cmds[15],
+          )
+          let e = fixtureEngine(cfg)
+          discard
+            e.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+          discard e.start("probe").tryGet
+          check e.view("probe").tryGet.state == msReady
+          let lines = readLinesSafe(stateDir / "sandbox.out")
+          checkpoint(
+            "process-spawn " & $spawnGranted & ", " & caps.backend & ", Landlock ABI " &
+              $caps.landlockAbi & ": " & lines.join(" | ")
+          )
+          check lines.len == Cmds.len
+          if lines.len == Cmds.len:
+            for i, cmd in Cmds:
+              check lines[i].startsWith(cmd & " ")
+            check lines[2] == "kill-self ok"
+            check lines[3] == "tgkill-self ok"
+            check lines[13] == "fd-meta ok"
+            when defined(linux):
+              # The filter's own refusal is EPERM: a kernel without x32 would
+              # answer ENOSYS, and TIOCSTI on /dev/null ENOTTY.
+              when defined(amd64):
+                check lines[0].refusedBy("x32-socket", [int(EPERM)])
+              else:
+                check lines[0] == "x32-socket n/a"
+              check lines[1].refusedBy("kill-parent", [int(EPERM)])
+              check lines[4].refusedBy("prlimit-parent", [int(EPERM)])
+              check lines[5] == "prlimit-self ok"
+              check lines[6].refusedBy("setown-parent", [int(EPERM)])
+              check lines[7].refusedBy("chmod", [int(EPERM)])
+              check lines[8].refusedBy("chown", [int(EPERM)])
+              check lines[9].refusedBy("utimes", [int(EPERM)])
+              check lines[10].refusedBy("setxattr", [int(EPERM)])
+              # By path, even in the state directory; by descriptor (line 13), allowed.
+              check lines[11].refusedBy("chmod", [int(EPERM)])
+              check lines[12].refusedBy("utimes", [int(EPERM)])
+              check lines[14].refusedBy("tiocsti", [int(EPERM)])
+              check lines[15].refusedBy("tioclinux", [int(EPERM)])
+            elif defined(macosx):
+              # Seatbelt: signals to self only, writes outside the grants denied.
+              check lines[1].refusedBy("kill-parent", [int(EPERM)])
+              check lines[7].refusedBy("chmod", [int(EPERM), int(EACCES)])
+              check lines[9].refusedBy("utimes", [int(EPERM), int(EACCES)])
+              check lines[14].startsWith("tiocsti err ")
+          e.finish()
+        check getFilePermissions(canary) == {fpUserRead, fpUserWrite}
+        check getLastModificationTime(canary) == canaryTime
+
+      test "[Fable's finding 3] a sandbox start whose Module Host carries no policy fails before the module runs":
+        requireLive()
+        # `drop`: the Runtime admits the start and attaches no policy. Otherwise
+        # the Runtime's probe answer changes after the Loader advertised
+        # `sandbox` (the case one shared probe makes impossible), so it
+        # attaches none either. Either way the Loader's start check refuses it.
+        for drop in [true, false]:
+          var cfg = sbConfig(probeSettings = @[])
+          let stateDir = writeCmds(cfg, "sp", "read /etc/passwd")
+          # The Loader advertises `sandbox` from the probe's answer at its start.
+          let e = fixtureEngine(cfg)
+          if drop:
+            setDropSandboxPolicyForTests(true)
+          else:
+            setSandboxUnsupportedForTests(true)
+          defer:
+            setDropSandboxPolicyForTests(false)
+            setSandboxUnsupportedForTests(false)
+          discard
+            e.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+          discard e.start("probe")
+          let v = e.view("probe").tryGet
+          let seen =
+            "drop " & $drop & ": state " & $v.state & ", failure " & failureOf(v)
+          echo "  finding 3, ", seen
+          checkpoint(seen)
+          check v.state != msReady
+          check failureOf(v) == "loader-realization-failed"
+          # The module never ran: unsandboxed, it would have read /etc/passwd.
+          check not fileExists(stateDir / "sandbox.out")
+          e.finish()
+          check noHostLeft()
+
+      test "[Fable's finding 5] a granted path with a symbolic link on it is refused by the Runtime, and again by the host":
+        requireLive()
+        let base = work / "grant_links"
+        createDir(base / "real")
+        writeFile(base / "real" / "hello.txt", "hello-link")
+        let link = base / "link"
+        createSymlink(base / "real", link)
+        for hostOnly in [false, true]:
+          # `hostOnly`: the Runtime passes the link through (a test hook), as if it
+          # had been put there after the Runtime compiled the policy.
+          setSkipGrantCheckForTests(hostOnly)
+          defer:
+            setSkipGrantCheckForTests(false)
+          var cfg = sbConfig(probeSettings = @[fsReadSetting([link])])
+          let stateDir = writeCmds(cfg, "sp", "read " & (link / "hello.txt"))
+          let e = fixtureEngine(cfg)
+          discard
+            e.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+          discard e.start("probe")
+          let v = e.view("probe").tryGet
+          let seen =
+            "host only " & $hostOnly & ": state " & $v.state & ", failure " &
+            failureOf(v)
+          echo "  finding 5, ", seen
+          checkpoint(seen)
+          check v.state != msReady
+          # The Runtime's refusal is its own (`other`); the host's comes back
+          # through the Loader's start.
+          check failureOf(v) == (if hostOnly: "loader-realization-failed" else: "other")
+          check not fileExists(stateDir / "sandbox.out")
+          e.finish()
+          check noHostLeft()

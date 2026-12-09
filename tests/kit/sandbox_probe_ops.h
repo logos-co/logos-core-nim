@@ -13,5 +13,16 @@ int lcn_probe_tcp_listen(const char *ip, uint16_t port, uint16_t *out_port, int 
 int lcn_probe_fork(int *out_errno);
 int lcn_probe_spawn_exec(const char *path, int *out_errno, int *out_exit);
 int lcn_probe_pthread(int *out_errno);
+int lcn_probe_x32_socket(int *out_errno);
+int lcn_probe_kill(int parent, int *out_errno);
+int lcn_probe_tgkill_self(int *out_errno);
+int lcn_probe_prlimit(int parent, int *out_errno);
+int lcn_probe_setown_parent(int *out_errno);
+int lcn_probe_chmod(const char *path, int *out_errno);
+int lcn_probe_chown(const char *path, int *out_errno);
+int lcn_probe_utimes(const char *path, int *out_errno);
+int lcn_probe_setxattr(const char *path, int *out_errno);
+int lcn_probe_fd_meta(const char *path, int *out_errno);
+int lcn_probe_tty_ioctl(int linux_console, int *out_errno);
 
 #endif

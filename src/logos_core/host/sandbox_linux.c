@@ -2,6 +2,14 @@
    Landlock LSM (raw syscalls 444/445/446, ABI v1-v6+) -> seccomp-bpf
    (x86_64 and aarch64). Zero external library dependencies.
 
+   What the filter adds to Landlock (Fable's Track B review, 2026-12-09):
+   x32 call numbers refused on x86_64 (finding 1); signals and `prlimit64`
+   only at the host's own process (finding 2); file mode, owner, extended
+   attributes and times refused by path (finding 4); `TIOCSTI` and
+   `TIOCLINUX` refused (finding 6). A granted path must be its own canonical
+   form, here as in the Runtime (finding 5). What stays open is in
+   docs/PERMISSIONS.md ("What the Linux sandbox does not confine").
+
    Must be called while the Module Host is strictly single-threaded (B-C2),
    before spawning any threads or calling dlopen() on module artifacts. */
 
@@ -18,6 +26,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sched.h>
+#include <sys/ioctl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -47,6 +56,35 @@
 #endif
 #ifndef LCN_SYS_landlock_restrict_self
 #define LCN_SYS_landlock_restrict_self 446
+#endif
+
+/* Calls newer than some kernel headers: from 424 on, every architecture uses
+   the same number, so a filter built against older headers still names them. */
+#ifndef __NR_pidfd_open
+#define __NR_pidfd_open 434
+#endif
+#ifndef __NR_fchmodat2
+#define __NR_fchmodat2 452
+#endif
+#ifndef __NR_setxattrat
+#define __NR_setxattrat 463
+#endif
+#ifndef __NR_removexattrat
+#define __NR_removexattrat 466
+#endif
+
+/* x86_64's x32 ABI: the same AUDIT_ARCH_X86_64, with bit 30 of the call
+   number set (the kernel's __X32_SYSCALL_BIT). */
+#define LCN_X32_SYSCALL_BIT 0x40000000U
+
+#ifndef TIOCLINUX
+#define TIOCLINUX 0x541C
+#endif
+#ifndef FIOSETOWN
+#define FIOSETOWN 0x8901
+#endif
+#ifndef SIOCSPGRP
+#define SIOCSPGRP 0x8902
 #endif
 
 #define LCN_LL_CREATE_RULESET_VERSION (1U << 0)
@@ -140,8 +178,22 @@ static int apply_rlimit(int res, uint64_t limit, const char *name,
   return 0;
 }
 
+/* [Fable finding 5] A granted path (`fs-read`, `fs-write`) must be its own
+   canonical form: no symbolic link anywhere on it, now, as the Runtime found
+   when it compiled the policy. Otherwise whoever can replace a directory on it
+   with a link moves the grant. The message names no path: it reaches the
+   Loader's error (LOADER §10). */
+static int grant_not_canonical(char *errbuf, int errcap) {
+  set_err(errbuf, errcap,
+          "a granted path is not canonical (a symbolic link is on it)");
+  return -1;
+}
+
+/* `granted`: an operator's grant, held to `grant_not_canonical`. The rest are
+   the host's own paths (the staged library, the state directory, system
+   directories such as a merged-/usr /lib), which may be links. */
 static int add_ll_path(int ruleset_fd, const char *path, uint64_t access,
-                       uint64_t handled_fs, int required,
+                       uint64_t handled_fs, int required, int granted,
                        char *errbuf, int errcap) {
   if (!path || !path[0]) return 0;
   char resolved[PATH_MAX];
@@ -152,7 +204,12 @@ static int add_ll_path(int ruleset_fd, const char *path, uint64_t access,
     set_err_errno(errbuf, errcap, "landlock realpath", errno);
     return -1;
   }
-  int fd = open(resolved, O_PATH | O_CLOEXEC);
+  if (granted && strcmp(resolved, path) != 0) {
+    return grant_not_canonical(errbuf, errcap);
+  }
+  /* A link put at the last component after realpath() is opened as itself,
+     not followed, and refused below. */
+  int fd = open(resolved, O_PATH | O_CLOEXEC | (granted ? O_NOFOLLOW : 0));
   if (fd < 0) {
     if (!required && (errno == ENOENT || errno == EACCES)) return 0;
     set_err_errno(errbuf, errcap, "landlock open", errno);
@@ -165,6 +222,19 @@ static int add_ll_path(int ruleset_fd, const char *path, uint64_t access,
     if (!required) return 0;
     set_err_errno(errbuf, errcap, "landlock fstat", e);
     return -1;
+  }
+  if (granted) {
+    /* What was opened is the granted path itself: a directory on it replaced
+       by a link between realpath() and open() shows here. */
+    char fdpath[64];
+    char actual[PATH_MAX];
+    snprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(fdpath, actual, sizeof actual - 1);
+    if (n >= 0) actual[n] = '\0';
+    if (S_ISLNK(st.st_mode) || (n >= 0 && strcmp(actual, path) != 0)) {
+      close(fd);
+      return grant_not_canonical(errbuf, errcap);
+    }
   }
   uint64_t eff = access & handled_fs;
   if (!S_ISDIR(st.st_mode)) {
@@ -221,7 +291,7 @@ static int parent_dir_of(const char *path, char *out, size_t cap) {
 }
 
 /* Dynamic BPF builder so jump offsets stay exact and readable. */
-#define LCN_MAX_BPF 256
+#define LCN_MAX_BPF 512
 typedef struct {
   struct sock_filter insns[LCN_MAX_BPF];
   int len;
@@ -241,10 +311,54 @@ static void bpf_deny_nr(bpf_buf_t *b, uint32_t nr, uint32_t ret_val) {
   bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_val));
 }
 
-static int install_seccomp(const lcn_sandbox_linux_cfg_t *cfg,
+/* Offsets of the low and high 32 bits of argument `i`. Every argument these
+   rules read is a 32-bit `int`, `pid_t` or `unsigned int` the kernel takes
+   from the low half, but for a pointer, which is compared whole. */
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define LCN_ARG_LO(i) ((uint32_t)offsetof(struct seccomp_data, args[i]))
+#define LCN_ARG_HI(i) ((uint32_t)offsetof(struct seccomp_data, args[i]) + 4)
+#else
+#define LCN_ARG_LO(i) ((uint32_t)offsetof(struct seccomp_data, args[i]) + 4)
+#define LCN_ARG_HI(i) ((uint32_t)offsetof(struct seccomp_data, args[i]))
+#endif
+
+/* For call `nr`: allowed when the low half of argument `arg` is one of
+   `vals`, `ret_else` otherwise. The accumulator holds the call number on
+   entry, and still does when `nr` is another call. Every path inside ends in
+   a return. */
+static void bpf_nr_arg_in(bpf_buf_t *b, uint32_t nr, int arg,
+                          const uint32_t *vals, int n, uint32_t ret_else) {
+  bpf_emit(b, (struct sock_filter)BPF_JUMP(
+      BPF_JMP | BPF_JEQ | BPF_K, nr, 0, (uint8_t)(n + 3)));
+  bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, LCN_ARG_LO(arg)));
+  for (int k = 1; k <= n; k++) {
+    bpf_emit(b, (struct sock_filter)BPF_JUMP(
+        BPF_JMP | BPF_JEQ | BPF_K, vals[k - 1], (uint8_t)(n + 1 - k), 0));
+  }
+  bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_else));
+  bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+}
+
+/* For call `nr`: `ret_val` when the low half of argument `arg` is one of
+   `vals`, allowed otherwise (`nr` has no other rule). */
+static void bpf_nr_arg_deny(bpf_buf_t *b, uint32_t nr, int arg,
+                            const uint32_t *vals, int n, uint32_t ret_val) {
+  bpf_emit(b, (struct sock_filter)BPF_JUMP(
+      BPF_JMP | BPF_JEQ | BPF_K, nr, 0, (uint8_t)(n + 3)));
+  bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, LCN_ARG_LO(arg)));
+  for (int k = 1; k <= n; k++) {
+    bpf_emit(b, (struct sock_filter)BPF_JUMP(
+        BPF_JMP | BPF_JEQ | BPF_K, vals[k - 1], (uint8_t)(n + 1 - k), 0));
+  }
+  bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+  bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_val));
+}
+
+static int install_seccomp(const lcn_sandbox_linux_cfg_t *cfg, int abi,
                            char *errbuf, int errcap) {
 #if LCN_AUDIT_ARCH == 0
   (void)cfg;
+  (void)abi;
   set_err(errbuf, errcap, "seccomp unsupported on this CPU architecture");
   return -1;
 #else
@@ -269,6 +383,17 @@ static int install_seccomp(const lcn_sandbox_linux_cfg_t *cfg,
   /* Load syscall number. */
   bpf_emit(&b, (struct sock_filter)BPF_STMT(
       BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr)));
+
+#if defined(__x86_64__)
+  /* [Fable finding 1] An x32 call has AUDIT_ARCH_X86_64 too, and the same
+     numbers with LCN_X32_SYSCALL_BIT set, so no rule below would match it.
+     Refused, whether or not the kernel was built with x32. EPERM rather than
+     a kill: a kernel without x32 answers ENOSYS, so a test can tell the
+     filter's refusal from the kernel's. */
+  bpf_emit(&b, (struct sock_filter)BPF_JUMP(
+      BPF_JMP | BPF_JGE | BPF_K, LCN_X32_SYSCALL_BIT, 0, 1));
+  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_eperm));
+#endif
 
   /* [B-C1, Q8] Filter socket(domain, type, protocol). */
   int j_not_socket = b.len;
@@ -380,6 +505,142 @@ static int install_seccomp(const lcn_sandbox_linux_cfg_t *cfg,
     bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_eperm));
 #endif
   }
+
+  /* [Fable finding 2] Signals reach the host's own process only. Landlock
+     scopes signals to the sandbox's domain from ABI 6; below it nothing did,
+     and a module with no permission could stop the Runtime or any process of
+     the user. The process id is known here, at lockdown. A child that
+     `process-spawn` allows inherits this filter with the host's id in it, so
+     below ABI 6 it may signal only the host, not itself; from ABI 6 with
+     `process-spawn` the Landlock scope alone holds, which lets the children
+     of one sandbox signal each other. Group and broadcast targets (0, -1, a
+     negative id) are refused: the host could join the Runtime's process
+     group first. */
+  const uint32_t own_pid = (uint32_t)getpid();
+  const uint32_t own_only[] = {own_pid};
+  const int confine_signals = abi < 6 || !cfg->process_spawn;
+  if (confine_signals) {
+#ifdef __NR_kill
+    bpf_nr_arg_in(&b, __NR_kill, 0, own_only, 1, ret_eperm);
+#endif
+#ifdef __NR_tkill
+    bpf_nr_arg_in(&b, __NR_tkill, 0, own_only, 1, ret_eperm);
+#endif
+#ifdef __NR_tgkill
+    bpf_nr_arg_in(&b, __NR_tgkill, 0, own_only, 1, ret_eperm);
+#endif
+#ifdef __NR_rt_sigqueueinfo
+    bpf_nr_arg_in(&b, __NR_rt_sigqueueinfo, 0, own_only, 1, ret_eperm);
+#endif
+#ifdef __NR_rt_tgsigqueueinfo
+    bpf_nr_arg_in(&b, __NR_rt_tgsigqueueinfo, 0, own_only, 1, ret_eperm);
+#endif
+    /* pidfd_send_signal() can then reach only a descriptor of the host itself
+       (or, with process-spawn, of its own children). */
+    bpf_nr_arg_in(&b, __NR_pidfd_open, 0, own_only, 1, ret_eperm);
+  }
+  /* Signal-driven I/O names its target too: F_SETOWN to the host or none;
+     F_SETOWN_EX (a pointer), FIOSETOWN and SIOCSPGRP refused. Kept at every
+     ABI: Landlock's scope covers the signal, not the setting. */
+#ifdef __NR_fcntl
+  {
+    bpf_emit(&b, (struct sock_filter)BPF_JUMP(
+        BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)__NR_fcntl, 0, 8));
+    bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, LCN_ARG_LO(1)));
+    bpf_emit(&b, (struct sock_filter)BPF_JUMP(
+        BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)F_SETOWN_EX, 5, 0));
+    bpf_emit(&b, (struct sock_filter)BPF_JUMP(
+        BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)F_SETOWN, 0, 3));
+    bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, LCN_ARG_LO(2)));
+    bpf_emit(&b, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
+    bpf_emit(&b, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, own_pid, 0, 1));
+    bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_eperm));
+  }
+#endif
+  /* prlimit64 changes or reads another process's limits: the host's own only
+     (0 is the caller), at every ABI, since Landlock does not scope it. */
+#ifdef __NR_prlimit64
+  {
+    const uint32_t self_ids[] = {0U, own_pid};
+    bpf_nr_arg_in(&b, __NR_prlimit64, 0, self_ids, 2, ret_eperm);
+  }
+#endif
+
+  /* [Fable finding 6] Terminal input injection through the inherited output:
+     the host stays in the Runtime's session, and Landlock's device-ioctl right
+     does not cover a descriptor opened before lockdown. TIOCSTI and TIOCLINUX
+     are refused on every descriptor; so are FIOSETOWN and SIOCSPGRP, the ioctl
+     forms of F_SETOWN above. */
+#ifdef __NR_ioctl
+  {
+    const uint32_t bad_ioctls[] = {(uint32_t)TIOCSTI, (uint32_t)TIOCLINUX,
+                                   (uint32_t)FIOSETOWN, (uint32_t)SIOCSPGRP};
+    bpf_nr_arg_deny(&b, __NR_ioctl, 1, bad_ioctls, 4, ret_eperm);
+  }
+#endif
+
+  /* [Fable finding 4] Landlock has no right for a file's mode, owner,
+     extended attributes or times, so their path forms are refused everywhere,
+     the state directory included. The descriptor forms (fchmod, fchown,
+     fsetxattr, fremovexattr, futimens) stay: they need a descriptor that
+     Landlock let the module open. Reading metadata (stat, access, getxattr,
+     readlink, statfs) and inotify stay open: docs/PERMISSIONS.md. */
+#ifdef __NR_chmod
+  bpf_deny_nr(&b, __NR_chmod, ret_eperm);
+#endif
+#ifdef __NR_fchmodat
+  bpf_deny_nr(&b, __NR_fchmodat, ret_eperm);
+#endif
+  bpf_deny_nr(&b, __NR_fchmodat2, ret_eperm);
+#ifdef __NR_chown
+  bpf_deny_nr(&b, __NR_chown, ret_eperm);
+#endif
+#ifdef __NR_lchown
+  bpf_deny_nr(&b, __NR_lchown, ret_eperm);
+#endif
+#ifdef __NR_fchownat
+  bpf_deny_nr(&b, __NR_fchownat, ret_eperm);
+#endif
+#ifdef __NR_setxattr
+  bpf_deny_nr(&b, __NR_setxattr, ret_eperm);
+#endif
+#ifdef __NR_lsetxattr
+  bpf_deny_nr(&b, __NR_lsetxattr, ret_eperm);
+#endif
+#ifdef __NR_removexattr
+  bpf_deny_nr(&b, __NR_removexattr, ret_eperm);
+#endif
+#ifdef __NR_lremovexattr
+  bpf_deny_nr(&b, __NR_lremovexattr, ret_eperm);
+#endif
+  bpf_deny_nr(&b, __NR_setxattrat, ret_eperm);
+  bpf_deny_nr(&b, __NR_removexattrat, ret_eperm);
+#ifdef __NR_utime
+  bpf_deny_nr(&b, __NR_utime, ret_eperm);
+#endif
+#ifdef __NR_utimes
+  bpf_deny_nr(&b, __NR_utimes, ret_eperm);
+#endif
+#ifdef __NR_futimesat
+  bpf_deny_nr(&b, __NR_futimesat, ret_eperm);
+#endif
+#ifdef __NR_utimensat
+  /* utimensat(fd, NULL, ...) is futimens(): allowed. Any path is refused. */
+  bpf_emit(&b, (struct sock_filter)BPF_JUMP(
+      BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)__NR_utimensat, 0, 6));
+  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, LCN_ARG_LO(1)));
+  bpf_emit(&b, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3));
+  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, LCN_ARG_HI(1)));
+  bpf_emit(&b, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1));
+  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_eperm));
+#endif
+  /* Below Landlock ABI 3 truncation is not a handled right: truncate() by
+     path is refused there; ftruncate() needs a descriptor opened for write. */
+#ifdef __NR_truncate
+  if (abi < 3) bpf_deny_nr(&b, __NR_truncate, ret_eperm);
+#endif
 
   /* Always-blocked dangerous syscalls. */
 #ifdef __NR_ptrace
@@ -699,7 +960,7 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
     set_err(errbuf, errcap, "cannot resolve staged artifact directory");
     return -1;
   }
-  if (add_ll_path(rs, art_dir, acc_rx, handled_fs, 1, errbuf, errcap) != 0) {
+  if (add_ll_path(rs, art_dir, acc_rx, handled_fs, 1, 0, errbuf, errcap) != 0) {
     close(rs);
     return -1;
   }
@@ -707,7 +968,7 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
   /* OS shared library directories (best-effort if absent on distro). */
   const char *sys_rx[] = {"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/etc/ld.so.cache"};
   for (size_t i = 0; i < sizeof(sys_rx) / sizeof(sys_rx[0]); i++) {
-    if (add_ll_path(rs, sys_rx[i], acc_rx, handled_fs, 0, errbuf, errcap) != 0) {
+    if (add_ll_path(rs, sys_rx[i], acc_rx, handled_fs, 0, 0, errbuf, errcap) != 0) {
       close(rs);
       return -1;
     }
@@ -724,7 +985,7 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
   if (strncmp(art_dir, "/nix/store/", 11) == 0 ||
       strncmp(self_exe, "/nix/store/", 11) == 0 ||
       self_maps_nix_store()) {
-    if (add_ll_path(rs, "/nix/store", acc_rx, handled_fs, 0, errbuf, errcap) != 0) {
+    if (add_ll_path(rs, "/nix/store", acc_rx, handled_fs, 0, 0, errbuf, errcap) != 0) {
       close(rs);
       return -1;
     }
@@ -732,7 +993,7 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
 
   /* Assigned state_dir (RW + create/remove/truncate/refer, NO EXECUTE, NO CHAR/BLOCK/SOCK). */
   if (cfg->state_dir && cfg->state_dir[0]) {
-    if (add_ll_path(rs, cfg->state_dir, acc_rw_noexec, handled_fs, 1,
+    if (add_ll_path(rs, cfg->state_dir, acc_rw_noexec, handled_fs, 1, 0,
                     errbuf, errcap) != 0) {
       close(rs);
       return -1;
@@ -742,7 +1003,7 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
   /* Minimal /dev and /proc/self entries for libc/allocators/sanitizers. */
   if (add_ll_path(rs, "/dev/null",
                   LCN_LL_FS_READ_FILE | LCN_LL_FS_WRITE_FILE | LCN_LL_FS_TRUNCATE,
-                  handled_fs, 0, errbuf, errcap) != 0) {
+                  handled_fs, 0, 0, errbuf, errcap) != 0) {
     close(rs);
     return -1;
   }
@@ -750,7 +1011,7 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
       "/dev/urandom", "/dev/zero",
       "/proc/self/maps", "/proc/self/stat", "/proc/self/statm", "/proc/self/exe"};
   for (size_t i = 0; i < sizeof(dev_ro) / sizeof(dev_ro[0]); i++) {
-    if (add_ll_path(rs, dev_ro[i], acc_ro, handled_fs, 0, errbuf, errcap) != 0) {
+    if (add_ll_path(rs, dev_ro[i], acc_ro, handled_fs, 0, 0, errbuf, errcap) != 0) {
       close(rs);
       return -1;
     }
@@ -763,7 +1024,7 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
         "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf",
         "/etc/ssl/certs", "/etc/ca-certificates"};
     for (size_t i = 0; i < sizeof(net_ro) / sizeof(net_ro[0]); i++) {
-      if (add_ll_path(rs, net_ro[i], acc_ro, handled_fs, 0, errbuf, errcap) != 0) {
+      if (add_ll_path(rs, net_ro[i], acc_ro, handled_fs, 0, 0, errbuf, errcap) != 0) {
         close(rs);
         return -1;
       }
@@ -775,7 +1036,7 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
      refused above). */
   const uint64_t fs_read_acc = cfg->process_spawn ? acc_rx : acc_ro;
   for (int i = 0; i < cfg->fs_read_len; i++) {
-    if (add_ll_path(rs, cfg->fs_read[i], fs_read_acc, handled_fs, 1, errbuf, errcap) != 0) {
+    if (add_ll_path(rs, cfg->fs_read[i], fs_read_acc, handled_fs, 1, 1, errbuf, errcap) != 0) {
       close(rs);
       return -1;
     }
@@ -783,7 +1044,7 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
 
   /* Explicit fs-write grants (required; fail-closed; NO EXECUTE). */
   for (int i = 0; i < cfg->fs_write_len; i++) {
-    if (add_ll_path(rs, cfg->fs_write[i], acc_rw_noexec, handled_fs, 1,
+    if (add_ll_path(rs, cfg->fs_write[i], acc_rw_noexec, handled_fs, 1, 1,
                     errbuf, errcap) != 0) {
       close(rs);
       return -1;
@@ -828,7 +1089,7 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
   }
   close(rs);
 
-  if (install_seccomp(cfg, errbuf, errcap) != 0) {
+  if (install_seccomp(cfg, abi, errbuf, errcap) != 0) {
     return -1;
   }
 

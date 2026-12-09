@@ -1,3 +1,9 @@
+#ifdef __linux__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
+
 #include "sandbox_probe_ops.h"
 
 #include <arpa/inet.h>
@@ -5,9 +11,13 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -15,6 +25,8 @@
 
 #ifdef __linux__
 #include <linux/netlink.h>
+#include <sys/syscall.h>
+#include <sys/xattr.h>
 #endif
 
 int lcn_probe_read_file(const char *path, int *out_errno, int *out_bytes) {
@@ -246,4 +258,132 @@ int lcn_probe_pthread(int *out_errno) {
   pthread_join(t, NULL);
   if (out_errno) *out_errno = 0;
   return val == 42 ? 0 : -1;
+}
+
+/* Fable's Track B review, findings 1, 2, 4 and 6: what the seccomp filter adds.
+   Each returns 0 (allowed), -1 (refused, errno in *out_errno) or -2 (does not
+   apply on this system). */
+
+static int probe_result(int rc, int *out_errno) {
+  if (out_errno) *out_errno = rc == 0 ? 0 : errno;
+  return rc == 0 ? 0 : -1;
+}
+
+int lcn_probe_x32_socket(int *out_errno) {
+#if defined(__linux__) && defined(__x86_64__)
+  /* socket(AF_UNIX) with the x32 bit: refused by the filter (EPERM), or by a
+     kernel without x32 (ENOSYS); allowed with neither. */
+  long fd = syscall(SYS_socket | 0x40000000L, AF_UNIX, SOCK_STREAM, 0);
+  if (fd >= 0) {
+    close((int)fd);
+    if (out_errno) *out_errno = 0;
+    return 0;
+  }
+  if (out_errno) *out_errno = errno;
+  return -1;
+#else
+  if (out_errno) *out_errno = 0;
+  return -2;
+#endif
+}
+
+int lcn_probe_kill(int parent, int *out_errno) {
+  /* Signal 0: the permission check alone, nothing is delivered. */
+  return probe_result(kill(parent ? getppid() : getpid(), 0), out_errno);
+}
+
+int lcn_probe_tgkill_self(int *out_errno) {
+  int rc = pthread_kill(pthread_self(), 0);
+  if (out_errno) *out_errno = rc;
+  return rc == 0 ? 0 : -1;
+}
+
+int lcn_probe_prlimit(int parent, int *out_errno) {
+#ifdef __linux__
+  struct rlimit old;
+  return probe_result(prlimit(parent ? getppid() : 0, RLIMIT_NOFILE, NULL, &old),
+                      out_errno);
+#else
+  (void)parent;
+  if (out_errno) *out_errno = 0;
+  return -2;
+#endif
+}
+
+int lcn_probe_setown_parent(int *out_errno) {
+  int p[2];
+  if (pipe(p) != 0) {
+    if (out_errno) *out_errno = errno;
+    return -1;
+  }
+  int rc = fcntl(p[0], F_SETOWN, (int)getppid());
+  int saved = errno;
+  close(p[0]);
+  close(p[1]);
+  if (out_errno) *out_errno = rc == 0 ? 0 : saved;
+  return rc == 0 ? 0 : -1;
+}
+
+int lcn_probe_chmod(const char *path, int *out_errno) {
+  return probe_result(chmod(path, 0644), out_errno);
+}
+
+int lcn_probe_chown(const char *path, int *out_errno) {
+  /* -1, -1: changes nothing, but it is still the call. */
+  return probe_result(chown(path, (uid_t)-1, (gid_t)-1), out_errno);
+}
+
+int lcn_probe_utimes(const char *path, int *out_errno) {
+  return probe_result(utimensat(AT_FDCWD, path, NULL, 0), out_errno);
+}
+
+int lcn_probe_setxattr(const char *path, int *out_errno) {
+#ifdef __linux__
+  return probe_result(setxattr(path, "user.lcn_probe", "x", 1, 0), out_errno);
+#else
+  (void)path;
+  if (out_errno) *out_errno = 0;
+  return -2;
+#endif
+}
+
+int lcn_probe_fd_meta(const char *path, int *out_errno) {
+  /* The descriptor forms on a file the module may open: fchmod, futimens. */
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    if (out_errno) *out_errno = errno;
+    return -1;
+  }
+  int rc = fchmod(fd, 0600);
+  if (rc == 0) rc = futimens(fd, NULL);
+  int saved = errno;
+  close(fd);
+  if (out_errno) *out_errno = rc == 0 ? 0 : saved;
+  return rc == 0 ? 0 : -1;
+}
+
+int lcn_probe_tty_ioctl(int linux_console, int *out_errno) {
+  /* On /dev/null, so nothing is ever typed into a terminal: the filter refuses
+     by request (EPERM); without it the kernel answers ENOTTY. */
+  unsigned long req;
+#ifdef __linux__
+  req = linux_console ? (unsigned long)TIOCLINUX : (unsigned long)TIOCSTI;
+#else
+  if (linux_console) {
+    if (out_errno) *out_errno = 0;
+    return -2;
+  }
+  req = (unsigned long)TIOCSTI;
+#endif
+  int fd = open("/dev/null", O_RDWR);
+  if (fd < 0) {
+    if (out_errno) *out_errno = errno;
+    return -1;
+  }
+  char c = 0;
+  int rc = ioctl(fd, req, &c);
+  int saved = errno;
+  close(fd);
+  if (out_errno) *out_errno = rc == 0 ? 0 : saved;
+  return rc == 0 ? 0 : -1;
 }

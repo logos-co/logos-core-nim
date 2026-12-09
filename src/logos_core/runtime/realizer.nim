@@ -245,6 +245,9 @@ type
     dir*: string
     name*: string
     stateDir*: Opt[string]
+    placement*: string
+      ## the descriptor's: the start checks the host carries a sandbox policy
+      ## exactly when it is `sandbox` (Fable's Track B review, finding 3)
 
   HostedInit* = object ## [plan §2.5 step 8] A Module Host's successful initialization.
     surface*: Opt[seq[byte]] ## a provider's exact call surface
@@ -702,6 +705,7 @@ proc begin*(r: Realizer, req: RealizeRequest): Result[Step, LoaderError] =
         artifact: d.artifact,
         dir: r.artifactDir,
         name: "h" & $r.staged,
+        placement: d.placement,
       )
       if req.state.isSome:
         # [SPEC LOADER §5.1; G143] Established before the host initializes.

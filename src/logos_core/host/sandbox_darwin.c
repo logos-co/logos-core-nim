@@ -133,6 +133,23 @@ static int resolve_path(const char *in, char *out, char *errbuf, int errcap) {
   return 0;
 }
 
+/* [Fable finding 5] An operator's grant (`fs-read`, `fs-write`) must be its
+   own canonical form: no symbolic link on it, as the Runtime found when it
+   compiled the policy. The profile then names the path the module reaches,
+   and Seatbelt checks each access against the resolved path, so a link put
+   there later leads outside the grant. On macOS an operator writes
+   `/private/var/...`, not `/var/...`. The message names no path: it reaches
+   the Loader's error (LOADER §10). */
+static int resolve_grant(const char *in, char *out, char *errbuf, int errcap) {
+  if (resolve_path(in, out, errbuf, errcap) != 0) return -1;
+  if (strcmp(in, out) != 0) {
+    set_err(errbuf, errcap,
+            "a granted path is not canonical (a symbolic link is on it)");
+    return -1;
+  }
+  return 0;
+}
+
 static int parent_dir_of(const char *in, char *out, char *errbuf, int errcap) {
   char resolved[PATH_MAX];
   if (resolve_path(in, resolved, errbuf, errcap) != 0) return -1;
@@ -294,7 +311,7 @@ int lcn_sandbox_darwin_apply(const lcn_sandbox_darwin_cfg_t *cfg,
      fs-write. */
   for (int i = 0; i < cfg->fs_read_len; i++) {
     char p[PATH_MAX];
-    if (resolve_path(cfg->fs_read[i], p, errbuf, errcap) != 0) {
+    if (resolve_grant(cfg->fs_read[i], p, errbuf, errcap) != 0) {
       free(sb.data);
       return -1;
     }
@@ -316,7 +333,7 @@ int lcn_sandbox_darwin_apply(const lcn_sandbox_darwin_cfg_t *cfg,
     }
     for (int i = 0; i < cfg->fs_write_len; i++) {
       char p[PATH_MAX];
-      if (resolve_path(cfg->fs_write[i], p, errbuf, errcap) != 0) {
+      if (resolve_grant(cfg->fs_write[i], p, errbuf, errcap) != 0) {
         for (int j = 0; j < i; j++) free(write_reals[j]);
         free(write_reals);
         free(sb.data);

@@ -4,11 +4,18 @@
 ## - Startup probe (`sandboxCapabilities`) detects whether this OS/kernel/build
 ##   can enforce `placement: "sandbox"` and which optional constraints it can
 ##   enforce. Loader advertises `sandbox: true` ONLY when `supported == true`.
+##   The operating system is probed once per process and every caller gets
+##   that answer: the Loader's advertisement, the Runtime's policy handoff and
+##   the authority's `enforceable` cannot disagree (Fable's review, finding 3).
+## - Windows does not advertise `sandbox` (finding 8): its backend has never
+##   passed a live suite. `-d:lcnWindowsSandbox` restores the probe for whoever
+##   works on it.
 ## - `compileSandboxPolicy` parses the installed `epOperatingSystem` permission
 ##   snapshot, enforces platform capability checks (fail-closed on unsupported
-##   constraints, B-C6/Q3/Q7), canonicalizes all filesystem paths via `realpath`
-##   (B-C5), and verifies no `fs-write` grant aliases or encloses Runtime
-##   `store_dir`, `work_dir`, or `endpoint_dir`.
+##   constraints, B-C6/Q3/Q7), refuses a granted path that is not its own
+##   `realpath` (finding 5; the host checks again at lockdown), and verifies
+##   no `fs-write` grant aliases or encloses Runtime `store_dir`, `work_dir`,
+##   or `endpoint_dir`.
 ## - `applySandbox` installs OS controls on the single-threaded Module Host
 ##   BEFORE spawning any threads or calling `dlopen()` (B-C2).
 
@@ -144,23 +151,65 @@ type
     maxFileSizeBytes*: uint64
     maxCpuSeconds*: uint64
 
-when defined(lcnTestHooks):
-  import std/atomics
+import std/atomics
 
+when defined(lcnTestHooks):
   var forceUnsupportedForTests: Atomic[bool]
+  var skipGrantCheckForTests: Atomic[bool]
+  var dropPolicyForTests: Atomic[bool]
 
   proc setSandboxUnsupportedForTests*(on: bool) =
+    ## The answer every caller gets from now on, the Loader's advertisement
+    ## excepted when it was made earlier: a test makes the two disagree with
+    ## it (Fable's finding 3).
     forceUnsupportedForTests.store(on)
 
+  proc setSkipGrantCheckForTests*(on: bool) =
+    ## The Runtime passes a non-canonical granted path through, as it is, so a
+    ## test can show the host refuses it (finding 5).
+    skipGrantCheckForTests.store(on)
+
+  proc setDropSandboxPolicyForTests*(on: bool) =
+    ## The Runtime admits a `sandbox` start but attaches no policy to its
+    ## host, so a test reaches the Loader's start check (finding 3).
+    dropPolicyForTests.store(on)
+
+proc sandboxPolicyDroppedForTests*(): bool =
+  ## False outside test builds.
+  when defined(lcnTestHooks): dropPolicyForTests.load else: false
+
+var probed: Atomic[int]
+  ## 0: not probed yet; otherwise the probe's answer plus one. Two threads may
+  ## both probe first: the answer is the same, so either store is right.
+
+proc probeOnce(): int =
+  ## [Fable's finding 3] The operating system's answer, asked once per process.
+  let p = probed.load
+  if p != 0:
+    return p - 1
+  let v =
+    when DirectStaticOnly:
+      0
+    elif defined(linux) and not defined(android):
+      int(cSandboxLinuxProbe())
+    elif defined(macosx) and not defined(ios):
+      int(cSandboxDarwinProbe())
+    elif defined(windows) and defined(lcnWindowsSandbox):
+      (if unixStreamSupported() and winSandboxProbe() != 0: 1 else: 0)
+    else:
+      0
+  probed.store(v + 1)
+  v
+
 proc sandboxCapabilities*(): SandboxCapabilities =
-  ## Probes OS sandbox capability for the current process/deployment.
+  ## The OS sandbox capability of this process and deployment.
   when defined(lcnTestHooks):
     if forceUnsupportedForTests.load:
       return SandboxCapabilities(supported: false, backend: "forced-unsupported")
   when DirectStaticOnly:
     SandboxCapabilities(supported: false, backend: "none")
   elif defined(linux) and not defined(android):
-    let abi = int(cSandboxLinuxProbe())
+    let abi = probeOnce()
     if abi >= 1:
       SandboxCapabilities(
         supported: true,
@@ -177,7 +226,7 @@ proc sandboxCapabilities*(): SandboxCapabilities =
     else:
       SandboxCapabilities(supported: false, backend: "none")
   elif defined(macosx) and not defined(ios):
-    if cSandboxDarwinProbe() != 0:
+    if probeOnce() != 0:
       SandboxCapabilities(
         supported: true,
         backend: "darwin-seatbelt",
@@ -192,7 +241,9 @@ proc sandboxCapabilities*(): SandboxCapabilities =
     else:
       SandboxCapabilities(supported: false, backend: "none")
   elif defined(windows) and not DirectStaticOnly:
-    if unixStreamSupported() and winSandboxProbe() != 0:
+    # [Fable's finding 8] Not advertised until a live suite passes on Windows:
+    # without `-d:lcnWindowsSandbox` the probe answers 0.
+    if probeOnce() != 0:
       SandboxCapabilities(
         supported: true,
         backend: "windows-appcontainer",
@@ -406,6 +457,23 @@ proc checkSandboxEnforceable*(
   let pol = ?parseSandboxPolicy(settings)
   checkPolicyEnforceable(pol, caps)
 
+proc canonicalGrant(p: string): Result[string, string] =
+  ## [Fable's finding 5] A granted path must be its own `realpath`: with a
+  ## symbolic link on it, whoever can replace a directory on it moves the grant
+  ## at the next start. On macOS an operator writes `/private/var/...`.
+  let c = ?realpathCanonical(p)
+  when defined(lcnTestHooks):
+    if skipGrantCheckForTests.load:
+      return ok(p)
+  let same =
+    when defined(windows):
+      cmpIgnoreCase(c, p) == 0
+    else:
+      c == p
+  if not same:
+    return err("granted path " & p & " is not canonical: it resolves to " & c)
+  ok(c)
+
 func pathsOverlap(a, b: string): bool =
   ## True when `a` is inside/equal to `b`, OR `b` is inside/equal to `a` (so
   ## granting write on `a` would grant write on `b`).
@@ -417,8 +485,9 @@ proc compileSandboxPolicy*(
     caps = sandboxCapabilities(),
     stateDir = "",
 ): Result[SandboxPolicy, string] =
-  ## [B-C5, B-C6] Parses settings, checks platform enforceability, resolves all
-  ## granted paths via `realpath`, rejects any `fs-write` grant that aliases
+  ## [B-C5, B-C6] Parses settings, checks platform enforceability, refuses a
+  ## granted path that is not its own `realpath` (`canonicalGrant`), rejects
+  ## any `fs-write` grant that aliases
   ## or encloses Runtime `store_dir`, `work_dir`, or `endpoint_dir`, and on
   ## additive-exec platforms (Linux Landlock, Windows NTFS) rejects
   ## `process-spawn` combined with an `fs-read` path enclosing `state_dir` or
@@ -438,7 +507,7 @@ proc compileSandboxPolicy*(
 
   var canonRead: seq[string]
   for p in pol.fsRead:
-    let c = ?realpathCanonical(p)
+    let c = ?canonicalGrant(p)
     if c notin canonRead:
       canonRead.add(c)
   canonRead.sort()
@@ -446,7 +515,7 @@ proc compileSandboxPolicy*(
 
   var canonWrite: seq[string]
   for p in pol.fsWrite:
-    let c = ?realpathCanonical(p)
+    let c = ?canonicalGrant(p)
     for ex in canonExcluded:
       if pathsOverlap(c, ex):
         return err("fs-write path " & p & " overlaps protected Runtime directory")

@@ -57,6 +57,19 @@ proc startHosted*(
   if h == nil:
     return failedWith(realizationFailed("no Module Host handoff came for the instance"))
   let spec = call.spec
+  if (spec.placement == "sandbox") != h.isSandboxed():
+    # [Fable's Track B review, finding 3; SPEC LOADER l.428, l.665-666] Fail
+    # rather than start a `sandbox` placement in an ordinary process, or the
+    # reverse, whatever the Runtime decided earlier. Before anything is staged
+    # or spawned.
+    return failedWith(
+      realizationFailed(
+        if h.isSandboxed():
+          "an OS sandbox policy came for a " & spec.placement & " placement"
+        else:
+          "the sandbox placement came with no OS sandbox policy"
+      )
+    )
   let path = stageArtifact(spec.artifact, spec.dir, spec.name).valueOr:
     return failedWith(error)
   if h.isSandboxed():

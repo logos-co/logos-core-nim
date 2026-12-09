@@ -47,6 +47,56 @@ when defined(posix):
 
   proc cPthread(outErrno: ptr cint): cint {.importc: "lcn_probe_pthread", cdecl.}
 
+  # Fable's Track B review, findings 1, 2, 4 and 6: 0 allowed, -1 refused,
+  # -2 does not apply here.
+  proc cX32Socket(outErrno: ptr cint): cint {.importc: "lcn_probe_x32_socket", cdecl.}
+  proc cKill(
+    parent: cint, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_kill", cdecl.}
+
+  proc cTgkillSelf(outErrno: ptr cint): cint {.importc: "lcn_probe_tgkill_self", cdecl.}
+
+  proc cPrlimit(
+    parent: cint, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_prlimit", cdecl.}
+
+  proc cSetownParent(
+    outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_setown_parent", cdecl.}
+
+  proc cChmod(
+    path: cstring, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_chmod", cdecl.}
+
+  proc cChown(
+    path: cstring, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_chown", cdecl.}
+
+  proc cUtimes(
+    path: cstring, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_utimes", cdecl.}
+
+  proc cSetxattr(
+    path: cstring, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_setxattr", cdecl.}
+
+  proc cFdMeta(
+    path: cstring, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_fd_meta", cdecl.}
+
+  proc cTtyIoctl(
+    linuxConsole: cint, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_tty_ioctl", cdecl.}
+
+  func outcome(cmd: string, rc, errn: cint): string =
+    case rc
+    of 0:
+      cmd & " ok"
+    of -2:
+      cmd & " n/a"
+    else:
+      cmd & " err errno=" & $errn
+
 type SandboxProbe = object
   dirBuf: array[1024, char]
   dirLen: int
@@ -199,6 +249,39 @@ proc probeInit(
             lines.add("pthread ok")
           else:
             lines.add("pthread err errno=" & $errn)
+        of "x32-socket":
+          lines.add(outcome(cmd, cX32Socket(addr errn), errn))
+        of "kill-parent", "kill-self":
+          lines.add(outcome(cmd, cKill(cint(cmd == "kill-parent"), addr errn), errn))
+        of "tgkill-self":
+          lines.add(outcome(cmd, cTgkillSelf(addr errn), errn))
+        of "prlimit-parent", "prlimit-self":
+          lines.add(
+            outcome(cmd, cPrlimit(cint(cmd == "prlimit-parent"), addr errn), errn)
+          )
+        of "setown-parent":
+          lines.add(outcome(cmd, cSetownParent(addr errn), errn))
+        of "chmod", "chown", "utimes", "setxattr", "fd-meta":
+          let path =
+            if parts.len > 1:
+              parts[1]
+            else:
+              ""
+          let rc =
+            case cmd
+            of "chmod":
+              cChmod(cstring(path), addr errn)
+            of "chown":
+              cChown(cstring(path), addr errn)
+            of "utimes":
+              cUtimes(cstring(path), addr errn)
+            of "setxattr":
+              cSetxattr(cstring(path), addr errn)
+            else:
+              cFdMeta(cstring(path), addr errn)
+          lines.add(outcome(cmd, rc, errn))
+        of "tiocsti", "tioclinux":
+          lines.add(outcome(cmd, cTtyIoctl(cint(cmd == "tioclinux"), addr errn), errn))
         of "rc-perms":
           var outBuf: ptr UncheckedArray[uint8]
           var outLen: csize_t

@@ -5377,11 +5377,16 @@ proc realizeThroughLoader(st: State, a: Attempt) =
     a.services.adoptHost(h)
     h.forwardSubscriptionEnds()
     host = h
-    if x.record.placement == "sandbox" and sandboxSupported():
-      # [Track B; G280 option (a); B-C3, B-C5] Compile OS sandbox policy from
-      # the installed permission snapshot and attach as a private handoff onto
-      # `h`; never in public Loader descriptors. When `not sandboxSupported()`,
-      # the Loader refuses the unadvertised placement with `unsupported-strategy`.
+    if x.record.placement == "sandbox" and sandboxSupported() and
+        not sandboxPolicyDroppedForTests():
+      # [Track B; G280 option (a) for `sandbox`, G990; B-C3, B-C5] Compile OS
+      # sandbox policy from the installed permission snapshot and attach as a
+      # private handoff onto `h`; never in public Loader descriptors. When
+      # `not sandboxSupported()` (the same once-probed answer the Loader
+      # advertised from), the Loader refuses the unadvertised placement with
+      # `unsupported-strategy`; should the two ever differ, the Loader's start
+      # fails a `sandbox` placement whose host carries no policy (Fable's
+      # finding 3, `loader/hosted.nim`).
       let installed =
         if x.installed.isSome:
           x.installed.get
