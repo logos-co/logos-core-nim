@@ -6188,6 +6188,7 @@ proc finishShutdown(st: State) =
       message = st.shutdownResult.get.message & "; " & message
     st.shutdownResult = Opt.some(engineError(ecModule, message))
   st.shutdownDone = true
+  st.shared.shutdownCompleted.store(true, moRelease) # [G1001]
   for w in st.shutdownWaiters:
     w.answer(Reply(error: st.shutdownResult))
   st.shutdownWaiters.setLen(0)
@@ -16927,6 +16928,11 @@ proc awaitShutdown*(e: Engine): Result[void, EngineError] =
     err(r.error.get)
   else:
     ok()
+
+proc shutdownCompletedNow*(e: Engine): bool =
+  ## [SPEC RUNTIME §13.2; G1001] Whether the shutdown sequence completed,
+  ## without waiting and without initiating it. Once true, stays true.
+  e.shutdownCompleted.load(moAcquire)
 
 proc tryClose*(e: Engine): Result[void, EngineError] =
   ## Stops the Runtime thread after shutdown and frees the engine. NOT_READY,

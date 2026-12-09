@@ -26,7 +26,7 @@
 
 {.push raises: [].}
 
-import std/[locks, os, sequtils, sets]
+import std/[atomics, locks, os, sequtils, sets]
 when defined(posix):
   import std/posix
 else:
@@ -476,6 +476,13 @@ proc closeRemote(h: ptr HostRuntime) =
   closeRemoteRc(rrc)
 
 when defined(lcnTestHooks):
+  var engineFreedBeforeRemote: Atomic[int]
+
+  proc engineFreedBeforeRemoteForTests*(): int =
+    ## [G1001] Test hook: how many destroys freed an engine while a remote
+    ## part (the supervisor or the inbound Runtime Control) was still open.
+    engineFreedBeforeRemote.load
+
   proc remoteSupervisorOf*(rt: ptr LogosRuntimeHandle): RemoteSupervisor =
     ## Test hook: the host's RemoteSupervisor, for killing a target process
     ## (RUN-0045).
@@ -1052,7 +1059,17 @@ proc runtimeDestroy*(rt: ptr LogosRuntimeHandle): LogosResult =
   if rt == nil:
     return answer(ecInvalidParams, "runtime is null")
   let h = hostOf(rt)
-  if h.startAttempted and (h.engine == nil or h.shutdownDone):
+  var e: Engine
+  withLock h.lock:
+    e = h.engine
+  # [G1001] The remote parts (the source side, the supervisor and its
+  # in-process threads, the inbound Runtime Control) use the engine: they stop
+  # before it is freed, also when destroy comes after `request_shutdown`
+  # without `wait_for_shutdown`. The engine's own word that its shutdown
+  # completed is enough; until then the engine stays and destroy is NOT_READY.
+  let remoteClosed =
+    h.startAttempted and (e == nil or h.shutdownDone or e.shutdownCompletedNow())
+  if remoteClosed:
     h.closeRemote()
   withLock h.lock:
     if h.startAttempted:
@@ -1061,10 +1078,16 @@ proc runtimeDestroy*(rt: ptr LogosRuntimeHandle): LogosResult =
           # [IMPL] R2: a start that failed before the engine existed.
           return answer(ecNotReady, "the Runtime has not shut down")
       else:
+        if not remoteClosed:
+          return answer(ecNotReady, "the Runtime has not shut down")
         h.engine.tryClose().isOkOr:
           return answer(ecNotReady, error.message)
+        when defined(lcnTestHooks):
+          if h.remote != nil or h.remoteRc != nil:
+            discard engineFreedBeforeRemote.fetchAdd(1)
         h.engine = nil
-  # Ensure remote supervision is closed even if destroy was called without wait_for_shutdown.
+  # [G1001] Before any start nothing remote ran; after one, the remote parts
+  # closed above, before the engine was freed. A repeat is a no-op.
   h.closeRemote()
   freeRemoteSrc(h.remoteSrc)
   h.remoteSrc = nil

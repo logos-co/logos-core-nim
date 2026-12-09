@@ -1861,5 +1861,81 @@ when defined(posix):
       if fdsAfterFirst >= 0 and fdsAfterLast >= 0:
         check fdsAfterLast <= fdsAfterFirst + 2
 
+    test "[G1001] destroy after request_shutdown, without wait_for_shutdown, closes the remote parts before it frees the engine (Fable's Track A finding 2)":
+      # A host that calls `request_shutdown` and then `destroy` until it stops
+      # answering NOT_READY never calls `wait_for_shutdown`. The remote parts
+      # (B's listener and its in-process threads, A's source side and remote
+      # Runtime Control) must be closed before the engine they use is freed.
+      resetClients()
+      let dir = caseDir("destroy-nowait")
+      let portB = freePort()
+      let keyA = writeKeyFile(dir / "a", partyA)
+      let keyB = writeKeyFile(dir / "b", partyB)
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let (rtB, rcB) = startInProcRuntime(
+        makeRuntimeConfig(
+          dir / "b",
+          partyB,
+          buildSnapshot([partyA]),
+          keyB,
+          polB,
+          listeners = @[cfgListener(portB)],
+          withMeter = true,
+        ),
+        withMeter = true,
+      )
+      var destroyedB = false
+      defer:
+        if not destroyedB:
+          stopAndDestroy(rtB)
+      let (rtA, rcA) = startInProcRuntime(
+        makeRuntimeConfig(dir / "a", partyA, buildSnapshot([partyB]), keyA, polA)
+      )
+      var destroyedA = false
+      defer:
+        if not destroyedA:
+          stopAndDestroy(rtA)
+      check startMod(rcB, MeterModule) == ecOk
+      let meterProv = providerIdOf(rcB, MeterId)
+      check setExport(rcB, portB, meterProv, true) == ecOk
+      var remRc: LogosRuntimeControlBinding
+      require connectRem(rcA, partyB.id, portB, remRc).code == ecOk
+      let est = establishOn(addr remRc, "nowait-req", meterRoot, Opt.some(meterProv))
+      require est.code == ecOk
+      var h: LogosRouteHandle
+      require materializeOn(
+        addr remRc, est.resp.routes[0].route, meterRoot, meterSchemaBytes, h
+      ).code == ecOk
+      require callRoute(addr h, "read", encode(MeterReadRequest(channel: 1'u32)).tryGet).code ==
+        ecOk
+
+      proc destroyWithoutWait(
+          rt: ptr LogosRuntimeHandle
+      ): tuple[code: ErrorCode, tries: int] =
+        check runtimeRequestShutdown(rt).ec == ecOk
+        let deadline = getMonoTime() + initDuration(seconds = 30)
+        while true:
+          let r = runtimeDestroy(rt)
+          inc result.tries
+          result.code = r.ec
+          if result.code != ecNotReady or getMonoTime() >= deadline:
+            return
+          sleep(2)
+
+      let freedBefore = engineFreedBeforeRemoteForTests()
+      # B first, with A's session and route to it still open.
+      let dB = destroyWithoutWait(rtB)
+      checkpoint("B: " & $dB.code & " after " & $dB.tries & " destroy call(s)")
+      check dB.code == ecOk
+      destroyedB = dB.code == ecOk
+      h.vtable.release(addr h)
+      remRc.vtable.release(addr remRc)
+      let dA = destroyWithoutWait(rtA)
+      checkpoint("A: " & $dA.code & " after " & $dA.tries & " destroy call(s)")
+      check dA.code == ecOk
+      destroyedA = dA.code == ecOk
+      check engineFreedBeforeRemoteForTests() == freedBefore
+
   for p in [partyA, partyB, partyC, partyUnenrolled, partyExpired]:
     p.free()

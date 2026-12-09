@@ -1641,6 +1641,10 @@ type
     rcSpawned*: int ## written by the Runtime thread only
     outstanding*: Atomic[int] ## asynchronous calls prepared and not yet freed
     finished*: bool ## the Runtime thread has left its loop
+    shutdownCompleted*: Atomic[bool]
+      ## [SPEC RUNTIME §13.2; G1001] set once, by the Runtime thread, when its
+      ## shutdown sequence completed; never reset. A host reads it to close
+      ## what still uses the engine (the remote parts) before freeing it
     audit*: AuditLog ## [SPEC CA l.1202, l.1374] the retained call records
     clock*: Clock ## the configured clock, for call-record timestamps
     payloadDepth*: int
