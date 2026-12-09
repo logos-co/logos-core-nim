@@ -127,6 +127,11 @@ type
     remoteSrc*: bool
       ## [G416] a source-side remote route handle: its Route lives in
       ## `State.srcRoutes`, never `State.routes`
+    legAdopted*: bool
+      ## [G125 (b); G1000] the materialization's in-process leg descriptor
+      ## went to the transport I/O thread (`cmdAdoptCaller`), which closes it:
+      ## every answer on `connecting` says so (`Reply.legFdAdopted`), so the
+      ## binding never closes the same number again
 
 proc burn*(m: var Material) =
   ## [SPEC TRANSPORT l.1019] The raw ticket exists only transiently.

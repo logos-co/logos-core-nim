@@ -561,6 +561,27 @@ proc remoteStateOf(b: ptr LogosRuntimeControlBinding): ptr RemoteBindingState =
     return nil
   cast[ptr RemoteBindingState](b.state)
 
+when defined(lcnTestHooks):
+  var legClosesForTests: Atomic[int]
+
+  proc bindingLegClosesForTests*(): int =
+    ## [G1000] Test hook: how many in-process leg descriptors a remote
+    ## binding closed itself since the last reset.
+    legClosesForTests.load
+
+  proc resetBindingLegClosesForTests*() =
+    legClosesForTests.store(0)
+
+proc closeOwnLeg(opened: OpenedSession) =
+  ## [G125 (b); G1000] Closes the in-process leg's descriptor while this
+  ## binding still owns it: before the engine took the request, or when the
+  ## engine's answer says it did not keep it (`Reply.legFdAdopted` false).
+  ## Once the transport I/O thread adopted it, that thread closes it, once.
+  if opened.hasLegFd and opened.legFd >= 0:
+    when defined(lcnTestHooks):
+      discard legClosesForTests.fetchAdd(1)
+    discard fdClose(opened.legFd)
+
 proc materializeRemoteHandle(
     engine: Engine,
     consumer, attempt, routeId: string,
@@ -571,8 +592,7 @@ proc materializeRemoteHandle(
 ): LogosResult =
   let src = cast[RemoteSrc](engine.remoteSrc)
   let set = acceptSchemaResponse(schema, AcceptOptions(system: true)).valueOr:
-    if opened.hasLegFd and opened.legFd >= 0:
-      discard fdClose(opened.legFd)
+    closeOwnLeg(opened)
     src.closeSession(opened)
     return status(ecInvalidParams, "invalid construction input: " & error)
   let schemaPtr =
@@ -611,8 +631,8 @@ proc materializeRemoteHandle(
     )
   )
   if reply.error.isSome:
-    if opened.hasLegFd and not reply.legFdAdopted and opened.legFd >= 0:
-      discard fdClose(opened.legFd)
+    if not reply.legFdAdopted:
+      closeOwnLeg(opened)
     src.closeSession(opened)
     freeHandle(h)
     return status(reply.error.get)
@@ -957,8 +977,7 @@ proc hookMaterializeHosted(
       )
     )
   let set = acceptSchemaResponse(schema, AcceptOptions(system: true)).valueOr:
-    if opened.hasLegFd and opened.legFd >= 0:
-      discard fdClose(opened.legFd)
+    closeOwnLeg(opened)
     r.closeSession(opened)
     return Opt.some(
       Result[HostedRemoteMaterialize, EngineError].err(
@@ -985,8 +1004,8 @@ proc hookMaterializeHosted(
     )
   )
   if reply.error.isSome:
-    if opened.hasLegFd and not reply.legFdAdopted and opened.legFd >= 0:
-      discard fdClose(opened.legFd)
+    if not reply.legFdAdopted:
+      closeOwnLeg(opened)
     r.closeSession(opened)
     return Opt.some(Result[HostedRemoteMaterialize, EngineError].err(reply.error.get))
   Opt.some(

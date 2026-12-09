@@ -23,6 +23,8 @@ when defined(posix):
     ../src/logos_core/runtime/
       [engine, host, host_config, host_config_types, remotepersist]
   import ../src/logos_core/testing/tls_fixtures
+  from ../src/logos_core/runtime/bindings import
+    bindingLegClosesForTests, resetBindingLegClosesForTests
   import ../src/logos_core/testing/kit/vault_impl
   import ../src/logos_core/testing/generated/[vault_module_calls, vault_module_types]
   from ../src/logos_core/transport/tls/p256 import toPkcs8
@@ -1184,6 +1186,82 @@ when defined(posix):
             result = rcEvCap.count >= 1
       )
       check ErrorCode(remRc.vtable.unsubscribe(addr remRc, rcSubId).code) == ecOk
+
+    test "[G125 (b)] [G1000] a leg Hello refused after the hand-over leaves the leg's descriptor to the transport I/O thread (Fable's Track A finding 1)":
+      # The engine hands the consumer's leg end to the transport I/O thread
+      # (`cmdAdoptCaller`); the source side then refuses the leg's Hello (a
+      # local ticket it never issued). The I/O thread closes the descriptor;
+      # the binding must not close the same number again.
+      resetClients()
+      let dir = caseDir("leg-refused")
+      let portB = freePort()
+      let keyA = writeKeyFile(dir / "a", partyA)
+      let keyB = writeKeyFile(dir / "b", partyB)
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let cfgB = makeRuntimeConfig(
+        dir / "b",
+        partyB,
+        buildSnapshot([partyA]),
+        keyB,
+        polB,
+        listeners = @[cfgListener(portB)],
+        withMeter = true,
+      )
+      let cfgA =
+        makeRuntimeConfig(dir / "a", partyA, buildSnapshot([partyB]), keyA, polA)
+      let (rtB, rcB) = startInProcRuntime(cfgB, withMeter = true)
+      defer:
+        stopAndDestroy(rtB)
+      let (rtA, rcA) = startInProcRuntime(cfgA)
+      defer:
+        stopAndDestroy(rtA)
+      check startMod(rcB, MeterModule) == ecOk
+      let meterProv = providerIdOf(rcB, MeterId)
+      check setExport(rcB, portB, meterProv, true) == ecOk
+      var remRc: LogosRuntimeControlBinding
+      let conn = connectRem(rcA, partyB.id, portB, remRc)
+      must conn.code == ecOk, $conn.code & " " & conn.msg
+      defer:
+        remRc.vtable.release(addr remRc)
+      let est =
+        establishOn(addr remRc, "req-leg-refused", meterRoot, Opt.some(meterProv))
+      must est.code == ecOk, $est.code & " " & est.msg
+      must est.resp.routes.len == 1, "routes=" & $est.resp.routes.len
+
+      let before = countOpenFds()
+      require before > 0
+      resetBindingLegClosesForTests()
+      check engineOf(rtA).spoilNextTicketForTests().isOk
+      var refused: LogosRouteHandle
+      let bad = materializeOn(
+        addr remRc, est.resp.routes[0].route, meterRoot, meterSchemaBytes, refused
+      )
+      checkpoint("refused materialization: " & $bad.code & " " & bad.msg)
+      check bad.code == ecNotAuthorised
+      check refused.vtable == nil
+      # The I/O thread owned the descriptor: the binding closed none.
+      check bindingLegClosesForTests() == 0
+      # Both ends of the leg are gone: nothing leaked.
+      check waitUntil(
+        proc(): bool =
+          countOpenFds() <= before
+      )
+
+      # The process goes on: a new route materializes on a fresh leg and answers.
+      let est2 = establishOn(addr remRc, "req-leg-ok", meterRoot, Opt.some(meterProv))
+      must est2.code == ecOk, $est2.code & " " & est2.msg
+      var h: LogosRouteHandle
+      let mat = materializeOn(
+        addr remRc, est2.resp.routes[0].route, meterRoot, meterSchemaBytes, h
+      )
+      must mat.code == ecOk, $mat.code & " " & mat.msg
+      defer:
+        h.vtable.release(addr h)
+      let r1 =
+        callRoute(addr h, "read", encode(MeterReadRequest(channel: 18'u32)).tryGet)
+      check r1.code == ecOk
+      check bindingLegClosesForTests() == 0
 
   # ========================================================================================
   # Suite 3: Remote facades and 3-Runtime multi-hop continuations

@@ -1183,6 +1183,20 @@ proc answerError(r: ReplyChannel, code: ErrorCode, message: string) =
   let code = if code == ecOk: ecModule else: code
   r.answer(Reply(error: Opt.some(engineError(code, message))))
 
+proc failConnecting(l: Link, code: ErrorCode, message: string) =
+  ## [G125 (b); G1000] Answers the materialization still connecting on `l`
+  ## with an error, once. Its answer carries whether the transport I/O thread
+  ## owns the in-process leg's descriptor (`Link.legAdopted`): that thread
+  ## closes it, and the binding must not close the same number again.
+  let reply = l.connecting
+  if reply == nil:
+    return
+  l.connecting = nil
+  let code = if code == ecOk: ecModule else: code
+  reply.answer(
+    Reply(error: Opt.some(engineError(code, message)), legFdAdopted: l.legAdopted)
+  )
+
 proc answerTyped(r: ReplyChannel, code: RcErrorCode, current = Opt.none(uint64)) =
   ## [SPEC RUNTIME l.1818-1822; re-pin P4a] A typed outcome: the caller's
   ## thread encodes the method's error arm as a successful response
@@ -10862,8 +10876,6 @@ proc linkConnectFailed(st: State, ev: IoEvent) =
     else:
       st.endRoute(r, rtFailed, Opt.some(rfTransportError))
   if l.connecting != nil:
-    let reply = l.connecting
-    l.connecting = nil
     # [IMPL] With the I/O thread's reason, a fixed text (the close cause, such
     # as `ccHelloTimeout` or `ccPeerClosed`, or a system error), which tells a
     # deadline from a loss; a hosted consumer's host reports none.
@@ -10875,7 +10887,7 @@ proc linkConnectFailed(st: State, ev: IoEvent) =
       msg = "the route ended while its handle connected"
     elif ev.failMsg.len > 0:
       msg.add(": " & ev.failMsg)
-    reply.answerError(cause.get(code), msg)
+    l.failConnecting(cause.get(code), msg)
 
 proc connectLink(st: State, q: Request, r: Route) =
   ## [plan §2.6 steps 2-6; G258] A transported handle: the route's material,
@@ -10956,12 +10968,10 @@ proc linkConnected(st: State, conn: ConnId) =
   if l.isNil or l.state != lkConnecting:
     return
   l.state = lkOpen
-  let reply = l.connecting
-  l.connecting = nil
   let r = st.linkRoute(l)
   if l.routeCause.isSome or r.isNil or r.isTerminal:
     let code = l.routeCause.get(if r.isNil: ecNotAuthorised else: r.endCode)
-    reply.answerError(code, "the route ended while its handle connected")
+    l.failConnecting(code, "the route ended while its handle connected")
     if l.hosted:
       st.dropHosted(l)
     else:
@@ -10969,7 +10979,9 @@ proc linkConnected(st: State, conn: ConnId) =
     return
   l.held = true
   r.pins.add(Pin(handle: l.handle, attempt: l.attempt))
-  reply.answer(Reply(conn: conn))
+  let reply = l.connecting
+  l.connecting = nil
+  reply.answer(Reply(conn: conn, legFdAdopted: l.legAdopted))
 
 proc linkAdmits(
     st: State, l: Link, r: Route, consumer, attempt, bare: string
@@ -11193,9 +11205,7 @@ proc linksEnded(st: State, r: Route, remoteSrc = false) {.gcsafe.} =
     # route's cause now, not at its Hello or `helloTimeout`, and its connection
     # closes. Its late connect event is ignored (`linkConnected`: not
     # connecting); a late failure or close only drops the link.
-    let reply = l.connecting
-    l.connecting = nil
-    reply.answerError(r.endCode, "the route ended while its handle connected")
+    l.failConnecting(r.endCode, "the route ended while its handle connected")
     st.closeLink(l)
     l.state = lkClosed
   let x = st.instances.getOrDefault(r.consumer)
@@ -11225,8 +11235,7 @@ proc linksOfAttemptEnded(st: State, token: string) {.gcsafe.} =
       mine.add(l)
   for l in mine:
     if l.connecting != nil:
-      l.connecting.answerError(ecNotReady, "the consumer's realization ended")
-      l.connecting = nil
+      l.failConnecting(ecNotReady, "the consumer's realization ended")
     st.endLinkSubs(l, ecNotReady)
     l.held = false
     if l.hosted:
@@ -11243,7 +11252,7 @@ proc linksStopped(st: State) =
   ## waits for an event that no longer comes.
   for l in st.links.values:
     if l.connecting != nil:
-      l.connecting.answerError(ecNotReady, "the Runtime stopped")
+      l.failConnecting(ecNotReady, "the Runtime stopped")
     for reply in l.calls.values:
       reply.answerError(ecNotReady, "the Runtime stopped")
     for p in l.asyncs.values:
@@ -11623,6 +11632,12 @@ proc materializeRemote(st: State, q: Request) =
     return
   var rt: RouteTicket
   copyMem(addr rt[0], unsafeAddr q.localTicket[0], sizeof(RouteTicket))
+  when defined(lcnTestHooks):
+    if st.spoilTicket:
+      # [plan §4.1; G1000] The leg's Hello carries a local ticket the
+      # source side never issued, so the Hello is refused after hand-over.
+      st.spoilTicket = false
+      rt[0] = rt[0] xor 0xFF
   var sent: SubmitResult
   if q.hasLegFd:
     var cmd = IoCommand(
@@ -11640,6 +11655,7 @@ proc materializeRemote(st: State, q: Request) =
     zeroMem(addr cmd.adoptTicket[0], sizeof(cmd.adoptTicket))
     if sent == SubmitResult.sbOk:
       adoptedFd = -1 # owned by the transport I/O thread from here
+      l.legAdopted = true # [G1000] and every answer on `l.connecting` says so
   else:
     var cmd = IoCommand(
       conn: conn,
@@ -16582,6 +16598,8 @@ when defined(lcnTestHooks):
     ## A test hook (4b-2 plan §4.1): the next materialization of a transported
     ## route connects with a ticket the provider never issued, so the
     ## provider's Hello answers ProtocolError NOT_AUTHORISED (RUN-0803).
+    ## [G1000] A remote route's materialization takes it too: its local leg's
+    ## Hello carries a local ticket the source side never issued.
     let r = e.call(Request(kind: rqTransportHook, reason: "spoil-ticket"))
     if r.error.isSome:
       return err(r.error.get)

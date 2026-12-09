@@ -1243,7 +1243,9 @@ type
       ## [G414] rqRemoteRouteHello: the provider's endpoint the leg connects
       ## to; `bytes` is the leg's Hello and `id` the session's token
     legFdAdopted*: bool
-      ## [G125 (b)] true once `materializeRemote` took ownership of `Request.legFd`
+      ## [G125 (b); G1000] rqMaterializeRemote: the engine took `Request.legFd`
+      ## and closed it or handed it to the transport I/O thread, which closes
+      ## it; set on every answer to that request once it reached the engine
     handoff*: Opt[InstanceHandoffInfo]
       ## [5-8] rqInstanceHandoff: verified handoff info of a package-backed instance
     facadeEstablish*: FacadeEstablishWork
