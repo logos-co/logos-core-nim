@@ -333,6 +333,9 @@ when defined(posix) or defined(windows):
   template requireLive() =
     ## A live case needs the OS sandbox. Without it the case is skipped, or
     ## fails when `LCN_SANDBOX_LIVE_REQUIRED` is set (Fable's finding 10).
+    ## unittest2 0.3.0 runs a test's body inside its `runTest` proc, whose
+    ## result is the status: a bare `return` would report the case OK, so the
+    ## case returns the status `skip()` or `fail()` set.
     if not sandboxSupported():
       if existsEnv("LCN_SANDBOX_LIVE_REQUIRED"):
         checkpoint(
@@ -342,7 +345,7 @@ when defined(posix) or defined(windows):
         fail()
       else:
         skip()
-      return
+      return testStatusIMPL
 
   func parseErrno(line: string): int =
     let idx = line.find("errno=")
