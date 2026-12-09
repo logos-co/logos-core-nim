@@ -291,6 +291,18 @@ jobs:
       - name: Each install carries the checksum nimble.lock records
         run: nix develop -c nim r --hints:off tools/check_installs.nim
 
+      # [DECISIONS G999] The OS sandbox's live cases (test_sandbox; test_loader's advertisement) fail
+      # instead of skipping on Linux, so a probe that wrongly says "unsupported" cannot leave the run
+      # green (Fable's Track B review, finding 10). The kernel is printed for the record; each live
+      # case's output names the backend and the Landlock ABI. macOS runners are left to skip: a
+      # runner already inside a Seatbelt sandbox cannot nest one.
+      - name: Require the OS sandbox's live cases on Linux (G999)
+        if: runner.os == 'Linux'
+        run: |
+          echo "kernel: $(uname -srm)"
+          cat /sys/kernel/security/lsm 2>/dev/null && echo || echo "lsm list not readable"
+          echo "LCN_SANDBOX_LIVE_REQUIRED=1" >> "$GITHUB_ENV"
+
       - name: nimble ${{ matrix.task }}
         run: nix develop -c nimble --useSystemNim "$TASK"
 

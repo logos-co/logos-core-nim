@@ -264,8 +264,11 @@ suite "ldr.module: capabilities (LOADER §4)":
     check c.hosted_dynamic.isNone and c.force_release.isNone
 
   test "[LDR-0030] [LDR-0034] [LDR-0035] [LDR-0051] with a Module Host program, hosted_dynamic in a process; still never force_release":
-    # Tier 4b step 4b-3 S-1 (plan §2.5): `process` is the one placement
-    # built; `sandbox` and `container` stay unadvertised.
+    # Tier 4b step 4b-3 S-1 (plan §2.5) built `process`; Track B added
+    # `sandbox` where the OS sandbox probe succeeds (Linux, macOS; never
+    # Windows, G998). `container` stays unadvertised. With
+    # `LCN_SANDBOX_LIVE_REQUIRED` set (CI's Linux nimble jobs, G999) the
+    # probe must succeed, so `sandbox` must be advertised.
     h = open(hosted = true)
     let c = h.at.typed(
       "list_capabilities",
@@ -282,6 +285,10 @@ suite "ldr.module: capabilities (LOADER §4)":
       check p.process == Opt.some(true)
       check p.sandbox == (if sandboxSupported(): Opt.some(true)
       else: Opt.none(bool))
+      if existsEnv("LCN_SANDBOX_LIVE_REQUIRED"):
+        checkpoint "LCN_SANDBOX_LIVE_REQUIRED is set; the probe: " &
+          $sandboxCapabilities()
+        check p.sandbox == Opt.some(true)
       check p.container.isNone
       check c.force_release.isNone
 
