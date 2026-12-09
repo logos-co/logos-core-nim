@@ -1,6 +1,7 @@
 ## TRANSPORT §8.2.1 (TRN-0351..TRN-0367); DECISIONS G329-G333:
 ## the Windows local-transport profile (`logos.local.unix-stream`) on
-## G333-qualified builds (10.0.26200/26100, 10.0.26100/26100, 10.0.20348/20348)
+## G333-qualified builds (10.0.26300/26100, 10.0.26200/26100, 10.0.26100/26100,
+## 10.0.20348/20348)
 ## and fail-closed refusal on unsupported placements and unqualified builds.
 ##
 ## Evidence runs on the Windows CI leg (G334) and on winvm.lan / winvm-other.

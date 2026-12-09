@@ -1639,7 +1639,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   l.1171): G330 compares the query with one process object held beforehand, so an update that moved
   attribution would make connections fail closed, never accept the wrong process. Every other build is
   refused and fails closed (T l.1152), Windows 10 included. A build is added by running the probe there
-  and committing its facts. Measured: 26200 (`afunix.sys` 26100), 26100, 20348.
+  and committing its facts. Measured: 26300 (`afunix.sys` 26100; the Windows test machine, 2026-12-09),
+  26200 (`afunix.sys` 26100), 26100, 20348.
 - **Status:** built and claimed in step 5-9 (`src/logos_core/transport/io/winbuild.nim`, I177).
 
 ---

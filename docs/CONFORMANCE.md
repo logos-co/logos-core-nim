@@ -1002,8 +1002,8 @@ decisions 2026-11-17 items 6 and 7).
     calls in `transport/io/`), G331 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + targeted `WSADuplicateSocketW` +
     Job Object + Q12 carrier pair (`winhandoff.nim`), G332 protected `D:P` DACLs, volume checks,
     `IO_REPARSE_TAG_AF_UNIX` (`0x80000023`), 128-bit `FileIdInfo`, normalized final path, and Q10 ancestor
-    walk (`endpoint.nim`), and G333 OS + `afunix.sys` build allowlist (`winbuild.nim`: builds 26200/26100,
-    26100/26100, 20348/20348; unknown builds fail closed with zero files/sockets).
+    walk (`endpoint.nim`), and G333 OS + `afunix.sys` build allowlist (`winbuild.nim`: builds 26300/26100,
+    26200/26100, 26100/26100, 20348/20348; unknown builds fail closed with zero files/sockets).
 - **Limits of the claim:**
   - Scope is the Windows local-transport profile (`TRANSPORT §8.2.1`) in `logos-core-nim` only; `logosd`,
     `logosctl`, Module Host, `copy`, and `logos_remote` on Windows remain outside Tier 5 (M12).
