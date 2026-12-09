@@ -442,6 +442,10 @@ type
     primaryContract*: Opt[Digest]
     implements*: seq[Digest]
     extends*: seq[Digest]
+    requestedPermissions*: seq[RequestedPermission]
+      ## [IMPL; basecamp per-app §2.5] the verified handoff's
+      ## `requested_permissions`, as declared (PKG-0335): logosd limits a
+      ## package instance's permission settings to them.
     resolved*: bool
 
   ExposureField* = enum

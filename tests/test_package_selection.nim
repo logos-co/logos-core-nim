@@ -2623,6 +2623,11 @@ when defined(posix):
       check hInfo.signerPublicKey == @orgPub1
       check hInfo.primaryContract == Opt.some(meterRoot)
       check hInfo.providerId.len > 0
+      # [IMPL; basecamp per-app §2.5] the verified requested permissions, as
+      # declared (PKG-0335), for logosd's permission-set check.
+      check hInfo.requestedPermissions.len == 1
+      check hInfo.requestedPermissions[0].permission == "host-ambient"
+      check hInfo.requestedPermissions[0].constraints == encodeCbor(cborMap())
 
       # Verify facts table populated selection.package and selection.signer (orgPub1),
       # so a rule naming signers: [orgPub2] denies starting instId.

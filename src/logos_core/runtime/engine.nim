@@ -13431,6 +13431,7 @@ proc handle(st: State, q: Request) {.gcsafe.} =
         info.primaryContract = x.record.primaryContract
         info.implements = x.record.implements
         info.extends = x.record.extends
+        info.requestedPermissions = x.record.requestedPermissions
       q.reply.answer(Reply(handoff: Opt.some(info)))
   of rqReplaceProtected:
     # [BC-C7; O-BC1] Replace an instance's protected realization input strictly
