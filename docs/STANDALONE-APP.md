@@ -448,6 +448,16 @@ volatile std::sig_atomic_t g_stop_server = 0;
 
 void handle_stop_signal(int) noexcept { g_stop_server = 1; }
 
+// One whole line to stdout. The tick callback runs on a Runtime thread while
+// main() prints its results, and the `<<` pieces of two lines would interleave.
+std::mutex g_out_mutex;
+
+template <typename... Parts>
+void say(const Parts&... parts) {
+    std::lock_guard<std::mutex> lock(g_out_mutex);
+    (std::cout << ... << parts) << std::endl;
+}
+
 using TickHandler = std::function<void(std::string_view key, std::uint64_t total)>;
 
 std::string describe_failure(const Failure& f) {
@@ -751,8 +761,7 @@ int main(int argc, char** argv) {
     g_bridge.set_tick_callback([&](std::string_view key, std::uint64_t total) {
         last_tick_total.store(total, std::memory_order_seq_cst);
         const auto n = ticks_seen.fetch_add(1, std::memory_order_seq_cst) + 1;
-        std::cout << "[host event #" << n << "] counter.ticked_event: key=" << key
-                  << " total=" << total << std::endl;
+        say("[host event #", n, "] counter.ticked_event: key=", key, " total=", total);
     });
 
     int exit_code = 1;
@@ -767,8 +776,7 @@ int main(int argc, char** argv) {
             std::string provider_id;
             if (g_bridge.export_counter(listen_host, listen_port,
                                         std::chrono::seconds(15), provider_id, err)) {
-                std::cout << "SERVER_READY " << listen_host << ":" << listen_port
-                          << " provider=" << provider_id << std::endl;
+                say("SERVER_READY ", listen_host, ":", listen_port, " provider=", provider_id);
                 while (!g_stop_server) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
@@ -786,24 +794,21 @@ int main(int argc, char** argv) {
                     std::cerr << "host_app: record_batch failed: "
                               << describe_failure(batch_res.error()) << "\n";
                 } else {
-                    std::cout << "[host result] tally.record_batch: key=" << batch_res->key
-                              << " count=" << batch_res->count
-                              << " latest_total=" << batch_res->latest_total << "\n";
+                    say("[host result] tally.record_batch: key=", batch_res->key,
+                        " count=", batch_res->count, " latest_total=", batch_res->latest_total);
 
                     auto cur = g_bridge.get_counter("orders");
                     if (!cur) {
                         std::cerr << "host_app: get_counter failed: "
                                   << describe_failure(cur.error()) << "\n";
                     } else {
-                        std::cout << "[host result] counter.get: key=orders total="
-                                  << *cur << "\n";
+                        say("[host result] counter.get: key=orders total=", *cur);
 
                         for (int i = 0; i < 40 && ticks_seen.load() < 3; ++i) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(50));
                         }
-                        std::cout << "[host summary] events_received=" << ticks_seen.load()
-                                  << " last_event_total=" << last_tick_total.load()
-                                  << std::endl;
+                        say("[host summary] events_received=", ticks_seen.load(),
+                            " last_event_total=", last_tick_total.load());
                         exit_code = 0;
                     }
                 }

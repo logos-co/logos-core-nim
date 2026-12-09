@@ -1178,6 +1178,7 @@ extern "C" {
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -1188,6 +1189,16 @@ namespace {
 volatile std::sig_atomic_t g_stop_server = 0;
 void handle_stop_signal(int) noexcept { g_stop_server = 1; }
 
+// One whole line to stdout. The tick callback runs on a Runtime thread while
+// main() prints its results, and the `<<` pieces of two lines would interleave.
+std::mutex g_out_mutex;
+
+template <typename... Parts>
+void say(const Parts&... parts) {
+    std::lock_guard<std::mutex> lock(g_out_mutex);
+    (std::cout << ... << parts) << std::endl;
+}
+
 struct EventState {
     std::atomic<std::uint64_t> count{0};
     std::atomic<std::uint64_t> last_total{0};
@@ -1197,8 +1208,7 @@ void on_counter_tick(const char* key, std::uint64_t total, void* userdata) {
     auto* st = static_cast<EventState*>(userdata);
     st->last_total.store(total, std::memory_order_seq_cst);
     const auto n = st->count.fetch_add(1, std::memory_order_seq_cst) + 1;
-    std::cout << "[host event #" << n << "] counter.ticked_event: key=" << key
-              << " total=" << total << std::endl;
+    say("[host event #", n, "] counter.ticked_event: key=", key, " total=", total);
 }
 
 std::optional<std::vector<std::uint8_t>> read_file_bytes(const char* path) {
@@ -1281,8 +1291,7 @@ int main(int argc, char** argv) {
             if (app_bridge_export_counter(listen_host.c_str(), listen_port, 15000,
                                           provider_id, sizeof(provider_id),
                                           err, sizeof(err)) == 0) {
-                std::cout << "SERVER_READY " << listen_host << ":" << listen_port
-                          << " provider=" << provider_id << std::endl;
+                say("SERVER_READY ", listen_host, ":", listen_port, " provider=", provider_id);
                 while (!g_stop_server) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
@@ -1300,21 +1309,19 @@ int main(int argc, char** argv) {
                                         err, sizeof(err)) != 0) {
                 std::cerr << "host_app: record_batch failed: " << err << "\n";
             } else {
-                std::cout << "[host result] tally.record_batch: key=orders count="
-                          << batch_count << " latest_total=" << latest_total << "\n";
+                say("[host result] tally.record_batch: key=orders count=", batch_count,
+                    " latest_total=", latest_total);
 
                 std::uint64_t current_total = 0;
                 if (app_bridge_get_counter("orders", &current_total, err, sizeof(err)) != 0) {
                     std::cerr << "host_app: get_counter failed: " << err << "\n";
                 } else {
-                    std::cout << "[host result] counter.get: key=orders total="
-                              << current_total << "\n";
+                    say("[host result] counter.get: key=orders total=", current_total);
                     for (int i = 0; i < 40 && ev_state.count.load() < 3; ++i) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
-                    std::cout << "[host summary] events_received=" << ev_state.count.load()
-                              << " last_event_total=" << ev_state.last_total.load()
-                              << std::endl;
+                    say("[host summary] events_received=", ev_state.count.load(),
+                        " last_event_total=", ev_state.last_total.load());
                     exit_code = 0;
                 }
             }
