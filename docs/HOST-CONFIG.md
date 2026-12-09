@@ -198,10 +198,15 @@ lcn.app_remote = {
 ; key_file: PKCS#8 DER P-256 private key (regular non-symlink, mode 0600,
 ; owned by current uid, SPKI matching certificate). Exactly one of certificate
 ; and certificate_file (DER X.509 certificate) is required.
+; trust_reestablish_revision [G1002]: read only when
+; <store_dir>/remote-trust-mark.cbor is missing from a store that is not new;
+; it must equal the snapshot's revision, and the start then writes the mark
+; from the snapshot. Remove it after that start.
 lcn.app_remote_in_process = {
   key_file: lcn.app_path,
   ? certificate: bstr .size (1..16384),
   ? certificate_file: lcn.app_path,
+  ? trust_reestablish_revision: uint64,
 }
 
 ; [5-7b; RUN-0286, RUN-0529, RUN-0530, RUN-0603, RUN-0604, RUN-1175]
@@ -823,6 +828,15 @@ the host may instead configure `remote.in_process` to run `logos.remote.tls-tcp`
     conflicting records at a higher snapshot revision, G408) and persists the updated mark atomically
     under the exclusive store lock. Runtime Control `set_remote_listener` and `set_provider_export`
     disables are persisted to `<store_dir>/remote-exposure.cbor` and re-applied on restart (G412).
+  - **A missing trust mark (`trust_reestablish_revision`, G1002):** a start finds no
+    `remote-trust-mark.cbor` either because the store is new or because the retained trust state was
+    lost. The store is new when `store_dir` did not exist, or held nothing but the lock file, when this
+    start took the store lock; only then is the snapshot taken whole as a first start. Otherwise the
+    start is refused (`LOGOS_ERR_INVALID_PARAMS`, naming the snapshot's revision) until
+    `trust_reestablish_revision` names that revision; the start then writes the mark from the snapshot.
+    The field is read only while the mark is missing, so remove it after that start; because it names one
+    revision, it never lets an older snapshot in. Deleting the whole store still resets the mark: that is
+    what this rule accepts ([MOBILE.md](MOBILE.md) §4, [REMOTE.md](REMOTE.md)).
   - **Backup exclusion (required on mobile):** Mobile hosts must store `key_file`, `snapshot_file`, and
     `store_dir` in app-private internal storage excluded from OS backups (`isExcludedFromBackup = true`
     on iOS; Android Auto Backup disabled, `docs/MOBILE.md` §4).

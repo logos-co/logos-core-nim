@@ -1621,6 +1621,104 @@ when defined(posix):
           addr remRc, "after-exp-disable", meterRoot, Opt.some(meterProv)
         ).code != ecOk
 
+    test "[G125 (b)] [G1002] a missing trust mark is a first start only in a new store, else refused until trust_reestablish_revision names the snapshot's revision (Fable's Track A finding 3)":
+      resetClients()
+      let dir = caseDir("persist-missing-mark")
+      let bDir = dir / "b"
+      let storeDir = bDir / "store"
+      let markPath = storeDir / RemoteTrustMarkName
+      let keyB = writeKeyFile(bDir, partyB)
+      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let snap1 = buildSnapshot([partyA], snapshotRev = 1'u64, recRev = 1'u64)
+      let snap2 = buildSnapshot([partyA], snapshotRev = 2'u64, recRev = 2'u64)
+
+      proc withReestablish(c: LcnAppConfig, rev: uint64): LcnAppConfig =
+        result = c
+        var rem = result.remote.get
+        var ip = rem.in_process.get
+        ip.trust_reestablish_revision = Opt.some(rev)
+        rem.in_process = Opt.some(ip)
+        result.remote = Opt.some(rem)
+
+      proc startRaw(
+          c: LcnAppConfig, hook: BeforeStoreLockHook = nil
+      ): tuple[code: ErrorCode, msg: string] =
+        var rt: ptr LogosRuntimeHandle
+        doAssert createRaw(c, rt).code == ecOk
+        doAssert registerBinding(rt, "client", clientStaticSymbols()) == ecOk
+        if hook != nil:
+          setBeforeStoreLockForTests(rt, hook)
+        let sr = runtimeStart(rt)
+        result = (sr.ec, (if sr.message == nil: "" else: $sr.message))
+        stopAndDestroy(rt)
+
+      proc plantForeign(storeDir: string) {.nimcall, gcsafe, raises: [].} =
+        # Another writer of the store, between the first plan and the lock.
+        try:
+          createDir(storeDir)
+          discard chmod(cstring(storeDir), Mode(0o700))
+          writeFile(storeDir / "foreign.cbor", "x")
+        except CatchableError:
+          discard
+
+      # 1) A new store: the first start writes the mark.
+      block:
+        let (rt, _) =
+          startInProcRuntime(makeRuntimeConfig(bDir, partyB, snap2, keyB, polB))
+        stopAndDestroy(rt)
+      check fileExists(markPath)
+
+      # 2) The mark deleted from a store that is not new: refused, nothing written.
+      removeFile(markPath)
+      let lost = startRaw(makeRuntimeConfig(bDir, partyB, snap2, keyB, polB))
+      checkpoint("lost mark: " & $lost.code & " " & lost.msg)
+      check lost.code == ecInvalidParams
+      check "is missing from a store that is not new" in lost.msg
+      check "trust_reestablish_revision to its revision 2" in lost.msg
+      check not fileExists(markPath)
+
+      # 3) The field names revision 2, but an older snapshot (revision 1) is
+      #    offered: refused, so a deleted mark cannot let an older snapshot in.
+      let older = startRaw(
+        makeRuntimeConfig(bDir, partyB, snap1, keyB, polB).withReestablish(2'u64)
+      )
+      checkpoint("older snapshot: " & $older.code & " " & older.msg)
+      check older.code == ecInvalidParams
+      check "trust_reestablish_revision is 2 but the snapshot's revision is 1" in
+        older.msg
+      check not fileExists(markPath)
+
+      # 4) The field names the snapshot's revision: re-established, mark written.
+      block:
+        let (rt, _) = startInProcRuntime(
+          makeRuntimeConfig(bDir, partyB, snap2, keyB, polB).withReestablish(2'u64)
+        )
+        stopAndDestroy(rt)
+      check fileExists(markPath)
+
+      # 5) The field removed: the mark rules apply again (revision 1 is a rollback).
+      let rollback = startRaw(makeRuntimeConfig(bDir, partyB, snap1, keyB, polB))
+      check rollback.code == ecInvalidParams
+      check "rollback" in rollback.msg
+
+      # 6) The whole store deleted is a new store: what option (a) accepts.
+      removeDir(storeDir)
+      block:
+        let (rt, _) =
+          startInProcRuntime(makeRuntimeConfig(bDir, partyB, snap1, keyB, polB))
+        stopAndDestroy(rt)
+      check fileExists(markPath)
+
+      # 7) Judged under the store lock: the store looks new at the first plan,
+      #    but another writer fills it before the lock. Refused.
+      removeDir(storeDir)
+      let raced =
+        startRaw(makeRuntimeConfig(bDir, partyB, snap2, keyB, polB), plantForeign)
+      checkpoint("raced: " & $raced.code & " " & raced.msg)
+      check raced.code == ecInvalidParams
+      check "is missing from a store that is not new" in raced.msg
+      check not fileExists(markPath)
+
   # ========================================================================================
   # Suite 5: Live teardown (A-C7), peer rejection, G340 signal invariance, zero fd leaks (A-C6)
   # ========================================================================================

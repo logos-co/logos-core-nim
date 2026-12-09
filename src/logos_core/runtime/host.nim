@@ -83,6 +83,11 @@ when defined(lcnTestHooks):
     ## engine in place of the configured one. Neither the C API nor the
     ## configuration can reach it (SECURITY l.533).
 
+  type BeforeStoreLockHook* = proc(storeDir: string) {.nimcall, gcsafe, raises: [].}
+    ## [G1002] A test hook: runs in `start` after the remote state's first
+    ## plan and before the engine takes the store lock, as another writer of
+    ## the store could.
+
 type
   SymbolCopy = object
     name: cstring
@@ -133,6 +138,7 @@ type
     engine: Engine
     when defined(lcnTestHooks):
       policyHook: PolicyHook
+      beforeStoreLock: BeforeStoreLockHook
     facts: SharedFacts
       ## [I85] under `capability-authority`, the attribute source the engine
       ## feeds and the authority reads; freed at `destroy`
@@ -357,6 +363,13 @@ when defined(lcnTestHooks):
     ## A test hook: the policy the next `start` installs (`PolicyHook`).
     if rt != nil:
       hostOf(rt).policyHook = hook
+
+  proc setBeforeStoreLockForTests*(
+      rt: ptr LogosRuntimeHandle, hook: BeforeStoreLockHook
+  ) =
+    ## [G1002] A test hook: `BeforeStoreLockHook` for the next `start`.
+    if rt != nil:
+      hostOf(rt).beforeStoreLock = hook
 
 proc policyOf(h: ptr HostRuntime, c: HostConfig): AuthzPolicy =
   ## The configured policy, or a test's (`setPolicyForTests`).
@@ -776,7 +789,14 @@ proc launch(h: ptr HostRuntime): LogosResult =
         if h.inProcCred == nil:
           return answer(ecModule, "in-process remote credential was not loaded")
         let storeDir = c.storeDir.get
-        let trustPlan = planTrustMark(storeDir, rc.snapshot).valueOr:
+        # [G1002] A first judgement of the store's newness; the start judges
+        # again under the store lock, below.
+        let trustPlan = planTrustMark(
+          storeDir,
+          rc.snapshot,
+          storeLooksNew(storeDir),
+          rc.inProcess.get.trustReestablishRevision,
+        ).valueOr:
           return answer(ecInvalidParams, error)
         let expPlan = planExposure(storeDir, rc.listeners, rc.exports).valueOr:
           return answer(ecModule, error)
@@ -860,6 +880,9 @@ proc launch(h: ptr HostRuntime): LogosResult =
   var e: Engine
   var failed = Opt.none(EngineError)
   var earlyCancelled = false
+  when defined(lcnTestHooks):
+    if hasInProcPersistence and h.beforeStoreLock != nil:
+      h.beforeStoreLock(c.storeDir.get)
   withLock h.lock:
     if h.shutdownRequested:
       # [IMPL] R1: a request that overlapped `start` before the engine existed.
@@ -891,7 +914,11 @@ proc launch(h: ptr HostRuntime): LogosResult =
     # targets, or modules become active.
     let storeDir = c.storeDir.get
     let rc = c.remote.get
-    let lockedTrust = planTrustMark(storeDir, rc.snapshot).valueOr:
+    # [G1002] Whether the store was new is the engine's judgement, made when
+    # it took the store lock and before anything was written there.
+    let lockedTrust = planTrustMark(
+      storeDir, rc.snapshot, e.storeWasNew(), rc.inProcess.get.trustReestablishRevision
+    ).valueOr:
       return answer(ecInvalidParams, error)
     let lockedExp = planExposure(storeDir, rc.listeners, rc.exports).valueOr:
       return answer(ecModule, error)

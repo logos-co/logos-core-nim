@@ -329,13 +329,30 @@ proc readTrustMark(storeDir: string): Result[Opt[TrustMark], string] =
     return ok(Opt.none(TrustMark))
   ok(Opt.some(?decodeTrustMark(data.get)))
 
+proc storeLooksNew*(storeDir: string): bool =
+  ## [G1002] Before the store lock: the directory does not exist, or holds
+  ## nothing but the lock file. Only a first judgement: the start judges again
+  ## under the lock (`Engine.storeWasNew`).
+  not dirExists(storeDir) or holdsOnly(storeDir, [LockName])
+
 proc planTrustMark*(
-    storeDir: string, snapshotBytes: openArray[byte]
+    storeDir: string,
+    snapshotBytes: openArray[byte],
+    storeNew: bool,
+    reestablish = Opt.none(uint64),
 ): Result[TrustPlan, string] =
   ## [G408, A-C1; RUNTIME §9.3.7 l.2650-2675] Validates `snapshotBytes` against
   ## `<store_dir>/remote-trust-mark.cbor` without writing anything yet; the
   ## caller persists `plan.markBytes` via `commitTrustMark` under the store
   ## lock before making the snapshot effective.
+  ##
+  ## [G1002; RUNTIME l.2680-2682] A missing mark is a first start only when
+  ## the whole store is new (`storeNew`: the directory did not exist, or held
+  ## nothing but the lock file, when this start took the lock). Otherwise the
+  ## retained state was lost, and the start is refused until the
+  ## configuration names the snapshot revision to re-establish it at
+  ## (`reestablish`, `remote.in_process.trust_reestablish_revision`), which
+  ## must be the snapshot's own.
   let msg = LcnRchMessage.decode(snapshotBytes).valueOr:
     return err("remote snapshot does not decode: " & error)
   if msg.kind != LcnRchMessageKind.lcn_Rch_snapshot:
@@ -366,6 +383,20 @@ proc planTrustMark*(
   var needsWrite = false
 
   if existingOpt.isNone:
+    if not storeNew:
+      if reestablish.isNone:
+        return err(
+          "remote trust refused: " & RemoteTrustMarkName &
+            " is missing from a store that is not new, so the retained trust state " &
+            "was lost; to re-establish it from this snapshot, set " &
+            "remote.in_process.trust_reestablish_revision to its revision " &
+            $snap.revision
+        )
+      if reestablish.get != snap.revision:
+        return err(
+          "remote trust refused: remote.in_process.trust_reestablish_revision is " &
+            $reestablish.get & " but the snapshot's revision is " & $snap.revision
+        )
     effectiveRecords = incoming
     needsWrite = true
   else:

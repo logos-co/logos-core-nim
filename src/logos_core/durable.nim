@@ -243,6 +243,17 @@ proc fileNames*(dir: string): seq[string] =
   except CatchableError:
     discard
 
+proc holdsOnly*(dir: string, names: openArray[string]): bool =
+  ## [G1002] True when every entry directly in `dir`, of any kind, is one of
+  ## `names`; false when it holds anything else or cannot be listed.
+  try:
+    for _, path in walkDir(dir, relative = true):
+      if path notin names:
+        return false
+    true
+  except CatchableError:
+    false
+
 # Reading --------------------------------------------------------------------------
 
 proc readBounded*(path: string, maxBytes: int): Result[Opt[seq[byte]], string] =

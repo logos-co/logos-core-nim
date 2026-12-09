@@ -149,6 +149,10 @@ type
     keyFile*: string
     certificate*: Opt[seq[byte]]
     certificateFile*: Opt[string]
+    trustReestablishRevision*: Opt[uint64]
+      ## [G1002] the snapshot revision a lost remote trust mark is
+      ## re-established at; read only when the mark is missing from a store
+      ## that is not new
 
   RemoteConfig* = object
     ## [G408, G412, G415, G125 (b); Tier 5 step 5-7a-2, 5-7b] `remote`, checked:
@@ -1040,6 +1044,7 @@ proc checkRemote(
         keyFile: ip.key_file,
         certificate: ip.certificate,
         certificateFile: ip.certificate_file,
+        trustReestablishRevision: ip.trust_reestablish_revision,
       )
     )
   let hasRemoteBackend = c.remoteProgram.isSome or rc.inProcess.isSome

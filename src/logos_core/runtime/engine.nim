@@ -15825,6 +15825,7 @@ proc load(st: State): Opt[EngineError] =
   let (store, snap) = openStore(st.cfg.storeDir.get).valueOr:
     return Opt.some(engineError(ecModule, "the state store cannot be opened: " & error))
   st.store = store
+  st.shared.storeWasNew.store(store.wasNew, moRelease) # [G1002]
   template fail(code: ErrorCode, message: string) =
     st.store.close()
     return Opt.some(engineError(code, message))
@@ -16928,6 +16929,11 @@ proc awaitShutdown*(e: Engine): Result[void, EngineError] =
     err(r.error.get)
   else:
     ok()
+
+proc storeWasNew*(e: Engine): bool =
+  ## [G1002] Whether the state store was new when this engine took its lock:
+  ## it did not exist, or held nothing but the lock file.
+  e.storeWasNew.load(moAcquire)
 
 proc shutdownCompletedNow*(e: Engine): bool =
   ## [SPEC RUNTIME §13.2; G1001] Whether the shutdown sequence completed,

@@ -161,10 +161,15 @@ lcn.app_remote = {
 ; key_file: PKCS#8 DER P-256 private key (regular non-symlink, mode 0600,
 ; owned by current uid, SPKI matching certificate). Exactly one of certificate
 ; and certificate_file (DER X.509 certificate) is required.
+; trust_reestablish_revision [G1002]: read only when
+; <store_dir>/remote-trust-mark.cbor is missing from a store that is not new;
+; it must equal the snapshot's revision, and the start then writes the mark
+; from the snapshot. Remove it after that start.
 lcn.app_remote_in_process = {
   key_file: lcn.app_path,
   ? certificate: bstr .size (1..16384),
   ? certificate_file: lcn.app_path,
+  ? trust_reestablish_revision: uint64,
 }
 
 ; [5-7b; RUN-0286, RUN-0529, RUN-0530, RUN-0603, RUN-0604, RUN-1175]

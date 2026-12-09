@@ -91,6 +91,9 @@ type
   Store* = object
     dir: string ## empty: in memory
     lock: DurableLock
+    wasNew*: bool
+      ## [G1002] the directory did not exist, or held nothing but the lock
+      ## file, when this open took the lock: nothing was ever retained in it
     memory: Table[string, seq[byte]] ## in-memory side records, by file name
 
 func isPersistent*(s: Store): bool =
@@ -757,6 +760,8 @@ proc openStore*(dir: string): Result[(Store, Opt[Snapshot]), string] =
     return ok((Store(), Opt.none(Snapshot)))
   ?ensurePrivateDir(dir)
   var lock = ?acquire(dir)
+  # [G1002] Judged under the lock, before anything here writes to it.
+  let wasNew = holdsOnly(dir, [LockName])
   var snap = Opt.none(Snapshot)
   block reading:
     let data = readBounded(dir / SnapshotName, MaxStoreBytes).valueOr:
@@ -772,7 +777,7 @@ proc openStore*(dir: string): Result[(Store, Opt[Snapshot]), string] =
       removeIfPresent(dir / name).isOkOr:
         lock.release()
         return err(error)
-  ok((Store(dir: dir, lock: lock), snap))
+  ok((Store(dir: dir, lock: lock, wasNew: wasNew), snap))
 
 proc write*(s: var Store, snap: Snapshot): Result[void, string] =
   ## Replaces the snapshot durably; an in-memory store writes nothing.
