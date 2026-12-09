@@ -15,11 +15,21 @@
 ##   paired with socketless virtual `ServedEndpoint`s (`cmdServeVirtual`,
 ##   `cmdAdoptCallee`, `cmdAdoptCaller`, A-C3), eliminating filesystem unix-stream
 ##   endpoints so both iOS and Android SELinux domains work identically.
-## - Clean chronos dispatcher teardown (`watchCloseDispatcher`, zero epoll/kqueue
-##   fd leaks across repeated create/destroy, A-C6) and immediate close of active
-##   TLS streams + `socketpair` legs on listener/export disable, route
-##   revocation, stop-deadline cancellation, and enrollment revocation/conflict
-##   (A-C7).
+## - Chronos dispatcher teardown (`watchCloseDispatcher`, A-C6): the loop's
+##   own epoll/kqueue descriptor is closed when its thread ends; a test counts
+##   the process's descriptors across repeated create/destroy. A TLS close
+##   that was started (`close_notify`) and not yet finished when the loop
+##   stops is not awaited, so its descriptor can stay until the process ends
+##   (G1006).
+## - Immediate close of active TLS streams and `socketpair` legs on
+##   listener/export disable, route revocation and stop-deadline cancellation
+##   (A-C7). Remote trust is read at start and does not change while the
+##   Runtime runs, so an enrollment's revocation or conflict takes effect at
+##   the next start; nothing closes sessions for it at run time (G1007).
+## - What the form gives up (G1003; owner decision B1 on mobile): the P-256
+##   key, the signer, the TLS record parser and every `direct_static` module
+##   share one address space, so a memory error in any of them reaches the
+##   key (SECURITY l.203-204). Desktop keeps G410: no TLS process holds it.
 
 {.push raises: [].}
 

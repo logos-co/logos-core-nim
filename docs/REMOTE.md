@@ -466,6 +466,14 @@ On mobile and other direct-static builds where `lcnInProcessRemote` is enabled (
 symbols per G409), `logos.remote.tls-tcp` can run in-process inside `liblogos_runtime` by configuring
 `remote.in_process` in `logos-core-nim.app-config.v1` ([HOST-CONFIG.md](HOST-CONFIG.md), `remote`):
 
+- **What this form gives up (G1003):** on desktop no TLS process holds the key (G410, owner decision B1):
+  logosd or `logos_keyholder` signs, so a TLS process taken over through a malformed record can ask for
+  signatures, under a rate limit, but cannot read the key. In the in-process form one process holds the
+  P-256 key, the signer, the TLS record parser and every `direct_static` module. A memory error in the TLS
+  code or in any module reaches the key, and so does the app's own code. SECURITY l.203-204 allows
+  in-process code only when it is trusted for that deployment: a deployment of this form takes BoringSSL
+  and every module it links as trusted. The owner accepted this for mobile on 2026-12-09 ("yes" to B1 on
+  mobile); desktop keeps G410.
 - **Thread and signing layout:** One chronos event-loop thread (`inprocThread`) runs the shared TLS 1.3
   listener and target cores (`remote/listener_core.nim`, `remote/target_core.nim`) over `SO_NOSIGPIPE`
   TCP sockets (on Darwin/iOS) with `BORINGSSL_ZERO_RECORD_BUFFERS` enabled (G327) and `remotemarked.refusesMarked`
@@ -486,10 +494,29 @@ symbols per G409), `logos.remote.tls-tcp` can run in-process inside `liblogos_ru
   snapshot revision, G408) and commits the mark atomically under the store lock. Runtime Control
   `set_remote_listener` and `set_provider_export` disables are persisted in `<store_dir>/remote-exposure.cbor`
   and re-applied on restart (G412).
-- **Immediate teardown and clean shutdown:** Disabling a listener or export, revoking a route, hitting a
-  stop deadline (G575), or revoking a peer immediately closes both the active TLS streams and their
-  `socketpair` legs. `logos_runtime_destroy` stops all tasks, closes the chronos dispatcher descriptor cleanly,
-  drains channels, and joins both threads with zero leaked file descriptors and without altering host signal
-  dispositions (G340).
+- **A missing mark (G1002, the owner's "new store only"):** a missing `remote-trust-mark.cbor` is a first
+  start only when the store is new, judged when the start takes the store lock; otherwise the retained state
+  was lost, and the start is refused until `remote.in_process.trust_reestablish_revision` names the
+  snapshot's revision (the in-process counterpart of `logosctl remote trust reestablish --revision N`).
+  Remove the field after that start; naming one revision, it never lets an older snapshot in. Deleting the
+  whole store still resets the mark: a store that did not exist, or held nothing but its lock file, when the
+  start took the store lock is new, and its first start takes the snapshot whole (G1002).
+- **One snapshot revision, merged key by key (G1005):** when the snapshot's revision equals the mark's, the
+  anchor sets must be equal, and the records are compared one key at a time (RUNTIME l.2650-2654, l.2678):
+  an omitted enrollment or a lower enrollment revision is refused, a different record at one enrollment
+  revision becomes `conflicting`, and a new identity is added. The mark's digest is not compared, so a host
+  can add an enrollment without raising the snapshot revision. logosd differs: G299's table refuses other
+  contents at one revision of `remote/trust.cbor`.
+- **Teardown and shutdown:** Disabling a listener or export, revoking a route, or hitting a stop deadline
+  (G575) closes the active TLS streams and their `socketpair` legs. Remote trust is read at start and does
+  not change while the Runtime runs, so an enrollment's revocation or conflict takes effect at the next
+  start; nothing closes sessions for it at run time (G1007). `logos_runtime_destroy` closes the remote parts
+  before it frees the engine, also after `request_shutdown` without `wait_for_shutdown` (G1001), stops all
+  tasks, closes the chronos dispatcher's descriptor, drains channels and joins both threads without altering
+  host signal dispositions (G340). A TLS close that was started and not finished when the loop stops is not
+  awaited: with a peer that does not read, its descriptor can stay until the process ends (G1006).
+- **An outbound leg's descriptor has one owner (G1000):** once the engine hands the consumer's
+  `socketpair` end to the transport I/O thread, that thread closes it, and every later answer says so; the
+  binding closes only a descriptor it still owns.
 - **`logos.remote.quic` remains deferred:** QUIC listeners and QUIC facade targets are refused in
   `remote.in_process` configurations.
