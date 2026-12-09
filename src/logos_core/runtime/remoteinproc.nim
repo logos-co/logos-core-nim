@@ -96,7 +96,6 @@ type
     icFacadeStop
     icTargetDrop
     icPost
-    icClosePeer
 
   InProcCmd = object
     case kind: InProcCmdKind
@@ -127,9 +126,6 @@ type
     of icPost:
       postRun: uint64
       postBodies: seq[seq[byte]]
-    of icClosePeer:
-      peerRuntime: string
-      peerReply: ptr InProcReply
 
   InProcSignJob = object
     stop: bool
@@ -746,24 +742,6 @@ proc handlePost(st: LoopState, run: uint64, bodies: seq[seq[byte]]) =
       else:
         discard
 
-proc closePeerAll(
-    st: LoopState, runtime: string, reply: ptr InProcReply
-) {.async: (raises: []).} =
-  var closed = 0
-  var lsts: seq[InProcListener]
-  for lst in st.listeners.values:
-    if not lst.stopping and lst.core != nil:
-      lsts.add(lst)
-  for lst in lsts:
-    closed += await lst.core.closePeer(runtime)
-  var tgts: seq[InProcTarget]
-  for tgt in st.targets.values:
-    if not tgt.stopping and tgt.core != nil:
-      tgts.add(tgt)
-  for tgt in tgts:
-    closed += await tgt.core.closePeer(runtime)
-  st.sup.answerReply(reply, ecOk, count = closed)
-
 proc stopAll(st: LoopState) {.async: (raises: []).} =
   var lsts: seq[InProcListener]
   for lst in st.listeners.values:
@@ -852,13 +830,6 @@ proc drainCmds(st: LoopState) =
     of icPost:
       if not st.shutting:
         st.handlePost(cmd.postRun, cmd.postBodies)
-    of icClosePeer:
-      if st.shutting:
-        st.sup.answerReply(
-          cmd.peerReply, ecNotReady, message = "the Runtime is closing"
-        )
-      else:
-        st.trackStopTask(st.closePeerAll(cmd.peerRuntime, cmd.peerReply))
 
 proc onStopTick(arg: pointer) {.gcsafe, raises: [].} =
   let st = curLoopState
@@ -1118,18 +1089,6 @@ proc dropTargetForTest*(
         dropFacadeProvider: provider,
       )
     )
-
-proc closePeer*(s: InProcSupervisor, runtime: string): int =
-  ## [SPEC TRANSPORT §8.4.1 l.1261-1262; A-C7] Synchronously closes every open
-  ## TLS stream and `socketpair` leg belonging to `runtime` across all
-  ## in-process listeners and targets.
-  if s == nil:
-    return 0
-  let r = createShared(InProcReply)
-  if not s.sendCmd(InProcCmd(kind: icClosePeer, peerRuntime: runtime, peerReply: r)):
-    freeShared(r)
-    return 0
-  s.waitReply(r).count
 
 proc drainClose[T](ch: var Channel[T]) =
   while true:

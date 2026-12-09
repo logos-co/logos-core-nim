@@ -1625,14 +1625,6 @@ proc takeSessionFd*(s: RemoteSupervisor, run, connId: uint64): cint =
       return s.inproc.takeSessionFd(run, connId)
   -1
 
-proc closePeer*(s: RemoteSupervisor, runtime: string): int =
-  ## [SPEC TRANSPORT §8.4.1 l.1261-1262; A-C7] Closes every active TLS stream
-  ## and local leg belonging to `runtime` on an in-process supervisor.
-  when InProcessRemote:
-    if s != nil and s.inproc != nil:
-      return s.inproc.closePeer(runtime)
-  0
-
 proc setInbound*(s: RemoteSupervisor, inbound: RemoteInbound) =
   ## [G413] Before the first start.
   if s != nil:

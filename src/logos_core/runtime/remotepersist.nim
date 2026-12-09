@@ -77,13 +77,21 @@ proc readCheckedFile(
     if st.st_size > maxBytes:
       return err(what & " is larger than " & $maxBytes & " bytes")
     var data = newSeq[byte](int(st.st_size))
+    proc failWiped(data: var seq[byte], message: string): Result[seq[byte], string] =
+      # [G1009] The file may be the TLS key: what was read of it is erased
+      # before the buffer is dropped on an error. Only an end of file shortens
+      # it, and nothing is read past that.
+      if data.len > 0:
+        zeroMem(addr data[0], data.len)
+      err(message)
+
     var off = 0
     while off < data.len:
       let n = posix.read(fd, addr data[off], data.len - off)
       if n < 0:
         if errno == EINTR:
           continue
-        return err(what & " cannot be read: " & $strerror(errno))
+        return failWiped(data, what & " cannot be read: " & $strerror(errno))
       if n == 0:
         data.setLen(off)
         break
@@ -96,9 +104,10 @@ proc readCheckedFile(
       if n < 0:
         if errno == EINTR:
           continue
-        return err(what & " cannot be read: " & $strerror(errno))
+        return failWiped(data, what & " cannot be read: " & $strerror(errno))
       if n > 0:
-        return err(what & " grew while being read")
+        extra = 0
+        return failWiped(data, what & " grew while being read")
       break
     ok(data)
   else:
