@@ -71,9 +71,16 @@ unconstrained for containment.
 ### Platform enforcement matrix & fail-closed boundaries
 
 The Module Loader advertises `placement: "sandbox"` **only** when the startup platform probe succeeds;
-when unavailable (for example, Linux kernels without Landlock, macOS already running inside an outer
-Seatbelt sandbox such as Nix builds, and Windows, see below), the Loader omits `sandbox` and `realize`
-fails closed with `unsupported-strategy` (`LDR-0067`) without loading module code.
+when unavailable (for example, Linux kernels below Landlock ABI 3, macOS already running inside an
+outer Seatbelt sandbox such as Nix builds, and Windows, see below), the Loader omits `sandbox` and
+`realize` fails closed with `unsupported-strategy` (`LDR-0067`) without loading module code.
+
+**The Linux floor: Landlock ABI 3, Linux 6.2 (G996; owner, 2026-12-09: "Kernel 6.2+ only").** Below ABI 3
+truncation is not a right Landlock handles, so `open(path, O_RDONLY | O_TRUNC)` would empty any file
+the module may read and the user may write. On those kernels the probe fails: `sandbox` is not
+advertised, a `sandbox` start is refused, and the Module Host refuses to apply a policy (fail-closed,
+as on Windows). Kernels 5.13 to 6.1 lose the `sandbox` placement, for example Debian 12's 6.1 and
+Ubuntu 22.04's GA kernel 5.15; Ubuntu 22.04 with the HWE kernel (6.8) keeps it.
 
 "Enforced" below is what the backend sets; "tested" is what a live case of `tests/test_sandbox.nim`
 shows on that system. CI's Linux `nimble` jobs (x86_64) set `LCN_SANDBOX_LIVE_REQUIRED=1`, so
@@ -82,9 +89,21 @@ without that setting, and are skipped inside Nix builds, which already run in a 
 
 | Platform | Mechanism | Enforced | Fails closed (unenforceable) |
 |---|---|---|---|
-| **Linux** (x86_64, aarch64) | Landlock LSM (ABI v1–v6+) + `NO_NEW_PRIVS` + seccomp-bpf (with `AUDIT_ARCH_*` check) + `setrlimit` | Default-deny FS + `state_dir` RW/noexec, `fs-read` (`RX` when `process-spawn` is granted), `fs-write` (noexec), `AF_UNIX` blocked, `net-outbound`/`net-listen` (`scope: "any"`, `tcp_ports` on ABI >= 4, `AF_NETLINK` `NETLINK_ROUTE` only when net granted), `process-spawn` (threads allowed via `CLONE_THREAD`, `clone3` returns `ENOSYS`), `RLIMIT_NOFILE`/`FSIZE`/`CPU`, ABI v6 abstract-socket scoping. The filter also refuses: x32 call numbers on x86_64; `kill`, `tkill`, `tgkill`, `rt_(tg)sigqueueinfo`, `pidfd_open`, `prlimit64`, `F_SETOWN` aimed anywhere but the host itself, and `F_SETOWN_EX`, `FIOSETOWN`, `SIOCSPGRP` (from ABI 6 with `process-spawn`, Landlock's signal scope confines the signals instead); a file's mode, owner, extended attributes and times by path (`chmod`, `chown`, `*xattr`, `utime(n)sat` with a path, …), the descriptor forms staying; `truncate` by path below ABI 3; `TIOCSTI` and `TIOCLINUX` on any descriptor (G996). Granted paths must be canonical (G997). | `scope: "loopback"`, `tcp_ports` on Landlock ABI < 4, `max_memory_bytes`, `max_processes`, `net-listen` UDP without `net-outbound` UDP, `net-outbound` UDP with TCP-only `net-listen`, asymmetric TCP direction with UDP on Landlock ABI < 4, `process-spawn` with `fs-read` enclosing `state_dir` or `fs-write` (W^X), a granted path with a symbolic link on it |
+| **Linux** (x86_64, aarch64) | Landlock LSM (ABI 3 or later; up to v6+) + `NO_NEW_PRIVS` + seccomp-bpf (with `AUDIT_ARCH_*` check) + `setrlimit` | Default-deny FS + `state_dir` RW/noexec, `fs-read` (`RX` when `process-spawn` is granted), `fs-write` (noexec), `AF_UNIX` blocked, `net-outbound`/`net-listen` (`scope: "any"`, `tcp_ports` on ABI >= 4, `AF_NETLINK` `NETLINK_ROUTE` only when net granted), `process-spawn` (threads allowed via `CLONE_THREAD`, `clone3` returns `ENOSYS`), `RLIMIT_NOFILE`/`FSIZE`/`CPU`, ABI v6 abstract-socket scoping. The filter also refuses: x32 call numbers on x86_64; `kill`, `tkill`, `tgkill`, `rt_(tg)sigqueueinfo`, `pidfd_open`, `prlimit64`, `F_SETOWN` aimed anywhere but the host itself, and `F_SETOWN_EX`, `FIOSETOWN`, `SIOCSPGRP` (from ABI 6 with `process-spawn`, Landlock's signal scope confines the signals instead); a file's mode, owner, extended attributes, fs attributes and times by path (`chmod`, `chown`, `*xattr`, `file_setattr`, `utime(n)sat` with a path, …), the descriptor forms staying (see below); `TIOCSTI` and `TIOCLINUX` on any descriptor (G996). Granted paths must be canonical (G997). | Landlock ABI < 3 (the whole placement), `scope: "loopback"`, `tcp_ports` on Landlock ABI < 4, `max_memory_bytes`, `max_processes`, `net-listen` UDP without `net-outbound` UDP, `net-outbound` UDP with TCP-only `net-listen`, asymmetric TCP direction with UDP on Landlock ABI < 4, `process-spawn` with `fs-read` enclosing `state_dir` or `fs-write` (W^X), a granted path with a symbolic link on it |
 | **macOS** | Seatbelt (`sandbox_init`, probed via `sandbox_check`) + `setrlimit` | Default-deny FS + `state_dir` RW/noexec, `fs-read` (`file-map-executable` when `process-spawn` is granted), `fs-write` (trailing W^X `noexec`), all canonical (G997) & SBPL-escaped, `AF_UNIX` blocked, `net-outbound`/`net-listen` (`protocols`, `scope: "loopback" / "any"`, `tcp_ports`), `process-spawn`, `RLIMIT_NOFILE`/`FSIZE`/`CPU`, signals to the host itself only, metadata writes outside the grants denied (default deny) | Nested Seatbelt (`sandbox_check != 0` omits `sandbox`), `max_memory_bytes`, `max_processes`, a granted path with a symbolic link on it |
-| **Windows** | **Not advertised** (G998). An AppContainer backend exists (`CreateAppContainerProfile` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, an extended Job Object, child-process mitigation, scoped DACLs), but it has never passed a live suite, and Fable's review found four defects (W1–W4). The probe answers "unsupported" unless the build sets `-d:lcnWindowsSandbox`. | Nothing: no Windows deployment claims sandbox enforcement. | `placement: "sandbox"` itself: `realize` fails `unsupported-strategy` |
+| **Windows** | **Not advertised** (G998). An AppContainer backend exists (`CreateAppContainerProfile` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, an extended Job Object, child-process mitigation, scoped DACLs), but it has never passed a live suite and has six known defects (W1–W6, below). The probe answers "unsupported" unless the build sets `-d:lcnWindowsSandbox`. | Nothing: no Windows deployment claims sandbox enforcement. | `placement: "sandbox"` itself: `realize` fails `unsupported-strategy` |
+
+**Windows: the work before `sandbox` is advertised there (G998).** W1–W4 from Fable's review, and two
+found when `red-masters` ran logosd's `test_daemon_sandbox` on Windows (2026-12-09):
+
+- **W5:** the AppContainer spawn gets no `LOCALAPPDATA`. `build_wide_env` (`transport/io/sock_win.c`)
+  adds only `SystemRoot` and `PATH` to the host's environment, and `CreateProcessW` for an AppContainer
+  fails with error 203 (`ERROR_ENVVAR_NOT_FOUND`).
+- **W6:** with `LOCALAPPDATA` passed, the Module Host ends before sandbox lockdown: the carrier is lost
+  with no reason and no crash report. Not diagnosed.
+- **The error text.** `win32_neg` (`sock_win.c`) reports every Windows error it does not name as `EIO`,
+  so W5 read "Input/output error". The Loader's reason for a failed realization now reaches the host's
+  log on every system (G505, widened).
 
 ### What the Linux sandbox does not confine
 
@@ -93,21 +112,41 @@ Listed so that no document claims more (Fable's review, findings 2, 4, 6, 7, 10 
 - **Metadata reads and watches**: `stat`, `access`, `readlink`, `getxattr`, `listxattr`, `statfs`
   and `inotify` work on any path, so a module learns which files exist, their sizes, owners, modes and
   times, and when they change.
+- **Metadata through a descriptor.** `fchmod`, `fchown`, `fsetxattr`, `fremovexattr` and `futimens`
+  need a descriptor, not write access, and a read-only one will do. Under `fs-read` a module can change
+  the mode, times and attributes of the user's files in the grant; Landlock still refuses to open them
+  for writing. With no permission at all it can do the same to the other modules'
+  staged libraries, to the host program through `/proc/self/exe` when the user owns it (not in a Nix
+  store), and to the file behind the inherited output.
+- **Metadata by path, the module's own files included.** The path forms are refused everywhere, the
+  state directory too: `chmod` or `utimes` on the module's own files fails with `EPERM` on Linux, and
+  works on macOS. Nim's `setFilePermissions` and `setLastModificationTime` use the path forms; use the
+  descriptor forms.
 - **Children below ABI 6.** With `process-spawn` on a kernel below Landlock ABI 6 (Linux 6.12), a
   child inherits the filter with the host's process id in it: it may signal the host but not itself,
-  so `raise()` and `abort()` in a child do not deliver their signal.
+  so `raise()` and `abort()` in a child do not deliver their signal. The same rule refuses the host's
+  `kill(child)` and `pidfd_open(child)`: a module that supervises a helper cannot stop it there, Ubuntu
+  24.04's 6.8 included.
+- **`setpgid`** is not filtered: a module may move itself into another process group of its session.
+  Signals aimed at a group are refused by the filter, and from ABI 6 Landlock scopes signals by domain.
+- **System V IPC.** `shmget`, `shmat`, `msgget` and `semget` are outside the filter, and Landlock does
+  not cover them: a module can attach to the segments and queues of the same user that their modes
+  allow. From reading; not run.
 - **Other processes' scheduling**: `setpriority`, `sched_setaffinity` and `sched_setscheduler` on
   another process of the user (within what an unprivileged user may do) are not filtered.
 - **`socketpair`** is not filtered: a datagram socket of the pair can send to any path-named datagram
   socket, such as the journal's.
 - **No execute** means no `execve` from the state directory and `fs-write` paths; mapping a written
-  file as code is not stopped.
+  file as code is not stopped. With `process-spawn`, an `fs-read` path that lies inside an `fs-write`
+  path or the state directory is executable: the policy compiler refuses only the other direction, an
+  `fs-read` path that encloses them (`sandbox.nim`, `compileSandboxPolicy`).
 - **Staged libraries.** The sandbox reads and executes the directory of its staged library, which
   every hosted module shares, so it can read the other modules' libraries.
 - **Guard rails on granted paths** cover `fs-write` on the work, endpoint and store directories only:
   `fs-read` on those, or `fs-write` on the state root, another instance's state or the directory of the
   host program, is not refused. These paths come from the operator's settings.
-- **The inherited standard output and error** stay the Runtime's: a module can write to them.
+- **The inherited standard output and error** stay the Runtime's: a module can write to them, and on
+  a terminal it can change the terminal's settings and its foreground group (`TCSETS`, `TIOCSPGRP`).
 
 On macOS Seatbelt's default deny covers signals (to the host itself only) and metadata writes; the
 metadata reads, staged libraries and guard rails above hold there as well. The other items were not

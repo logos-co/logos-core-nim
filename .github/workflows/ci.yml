@@ -294,8 +294,11 @@ jobs:
       # [DECISIONS G999] The OS sandbox's live cases (test_sandbox; test_loader's advertisement) fail
       # instead of skipping on Linux, so a probe that wrongly says "unsupported" cannot leave the run
       # green (Fable's Track B review, finding 10). The kernel is printed for the record; each live
-      # case's output names the backend and the Landlock ABI. macOS runners are left to skip: a
-      # runner already inside a Seatbelt sandbox cannot nest one.
+      # case's output names the backend and the Landlock ABI. A runner below Landlock ABI 3 (G996's
+      # floor) or without Landlock turns this job red: that is the intended result, then a decision.
+      # macOS is not set yet. A Seatbelt sandbox cannot be nested, but that holds for the Nix job,
+      # whose builds already run inside one, not for this job: once a run shows the probe says yes
+      # on a macOS runner, set the variable there too (Fable's Track B fixes review).
       - name: Require the OS sandbox's live cases on Linux (G999)
         if: runner.os == 'Linux'
         run: |

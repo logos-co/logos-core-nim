@@ -408,18 +408,18 @@ When `runtime.module_host` is configured (verified at load to be a non-symlink r
 | Permission Name | Schema File | Enforced Constraint Domain |
 |---|---|---|
 | `logos-core-nim.host-ambient` | `src/logos_core/permissions/host_ambient.cddl` | Ambient host process access (`{}`); `direct_*` and `process` only. |
-| `logos-core-nim.fs-read` | `src/logos_core/permissions/fs_read.cddl` | Normalized absolute read paths (`realpath`-canonicalized; RX only if `process-spawn` also granted). |
-| `logos-core-nim.fs-write` | `src/logos_core/permissions/fs_write.cddl` | Normalized absolute write paths, enforced no-execute (W^X); fails closed if overlapping `store_dir`, `work_dir`, or `endpoint_dir`. |
+| `logos-core-nim.fs-read` | `src/logos_core/permissions/fs_read.cddl` | Normalized absolute read paths, each its own canonical form: a path with a symbolic link on it is refused, by the Runtime and again by the Module Host (G997); RX only if `process-spawn` also granted. |
+| `logos-core-nim.fs-write` | `src/logos_core/permissions/fs_write.cddl` | Normalized absolute write paths, canonical as for `fs-read` (G997), enforced no-execute (W^X); fails closed if overlapping `store_dir`, `work_dir`, or `endpoint_dir`. |
 | `logos-core-nim.net-outbound` | `src/logos_core/permissions/net_outbound.cddl` | Outbound `protocols` (`tcp`/`udp`), `scope` (`loopback`/`any`), `tcp_ports`. |
 | `logos-core-nim.net-listen` | `src/logos_core/permissions/net_listen.cddl` | Inbound listening `protocols`, `scope`, `tcp_ports`. |
 | `logos-core-nim.process-spawn` | `src/logos_core/permissions/process_spawn.cddl` | Subprocess creation (`max_processes` 1..1024). |
 | `logos-core-nim.resources` | `src/logos_core/permissions/resources.cddl` | `max_memory_bytes`, `max_open_files` (>=128), `max_file_size_bytes`, `max_cpu_seconds`. |
 
 **Platform Sandbox Backends (`sandbox.nim`):**
-The Loader runs `sandboxCapabilities()` at startup and advertises `placement: "sandbox"` **only** if the host OS supports confinement (otherwise `realize` fails closed with `unsupported-strategy`):
-- **Linux (`host/sandbox_linux.c`):** `setrlimit` → `PR_SET_NO_NEW_PRIVS` → Landlock LSM (ABI v1–v6+ for FS, TCP ports on ABI ≥ 4, abstract-socket/signal scoping on ABI ≥ 6) → seccomp-bpf (with `AUDIT_ARCH_*` verification, `AF_UNIX` blocked, `CLONE_THREAD` permitted for threads while `clone3` returns `ENOSYS`).
-- **macOS (`host/sandbox_darwin.c`):** Probed via `sandbox_check` (fails closed inside nested Seatbelt such as Nix build sandboxes) → `setrlimit` → `sandbox_init` with escaped SBPL rules, `realpath`-canonicalized paths, trailing W^X `noexec`, and `AF_UNIX` denied.
-- **Windows (`transport/io/winhandoff.nim`):** AppContainer (`CreateAppContainerProfile` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`) + extended Job Object + child-process mitigation + per-instance scoped DACLs (cleaned up before release confirmation).
+The Loader runs `sandboxCapabilities()` at startup and advertises `placement: "sandbox"` **only** if the host OS supports confinement (otherwise `realize` fails closed with `unsupported-strategy`). What each backend leaves open is listed in [PERMISSIONS.md](PERMISSIONS.md) (G996):
+- **Linux (`host/sandbox_linux.c`):** `setrlimit` → `PR_SET_NO_NEW_PRIVS` → Landlock LSM (ABI 3 or later, Linux 6.2+: below it `sandbox` is not advertised and the host refuses to apply, G996; TCP ports on ABI ≥ 4, abstract-socket/signal scoping on ABI ≥ 6) → seccomp-bpf (with `AUDIT_ARCH_*` verification, `AF_UNIX` blocked, `CLONE_THREAD` permitted for threads while `clone3` returns `ENOSYS`).
+- **macOS (`host/sandbox_darwin.c`):** Probed via `sandbox_check` (fails closed inside nested Seatbelt such as Nix build sandboxes) → `setrlimit` → `sandbox_init` with escaped SBPL rules over canonical paths (a granted path with a symbolic link on it is refused, G997), trailing W^X `noexec`, and `AF_UNIX` denied.
+- **Windows (`transport/io/winhandoff.nim`): not advertised (G998).** The probe answers "unsupported" unless a build sets `-d:lcnWindowsSandbox`, which none does: the backend has never passed a live suite and has known defects (W1–W6). It is AppContainer (`CreateAppContainerProfile` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`) + extended Job Object + child-process mitigation + per-instance scoped DACLs (cleaned up before release confirmation).
 - **Brokered Route Connections:** Because sandboxed hosts have `AF_UNIX` blocked and cannot access `runtime.endpoint_dir`, `host/consumer.nim` requests `connect_route(link)` over Lane 0; the Runtime connects to the authorized provider endpoint and passes the connected socket fd via `SCM_RIGHTS` (POSIX) or `WSADuplicateSocketW` (Windows).
 
 ### Core Dump Suppression (`src/logos_core/coredumps.nim`)
@@ -447,7 +447,7 @@ flowchart TB
   end
 
   subgraph SandboxProc["logos-module-host (placement: sandbox)"]
-    HM2["Host Main (single-threaded)\n1. guardCoreDumps()\n2. applySandbox() pre-dlopen\n   (Landlock+seccomp / Seatbelt / AppContainer)"]
+    HM2["Host Main (single-threaded)\n1. guardCoreDumps()\n2. applySandbox() pre-dlopen\n   (Landlock+seccomp / Seatbelt;\n   AppContainer not advertised)"]
     MOD2["Confined Module Library\n(default-deny FS/Net/Proc/AF_UNIX)"]
     EP2["Hosted Endpoint (fd 4)\n+ Brokered Route FDs (SCM_RIGHTS)"]
   end
@@ -843,7 +843,7 @@ sequenceDiagram
 |---|---|
 | [HOST-CONFIG.md](HOST-CONFIG.md) | Complete schema and field reference for `logos-core-nim.app-config.v1`, deadlines, state transfers, protected inputs, and `lcn_orchestrator` duties. |
 | [AUTHORITY-POLICY.md](AUTHORITY-POLICY.md) | Complete specification of `logos-core-nim.authority-policy.v1`, G47 facts, rule/scope semantics, limits, audit retention, and `watch_changes`. |
-| [PERMISSIONS.md](PERMISSIONS.md) | `permission-profile.v1` and `permission-profile.v2`, the 7 permission definitions, Linux/macOS/Windows sandbox enforcement matrices, and fail-closed boundaries. |
+| [PERMISSIONS.md](PERMISSIONS.md) | `permission-profile.v1` and `permission-profile.v2`, the 7 permission definitions, the Linux and macOS sandbox enforcement matrices (Windows not advertised), what each leaves open, and fail-closed boundaries. |
 | [REMOTE.md](REMOTE.md) | `logos.remote.tls-tcp` operator guide: UUIDv4 identities, direct-anchor enrollment, key cutover rotation, signing seam (`logos_keyholder`), listeners, exports, and remote Runtime Control. |
 | [PACKAGE-MANAGER.md](PACKAGE-MANAGER.md) | `logos_package_manager` internals: protected input, pinned catalog, `lcn.storage_fetch` retrieval, verification cache, resumable resolution, spooling, and installed state. |
 | [MOBILE.md](MOBILE.md) | Direct-static embedding guide for Android (API 33+) and iOS (15.0+), mandatory host rules, in-process remote transport, backup exclusions, and module matrix. |
