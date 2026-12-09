@@ -376,14 +376,16 @@ suite "orch.host: the reference orchestration module behind the Host Embedding A
         value(
           defaults = starts(0, 1),
           restart =
-            Opt.some(restart(initial = 20, maxMs = 400, mult = 16, attempts = 4)),
+            Opt.some(restart(initial = 125, maxMs = 2000, mult = 16, attempts = 4)),
         )
       ),
       @[0, 1],
     )
     var (rt, e) = boot(c)
     check waitUntil(e.isReady(flakyInstance(0)))
-    # Two charged recoveries 20 ms apart; the third would be 320 ms later.
+    # Two charged recoveries 125 ms apart; the third would be 2 s later. The poll has
+    # those 2 s to see two (320 ms missed them once in 5 at Mac background QoS, under
+    # orc, where Slow is 1); the attempts after the restart wait 2 s each.
     check waitUntil(
       proc(): bool =
         let x = entryOf(dir, flakyInstance(1))
