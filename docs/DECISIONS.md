@@ -5981,6 +5981,127 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   builds only): `setSandboxUnsupportedForTests`, `setDropSandboxPolicyForTests`, `setSkipGrantCheckForTests`.
 - **Status:** built by `track-b-fixes`.
 
+**View-host confinement (G1060–G1069).** Core's half of confining Basecamp's out-of-process QML view host: the plan
+`tier5-plans/view-host-confinement-plan.md` (draft 3), Fable's review of draft 2
+(`tier5-plans/fable-checks/view-host-confinement-plan-review.md`, F1-F6 and the four rulings), built on the branch
+`view-host-confine`. Basecamp's half is `basecamp-ui`'s.
+
+### G1060 — Core's view-host confinement entry
+- **Kind:** IMPL · **Specs:** none directly (the view host is Basecamp's); CA l.360-363 and l.366 by analogy: the
+  deployment control that enforces a constraint owns it, and no containment is claimed against code in the process.
+- **Description:** a view's QML can write any file its process can (`textDocument.saveAs`, `Canvas.save`,
+  `grabToImage().saveToFile`), so the boundary is the view host process, confined by the operating system. Basecamp's
+  host is C++ and links no Nim runtime.
+- **Decision:** core exports a C entry, `src/logos_core/host/view_host_sandbox.{c,h}`: `lcn_view_host_probe()` and
+  `lcn_view_host_confine(cfg, errbuf, errcap)`, over the backends' `lcn_sandbox_linux_apply`. The policy for a view
+  host is core's, in one place; Basecamp keeps no deny list of its own. The flake's `view-host-sandbox` output (Linux)
+  is a static archive, the header and a pkg-config file, with no Nim and no OpenSSL; `view-host-sandbox-link` builds a
+  C++ program against it. **The standard is native code in the host, not only QML** (Fable's F5): code a view loads
+  runs under the same filter and grants, and core's probe (`tests/support/viewhostprobe.c`) is native for that
+  reason.
+- **Status:** built on `view-host-confine`; tests `tests/test_view_host_sandbox.nim` (live on Linux, with
+  `LCN_SANDBOX_LIVE_REQUIRED` set in the flake check; on macOS the entry builds and refuses).
+
+### G1061 — What a view host is granted and refused
+- **Kind:** IMPL · **Specs:** none (G1060).
+- **Decision:** the host's own directory, from `/proc/self/exe`, read + execute (the caller does not name it);
+  `/nix/store` read + execute when the host is a store path, and `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`,
+  `/etc/ld.so.cache`, as for backends; the app root and Basecamp's `read_only` paths read only; core's system paths read
+  only (G1069); the writable directory if one is given (G1067); `/dev/null`, `/dev/zero`, `/dev/urandom`;
+  `/proc/self/{maps,stat,statm,exe}` by name, never `/proc/self` whole. No network at all, no process spawn, no home,
+  no `/dev/dri` (software rendering). The backends' deny list applies whole.
+  - **"No execute" means no `execve`.** Landlock checks the execute right when a file is opened to be run, not when a
+    readable file is mapped as code: the probe's `dlopen` of a library in the read-only app root, and of one written
+    into the writable directory, both load (Linux 7.0, ABI 8; Linux 6.8, ABI 4). That stays inside the boundary.
+  - **The whole `/nix/store`** is accepted for this cut, for view hosts and backends both (Fable's ruling on point 3;
+    docs/PERMISSIONS.md). The closure-only grant comes later, for both at once.
+- **Status:** built; the measured list of what the real host opens (plan §2.8) is pending Basecamp's host.
+
+### G1062 — A view host's descriptors and sockets
+- **Kind:** IMPL · **Specs:** none (G1060).
+- **Decision:** descriptor 0 must be `/dev/null`. Descriptors 1 and 2 and each kept one (each at least 3, none twice)
+  must be connected `AF_UNIX` sockets of type `SOCK_STREAM` or `SOCK_SEQPACKET` that are not listening (`SO_DOMAIN`,
+  `SO_TYPE`, `getpeername`, `SO_ACCEPTCONN`; Fable's F2). Every other descriptor is closed (`close_range`). Anything
+  else refuses the apply before it changes anything.
+  - **A view host's `socketpair` makes stream and sequenced-packet pairs only.** Found while building: the backends'
+    filter leaves `socketpair` open (docs/PERMISSIONS.md), and the probe showed a datagram pair made after the apply
+    deliver to a path-named datagram socket outside every grant, on both Linux hosts. That is what the kept-descriptor
+    rule is there to stop, so the entry stacks a filter of the view host's own under the backends' one: `socketpair`
+    answers `EPERM` unless the type is stream or sequenced packet. Whether backends take the same rule is open.
+  - A connected socket cannot be reopened through `/proc/self/fd` (`ENXIO`, before any apply); a pipe can, which is
+    why stdout and stderr must be a socket too.
+- **Status:** built; rows and planted controls in `tests/test_view_host_sandbox.nim`.
+
+### G1063 — The order: before Qt, `CONFINED`, fail-closed
+- **Kind:** IMPL · **Specs:** none (G1060).
+- **Decision:** the entry refuses unless `/proc/self/task` holds one thread (Landlock binds the calling thread). The
+  host calls it from `main`, before `QGuiApplication` and before it opens anything under the app root, then sets the
+  Qt variables itself, overwriting what it was given (Fable's ruling on point 2), writes `CONFINED <abi>` on the
+  control socket, and only then loads QML. On -1 the host exits. The shell ends a host that sends anything else first,
+  or nothing in time; it may also read `NoNewPrivs: 1` and `Seccomp: 2` in `/proc/<pid>/status`. No switch turns
+  confinement off.
+- **Status:** core's half built; the host's call and the shell's wait are `basecamp-ui`'s.
+
+### G1064 — Platforms: a host that cannot confine counts as no host
+- **Kind:** IMPL (the owner's Q-C answer (a), applied in a third place; Fable's F1) · **Specs:** none.
+- **Decision:** Linux at Landlock ABI 3 or higher with seccomp (G996's floor). The probe answers "can the host run?";
+  `confinementAvailable()` in the shell answers "may an app the operator did not state open in it?", true only after
+  the gate (G1065). Where the probe is 0 (Linux below 6.2, Landlock off, macOS, Windows) the shell takes macOS's path:
+  a stated app and Basecamp's own apps open in the shell's process, others are refused. Off Linux the entry builds,
+  its probe answers 0 and it refuses, so Basecamp's code has one shape. macOS waits for an out-of-process view host
+  there and a measured Seatbelt list; Windows has none.
+- **Status:** core's half built; the shell's path is `basecamp-ui`'s. For the owner, a note, no decision: on Linux
+  below 6.2 Basecamp's own two apps run inside Basecamp, as on macOS.
+
+### G1065 — The gate for unstated apps
+- **Kind:** IMPL · **Specs:** none.
+- **Decision:** Fable's A3 probe, with the ruling's added calls, run inside the real host confined by core: every
+  write outside the writable directory fails (every write, if there is none), the writes inside the app root fail,
+  the two reads of a file outside fail, and the host reported `CONFINED`. A skip is a failure; the control is the same
+  host without the call. It runs on a Linux machine for every change of the Qt pin or the core pin.
+  `confinementAvailable()` is true only after it is green.
+- **Status:** `basecamp-ui`'s, after core's branch.
+
+### G1066 — Basecamp's optional layer is replaced
+- **Kind:** IMPL · **Specs:** none.
+- **Decision:** `applyOptionalLinuxSandbox` and `BASECAMP_QML_HOST_SANDBOX` are removed, not built on: applied after
+  `QGuiApplication`, continuing when Landlock is missing, with no truncation right, no seccomp and `execve` allowed
+  (the plan's §2.5). `BASECAMP_QML_HOST_GPU` goes too: a confined host has no `/dev/dri`, so it always renders in
+  software.
+- **Status:** `basecamp-ui`'s.
+
+### G1067 — The writable directory
+- **Kind:** IMPL (Fable's F4) · **Specs:** none.
+- **Decision:** `runtime_dir` is optional. When given it must be canonical, a directory, the caller's, mode 0700, and
+  neither inside nor around the app root, a `read_only` path, the host's own directory or the store (W^X); it is read
+  + write with no execute and no device or socket nodes. Qt's Wayland buffers come from `memfd_create` (qtbase 6.10.2
+  `qwaylandshmbackingstore.cpp`, falling back to a file in `XDG_RUNTIME_DIR` only when that call fails), and the
+  probe shows `memfd_create`, `ftruncate` and a shared mapping work confined. So none is passed in this cut if the
+  measured run of the real host allows. If one is needed, the shell empties it only after the old host is reaped,
+  removing links without following them, and a view can fill the disk through it.
+- **Status:** the entry's side built; whether one is needed waits for the measured run.
+
+### G1068 — What a confined view host still reaches
+- **Kind:** IMPL (Fable's F6) · **Specs:** none.
+- **Decision:** stated, not built: the three kept sockets are what is left to attack, and native code in the host can
+  write any byte on them: the shell's Wayland server, in the shell's process (a fault there is the way out), the
+  control socket's parser, and the view connection. The compositor should offer a view's client only the globals a
+  view needs, and no clipboard or drop object unless the design gives one. Also: GPU mode is not in this cut;
+  accessibility (AT-SPI over D-Bus) is not reachable from a confined host, as for every view-host screen today; code
+  before `main` is the host's own closure; what docs/PERMISSIONS.md lists for backends (metadata reads, System V IPC,
+  scheduling) holds for a view host too.
+- **Status:** stated; the compositor's globals are `basecamp-ui`'s. For the owner, a note: view-host screens draw
+  without the GPU and cannot be read by a screen reader.
+
+### G1069 — System paths are core's; `read_only` is Basecamp's
+- **Kind:** IMPL (Fable's F3) · **Specs:** none.
+- **Decision:** the entry holds the list of system paths a view host reads (fonts and the time zone so far:
+  `/etc/fonts`, `/usr/share/fonts`, `/usr/local/share/fonts`, `/var/cache/fontconfig`, `/etc/localtime`,
+  `/usr/share/zoneinfo`). Each is resolved, granted as its target, and skipped when absent. `read_only` carries
+  Basecamp's own paths only (the vetted QML libraries), each canonical and present, and never a path a package named:
+  the shell refuses `--qml` or `--schema` outside the app root before it starts the host.
+- **Status:** built with the provisional list; the measured run (plan §2.8) settles it.
+
 ---
 
 ## 8. Configuration
@@ -18825,6 +18946,16 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1007 | no run-time revocation; the unused `closePeer` removed | IMPL | 10 |
 | G1008 | the in-process suite's added and remaining cases | IMPL | 10 |
 | G1009 | finding 10's small points | IMPL | 10 |
+| G1060 | core's view-host confinement entry | IMPL | 7 |
+| G1061 | what a view host is granted and refused | IMPL | 7 |
+| G1062 | a view host's descriptors and sockets | IMPL | 7 |
+| G1063 | the order: before Qt, `CONFINED`, fail-closed | IMPL | 7 |
+| G1064 | platforms: a host that cannot confine counts as no host | IMPL (owner's Q-C (a)) | 7 |
+| G1065 | the gate for unstated apps | IMPL | 7 |
+| G1066 | Basecamp's optional layer is replaced | IMPL | 7 |
+| G1067 | the writable directory | IMPL | 7 |
+| G1068 | what a confined view host still reaches | IMPL | 7 |
+| G1069 | system paths are core's; `read_only` is Basecamp's | IMPL | 7 |
 
 ---
 

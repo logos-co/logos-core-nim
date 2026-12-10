@@ -145,6 +145,10 @@ Listed so that no document claims more (Fable's review, findings 2, 4, 6, 7, 10 
   `fs-read` path that encloses them (`sandbox.nim`, `compileSandboxPolicy`).
 - **Staged libraries.** The sandbox reads and executes the directory of its staged library, which
   every hosted module shares, so it can read the other modules' libraries.
+- **The whole Nix store**, for backends and view hosts both (G1061). On a system with Nix a confined
+  process reads and maps every store path when its host or library is a store path: that shows what is
+  installed, and anything a user wrongly put in the store. A grant of the host's own closure only
+  comes later, for both at once.
 - **Guard rails on granted paths** cover `fs-write` on the work, endpoint and store directories only:
   `fs-read` on those, or `fs-write` on the state root, another instance's state or the directory of the
   host program, is not refused. These paths come from the operator's settings.
@@ -154,6 +158,41 @@ Listed so that no document claims more (Fable's review, findings 2, 4, 6, 7, 10 
 On macOS Seatbelt's default deny covers signals (to the host itself only) and metadata writes; the
 metadata reads, staged libraries and guard rails above hold there as well. The other items were not
 checked on macOS.
+
+## The view host (Basecamp's QML views; G1060–G1069)
+
+A view's QML can write any file its process can, so Basecamp runs an app's views in a separate
+process, its view host, and that process confines itself with core's entry before Qt starts:
+`lcn_view_host_confine` (`src/logos_core/host/view_host_sandbox.h`; the flake's `view-host-sandbox`
+output). The policy is core's and applies the backends' Linux sandbox above with no network and no
+process spawn. Linux only, at the same floor (Landlock ABI 3); elsewhere the probe answers 0, the entry
+refuses, and Basecamp opens only stated apps, in its own process (G1064).
+
+| Grant | Access |
+|---|---|
+| the host's own directory (from `/proc/self/exe`); `/nix/store` when the host is a store path; `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, `/etc/ld.so.cache` | read + execute |
+| the app's verified UI resource (the app root); Basecamp's vetted QML libraries | read only |
+| core's system paths: fonts (`/etc/fonts`, `/usr/share/fonts`, `/usr/local/share/fonts`, `/var/cache/fontconfig`) and the time zone (`/etc/localtime`, `/usr/share/zoneinfo`), each resolved and skipped when absent | read only |
+| a private writable directory, only if Basecamp passes one (none is planned) | read + write, no execute |
+| `/dev/null` | read + write |
+| `/dev/zero`, `/dev/urandom`, `/proc/self/{maps,stat,statm,exe}` | read |
+| its kept descriptors: connected local stream or sequenced-packet sockets (the Wayland connection, the control socket, the view connection, stdout and stderr) | already open |
+
+The entry refuses, changing nothing, unless the process has one thread, descriptor 0 is `/dev/null`,
+descriptors 1, 2 and the kept ones are connected `AF_UNIX` stream or sequenced-packet sockets that are
+not listening, and every path is canonical and present; every other descriptor is closed. Beyond the
+backends' filter, a view host's `socketpair` makes stream and sequenced-packet pairs only, so no
+datagram socket exists in it to send to a path-named socket outside (G1062).
+
+**What a confined view host still reaches** (G1068), besides what the list above names for backends:
+
+- **Its three sockets.** Native code in the host can write any byte on them: the shell's Wayland server
+  (in the shell's process: a fault there is the way out), the control socket's parser, and the view
+  connection. Clipboard, drag and drop and input methods are the shell's compositor's to grant.
+- **Loading a library is not execute.** A readable file can be mapped as code; the loaded code runs
+  under the same filter and grants (G1061).
+- **No GPU and no screen reader.** There is no `/dev/dri`, so views render in software, and no D-Bus,
+  so AT-SPI cannot see a confined view's controls.
 
 ## `logos-core-nim.host-ambient`
 
