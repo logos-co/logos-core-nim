@@ -79,6 +79,7 @@ proc verifyHandoff*(
     outcome: CallOutcome,
     expectedPin: PackagePin,
     expectedModule: string,
+    expectedPlacement: string,
     stateAssignment = Opt.none(string),
     provisioned = Opt.none(seq[byte]),
     maxPayloadDepth = DefaultMaxDepth,
@@ -86,7 +87,9 @@ proc verifyHandoff*(
   ## [SPEC PM §12; RUNTIME §8, §9.3; PKG-0335, PKG-0345, PKG-0354; 5-8]
   ## Decodes and independently validates a `get_runtime_handoff` outcome. The
   ## engine calls it on the handoff worker (G730): a legal handoff is under
-  ## 14 MiB and takes seconds at worst (G492).
+  ## 14 MiB and takes seconds at worst (G492). `expectedPlacement` is the
+  ## instance's declared placement, `process` or `sandbox`, which the record
+  ## keeps (G992).
   when defined(lcnTestHooks):
     waitAtHandoffHold()
   if not outcome.ok:
@@ -172,10 +175,17 @@ proc verifyHandoff*(
         fail(hfInvalid, "handoff artifact local_path must be a non-empty absolute path")
       )
 
+    # [G992; Track B] The placement is the instance's own: a configured
+    # `sandbox_package` entry stays `sandbox` from its first start on. The
+    # handoff names no placement, and the record replaces the instance's at
+    # the first resolution (`engine.handoffResolved`).
+    if expectedPlacement notin ["process", "sandbox"]:
+      return
+        err(fail(hfInvalid, "a package-backed placement must be process or sandbox"))
     var rec = ModuleRecord(
       module: h.module,
       strategy: stHostedDynamic,
-      placement: "process",
+      placement: expectedPlacement,
       artifact: ArtifactRecord(
         id: h.artifact.id,
         localPath: h.artifact.local_path,

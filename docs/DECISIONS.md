@@ -5811,6 +5811,39 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   unplaced start against a rule's `placements`; scope-denied when the rule covers the action, CA l.788, l.792-793),
   and `enforceable`'s own case, `tests/test_hosted_permissions.nim` (an allow of a `sandbox` start through
   `readDecision`: an evaluation failure while the probe says no).
+- **A package-backed instance keeps its declared placement (basecamp-fixes' finding, 2026-12-10).** The record of
+  a package-backed instance comes from the Package Manager's handoff, which names no placement: `verifyHandoff`
+  wrote `process`, and the first resolution replaces the instance's record with it (`engine.handoffResolved`). So a
+  configured `sandbox_package` entry (`host_config.nim`) was selected, persisted and checked as `process` from its
+  first start, without a word.
+  - **The fix.** The handoff job carries the instance's declared placement (`HandoffJob.placement`, from
+    `x.record.placement`), and `verifyHandoff` writes it; anything but `process` or `sandbox` is `hfInvalid`. A
+    `create_module` from a run-time pin stays `process`: a pin carries no placement yet (basecamp-fixes'
+    runtime-pin-placement plan).
+  - **A record saved before the fix.** `reconcile` compares a package-backed instance's pin, module and state
+    assignment only, and `bootstrap` kept the retained record. Now `bootstrap` gives a retained package-backed
+    instance its configured placement before anything runs, writes it, and says so ("instance X takes its
+    configured placement sandbox in place of the retained process"). The next handoff carries it, so
+    `matchesRetainedHandoff` compares equal facts. This also takes an operator's change between `process_package`
+    and `sandbox_package` for a retained instance, which was silently ignored.
+  - **What such an instance ran with, before the fix.** The handoff resolves before the settings check
+    (`execute`: handoff, then `decideExec`).
+    - Under a selected profile (logosd always selects one, `v1` unless `v2` is named), a `sandbox` entry holds `[]`
+      (logosd's `compose.permissionsOf`) or OS-enforced permissions: `host_config` refuses `host-ambient` for
+      `sandbox`. As `process`, `[]` lacks `host-ambient`: each start, the first included, was refused
+      NOT_AUTHORISED, failure `authority-denied`, with the diagnostic "the permission settings of X lack
+      logos-core-nim.host-ambient: its start is refused" (G284). OS-enforced settings are inactive for `process`:
+      `permission-enforcement-failed`. It never ran. Its execution summary said `process`.
+    - With no profile selected (not logosd), nothing checks the settings: it ran as `process`, a Module Host with
+      no OS sandbox and the host user's own access. Under an authority the execution request named `process`, so a
+      rule limited to `sandbox` placements denied it.
+  - **Tests.** `tests/test_package_selection.nim`: the unit matrix (`process`, `sandbox`, and `""`, `container`,
+    `host-ambient` refused) and the end-to-end case `[IMPL-DECISION G992]`, with no profile and with logosd's `v1`
+    settings. A `sandbox_package` entry keeps `sandbox` through its first resolution (refused while `sandbox` is
+    not offered) and a reopened store, and runs confined in two starts. A record saved as `process` (`sbo`, run
+    first as `process_package` with a `sandbox` entry's settings: it ran unconfined, or was refused for lacking
+    `host-ambient`) takes `sandbox` at bootstrap and runs confined. A `process_package` entry of the same package
+    stays `process` and unconfined.
 
 ### G993 — No permission is enforced by a module provider, with the operating system as a point
 - **Kind:** Reading · **Specs:** CA l.417-420 (at `6cac8335`).

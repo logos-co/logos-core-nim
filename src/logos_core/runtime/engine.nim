@@ -4897,8 +4897,8 @@ proc handoffWorkerLoop(s: ptr Shared) =
       return
     var m = Msg(job: job.id, kind: mkHandoffVerified)
     let verdict = verifyHandoff(
-      job.outcome, job.pin, job.module, job.stateAssignment, job.provisioned,
-      s.payloadDepth,
+      job.outcome, job.pin, job.module, job.placement, job.stateAssignment,
+      job.provisioned, s.payloadDepth,
     )
     if verdict.isOk:
       m.verified.handoff.add(verdict.get)
@@ -4920,8 +4920,8 @@ proc verifyDetached(st: State, job: sink HandoffJob, then: HandoffVerified) =
   if not job.outcome.ok:
     then(
       verifyHandoff(
-        job.outcome, job.pin, job.module, job.stateAssignment, job.provisioned,
-        s.payloadDepth,
+        job.outcome, job.pin, job.module, job.placement, job.stateAssignment,
+        job.provisioned, s.payloadDepth,
       )
     )
     return
@@ -5093,6 +5093,9 @@ proc startWithHandoff(st: State, x: Inst, pe: PendingExec) {.gcsafe.} =
           outcome: outcome,
           pin: pin,
           module: x.record.module,
+          # [G992; Track B] The declared placement, which the first
+          # resolution's record keeps (a configured `sandbox_package` entry).
+          placement: x.record.placement,
           stateAssignment: x.record.stateAssignment,
           provisioned:
             if x.packageSelection.isNone:
@@ -7028,7 +7031,12 @@ proc createModule(st: State, q: Request, x: Inst) =
         if pc.cancelled:
           return
         st.verifyDetached(
-          HandoffJob(outcome: outcome, pin: pc.pin, module: pc.module),
+          # [G992] A created instance runs in `process`: a run-time pin
+          # carries no placement yet (basecamp-fixes' runtime-pin-placement
+          # plan).
+          HandoffJob(
+            outcome: outcome, pin: pc.pin, module: pc.module, placement: "process"
+          ),
           proc(verdict: HandoffVerdict) =
             st.createVerified(pc, verdict),
         ),
@@ -10554,6 +10562,25 @@ proc bootstrap(st: State, q: Request) =
       # pendingProvisioned if not yet resolved.
       if x.packageSelection.isNone:
         x.pendingProvisioned = b.pendingProvisioned
+      if x.record.placement != b.record.placement:
+        # [IMPL-DECISION G992; Track B] The configured placement is the
+        # instance's, before anything runs: `reconcile` compares the pin, the
+        # module and the state assignment only. A record that the handoff
+        # check saved as `process` for a `sandbox_package` entry (before
+        # G992's fix) takes `sandbox` here, and the next handoff carries it,
+        # so `matchesRetainedHandoff` compares equal facts.
+        let was = x.record.placement
+        let saved = x.save
+        x.record.placement = b.record.placement
+        let failed = st.accept(x, saved, exempt = true)
+        if failed.isSome:
+          q.reply.answerError(failed.get.code, failed.get.message)
+          return
+        st.putFacts(x, refresh = true)
+        st.diagnose(
+          "instance " & b.instance & " takes its configured placement " &
+            b.record.placement & " in place of the retained " & was
+        )
     elif not x.mismatched and recordBytes(x.record) != recordBytes(b.record):
       # [IMPL-DECISION G160] Equal facts: the retained record takes the
       # configured artifact path and permission reasons. A mismatched one

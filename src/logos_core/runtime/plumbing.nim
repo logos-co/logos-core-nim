@@ -1543,6 +1543,8 @@ type
     outcome*: CallOutcome
     pin*: PackagePin
     module*: string
+    placement*: string
+      ## [G992] the instance's declared placement, `process` or `sandbox`
     stateAssignment*: Opt[string]
     provisioned*: Opt[seq[byte]]
 

@@ -170,9 +170,16 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
   test "[PKG-0335] [PKG-0338] [PKG-0345] [PKG-0354] [RUN-1023] [RUN-1024] [RUN-1025] verifyHandoff independently validates every field":
     let pin = PackagePin(package: "logos.meter", version: "1.0.0")
     let okOutcome = CallOutcome(ok: true, result: sampleHandoffResp(withConfig = true))
-    let v = verifyHandoff(okOutcome, pin, "meter_module", Opt.some("s1")).tryGet
+    let v =
+      verifyHandoff(okOutcome, pin, "meter_module", "process", Opt.some("s1")).tryGet
     check v.record.strategy == stHostedDynamic
     check v.record.placement == "process"
+    # [G992; Track B] The declared placement is the record's; nothing else is.
+    check verifyHandoff(okOutcome, pin, "meter_module", "sandbox", Opt.some("s1")).tryGet.record.placement ==
+      "sandbox"
+    for bad in ["", "container", "host-ambient"]:
+      let r = verifyHandoff(okOutcome, pin, "meter_module", bad, Opt.some("s1"))
+      check r.isErr and r.error.kind == hfInvalid
     check v.record.artifact.id == "meter"
     check v.record.artifact.localPath == "/abs/path/libmeter.so"
     check v.record.primaryContract == Opt.some(meterRoot)
@@ -192,6 +199,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       ),
       pin,
       "meter_module",
+      "process",
     )
     check nr.isErr and nr.error.kind == hfNotReady
 
@@ -210,8 +218,9 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
         ),
       )
     ).tryGet
-    let rf =
-      verifyHandoff(CallOutcome(ok: true, result: pmErrBytes), pin, "meter_module")
+    let rf = verifyHandoff(
+      CallOutcome(ok: true, result: pmErrBytes), pin, "meter_module", "process"
+    )
     check rf.isErr and rf.error.kind == hfRefused
     check rf.error.pmCode == Opt.some("package-not-installed")
 
@@ -220,6 +229,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       CallOutcome(ok: true, result: sampleHandoffResp(ver = "2.0.0")),
       pin,
       "meter_module",
+      "process",
     )
     check wrongVer.isErr and wrongVer.error.kind == hfInvalid
 
@@ -227,6 +237,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       CallOutcome(ok: true, result: sampleHandoffResp(pkg = "logos.other")),
       pin,
       "meter_module",
+      "process",
     )
     check wrongPkg.isErr and wrongPkg.error.kind == hfInvalid
 
@@ -235,6 +246,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       CallOutcome(ok: true, result: sampleHandoffResp(module = "logos_evil")),
       pin,
       "logos_evil",
+      "process",
     )
     check sysMod.isErr and sysMod.error.kind == hfInvalid
 
@@ -243,6 +255,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       CallOutcome(ok: true, result: sampleHandoffResp(localPath = "rel/libmeter.so")),
       pin,
       "meter_module",
+      "process",
     )
     check relPath.isErr and relPath.error.kind == hfInvalid
 
@@ -251,6 +264,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       CallOutcome(ok: true, result: sampleHandoffResp(withConfig = false)),
       pin,
       "meter_module",
+      "process",
       provisioned = Opt.some(tunerValue()),
     )
     check noCfgProv.isErr and noCfgProv.error.kind == hfInvalid
@@ -267,6 +281,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
         ),
         pin,
         "meter_module",
+        "process",
         provisioned = provisioned,
       )
       if r.isOk:
@@ -339,6 +354,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       ),
       pin,
       "meter_module",
+      "process",
     ).tryGet.record
     check bare.primaryContract.isNone
     check bare.implements.len == 0 and bare.extends.len == 0
@@ -354,6 +370,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       ),
       pin,
       "meter_module",
+      "process",
     ).tryGet.record
     check full.primaryContract == Opt.some(meterRoot)
     check full.implements == @[root(1), root(2)]
@@ -372,7 +389,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
   test "[PKG-0335] [PKG-0627] matchesRetainedHandoff D2 comparison matrix (owner row 38)":
     let pin = PackagePin(package: "logos.meter", version: "1.0.0")
     let base = verifyHandoff(
-      CallOutcome(ok: true, result: sampleHandoffResp()), pin, "meter_module"
+      CallOutcome(ok: true, result: sampleHandoffResp()), pin, "meter_module", "process"
     ).tryGet
 
     # Exact match succeeds.
@@ -387,6 +404,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       ),
       pin,
       "meter_module",
+      "process",
     ).tryGet
     check matchesRetainedHandoff(
       base.record, base.selection, moved.record, moved.selection
@@ -397,6 +415,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       CallOutcome(ok: true, result: sampleHandoffResp(pubByte = 0xBB'u8)),
       pin,
       "meter_module",
+      "process",
     ).tryGet
     check matchesRetainedHandoff(
       base.record, base.selection, rotated.record, rotated.selection
@@ -409,6 +428,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       ),
       pin,
       "meter_module",
+      "process",
     ).tryGet
     check matchesRetainedHandoff(
       base.record, base.selection, diffReason.record, diffReason.selection
@@ -419,6 +439,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       CallOutcome(ok: true, result: sampleHandoffResp(valRootByte = 0x88'u8)),
       pin,
       "meter_module",
+      "process",
     ).tryGet
     check matchesRetainedHandoff(
       base.record, base.selection, diffCommit.record, diffCommit.selection
@@ -429,6 +450,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       CallOutcome(ok: true, result: sampleHandoffResp(artHash = fillBytes(32, 0x55'u8))),
       pin,
       "meter_module",
+      "process",
     ).tryGet
     check matchesRetainedHandoff(
       base.record, base.selection, diffHash.record, diffHash.selection
@@ -439,6 +461,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       CallOutcome(ok: true, result: sampleHandoffResp(artId = "meter-alt")),
       pin,
       "meter_module",
+      "process",
     ).tryGet
     check matchesRetainedHandoff(
       base.record, base.selection, diffArtId.record, diffArtId.selection
@@ -449,6 +472,7 @@ suite "run.pkg-selection.unit: handoffcheck validation and D2 comparison matrix"
       CallOutcome(ok: true, result: sampleHandoffResp(withConfig = true)),
       pin,
       "meter_module",
+      "process",
     ).tryGet
     check matchesRetainedHandoff(
       base.record, base.selection, diffCfg.record, diffCfg.selection
@@ -513,7 +537,10 @@ when defined(posix):
     ../src/logos_core/testing/
       [modulehostbuild, pmbuild, pmfixture, sanitizerenv, shortdir]
   import ../src/logos_core/pm/input_types
+  from std/posix import EACCES, EPERM
   from ./support/fakeca import nil
+  from ../src/logos_core/sandbox import
+    sandboxCapabilities, sandboxSupported, setSandboxUnsupportedForTests
   from logos_sdk/testing/generated/fetch_fake_module_calls import
     invoke, FetchFakeSetReadinessRequest, FetchFakeSetReadinessRequestReadinessChoice,
     FetchFakeSetReadinessRequestReadinessChoiceKind
@@ -535,6 +562,8 @@ when defined(posix):
     meterLib = buildKitLibrary("meter_impl.nim", "psmeter")
     tunerLib = buildKitLibrary("tuner_impl.nim", "pstuner")
     probeLib = buildKitLibrary("probe_impl.nim", "psprobe")
+    # [G992] The OS sandbox probe (`tests/kit/sandbox_probe_impl.nim`) as a package.
+    sbProbeLib = buildKitLibrary("sandbox_probe_impl.nim", "pssbprobe")
     pmLib = pmLibrary()
     shortBase = makeShortBase("lcnps", "/e999/12345678/logos_package_manager.sock")
     contractDoc = readFile(sdkContractDir / "lcn_storage_fetch.cddl")
@@ -578,6 +607,7 @@ when defined(posix):
     fakeBytes = fileBytes(fakeLib)
     tunerBytes = fileBytes(tunerLib)
     probeBytes = fileBytes(probeLib)
+    sbProbeBytes = fileBytes(sbProbeLib)
     (orgKey1, orgPub1) = testKey(11)
     (orgKey2, orgPub2) = testKey(22)
 
@@ -826,6 +856,18 @@ when defined(posix):
     ).trustBytes
     trustOnlyKey1 = trustOf([anchorOf("org1", allPkgs, orgPub1)]).trustBytes
     trustRevoked = trustOf([anchorOf("org2", allPkgs, orgPub2)]).trustBytes
+    # [G992] The sandbox probe's own package, trust and catalog.
+    pkgSbProbe100 = buildModulePackage(
+      "logos.sbprobe",
+      "1.0.0",
+      "sandbox_probe_module",
+      "sbprobe",
+      sbProbeBytes,
+      "org1",
+      orgKey1,
+      primary = Opt.none(Digest),
+    )
+    trustSb = trustOf([anchorOf("org1", @["logos.sbprobe"], orgPub1)]).trustBytes
 
   proc makeCatalog(
       entries: openArray[(string, string, string)], seqNo = 1'u64
@@ -855,6 +897,7 @@ when defined(posix):
     catAltCommit =
       makeCatalog([("logos.meter", "1.0.0", "meter-1.0.0-alt")], seqNo = 3'u64)
     catMain4 = makeCatalog([("logos.meter", "1.0.0", "meter-1.0.0")], seqNo = 4'u64)
+    catSb = makeCatalog([("logos.sbprobe", "1.0.0", "sbprobe-1.0.0")], seqNo = 5'u64)
 
   proc writeStorageObjects(
       stateRoot, assignment: string,
@@ -1645,6 +1688,215 @@ when defined(posix):
         # The revoked signer's retained evidence never stands in for current trust (PKG-0424).
         check facts.currentSigner.isNone
         check summaryOf(rc, rtId, "m1").selection.get.signer.get.public_key == @orgPub1
+
+    test "[IMPL-DECISION G992] [IMPL-DECISION G990] [Track B] a configured `sandbox_package` entry keeps `sandbox` through its first handoff and a reopened store and runs confined; a record saved as `process` takes the configured `sandbox` at bootstrap; a `process_package` entry stays `process`; with no profile and under logosd's v1 settings":
+      # basecamp-fixes' finding (runtime-pin-placement plan §2, its C2): the
+      # handoff check wrote `process` into the record that replaces the
+      # instance's at the first resolution, so a configured `sandbox_package`
+      # entry lost `sandbox` from its first start, without a word. `sbo` is
+      # what such a start left in the store: a resolved record saved as
+      # `process`, then configured as `sandbox_package` again.
+      type P =
+        LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoiceKind
+
+      for profiledArm in [false, true]:
+        let profiled = profiledArm # captured by the procs below
+        let tag = (if profiled: "v1" else: "none")
+        checkpoint "profile: " & tag
+        let baseDir = work / ("g992-" & tag)
+        let storeDir = baseDir / "store"
+        let stateDir = baseDir / "state"
+        let rtId =
+          if profiled:
+            "22222222-3333-4444-8555-666666666667"
+          else:
+            "22222222-3333-4444-8555-666666666666"
+        let ambient =
+          PermissionSetting(permission: HostAmbient, constraints: encodeCbor(cborMap()))
+        proc sbPkg(placement, assignment: string): ModuleRecord =
+          # What `host_config` makes of a `sandbox_package` or
+          # `process_package` entry (`host_config.nim`, the package forms).
+          result = pkgRecord(
+            "sandbox_probe_module", "logos.sbprobe", "1.0.0", Opt.some(assignment)
+          )
+          result.placement = placement
+
+        proc placementOf(rc: ptr LogosRuntimeControlBinding, inst: string): P =
+          let sum = summaryOf(rc, rtId, inst)
+          doAssert sum.selection.isSome
+          doAssert sum.selection.get.implementation.kind ==
+            LogosNSRuntimeControlExecutionSelectionImplementationChoiceKind.Hosted_dynamic
+          sum.selection.get.implementation.arm_Hosted_dynamic.placement.kind
+
+        proc outPath(inst: string): string =
+          stateDir / inst / "sandbox.out"
+
+        proc outLines(inst: string): seq[string] =
+          try:
+            readFile(outPath(inst)).splitLines.filterIt(it.len > 0)
+          except IOError, OSError:
+            @[]
+
+        for a in ["sba", "sbo", "ppc"]:
+          createDir(stateDir / a)
+          writeFile(stateDir / a / "sandbox.cmd", "read /etc/passwd\n")
+        proc boot(e: Engine, sboPlacement: string): bool =
+          e.bootstrap(
+            @[
+              BootstrapInstance(instance: "c", record: client()),
+              BootstrapInstance(instance: "hf", record: fakeRecord()),
+              BootstrapInstance(instance: "pm", record: pmRecord()),
+              BootstrapInstance(instance: "sba", record: sbPkg("sandbox", "sba")),
+              BootstrapInstance(instance: "sbo", record: sbPkg(sboPlacement, "sbo")),
+              BootstrapInstance(instance: "ppc", record: sbPkg("process", "ppc")),
+            ],
+            "c",
+          ).isOk
+
+        proc pmUp(e: Engine, rc: ptr LogosRuntimeControlBinding, install: bool) =
+          doAssert e.start("hf").isOk
+          doAssert e.start("pm").isOk
+          var driver = openRoute(rc, fakeRoot, fakeSchema)
+          var pm = openRoute(rc, pmRoot, pmSchema)
+          defer:
+            driver.release()
+            pm.release()
+          doAssert invoke(
+            addr driver,
+            FetchFakeSetReadinessRequest(
+              readiness: FetchFakeSetReadinessRequestReadinessChoice(
+                kind: FetchFakeSetReadinessRequestReadinessChoiceKind.Ready
+              )
+            ),
+          ).isOk
+          waitPmReady(e, pm, "logos.sbprobe", "1.0.0")
+          if install:
+            installPkg(pm, "logos.sbprobe", "1.0.0")
+
+        proc sbConfig(): EngineConfig =
+          result = hostedConfig(
+            trustSb,
+            catSb,
+            storeDir = Opt.some(storeDir),
+            stateRoot = Opt.some(stateDir),
+            runtimeId = rtId,
+          )
+          writeStorageObjects(
+            result.stateRoot.get, "f", catSb, [("sbprobe-1.0.0", pkgSbProbe100)]
+          )
+          if profiled:
+            # logosd's shape (`compose.permissionsOf`): `host-ambient` for a
+            # `process` entry, `[]` (default deny) for a `sandbox` one.
+            result.permissions = profileV1
+            result.initialSettings = @[
+              InitialSettings(module: "client_module", permissions: @[ambient]),
+              InitialSettings(module: "fetch_fake_module", permissions: @[ambient]),
+              InitialSettings(module: PmModule, permissions: @[ambient]),
+              InitialSettings(module: "sandbox_probe_module", permissions: @[]),
+              InitialSettings(
+                module: "sandbox_probe_module", instance: "ppc", permissions: @[ambient]
+              ),
+            ]
+
+        proc startProbe(e: Engine, inst: string): Result[void, EngineError] =
+          removeFile(outPath(inst))
+          let r = e.start(inst)
+          checkpoint inst & ": " & (if r.isErr: r.error.message else: "started")
+          if r.isErr:
+            return err(r.error)
+          ok()
+
+        # Run 1: the probe says no (test hook), so the Loader does not offer
+        # `sandbox`. `sba`'s first start resolves its handoff and is refused:
+        # with `process` in its record it would run. `sbo` is configured as
+        # `process_package` with a `sandbox` entry's settings: what a start
+        # before the fix did with a `sandbox_package` entry.
+        block run1:
+          setSandboxUnsupportedForTests(true)
+          defer:
+            setSandboxUnsupportedForTests(false)
+          let e = openEngine(sbConfig()).tryGet
+          defer:
+            e.shutdown()
+            check e.close()
+          check boot(e, "process")
+          let rc = latestClientRc()
+          pmUp(e, rc, install = true)
+          discard e.startProbe("sba")
+          let v = e.view("sba").tryGet
+          check v.state == msError
+          check v.failure.isSome and
+            v.failure.get.classification == "loader-unsupported-strategy"
+          check rc.placementOf("sba") == P.Sandbox
+          check outLines("sba").len == 0
+          let old = e.startProbe("sbo")
+          check rc.placementOf("sbo") == P.Process
+          if profiled:
+            # [G284] logosd gave the `sandbox` entry `[]`: as `process` it
+            # lacks `host-ambient`, and every start is refused before any
+            # host is made. It never ran.
+            check old.isErr and old.error.code == ecNotAuthorised
+            check e.view("sbo").tryGet.failure.get.classification == "authority-denied"
+            check e.diagnostics.anyIt(
+              "the permission settings of sbo lack logos-core-nim.host-ambient" in it
+            )
+            check outLines("sbo").len == 0
+          else:
+            # With no profile nothing checks the settings: it ran unconfined.
+            check old.isOk
+            check outLines("sbo").len == 1 and outLines("sbo")[0].startsWith("read ok ")
+            check e.stop("sbo").isOk
+          check e.startProbe("ppc").isOk
+          check rc.placementOf("ppc") == P.Process
+          check outLines("ppc").len == 1 and outLines("ppc")[0].startsWith("read ok ")
+
+        # Run 2: the store reopened with the OS sandbox on and `sbo`
+        # configured as `sandbox_package`. Both keep or take `sandbox` and run
+        # confined; `ppc` stays `process`.
+        block run2:
+          let e = openEngine(sbConfig()).tryGet
+          defer:
+            e.shutdown()
+            check e.close()
+          check boot(e, "sandbox")
+          let rc = latestClientRc()
+          check e.diagnostics.countIt(
+            "instance sbo takes its configured placement sandbox in place of the retained process" in
+              it
+          ) == 1
+          check not e.diagnostics.anyIt(
+            "instance sba takes its configured placement" in it
+          )
+          check rc.placementOf("sba") == P.Sandbox
+          check rc.placementOf("sbo") == P.Sandbox
+          check rc.placementOf("ppc") == P.Process
+          if not sandboxSupported():
+            # Inside Nix's macOS build sandbox: the records are the case there.
+            if existsEnv("LCN_SANDBOX_LIVE_REQUIRED"):
+              checkpoint(
+                "LCN_SANDBOX_LIVE_REQUIRED is set, and the OS sandbox probe says " &
+                  "unsupported (" & sandboxCapabilities().backend & ")"
+              )
+              fail()
+            continue
+          pmUp(e, rc, install = false)
+          for inst in ["sba", "sba", "sbo"]:
+            check e.startProbe(inst).isOk
+            check e.view(inst).tryGet.state == msReady
+            check rc.placementOf(inst) == P.Sandbox
+            let got = outLines(inst)
+            checkpoint inst & "'s probe: " & $got
+            check got.len == 1
+            if got.len == 1:
+              # [G996] Confined: the default deny refuses a file outside the grants.
+              check got[0].startsWith("read err ")
+              check got[0].split("errno=")[^1] in [$EACCES, $EPERM]
+            check e.stop(inst).isOk
+          check e.startProbe("ppc").isOk
+          check rc.placementOf("ppc") == P.Process
+          let unconfined = outLines("ppc")
+          checkpoint "ppc's probe: " & $unconfined
+          check unconfined.len == 1 and unconfined[0].startsWith("read ok ")
 
     test "[IMPL-DECISION G730] a handoff is verified off the Runtime thread: other requests, a stop and a replayed create_module meanwhile":
       let cfg = hostedConfig(trustOnlyKey1, catMain)
