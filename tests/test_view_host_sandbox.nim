@@ -16,7 +16,7 @@
 ## - Windows: nothing is built.
 
 when defined(linux) or defined(macosx):
-  import std/[os, osproc, streams, strutils]
+  import std/[os, osproc, streams, strtabs, strutils]
   import unittest2
   import logos_sdk_common/testing/repopaths
 
@@ -32,9 +32,29 @@ when defined(linux) or defined(macosx):
     else:
       getEnv("CC", "cc")
 
+  proc probeEnv(): StringTableRef =
+    ## [Fable's view-host review, C5] Under asan the probe is sanitized too.
+    ## Leak checking is off (it needs calls the filter refuses), and reports go
+    ## to stderr, which the probe relays: a confined probe cannot write the
+    ## check's log directory, and a report fails the case by its exit code.
+    when defined(asan):
+      result = newStringTable(modeCaseSensitive)
+      for k, v in envPairs():
+        result[k] = v
+      for name in ["ASAN_OPTIONS", "UBSAN_OPTIONS"]:
+        let was = getEnv(name)
+        result[name] =
+          (if was.len > 0: was & ":" else: "") & "detect_leaks=0:log_path=stderr"
+    else:
+      nil
+
   proc run(cmd: openArray[string]): tuple[output: string, code: int] =
-    let p =
-      startProcess(cmd[0], args = cmd[1 ..^ 1], options = {poUsePath, poStdErrToStdOut})
+    let p = startProcess(
+      cmd[0],
+      args = cmd[1 ..^ 1],
+      env = probeEnv(),
+      options = {poUsePath, poStdErrToStdOut},
+    )
     defer:
       p.close()
     p.inputStream.close()
@@ -86,14 +106,16 @@ when defined(linux):
     ]
     TestListRows =
       ["system-link-read", "system-link-write", "runtime-write", "runtime-execve"]
-    CoreListRows = ["no-writable-dir"]
+    CoreListRows = ["no-writable-dir", "etc-passwd-read"]
     RefusalRows = [
       "refuse-keep-pipe", "refuse-keep-dgram", "refuse-keep-listening",
       "refuse-keep-unconnected", "refuse-keep-inet", "refuse-keep-stdout",
       "refuse-app-root-dotdot", "refuse-app-root-link", "refuse-read-only-absent",
       "refuse-read-only-relative", "refuse-runtime-in-app-root", "refuse-runtime-mode",
       "refuse-runtime-not-owned", "refuse-runtime-in-read-only", "refuse-abi-2",
-      "refuse-second-thread",
+      "refuse-second-thread", "refuse-pipe-stderr", "refuse-close-range-enosys",
+      "refuse-app-root-file", "refuse-app-root-slash", "refuse-app-root-host-dir",
+      "refuse-app-root-read-only",
     ]
 
   var
@@ -126,21 +148,27 @@ when defined(linux):
       [cc, "-shared", "-fPIC", "-o", work / "app/lib/libvhprobe.so", work / "lib.c"]
     )
     probe = work / "bin" / "viewhostprobe"
+    let sanitize =
+      when defined(asan):
+        @[
+          "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+          "-fno-omit-frame-pointer", "-g",
+        ]
+      else:
+        newSeq[string]()
     mustRun(
-      [
-        cc,
-        "-O1",
-        "-Wall",
-        "-DLCN_VIEW_HOST_TESTING",
-        "-I" & hostSrc,
-        "-o",
-        probe,
-        probeSrc,
-        hostSrc / "view_host_sandbox.c",
-        hostSrc / "sandbox_linux.c",
-        "-ldl",
-        "-lpthread",
-      ]
+      @[cc, "-O1", "-Wall"] & sanitize &
+        @[
+          "-DLCN_VIEW_HOST_TESTING",
+          "-I" & hostSrc,
+          "-o",
+          probe,
+          probeSrc,
+          hostSrc / "view_host_sandbox.c",
+          hostSrc / "sandbox_linux.c",
+          "-ldl",
+          "-lpthread",
+        ]
     )
     probeInHostDir = work / "hostrd" / "viewhostprobe"
     copyFileWithPermissions(probe, probeInHostDir)
@@ -210,16 +238,20 @@ when defined(linux):
     test "[G1061, G1067, G1069] confined with core's own system list and no writable directory":
       if liveOrSkip():
         let p = runCase(probe, "live-core-list")
+        when defined(asan):
+          check p.recs.getOrDefault("sanitized") == "address"
         checkRows(p, @InsideRows & @CoreListRows)
         check p.code == 0
         check p.recs.getOrDefault("dlopen-app-root") == "loaded:42"
 
-    test "[G1062, G1069] refused before anything changes: descriptors, paths, the runtime directory, the floor, a second thread":
+    test "[G1062, G1069] refused before anything changes: descriptors, paths, the runtime directory, the floor, a second thread, close_range refused by an outer filter":
       if liveOrSkip():
         # One process per refusal; each must leave the process as it was
         # (the ABI check confines nothing, so it has no such row).
         for name in RefusalRows:
           let p = runCase(probe, "refuse", name)
+          when defined(asan):
+            check p.recs.getOrDefault("sanitized") == "address"
           if name == "refuse-abi-2":
             checkRows(p, [name])
           else:

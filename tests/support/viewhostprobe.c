@@ -27,10 +27,14 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -47,6 +51,7 @@ int lcn_view_host_confine_with_system_paths(const lcn_view_host_cfg_t *cfg,
 
 static const char *work;
 static int fails;
+static int passwd_before;
 
 static void out(const char *fmt, ...) {
   char buf[1024];
@@ -165,6 +170,26 @@ static void relay_setup(int hold_fd) {
   int nul = open("/dev/null", O_RDWR);
   dup2(nul, 0);
   if (nul > 2) close(nul);
+}
+
+/* An outer filter, as an old container profile might have: close_range(2)
+   answers ENOSYS. Nothing else changes, so the refusal's "unchanged" row
+   still means what it says. */
+static int outer_filter_no_close_range(void) {
+#ifdef __NR_close_range
+  struct sock_filter f[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_close_range, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA)),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog prog = {(unsigned short)(sizeof f / sizeof f[0]), f};
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
+  return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0);
+#else
+  errno = ENOSYS;
+  return -1;
+#endif
 }
 
 static void *sleeper(void *arg) {
@@ -415,9 +440,14 @@ static void inside(int kept, int stray, int with_runtime, int core_list, int loc
     } else {
       out("REC localtime absent");
     }
-    if (access("/etc/passwd", F_OK) == 0) {
+    /* [Fable's view-host review, C4] Required: the one row that shows core's
+       own list grants nothing wide. Its presence was recorded before the
+       apply (a Nix build sandbox has it too). */
+    if (passwd_before) {
       r = open_close("/etc/passwd", O_RDONLY, &e);
       expect_errno("etc-passwd-read", r, e, EACCES);
+    } else {
+      fail("etc-passwd-read", "/etc/passwd was not there before the apply");
     }
   }
 
@@ -471,6 +501,13 @@ int main(int argc, char **argv) {
 
   int abi = lcn_view_host_probe();
   out("REC probe %d", abi);
+#if defined(__SANITIZE_ADDRESS__)
+  out("REC sanitized address");
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+  out("REC sanitized address");
+#endif
+#endif
   if (strcmp(c, "probe") == 0) {
     out("DONE");
     return 0;
@@ -498,6 +535,7 @@ int main(int argc, char **argv) {
     record_proc_fd(kp[0]);
     int stray = open("/dev/null", O_RDONLY);
     int localtime_before = access("/etc/localtime", R_OK) == 0;
+    passwd_before = access("/etc/passwd", R_OK) == 0;
     if (!core_list) {
       if (mk_dir(w("run/pairA"), 0700) != 0) {
         fail("setup", "runtime dir: %s", strerror(errno));
@@ -592,6 +630,33 @@ int main(int argc, char **argv) {
       k1[0] = 1;
       cfg.keep_fds = k1;
       refuse_case(n, &cfg, "keep_fds names 0, 1 or 2");
+    } else if (strcmp(n, "refuse-pipe-stderr") == 0) {
+      /* [Fable's view-host review, C3] 0 and 1 are right; 2 is a pipe. */
+      int pp[2];
+      if (pipe(pp) != 0 || dup2(pp[1], 2) != 2) return 2;
+      refuse_case(n, &cfg, "descriptor 2 is not a socket");
+    } else if (strcmp(n, "refuse-close-range-enosys") == 0) {
+      /* [Fable's view-host review, C1] No walk of /proc/self/fd instead. */
+      if (outer_filter_no_close_range() != 0) {
+        fail(n, "setup: the outer filter: %s", strerror(errno));
+      } else {
+        refuse_case(n, &cfg, "close_range is refused here");
+      }
+    } else if (strcmp(n, "refuse-app-root-file") == 0) {
+      /* [Fable's view-host review, C2] */
+      cfg.app_root = w("app/file.txt");
+      refuse_case(n, &cfg, "the app root is not a directory");
+    } else if (strcmp(n, "refuse-app-root-slash") == 0) {
+      cfg.app_root = "/";
+      refuse_case(n, &cfg, "the app root contains the host's own directory");
+    } else if (strcmp(n, "refuse-app-root-host-dir") == 0) {
+      /* The work directory holds bin/, where this probe is. */
+      cfg.app_root = work;
+      refuse_case(n, &cfg, "the app root contains the host's own directory");
+    } else if (strcmp(n, "refuse-app-root-read-only") == 0) {
+      const char *ro_in[] = {w("app/lib")};
+      cfg.read_only = ro_in;
+      refuse_case(n, &cfg, "the app root contains a read_only path");
     } else if (strcmp(n, "refuse-app-root-dotdot") == 0) {
       cfg.app_root = w("app/../app");
       refuse_case(n, &cfg, "not canonical");

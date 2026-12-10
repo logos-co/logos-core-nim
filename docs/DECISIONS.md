@@ -6026,7 +6026,9 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   runs under the same filter and grants, and core's probe (`tests/support/viewhostprobe.c`) is native for that
   reason.
 - **Status:** built on `view-host-confine`; tests `tests/test_view_host_sandbox.nim` (live on Linux, with
-  `LCN_SANDBOX_LIVE_REQUIRED` set in the flake check; on macOS the entry builds and refuses).
+  `LCN_SANDBOX_LIVE_REQUIRED` set in the flake check; on macOS the entry builds and refuses). In the asan check the
+  probe, and so the entry's C, is built with the address and undefined-behaviour sanitizers, leak checking off (it
+  needs calls the filter refuses), and every case checks that it was (Fable's view-host review, C5).
 
 ### G1061 — What a view host is granted and refused
 - **Kind:** IMPL · **Specs:** none (G1060).
@@ -6047,16 +6049,19 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
     inside. The same 82 font files are read confined and unconfined. Refused, beyond the view's writes: fontconfig's
     cache (`/var/cache/fontconfig`, `~/.cache`: refused unconfined too, the host has no home), poppler's CMaps linked
     from `/usr/share/fonts/cmap` (not fonts), the icon and cursor themes (`/usr/share/icons`) and the MIME database
-    (`/usr/share/mime`; Qt's built-in one is used). Whether the last two join the system list is open (planning,
-    Fable). Qt makes no `socketpair` (G1062).
+    (`/usr/share/mime`; Qt's built-in one is used). Neither joins the list (Fable's view-host review, question 2: the
+    list's rule is need; theme icons are absent on macOS and Windows too, and a view reaches files by id). Whether a
+    person sees the right pointer is for Basecamp's half to look at on a real screen; the better fix is the shell
+    drawing it. Qt makes no `socketpair` (G1062).
 - **Status:** built and measured.
 
 ### G1062 — A view host's descriptors and sockets
 - **Kind:** IMPL · **Specs:** none (G1060).
 - **Decision:** descriptor 0 must be `/dev/null`. Descriptors 1 and 2 and each kept one (each at least 3, none twice)
   must be connected `AF_UNIX` sockets of type `SOCK_STREAM` or `SOCK_SEQPACKET` that are not listening (`SO_DOMAIN`,
-  `SO_TYPE`, `getpeername`, `SO_ACCEPTCONN`; Fable's F2). Every other descriptor is closed (`close_range`). Anything
-  else refuses the apply before it changes anything.
+  `SO_TYPE`, `getpeername`, `SO_ACCEPTCONN`; Fable's F2). Every other descriptor is closed (`close_range`); when
+  `close_range` answers `ENOSYS` (an outer filter: every kernel at the floor has it) the entry refuses rather than walk
+  `/proc/self/fd` (Fable's view-host review, C1). Anything else refuses the apply before it changes anything.
   - **A view host's `socketpair` makes `AF_UNIX` stream and sequenced-packet pairs only.** The backends' filter left
     `socketpair` open, Fable's Track B finding 12, documented as open since `39da6586` (G996). Building the entry
     measured it: a datagram pair made after the apply delivered to a path-named datagram socket outside every grant, on
@@ -6138,8 +6143,10 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   Basecamp's own install paths only, each canonical and present: the vetted QML libraries, and in a portable bundle
   (not a store path) its `lib/`, with Qt's libraries, plugins and QML, which the host finds from `/proc/self/exe`
   (agreed with `basecamp-ui`, 2026-12-10). Never a path from the environment or one a package named: the shell
-  refuses `--qml` or `--schema` outside the app root before it starts the host.
-- **Status:** built with the provisional list; the measured run (plan §2.8) settles it.
+  refuses `--qml` or `--schema` outside the app root before it starts the host. The app root must be a directory that
+  holds neither the host's own directory nor a `read_only` path, which catches `/` or a home passed by mistake (Fable's
+  view-host review, C2).
+- **Status:** built; the list measured with the real host (plan §2.8, G1061).
 
 ---
 

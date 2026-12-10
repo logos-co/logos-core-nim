@@ -4,17 +4,21 @@
    In order, and any failure refuses (-1 and a reason):
    1. the Landlock ABI reaches the floor (G996);
    2. the process has one thread (Landlock binds the calling thread);
-   3. the paths: present, absolute, canonical; the writable directory, when
-      given, private and apart from every read and execute grant;
+   3. the paths: present, absolute, canonical; the app root a directory
+      holding neither the host's own directory nor a read_only path; the
+      writable directory, when given, private and apart from every read and
+      execute grant;
    4. the descriptors: 0 is /dev/null; 1, 2 and the kept ones are connected
       AF_UNIX stream or sequenced-packet sockets, not listening (G1062);
-   5. every other descriptor is closed;
+   5. every other descriptor is closed (close_range; refused, it refuses);
    6. core's system paths are resolved, the absent ones skipped (G1069);
    7. `lcn_sandbox_linux_apply` with no network, no process spawn, the
       host's own directory read + execute (G1061); its filter makes
       `socketpair` give AF_UNIX stream and sequenced-packet pairs only
       (G1070).
-   Steps 1-4 change nothing: a refusal there leaves the process as it was. */
+   Steps 1-4 change nothing: a refusal there leaves the process as it was.
+   So does step 5's refusal: an outer filter refuses close_range on its
+   first call, before anything is closed. */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -201,26 +205,23 @@ static int vh_cmp_int(const void *a, const void *b) {
   return (x > y) - (x < y);
 }
 
+/* [Fable's view-host review, C1] close_range(2) is in every kernel at the
+   floor (Linux 5.9; the floor is 6.2), so ENOSYS means an outer filter, such
+   as an old container profile, refuses it. The entry refuses then too: a walk
+   of /proc/self/fd could not promise that every other descriptor is closed. */
 static int vh_close_range(unsigned lo, unsigned hi) {
   if (lo > hi) return 0;
-  if (syscall(__NR_close_range, lo, hi, 0U) == 0) return 0;
-  if (errno != ENOSYS) return -1;
-  /* No close_range: walk what is open. */
-  DIR *d = opendir("/proc/self/fd");
-  if (!d) return -1;
-  int dfd = dirfd(d);
-  int fds[1024];
-  int n = 0;
-  struct dirent *e;
-  while ((e = readdir(d)) != NULL && n < 1024) {
-    if (e->d_name[0] == '.') continue;
-    long fd = strtol(e->d_name, NULL, 10);
-    if (fd == dfd || fd < (long)lo || fd > (long)hi) continue;
-    fds[n++] = (int)fd;
+  return syscall(__NR_close_range, lo, hi, 0U) == 0 ? 0 : -1;
+}
+
+static void vh_close_err(char *errbuf, int errcap, int e) {
+  if (e == ENOSYS) {
+    vh_err(errbuf, errcap,
+           "close_range is refused here (an outer filter?), so the descriptors not kept "
+           "cannot all be closed");
+  } else {
+    vh_errno(errbuf, errcap, "cannot close the descriptors not kept", e);
   }
-  closedir(d);
-  for (int i = 0; i < n; i++) close(fds[i]);
-  return 0;
 }
 
 /* The checks and the apply, over a list of system paths. */
@@ -266,6 +267,24 @@ static int vh_confine(const lcn_view_host_cfg_t *cfg, const char *const *sys, in
     return -1;
   }
   if (slash == host_dir) slash[1] = '\0'; else *slash = '\0';
+  /* [Fable's view-host review, C2] The app root is a directory holding neither
+     the host's own directory nor a read_only path: `/` or a home passed by
+     mistake would grant them, and more, for reading. */
+  struct stat ast;
+  if (stat(cfg->app_root, &ast) != 0 || !S_ISDIR(ast.st_mode)) {
+    vh_err(errbuf, errcap, "the app root is not a directory");
+    return -1;
+  }
+  if (vh_within(host_dir, cfg->app_root)) {
+    vh_err(errbuf, errcap, "the app root contains the host's own directory");
+    return -1;
+  }
+  for (int i = 0; i < cfg->read_only_len; i++) {
+    if (vh_within(cfg->read_only[i], cfg->app_root)) {
+      vh_err(errbuf, errcap, "the app root contains a read_only path");
+      return -1;
+    }
+  }
   if (cfg->runtime_dir) {
     const char *rd = cfg->runtime_dir;
     if (vh_check_path(rd, "the runtime directory", errbuf, errcap) != 0) return -1;
@@ -331,13 +350,13 @@ static int vh_confine(const lcn_view_host_cfg_t *cfg, const char *const *sys, in
   unsigned lo = 3;
   for (int i = 0; i < cfg->keep_fds_len; i++) {
     if (vh_close_range(lo, (unsigned)keep[i] - 1U) != 0) {
-      vh_errno(errbuf, errcap, "cannot close the descriptors not kept", errno);
+      vh_close_err(errbuf, errcap, errno);
       return -1;
     }
     lo = (unsigned)keep[i] + 1U;
   }
   if (vh_close_range(lo, ~0U) != 0) {
-    vh_errno(errbuf, errcap, "cannot close the descriptors not kept", errno);
+    vh_close_err(errbuf, errcap, errno);
     return -1;
   }
 

@@ -25,7 +25,8 @@ extern "C" {
 
 typedef struct {
   /* The app's verified UI resource: read only. Absolute, canonical (no
-     symbolic link on it), and present. Required. */
+     symbolic link on it), and a directory that holds neither the host's own
+     directory nor a read_only path. Required. */
   const char *app_root;
 
   /* Basecamp's own install paths, read only: the vetted Logos.* QML

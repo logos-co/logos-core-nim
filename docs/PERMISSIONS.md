@@ -178,10 +178,11 @@ refuses, and Basecamp opens only stated apps, in its own process (G1064).
 
 The entry refuses, changing nothing, unless the process has one thread, descriptor 0 is `/dev/null`,
 descriptors 1, 2 and the kept ones are connected `AF_UNIX` stream or sequenced-packet sockets that are
-not listening, and every path is canonical and present; every other descriptor is closed. A module
-cannot make a datagram pair: the backends' filter lets `socketpair` make `AF_UNIX` stream and
-sequenced-packet pairs only (G1070), so no datagram socket exists in a view host to send to a
-path-named socket outside.
+not listening, every path is canonical and present, and the app root is a directory holding neither
+the host's own directory nor a `read_only` path; every other descriptor is closed, and if
+`close_range` is refused the entry refuses. A module cannot make a datagram pair: the backends'
+filter lets `socketpair` make `AF_UNIX` stream and sequenced-packet pairs only (G1070), so no datagram
+socket exists in a view host to send to a path-named socket outside.
 
 **What a confined view host still reaches** (G1068), besides what the list above names for backends:
 
@@ -194,7 +195,10 @@ path-named socket outside.
   so AT-SPI cannot see a confined view's controls.
 - **No icon or cursor theme, no system MIME database.** `/usr/share/icons` and `/usr/share/mime` are not
   granted (the measured run, G1061): a view's theme icons and cursor shapes fall back, and Qt uses its
-  built-in MIME database.
+  built-in MIME database. They stay off the list (Fable's view-host review).
+- **No fonts of a person's own.** The host has no home and nothing under a home is granted, so fonts a
+  person installed for themselves (`~/.local/share/fonts`, `~/.fonts`) do not show in a view; the
+  system's fonts do.
 
 ## `logos-core-nim.host-ambient`
 
