@@ -829,17 +829,23 @@ the host may instead configure `remote.in_process` to run `logos.remote.tls-tcp`
     under the exclusive store lock. Runtime Control `set_remote_listener` and `set_provider_export`
     disables are persisted to `<store_dir>/remote-exposure.cbor` and re-applied on restart (G412).
   - **A missing trust mark (`trust_reestablish_revision`, G1002):** a start finds no
-    `remote-trust-mark.cbor` either because the store is new or because the retained trust state was
-    lost. The store is new when `store_dir` did not exist, or held nothing but the lock file, when this
+    `remote-trust-mark.cbor` because the store is new, because the retained trust state was lost, or
+    because remote was turned on for a store that already existed (an app that ran without
+    `remote.in_process` and adds it in an update: for a shipped app the likeliest). The store is new
+    when `store_dir` did not exist, or held nothing but the lock file, when this
     start took the store lock; only then is the snapshot taken whole as a first start. Otherwise the
     start is refused (`LOGOS_ERR_INVALID_PARAMS`, naming the snapshot's revision) until
     `trust_reestablish_revision` names that revision; the start then writes the mark from the snapshot.
-    The field is read only while the mark is missing, so remove it after that start; because it names one
-    revision, it never lets an older snapshot in. Deleting the whole store still resets the mark: that is
+    The field is for a lost mark only: a start that carries it while the mark exists is refused
+    (`LOGOS_ERR_INVALID_PARAMS`), so remove it after that start. So it never lets an older snapshot in, nor,
+    after a later loss, another snapshot of the revision it named (two snapshots of one revision can carry
+    different records, G1005). Deleting the whole store still resets the mark: that is
     what this rule accepts ([MOBILE.md](MOBILE.md) §4, [REMOTE.md](REMOTE.md)).
   - **Backup exclusion (required on mobile):** Mobile hosts must store `key_file`, `snapshot_file`, and
     `store_dir` in app-private internal storage excluded from OS backups (`isExcludedFromBackup = true`
-    on iOS; Android Auto Backup disabled, `docs/MOBILE.md` §4).
+    on iOS; Android Auto Backup disabled, `docs/MOBILE.md` §4). Keep `key_file` and `snapshot_file`
+    outside `store_dir`: a file there means the store is never new, so the very first start is refused as a
+    missing mark (G1002). The configuration does not refuse that layout.
 
 A provider is reachable from another Runtime only through an enabled export through an enabled listener,
 and only for a consumer the capability authority allows (G415).

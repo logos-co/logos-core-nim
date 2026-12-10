@@ -10318,6 +10318,9 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
 - **Decision:** a `Link` records the hand-over (`legAdopted`). Every answer to a connecting link, success or error,
   goes through one helper (`failConnecting`, or the success path of `linkConnected`) that sets
   `Reply.legFdAdopted` from it. The binding closes its end only when `legFdAdopted` is false.
+  - **"No reply" (Fable's Track A review).** When `plumbing.call`'s receive raises, the engine may already hold
+    the leg, so the answer marks a leg the request carried as adopted: a leak rather than a second close. No
+    suite makes the receive raise, so no test reaches it.
 - **Test:** `test_remote_inproc`, "a leg Hello refused after the hand-over leaves the leg's descriptor to the
   transport I/O thread": a spoiled ticket (`spoilNextTicketForTests`, applied after the hand-over) makes the
   target answer `NOT_AUTHORISED`; the binding closes nothing (a test-only counter of its leg closes stays 0), the
@@ -10358,23 +10361,43 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
   refused, not taken as new.
 - **The re-establish field:** `remote.in_process.trust_reestablish_revision` (`host_config.cddl`, `uint64`). With
   the mark missing from a store that is not new, the start is refused unless the field equals the snapshot's
-  revision; a different value is refused, naming both. It is single-use in effect: it acts only while the mark is
-  missing, and only for a snapshot of the revision it names, so it never lets an older snapshot in. Once the mark
-  is written the ordinary rules apply, and an older snapshot is a rollback with the field set or not. HOST-CONFIG,
-  REMOTE and MOBILE say to remove it after that start.
+  revision; a different value is refused, naming both. It acts only while the mark is missing, and only for a
+  snapshot of the revision it names. A start that carries it while the mark exists is refused, so it must be
+  removed after that start (Fable's Track A review, D5, the code option): it never lets an older snapshot in, and
+  a field left set cannot, after a later loss, re-establish from another snapshot of the revision it named (two
+  snapshots of one revision can carry different records, G1005, and the mark is what orders them). Once the mark
+  is written the ordinary rules apply, and an older snapshot is a rollback.
 - **What it does not cover:** deleting the whole store still resets the mark (that is what "new store" accepts;
   the same sentence is in REMOTE.md, MOBILE.md §4 and ARCHITECTURE.md's identity bullet). A backup of the whole
   store restored together with the snapshot file of that time comes back as a consistent older state; MOBILE.md
   §4's backup exclusion is what prevents it. Anyone who can write the app's private storage can delete the store;
   same-user write access is outside this threat model, as for logosd's session directory.
+  - **An interrupted first start (Fable's review, D1).** `load` writes the store inside `openEngine` before the
+    mark is written (`host.nim`), so a first start killed, or failing, between the two leaves a store that is not
+    new and holds no mark, and every later start is refused. It fails closed and the window is small. Nothing in
+    that store was used: delete the store, or set the field once. Writing the mark before the engine's first write
+    would close it; not done.
+  - **Remote turned on for an existing store (D2).** An app that ran without `remote.in_process` and adds it in an
+    update has a store that is not new and no mark: its first start with remote is refused until the field is set
+    once. For a shipped app the likeliest case (HOST-CONFIG, MOBILE §4).
+  - **`key_file` or `snapshot_file` inside `store_dir` (D3).** The store is then never new, and the very first
+    start is refused as a missing mark. The configuration does not refuse that layout; HOST-CONFIG says to keep
+    them apart.
+  - **Who sets the field on a phone (D4).** The app writes the configuration. The field must come from an
+    explicit act, by a person or by the channel that delivered the snapshot, never from a retry: an app that
+    answers the refusal by setting the field and starting again turns (a) back into (c). MOBILE §4 says so;
+    guidance for app authors, not a new decision.
 - **Test:** `test_remote_inproc` (persist suite), "a missing trust mark is a first start only in a new store, else
-  refused until trust_reestablish_revision names the snapshot's revision", seven steps: first start writes the
+  refused until trust_reestablish_revision names the snapshot's revision", eight steps: first start writes the
   mark; a deleted mark refuses; a field naming another revision refuses; the field naming the snapshot's revision
-  re-establishes; the field removed and an older snapshot is a rollback; the whole store removed is a first start;
+  re-establishes; the field left set once the mark exists refuses, the mark unchanged (step 4b); the field removed
+  and an older snapshot is a rollback; the whole store removed is a first start;
   a store filled between the two plans (test hook `setBeforeStoreLockForTests`) refuses.
 - **Planted controls:** P3a (a missing mark always a first start) fails steps 2, 3 and 7; P3b (the locked plan
-  reuses the judgement made before the lock) fails step 7 only.
-- **Commit:** "remote: a missing trust mark is a first start only in a new store (Track A finding 3)".
+  reuses the judgement made before the lock) fails step 7 only; P3c (the field accepted while the mark exists)
+  fails step 4b only.
+- **Commits:** "remote: a missing trust mark is a first start only in a new store (Track A finding 3)"; the field
+  refused while the mark exists: "remote: the re-establish field is refused while the trust mark exists (G1002)".
 
 ### G1003 — The in-process form of `logos.remote.tls-tcp` on mobile
 - **Kind:** Choice, decided by the owner (B1 on mobile); the rest FREE · **Specs:** SECURITY l.203-204
@@ -10457,6 +10480,9 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
 - **Decision:** those two are removed. `ListenerCore.closePeer`, `TargetCore.closePeer` and the TLS registry's
   `StreamRegistry.closePeer` stay (planning, 2026-12-09), for when trust can change online. The header and
   REMOTE.md say a revocation or conflict takes effect at the next start.
+- **Kept, uncalled and untested:** with the supervisors' two gone, `ListenerCore.closePeer` (`listener_core.nim`)
+  and `TargetCore.closePeer` (`target_core.nim`) have no caller and no test; only the registry's is tested
+  (`test_remote_tls`). Whoever makes trust change online calls and tests them (Fable's Track A review).
 
 ### G1008 — The in-process suite's added and remaining cases
 - **Kind:** [IMPL] · **Specs:** none.
@@ -10464,6 +10490,18 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
   missing mark (G1002); a connect attempt to a listener disabled by a persisted disable (refused, not only read
   back from the listing); a `revoked` record, inbound (B holds A revoked) and outbound (A holds B revoked, B would
   accept), then the same peer active accepted; `waitUntil` scaled by the sanitizer factor `Slow`.
+- **What the revoked case pins (planted controls, unsigned scratch commits):**
+  - **Outbound** (A holds B revoked): `connect_remote`'s enrollment check, which answers "not authorised"
+    before any handshake. TR (every record counted as enrolled) left the code green, because the verifier
+    refused at the handshake too; TR2, after the message check, fails exactly at `outbound.msg == "not
+    authorised"`.
+  - **Inbound** (B holds A revoked): not the verifier's `revoked` branch. TRin (the verifier accepts a revoked
+    record, `verify.nim`) leaves the case green, 13/13 (Linux, 2026-12-10). A `revoked` record holds no key
+    (RUNTIME's schema; `carrier.nim` refuses one that does), so B finds A's key in no record and refuses it at
+    the key lookup ("no Runtime is enrolled with this key"), before any status is read. The `revoked` branch
+    is reached only outbound, where the expected Runtime is named. The inbound half pins "a revoked peer's
+    key is unknown", which the unenrolled-peer case also covers; the suite cannot read B's refusal reason,
+    so it checks only `ecTransport` (Fable's Track A review asked for this run).
 - **Not done (Fable's finding 6 list):** teardown with a session open or a handshake in progress; the inbound and
   pending-Hello caps; a wrong key at the TLS level; a strict descriptor count (the check after four cycles still
   allows two more); "immediate" teardown still polls up to 5 s; the second `_sensitive` check and the peer

@@ -470,7 +470,10 @@ symbols per G409), `logos.remote.tls-tcp` can run in-process inside `liblogos_ru
   logosd or `logos_keyholder` signs, so a TLS process taken over through a malformed record can ask for
   signatures, under a rate limit, but cannot read the key. In the in-process form one process holds the
   P-256 key, the signer, the TLS record parser and every `direct_static` module. A memory error in the TLS
-  code or in any module reaches the key, and so does the app's own code. SECURITY l.203-204 allows
+  code or in any module reaches the key, and so does the app's own code. It goes the other way too: B1's TLS
+  processes hold no module code and no engine state either, and here the TLS parser reads bytes from a peer
+  that has not yet authenticated inside the app's own process, so a memory error there reaches every
+  module's memory and the app's own, not only the key. SECURITY l.203-204 allows
   in-process code only when it is trusted for that deployment: a deployment of this form takes BoringSSL
   and every module it links as trusted. The owner accepted this for mobile on 2026-12-09 ("yes" to B1 on
   mobile); desktop keeps G410.
@@ -498,7 +501,8 @@ symbols per G409), `logos.remote.tls-tcp` can run in-process inside `liblogos_ru
   start only when the store is new, judged when the start takes the store lock; otherwise the retained state
   was lost, and the start is refused until `remote.in_process.trust_reestablish_revision` names the
   snapshot's revision (the in-process counterpart of `logosctl remote trust reestablish --revision N`).
-  Remove the field after that start; naming one revision, it never lets an older snapshot in. Deleting the
+  Remove the field after that start: a start that carries it while the mark exists is refused, so it never lets
+  an older snapshot in, nor, after a later loss, another snapshot of the revision it named (G1005). Deleting the
   whole store still resets the mark: a store that did not exist, or held nothing but its lock file, when the
   start took the store lock is new, and its first start takes the snapshot whole (G1002).
 - **One snapshot revision, merged key by key (G1005):** when the snapshot's revision equals the mark's, the

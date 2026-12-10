@@ -1966,7 +1966,10 @@ when defined(posix):
         if result.code == ecOk:
           remRc.vtable.release(addr remRc)
 
-      # Inbound: B holds A revoked, A holds B active.
+      # Inbound: B holds A revoked, A holds B active. A revoked record holds no
+      # key, so B finds A's key in no record and refuses it at the handshake's
+      # key lookup, before any status is read (G1008: the verifier's `revoked`
+      # branch is reached only outbound; the control TRin leaves this green).
       block:
         let rtB = startB("b-revoked", revokedSnapshot(partyA))
         defer:
