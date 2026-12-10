@@ -23,6 +23,14 @@ when defined(posix):
     path: cstring, outErrno: ptr cint
   ): cint {.importc: "lcn_probe_unix_connect", cdecl.}
 
+  proc cSocketpair(
+    kind: cint, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_socketpair", cdecl.}
+
+  proc cDgramSend(
+    path: cstring, outErrno: ptr cint
+  ): cint {.importc: "lcn_probe_dgram_send", cdecl.}
+
   proc cInetSocket(
     isUdp: cint, outErrno: ptr cint
   ): cint {.importc: "lcn_probe_inet_socket", cdecl.}
@@ -184,6 +192,22 @@ proc probeInit(
             lines.add("unix-connect ok")
           else:
             lines.add("unix-connect err errno=" & $errn)
+        of "socketpair-stream", "socketpair-seqpacket", "socketpair-dgram",
+            "socketpair-inet":
+          let kind =
+            case cmd
+            of "socketpair-stream": 0
+            of "socketpair-seqpacket": 1
+            of "socketpair-dgram": 2
+            else: 3
+          lines.add(outcome(cmd, cSocketpair(cint(kind), addr errn), errn))
+        of "dgram-send":
+          let path =
+            if parts.len > 1:
+              parts[1]
+            else:
+              ""
+          lines.add(outcome(cmd, cDgramSend(cstring(path), addr errn), errn))
         of "inet-tcp":
           if cInetSocket(0, addr errn) == 0:
             lines.add("inet-tcp ok")

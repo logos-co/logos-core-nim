@@ -488,6 +488,34 @@ static int install_seccomp(const lcn_sandbox_linux_cfg_t *cfg, int abi,
   }
   b.insns[j_not_socket].jf = (uint8_t)(b.len - j_not_socket - 1);
 
+  /* [B-C1, G1070; Fable's Track B finding 12] socketpair() makes AF_UNIX
+     stream and sequenced-packet pairs only. A datagram pair was the one
+     AF_UNIX socket the rule above left a module, and its sendto() reaches any
+     path-named datagram socket the user can write to (the journal's, syslog's
+     /dev/log): Landlock checks no right for it, and its scope (ABI 6) covers
+     abstract names only. Measured before this rule on kernels 6.8 and 7.0:
+     delivered. A stream pair answers an address with EISCONN; a
+     sequenced-packet pair sends to its peer only. Any other family is refused
+     before the kernel looks it up, so none is loaded on the way (TIPC
+     implements socketpair). chronos' datagram pair is its fallback where
+     eventfd is missing, not Linux. At every ABI and whatever the network
+     grants: AF_UNIX is never a network permission. */
+#ifdef __NR_socketpair
+  bpf_emit(&b, (struct sock_filter)BPF_JUMP(
+      BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)__NR_socketpair, 0, 8));
+  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, LCN_ARG_LO(0)));
+  bpf_emit(&b, (struct sock_filter)BPF_JUMP(
+      BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)AF_UNIX, 0, 4));
+  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, LCN_ARG_LO(1)));
+  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x0FU));
+  bpf_emit(&b, (struct sock_filter)BPF_JUMP(
+      BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SOCK_STREAM, 2, 0));
+  bpf_emit(&b, (struct sock_filter)BPF_JUMP(
+      BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SOCK_SEQPACKET, 1, 0));
+  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_eperm));
+  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+#endif
+
   /* Block bind/listen when net-listen is absent. */
   if (!allow_listen) {
 #ifdef __NR_bind

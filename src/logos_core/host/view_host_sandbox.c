@@ -1,4 +1,4 @@
-/* View-host confinement (DECISIONS G1060-G1069): core's policy for
+/* View-host confinement (DECISIONS G1060-G1070): core's policy for
    Basecamp's out-of-process QML view host, over the backends' sandbox.
 
    In order, and any failure refuses (-1 and a reason):
@@ -10,10 +10,10 @@
       AF_UNIX stream or sequenced-packet sockets, not listening (G1062);
    5. every other descriptor is closed;
    6. core's system paths are resolved, the absent ones skipped (G1069);
-   7. the view host's own filter (`socketpair` for stream and
-      sequenced-packet pairs only, G1062), then `lcn_sandbox_linux_apply`
-      with no network, no process spawn, the host's own directory read +
-      execute (G1061).
+   7. `lcn_sandbox_linux_apply` with no network, no process spawn, the
+      host's own directory read + execute (G1061); its filter makes
+      `socketpair` give AF_UNIX stream and sequenced-packet pairs only
+      (G1070).
    Steps 1-4 change nothing: a refusal there leaves the process as it was. */
 
 #ifndef _GNU_SOURCE
@@ -33,12 +33,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/audit.h>
-#include <linux/filter.h>
-#include <linux/seccomp.h>
 #include <stddef.h>
 #include <stdlib.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -67,12 +63,6 @@ static const char *const lcn_vh_system_paths[] = {
     "/etc/localtime",
     "/usr/share/zoneinfo",
 };
-
-#if defined(__x86_64__)
-#define LCN_VH_AUDIT_ARCH AUDIT_ARCH_X86_64
-#elif defined(__aarch64__)
-#define LCN_VH_AUDIT_ARCH AUDIT_ARCH_AARCH64
-#endif
 
 #define LCN_VH_MAX_KEEP 64
 #define LCN_VH_MAX_READ 64
@@ -204,50 +194,6 @@ static int vh_check_socket(int fd, char *errbuf, int errcap) {
     return -1;
   }
   return 0;
-}
-
-/* [G1062; found while building, 2026-12-10] The backends' filter leaves
-   `socketpair` open (docs/PERMISSIONS.md), so a confined host could make a
-   datagram pair and `sendto` any path-named datagram socket the user may
-   write, which the descriptor check (Fable's F2) is there to prevent. For a
-   view host, `socketpair` makes stream and sequenced-packet pairs only: a
-   filter of the view host's own, stacked under the backends' one. Another
-   architecture's numbers are left to the backends' filter, which refuses
-   them. */
-static int vh_socketpair_filter(char *errbuf, int errcap) {
-#if defined(LCN_VH_AUDIT_ARCH) && defined(__NR_socketpair)
-  struct sock_filter f[] = {
-      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, LCN_VH_AUDIT_ARCH, 1, 0),
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socketpair, 1, 0),
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-      /* The type, without SOCK_NONBLOCK and SOCK_CLOEXEC: the low 32 bits
-         of the second argument (both architectures are little-endian). */
-      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
-      BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SOCK_STREAM, 2, 0),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SOCK_SEQPACKET, 1, 0),
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-  };
-  struct sock_fprog prog;
-  prog.len = (unsigned short)(sizeof f / sizeof f[0]);
-  prog.filter = f;
-  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
-    vh_errno(errbuf, errcap, "prctl(PR_SET_NO_NEW_PRIVS)", errno);
-    return -1;
-  }
-  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) != 0) {
-    vh_errno(errbuf, errcap, "the view host's socketpair filter", errno);
-    return -1;
-  }
-  return 0;
-#else
-  vh_err(errbuf, errcap, "no socketpair filter for this architecture");
-  return -1;
-#endif
 }
 
 static int vh_cmp_int(const void *a, const void *b) {
@@ -414,10 +360,10 @@ static int vh_confine(const lcn_view_host_cfg_t *cfg, const char *const *sys, in
     if (!dup) fs_read[nread++] = sys_real[i];
   }
 
-  /* 7. Apply: the view host's socketpair filter, then the backends'
-     sandbox, no network, no process spawn. */
-  if (vh_socketpair_filter(errbuf, errcap) != 0) return -1;
-
+  /* 7. Apply: the backends' sandbox, no network, no process spawn. Its
+     filter's socketpair rule (G1070) makes AF_UNIX stream and
+     sequenced-packet pairs only, so no datagram socket exists in the host to
+     send around the descriptor check above. */
   char *fs_write[1];
   lcn_sandbox_linux_cfg_t sc;
   memset(&sc, 0, sizeof sc);

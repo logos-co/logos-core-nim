@@ -6,6 +6,8 @@
 int lcn_probe_read_file(const char *path, int *out_errno, int *out_bytes);
 int lcn_probe_write_file(const char *path, const char *data, int *out_errno);
 int lcn_probe_unix_connect(const char *path, int *out_errno);
+int lcn_probe_socketpair(int kind, int *out_errno);
+int lcn_probe_dgram_send(const char *path, int *out_errno);
 int lcn_probe_inet_socket(int is_udp, int *out_errno);
 int lcn_probe_netlink_route(int *out_errno);
 int lcn_probe_tcp_connect(const char *ip, uint16_t port, int *out_errno);

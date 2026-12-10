@@ -5924,7 +5924,7 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
     denied (tested by the same live case).
   - **Left open, and documented** (`docs/PERMISSIONS.md`, "What the Linux sandbox does not confine"): metadata reads
     and `inotify` everywhere; children below ABI 6 hold the host's id in their filter; other processes' scheduling
-    (`setpriority`, `sched_*`); `socketpair` datagrams to path-named sockets (finding 12); "no execute" stops
+    (`setpriority`, `sched_*`); `socketpair` datagrams to path-named sockets (finding 12; closed by G1070); "no execute" stops
     `execve` only, not mapping a written file (finding 11); the shared staged-library directory (finding 10); the
     thin guard rails (finding 7); the inherited standard output and error. A host may also `setpgid` itself into
     another process group (seen while building the fixes, not in Fable's list). Added after Fable's review of the
@@ -5944,6 +5944,32 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   editorial remark, already in the comments document; no new report.
 - **Status:** built by `track-b-fixes`; live cases `[Fable's findings 1, 2, 4, 6]` and `[Fable's finding 3]` in
   `tests/test_sandbox.nim`.
+
+### G1070 — A module's `socketpair` makes `AF_UNIX` stream and sequenced-packet pairs only
+- **Kind:** IMPL (closes G996's finding 12) · **Specs:** none (CA l.393's facility list names the network and the
+  filesystem; a local datagram reaches neither grant).
+- **Decision:** the Linux filter answers `socketpair` with `EPERM` unless the family is `AF_UNIX` and the type, its
+  flags masked off, is `SOCK_STREAM` or `SOCK_SEQPACKET`; at every Landlock ABI and whatever the network grants. A
+  datagram pair was the one `AF_UNIX` socket `socket()`'s rule left a module, and its `sendto` reaches any path-named
+  datagram socket the user can write to (the journal's, syslog's `/dev/log`): Landlock checks no right for it, and its
+  scope (ABI 6) covers abstract names only. Measured while building the view host's entry (G1062): delivered from a
+  confined process on kernels 6.8 (ABI 4) and 7.0 (ABI 8). A stream pair answers an address with `EISCONN`; a
+  sequenced-packet pair sends to its peer only. **The family check** is Fable's (view-host review, question 1): any
+  other family is refused before the kernel looks it up, so no family module is loaded on the way (TIPC implements
+  `socketpair`; `AF_INET` would answer `EOPNOTSUPP`).
+  - **One filter, one place.** The view host's stacked filter (G1062 as first built) is gone: the entry relies on this
+    rule.
+  - **Who made other pairs:** core and logosd make `AF_UNIX` stream pairs only (`remotesup.nim` l.562, l.898,
+    `transport/io/sock.c` l.469, `remoteinproc.nim` through `lcn_socketpair`, logosd's `remoteside.nim` l.150).
+    chronos' `ThreadSignalPtr` (`threadsync.nim`) makes a datagram pair where `eventfd` is missing, which is not Linux;
+    its dispatcher's wake-up pair is a stream pair, also off Linux. `async-io`'s `Async<UnixDatagram>::pair` is API
+    that nothing in the blockchain module calls. No Linux path of a wrapped library is known to need one.
+  - **macOS:** no rule is needed. Measured by the live case (Seatbelt, macOS 27.2): the datagram pair is made, and its
+    `sendto` to a path-named socket outside fails `EISCONN` (Darwin refuses an address on a connected datagram
+    socket); nothing arrives. A sequenced-packet pair is not supported there (`EPROTONOSUPPORT`).
+- **Status:** built on `view-host-confine` (Track B follow-up, Fable's view-host review); live case `[G1070]` in
+  `tests/test_sandbox.nim` (stream and sequenced-packet pairs made, a datagram pair and an `AF_INET` pair refused,
+  nothing reaches a datagram socket outside), and the view host's rows in `tests/test_view_host_sandbox.nim`.
 
 ### G997 — A granted path must be canonical
 - **Kind:** FREE · **Specs:** CA l.415 (reject what cannot be enforced); LOADER l.665-666.
@@ -6031,11 +6057,11 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   must be connected `AF_UNIX` sockets of type `SOCK_STREAM` or `SOCK_SEQPACKET` that are not listening (`SO_DOMAIN`,
   `SO_TYPE`, `getpeername`, `SO_ACCEPTCONN`; Fable's F2). Every other descriptor is closed (`close_range`). Anything
   else refuses the apply before it changes anything.
-  - **A view host's `socketpair` makes stream and sequenced-packet pairs only.** Found while building: the backends'
-    filter leaves `socketpair` open (docs/PERMISSIONS.md), and the probe showed a datagram pair made after the apply
-    deliver to a path-named datagram socket outside every grant, on both Linux hosts. That is what the kept-descriptor
-    rule is there to stop, so the entry stacks a filter of the view host's own under the backends' one: `socketpair`
-    answers `EPERM` unless the type is stream or sequenced packet. Whether backends take the same rule is open.
+  - **A view host's `socketpair` makes `AF_UNIX` stream and sequenced-packet pairs only.** The backends' filter left
+    `socketpair` open, Fable's Track B finding 12, documented as open since `39da6586` (G996). Building the entry
+    measured it: a datagram pair made after the apply delivered to a path-named datagram socket outside every grant, on
+    both Linux hosts. That is what the kept-descriptor rule is there to stop. As first built the entry stacked a filter
+    of its own; the rule is now the backends' (G1070), so the entry has none.
   - A connected socket cannot be reopened through `/proc/self/fd` (`ENXIO`, before any apply); a pipe can, which is
     why stdout and stderr must be a socket too.
 - **Status:** built; rows and planted controls in `tests/test_view_host_sandbox.nim`.
@@ -18969,6 +18995,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1067 | the writable directory | IMPL | 7 |
 | G1068 | what a confined view host still reaches | IMPL | 7 |
 | G1069 | system paths are core's; `read_only` is Basecamp's | IMPL | 7 |
+| G1070 | a module's `socketpair` makes `AF_UNIX` stream and sequenced-packet pairs only | IMPL | 7 |
 
 ---
 

@@ -94,6 +94,53 @@ int lcn_probe_unix_connect(const char *path, int *out_errno) {
   return 0;
 }
 
+/* socketpair() of kind 0 AF_UNIX stream, 1 AF_UNIX sequenced-packet, 2
+   AF_UNIX datagram, 3 AF_INET stream (the kernel answers EOPNOTSUPP, a filter
+   EPERM): 0 when made (and closed again). */
+int lcn_probe_socketpair(int kind, int *out_errno) {
+  int family = kind == 3 ? AF_INET : AF_UNIX;
+  int type = kind == 1 ? SOCK_SEQPACKET : kind == 2 ? SOCK_DGRAM : SOCK_STREAM;
+  int sv[2];
+  if (socketpair(family, type, 0, sv) != 0) {
+    if (out_errno) *out_errno = errno;
+    return -1;
+  }
+  close(sv[0]);
+  close(sv[1]);
+  if (out_errno) *out_errno = 0;
+  return 0;
+}
+
+/* A datagram pair, then sendto() the path-named datagram socket `path` from
+   one end: 0 when the message was sent. */
+int lcn_probe_dgram_send(const char *path, int *out_errno) {
+  int sv[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) {
+    if (out_errno) *out_errno = errno;
+    return -1;
+  }
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  if (strlen(path) >= sizeof(addr.sun_path)) {
+    close(sv[0]);
+    close(sv[1]);
+    if (out_errno) *out_errno = ENAMETOOLONG;
+    return -1;
+  }
+  strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+  ssize_t n = sendto(sv[0], "lcn", 3, 0, (struct sockaddr *)&addr, sizeof(addr));
+  int saved = errno;
+  close(sv[0]);
+  close(sv[1]);
+  if (n < 0) {
+    if (out_errno) *out_errno = saved;
+    return -1;
+  }
+  if (out_errno) *out_errno = 0;
+  return 0;
+}
+
 int lcn_probe_inet_socket(int is_udp, int *out_errno) {
   int fd = socket(AF_INET, is_udp ? SOCK_DGRAM : SOCK_STREAM, 0);
   if (fd < 0) {

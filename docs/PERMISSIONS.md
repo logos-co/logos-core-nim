@@ -89,7 +89,7 @@ without that setting, and are skipped inside Nix builds, which already run in a 
 
 | Platform | Mechanism | Enforced | Fails closed (unenforceable) |
 |---|---|---|---|
-| **Linux** (x86_64, aarch64) | Landlock LSM (ABI 3 or later; up to v6+) + `NO_NEW_PRIVS` + seccomp-bpf (with `AUDIT_ARCH_*` check) + `setrlimit` | Default-deny FS + `state_dir` RW/noexec, `fs-read` (`RX` when `process-spawn` is granted), `fs-write` (noexec), `AF_UNIX` blocked, `net-outbound`/`net-listen` (`scope: "any"`, `tcp_ports` on ABI >= 4, `AF_NETLINK` `NETLINK_ROUTE` only when net granted), `process-spawn` (threads allowed via `CLONE_THREAD`, `clone3` returns `ENOSYS`), `RLIMIT_NOFILE`/`FSIZE`/`CPU`, ABI v6 abstract-socket scoping. The filter also refuses: x32 call numbers on x86_64; `kill`, `tkill`, `tgkill`, `rt_(tg)sigqueueinfo`, `pidfd_open`, `prlimit64`, `F_SETOWN` aimed anywhere but the host itself, and `F_SETOWN_EX`, `FIOSETOWN`, `SIOCSPGRP` (from ABI 6 with `process-spawn`, Landlock's signal scope confines the signals instead); a file's mode, owner, extended attributes, fs attributes and times by path (`chmod`, `chown`, `*xattr`, `file_setattr`, `utime(n)sat` with a path, …), the descriptor forms staying (see below); `TIOCSTI` and `TIOCLINUX` on any descriptor (G996). Granted paths must be canonical (G997). | Landlock ABI < 3 (the whole placement), `scope: "loopback"`, `tcp_ports` on Landlock ABI < 4, `max_memory_bytes`, `max_processes`, `net-listen` UDP without `net-outbound` UDP, `net-outbound` UDP with TCP-only `net-listen`, asymmetric TCP direction with UDP on Landlock ABI < 4, `process-spawn` with `fs-read` enclosing `state_dir` or `fs-write` (W^X), a granted path with a symbolic link on it |
+| **Linux** (x86_64, aarch64) | Landlock LSM (ABI 3 or later; up to v6+) + `NO_NEW_PRIVS` + seccomp-bpf (with `AUDIT_ARCH_*` check) + `setrlimit` | Default-deny FS + `state_dir` RW/noexec, `fs-read` (`RX` when `process-spawn` is granted), `fs-write` (noexec), `AF_UNIX` blocked, `net-outbound`/`net-listen` (`scope: "any"`, `tcp_ports` on ABI >= 4, `AF_NETLINK` `NETLINK_ROUTE` only when net granted), `process-spawn` (threads allowed via `CLONE_THREAD`, `clone3` returns `ENOSYS`), `RLIMIT_NOFILE`/`FSIZE`/`CPU`, ABI v6 abstract-socket scoping. The filter also refuses: x32 call numbers on x86_64; `kill`, `tkill`, `tgkill`, `rt_(tg)sigqueueinfo`, `pidfd_open`, `prlimit64`, `F_SETOWN` aimed anywhere but the host itself, and `F_SETOWN_EX`, `FIOSETOWN`, `SIOCSPGRP` (from ABI 6 with `process-spawn`, Landlock's signal scope confines the signals instead); `socketpair` other than `AF_UNIX` stream and sequenced-packet pairs (G1070); a file's mode, owner, extended attributes, fs attributes and times by path (`chmod`, `chown`, `*xattr`, `file_setattr`, `utime(n)sat` with a path, …), the descriptor forms staying (see below); `TIOCSTI` and `TIOCLINUX` on any descriptor (G996). Granted paths must be canonical (G997). | Landlock ABI < 3 (the whole placement), `scope: "loopback"`, `tcp_ports` on Landlock ABI < 4, `max_memory_bytes`, `max_processes`, `net-listen` UDP without `net-outbound` UDP, `net-outbound` UDP with TCP-only `net-listen`, asymmetric TCP direction with UDP on Landlock ABI < 4, `process-spawn` with `fs-read` enclosing `state_dir` or `fs-write` (W^X), a granted path with a symbolic link on it |
 | **macOS** | Seatbelt (`sandbox_init`, probed via `sandbox_check`) + `setrlimit` | Default-deny FS + `state_dir` RW/noexec, `fs-read` (`file-map-executable` when `process-spawn` is granted), `fs-write` (trailing W^X `noexec`), all canonical (G997) & SBPL-escaped, `AF_UNIX` blocked, `net-outbound`/`net-listen` (`protocols`, `scope: "loopback" / "any"`, `tcp_ports`), `process-spawn`, `RLIMIT_NOFILE`/`FSIZE`/`CPU`, signals to the host itself only, metadata writes outside the grants denied (default deny) | Nested Seatbelt (`sandbox_check != 0` omits `sandbox`), `max_memory_bytes`, `max_processes`, a granted path with a symbolic link on it |
 | **Windows** | **Not advertised** (G998). An AppContainer backend exists (`CreateAppContainerProfile` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, an extended Job Object, child-process mitigation, scoped DACLs), but it has never passed a live suite and has six known defects (W1–W6, below). The probe answers "unsupported" unless the build sets `-d:lcnWindowsSandbox`. | Nothing: no Windows deployment claims sandbox enforcement. | `placement: "sandbox"` itself: `realize` fails `unsupported-strategy` |
 
@@ -137,8 +137,6 @@ Listed so that no document claims more (Fable's review, findings 2, 4, 6, 7, 10 
   allow. From reading; not run.
 - **Other processes' scheduling**: `setpriority`, `sched_setaffinity` and `sched_setscheduler` on
   another process of the user (within what an unprivileged user may do) are not filtered.
-- **`socketpair`** is not filtered: a datagram socket of the pair can send to any path-named datagram
-  socket, such as the journal's.
 - **No execute** means no `execve` from the state directory and `fs-write` paths; mapping a written
   file as code is not stopped. With `process-spawn`, an `fs-read` path that lies inside an `fs-write`
   path or the state directory is executable: the policy compiler refuses only the other direction, an
@@ -180,9 +178,10 @@ refuses, and Basecamp opens only stated apps, in its own process (G1064).
 
 The entry refuses, changing nothing, unless the process has one thread, descriptor 0 is `/dev/null`,
 descriptors 1, 2 and the kept ones are connected `AF_UNIX` stream or sequenced-packet sockets that are
-not listening, and every path is canonical and present; every other descriptor is closed. Beyond the
-backends' filter, a view host's `socketpair` makes stream and sequenced-packet pairs only, so no
-datagram socket exists in it to send to a path-named socket outside (G1062).
+not listening, and every path is canonical and present; every other descriptor is closed. A module
+cannot make a datagram pair: the backends' filter lets `socketpair` make `AF_UNIX` stream and
+sequenced-packet pairs only (G1070), so no datagram socket exists in a view host to send to a
+path-named socket outside.
 
 **What a confined view host still reaches** (G1068), besides what the list above names for backends:
 

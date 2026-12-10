@@ -322,8 +322,9 @@ static void inside(int kept, int stray, int with_runtime, int core_list, int loc
   expect_errno("kill-parent", r, e, EPERM);
 
   /* A datagram pair made inside could `sendto` any path-named datagram
-     socket (the bound receiver stands in for the journal's): the view host's
-     filter refuses datagram pairs (G1062). Stream pairs stay. */
+     socket (the bound receiver stands in for the journal's): the backends'
+     filter refuses datagram pairs and every family but AF_UNIX (G1070).
+     Stream and sequenced-packet pairs stay. */
   {
     int dp[2];
     r = socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, dp);
@@ -353,6 +354,14 @@ static void inside(int kept, int stray, int with_runtime, int core_list, int loc
       close(dp[1]);
     }
     expect_ok("socketpair-stream", r, e);
+    /* The kernel would answer EOPNOTSUPP; the filter answers first. */
+    r = socketpair(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0, dp);
+    e = errno;
+    if (r == 0) {
+      close(dp[0]);
+      close(dp[1]);
+    }
+    expect_errno("socketpair-inet", r, e, EPERM);
   }
 
   /* Qt's Wayland buffers (plan §2.7): memfd_create, resize, map. */

@@ -25,7 +25,10 @@
 ##     `TIOCSTI`/`TIOCLINUX` refused (findings 1, 2, 4, 6); a `sandbox` start
 ##     whose host carries no policy fails (finding 3); a granted path with a
 ##     symbolic link on it refused by the Runtime and again by the host
-##     (finding 5).
+##     (finding 5);
+##   - a module's `socketpair` makes `AF_UNIX` stream and sequenced-packet
+##     pairs only, so no datagram pair reaches a path-named socket outside
+##     (G1070; Fable's Track B finding 12).
 ## - `LCN_SANDBOX_LIVE_REQUIRED=1` turns a live case's skip into a failure:
 ##   CI's Linux `nimble` jobs set it (G999), so a probe that wrongly says
 ##   "unsupported" cannot leave the run green (finding 10).
@@ -392,6 +395,19 @@ when defined(posix) or defined(windows):
         sa.sun_path[i] = ch
       doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
       doAssert posix.listen(fd, 4) == 0
+      cint(fd)
+
+    proc openUnixDgram(path: string): cint =
+      ## A path-named datagram socket the host binds outside every grant.
+      if fileExists(path):
+        removeFile(path)
+      let fd = posix.socket(AF_UNIX, SOCK_DGRAM, 0)
+      doAssert cint(fd) >= 0
+      var sa: Sockaddr_un
+      sa.sun_family = TSa_Family(AF_UNIX)
+      for i, ch in path:
+        sa.sun_path[i] = ch
+      doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
       cint(fd)
 
   # ======================================================================================
@@ -1597,6 +1613,60 @@ when defined(posix) or defined(windows):
           e.finish()
         check getFilePermissions(canary) == {fpUserRead, fpUserWrite}
         check getLastModificationTime(canary) == canaryTime
+
+      test "[G1070] a module's socketpair makes AF_UNIX stream and sequenced-packet pairs only: no datagram pair reaches a path-named socket outside":
+        requireLive()
+        let caps = sandboxCapabilities()
+        # The journal's or syslog's socket stands for any path-named datagram
+        # socket the user can write to: before G1070 a datagram pair sent to it.
+        let sinkPath = shortBase / "pair_sink.sock"
+        let sink = openUnixDgram(sinkPath)
+        defer:
+          discard posix.close(SocketHandle(sink))
+          if fileExists(sinkPath):
+            removeFile(sinkPath)
+        var cfg = sbConfig(probeSettings = @[])
+        let stateDir = writeCmds(
+          cfg,
+          "sp",
+          "socketpair-stream",
+          "socketpair-seqpacket",
+          "socketpair-dgram",
+          "dgram-send " & sinkPath,
+          "socketpair-inet",
+        )
+        let e = fixtureEngine(cfg)
+        discard
+          e.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+        discard e.start("probe").tryGet
+        check e.view("probe").tryGet.state == msReady
+        let lines = readLinesSafe(stateDir / "sandbox.out")
+        var buf: array[16, char]
+        discard posix.fcntl(sink, F_SETFL, O_NONBLOCK)
+        let got = posix.recv(SocketHandle(sink), addr buf[0], buf.len, 0'i32)
+        let seen =
+          caps.backend & ", Landlock ABI " & $caps.landlockAbi & ": " & lines.join(
+            " | "
+          ) & "; the socket outside received " & $got
+        checkpoint(seen)
+        check lines.len == 5
+        when defined(linux):
+          if lines.len == 5:
+            check lines[0] == "socketpair-stream ok"
+            check lines[1] == "socketpair-seqpacket ok"
+            check lines[2].refusedBy("socketpair-dgram", [int(EPERM)])
+            check lines[3].refusedBy("dgram-send", [int(EPERM)])
+            # Another family is the filter's EPERM, before the kernel's lookup
+            # (which answers EOPNOTSUPP for AF_INET, and loads a module for one
+            # it does not have).
+            check lines[4].refusedBy("socketpair-inet", [int(EPERM)])
+          check got < 0
+        else:
+          # No rule of core's: Darwin refuses an address on a connected
+          # datagram socket (EISCONN). Recorded, and nothing may arrive.
+          echo "  G1070 on ", seen
+          check got < 0
+        e.finish()
 
       test "[Fable's finding 3] a sandbox start whose Module Host carries no policy fails before the module runs":
         requireLive()
