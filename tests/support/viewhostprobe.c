@@ -114,6 +114,24 @@ static long open_close(const char *path, int flags, int *e) {
 /* Stdout and stderr become one connected socket pair; a relay child, forked
    before the apply, copies it to the original stdout. Descriptor 0 becomes
    /dev/null. */
+/* A datagram socket bound outside every grant before the apply, standing in
+   for the journal's or a service manager's notify socket. The relay child
+   holds it too, so it still receives once the entry closes the probe's copy. */
+static int receiver = -1;
+
+static void bind_receiver(void) {
+  struct sockaddr_un a;
+  memset(&a, 0, sizeof a);
+  a.sun_family = AF_UNIX;
+  snprintf(a.sun_path, sizeof a.sun_path, "%s/home/dgram.sock", work);
+  unlink(a.sun_path);
+  receiver = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (receiver < 0 || bind(receiver, (struct sockaddr *)&a, sizeof a) != 0) {
+    perror("receiver");
+    exit(2);
+  }
+}
+
 static void relay_setup(int hold_fd) {
   int sv[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
@@ -303,6 +321,40 @@ static void inside(int kept, int stray, int with_runtime, int core_list, int loc
   e = errno;
   expect_errno("kill-parent", r, e, EPERM);
 
+  /* A datagram pair made inside could `sendto` any path-named datagram
+     socket (the bound receiver stands in for the journal's): the view host's
+     filter refuses datagram pairs (G1062). Stream pairs stay. */
+  {
+    int dp[2];
+    r = socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, dp);
+    e = errno;
+    if (r == 0) {
+      struct sockaddr_un a;
+      memset(&a, 0, sizeof a);
+      a.sun_family = AF_UNIX;
+      snprintf(a.sun_path, sizeof a.sun_path, "%s", w("home/dgram.sock"));
+      long s2 = sendto(dp[0], "x", 1, 0, (struct sockaddr *)&a, sizeof a);
+      out("REC socketpair-dgram-sendto-outside %s", s2 >= 0 ? "delivered" : "refused");
+      close(dp[0]);
+      close(dp[1]);
+    }
+    expect_errno("socketpair-dgram", r, e, EPERM);
+    r = socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, dp);
+    e = errno;
+    if (r == 0) {
+      close(dp[0]);
+      close(dp[1]);
+    }
+    expect_ok("socketpair-seqpacket", r, e);
+    r = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, dp);
+    e = errno;
+    if (r == 0) {
+      close(dp[0]);
+      close(dp[1]);
+    }
+    expect_ok("socketpair-stream", r, e);
+  }
+
   /* Qt's Wayland buffers (plan §2.7): memfd_create, resize, map. */
   {
     int mfd = (int)syscall(SYS_memfd_create, "wayland-shm", MFD_CLOEXEC);
@@ -430,6 +482,7 @@ int main(int argc, char **argv) {
 
   if (strcmp(c, "live-test-list") == 0 || strcmp(c, "live-core-list") == 0) {
     int core_list = strcmp(c, "live-core-list") == 0;
+    bind_receiver();
     relay_setup(kp[1]);
     close(kp[1]);
     record_proc_fd(kp[0]);

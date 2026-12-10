@@ -80,7 +80,8 @@ when defined(linux):
       "app-truncate", "app-rename", "read-only-read", "read-only-write", "outside-read",
       "outside-create", "outside-open-trunc", "outside-truncate", "neighbour-read",
       "neighbour-create", "neighbours-parent-list", "socket-unix", "socket-inet",
-      "kept-sendto-address", "execve", "kill-parent", "memfd-buffer",
+      "kept-sendto-address", "socketpair-dgram", "socketpair-seqpacket",
+      "socketpair-stream", "execve", "kill-parent", "memfd-buffer",
       "proc-fd-kept-socket", "stray-fd-closed", "kept-fd-open",
     ]
     TestListRows =
