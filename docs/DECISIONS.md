@@ -5825,7 +5825,10 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
     instance its configured placement before anything runs, writes it, and says so ("instance X takes its
     configured placement sandbox in place of the retained process"). The next handoff carries it, so
     `matchesRetainedHandoff` compares equal facts. This also takes an operator's change between `process_package`
-    and `sandbox_package` for a retained instance, which was silently ignored.
+    and `sandbox_package` for a retained instance, which was silently ignored. It differs from the hosted forms: the
+    same switch on a `hosted_dynamic` entry changes its declaration facts, and `reconcile` refuses it
+    (`engine.nim` l.10048-10054; HOST-CONFIG.md, "Persistent Runtime state"). With no profile, an instance switched
+    to `process` runs unconfined at its next start.
   - **What such an instance ran with, before the fix.** The handoff resolves before the settings check
     (`execute`: handoff, then `decideExec`).
     - Under a selected profile (logosd always selects one, `v1` unless `v2` is named), a `sandbox` entry holds `[]`

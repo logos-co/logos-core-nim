@@ -1808,6 +1808,13 @@ identity, and every configured instance is new.
     with the cause in `reason`, and keeps `requested` intent (G695). Only `artifact.local_path` (adopted
     on match) and `signer` when `manifest_commitment` is equal (retaining the original accepted signer)
     may differ.
+  - A package-backed instance's placement is the configured one (DECISIONS G992). Switching an existing
+    instance id between `process` and `sandbox` (`process_package` and `sandbox_package`) is applied at
+    `start`, before anything runs, with a diagnostic "instance … takes its configured placement … in
+    place of the retained …"; the next handoff carries it. This differs from the hosted forms: the same
+    switch on a `hosted_dynamic` entry is a changed fact and is refused, as above. With no permission
+    profile, an instance switched to `process` runs unconfined at its next start; under a profile its
+    settings decide, and a `sandbox` entry's settings hold no `host-ambient`, so the start is refused.
   - An id that was retired cannot be configured again, and a state assignment a retired instance
     keeps cannot be given to another instance (`LOGOS_ERR_INVALID_PARAMS`).
   - An instance dropped from the configuration stays known, with its state, until it is retired.
