@@ -4094,6 +4094,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   for 4b-4c** (I93, 2026-11-14): under a selected profile the hosted request carries one permission
   scope per saved setting beside this execution scope, as a set (G217 amended), so CAP-0065 and
   CAP-0066 are claimed (`test_hosted_permissions` S-20, S-21).
+- **Amended (Track B; G992):** the placement is the record's, `process` or `sandbox`; `enforceable` accepts `sandbox`
+  when the operating-system probe succeeded.
 
 ### G273 — The Response commit at a hosted endpoint
 - **Kind:** GAP (K38; TF-50), interim · **Specs:** TRANSPORT §6, §8.1 (a Response is committed into the
@@ -5479,6 +5481,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   crosses a thread. `docs/PERMISSIONS.md`.
 - **Status:** decided with the step 4b-4 plan; a free choice, not reported. Built 2026-11-14 (I93,
   part 4b-4a): `permissions.nim`; suite `perm.registry` in `tests/test_permissions.nim`.
+- **Amended (Track B; G991):** a second built-in profile, `permission-profile.v2`, with seven definitions; its minimum
+  is host-ambient for `direct` and `process`, and empty under `sandbox`.
 
 ### G280 — No Loader-enforced permission
 - **Kind:** Choice (K24) · **Specs:** CA l.360-363 (the Module Loader and deployment controls enforce
@@ -5495,6 +5499,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   (CAP-0084). Only Runtime admission is active in Tier 4b.
 - **Status:** decided 2026-11-14 (I93); a choice, not reported. Built in part 4b-4a
   (`PermissionDefinition.enforcement`, `active`); the Runtime's use in part 4b-4b.
+- **Reversed for `sandbox` (owner, 2026-12-09; G990):** option (a) for `sandbox` placement, where the Loader and the
+  Module Host enforce `permission-profile.v2`'s operating-system permissions. (c) stands for `process` and `direct`.
+  `epOperatingSystem` is active under `sandbox` only; `epModuleLoader` and the deployment-control point stay inactive.
 
 ### G281 — When a settings replacement is applied
 - **Kind:** Reading (K25; TF-46 point 2), decided with the step 4b-4 plan · **Specs:** RUNTIME l.2541 (initial
@@ -5551,6 +5558,10 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   what host-ambient stands for.
 - **Status:** decided and built 2026-11-14 (I93, part 4b-4a); not reported. Inspection items in
   `conformance/inspection/CAP.toml`; test `[IMPL-DECISION G283]` in `tests/test_permissions.nim`.
+- **Amended (Track B; G991):** under `permission-profile.v2` and `sandbox` placement the facility classes are covered
+  by six operating-system definitions instead of host-ambient; what they leave open is listed in G996. v1 and the
+  `direct` and `process` placements are unchanged. CAP-0075 to CAP-0082 are re-read for v2
+  (`conformance/inspection/CAP.toml`).
 
 ### G284 — A start the permission settings refuse
 - **Kind:** Gap, interim (S4b4-1; owner batch D 15; extends G168) · **Specs:** RUNTIME l.2538 (omitted
@@ -5614,6 +5625,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   under a broad reading: admission is decided from the saved settings and the execution decision only,
   never from grant inspection, grant ids or an instance address (RUNTIME l.2561).
 - **Status:** decided 2026-11-14 (I93, part 4b-4a); not reported.
+- **Amended (Track B; G993):** the components are Runtime admission and, under `sandbox`, the operating system; still
+  no module provider.
 
 ### G354 — A `call` record that cannot be built or stored after the call's outcome
 - **Kind:** GAP, interim as built (a TF-06 remark, logos-lips `1bf903b9`) · **Specs:** RUNTIME l.1770
@@ -5743,6 +5756,194 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   evaluating module can count the authority's work (I111).
 - **Status:** OPEN (TF-61); interim decided 2026-11-19 (owner, `tier5-plans/owner-decisions.md`, the re-pin's P6 row).
   Built in I111.
+
+**Track B and its fixes (G990–G999).** Rows of the `sandbox` placement and `permission-profile.v2` (Track B, built after Tier 5), from Fable's code review
+of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md` and folded here with the branch
+`track-b-fixes`.
+
+### G990 — The Loader and the host enforce operating-system permissions for `sandbox` placement
+- **Kind:** Choice (K24 reopened), decided by the owner · **Specs:** CA l.360-363 (the Module Loader and deployment
+  controls enforce the constraints they own), l.364, l.415, l.417; LOADER l.224-227 (descriptors carry no permission
+  decisions or limits), l.428, l.625, l.665-666; BCP l.382.
+- **Description:** G280 decided (c), no Loader-enforced permission until a carrier exists. Track B built option (a), a
+  private handoff inside one implementation: the Runtime compiles an instance's installed `permission-profile.v2`
+  settings into an operating-system policy, hands it to the Module Host beside the public descriptor, and the host
+  installs it before `init`. No row recorded the change (Fable's review §2, "contradicts it").
+- **Decision (owner, 2026-12-09):** G280 is reversed to option (a) for `sandbox` placement. For an instance placed
+  `sandbox`, the Loader and the Module Host enforce its `permission-profile.v2` permissions at the operating-system
+  point (`epOperatingSystem`). For `process` and `direct` placements G280's (c) stands: Runtime admission only, no
+  Loader-enforced permission. The owner's words: "Yes to both", answering "G280: should the Loader enforce
+  operating-system permissions for modules placed `sandbox`, reversing G280's 'no Loader-enforced permission'?"
+  (`tier5-plans/owner-decisions.md`, 2026-12-09).
+- **The carrier:** the policy rides on the host object (`hostsup.nim` `setSandbox`), never in a realization descriptor
+  or a record (LOADER l.224-227); the Loader's start refuses a `sandbox` placement whose host carries no policy, and a
+  policy on any other placement (G996).
+- **Status:** decided 2026-12-09; a choice, not reported. Built by Track B (`dbcf8995`) and `track-b-fixes`.
+
+### G991 — `permission-profile.v2`
+- **Kind:** FREE · **Specs:** CA l.387-392, l.394-407 (the seven facility classes; each definition names its
+  enforcement point and failure behaviour, l.404-405), l.366 (no containment claim against in-process code);
+  RUNTIME l.2465 (omitted permissions are denied), l.2468.
+- **Description:** Track B added a second built-in profile; G279 names one profile with one definition, and G283 reads
+  host-ambient as the one name for every facility class.
+- **Decision:** `logos-core-nim.permission-profile.v2` (`permissions.nim` `profileV2`), selected in protected
+  configuration as v1 is. Seven definitions, sorted: `host-ambient` (`epRuntimeAdmission`, as in v1) and six
+  `epOperatingSystem` definitions with `containment = true` and schemas under `src/logos_core/permissions/`:
+  `fs-read`, `fs-write`, `net-outbound`, `net-listen`, `process-spawn`, `resources`. **The two-way rule:** under
+  `sandbox` only the six are active and `host-ambient` is refused; under `direct` and `process` only `host-ambient` is
+  active and the six are refused (`activeInFor`; an allow carrying the wrong kind is an evaluation failure, CAP-0084).
+  **The minimum:** host-ambient for `direct` and `process`, as in v1; empty under `sandbox`, so a sandboxed instance
+  with no settings runs under default deny (`minimumFor`). Facilities the six do not name are denied under `sandbox` by
+  the operating-system policy's default deny, with the exceptions G996 lists.
+- **Status:** decided as built by Track B (`dbcf8995`); `track-b-fixes` adds the canonical rule (G997). Tests:
+  `tests/test_sandbox.nim` suites `sandbox.profile-v2`, `sandbox.fail-closed`; `tests/test_permissions.nim` for v1.
+
+### G992 — A hosted instance's placement in its execution scope
+- **Kind:** FREE · **Specs:** CA l.321, l.324-325, l.349-353; LOADER l.220 (authorization before `realize`), l.255.
+- **Description:** G272 has a hosted instance's execution request name the placement `process`, and `enforceable`
+  accept `local-transport` only with placements that are all `process`.
+- **Decision:** the execution request names the placement the instance's record selects (`authscopes.executionScope`):
+  `process` or `sandbox`. `enforceable` accepts `local-transport` with placements that are each `process`, or
+  `sandbox` when the operating-system probe succeeded (G996); `container` stays an evaluation failure. A direct
+  instance's request is unchanged.
+- **Status:** decided as built by Track B (`authscopes.nim`); `tests/test_sandbox.nim` (`Fix 3: package-backed
+  placement`). `track-b-fixes` adds the authority's side, `tests/test_authority.nim` (a `sandbox`, `process` or
+  unplaced start against a rule's `placements`; scope-denied when the rule covers the action, CA l.788, l.792-793),
+  and `enforceable`'s own case, `tests/test_hosted_permissions.nim` (an allow of a `sandbox` start through
+  `readDecision`: an evaluation failure while the probe says no).
+
+### G993 — No permission is enforced by a module provider, with the operating system as a point
+- **Kind:** Reading · **Specs:** CA l.417-420 (at `6cac8335`).
+- **Description:** G286's reason, "every one's component is Runtime admission", is untrue since v2's six definitions
+  name the operating system.
+- **Decision:** the reading stands with a new reason: every shipped definition's component is Runtime admission
+  (`host-ambient`) or the operating system (`epOperatingSystem`, under `sandbox`), and none is a module provider, so
+  CAP-0294 to CAP-0297 do not apply. CAP-0297's broad reading also holds: admission and the compiled policy come from
+  the installed settings and the execution decision, never from grant inspection, grant ids or an instance address.
+- **Status:** decided 2026-12-09; not reported. `conformance/inspection/CAP.toml`.
+
+### G994 — The sandbox frame before `init`, and the brokered connection
+- **Kind:** FREE · **Specs:** LOADER §5.4, l.323 (the listener is conveyed without weakening isolation), l.333 (the
+  adapter handoff exposes no Runtime credential), l.368-374 (same descriptor and private handoffs); SECURITY l.247,
+  l.252.
+- **Decision:**
+  - **The frame.** On a `sandbox` host the Loader's lane sends `lcn.carrier_sandbox` (`carrier.cddl`) before `init`:
+    the staged artifact, the state directory, the six permissions' compiled values. The host installs the controls on
+    its main thread before any other thread exists and before `dlopen()` (`host/main.nim`), answers
+    `lcn.carrier_sandbox_ack` with an error or none, and `init` must then name the same library and state directory.
+    A failed install fails the start (`realization-failed`, LOADER l.625).
+  - **The brokered connection.** A sandboxed host cannot connect to a provider's endpoint itself (`AF_UNIX` is
+    denied), so it sends `lcn.carrier_connect_route` with the authorized `link` id only; the Runtime checks the link,
+    connects, and passes the connected socket back (`SCM_RIGHTS`; `WSADuplicateSocketW` on Windows). The payloads
+    then flow directly between the two processes: the Runtime stays on the control path.
+  - **The handoff key.** The private handoff's key holds the policy's snapshot digest beside the protected digest
+    (G400), so a changed policy under the same public descriptor is `instance-conflict` (B-C3).
+- **Status:** built by Track B (`dbcf8995`); tests `B-C1`, `B-C2`, `B-C3` in `tests/test_sandbox.nim`. Fable's finding
+  14 (the connect runs on the proxy worker with a 5 s poll) is open, optional fix 12.
+
+### G995 — The store's `sandbox` arms under `runtime-state.v2`; no downgrade
+- **Kind:** FREE · **Specs:** RUNTIME (the Runtime's persistent state, I82).
+- **Decision:** `lcn.rs_implementation` gains two arms, `hosted_dynamic` and `package` with `placement: "sandbox"`,
+  under the unchanged format name `logos-core-nim.runtime-state.v2`. A build before Track B fails to read a store that
+  holds either and leaves the file as it is (`store.cddl` header). **A downgrade past Track B is not supported** while
+  a `sandbox` instance is recorded: remove or re-place those instances first (Fable's finding 13).
+- **Status:** built by Track B; `tests/test_sandbox.nim` (`persistence: placement: sandbox survives Engine shutdown and
+  restore`).
+
+### G996 — What the operating-system sandbox confines and what it leaves open; the one probe and the start check
+- **Kind:** FREE, with a spec candidate (CA l.393; Fable's editorial remark, logos-lips `95558e84`) · **Specs:** CA
+  l.362, l.393, l.415; RUNTIME l.2465; LOADER l.255, l.428, l.665-666; BCP l.360, l.370.
+- **Decision:**
+  - **The Linux floor: Landlock ABI 3, Linux 6.2 (owner, 2026-12-09).** The owner's words: "Kernel 6.2+ only",
+    answering "(a) Kernel 6.2+ only (Fable's pick) … (b) Keep older kernels, with an extra rule we have no machine to
+    test on" (`tier5-plans/owner-decisions.md`, 2026-12-09; Fable's Track B fixes review, finding 1). Below ABI 3
+    truncation is not a right Landlock handles, so `open(path, O_RDONLY | O_TRUNC)` empties a file the module may read
+    and the user may write. One value, `LCN_SANDBOX_LINUX_MIN_ABI` in `host/sandbox_linux.h`: below it the Runtime's
+    probe answers unsupported (`sandbox` not advertised, a `sandbox` start refused, LDR-0067) and the host's
+    `lcn_sandbox_linux_apply` refuses before it applies anything (`lcn_sandbox_linux_abi_check`). Kernels 5.13 to 6.1
+    lose the placement (Debian 12's 6.1, Ubuntu 22.04's GA 5.15); Ubuntu 22.04's HWE kernel (6.8) keeps it. The filter's
+    ABI-2-only `truncate` rule is removed, and `REFER` and `TRUNCATE` are always handled. Test hook (test builds only):
+    `setLandlockAbiForTests`.
+  - **Saying why (Fable's Track B fixes recheck, point 1).** Below the floor the Runtime refuses a `sandbox` start
+    (`NOT_AUTHORISED` with `authority-evaluation-failed` under an authority, `loader-unsupported-strategy` without)
+    before any host could give its own message. So at each start with a Module Host configured and `sandbox` not
+    advertised, the Runtime writes one diagnostic, "the sandbox placement is not offered here: <reason>"
+    (`sandbox.nim` `sandboxUnsupportedReason`): on Linux the floor's text from `landlockAbiCheck` with the probed ABI,
+    or that Landlock or seccomp-bpf is missing; on macOS the outer Seatbelt sandbox; on Windows G998.
+  - **Linux** (Landlock ABI 3 and up, `NO_NEW_PRIVS`, seccomp-bpf, `setrlimit`): Track B's default deny, plus the
+    filter additions of Fable's findings 1, 2, 4 and 6 (`sandbox_linux.c`):
+    - x86_64 x32 numbers refused (`EPERM`);
+    - `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and `pidfd_open` only at the host's own
+      process id; `F_SETOWN` only to 0 or the host, `F_SETOWN_EX`, `FIOSETOWN` and `SIOCSPGRP` refused;
+      `prlimit64` only at 0 or the host. These hold below ABI 6, and from ABI 6 whenever `process-spawn` is not
+      granted; from ABI 6 with `process-spawn`, Landlock's signal scope confines signals to the sandbox's own
+      processes;
+    - by path: `chmod`, `fchmodat`, `fchmodat2`, `chown`, `lchown`, `fchownat`, the `setxattr` and `removexattr`
+      family, `file_setattr` (Linux 6.17, 469 on every architecture, checked against the x86_64 and asm-generic tables
+      of Linux 7.0's headers; Fable's Track B fixes review, finding 4), `utime`,
+      `utimes`, `futimesat`, and `utimensat` with a path refused. The descriptor forms stay, since a descriptor
+      already passed Landlock at `open`;
+    - `ioctl` `TIOCSTI` and `TIOCLINUX` refused.
+  - **macOS** (Seatbelt): Track B's default deny; signals only to the host itself, metadata writes outside the grants
+    denied (tested by the same live case).
+  - **Left open, and documented** (`docs/PERMISSIONS.md`, "What the Linux sandbox does not confine"): metadata reads
+    and `inotify` everywhere; children below ABI 6 hold the host's id in their filter; other processes' scheduling
+    (`setpriority`, `sched_*`); `socketpair` datagrams to path-named sockets (finding 12); "no execute" stops
+    `execve` only, not mapping a written file (finding 11); the shared staged-library directory (finding 10); the
+    thin guard rails (finding 7); the inherited standard output and error. A host may also `setpgid` itself into
+    another process group (seen while building the fixes, not in Fable's list). Added after Fable's review of the
+    fixes (findings 2 and 4 there): the descriptor forms of the metadata calls work on a read-only descriptor, and so
+    do the attribute `ioctl`s `FS_IOC_SETFLAGS` and `FS_IOC_FSSETXATTR` (`<linux/fs.h>`; ownership, not write access;
+    Fable's recheck, point 2); the
+    path forms fail on the module's own files too (`EPERM` on Linux, allowed on macOS); a host cannot signal or
+    `pidfd_open` its own children below ABI 6; with `process-spawn`, an `fs-read` path inside an `fs-write` path or
+    the state directory is executable (the compiler refuses the other direction only); System V IPC (from reading);
+    the terminal's settings and foreground group on an inherited terminal.
+  - **One probe.** The operating system is probed once per process (`sandbox.nim` `probeOnce`); the Loader's
+    advertisement, the Runtime's policy compile and the authority's `enforceable` read that one answer.
+  - **The start check.** The Loader's start fails `realization-failed` when the placement is `sandbox` and the host
+    carries no policy, or when a policy comes for another placement (`loader/hosted.nim`), before anything is staged
+    or spawned (finding 3).
+- **Spec:** whether a profile may leave a listed facility open and say so (CA l.393 against RUNTIME l.2465) is Fable's
+  editorial remark, already in the comments document; no new report.
+- **Status:** built by `track-b-fixes`; live cases `[Fable's findings 1, 2, 4, 6]` and `[Fable's finding 3]` in
+  `tests/test_sandbox.nim`.
+
+### G997 — A granted path must be canonical
+- **Kind:** FREE · **Specs:** CA l.415 (reject what cannot be enforced); LOADER l.665-666.
+- **Description:** a granted `fs-read` or `fs-write` path was resolved at each start, so a symbolic link placed on it
+  later moved the grant (Fable's finding 5).
+- **Decision:** at each start every granted path must equal its own `realpath`. The Runtime refuses one that does not
+  (`compileSandboxPolicy` through `canonicalGrant`; case-insensitive on Windows); the host refuses it again at lockdown
+  (Linux: `realpath` equal, opened `O_PATH | O_NOFOLLOW`, not a link, `/proc/self/fd` read back and equal, a failed
+  read back refused too, with its own message, Fable's Track B fixes review finding 5 and recheck; macOS: `realpath`
+  equal).
+  The message names no path. Operators write canonical paths (`/private/var/...` on macOS). The authority's
+  containment stays a text comparison of the canonical forms.
+- **Status:** built by `track-b-fixes`; unit cases in `sandbox.profile-v2` and the live case `[Fable's finding 5]`
+  (the Runtime's refusal, and the host's with the Runtime's check bypassed by a test hook).
+
+### G998 — Windows does not advertise `sandbox`
+- **Kind:** FREE (Fable's fix 8, approved with the fixes) · **Specs:** LOADER l.255 (advertise only what can be
+  satisfied); CA l.360, l.415.
+- **Decision:** the probe answers "unsupported" on Windows unless the build sets `-d:lcnWindowsSandbox`, so the Loader
+  omits `sandbox` and `realize` fails `unsupported-strategy` (LDR-0067). The AppContainer backend stays in the tree,
+  untested, with Fable's W1-W4 open, and two more found by `red-masters` running logosd's `test_daemon_sandbox` on
+  Windows (Fable's Track B fixes review, addendum): **W5**, the AppContainer spawn gets no `LOCALAPPDATA`
+  (`build_wide_env` in `transport/io/sock_win.c` adds only `SystemRoot` and `PATH`; `CreateProcessW` fails with 203,
+  `ERROR_ENVVAR_NOT_FOUND`); **W6**, with it passed, the Module Host ends before lockdown, cause unknown. `win32_neg`
+  reports every code it does not name as `EIO`, which hid W5. Advertising it again needs W1-W6 fixed, a live Windows
+  suite and its own review.
+- **Status:** built by `track-b-fixes`; unit case `[Fable's findings 3, 8]` in `tests/test_sandbox.nim`; shown on
+  Windows. logosd's DEPLOYMENT.md rows 8a and 8b are `basecamp-fixes`' to correct.
+
+### G999 — The live cases must run on Linux CI
+- **Kind:** FREE (Fable's fix 10) · **Specs:** none; evidence for G996 to G998.
+- **Decision:** `LCN_SANDBOX_LIVE_REQUIRED=1` turns each live case's skip in `tests/test_sandbox.nim` into a failure,
+  and makes `tests/test_loader.nim` require `sandbox` in the advertisement. CI's Linux `nimble` jobs set it and print
+  the kernel and its LSM list; macOS runners and the Nix checks still skip where the probe says no. Test hooks (test
+  builds only): `setSandboxUnsupportedForTests`, `setDropSandboxPolicyForTests`, `setSkipGrantCheckForTests`.
+- **Status:** built by `track-b-fixes`.
 
 ---
 
@@ -8734,6 +8935,14 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   `test_logosd_pm` (both instances from a second build keeping installed state and grants, both log lines, PKG-0514
   adopted and then refused on the same session, the format refusal at the daemon, an operator instance refused).
 - **Status:** built (I145).
+- **Widened (track-b-fixes, 2026-12-09; Fable's Track B fixes review, finding 8; LOADER l.633, RUNTIME l.1794-1796):**
+  a sandbox start check, a host's refusal of a non-canonical path, a lockdown failure or "the Module Host was not
+  created" otherwise showed only `loader-realization-failed`. `failAttempt` also writes `realization-failed`'s reason,
+  as G505 writes the integrity failure's: "the realization of <id> failed: loader-realization-failed: "<reason>" (text
+  from <the Loader's instance>)", through `diagnosticReason`: the Loader's words quoted and attributed, as G505's
+  integrity diagnostic (BCP l.558). The failure's `reason` field and every Runtime Control answer are unchanged.
+  `initialization-failed` stays G796's. Built by `track-b-fixes`; the live case `[Fable's finding 3]` checks the
+  host's log for the Loader's words.
 
 ---
 
@@ -18330,6 +18539,16 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G954 | `builtin_orchestrator`: the library registers its reference orchestrator | IMPL | 6 |
 | G955 | the built-in orchestrator for a host that is not Nim: diagnostics, build-time data, no P7 | IMPL | 6 |
 | G956 | on a phone, a `"disabled"` restart override for storage, delivery and rln | IMPL | 6 |
+| G990 | the Loader and the host enforce operating-system permissions for `sandbox` placement | Choice (owner, 2026-12-09) | 7 |
+| G991 | `permission-profile.v2` | FREE | 7 |
+| G992 | a hosted instance's placement in its execution scope | FREE | 7 |
+| G993 | no permission is enforced by a module provider, with the operating system as a point | Reading | 7 |
+| G994 | the sandbox frame before `init`, and the brokered connection | FREE | 7 |
+| G995 | the store's `sandbox` arms under `runtime-state.v2`; no downgrade | FREE | 7 |
+| G996 | what the operating-system sandbox confines and leaves open; the Linux floor; the one probe and the start check | FREE (owner, 2026-12-09: the floor) | 7 |
+| G997 | a granted path must be canonical | FREE | 7 |
+| G998 | Windows does not advertise `sandbox` | FREE | 7 |
+| G999 | the live cases must run on Linux CI | FREE | 7 |
 
 ---
 
