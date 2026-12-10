@@ -137,6 +137,86 @@ let
           '';
         };
 
+      # [DECISIONS G1060, G1064] Core's view-host confinement entry for Basecamp's QML view host
+      # (src/logos_core/host/view_host_sandbox.{c,h}): a static C archive with the backends'
+      # sandbox_linux.c, the one public header, and a pkg-config file. No Nim and no OpenSSL. Linux
+      # only. It is a deployed output, so `no-test-hooks` scans it: the probe's test-only entry
+      # (`LCN_VIEW_HOST_TESTING`) carries that check's marker.
+      viewHostSandbox =
+        let
+          hostDir = tree.root + "/${tree.src}/logos_core/host";
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "lcn-view-host-sandbox";
+          version = coreVersion;
+          src = lib.fileset.toSource {
+            root = hostDir;
+            fileset = lib.fileset.unions [
+              (hostDir + "/view_host_sandbox.c")
+              (hostDir + "/view_host_sandbox.h")
+              (hostDir + "/sandbox_linux.c")
+              (hostDir + "/sandbox_linux.h")
+            ];
+          };
+          buildPhase = ''
+            runHook preBuild
+            $CC -O2 -fPIC -Wall -c view_host_sandbox.c -o view_host_sandbox.o
+            $CC -O2 -fPIC -Wall -c sandbox_linux.c -o sandbox_linux.o
+            $AR rcs liblcn_view_host_sandbox.a view_host_sandbox.o sandbox_linux.o
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            install -Dm644 liblcn_view_host_sandbox.a $out/lib/liblcn_view_host_sandbox.a
+            install -Dm644 view_host_sandbox.h $out/include/lcn/view_host_sandbox.h
+            mkdir -p $out/lib/pkgconfig
+            cat > $out/lib/pkgconfig/lcn-view-host-sandbox.pc <<EOF
+          prefix=$out
+          libdir=\''${prefix}/lib
+          includedir=\''${prefix}/include
+
+          Name: lcn-view-host-sandbox
+          Description: Logos Core's view-host confinement entry (DECISIONS G1060-G1069)
+          Version: ${coreVersion}
+          Libs: -L\''${libdir} -llcn_view_host_sandbox
+          Cflags: -I\''${includedir}
+          EOF
+            sed -i 's/^ *//' $out/lib/pkgconfig/lcn-view-host-sandbox.pc
+            runHook postInstall
+          '';
+          meta.platforms = lib.platforms.linux;
+        };
+
+      # [DECISIONS G1060] The output as Basecamp uses it: a C++ program found through pkg-config,
+      # linked against the archive, that calls the probe and is refused without an app root. It
+      # confines nothing; the live rows are `test_view_host_sandbox`'s.
+      viewHostSandboxLink =
+        pkgs.runCommandCC "view-host-sandbox-link"
+          {
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ viewHostSandbox ];
+          }
+          ''
+            cat > link.cpp <<'EOF'
+            #include <lcn/view_host_sandbox.h>
+            #include <cstdio>
+            #include <cstring>
+            int main() {
+              static_assert(LCN_VIEW_HOST_SANDBOX_VERSION == 1, "the header's version");
+              lcn_view_host_cfg_t cfg;
+              std::memset(&cfg, 0, sizeof cfg);
+              char err[256];
+              int p = lcn_view_host_probe();
+              int r = lcn_view_host_confine(&cfg, err, sizeof err);
+              std::printf("probe=%d confine=%d err=%s\n", p, r, err);
+              return (p >= 0 && r == -1 && std::strstr(err, "no app root")) ? 0 : 1;
+            }
+          EOF
+            $CXX -Wall -o link link.cpp $(pkg-config --cflags --libs lcn-view-host-sandbox)
+            ./link
+            touch $out
+          '';
+
       # [stepW2-X-plan §3.2] lcn-gen re-exported from the SDK, so `nix run .#lcn-gen` keeps
       # working in core's repository.
       packages = {
@@ -145,6 +225,9 @@ let
         logos-module-host = logosModuleHost;
         logos-remote = logosRemote;
         inherit (sdk.packages.${system}) lcn-common lcn-gen;
+      }
+      // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        view-host-sandbox = viewHostSandbox;
       };
       apps = {
         lcn-pkg = {
@@ -279,7 +362,14 @@ let
             lib.optionalAttrs (baseNameOf file == "test_remote_tls.nim") {
               # The independent TLS peer (DECISIONS G128): test only.
               LCN_TLS_PEER_PYTHON = "${tlsPeerPython}/bin/python3";
-            };
+            }
+            //
+              lib.optionalAttrs
+                (pkgs.stdenv.hostPlatform.isLinux && baseNameOf file == "test_view_host_sandbox.nim")
+                {
+                  # [DECISIONS G1065; G999's rule] The view-host rows are live: a skip is a failure.
+                  LCN_SANDBOX_LIVE_REQUIRED = "1";
+                };
         }
         // t.lintChecks {
           src = tree.nimSources;
@@ -315,7 +405,12 @@ let
           # daemon's run judges the entries that rest on its tree.
           spec-pending = t.specCheck specTree "spec-pending" "spectrace pending --self-test && ${coreSpec "pending"}";
         }
-        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (kitChecks t nimDerivation);
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+          kitChecks t nimDerivation
+          // {
+            view-host-sandbox-link = viewHostSandboxLink;
+          }
+        );
     in
     {
       inherit packages apps checks;

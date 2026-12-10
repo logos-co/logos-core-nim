@@ -104,6 +104,7 @@ ios test_transport_io skip the platform has no unix-stream profile
 android test_transported skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp); the socket layer did run in an app's own process in lcn-node's spike (G925)
 ios test_transported skip the platform has no unix-stream profile
 android,ios test_trustdoc run
+android,ios test_view_host_sandbox skip builds and runs a C probe with the host's C compiler; a view host (Basecamp's, G1064) is a desktop program
 android,ios test_windows_profile skip Windows alone: elsewhere it compiles to no case
 android,ios test_wipe run
 android,ios test_wipe_routes skip starts logos-module-host, which the host's nim builds, for hosted_dynamic instances a direct-static build refuses (G900)
