@@ -6015,7 +6015,15 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
     into the writable directory, both load (Linux 7.0, ABI 8; Linux 6.8, ABI 4). That stays inside the boundary.
   - **The whole `/nix/store`** is accepted for this cut, for view hosts and backends both (Fable's ruling on point 3;
     docs/PERMISSIONS.md). The closure-only grant comes later, for both at once.
-- **Status:** built; the measured list of what the real host opens (plan §2.8) is pending Basecamp's host.
+  - **Measured with the real host** (plan §2.8: Basecamp's `basecamp-qml-host` at f6fe657, subtest D's FileReach
+    view, confined through this entry with no writable directory, under `strace -f`; Linux 7.0, ABI 8, and
+    Linux 6.8, ABI 4). It draws, runs the view, reads its app root and the time zone, and writes nothing outside or
+    inside. The same 82 font files are read confined and unconfined. Refused, beyond the view's writes: fontconfig's
+    cache (`/var/cache/fontconfig`, `~/.cache`: refused unconfined too, the host has no home), poppler's CMaps linked
+    from `/usr/share/fonts/cmap` (not fonts), the icon and cursor themes (`/usr/share/icons`) and the MIME database
+    (`/usr/share/mime`; Qt's built-in one is used). Whether the last two join the system list is open (planning,
+    Fable). Qt makes no `socketpair` (G1062).
+- **Status:** built and measured.
 
 ### G1062 — A view host's descriptors and sockets
 - **Kind:** IMPL · **Specs:** none (G1060).
@@ -6076,10 +6084,11 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   neither inside nor around the app root, a `read_only` path, the host's own directory or the store (W^X); it is read
   + write with no execute and no device or socket nodes. Qt's Wayland buffers come from `memfd_create` (qtbase 6.10.2
   `qwaylandshmbackingstore.cpp`, falling back to a file in `XDG_RUNTIME_DIR` only when that call fails), and the
-  probe shows `memfd_create`, `ftruncate` and a shared mapping work confined. So none is passed in this cut if the
-  measured run of the real host allows. If one is needed, the shell empties it only after the old host is reaped,
+  probe shows `memfd_create`, `ftruncate` and a shared mapping work confined. The real host needs none: confined
+  with none, it draws and runs its view on both hosts, its buffers and its QML heap from `memfd_create` (plan §2.8;
+  G1061). So none is passed in this cut, and the host unsets `XDG_RUNTIME_DIR` before Qt. If one is ever needed, the shell empties it only after the old host is reaped,
   removing links without following them, and a view can fill the disk through it.
-- **Status:** the entry's side built; whether one is needed waits for the measured run.
+- **Status:** built; none needed (measured).
 
 ### G1068 — What a confined view host still reaches
 - **Kind:** IMPL (Fable's F6) · **Specs:** none.
@@ -6096,8 +6105,10 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
 ### G1069 — System paths are core's; `read_only` is Basecamp's
 - **Kind:** IMPL (Fable's F3) · **Specs:** none.
 - **Decision:** the entry holds the list of system paths a view host reads (fonts and the time zone so far:
-  `/etc/fonts`, `/usr/share/fonts`, `/usr/local/share/fonts`, `/var/cache/fontconfig`, `/etc/localtime`,
-  `/usr/share/zoneinfo`). Each is resolved, granted as its target, and skipped when absent. `read_only` carries
+  `/etc/fonts`, `/usr/share/fontconfig`, `/usr/share/fonts`, `/usr/local/share/fonts`, `/var/cache/fontconfig`,
+  `/etc/localtime`, `/usr/share/zoneinfo`). Each is resolved, granted as its target, and skipped when absent. A link
+  inside a granted directory is not followed, so `/usr/share/fontconfig` is listed itself: fontconfig's rules in
+  `/etc/fonts/conf.d` link into its `conf.avail` on Debian, Ubuntu and Fedora (the measured run, G1061). `read_only` carries
   Basecamp's own install paths only, each canonical and present: the vetted QML libraries, and in a portable bundle
   (not a store path) its `lib/`, with Qt's libraries, plugins and QML, which the host finds from `/proc/self/exe`
   (agreed with `basecamp-ui`, 2026-12-10). Never a path from the environment or one a package named: the shell

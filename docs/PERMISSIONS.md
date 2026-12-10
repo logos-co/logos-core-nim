@@ -172,8 +172,8 @@ refuses, and Basecamp opens only stated apps, in its own process (G1064).
 |---|---|
 | the host's own directory (from `/proc/self/exe`); `/nix/store` when the host is a store path; `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, `/etc/ld.so.cache` | read + execute |
 | the app's verified UI resource (the app root); Basecamp's vetted QML libraries | read only |
-| core's system paths: fonts (`/etc/fonts`, `/usr/share/fonts`, `/usr/local/share/fonts`, `/var/cache/fontconfig`) and the time zone (`/etc/localtime`, `/usr/share/zoneinfo`), each resolved and skipped when absent | read only |
-| a private writable directory, only if Basecamp passes one (none is planned) | read + write, no execute |
+| core's system paths: fonts (`/etc/fonts`, `/usr/share/fontconfig`, `/usr/share/fonts`, `/usr/local/share/fonts`, `/var/cache/fontconfig`) and the time zone (`/etc/localtime`, `/usr/share/zoneinfo`), each resolved and skipped when absent | read only |
+| a private writable directory, only if Basecamp passes one (none is: the real host needs none, measured) | read + write, no execute |
 | `/dev/null` | read + write |
 | `/dev/zero`, `/dev/urandom`, `/proc/self/{maps,stat,statm,exe}` | read |
 | its kept descriptors: connected local stream or sequenced-packet sockets (the Wayland connection, the control socket, the view connection, stdout and stderr) | already open |
@@ -193,6 +193,9 @@ datagram socket exists in it to send to a path-named socket outside (G1062).
   under the same filter and grants (G1061).
 - **No GPU and no screen reader.** There is no `/dev/dri`, so views render in software, and no D-Bus,
   so AT-SPI cannot see a confined view's controls.
+- **No icon or cursor theme, no system MIME database.** `/usr/share/icons` and `/usr/share/mime` are not
+  granted (the measured run, G1061): a view's theme icons and cursor shapes fall back, and Qt uses its
+  built-in MIME database.
 
 ## `logos-core-nim.host-ambient`
 

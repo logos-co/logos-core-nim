@@ -54,9 +54,13 @@
 /* [G1069] Core's system paths a view host reads: fonts and the time zone.
    Each is resolved (a link is granted as its target), and skipped when
    absent. The list comes from the measured run of the real host
-   (tier5-plans/view-host-confinement-plan.md §2.8). */
+   (tier5-plans/view-host-confinement-plan.md §2.8). Links inside a granted
+   directory are not followed: fontconfig's rules in /etc/fonts/conf.d link
+   into /usr/share/fontconfig/conf.avail (Debian, Ubuntu, Fedora; measured on
+   Ubuntu 24.04), so that directory is listed itself. */
 static const char *const lcn_vh_system_paths[] = {
     "/etc/fonts",
+    "/usr/share/fontconfig",
     "/usr/share/fonts",
     "/usr/local/share/fonts",
     "/var/cache/fontconfig",
