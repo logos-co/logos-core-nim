@@ -1915,13 +1915,20 @@ proc giveSlot(e: Engine, slot: ptr ReplySlot) =
 proc call*(e: Engine, q: sink Request): Reply =
   ## Sends `q` to the Runtime thread and waits for its one reply.
   let slot = e.takeSlot()
+  let carriedLeg = q.hasLegFd
   q.reply = addr slot.ch
   e.post(Msg(kind: mkRequest, request: q))
   try:
     result = slot.ch.recv()
   except Exception:
-    # The slot stays out of use: its reply may still arrive.
-    return Reply(error: Opt.some(engineError(ecNotReady, "no reply")))
+    # The slot stays out of use: its reply may still arrive. [IMPL-DECISION
+    # G1000] So may the engine have adopted a leg the request carried: the
+    # answer says adopted, and the binding leaves the descriptor alone. A leak
+    # is the safer answer than a second close. No test reaches this: the
+    # receive does not raise in any case the suites can make.
+    return Reply(
+      error: Opt.some(engineError(ecNotReady, "no reply")), legFdAdopted: carriedLeg
+    )
   e.giveSlot(slot)
 
 proc closeSlots*(e: Engine) =

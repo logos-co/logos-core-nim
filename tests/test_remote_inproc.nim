@@ -1714,6 +1714,19 @@ when defined(posix):
         )
         stopAndDestroy(rt)
       check fileExists(markPath)
+      let markAfter = readFile(markPath)
+
+      # 4b) The field left set while the mark exists: refused, the mark kept.
+      #     The field re-establishes a lost mark only, so a later loss cannot
+      #     reuse it for another snapshot of that revision (G1005).
+      let leftSet = startRaw(
+        makeRuntimeConfig(bDir, partyB, snap2, keyB, polB).withReestablish(2'u64)
+      )
+      checkpoint("field left set: " & $leftSet.code & " " & leftSet.msg)
+      check leftSet.code == ecInvalidParams
+      check "trust_reestablish_revision is set but" in leftSet.msg
+      check "re-establishes a lost mark only" in leftSet.msg
+      check readFile(markPath) == markAfter
 
       # 5) The field removed: the mark rules apply again (revision 1 is a rollback).
       let rollback = startRaw(makeRuntimeConfig(bDir, partyB, snap1, keyB, polB))
@@ -1962,8 +1975,11 @@ when defined(posix):
         checkpoint("inbound, A revoked at B: " & $inbound.code & " " & inbound.msg)
         check inbound.code == ecTransport
       # Outbound: A holds B revoked; B, holding A active, would accept. A revoked
-      # record is not enrolled, so `connect_remote` refuses it before any
-      # handshake, with the non-revealing NOT_AUTHORISED (RUNTIME l.2655).
+      # record permits no session (RUNTIME l.2655) and is not enrolled, so
+      # `connect_remote` refuses it before any handshake (`remotesrc`'s
+      # enrollment check), with the NOT_AUTHORISED it gives every Runtime that
+      # is not enrolled (RUNTIME l.1682-1683, `bindings.nim`). The spec names
+      # no code for this case: [IMPL].
       block:
         let rtB = startB("b-active", buildSnapshot([partyA]))
         defer:

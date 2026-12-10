@@ -361,7 +361,10 @@ proc planTrustMark*(
   ## retained state was lost, and the start is refused until the
   ## configuration names the snapshot revision to re-establish it at
   ## (`reestablish`, `remote.in_process.trust_reestablish_revision`), which
-  ## must be the snapshot's own.
+  ## must be the snapshot's own. The field is for a lost mark only: a start
+  ## that carries it while the mark exists is refused, so a field left set
+  ## cannot take a snapshot the mark would order out (G1005) after a later
+  ## loss.
   let msg = LcnRchMessage.decode(snapshotBytes).valueOr:
     return err("remote snapshot does not decode: " & error)
   if msg.kind != LcnRchMessageKind.lcn_Rch_snapshot:
@@ -409,6 +412,12 @@ proc planTrustMark*(
     effectiveRecords = incoming
     needsWrite = true
   else:
+    if reestablish.isSome:
+      return err(
+        "remote trust refused: remote.in_process.trust_reestablish_revision is set but " &
+          RemoteTrustMarkName & " exists; the field re-establishes a lost mark only, " &
+          "remove it from the configuration"
+      )
     let mark = existingOpt.get
     if snap.revision < mark.revision:
       return err(
