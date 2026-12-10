@@ -525,17 +525,18 @@ int main(int argc, char **argv) {
     out("DONE");
     return fails ? 1 : 0;
   }
+  relay_setup(kp[1]);
+  close(kp[1]);
+
   if (strcmp(c, "refuse-stdin") == 0) {
-    /* descriptor 0 stays the driver's */
+    /* 1 and 2 are the relay's socket: descriptor 0, a pipe, is the only
+       thing wrong, so without the check the process would confine. */
     int pp[2];
     if (pipe(pp) != 0 || dup2(pp[0], 0) != 0) return 2;
     refuse_case("refuse-stdin", &cfg, "descriptor 0 must be /dev/null");
     out("DONE");
     return fails ? 1 : 0;
   }
-
-  relay_setup(kp[1]);
-  close(kp[1]);
 
   /* One refusal per process, so a refusal that wrongly confines cannot
      change the next one's answer (the planted controls bite their row). */
