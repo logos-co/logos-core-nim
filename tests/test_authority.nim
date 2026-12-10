@@ -424,6 +424,66 @@ suite "cap.scopes: form, locality and containment":
     check validateScopes(@[meScope("alpha", runtimeId = "rt-9")], Rt, 64, false).error.code ==
       CaCode.Unsupported_scope
 
+  test "[CAP-0060] [G272] [Track B] a sandbox start is allowed by a rule whose placements name sandbox, or that names none, and denied by one naming only process; a placements rule does not cover a start that names no placement":
+    # The Runtime asks for a hosted start with `modes: [local-transport]` and
+    # the one placement it selected (G272); a rule's `placements` must hold it
+    # (CA l.320).
+    proc startRule(
+        placements: seq[LcnApModuleExecutionPlacementsLIChoiceKind]
+    ): LcnApRule =
+      var p = mePattern(
+        subject(modules = @["alpha"]), @[LcnApModuleExecutionActionsLIChoiceKind.Start]
+      )
+      if placements.len > 0:
+        p.arm_lcn_Ap_module_execution.modes = Opt.some(
+          @[
+            LcnApModuleExecutionModesLIChoice(
+              kind: LcnApModuleExecutionModesLIChoiceKind.Local_transport
+            )
+          ]
+        )
+        var ps: seq[LcnApModuleExecutionPlacementsLIChoice]
+        for k in placements:
+          ps.add LcnApModuleExecutionPlacementsLIChoice(kind: k)
+        sortSet(ps)
+        p.arm_lcn_Ap_module_execution.placements = Opt.some(ps)
+      allowRule(subject(modules = @["beta"]), @[p])
+
+    proc startIn(placement: Opt[PlacementKind]): Scope =
+      var s = ModuleExecutionScope(
+        runtime: Rt, module: "alpha", actions: @[MeAction(kind: MeActionKind.Start)]
+      )
+      s.modes = Opt.some(@[ExecMode(kind: ExecModeKind.Local_transport)])
+      if placement.isSome:
+        s.placements = Opt.some(@[Placement(kind: placement.get)])
+      toScope(s)
+
+    type K = LcnApModuleExecutionPlacementsLIChoiceKind
+    let
+      sandboxStart = startIn(Opt.some(PlacementKind.Sandbox))
+      processStart = startIn(Opt.some(PlacementKind.Process))
+      noPlacement = startIn(Opt.none(PlacementKind))
+    for (placements, sandboxAllowed, processAllowed, unplacedAllowed) in [
+      (@[K.Sandbox], true, false, false),
+      (@[K.Process, K.Sandbox], true, true, false),
+      (@[K.Process], false, true, false),
+      (newSeq[K](), true, true, true),
+    ]:
+      checkpoint("rule placements " & $placements)
+      var e = open(policyBytes(@[startRule(placements)]))
+      for (scope, want) in [
+        (sandboxStart, sandboxAllowed),
+        (processStart, processAllowed),
+        (noPlacement, unplacedAllowed),
+      ]:
+        let d = e.evaluate("m-b", @[scope]).decisionOf
+        check d.allowed == want
+        if not want and not d.allowed:
+          # The rule covers the start action, not with this placement: step 5
+          # (CA l.788, l.792-793).
+          check d.denialOf == DenialKind.Scope_denied
+      e.close()
+
   test "[CAP-0096] [CAP-0097] [CAP-0288] one operation, one action, and a publisher backed by the consumer":
     var e = open(policyBytes(@[alphaCalls()]))
     let two = @[callM1(), callScope(root(M1), provider = "p-b")]
