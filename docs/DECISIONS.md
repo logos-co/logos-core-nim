@@ -6098,8 +6098,10 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
 - **Decision:** the entry holds the list of system paths a view host reads (fonts and the time zone so far:
   `/etc/fonts`, `/usr/share/fonts`, `/usr/local/share/fonts`, `/var/cache/fontconfig`, `/etc/localtime`,
   `/usr/share/zoneinfo`). Each is resolved, granted as its target, and skipped when absent. `read_only` carries
-  Basecamp's own paths only (the vetted QML libraries), each canonical and present, and never a path a package named:
-  the shell refuses `--qml` or `--schema` outside the app root before it starts the host.
+  Basecamp's own install paths only, each canonical and present: the vetted QML libraries, and in a portable bundle
+  (not a store path) its `lib/`, with Qt's libraries, plugins and QML, which the host finds from `/proc/self/exe`
+  (agreed with `basecamp-ui`, 2026-12-10). Never a path from the environment or one a package named: the shell
+  refuses `--qml` or `--schema` outside the app root before it starts the host.
 - **Status:** built with the provisional list; the measured run (plan §2.8) settles it.
 
 ---

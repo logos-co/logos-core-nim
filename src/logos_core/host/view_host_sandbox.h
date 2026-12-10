@@ -28,9 +28,13 @@ typedef struct {
      symbolic link on it), and present. Required. */
   const char *app_root;
 
-  /* Basecamp's own read-only paths: the vetted Logos.* QML libraries. Each
-     absolute, canonical and present. Never a path a package named, and never
-     a system path: those are core's (fonts, the time zone), added inside. */
+  /* Basecamp's own install paths, read only: the vetted Logos.* QML
+     libraries, and in a portable bundle its lib/ (Qt's libraries, plugins
+     and QML), found by the host from /proc/self/exe. Each absolute,
+     canonical and present. Never a path from the environment or one a
+     package named, and never a system path: those are core's (fonts, the
+     time zone), added inside. Read is enough to load a library: Landlock
+     checks execute at execve only (DECISIONS G1061). */
   const char *const *read_only;
   int read_only_len;
 
