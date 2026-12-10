@@ -2,7 +2,7 @@
    DECISIONS G1060-G1069). A native program, as Fable's review asks: the
    boundary must hold against native code in the host, not only QML.
 
-   viewhostprobe <case> <work>
+   viewhostprobe <case> <work> [<refusal>]
 
    It reports one line per row on stdout:
      ROW <name> PASS
@@ -451,10 +451,11 @@ static void inside(int kept, int stray, int with_runtime, int core_list, int loc
 }
 
 int main(int argc, char **argv) {
-  if (argc != 3) {
-    fprintf(stderr, "usage: viewhostprobe <case> <work>\n");
+  if (argc != 3 && argc != 4) {
+    fprintf(stderr, "usage: viewhostprobe <case> <work> [<refusal>]\n");
     return 2;
   }
+  const char *n_arg = argc == 4 ? argv[3] : NULL;
   const char *c = argv[1];
   work = argv[2];
   signal(SIGPIPE, SIG_IGN);
@@ -536,94 +537,101 @@ int main(int argc, char **argv) {
   relay_setup(kp[1]);
   close(kp[1]);
 
-  if (strcmp(c, "refusals") == 0) {
-    char err[512];
-    /* A pipe, a datagram pair, a listening socket, an unconnected and an
-       internet socket in keep_fds. */
-    int pp[2];
-    pipe2(pp, O_CLOEXEC);
-    int k1[1] = {pp[0]};
-    cfg.keep_fds = k1;
-    cfg.keep_fds_len = 1;
-    refuse_case("refuse-keep-pipe", &cfg, "is not a socket");
-
-    int dg[2];
-    socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, dg);
-    k1[0] = dg[0];
-    refuse_case("refuse-keep-dgram", &cfg, "is not a stream or sequenced-packet socket");
-
-    int ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    struct sockaddr_un a;
-    memset(&a, 0, sizeof a);
-    a.sun_family = AF_UNIX;
-    snprintf(a.sun_path, sizeof a.sun_path, "%s", w("listen.sock"));
-    unlink(a.sun_path);
-    if (bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 1) != 0) {
-      fail("refuse-keep-listening", "setup: %s", strerror(errno));
-    } else {
-      k1[0] = ls;
-      refuse_case("refuse-keep-listening", &cfg, "is a listening socket");
-    }
-
-    int un = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    k1[0] = un;
-    refuse_case("refuse-keep-unconnected", &cfg, "is not a connected socket");
-
-    int in4 = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    k1[0] = in4;
-    refuse_case("refuse-keep-inet", &cfg, "is not a local (AF_UNIX) socket");
-
-    int k0[1] = {1};
-    cfg.keep_fds = k0;
-    refuse_case("refuse-keep-stdout", &cfg, "keep_fds names 0, 1 or 2");
+  /* One refusal per process, so a refusal that wrongly confines cannot
+     change the next one's answer (the planted controls bite their row). */
+  if (strcmp(c, "refuse") == 0 && n_arg) {
+    const char *n = n_arg;
+    int k1[1];
     cfg.keep_fds = keep;
-
-    /* Paths. */
-    cfg.app_root = w("app/../app");
-    refuse_case("refuse-app-root-dotdot", &cfg, "not canonical");
-    cfg.app_root = w("applink");
-    refuse_case("refuse-app-root-link", &cfg, "not canonical");
-    cfg.app_root = w("app");
-    const char *ro_absent[] = {w("absent")};
-    cfg.read_only = ro_absent;
-    refuse_case("refuse-read-only-absent", &cfg, "cannot be resolved");
-    const char *ro_rel[] = {"qml"};
-    cfg.read_only = ro_rel;
-    refuse_case("refuse-read-only-relative", &cfg, "not absolute");
-    cfg.read_only = ro;
-
-    /* The runtime directory. */
-    mk_dir(w("app/rt"), 0700);
-    cfg.runtime_dir = w("app/rt");
-    refuse_case("refuse-runtime-in-app-root", &cfg, "contain one another");
-    mk_dir(w("run/open"), 0755);
-    cfg.runtime_dir = w("run/open");
-    refuse_case("refuse-runtime-mode", &cfg, "mode is not 0700");
-    cfg.runtime_dir = "/proc";
-    refuse_case("refuse-runtime-not-owned", &cfg, "is not the caller's");
-    mk_dir(w("qml/rt"), 0700);
-    cfg.runtime_dir = w("qml/rt");
-    refuse_case("refuse-runtime-in-read-only", &cfg, "contain one another");
-    cfg.runtime_dir = NULL;
-
-    /* The floor. */
-    if (lcn_sandbox_linux_abi_check(2, err, sizeof err) == 0) {
-      fail("refuse-abi-2", "ABI 2 accepted");
-    } else if (!strstr(err, "3")) {
-      fail("refuse-abi-2", "the reason names no floor: %s", err);
+    cfg.keep_fds_len = 1;
+    if (strcmp(n, "refuse-keep-pipe") == 0) {
+      int pp[2];
+      if (pipe2(pp, O_CLOEXEC) != 0) return 2;
+      k1[0] = pp[0];
+      cfg.keep_fds = k1;
+      refuse_case(n, &cfg, "is not a socket");
+    } else if (strcmp(n, "refuse-keep-dgram") == 0) {
+      int dg[2];
+      if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, dg) != 0) return 2;
+      k1[0] = dg[0];
+      cfg.keep_fds = k1;
+      refuse_case(n, &cfg, "is not a stream or sequenced-packet socket");
+    } else if (strcmp(n, "refuse-keep-listening") == 0) {
+      int ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      struct sockaddr_un a;
+      memset(&a, 0, sizeof a);
+      a.sun_family = AF_UNIX;
+      snprintf(a.sun_path, sizeof a.sun_path, "%s", w("listen.sock"));
+      unlink(a.sun_path);
+      if (bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 1) != 0) {
+        fail(n, "setup: %s", strerror(errno));
+      } else {
+        k1[0] = ls;
+        cfg.keep_fds = k1;
+        refuse_case(n, &cfg, "is a listening socket");
+      }
+    } else if (strcmp(n, "refuse-keep-unconnected") == 0) {
+      k1[0] = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      cfg.keep_fds = k1;
+      refuse_case(n, &cfg, "is not a connected socket");
+    } else if (strcmp(n, "refuse-keep-inet") == 0) {
+      k1[0] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      cfg.keep_fds = k1;
+      refuse_case(n, &cfg, "is not a local (AF_UNIX) socket");
+    } else if (strcmp(n, "refuse-keep-stdout") == 0) {
+      k1[0] = 1;
+      cfg.keep_fds = k1;
+      refuse_case(n, &cfg, "keep_fds names 0, 1 or 2");
+    } else if (strcmp(n, "refuse-app-root-dotdot") == 0) {
+      cfg.app_root = w("app/../app");
+      refuse_case(n, &cfg, "not canonical");
+    } else if (strcmp(n, "refuse-app-root-link") == 0) {
+      cfg.app_root = w("applink");
+      refuse_case(n, &cfg, "not canonical");
+    } else if (strcmp(n, "refuse-read-only-absent") == 0) {
+      const char *ro_absent[] = {w("absent")};
+      cfg.read_only = ro_absent;
+      refuse_case(n, &cfg, "cannot be resolved");
+    } else if (strcmp(n, "refuse-read-only-relative") == 0) {
+      const char *ro_rel[] = {"qml"};
+      cfg.read_only = ro_rel;
+      refuse_case(n, &cfg, "not absolute");
+    } else if (strcmp(n, "refuse-runtime-in-app-root") == 0) {
+      mk_dir(w("app/rt"), 0700);
+      cfg.runtime_dir = w("app/rt");
+      refuse_case(n, &cfg, "contain one another");
+    } else if (strcmp(n, "refuse-runtime-mode") == 0) {
+      mk_dir(w("run/open"), 0755);
+      cfg.runtime_dir = w("run/open");
+      refuse_case(n, &cfg, "mode is not 0700");
+    } else if (strcmp(n, "refuse-runtime-not-owned") == 0) {
+      cfg.runtime_dir = "/proc";
+      refuse_case(n, &cfg, "is not the caller's");
+    } else if (strcmp(n, "refuse-runtime-in-read-only") == 0) {
+      mk_dir(w("qml/rt"), 0700);
+      cfg.runtime_dir = w("qml/rt");
+      refuse_case(n, &cfg, "contain one another");
+    } else if (strcmp(n, "refuse-abi-2") == 0) {
+      char err[512];
+      if (lcn_sandbox_linux_abi_check(2, err, sizeof err) == 0) {
+        fail(n, "ABI 2 accepted");
+      } else if (!strstr(err, "below 3")) {
+        fail(n, "the reason names no floor: %s", err);
+      } else {
+        pass(n);
+      }
+    } else if (strcmp(n, "refuse-second-thread") == 0) {
+      pthread_t t;
+      if (pthread_create(&t, NULL, sleeper, NULL) != 0) {
+        fail(n, "pthread_create: %s", strerror(errno));
+      } else {
+        refuse_case(n, &cfg, "threads");
+      }
     } else {
-      pass("refuse-abi-2");
-    }
-
-    /* A second thread: last, since it stays. */
-    pthread_t t;
-    if (pthread_create(&t, NULL, sleeper, NULL) != 0) {
-      fail("refuse-second-thread", "pthread_create: %s", strerror(errno));
-    } else {
-      refuse_case("refuse-second-thread", &cfg, "threads");
+      fprintf(stderr, "unknown refusal %s\n", n);
+      return 2;
     }
     out("DONE");
-    fflush(NULL);
     _exit(fails ? 1 : 0);
   }
 

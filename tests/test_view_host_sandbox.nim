@@ -164,10 +164,14 @@ when defined(linux):
       skip()
     false
 
-  proc runCase(exe, name: string): ProbeOut =
-    let (output, code) = run([exe, name, work])
+  proc runCase(exe, name: string, refusal = ""): ProbeOut =
+    let (output, code) =
+      if refusal.len > 0:
+        run([exe, name, work, refusal])
+      else:
+        run([exe, name, work])
     result = parse(output, code)
-    checkpoint "case " & name & ":\n" & output
+    checkpoint "case " & name & " " & refusal & ":\n" & output
 
   proc checkRows(p: ProbeOut, names: openArray[string]) =
     check p.done
@@ -212,12 +216,15 @@ when defined(linux):
 
     test "[G1062, G1069] refused before anything changes: descriptors, paths, the runtime directory, the floor, a second thread":
       if liveOrSkip():
-        let p = runCase(probe, "refusals")
-        checkRows(p, RefusalRows)
-        check p.code == 0
-        # Each refusal left the process as it was.
-        check p.rows.getOrDefault("unchanged-after-refusal").len == RefusalRows.len - 1
-          # every refusal but the ABI check, which confines nothing
+        # One process per refusal; each must leave the process as it was
+        # (the ABI check confines nothing, so it has no such row).
+        for name in RefusalRows:
+          let p = runCase(probe, "refuse", name)
+          if name == "refuse-abi-2":
+            checkRows(p, [name])
+          else:
+            checkRows(p, [name, "unchanged-after-refusal"])
+          check p.code == 0
 
     test "[G1062] descriptor 1 a pipe, or descriptor 0 not /dev/null: refused":
       if liveOrSkip():
