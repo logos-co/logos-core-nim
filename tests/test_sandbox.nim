@@ -27,8 +27,9 @@
 ##     symbolic link on it refused by the Runtime and again by the host
 ##     (finding 5);
 ##   - a module's `socketpair` makes `AF_UNIX` stream and sequenced-packet
-##     pairs only, so no datagram pair reaches a path-named socket outside
-##     (G1070; Fable's Track B finding 12).
+##     pairs only, with no grant and with UDP outbound, so no datagram or raw
+##     pair reaches a path-named socket outside, nor a sequenced-packet pair
+##     given its path (G1070; Fable's Track B finding 12 and the addendum).
 ## - `LCN_SANDBOX_LIVE_REQUIRED=1` turns a live case's skip into a failure:
 ##   CI's Linux `nimble` jobs set it (G999), so a probe that wrongly says
 ##   "unsupported" cannot leave the run green (finding 10).
@@ -1614,7 +1615,7 @@ when defined(posix) or defined(windows):
         check getFilePermissions(canary) == {fpUserRead, fpUserWrite}
         check getLastModificationTime(canary) == canaryTime
 
-      test "[G1070] a module's socketpair makes AF_UNIX stream and sequenced-packet pairs only: no datagram pair reaches a path-named socket outside":
+      test "[G1070] a module's socketpair makes AF_UNIX stream and sequenced-packet pairs only, with no grant and with UDP outbound: nothing reaches a path-named socket outside":
         requireLive()
         let caps = sandboxCapabilities()
         # The journal's or syslog's socket stands for any path-named datagram
@@ -1625,48 +1626,65 @@ when defined(posix) or defined(windows):
           discard posix.close(SocketHandle(sink))
           if fileExists(sinkPath):
             removeFile(sinkPath)
-        var cfg = sbConfig(probeSettings = @[])
-        let stateDir = writeCmds(
-          cfg,
-          "sp",
-          "socketpair-stream",
-          "socketpair-seqpacket",
-          "socketpair-dgram",
-          "dgram-send " & sinkPath,
-          "socketpair-inet",
-        )
-        let e = fixtureEngine(cfg)
-        discard
-          e.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
-        discard e.start("probe").tryGet
-        check e.view("probe").tryGet.state == msReady
-        let lines = readLinesSafe(stateDir / "sandbox.out")
-        var buf: array[16, char]
         discard posix.fcntl(sink, F_SETFL, O_NONBLOCK)
-        let got = posix.recv(SocketHandle(sink), addr buf[0], buf.len, 0'i32)
-        let seen =
-          caps.backend & ", Landlock ABI " & $caps.landlockAbi & ": " & lines.join(
-            " | "
-          ) & "; the socket outside received " & $got
-        checkpoint(seen)
-        check lines.len == 5
-        when defined(linux):
-          if lines.len == 5:
-            check lines[0] == "socketpair-stream ok"
-            check lines[1] == "socketpair-seqpacket ok"
-            check lines[2].refusedBy("socketpair-dgram", [int(EPERM)])
-            check lines[3].refusedBy("dgram-send", [int(EPERM)])
-            # Another family is the filter's EPERM, before the kernel's lookup
-            # (which answers EOPNOTSUPP for AF_INET, and loads a module for one
-            # it does not have).
-            check lines[4].refusedBy("socketpair-inet", [int(EPERM)])
+        # [Fable's addendum R4] The socket rule before G1070's has another
+        # shape with a network grant; the rule holds under both.
+        let grants = [
+          ("no grant", newSeq[PermissionSetting]()),
+          ("UDP outbound", @[netSetting(NetOutbound, ["udp"], "any")]),
+        ]
+        for i, (grantName, grant) in grants:
+          let state = "sp" & $i
+          var cfg = sbConfig(probeSettings = grant)
+          let stateDir = writeCmds(
+            cfg,
+            state,
+            "socketpair-stream",
+            "socketpair-seqpacket",
+            "socketpair-dgram",
+            "dgram-send " & sinkPath,
+            "socketpair-inet",
+            # [Fable's addendum R2] Linux makes a datagram socket for
+            # AF_UNIX with SOCK_RAW: the rule allows two types, not "all but
+            # datagram".
+            "socketpair-raw",
+            # [R3] A sequenced-packet pair given an address sends to its peer.
+            "seqpacket-send " & sinkPath,
+            # [R1] A datagram pair's end connected to the path, then sent to it.
+            "dgram-reconnect " & sinkPath,
+          )
+          let e = fixtureEngine(cfg)
+          discard e.create(sbProbeRecord(placement = "sandbox", state = state), "probe").tryGet
+          discard e.start("probe").tryGet
+          check e.view("probe").tryGet.state == msReady
+          let lines = readLinesSafe(stateDir / "sandbox.out")
+          var buf: array[16, char]
+          let got = posix.recv(SocketHandle(sink), addr buf[0], buf.len, 0'i32)
+          let seen =
+            caps.backend & ", Landlock ABI " & $caps.landlockAbi & ", " & grantName &
+            ": " & lines.join(" | ") & "; the socket outside received " & $got
+          checkpoint(seen)
+          check lines.len == 8
+          when defined(linux):
+            if lines.len == 8:
+              check lines[0] == "socketpair-stream ok"
+              check lines[1] == "socketpair-seqpacket ok"
+              check lines[2].refusedBy("socketpair-dgram", [int(EPERM)])
+              check lines[3].refusedBy("dgram-send", [int(EPERM)])
+              # Another family is the filter's EPERM, before the kernel's lookup
+              # (which answers EOPNOTSUPP for AF_INET, and loads a module for
+              # one it does not have).
+              check lines[4].refusedBy("socketpair-inet", [int(EPERM)])
+              check lines[5].refusedBy("socketpair-raw", [int(EPERM)])
+              # The send may succeed: it goes to the peer, not the path.
+              check lines[6].startsWith("seqpacket-send pair ok; sendto ")
+              check lines[7] == "dgram-reconnect pair err errno=" & $EPERM
+          else:
+            # No rule of core's: what Darwin and the profile answer is
+            # recorded (G1070), and nothing may arrive.
+            echo "  G1070 on ", seen
           check got < 0
-        else:
-          # No rule of core's: Darwin refuses an address on a connected
-          # datagram socket (EISCONN). Recorded, and nothing may arrive.
-          echo "  G1070 on ", seen
-          check got < 0
-        e.finish()
+          e.finish()
 
       test "[Fable's finding 3] a sandbox start whose Module Host carries no policy fails before the module runs":
         requireLive()

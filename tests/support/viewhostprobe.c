@@ -161,6 +161,19 @@ static void relay_setup(int hold_fd) {
         off += m;
       }
     }
+    /* [G1070; Fable's addendum R3] Unconfined, the relay looks at the socket
+       outside once the probe is done: nothing sent inside may be there. */
+    if (receiver >= 0) {
+      char got[16];
+      ssize_t g = recv(receiver, got, sizeof got, MSG_DONTWAIT);
+      char line[128];
+      int k = g < 0 ? snprintf(line, sizeof line, "ROW outside-socket-received-nothing PASS\n")
+                    : snprintf(line, sizeof line,
+                               "ROW outside-socket-received-nothing FAIL %ld bytes arrived\n",
+                               (long)g);
+      ssize_t wr = write(1, line, (size_t)k);
+      (void)wr;
+    }
     _exit(0);
   }
   close(sv[1]);
@@ -387,6 +400,33 @@ static void inside(int kept, int stray, int with_runtime, int core_list, int loc
       close(dp[1]);
     }
     expect_errno("socketpair-inet", r, e, EPERM);
+    /* [Fable's addendum R2] Linux makes a datagram socket for SOCK_RAW: the
+       rule allows two types, not "all but datagram". */
+    r = socketpair(AF_UNIX, SOCK_RAW | SOCK_CLOEXEC, 0, dp);
+    e = errno;
+    if (r == 0) {
+      close(dp[0]);
+      close(dp[1]);
+    }
+    expect_errno("socketpair-raw", r, e, EPERM);
+    /* [R3] A sequenced-packet pair given the outside socket's path sends to
+       its peer: the relay checks that nothing arrived outside
+       (outside-socket-received-nothing). */
+    r = socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, dp);
+    e = errno;
+    expect_ok("seqpacket-pair-for-sendto", r, e);
+    if (r == 0) {
+      struct sockaddr_un a;
+      memset(&a, 0, sizeof a);
+      a.sun_family = AF_UNIX;
+      snprintf(a.sun_path, sizeof a.sun_path, "%s", w("home/dgram.sock"));
+      long s2 = sendto(dp[0], "x", 1, MSG_DONTWAIT, (struct sockaddr *)&a, sizeof a);
+      char pb[4];
+      long g2 = recv(dp[1], pb, sizeof pb, MSG_DONTWAIT);
+      out("REC seqpacket-sendto-outside %s, peer got %ld", s2 >= 0 ? "sent" : "refused", g2);
+      close(dp[0]);
+      close(dp[1]);
+    }
   }
 
   /* Qt's Wayland buffers (plan §2.7): memfd_create, resize, map. */

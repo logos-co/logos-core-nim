@@ -96,10 +96,14 @@ int lcn_probe_unix_connect(const char *path, int *out_errno) {
 
 /* socketpair() of kind 0 AF_UNIX stream, 1 AF_UNIX sequenced-packet, 2
    AF_UNIX datagram, 3 AF_INET stream (the kernel answers EOPNOTSUPP, a filter
-   EPERM): 0 when made (and closed again). */
+   EPERM), 4 AF_UNIX raw (Linux makes a datagram socket for it): 0 when made
+   (and closed again). */
 int lcn_probe_socketpair(int kind, int *out_errno) {
   int family = kind == 3 ? AF_INET : AF_UNIX;
-  int type = kind == 1 ? SOCK_SEQPACKET : kind == 2 ? SOCK_DGRAM : SOCK_STREAM;
+  int type = kind == 1   ? SOCK_SEQPACKET
+             : kind == 2 ? SOCK_DGRAM
+             : kind == 4 ? SOCK_RAW
+                         : SOCK_STREAM;
   int sv[2];
   if (socketpair(family, type, 0, sv) != 0) {
     if (out_errno) *out_errno = errno;
@@ -113,6 +117,56 @@ int lcn_probe_socketpair(int kind, int *out_errno) {
 
 /* A datagram pair, then sendto() the path-named datagram socket `path` from
    one end: 0 when the message was sent. */
+static void lcn_probe_step(char *out, int cap, const char *step, long r, int e) {
+  size_t n = strlen(out);
+  if ((int)n >= cap - 1) return;
+  if (r < 0) {
+    snprintf(out + n, (size_t)cap - n, "%s%s err errno=%d", n ? "; " : "", step, e);
+  } else {
+    snprintf(out + n, (size_t)cap - n, "%s%s ok", n ? "; " : "", step);
+  }
+}
+
+/* [G1070; Fable's addendum R1, R3] An AF_UNIX pair of kind 1 sequenced-packet
+   or 2 datagram, then a sendto `path` from one end. For a sequenced-packet
+   pair, what its peer then holds ("peer got N"). With `reconnect`, that end is
+   then connected to `path`, and sends to `path` once more: a BSD datagram
+   socket drops its peer on connect, so after it only the sandbox stands
+   between the send and the path. Each step's answer goes to `out`
+   ("pair ok; sendto err errno=56; connect ..."). */
+int lcn_probe_pair_send(int kind, const char *path, int reconnect, char *out, int cap) {
+  out[0] = '\0';
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  if (strlen(path) >= sizeof(addr.sun_path)) {
+    snprintf(out, (size_t)cap, "path too long");
+    return 0;
+  }
+  strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+  int sv[2];
+  int r = socketpair(AF_UNIX, kind == 1 ? SOCK_SEQPACKET : SOCK_DGRAM, 0, sv);
+  lcn_probe_step(out, cap, "pair", r, errno);
+  if (r != 0) return 0;
+  ssize_t s = sendto(sv[0], "lcn", 3, MSG_DONTWAIT, (struct sockaddr *)&addr, sizeof(addr));
+  lcn_probe_step(out, cap, "sendto", (long)s, errno);
+  if (kind == 1) {
+    char buf[16];
+    ssize_t g = recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT);
+    size_t n = strlen(out);
+    snprintf(out + n, (size_t)cap - n, "; peer got %ld", (long)g);
+  }
+  if (reconnect) {
+    int c = connect(sv[0], (struct sockaddr *)&addr, sizeof(addr));
+    lcn_probe_step(out, cap, "connect", c, errno);
+    s = sendto(sv[0], "lcn", 3, MSG_DONTWAIT, (struct sockaddr *)&addr, sizeof(addr));
+    lcn_probe_step(out, cap, "sendto", (long)s, errno);
+  }
+  close(sv[0]);
+  close(sv[1]);
+  return 0;
+}
+
 int lcn_probe_dgram_send(const char *path, int *out_errno) {
   int sv[2];
   if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) {

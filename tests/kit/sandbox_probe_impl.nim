@@ -31,6 +31,10 @@ when defined(posix):
     path: cstring, outErrno: ptr cint
   ): cint {.importc: "lcn_probe_dgram_send", cdecl.}
 
+  proc cPairSend(
+    kind: cint, path: cstring, reconnect: cint, outp: cstring, cap: cint
+  ): cint {.importc: "lcn_probe_pair_send", cdecl.}
+
   proc cInetSocket(
     isUdp: cint, outErrno: ptr cint
   ): cint {.importc: "lcn_probe_inet_socket", cdecl.}
@@ -193,13 +197,14 @@ proc probeInit(
           else:
             lines.add("unix-connect err errno=" & $errn)
         of "socketpair-stream", "socketpair-seqpacket", "socketpair-dgram",
-            "socketpair-inet":
+            "socketpair-inet", "socketpair-raw":
           let kind =
             case cmd
             of "socketpair-stream": 0
             of "socketpair-seqpacket": 1
             of "socketpair-dgram": 2
-            else: 3
+            of "socketpair-inet": 3
+            else: 4
           lines.add(outcome(cmd, cSocketpair(cint(kind), addr errn), errn))
         of "dgram-send":
           let path =
@@ -208,6 +213,23 @@ proc probeInit(
             else:
               ""
           lines.add(outcome(cmd, cDgramSend(cstring(path), addr errn), errn))
+        of "seqpacket-send", "dgram-reconnect":
+          # [G1070; Fable's addendum R1, R3] each step's answer, recorded.
+          let path =
+            if parts.len > 1:
+              parts[1]
+            else:
+              ""
+          var buf = newString(256)
+          discard cPairSend(
+            cint(if cmd == "seqpacket-send": 1 else: 2),
+            cstring(path),
+            cint(if cmd == "dgram-reconnect": 1 else: 0),
+            cstring(buf),
+            cint(buf.len),
+          )
+          buf.setLen(len(cstring(buf)))
+          lines.add(cmd & " " & buf)
         of "inet-tcp":
           if cInetSocket(0, addr errn) == 0:
             lines.add("inet-tcp ok")

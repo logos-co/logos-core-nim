@@ -5964,12 +5964,22 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
     chronos' `ThreadSignalPtr` (`threadsync.nim`) makes a datagram pair where `eventfd` is missing, which is not Linux;
     its dispatcher's wake-up pair is a stream pair, also off Linux. `async-io`'s `Async<UnixDatagram>::pair` is API
     that nothing in the blockchain module calls. No Linux path of a wrapped library is known to need one.
-  - **macOS:** no rule is needed. Measured by the live case (Seatbelt, macOS 27.2): the datagram pair is made, and its
-    `sendto` to a path-named socket outside fails `EISCONN` (Darwin refuses an address on a connected datagram
-    socket); nothing arrives. A sequenced-packet pair is not supported there (`EPROTONOSUPPORT`).
-- **Status:** built on `view-host-confine` (Track B follow-up, Fable's view-host review); live case `[G1070]` in
-  `tests/test_sandbox.nim` (stream and sequenced-packet pairs made, a datagram pair and an `AF_INET` pair refused,
-  nothing reaches a datagram socket outside), and the view host's rows in `tests/test_view_host_sandbox.nim`.
+  - **macOS:** no rule of core's; the profile holds the route. Seatbelt's profile is deny-default and names no local
+    socket (its network rules allow `remote tcp` and `remote udp` only), so it refuses a send to a path-named local
+    socket. Measured by the live case (macOS 27.2), with no grant and with UDP outbound granted, the same: the datagram
+    pair is made; its first `sendto` the path answers `EISCONN` (the kernel refusing an address on a connected socket,
+    not the sandbox); `connect` of that end to the path answers `EPERM`, and the `sendto` after it `EPERM` too (the
+    `connect` dropped the old peer, else it would be `EISCONN` again): the profile's answer. Nothing arrives.
+    Sequenced-packet and raw pairs are not supported there (`EPROTONOSUPPORT`); an `AF_INET` pair is `EOPNOTSUPP`
+    (Fable's addendum R1).
+- **Status:** built on `view-host-confine` (Track B follow-up, Fable's view-host review and its addendum); live case
+  `[G1070]` in `tests/test_sandbox.nim`, run with no grant and with UDP outbound granted (R4): stream and
+  sequenced-packet pairs made; a datagram, an `AF_INET` and a raw pair refused (R2: `AF_UNIX` with `SOCK_RAW` is a
+  datagram socket on Linux, so the rule is an allow-list of two types); a sequenced-packet pair given the outside
+  path sends to its peer (R3); a datagram pair's end connected to it and sent again (R1, macOS); nothing reaches the
+  datagram socket outside. The view host's rows in `tests/test_view_host_sandbox.nim` add the raw pair and the
+  sequenced-packet send, the relay checking the outside socket. The filter's build fails where `__NR_socketpair` is
+  undefined (R4).
 
 ### G997 — A granted path must be canonical
 - **Kind:** FREE · **Specs:** CA l.415 (reject what cannot be enforced); LOADER l.665-666.

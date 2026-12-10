@@ -514,6 +514,8 @@ static int install_seccomp(const lcn_sandbox_linux_cfg_t *cfg, int abi,
       BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SOCK_SEQPACKET, 1, 0));
   bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_eperm));
   bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+#else
+#error "no __NR_socketpair: the G1070 rule would be dropped (Fable's addendum R4)"
 #endif
 
   /* Block bind/listen when net-listen is absent. */
