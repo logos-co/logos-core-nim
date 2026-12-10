@@ -73,7 +73,7 @@
 #define __NR_removexattrat 466
 #endif
 #ifndef __NR_file_setattr
-#define __NR_file_setattr 469 /* Linux 6.17 */
+#define __NR_file_setattr 469 /* Linux 6.17; x86_64 and asm-generic tables agree */
 #endif
 
 /* x86_64's x32 ABI: the same AUDIT_ARCH_X86_64, with bit 30 of the call
@@ -251,8 +251,17 @@ static int add_ll_path(int ruleset_fd, const char *path, uint64_t access,
     ssize_t n = readlink(fdpath, actual, sizeof actual - 1);
     if (n >= 0) actual[n] = '\0';
     /* [G997; Fable's Track B fixes review, finding 5] What cannot be read
-       back cannot be shown to be the granted path: refused too. */
-    if (S_ISLNK(st.st_mode) || n < 0 || strcmp(actual, path) != 0) {
+       back cannot be shown to be the granted path: refused too, saying so
+       (Fable's recheck: no link need be on it). */
+    if (n < 0) {
+      int e = errno;
+      close(fd);
+      set_err_errno(errbuf, errcap,
+                    "a granted path cannot be shown canonical: its /proc/self/fd entry cannot be read",
+                    e);
+      return -1;
+    }
+    if (S_ISLNK(st.st_mode) || strcmp(actual, path) != 0) {
       close(fd);
       return grant_not_canonical(errbuf, errcap);
     }

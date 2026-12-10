@@ -33,7 +33,10 @@ when defined(posix) or defined(windows):
     LogosNSRuntimeModuleProviderId, LogosNSRuntimeModuleStateAssignmentId,
     LogosNSRuntimeRouteId, LogosNSRuntimeRuntimeInstanceId
   import ../src/logos_core/loader/contract
-  from ../src/logos_core/runtime/authscopes import checkDecision, evaluateRequest
+  from ../src/logos_core/runtime/authscopes import
+    checkDecision, evaluateRequest, readDecision
+  from ../src/logos_core/runtime/authz import EvalVerdict
+  from ../src/logos_core/sandbox import setSandboxUnsupportedForTests, sandboxSupported
   import logos_sdk_common/pins
   import
     ./support/[fakeca, permfixture],
@@ -395,6 +398,49 @@ when defined(posix) or defined(windows):
             "an allowed scope is not covered by a requested scope",
             "an allowed scope has no enforcement point here",
           ]
+
+    test "[IMPL-DECISION G272] [CAP-0118] [Track B] an allow of a `sandbox` start has an enforcement point only while the OS sandbox probe says yes: with it unsupported, `readDecision` makes the allow an evaluation failure":
+      # Fable's Track B fixes recheck: `enforceable()` had no unit case. Below
+      # the floor (G996) this is what refuses a `sandbox` start under an
+      # authority (logosd on winvm: `authority-evaluation-failed`).
+      let q = AuthzRequest(
+        action: aaExecute,
+        operation: "execute",
+        consumer: "orch",
+        target: "p",
+        instance: "p",
+        module: "probe_module",
+        hosted: true,
+        placement: "sandbox",
+      )
+      let req = evaluateRequest(q, RuntimeId).tryGet
+      let d = Decision(
+        consumer: req.consumer,
+        decision_id: "d-1",
+        issued_at: 1,
+        valid_until: Opt.some(LogosNSCapabilityAuthorityTimestamp(2)),
+        policy_revision: 1,
+        requested_scopes: req.scopes,
+        allowed_scopes: Opt.some(req.scopes),
+        result: LogosNSCapabilityAuthorityDecisionResult(
+          kind: LogosNSCapabilityAuthorityDecisionResultKind.Allow
+        ),
+      )
+      let bytes =
+        LogosNSCapabilityAuthorityEvaluateResponse(
+          kind: LogosNSCapabilityAuthorityEvaluateResponseKind.Map_decision,
+          arm_Map_decision:
+            LogosNSCapabilityAuthorityEvaluateResponseARMapDecisionMap(decision: d),
+        ).encode.tryGet
+      if sandboxSupported():
+        # Not inside an outer sandbox (Nix's macOS build sandbox is one).
+        check readDecision(req, bytes, RuntimeId, testProfile()).verdict == evAllow
+      setSandboxUnsupportedForTests(true)
+      defer:
+        setSandboxUnsupportedForTests(false)
+      let r = readDecision(req, bytes, RuntimeId, testProfile())
+      check r.verdict == evFailed
+      check "an allowed scope has no enforcement point here" in r.reason
 
   # S-22: the snapshot through the carrier ---------------------------------------------
 

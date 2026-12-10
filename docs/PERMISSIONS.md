@@ -113,9 +113,12 @@ Listed so that no document claims more (Fable's review, findings 2, 4, 6, 7, 10 
   and `inotify` work on any path, so a module learns which files exist, their sizes, owners, modes and
   times, and when they change.
 - **Metadata through a descriptor.** `fchmod`, `fchown`, `fsetxattr`, `fremovexattr` and `futimens`
-  need a descriptor, not write access, and a read-only one will do. Under `fs-read` a module can change
-  the mode, times and attributes of the user's files in the grant; Landlock still refuses to open them
-  for writing. With no permission at all it can do the same to the other modules'
+  need a descriptor, not write access, and a read-only one will do. So do the attribute `ioctl`s
+  `FS_IOC_SETFLAGS` and `FS_IOC_FSSETXATTR` (`<linux/fs.h>`), which need ownership of the file: the
+  descriptor form of what `file_setattr` does by path (Fable's recheck, point 2). Under `fs-read` a
+  module can change the mode, times, attributes and inode flags (no access time, no dump; not
+  immutable or append-only, which need a privilege) of the user's files in the grant; Landlock still
+  refuses to open them for writing. With no permission at all it can do the same to the other modules'
   staged libraries, to the host program through `/proc/self/exe` when the user owns it (not in a Nix
   store), and to the file behind the inherited output.
 - **Metadata by path, the module's own files included.** The path forms are refused everywhere, the
