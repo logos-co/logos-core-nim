@@ -900,6 +900,16 @@ when defined(posix) or defined(windows):
           check not sandboxSupported()
           var cfg = sbConfig(probeSettings = @[])
           let e = fixtureEngine(cfg)
+          # [Fable's Track B fixes recheck, point 1] The host's log names the
+          # floor once, at the start, before any `sandbox` start is refused.
+          let said =
+            e.diagnostics.filterIt("the sandbox placement is not offered here: " in it)
+          checkpoint("diagnostics: " & $said)
+          check said.len == 1
+          check said.anyIt(
+            ("Landlock ABI " & $abi & " is below 3, the sandbox's floor (Linux 6.2)") in
+              it
+          )
           discard e.create(sbProbeRecord(placement = "sandbox"), "probe").tryGet
           discard e.start("probe")
           let v = e.view("probe").tryGet
@@ -910,6 +920,12 @@ when defined(posix) or defined(windows):
         setLandlockAbiForTests(3)
         check sandboxCapabilities().supported
         check sandboxCapabilities().backend == "linux-landlock-seccomp"
+        check sandboxUnsupportedReason() == ""
+        block:
+          var cfg = sbConfig(probeSettings = @[])
+          let e = fixtureEngine(cfg)
+          check not e.diagnostics.anyIt("the sandbox placement is not offered" in it)
+          e.finish()
         setLandlockAbiForTests(0)
 
       test "[G996] the host's check refuses a Landlock ABI below 3, naming the floor":
@@ -932,6 +948,11 @@ when defined(posix) or defined(windows):
 
       var cfg = sbConfig(probeSettings = @[])
       let e = fixtureEngine(cfg)
+      # [Fable's Track B fixes recheck, point 1] Said once, with the reason.
+      check e.diagnostics.countIt(
+        "the sandbox placement is not offered here: a test hook makes the OS sandbox probe answer unsupported" in
+          it
+      ) == 1
       discard e.create(sbProbeRecord(placement = "sandbox"), "probe").tryGet
       discard e.start("probe")
       let v = e.view("probe").tryGet

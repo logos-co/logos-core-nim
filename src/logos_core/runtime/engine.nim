@@ -16009,6 +16009,14 @@ proc runtimeLoop(s: ptr Shared) =
   st.side = s.side
   if cfg.authority.isSome:
     st.caRoot = toDigest(caRoots().contract)
+  if s.hosts != nil and not sandboxSupported():
+    # [G996; Fable's Track B fixes recheck, point 1] Why the Loader will not
+    # advertise `sandbox`, once per start: a `sandbox` start is then refused
+    # (NOT_AUTHORISED under an authority, `loader-unsupported-strategy`
+    # without) before any Module Host could say why.
+    st.diagnose(
+      "the sandbox placement is not offered here: " & sandboxUnsupportedReason()
+    )
   st.ldr.configure = first.request.reply
   st.establishLoader()
   st.checkLoader()

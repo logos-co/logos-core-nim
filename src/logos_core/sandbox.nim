@@ -298,6 +298,37 @@ proc sandboxCapabilities*(): SandboxCapabilities =
 proc sandboxSupported*(): bool =
   sandboxCapabilities().supported
 
+proc sandboxUnsupportedReason*(): string =
+  ## [G996; Fable's Track B fixes recheck, point 1] Why `sandbox` is not
+  ## advertised here, for the host's log; empty when it is. Below the floor
+  ## the Runtime refuses a `sandbox` start before any host is made, so the
+  ## host's own message, which names the floor, is never reached.
+  let caps = sandboxCapabilities()
+  if caps.supported:
+    return ""
+  when defined(lcnTestHooks):
+    if caps.backend == "forced-unsupported":
+      return "a test hook makes the OS sandbox probe answer unsupported"
+  when DirectStaticOnly:
+    result = "this build hosts no module (direct_static only)"
+  elif defined(linux) and not defined(android):
+    # The probe answers 0 for either.
+    result = "Landlock or seccomp-bpf is not available on this kernel or architecture"
+    if caps.landlockAbi >= 1:
+      let r = landlockAbiCheck(caps.landlockAbi)
+      if r.isErr:
+        result = r.error
+  elif defined(macosx) and not defined(ios):
+    result =
+      "this process already runs inside a Seatbelt sandbox, which cannot be nested"
+  elif defined(windows):
+    when defined(lcnWindowsSandbox):
+      result = "the AppContainer backend's probe failed"
+    else:
+      result = "Windows does not advertise it until a live Windows suite passes (G998)"
+  else:
+    result = "this platform has no OS sandbox backend"
+
 proc realpathCanonical*(path: string): Result[string, string] =
   ## [B-C5] Resolves symlinks (such as macOS `/var -> /private/var`,
   ## `/tmp -> /private/tmp`) to the canonical path. Fails closed if the path
