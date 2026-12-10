@@ -9771,6 +9771,10 @@ their history.
     through `prepareDaemon` to the remote supervision with its first use (5-7a-2).
 - **Status:** decided 2026-11-21 with the 5-7a plan; built 2026-11-22 (I117, part 5-7a-1,
   `18a1c0a`). `test_remote_trust`.
+- **Amended (Track A; G1002, G1003, G1005):** in the in-process form (mobile) the library keeps its own mark,
+  `<store_dir>/remote-trust-mark.cbor`, with the same rules per key. A missing mark is a first start only in a new
+  store, else the start is refused until `remote.in_process.trust_reestablish_revision` names the snapshot's revision
+  (G1002, the owner's (a)); at one snapshot revision the records merge key by key (G1005).
 
 ### G409 — The Runtime's TLS credential
 - **Kind:** FREE, under owner decision B2 · **Specs:** TRANSPORT §8.4.1 l.1222-1223, l.1244-1247;
@@ -9838,6 +9842,8 @@ their history.
 - **Status:** decided 2026-11-21 with the 5-7a plan; built 2026-11-22 (I117, part 5-7a-1).
   `test_remote_trust` (TRN-0369, PKG-0435), `test_remote_signing`, `test_logosd` and the flake check
   `logosd-no-ssl` (the link).
+- **Amended (Track A; G1003):** the mobile library links BoringSSL in-process, `transport/tls/hidden.c` keeping its
+  six exports and no cross-library dynamic symbol; the desktop library carries no TLS symbols.
 
 ### G410 — Who signs with the TLS key
 - **Kind:** FREE, under owner decision B1 · **Specs:** TRANSPORT §8.4.1 l.1249 (proof of possession);
@@ -9886,6 +9892,9 @@ their history.
 - **Status:** decided 2026-11-21 with the 5-7a plan; built 2026-11-22 (I117, part 5-7a-1), the spawn
   in 5-7a-2. `test_remote_signing`, `test_remote_tls` (handshakes signed through logosd's service, the
   relayed holder and the test copy).
+- **Amended for mobile only (Track A; G1003; owner, 2026-12-09):** in the in-process form one process holds the P-256
+  key and signs, beside the TLS parser and every `direct_static` module, with the cost documented (REMOTE.md, MOBILE.md
+  §5). Desktop keeps this row: the TLS processes hold no key.
 
 ### G411 — The remote program, its control channel and its end with logosd
 - **Kind:** FREE, under owner decisions B1 and B3 · **Specs:** TRANSPORT l.1262 (lines at 6cac8335).
@@ -9922,6 +9931,9 @@ their history.
   start while one lives (macOS, where no parent-death signal exists). logosd spawns `logos_keyholder`
   in the key-holder mode. The channel gains `listen`, `listening`, `stop`, `hello_judge`, `hello_admit`, `hello_refuse`, `rc_in`, `rc_out`, `close_conn` and `conn_closed`. Tests:
   `test_remote_lifecycle` (new), `test_remote_rc` (new).
+- **Amended (Track A; G1003):** the in-process form has no program and no control channel across processes: one
+  event-loop thread runs the listener and target cores, a signing thread answers CertificateVerify, and both end with
+  `logos_runtime_destroy` (G1001).
 
 ### G412 — Remote listener and export records (G298 re-decided)
 - **Kind:** FREE, under owner decision B8 and planning's ruling on Q4 · **Specs:** RUNTIME l.2704-2705,
@@ -9960,6 +9972,8 @@ their history.
   `daemon/remoteexposure.nim`). `test_runtime_authority` (the records without remote transport),
   `test_daemon_config`, `test_remote_rc` (the records over remote Runtime Control, Q4 across a
   SIGKILL, a restart, a changed entry, `reset` and a failing write; the methods' errors).
+- **Amended (Track A; G1003):** in the in-process form the library host persists disables itself in
+  `<store_dir>/remote-exposure.cbor`, re-applied at start.
 
 ### G413 — Inbound remote Runtime Control
 - **Kind:** FREE · **Specs:** RUNTIME l.1685-1701 (the forwarded consumer and the Hello token),
@@ -10289,6 +10303,184 @@ their history.
   - A companion whose bytes changed after its digest was taken fails there, with the Loader's
     integrity message.
   - The test runs on each platform's archive, the macOS one after signing.
+
+**Track A and its fixes (G1000–G1009).** Rows of the in-process form of `logos.remote.tls-tcp` (Track A, built after
+Tier 5, for mobile), from Fable's code review of Track A and the owner's two answers of 2026-12-09; drafted in
+`tier5-plans/track-a-rows.md` and folded here with the branch `track-a-fixes`.
+
+### G1000 — An outbound leg's descriptor has one owner on every reply
+- **Kind:** [IMPL] correctness fix · **Specs:** TRANSPORT §8.4.1 (the local leg); no spec text decides who closes a
+  descriptor inside one process.
+- **Description:** `materializeRemote` hands the consumer's `socketpair` end to the transport I/O thread
+  (`cmdAdoptCaller`), which owns and closes it from then on. The engine's deferred reply (`Link.connecting`)
+  then answered an error without saying so, and the binding closed the same number again. If the number had been
+  reused in between, the binding closed someone else's descriptor (Fable's finding 1, High).
+- **Decision:** a `Link` records the hand-over (`legAdopted`). Every answer to a connecting link, success or error,
+  goes through one helper (`failConnecting`, or the success path of `linkConnected`) that sets
+  `Reply.legFdAdopted` from it. The binding closes its end only when `legFdAdopted` is false.
+- **Test:** `test_remote_inproc`, "a leg Hello refused after the hand-over leaves the leg's descriptor to the
+  transport I/O thread": a spoiled ticket (`spoilNextTicketForTests`, applied after the hand-over) makes the
+  target answer `NOT_AUTHORISED`; the binding closes nothing (a test-only counter of its leg closes stays 0), the
+  process's descriptor count returns to its value before, and a second materialization on the same Runtime works.
+- **Planted control:** `failConnecting` without `legFdAdopted` fails exactly that case at the counter check.
+- **Commit:** "remote: one owner for an in-process leg's descriptor (Track A finding 1)".
+
+### G1001 — Destroy closes the remote parts before it frees the engine
+- **Kind:** [IMPL] correctness fix · **Specs:** none on the order inside one library.
+- **Description:** `logos_runtime_destroy` after `logos_runtime_request_shutdown`, without
+  `logos_runtime_wait_for_shutdown`, freed the engine while the remote supervisor's threads and `remoterc` could
+  still post to it (Fable's finding 2). The planted old order crashes the case below with SIGSEGV in
+  `remoterc.workerMain → invoke.remoteClosed → plumbing.call → bell.ring`.
+- **Decision:** the engine publishes `shutdownCompleted` when its shutdown is done. Destroy reads it first and
+  closes the remote parts (`closeRemote`: the source, the supervisor with its in-process threads, `remoterc`)
+  before `tryClose` frees the engine. A destroy before the shutdown completes answers `NOT_READY` and frees
+  nothing; the host retries. Desktop and mobile share the path.
+- **Test:** `test_remote_inproc` (security suite), "destroy after request_shutdown, without wait_for_shutdown,
+  closes the remote parts before it frees the engine": two Runtimes with a live materialized route; each is
+  destroyed this way; a test-only counter of engines freed while remote parts were still open stays 0.
+- **Planted control:** the old order (`mut-A2`) crashes this case with SIGSEGV.
+- **Commit:** "host: destroy closes the remote parts before freeing the engine (Track A finding 2)".
+
+### G1002 — A missing trust mark in the in-process form: a first start only in a new store
+- **Kind:** Choice, decided by the owner · **Specs:** RUNTIME §9.3.7 l.2674 (a higher revision's mark written
+  durably before use), l.2680-2682 (loss); TRANSPORT l.1232-1238 (lines at 6cac8335).
+- **Description:** in the in-process form, a missing `<store_dir>/remote-trust-mark.cbor` was always a first
+  start, so deleting the mark let an older snapshot in (Fable's finding 3). Under logosd (G408) a missing mark
+  refuses the start until `logosctl remote trust reestablish --revision N`.
+- **Decision (owner, 2026-12-09): (a), "new store only".** The owner's words: "New store only; yes", answering
+  "Missing trust mark on a phone: (a) new store only, (b) always refuse, (c) keep as built"
+  (`tier5-plans/owner-decisions.md`, 2026-12-09). A missing mark is a first start only when the whole store is
+  new; otherwise the start is refused until the configuration carries an explicit re-establish field.
+- **What "the whole store is new" means:** the store directory did not exist, or held nothing but its `lock`
+  file, when this start took the store lock (`store.openStore`, `Store.wasNew`, judged right after `acquire`, before
+  the engine's `load` writes anything). The plan made before the lock (`storeLooksNew`) only chooses what the
+  supervisor is built with; the plan under the lock decides, so a store that something fills between the two is
+  refused, not taken as new.
+- **The re-establish field:** `remote.in_process.trust_reestablish_revision` (`host_config.cddl`, `uint64`). With
+  the mark missing from a store that is not new, the start is refused unless the field equals the snapshot's
+  revision; a different value is refused, naming both. It is single-use in effect: it acts only while the mark is
+  missing, and only for a snapshot of the revision it names, so it never lets an older snapshot in. Once the mark
+  is written the ordinary rules apply, and an older snapshot is a rollback with the field set or not. HOST-CONFIG,
+  REMOTE and MOBILE say to remove it after that start.
+- **What it does not cover:** deleting the whole store still resets the mark (that is what "new store" accepts;
+  the same sentence is in REMOTE.md, MOBILE.md §4 and ARCHITECTURE.md's identity bullet). A backup of the whole
+  store restored together with the snapshot file of that time comes back as a consistent older state; MOBILE.md
+  §4's backup exclusion is what prevents it. Anyone who can write the app's private storage can delete the store;
+  same-user write access is outside this threat model, as for logosd's session directory.
+- **Test:** `test_remote_inproc` (persist suite), "a missing trust mark is a first start only in a new store, else
+  refused until trust_reestablish_revision names the snapshot's revision", seven steps: first start writes the
+  mark; a deleted mark refuses; a field naming another revision refuses; the field naming the snapshot's revision
+  re-establishes; the field removed and an older snapshot is a rollback; the whole store removed is a first start;
+  a store filled between the two plans (test hook `setBeforeStoreLockForTests`) refuses.
+- **Planted controls:** P3a (a missing mark always a first start) fails steps 2, 3 and 7; P3b (the locked plan
+  reuses the judgement made before the lock) fails step 7 only.
+- **Commit:** "remote: a missing trust mark is a first start only in a new store (Track A finding 3)".
+
+### G1003 — The in-process form of `logos.remote.tls-tcp` on mobile
+- **Kind:** Choice, decided by the owner (B1 on mobile); the rest FREE · **Specs:** SECURITY l.203-204
+  (in-process code is trusted for its deployment); TRANSPORT §8.4.1; RUNTIME §9.3.7; BCP §5.3 (G125).
+- **Description:** G125 (b) decided that mobile claims remote transport; it did not decide how. Track A built it
+  in-process (`-d:lcnInProcessRemote`, on by default with `-d:lcnDirectStaticOnly`), which changes five rows and no
+  row said so (Fable's finding 4).
+- **Decision (owner, 2026-12-09), B1 on mobile:** "on mobile the P-256 key, the signer, the TLS parser and every
+  `direct_static` module may share one process, with the cost documented (a memory error in any of them reaches
+  the key; SECURITY l.203-204). Desktop keeps B1/G410: the TLS processes hold no key." The owner's words: "New
+  store only; yes", answering "One process holding the TLS key on mobile (B1): yes / no"
+  (`tier5-plans/owner-decisions.md`, 2026-12-09).
+- **What it amends, for the in-process form only:**
+  - **G410 (mobile only):** one process holds the key and signs (`signThread`, `signsvc.checkSignInput`, a rate
+    limit per listener and per target). The cost, in REMOTE.md's in-process section, MOBILE.md §5 and the
+    `remoteinproc.nim` header: a memory error in the TLS code, in any module or in the app reaches the key; a
+    deployment of this form takes BoringSSL and every linked module as trusted. Desktop `liblogos_runtime` and
+    logosd are built without `lcnInProcessRemote`, so G410 stands for them; desktop builds that define it are test
+    builds.
+  - **G408:** the library keeps its own mark, `<store_dir>/remote-trust-mark.cbor`, with the same rules per key;
+    a missing mark follows G1002; one snapshot revision follows G1005.
+  - **G409:** the desktop library carries no TLS symbols; the mobile library links BoringSSL, with
+    `transport/tls/hidden.c` keeping its six exports and no cross-library dynamic symbol (`mobile-audit`).
+  - **G411:** no program and no control channel across processes: one chronos event-loop thread runs the
+    listener and target cores, a signing thread answers CertificateVerify, commands cross on a channel, and both
+    end with `logos_runtime_destroy` (G1001).
+  - **G412:** the library host has remote transport in this form and persists disables itself in
+    `<store_dir>/remote-exposure.cbor`, re-applied at start.
+- **SPEC-STATUS:** row K says mobile remote transport is built after Tier 5 in this form with no mobile
+  conformance claim (edited once for Tracks A and B).
+- **Commit:** the documents commit of this branch (REMOTE.md, MOBILE.md, ARCHITECTURE.md, SPEC-STATUS.md, the
+  `remoteinproc.nim` header).
+
+### G1004 — Where the in-process suite runs; what MOBILE.md may claim
+- **Kind:** [IMPL] record · **Specs:** none.
+- **Description:** `tests/mobile.list` l.77 says `test_remote_inproc` runs on Android and iOS, but no CI job builds
+  or runs it there (`ci.yml` l.8: "Android and iOS join with M12"). MOBILE.md said it was "verified" there, with
+  no saved run (Fable's findings 5 and 6).
+- **Decision:** CI runs it on Linux (six groups, the sanitizers not blocking) and macOS (orc, refc,
+  orc-release); Windows compiles it to nothing. MOBILE.md names a run by hand and says no CI job runs it on a phone.
+- **The by-hand runs of this branch (2026-12-10).** Each names the branch commit it ran at. The branch was rebased
+  after them, so those commits are not in the merged history: Track A's own files at each are the merged ones, and
+  the later commits changed only G992's engine fix and documents.
+  - **Android, x86_64 emulator** (`nix run .#test-android -- test_remote_inproc` under the emulator lock), at
+    `72f77abf`: 13/13, "1 of 1 planned suites ran, 1 passed". The Android runtime libraries (x86_64, arm64) and
+    the `no-test-hooks-android` check built at the same commit.
+  - **iOS Simulator** (`nix run .#test-ios -- test_remote_inproc`, outside the dev shell with `DEVELOPER_DIR`
+    unset), at `6f8a7bbd`, `72f77abf` and `44598750`: 13/13 each. `build-ios-runtime` built
+    `LogosRuntime.framework` for iphoneos and iphonesimulator at each: six exports, needing only Security,
+    libSystem and libc++.
+  - The runs' summaries are in the planning notes (`track-a-fixes/evidence.md`).
+
+### G1005 — One snapshot revision in the in-process form, merged key by key
+- **Kind:** FREE · **Specs:** RUNTIME l.2650-2654 (rules per key), l.2678 (the anchor set's revision is
+  independent of enrollment revisions).
+- **Decision:** when the snapshot's revision equals the mark's, the anchor sets must be equal and the records are
+  compared one key at a time: an omitted enrollment is refused, a lower enrollment revision is refused, a
+  different record at one enrollment revision becomes `conflicting`, a new identity is added. The mark's digest
+  is not compared, so a host can add an enrollment without raising the snapshot revision. logosd differs (G408 with
+  G299's table refuses other contents at one revision of `remote/trust.cbor`); the in-process form follows the
+  spec's per-key text instead (Fable's finding 7). Recorded in REMOTE.md's in-process section.
+
+### G1006 — A TLS close started before a stop is not awaited
+- **Kind:** [IMPL] stated limit · **Specs:** none.
+- **Description:** `ListenerCore.closeConn` and `TargetCore.closeConn` start the stream's close with
+  `asyncSpawn`; a second `close` returns at once (`stream.nim` l.337-338), so a stop inside the close's
+  `closeWaitMs` does not wait for it, and with a peer that does not read, the TCP descriptor and TLS state stay
+  until the process ends (Fable's finding 8).
+- **Decision:** stated, not fixed on this branch. The header's "zero" descriptor claim is removed; REMOTE.md and
+  the `remoteinproc.nim` header state the limit. The fix (keep each started close in the core and await it in
+  `stop`) changes the shared cores the desktop `logos_remote` also runs, and no test here can hold a close past a
+  stop (it needs a full send buffer), so it goes with a test that can.
+
+### G1007 — No run-time revocation; the unused `closePeer` removed
+- **Kind:** [IMPL] · **Specs:** TRANSPORT §8.4.1 l.1261-1262.
+- **Description:** remote trust is read at start and does not change while the Runtime runs, so l.1261-1262 is not
+  engaged at run time. `RemoteSupervisor.closePeer` (`remotesup.nim` l.1628) and `InProcSupervisor.closePeer`
+  (`remoteinproc.nim` l.1122, with its command `icClosePeer` and `closePeerAll`) had no caller; the header claimed
+  close on enrollment revocation or conflict (Fable's finding 9).
+- **Decision:** those two are removed. `ListenerCore.closePeer`, `TargetCore.closePeer` and the TLS registry's
+  `StreamRegistry.closePeer` stay (planning, 2026-12-09), for when trust can change online. The header and
+  REMOTE.md say a revocation or conflict takes effect at the next start.
+
+### G1008 — The in-process suite's added and remaining cases
+- **Kind:** [IMPL] · **Specs:** none.
+- **Added on this branch:** the refused Hello after the hand-over (G1000); destroy without wait (G1001); the
+  missing mark (G1002); a connect attempt to a listener disabled by a persisted disable (refused, not only read
+  back from the listing); a `revoked` record, inbound (B holds A revoked) and outbound (A holds B revoked, B would
+  accept), then the same peer active accepted; `waitUntil` scaled by the sanitizer factor `Slow`.
+- **Not done (Fable's finding 6 list):** teardown with a session open or a handshake in progress; the inbound and
+  pending-Hello caps; a wrong key at the TLS level; a strict descriptor count (the check after four cycles still
+  allows two more); "immediate" teardown still polls up to 5 s; the second `_sensitive` check and the peer
+  rejection still accept any failure. Android and iOS: G1004.
+
+### G1009 — Finding 10's small points
+- **Kind:** [IMPL] · **Specs:** none.
+- **Done:** the buffer a private file (the TLS key) is read into is wiped on every read error after it is
+  allocated (`remotepersist.readCheckedFile`).
+- **Left, with the reason:** `adoptCallee` accepts any served endpoint, not only a virtual one (only the in-process
+  thread sends the command; desktop test builds adopt onto real endpoints, so narrowing it needs its own check);
+  a waiter in `waitReply` is not counted in `users` (no caller runs beside a close); an undecodable snapshot or
+  certificate fails the start with a generic message (fails closed; the message needs the loop thread to report
+  back); `getaddrinfo` on the event-loop thread; a leg matched by ticket digest (only the local Runtime can
+  present one); signing limited per listener and per target, not per process; the atomic write's temporary file
+  opened without `O_NOFOLLOW` (`durable.nim`, shared by every store write); a retained disable dropped when the
+  configured record changes (not compared with the desktop).
 
 ---
 
@@ -18585,6 +18777,16 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G997 | a granted path must be canonical | FREE | 7 |
 | G998 | Windows does not advertise `sandbox` | FREE | 7 |
 | G999 | the live cases must run on Linux CI | FREE | 7 |
+| G1000 | an outbound leg's descriptor has one owner on every reply | IMPL | 10 |
+| G1001 | destroy closes the remote parts before it frees the engine | IMPL | 10 |
+| G1002 | a missing trust mark in the in-process form: a first start only in a new store | Choice (owner, 2026-12-09) | 10 |
+| G1003 | the in-process form of `logos.remote.tls-tcp` on mobile | Choice (owner, 2026-12-09: B1 on mobile); FREE | 10 |
+| G1004 | where the in-process suite runs; what MOBILE.md may claim | IMPL | 10 |
+| G1005 | one snapshot revision in the in-process form, merged key by key | FREE | 10 |
+| G1006 | a TLS close started before a stop is not awaited | IMPL | 10 |
+| G1007 | no run-time revocation; the unused `closePeer` removed | IMPL | 10 |
+| G1008 | the in-process suite's added and remaining cases | IMPL | 10 |
+| G1009 | finding 10's small points | IMPL | 10 |
 
 ---
 
