@@ -2,7 +2,9 @@
 
 > **Audience:** Engineers onboarding onto `logos-core-nim`, module authors integrating with the Runtime, and host or daemon developers embedding `liblogos_runtime`.
 >
-> **Specification Baseline:** Built and verified against `logos-lips` `draft/logos-core-module-specs` at revision `6cac8335` across all 12 Logos Core specifications (**2,590/2,590** core claimed conformance units across Tiers 1–5; **4,014/4,014** across the four-package workspace; see [CONFORMANCE.md](CONFORMANCE.md) and [SPEC-STATUS.md](SPEC-STATUS.md)).
+> **Specification Baseline:** Built and verified against `logos-lips` `draft/logos-core-module-specs` at revision `6cac8335`. That revision has 13 Logos Core specifications; 12 are implemented and claimed across the four Nim packages, and the optional Credential Store (Layer 3) is not claimed. Conformance: **2,595/2,595** core claimed units (Tiers 1–5) and **4,019/4,019** across `logos-sdk-common`, `logos-sdk-nim`, `logos-core-nim` and `logosd-nim`; see [CONFORMANCE.md](CONFORMANCE.md) and [SPEC-STATUS.md](SPEC-STATUS.md).
+>
+> **Revision:** Checked against local `master` `7c292fe5`. Statements marked *(local)* hold only for the commits after `origin/master` `8139841f` (the Track A, Track B and view-host confinement merges), which are not pushed yet.
 
 ---
 
@@ -31,8 +33,8 @@ Traditional native plugin systems link shared libraries into a single process, c
 
 1. **Contract-First Interaction (`LOGOS-MODULE-INTERFACE`):** Modules never link against each other's symbols. Every interaction happens through a versioned CDDL contract whose canonical schema and every method/event declaration have a cryptographic BLAKE3-256 identity (**schema root** and **declaration subtree roots**).
 2. **Execution-Boundary Invariance (`INTERFACE` Abstract, `RUNTIME` Abstract):** Whether two modules run in the same process (`direct_static` or `direct_dynamic`), across separate OS processes (`hosted_dynamic` over `logos.local.unix-stream`), or across machines (`remote-transport` over mutual-TLS 1.3 `logos.remote.tls-tcp`), callers observe the exact same typed payloads, status codes, event semantics, and error contracts.
-3. **Default-Deny Explicit Authority (`LOGOS-MODULE-CAPABILITY-AUTHORITY`):** Nothing is permitted by default. Every module start, OS permission snapshot, provider discovery, route establishment, method call, event publication/subscription, and remote Runtime forward requires an explicit, auditable policy decision from the Capability Authority.
-4. **Strict Control/Data Plane Separation:** The Runtime engine owns lifecycle state, authorization decisions, route tickets, and admission control—**not** bulk module data. Between hosted modules, between a remote listener and a provider, or between the Package Manager and a Storage provider, application payloads flow directly peer-to-peer while the Runtime mediates only lightweight control messages and commitments.
+3. **Explicit Authority (`LOGOS-MODULE-CAPABILITY-AUTHORITY`):** Every module start, OS permission snapshot, provider discovery, route establishment, method call, event publication/subscription, and remote Runtime forward is decided under the Runtime's active policy (`spec-module-runtime.md` l.1547 allows the policy to be internal or externalized). Under `lcn.app_policy` `capability-authority` that is an auditable Capability Authority decision, and nothing is permitted without a rule (the policy engine is default-deny). `allow-all` exists for trusted local deployments and allows everything.
+4. **Control/Data Plane Separation:** The Runtime engine owns lifecycle state, the enforcement of authorization decisions, route tickets, and admission control, not module data. Between hosted modules, between a remote listener or target process and a hosted module, and between the Package Manager and a hosted Storage provider, payloads flow directly between the two processes; the Runtime brokers the connection and sees only control messages and commitments. The exception is a module placed `direct_static` or `direct_dynamic`: its code runs in the Runtime's process, so its payloads are handled there, on the Runtime's I/O thread and, for local-transport routes, the Runtime thread (§4, "Payload path").
 
 ### What `logos-core-nim` Provides vs. Companion Repositories
 
@@ -40,10 +42,10 @@ The Logos Core workspace is split cleanly across repositories along specificatio
 
 | Artifact / Repository | Responsibility |
 |---|---|
-| **`logos-sdk-common`** | Layer-1 primitives shared across all languages and tools: deterministic CBOR codec, BLAKE3-256, `cdCDDLe` canonicalizer, commitment & hash-profile engine, C ABI types (`logos_types.h`, `logos_runtime.h`), `lcn-common` static-table generator and `mobile-audit`. |
-| **`logos-sdk-nim`**, **`logos-sdk-cpp`**, **`logos-sdk-rust`** | Language-specific code generators (`lcn-gen`) and module kits (exported `_MODULE_*` lifecycle symbols, typed `_CALL_*` dispatchers, arena response owners, typed route callers, event helpers, and `spectrace` conformance tooling). |
-| **`logos-core-nim`** *(this repository)* | The core engine, system services, supervision processes, and packaging tools: **`liblogos_runtime`** (the 6-function C Host Embedding API embedding the Runtime engine, built-in `logos_module_loader`, built-in `logos_capability_authority`, and optional built-in `lcn_orchestrator`), **`logos-module-host`** (isolated process/sandbox host binary), **`logos_remote`** (out-of-process TLS 1.3 listener/target carrier), **`liblogos_package_manager`** (hosted `logos_package_manager` system service), and **`lcn-pkg`** (package producer/signer/verifier/catalog CLI). |
-| **`logosd-nim`** | Concrete desktop/server daemon host above `liblogos_runtime`: **`logosd`** (composes `daemon-config.v1`, system policy rules, call-evidence store, and service supervision), **`logosctl`** (operator CLI & persistent control module), **`lcn_call`** (generic contract caller), and **`logos_keyholder`** (isolated TLS signing-key process). |
+| **`logos-sdk-common`** | Layer-1 primitives shared across all languages and tools: deterministic CBOR codec, BLAKE3-256, `cdCDDLe` canonicalizer, commitment & hash-profile engine, the INTERFACE §3 reverse mapper, C ABI headers (`logos_types.h`, `logos_runtime.h`, from `lcn-common logos-types` / `logos-runtime`), `lcn-common` static-table generator, `mobile-audit` (`tools/libaudit.py`), `spectrace` conformance tooling, shared lints, and the Nix library. Also the cdCDDLe, COMMITMENT and HASH pins and ledgers. |
+| **`logos-sdk-nim`**, **`logos-sdk-cpp`**, **`logos-sdk-rust`** | Language-specific code generators (`lcn-gen`, `logos-cpp-gen`, `logos-sdk-gen`) and module kits (exported `_MODULE_*` lifecycle symbols, typed dispatch, response owners, typed route callers, event helpers). Core itself depends on `logos-sdk-nim`: the Capability Authority, Loader, Orchestrator and Package Manager are `lcn-gen` kits. |
+| **`logos-core-nim`** *(this repository)* | The core engine, system services, supervision processes, and packaging tools: the Nim package `logos_core` (Host Embedding API in `runtime/host.nim`), **`liblogos_runtime`** (the same API as a 6-function C library, embedding the Runtime engine, built-in `logos_module_loader`, built-in `logos_capability_authority`, and optional built-in `lcn_orchestrator`), **`logos-module-host`** (isolated process/sandbox host binary), **`logos_remote`** (out-of-process TLS 1.3 listener/target carrier), the sources of **`liblogos_package_manager`** (hosted `logos_package_manager` system service; core's flake has no package for it, `logosd-nim` builds it), **`lcn-pkg`** (package producer/signer/verifier/catalog CLI), and *(local)* the **`view-host-sandbox`** static C archive for Basecamp's QML view host. |
+| **`logosd-nim`** | Concrete desktop/server daemon host. It links `logos_core` as a Nim package and drives the Runtime through `runtime/host.nim`: the six Host Embedding procedures plus Nim-only hooks (remote signing, package pins, protected grants and inputs, instance handoff, call-record sink, termination hook). Programs: **`logosd`** (composes `daemon-config.v1`, system policy rules, call-evidence store, and service supervision), **`logosctl`** (operator CLI & persistent control module), **`lcn_call`** (generic contract caller), and **`logos_keyholder`** (isolated TLS signing-key process). |
 
 ```mermaid
 flowchart TB
@@ -53,12 +55,12 @@ flowchart TB
     CLI["lcn-pkg CLI\n(src/lcn_pkg.nim)"]
   end
 
-  subgraph CoreLib["logos-core-nim: liblogos_runtime (C Host Embedding API)"]
-    HAPI["Host Embedding C ABI\n(src/liblogos_runtime.nim, runtime/host.nim)"]
+  subgraph CoreLib["logos-core-nim: logos_core / liblogos_runtime"]
+    HAPI["Host Embedding API\n(runtime/host.nim; C ABI in src/liblogos_runtime.nim)"]
     ENG["Runtime Engine Thread\n(runtime/engine.nim, routes, config, store)"]
     LOADER["logos_module_loader\n(direct_static, direct_dynamic, hosted_dynamic)"]
     CA["logos_capability_authority\n(policy, grants, audit, facts)"]
-    ORCH["lcn_orchestrator\n(reconciliation, backoff, W3-S prepare)"]
+    ORCH["lcn_orchestrator\n(reconciliation, backoff, stop/shutdown prepare)"]
     TIO["Local Transport I/O Thread\n(transport/io/*, unix-stream)"]
     INPROC["In-Process Remote TLS\n(optional -d:lcnInProcessRemote)"]
   end
@@ -74,7 +76,7 @@ flowchart TB
     SDKS["logos-sdk-nim / logos-sdk-cpp / logos-sdk-rust\n(lcn-gen codegen & Module Kits)"]
   end
 
-  DAEMON -->|"6 C functions (logos_runtime.h)"| HAPI
+  DAEMON -->|"Nim API (runtime/host.nim)"| HAPI
   APP -->|"6 C functions (logos_runtime.h)"| HAPI
   HAPI --> ENG
   ENG <-->|"SideTable + Loader contract"| LOADER
@@ -86,11 +88,16 @@ flowchart TB
   ENG <-->|"System-service channel (fd 6)"| PM
   ENG <-->|"Remote control & signing carrier"| REM
   ENG -.->|"Mobile direct-static builds"| INPROC
-  MHOST <-->|"Peer-to-peer local-transport payloads"| TIO
+  MHOST <-->|"Payloads host to host\n(connection brokered by the Runtime)"| MHOST
+  MHOST <-->|"Payloads to/from direct modules\nin the Runtime process"| TIO
   REM <-->|"Local-leg unix-stream"| MHOST
-  CLI -->|"LGX + SLH-DSA + Catalog"| COMMON
+  REM <-->|"Local leg to a direct provider"| TIO
+  CLI -->|"LGX + SLH-DSA + Catalog"| CoreLib
+  CLI -->|"CBOR, BLAKE3"| COMMON
   CoreLib --> COMMON
+  CoreLib -->|"logos-sdk-nim: module kit, lcn-gen"| SDKS
   ChildProcs --> COMMON
+  ChildProcs -->|"logos-sdk-nim: module kit"| SDKS
   SDKS --> COMMON
 ```
 
@@ -100,7 +107,8 @@ Every runtime capability in `logos-core-nim` lives under `src/`:
 
 | Path | Role |
 |---|---|
-| `src/liblogos_runtime.nim` | Shared/static library entry point exporting the 6 `logos_runtime_*` C ABI functions with hidden symbol visibility and preserved host signal handlers. |
+| `src/liblogos_runtime.nim` | Shared-library entry point (`.so`/`.dylib`/`.dll`, and the dynamic iOS `LogosRuntime.framework`; no static build) exporting the 6 `logos_runtime_*` C ABI functions with hidden symbol visibility and preserved host signal handlers. |
+| `src/logos_core.nim` | Umbrella module of the `logos_core` Nim package. |
 | `src/logos_module_host.nim` | Entry point for `logos-module-host` (disables core dumps first, then runs `host/main.nim`). |
 | `src/logos_remote.nim` | Entry point for `logos_remote` (disables core dumps first, then dispatches listener or target role). |
 | `src/logos_package_manager.nim` | Dynamic library entry point exporting the `logos_package_manager` hosted module facade. |
@@ -108,28 +116,30 @@ Every runtime capability in `logos-core-nim` lives under `src/`:
 | `src/logos_core/runtime/` | Runtime engine thread, Host Embedding API, `app-config.v1`, lifecycle state machine, routes, sync/async invocation, events, configuration, permission settings, durable store, state transfers, `SideTable`, host & remote supervision, call audit & evidence, system-service binding. |
 | `src/logos_core/loader/` | `logos_module_loader` module (`direct_static`, `direct_dynamic`, `hosted_dynamic`), pinned Loader contract roots, and hosted realization driver. |
 | `src/logos_core/host/` | `logos-module-host` runtime: single-realization process state, lane-0/1/2 carrier handlers, provider endpoint, consumer route handles, dispatch pool, and Linux/macOS OS sandbox C backends (`sandbox_linux.c`, `sandbox_darwin.c`). |
+| `src/logos_core/host/view_host_sandbox.{c,h}` *(local)* | Confinement for Basecamp's QML view host, shipped as the `view-host-sandbox` static archive with a pkg-config file (`nix/core.nix`; Linux check `view-host-sandbox-link`). |
 | `src/logos_core/authority/` | `logos_capability_authority` module: single-threaded policy engine, G47 facts view, scope containment, grant table, cursors, audit ring & segments, durable state, `watch_changes`. |
 | `src/logos_core/transport/` | Sans-I/O message envelope, framing, Hello/ticket exchange, session state machine, payload commitment boundary, chronos `logos.local.unix-stream` I/O loop (POSIX + Windows), and BoringSSL TLS 1.3 carrier (`transport/tls/`). |
 | `src/logos_core/remote/` | `logos_remote` listener and target async cores, private control/signing carrier (`remote/carrier.cddl`), local-leg bridge (`leg.nim`), and handshake failure folding (`failfold.nim`). |
-| `src/logos_core/orchestration/` | `lcn_orchestrator` consumer-only reference orchestration module: reconciliation worker, dependency checks, retry accounting, backoff policy, and W3-S stop/shutdown preparation service. |
+| `src/logos_core/orchestration/` | `lcn_orchestrator` consumer-only reference orchestration module: reconciliation worker, dependency checks, retry accounting, backoff policy, and the stop/shutdown preparation service. |
 | `src/logos_core/package/` | Sans-I/O package primitives: LGX v1 USTAR/gzip reader & writer, manifest validation, SemVer 2.0.0, COSE_Sign1 SLH-DSA-SHA2-192s signing, trust documents (`trust.v2`), and resumable bounded-backtracking dependency resolver. |
 | `src/logos_core/pm/` | `logos_package_manager` hosted module: pure state-machine engine, chronos kit shell, `lcn.storage_fetch` fetcher, catalog verification, LRU verification cache, background spool/extract worker, installed-state store, and Runtime handoff builder. |
 | `src/logos_core/crypto/` | COSE_Sign1 wrapper (`cose.nim`) and FIPS 205 SLH-DSA-SHA2-192s bindings (`slhdsa.nim`) over vendored portable C90 `slhdsa-c` (`crypto/slhdsa/`). |
 | `src/logos_core/permissions/` | The 7 supporting CDDL schemas defining constraints for `permission-profile.v1` and `permission-profile.v2`. |
-| `src/logos_core/*.nim` | Shared cross-cutting utilities: `directstatic.nim` (compile-time build profile switches), `coredumps.nim` (core dump suppression), `durable.nim` (atomic fsync/rename + `flock`/`LockFileEx`), `permissions.nim` (profile definitions & containment), `sandbox.nim` (sandbox capability probe & policy compiler), `pins.nim` (spec-pinned roots & CDDL mirrors), `schemas.nim` (package schema locator). |
+| `src/logos_core/testing/` | Test helpers shipped with the package for dependents' tests. |
+| `src/logos_core/*.nim` | Shared cross-cutting utilities: `directstatic.nim` (compile-time build profile switches), `coredumps.nim` (core dump suppression), `durable.nim` (atomic fsync/rename + `flock`/`LockFileEx`), `permissions.nim` (profile definitions & containment), `sandbox.nim` (sandbox capability probe & policy compiler), `pins.nim` (generated by `spectrace pins --write`: package-manifest roots and the mirrored TRANSPORT and Package Manager documents), `schemas.nim` (locates core's own schema documents, such as `runtime/host_config.cddl` and `authority/policy.cddl`, for dependents), and the façades `transport.nim` and `orchestration.nim` (`OrchestratorBinding`, `orchestratorStaticSymbols`). |
 
 ---
 
 ## 2. Master Specification-to-Codebase Traceability
 
-Logos Core is defined by **12 specifications** arranged in a three-layer stack (`LOGOS-MODULE-SYSTEM-BCP` §1) plus cross-cutting security analysis (`LOGOS-MODULE-SECURITY-CONSIDERATIONS`). All section numbers below are verified against the pinned specification revision `6cac8335` (`draft/logos-core-module-specs`).
+Logos Core is defined by **13 specifications** at `6cac8335`, arranged in a three-layer stack (`LOGOS-MODULE-SYSTEM-BCP` §1) plus cross-cutting security analysis (`LOGOS-MODULE-SECURITY-CONSIDERATIONS`); cdCDDLe is a schema input to Layer 1 rather than a member of it (BCP §1). Twelve are implemented and claimed in the four Nim packages; the optional Credential Store (Layer 3) is not claimed and has no ledger, claims file or mirror here. Core's own conformance gate covers nine ledgers (TRN, IFC, RUN, CFG, LDR, PKG, CAP, SEC, BCP); the cdCDDLe, COMMITMENT and HASH ledgers (CDE, CMT, HSH) belong to `logos-sdk-common`. All section numbers below are verified against the pinned specification revision `6cac8335` (`draft/logos-core-module-specs`).
 
 | # | Specification | Stack Layer | Key Sections (`6cac8335`) | Primary `logos-core-nim` Implementation | Deep-Dive Docs |
 |---|---|---|---|---|---|
-| 1 | `spec-cdcddle.md` (**cdCDDLe**) | Layer 1 (Input) | §5 Processing Model, §7 Canonicalization Rules (§7.1–§7.4), §8 Schema-As-Data, §9 Deterministic CBOR, §10 Decoding & Checking | Consumed from `logos-sdk-common`; pinned roots in `src/logos_core/pins.nim` | [CONFORMANCE.md](CONFORMANCE.md), [SPEC-STATUS.md](SPEC-STATUS.md) |
+| 1 | `spec-cdcddle.md` (**cdCDDLe**) | Layer 1 (Input) | §5 Processing Model, §7 Canonicalization Rules (§7.1–§7.4), §8 Schema-As-Data, §9 Deterministic CBOR, §10 Decoding & Checking | Consumed from `logos-sdk-common`, which holds the cdCDDLe, COMMITMENT and HASH pins (`logos_sdk_common/pins.nim`) and ledgers | [CONFORMANCE.md](CONFORMANCE.md), [SPEC-STATUS.md](SPEC-STATUS.md) |
 | 2 | `spec-module-commitment-model.md` (**COMMITMENT**) | Layer 1 | §2 Source Model, §3 Canonical Schema Model, §4 Schema Identity, §5 Prelude & Imports, §7 Canonical Value Model, §8 Semantic Value Tree, §9 Canonical Shapes (§9.1–§9.4) | Used at every boundary check, contract check, manifest, and call commitment (`runtime/callcheck.nim`, `runtime/callaudit.nim`, `transport/boundary.nim`, `package/manifest.nim`) | [CONFORMANCE.md](CONFORMANCE.md) |
 | 3 | `spec-module-hash-profile.md` (**HASH**) | Layer 1 | §3–§4 Packing & Chunking, §5 Physical Layout Nodes, §6 Hashing & Domain Separation (§6.1 BLAKE3-256), §7 Canonical Hash Payloads (§7.1–§7.6), §8 Verified Views | Consumed from `logos-sdk-common`; enforced on manifests, call evidence (`runtime/evidence.nim`), and transport commitments (`transport/boundary.nim`) | [CONFORMANCE.md](CONFORMANCE.md) |
-| 4 | `spec-module-interface.md` (**INTERFACE**) | Layer 1 | §1.2.1 & §1.4.1 Sensitive Payloads (`_sensitive`), §2 CDDL-to-C Mapping (§2.4–§2.9), §3 C-to-CDDL Reverse Mapping, §4.4 Deterministic CBOR, §4.5.1 Value Nesting, §4.6 Contract Outcomes & Invocation Failures, §5 Common Schema Surface | `src/logos_core/runtime/{bindings,callside,callcheck,invoke,asynccall,events,entryframe,subend,native,remotemarked}.nim`, `src/logos_core/host/{endpoint,consumer,rcbinding}.nim` | [CONFORMANCE.md](CONFORMANCE.md), [HOST-CONFIG.md](HOST-CONFIG.md) |
+| 4 | `spec-module-interface.md` (**INTERFACE**) | Layer 1 | §1.2.1 & §1.4.1 Sensitive Payloads (`_sensitive`), §2 CDDL-to-C Mapping (§2.4–§2.9), §3 C-to-CDDL Reverse Mapping, §4.4 Deterministic CBOR, §4.5.1 Value Nesting, §4.6 Contract Outcomes & Invocation Failures, §5 Common Schema Surface | Runtime side of §2.4–§2.9, §4 and §5: `src/logos_core/runtime/{bindings,callside,callcheck,invoke,asynccall,events,entryframe,subend,native,remotemarked}.nim`, `src/logos_core/host/{endpoint,consumer,rcbinding}.nim`. §2 code generation is `logos-sdk-common`'s `codegen/` and `logos-sdk-nim`'s `lcn-gen`; §3 (reverse mapping, `iface/{cparse,cmap,rmap}.nim`, `lcn-common cddl`) and the IFC ledger are `logos-sdk-common`'s | [CONFORMANCE.md](CONFORMANCE.md), [HOST-CONFIG.md](HOST-CONFIG.md) |
 | 5 | `spec-module-configuration.md` (**CONFIG**) | Layer 2 | §1 Responsibility & Invariants, §2 Configuration Schema, §3 Values & State, §4 Sources & Provenance, §5 Runtime Control Ops, §6 Startup Delivery & Promotion, §8 Live Reconfiguration & Events, §9 Canonical Types | `src/logos_core/runtime/{config,configcheck,engine,store}.nim`, `src/logos_core/loader/hosted.nim` | [HOST-CONFIG.md](HOST-CONFIG.md) |
 | 6 | `spec-module-runtime.md` (**RUNTIME**) | Layer 2 | §2 Native Loading, §3 Service Registry & §3.4 Module States, §4 Routing & §4.2.1 Out-of-Process Bindings, §5 Process Model, §6 Threading, §7 Invocation & Event Delivery (§7.3.1 Scoped Events), §8 Module Inputs, §9 Runtime Control (§9.1–§9.3.19), §10 Error Handling & Shutdown, §13 Host Embedding API | `src/liblogos_runtime.nim`, `src/logos_core/runtime/*.nim`, `src/logos_core/orchestration/*.nim` | [HOST-CONFIG.md](HOST-CONFIG.md), [MOBILE.md](MOBILE.md), [STANDALONE-APP.md](STANDALONE-APP.md) |
 | 7 | `spec-module-transport.md` (**TRANSPORT**) | Layer 2 | §1 Message Envelope (§1.1–§1.4), §2 Stream Binding (§2.1–§2.3), §3 Connection Lifecycle (§3.1–§3.4), §4 Request/Response, §5 Events, §6 Cancellation, §7 Multiplexing, §8 Security (§8.1.1 Route Tickets, §8.1.2 System-Service Sessions, §8.2 Protected Unix-Stream, §8.2.1 Windows, §8.4.1 TLS/TCP, §8.6 Resource Limits), §9 Selection | `src/logos_core/transport/*.nim`, `src/logos_core/transport/io/*`, `src/logos_core/transport/tls/*`, `src/logos_core/remote/*`, `src/logos_remote.nim`, `src/logos_core/runtime/{tport,served,transported,sessionauth,sysbind}.nim` | [REMOTE.md](REMOTE.md), [CONFORMANCE.md](CONFORMANCE.md) |
@@ -137,12 +147,13 @@ Logos Core is defined by **12 specifications** arranged in a three-layer stack (
 | 9 | `spec-module-loader.md` (**LOADER**) | Layer 3 | §1 Responsibility Split, §3 Realization Descriptors, §4 Loader Capabilities, §5 Realization Handoffs (§5.1–§5.4), §6 Realize, §7 Records & Status, §8 Live Config, §9 Release, §10 Errors, §11 Concurrency, §12 Security, §13 Methods | `src/logos_core/loader/*.nim`, `src/logos_core/host/*`, `src/logos_module_host.nim`, `src/logos_core/sandbox.nim`, `src/logos_core/runtime/{realizer,loaderbinding,sidetable,artifact,hostsup,hostlock,carrier,hostio,hostcall}.nim`, `src/logos_core/runtime/hostspawn.c` | [HOST-CONFIG.md](HOST-CONFIG.md), [PERMISSIONS.md](PERMISSIONS.md) |
 | 10 | `spec-module-package-manager.md` (**PM**) | Layer 3 | §2 Eligibility, §3 Manifest Encoding, §4 Schema Identity (§4.1 Trust, §4.2 Catalog, §4.3 SLH-DSA Signature, §4.4 Boundaries), §5 Package Records, §6 Catalog & Source, §7.1 LGX Profile, §8 Validation, §9–§10 Declarations & Artifacts, §11 Dependencies & Limits, §12 Runtime Handoff, §13 Storage Role, §14 Errors, §15 Methods (§15.1–§15.2) | `src/lcn_pkg.nim`, `src/logos_package_manager.nim`, `src/logos_core/package/*.nim`, `src/logos_core/pm/*.nim`, `src/logos_core/crypto/{cose,slhdsa}.nim`, `src/logos_core/runtime/{handoffcheck,sysbind}.nim` | [PACKAGE-MANAGER.md](PACKAGE-MANAGER.md) |
 | 11 | `spec-module-security-considerations.md` (**SECURITY**) | Cross-Cutting | §2 Threat Model, §3 Independent Trust Decisions, §4–§5 Execution Placement & Isolation (§5.1 Containment), §6 Authority & Remote Access, §7 Dangerous Operations, §8 Schemas & Commitments, §9 Audit & Evidence, §11 Platform Models, §12–§14 Baselines & Defaults | Enforced across `coredumps.nim`, `durable.nim`, `sandbox.nim`, `host/{sandbox_linux.c,sandbox_darwin.c}`, `runtime/remotemarked.nim`, `runtime/artifact.nim`, `transport/io/peercred.nim`, `transport/tls/verify.nim`, `authority/facts.nim` | [PERMISSIONS.md](PERMISSIONS.md), [REMOTE.md](REMOTE.md), [MOBILE.md](MOBILE.md) |
-| 12 | `spec-module-system-bcp.md` (**SYSTEM BCP**) | Cross-Cutting | §1 Three-Layer Stack (§1.1 Exceptions), §2 System Roles, §3 Layer Responsibilities, §4 Evidence Through Stack, §5 Core Profiles & Conformance (§5.1–§5.5) | `src/logos_core/pins.nim`, `conformance/` ledgers & claims (verified by `spectrace gate`) | [CONFORMANCE.md](CONFORMANCE.md), [SPEC-STATUS.md](SPEC-STATUS.md) |
+| 12 | `spec-module-system-bcp.md` (**SYSTEM BCP**) | Cross-Cutting | §1 Three-Layer Stack (§1.1 Exceptions), §2 System Roles, §3 Layer Responsibilities, §4 Evidence Through Stack, §5 Core Profiles & Conformance (§5.1–§5.5) | `conformance/` ledgers & claims (verified by `spectrace gate`) | [CONFORMANCE.md](CONFORMANCE.md), [SPEC-STATUS.md](SPEC-STATUS.md) |
+| 13 | `spec-module-credential-store.md` (**CREDENTIAL STORE**) | Layer 3 (optional) | — | Not implemented and not claimed | [CONFORMANCE.md](CONFORMANCE.md) |
 
 ```mermaid
 flowchart LR
+  S_CD["cdCDDLe\n(schema input to Layer 1)"]
   subgraph L1["Layer 1: Interface & Commitment"]
-    S_CD["cdCDDLe"]
     S_CMT["COMMITMENT"]
     S_HSH["HASH (BLAKE3-256)"]
     S_IFC["INTERFACE"]
@@ -158,6 +169,7 @@ flowchart LR
     S_CA["CAPABILITY AUTHORITY"]
     S_LDR["MODULE LOADER"]
     S_PM["PACKAGE MANAGER"]
+    S_CS["CREDENTIAL STORE\n(optional; not claimed)"]
   end
 
   subgraph XC["Cross-Cutting"]
@@ -166,7 +178,7 @@ flowchart LR
   end
 
   subgraph Code["logos-core-nim Subsystems"]
-    C_PINS["pins.nim / schemas.nim\n+ logos-sdk-common"]
+    C_PINS["logos-sdk-common\n(pins, ledgers, codecs)\n+ core pins.nim"]
     C_RT["runtime/* + liblogos_runtime.nim\n+ orchestration/*"]
     C_TR["transport/* + remote/*\n+ logos_remote.nim"]
     C_CA["authority/* + permissions/*"]
@@ -198,14 +210,14 @@ flowchart LR
 
 Every module contract begins as a `.cddl` file constrained to the **cdCDDLe** subset (`spec-cdcddle.md` §5.1). `logos-sdk-common` (consumed directly by `logos-core-nim`) transforms that schema through a deterministic three-stage pipeline:
 
-1. **Canonical Schema-As-Data (`spec-cdcddle.md` §7–§9):** Rules are sorted, choices are ordered canonically, local references are normalized, and the result is encoded as **Logos deterministic CBOR** (`spec-module-interface.md` §4.4: minimal integer widths, bytewise-lexicographic map keys, definite-length containers, no trailing bytes, RFC 9682 float normalization).
+1. **Canonical Schema-As-Data (`spec-cdcddle.md` §7–§9):** Top-level rules are sorted by name and map members by key; choice order is preserved (`§7.2`), with nested choices flattened in order (`§7.4`); named references stay reference nodes and are never inlined (`§7.3`). The result is encoded as **Logos deterministic CBOR** (`spec-module-interface.md` §4.4: shortest-form arguments, bytewise-lexicographic map keys, definite lengths, no duplicate keys, and only major types 0–5 plus `false`/`true`, so no tags, floats, `null` or `undefined`).
 2. **Semantic Schema & Value Trees (`spec-module-commitment-model.md` §3–§9):**
-   - Each contract schema produces a canonical **Schema Identity** (`logos.schema_commitment`): a 32-byte `schema_root` plus the commitment model revision and hash-profile identifier.
+   - Each contract schema produces a canonical **Schema Identity** (`logos.schema_commitment`): a 32-byte `schema_root` plus the commitment model revision, the hash-profile identifier and the hash-suite identifier.
    - Each method request, method response, and event declaration receives a unique 32-byte **declaration subtree root** (`schema_subtree_root`).
-   - Any concrete CBOR payload validated against a declaration normalizes into a **Semantic Value Tree** (`COMMITMENT` §8), independent of wire map key order or optional-field omissions.
+   - Any concrete CBOR payload validated against a declaration normalizes into a **Semantic Value Tree** (`COMMITMENT` §8), independent of wire map key order. Absent optional fields are not dropped: each becomes an explicit absent node, so proofs of absence are possible.
 3. **Physical Hashing & Verified Views (`spec-module-hash-profile.md` §3–§8):**
    - Scalar lists are packed and byte strings chunked according to canonical boundary rules (`HASH` §3–§4).
-   - Every internal and leaf node is hashed with **BLAKE3-256** (`logos.hash-suite.blake3-256`, `HASH` §6.1) under strict domain separation tags (`logos.hash-profile.2026-08.choice-index`).
+   - Every internal and leaf node is hashed with **BLAKE3-256** (`logos.hash-suite.blake3-256`, `HASH` §6.1). Each hash input is a record of a per-object domain tag, the hash profile identifier (`logos.hash-profile.2026-08.choice-index`), the suite identifier, the model revision and the payload (`HASH` §6).
    - This produces a 32-byte **value root** (`value_root`) that commits to the exact semantic payload and supports **Verified Views** (`HASH` §8) for selective-disclosure proofs in call evidence (`CA` §9.1).
 
 ### Contract Compatibility (`primary_contract`, `implements`, `extends`)
@@ -214,20 +226,20 @@ A module provider advertises its exact call surface via `_MODULE_call_surface()`
 
 - A consumer can open a route targeting the module's `primary_contract`, any implemented interface in `implements`, or any extended contract in `extends`.
 - On every provider session, the boundary projects validation and dispatch strictly to the **selected contract** of that route (`transport/boundary.nim`, `host/selected.nim`).
-- Core contracts (`logos_runtime_control`, `logos_capability_authority`, `logos_module_loader`, `logos_package_manager`) and the package manifest schema have spec-pinned roots compiled into `src/logos_core/pins.nim` (generated by `spectrace pins --write`) and verified against `spec/mirrors/`.
+- Spec-pinned roots are data recomputed from mirrored spec text, in three places. Core's `src/logos_core/pins.nim` (generated by `spectrace pins --write`) holds the package-manifest roots and the mirrored TRANSPORT and Package Manager documents. The Loader and Capability Authority roots are recomputed at run time from `spec/mirrors/LDR/` and `spec/mirrors/CAP/` (`loader/contract.nim`, `authority/scopes.nim`). The Runtime Control mirror and the cdCDDLe, COMMITMENT and HASH pins live in `logos-sdk-common`. The `spec-pins` and `spec-mirrors` checks keep them in step.
 
 ### Payload Depth Bounds (`INTERFACE` §4.5.1)
 
-Every CBOR payload decoded by the Runtime—route requests/responses, asynchronous calls, events, Runtime Control calls, and configuration values—is checked against `runtime.max_payload_depth` (configurable 128..1024, default **1024**; `runtime/callcheck.nim`). Container nesting is counted from the payload's own root map (depth 1); byte-string contents are not traversed. Over-deep requests are rejected before dispatch with `LOGOS_ERR_INVALID_PARAMS`.
+Every CBOR payload decoded at a boundary—route requests/responses, asynchronous calls, events, Runtime Control calls, and configuration values—is checked against `runtime.max_payload_depth` (configurable 128..1024, default **1024**). The Runtime checks it for direct modules (`runtime/callcheck.nim`); each Module Host checks it for its hosted module, with the limit it receives at `init` (`host/main.nim`, `host/selected.nim`). Container nesting is counted from the payload's own root map (depth 1); byte-string contents are not traversed. Over-deep requests are rejected before dispatch with `LOGOS_ERR_INVALID_PARAMS`.
 
-### The Three-Layer Error Taxonomy (`INTERFACE` §4.6, `TRANSPORT` §4.2)
+### The Three-Layer Error Taxonomy (`INTERFACE` §4.6, `TRANSPORT` §1.3, §4.2)
 
 A core invariant of Logos Core is never conflating transport corruption, infrastructure/authorization failures, and expected application-level failures:
 
 | Layer | Category | Representation | Examples & Semantics |
 |---|---|---|---|
-| **Layer 0** | **Transport Protocol Error** | `ProtocolError` envelope (kind `6`, `TRANSPORT` §1.3, §4.2) followed by immediate connection termination | Malformed or non-deterministic CBOR framing, oversized frame, unknown message kind, invalid Hello or bad route ticket, post-establishment Hello, unauthorized peer UID/PID. Never correlated to a single RPC. |
-| **Layer 1** | **Correlated Invocation Failure** | Nonzero `logos.error_code` (`logos_result_t` in direct mode; `Response` with `error` arm in transport mode, `INTERFACE` §4.6) | `LOGOS_ERR_INVALID_PARAMS` (schema/CBOR validation failure), `LOGOS_ERR_NOT_AUTHORISED` (Capability Authority denial or invalid route/ticket), `LOGOS_ERR_NOT_READY` (provider/route/prerequisite not ready), `LOGOS_ERR_METHOD_NOT_FOUND`, `LOGOS_ERR_CANCELLED`, `LOGOS_ERR_TIMEOUT`, `LOGOS_ERR_TRANSPORT` (peer dropped mid-call), `LOGOS_ERR_MODULE` (provider crash, ABI violation, or internal error). No contract response is constructed. |
+| **Layer 0** | **Transport Protocol Error** | `ProtocolError` envelope (kind `6`; rules in `TRANSPORT` §1.3, §2.1, §2.3, §3.1–§3.3) followed by immediate connection termination | Malformed or non-deterministic CBOR framing, oversized frame, unknown message kind, invalid Hello or bad route ticket (`NOT_AUTHORISED`), post-establishment Hello. Never correlated to a single RPC. A peer-credential mismatch is not a ProtocolError: the caller closes the connection before Hello, without disclosing or consuming the ticket, and fails the call locally with `LOGOS_ERR_TRANSPORT` (`TRANSPORT` §8.2). |
+| **Layer 1** | **Correlated Invocation Failure** | Nonzero `logos.error_code` (`logos_result_t` in direct mode; `Response` with `error` arm in transport mode, `INTERFACE` §4.6, `TRANSPORT` §4.2) | `LOGOS_ERR_INVALID_PARAMS` (schema/CBOR validation failure), `LOGOS_ERR_NOT_AUTHORISED` (Capability Authority denial, or a revoked or expired route), `LOGOS_ERR_NOT_READY` (provider/route/prerequisite not ready), `LOGOS_ERR_METHOD_NOT_FOUND`, `LOGOS_ERR_CANCELLED`, `LOGOS_ERR_TIMEOUT`, `LOGOS_ERR_TRANSPORT` (peer dropped mid-call), `LOGOS_ERR_MODULE` (provider crash, ABI violation, or internal error). No contract response is constructed. |
 | **Layer 2** | **Contract Outcome** | `LOGOS_OK` with a schema-valid response payload (`Response` with `result` arm + `payload-commitment`) | Both application successes **and** expected domain failures (e.g., `"not-found"`, `"insufficient-funds"`, `"not-ready"` application state before login). Providers MUST return `LOGOS_OK` for expected domain outcomes (`RUNTIME` §3.4) and MUST NOT repurpose `LOGOS_ERR_NOT_READY` for application setup state. |
 
 ---
@@ -239,17 +251,20 @@ A core invariant of Logos Core is never conflating transport corruption, infrast
 `logos-core-nim` is built around a **single-owner event-driven Runtime thread** (`runtime/engine.nim`) backed by specialized worker pools so that mutations obey a single total order (`RUNTIME` §9.1) while module code can never stall or deadlock the engine:
 
 - **Runtime Thread (`engine.nim`, `bell.nim`, `plumbing.nim`):** Exclusively owns the module-instance registry, route table, configuration states, permission settings, durable store writer (`store.nim`), ticket store (`sessionauth.nim`), and decision cache (`dcache.nim`). Callers on any thread enqueue value-only messages (`no ref`, safe across both ORC and `refc`) and wait on a reply channel; `bell.nim` wakes the thread for incoming messages or the next monotonic deadline.
-- **Lifecycle Worker Pool:** Executes module binding (`dlopen`, `_MODULE_name`, `_MODULE_call_surface`), `_MODULE_init`, `_MODULE_apply_configuration`, `_MODULE_destroy`, async completion callbacks, and `request_cancel`. Because module code never runs on the Runtime thread, `_MODULE_init` can safely invoke Runtime Control synchronously without deadlocking. Overflow workers prevent nested-call deadlocks.
-- **Call Worker Pool (`asynccall.nim`, `served.nim`, `hostcall.nim`):** Executes asynchronous route calls and incoming transported provider calls so slow provider methods never block lifecycle operations or the transport I/O loop.
+- **Lifecycle Worker Pool:** Executes module binding (`dlopen`, `_MODULE_name`, `_MODULE_call_surface`), `_MODULE_init`, `_MODULE_apply_configuration`, `_MODULE_destroy`, Loader method calls, `observe_end` callbacks, async completion callbacks, and `request_cancel`. Because module code never runs on the Runtime thread, `_MODULE_init` can safely invoke Runtime Control synchronously without deadlocking. Overflow workers prevent nested-call deadlocks.
+- **Call Worker Pool (`asynccall.nim`, `served.nim`, `hostcall.nim`):** Executes asynchronous route calls and incoming transported provider calls so slow provider methods never block lifecycle operations or the transport I/O loop; overflow call workers start when the pool is starved. An async call through a *transported* handle is sent by the Runtime thread itself, with no call worker.
 - **Event Workers (`events.nim`, `rcevents.nim`, `subend.nim`):** Deliver Runtime Control events, transported subscription events, and `observe_subscription_end` notifications in strict commitment order, one delivery at a time per subscription.
 - **Authority Evaluation Lane (`authbinding.nim`):** Evaluates Capability Authority requests off the Runtime thread while parking awaiting engine operations, keeping the Runtime responsive even under slow policy checks.
-- **Transport I/O Thread (`tport.nim`, `transport/io/loop.nim`):** One chronos event loop per process owning all local `AF_UNIX` file descriptors, started lazily on first local-transport use.
+- **Transport I/O Thread (`tport.nim`, `transport/io/loop.nim`):** One chronos loop per Runtime process, started at open when a routing rule selects local transport, Module Hosts are configured, or remote transport is active (an engine with none of these never starts one). It owns the transport sockets. Each Module Host runs its own loop.
+- **Further threads:** the execution-renewal lane (`CA` §5.1), the system-service call lane, the Package Manager handoff verifier, and the HostSupervisor's supervision thread, which polls every live carrier (`plumbing.nim`, `hostsup.nim`).
+
+**Payload path.** Which thread touches a route payload depends on placement. Between hosted modules the payload never enters the Runtime process (§5). With a `direct_*` provider on a local-transport route, the I/O thread posts each Request, params included, to the Runtime thread's inbox, and the Runtime thread copies them into the call (`engine.nim` `ioSink`, `servedDispatch`); the call worker then hands the Response straight to the I/O thread (`asynccall.nim`). With a `direct_*` consumer on a transported handle, the Runtime thread submits the call and receives its responses and events (`transported.nim`, `engine.nim` `linkResponse`, `linkEvent`). A direct publisher's event data goes from the publishing thread to the I/O thread without passing the Runtime thread (`events.nim`). This adds no process hop, since the direct module already lives in the Runtime process.
 
 ### Host Embedding C ABI (`src/liblogos_runtime.nim`, `runtime/host.nim`)
 
-Embedding hosts (C, C++20, Swift, Kotlin/JNI, Rust, or Nim) interact with `liblogos_runtime` exclusively through the **6-function C ABI** defined in `RUNTIME` §13 (`logos_runtime.h`):
+Embedding hosts (C, C++20, Swift, Kotlin/JNI or Rust) interact with `liblogos_runtime` through the **6-function C ABI** defined in `RUNTIME` §13 (`logos_runtime.h`, generated by `lcn-common logos-runtime` and shipped by `logos-sdk-common` and the Nix outputs, not checked in here). Nim hosts such as `logosd` import `runtime/host.nim` directly, which offers the same six procedures plus Nim-only hooks.
 
-1. `logos_runtime_create(config, out_runtime)` — Validates ABI version, struct size, and the deterministic-CBOR `logos-core-nim.app-config.v1` blob (`runtime/host_config.{cddl,nim}`). Opens no files, spawns no threads, runs no module code.
+1. `logos_runtime_create(config, out_runtime)` — Validates ABI version, struct size, and the deterministic-CBOR `logos-core-nim.app-config.v1` blob (`runtime/host_config.{cddl,nim}`). Opens no file except the configured `call_audit.evidence` key, spawns no threads, runs no module code.
 2. `logos_runtime_register_binding(runtime, binding)` — Registers static module symbol tables (`logos_runtime_native_binding_t`) for `direct_static` modules before `start`.
 3. `logos_runtime_start(runtime)` — Opens durable state, verifies static bindings, bootstraps `logos_module_loader`, realizes the orchestration instance (and Capability Authority when configured), and returns once orchestration reaches `ready` (or fails).
 4. `logos_runtime_request_shutdown(runtime)` — Initiates graceful shutdown without blocking; safe to call from any thread (even overlapping `start`, which cancels startup).
@@ -269,27 +284,30 @@ stateDiagram-v2
   unloaded --> loaded : start_module / recover_module (admission + authz + realize)
   loaded --> ready : init + call-surface + endpoint checks pass (durable commit)
   loaded --> error : init failed / ABI violation / startup_deadline_ms expired
+  loaded --> stopping : stop_module / shutdown before readiness
 
-  ready --> stopping : stop_module / revocation / permission reconcile / shutdown
-  ready --> error : report_failure / host-terminated / renewal denied
+  ready --> stopping : stop_module / authority ended / permission reconcile / shutdown
+  ready --> error : report_failure / host-terminated
 
   stopping --> unloaded : routes drained + _MODULE_destroy + Loader release complete
-  stopping --> error : stop_deadline_ms or shutdown_grace_ms expired
+  stopping --> error : cleanup fails
 
-  error --> loaded : recover_module (policy permits and cleanup resolved)
+  error --> loaded : start_module or recover_module (cleanup resolved)
   error --> stopping : stop_module (clears error once cleanup resolved)
 
   unloaded --> [*] : retire_module
 ```
 
+A drain deadline (`stop_deadline_ms`, `shutdown_grace_ms`) that expires does not leave `stopping`: the instance reports `cleanup-timeout` until the stop completes or its cleanup fails, and a hosted instance's Module Host is ended (`RUNTIME` §3.4). When an execution authorization ends (renewal deny or narrowed allow, expiry, revocation), the instance goes `stopping` then `unloaded` with `failure` `authority-denied`, `authority-expired` or `authority-revoked`. `recover_module` also needs execution intent `requested`.
+
 Key lifecycle invariants:
 - **Deadlines (`runtime/engine.nim`, `docs/HOST-CONFIG.md`):**
   - `startup_deadline_ms` (default 120 s): bounds binding, `_MODULE_init`, and readiness checks; expiry enters `error` (`startup-timeout`).
-  - `stop_deadline_ms` (default 10 s; per-module/instance overridable via `stop_deadlines`): bounds explicit/enforcement stops; past it, a hosted Module Host is force-killed while a direct realization records `cleanup-timeout` and stays non-restartable (`LOGOS_ERR_NOT_READY`) until its thread finishes cleanup.
-  - `shutdown_grace_ms` (default 10 s): sole bound on releases during Runtime shutdown.
+  - `stop_deadline_ms` (default 10 s; per-module/instance overridable via `stop_deadlines`): bounds explicit/enforcement stops; past it the instance stays `stopping` and records `cleanup-timeout`, a hosted Module Host is force-killed, and a direct realization stays non-restartable (`LOGOS_ERR_NOT_READY`) until its thread finishes cleanup.
+  - `shutdown_grace_ms` (default 10 s): sole bound on releases during Runtime shutdown; expiry also records `cleanup-timeout`.
   - `apply_deadline_ms` (default 120 s): bounds live `_MODULE_apply_configuration`.
-- **Durable Runtime State (`runtime/store.{cddl,nim}`, `durable.nim`):** When `runtime.store_dir` is set, `<store_dir>/runtime-state.cbor` is atomically rewritten (`tmp` + `fsync`/`F_FULLFSYNC` + `rename` + dir-sync) before any state change is exposed to callers or observers. Side records persist per-instance configuration and permission settings (`prm`). On restart, retained instances, intents, origins, and `request_key` idempotency bindings are restored and reconciled.
-- **State Transfers (`runtime/statexfer.nim`, `stateadmin.nim`):** Explicit `state_transfers` (`move` or bounded `copy`) migrate a retired instance's state directory to a fresh replacement instance during bootstrap—never inferred implicitly from module names or versions.
+- **Durable Runtime State (`runtime/store.{cddl,nim}`, `durable.nim`):** When `runtime.store_dir` is set, `<store_dir>/runtime-state.cbor` is atomically rewritten (`tmp` + `fsync`/`F_FULLFSYNC` + `rename` + dir-sync) before any state change is exposed to callers or observers. Side records persist per-instance configuration and permission settings (`prm`). On restart, retained instances, intents, origins, and `create_module` request-key associations are restored and reconciled. Route `request_key`s live in memory only, and routes are not persisted.
+- **State Transfers (`runtime/statexfer.nim`):** Explicit `state_transfers` (`move` or bounded `copy`) migrate an instance's state directory, whether it is running or already retired, to a fresh replacement instance during bootstrap, retiring the source; never inferred implicitly from module names or versions. A `copy` streams the bytes through the Runtime process. `stateadmin.nim` is the offline state list/purge used by `logosctl`.
 
 ### Runtime Control, Routes & End-to-End RPC Flow
 
@@ -304,7 +322,7 @@ Each execution attempt receives its own bound `LogosRuntimeControlBinding` (`run
 7. Caller binding readiness (`originReady`, including for idempotent replays)
 8. Contract root verification
 
-**Idempotency Keys (`request_key`):** Mutating operations (`create_module`, `establish_route`, `renew_route`, lifecycle requests) accept a caller-scoped `request_key`. Replaying the same key with matching parameters returns the retained outcome without duplicating side effects (for transported routes, replays omit the one-time `invocation` ticket so tickets are never re-disclosed).
+**Idempotency Keys (`request_key`):** `create_module`, `establish_route` and `renew_route` accept a caller-scoped `request_key`; the lifecycle requests (`start_module`, `stop_module`, `recover_module`) carry `expected_execution_revision` instead. Replaying the same key with matching parameters returns the retained outcome without duplicating side effects (for transported routes, replays omit the one-time `invocation` ticket so tickets are never re-disclosed).
 
 ```mermaid
 sequenceDiagram
@@ -312,7 +330,7 @@ sequenceDiagram
   participant C as Consumer Module
   participant RT as Runtime Engine Thread
   participant CA as Capability Authority
-  participant P as Provider (Direct or Hosted)
+  participant P as Provider
 
   C->>RT: establish_route(contract, access, request_key)
   RT->>CA: evaluate(consumer, provider-access: establish-route)
@@ -321,33 +339,36 @@ sequenceDiagram
     RT-->>C: RouteRecord(route_id, mode="direct", expires_at)
     C->>RT: materialize_route(route_id)
     RT-->>C: Direct RouteHandle
-    C->>RT: call(handle, method, params)
+    C->>RT: admit(route, method), no payload
     RT->>CA: evaluate/cache(consumer, provider-access: call)
     CA-->>RT: Allow(commitment_reqs)
-    RT->>P: _MODULE_dispatch / _CALL_<method> (on caller thread)
-    P-->>RT: LOGOS_OK + response
-    RT-->>C: LOGOS_OK + response (call audit recorded if required)
-  else Local-Transport Mode Route
+    RT-->>C: verdict
+    C->>P: validate + _MODULE_dispatch / _CALL_<method> (on caller thread)
+    P-->>C: LOGOS_OK + response (call audit recorded if required)
+  else Local-Transport Mode Route (hosted provider)
     RT->>RT: Mint 256-bit one-time RouteTicket (60s TTL, BLAKE3 digest stored)
     RT-->>C: RouteRecord(route_id, mode="local-transport", invocation={endpoint, ticket})
     C->>RT: materialize_route(route_id)
-    C->>P: Connect AF_UNIX + verify peer UID/PID + send Hello(module, ticket, schema)
-    P->>RT: Judge Hello (ticket digest, route scope, provider readiness)
-    RT-->>P: Admit(session_id, allowed_roots, consumer_address)
+    C->>P: Connect AF_UNIX + verify the endpoint's peer credentials + send Hello(module, ticket, schema)
+    P->>RT: io_hello: judge Hello (ticket digest, route scope, provider readiness)
+    RT-->>P: io_admit_established(HelloAck bytes, selected contract, roots, ends_in)
     P-->>C: HelloAck
+    C->>RT: rc_link_admit(op, method): consumer-side admission, no payload
     C->>P: Request(call_id, method, params, payload_commitment)
-    P->>RT: Admit call (per-call authority check, no payload sent to RT)
-    RT-->>P: AdmitVerdict(allow, commitment_reqs)
+    P->>RT: io_dispatch (per-call authority check, no params)
+    RT-->>P: admit_verdict(allow, consumer, commitment_reqs)
     P->>P: Validate schema + commitment, invoke provider, compute response commitment
     P-->>C: Response(call_id, result, response_commitment)
-    P->>RT: Report call_ended(request_root, response_root, outcome)
+    P->>RT: call_ended(outcome, roots where retain_request / retain_response asked)
   end
 ```
 
+The diagram's local-transport branch is the hosted case. When the provider is `direct_*` and the route is local-transport, the Runtime process itself serves the endpoint and the Request's params pass through the Runtime thread (see "Payload path" above). For a direct consumer, the consumer-side admission is `linkAdmits` on the Runtime thread rather than `rc_link_admit`.
+
 ### Sync vs. Async Calls & Ordinary vs. Invocation-Scoped Events
 
-- **Synchronous & Asynchronous Calls (`invoke.nim`, `asynccall.nim`, `callside.nim`):** Callers may issue blocking calls or prepare asynchronous calls (`prepare_call` → `submit_call` → `cancel_call` → `release_call`) with per-call deadlines. Providers may implement either the synchronous dispatch ABI or the deferred `LogosAsyncProviderApi` (`INTERFACE` §2.9.2) to complete calls asynchronously and receive `request_cancel` notifications.
-- **Ordinary Events (`events.nim`):** Published by a provider via its `LogosPublishFn` callback. On direct routes, handlers run synchronously on the publishing thread (with a 1,024-delivery / 16 MiB per-subscription re-entrancy queue; overflow terminates the subscription and invokes `observe_subscription_end`). On transported routes, events are delivered asynchronously on event workers in strict commitment order. Every activation (`subscribe`) and every individual delivery is authorized (`publish-event` + `subscribe-event`).
+- **Synchronous & Asynchronous Calls (`invoke.nim`, `asynccall.nim`, `callside.nim`):** Callers may issue blocking calls or prepare asynchronous calls (`prepare_call`, then the call's `submit`, `cancel` and `release`, `INTERFACE` §2.9.1) with per-call deadlines. Providers always implement the synchronous dispatch ABI; they may add the deferred `LogosAsyncProviderApi` (`INTERFACE` §2.9.2), which does not replace `_MODULE_dispatch`, to complete calls asynchronously and receive `request_cancel` notifications.
+- **Ordinary Events (`events.nim`):** Published by a provider via its `LogosPublishFn` callback. On direct routes, handlers run synchronously on the publishing thread (a nested publication on the same thread re-enters the subscription's gate; deliveries that find the gate held by another thread wait in a 1,024-delivery / 16 MiB queue, and overflow ends the subscription with `LOGOS_ERR_MODULE` and invokes `observe_subscription_end`). On transported routes, events are delivered asynchronously on event workers in strict commitment order. Every activation (`subscribe`) and every individual delivery is authorized (`publish-event` + `subscribe-event`).
 - **Invocation-Scoped Events (`RUNTIME` §7.3.1, `entryframe.nim`):** While executing a provider method, the provider may publish events scoped to the active invocation frame (`LogosInvocationAccess`). Only the specific route and call that originated the invocation receives those events—essential for streaming progress (e.g., `logos_package_manager` operation progress and `logos_capability_authority`'s `watch_changes`).
 
 ### Configuration Declarations & Live Reconfiguration (`CONFIG` §2–§8)
@@ -361,14 +382,14 @@ Modules may declare a configuration schema binding (`configuration_declaration`)
 
 `LOADER` §5 forbids placing instance-bound native function pointers, host process handles, or sensitive deployment inputs inside public Loader contract records. `logos-core-nim` solves this with `SideTable`, a shared-memory, lock-protected pointer table owned by the engine:
 
-- **Inbound slot** (keyed by `instance_id`, lifetime = one `realize` attempt): carries `LogosRuntimeControlBinding`, `LogosPublishFn`, `LogosInvocationAccess`, optional `HostSupervisor` handle, protected realization input pointer, and canonical sandbox policy digest (included in realization key equality so mismatched handoffs fail with `instance-conflict`). The Loader records `FailedPhase` (`fpInit`) and sanitized init failure notes back into this slot.
-- **Outbound slot** (keyed by `realization_id`, lifetime = active realization until `_MODULE_destroy` returns): carries the direct provider's `_MODULE_dispatch`, `_MODULE_free`, `LogosAsyncProviderApi`, and `LogosModuleContext` pointers.
+- **Inbound slot** (keyed by `instance_id`, lifetime = one `realize` attempt): carries `LogosRuntimeControlBinding`, `LogosPublishFn`, `LogosInvocationAccess`, the attempt's `hostsup.Host` (for hosted realizations), protected realization input pointer, and canonical sandbox policy digest (included in realization key equality so mismatched handoffs fail with `instance-conflict`). The Loader records `FailedPhase` (`fpInit`) and sanitized init failure notes back into this slot.
+- **Outbound slot** (keyed by `realization_id`, lifetime = active realization until `_MODULE_destroy` returns): carries the direct provider's `_MODULE_dispatch`, `_MODULE_free`, `LogosAsyncProviderApi`, and `LogosModuleContext` pointers, plus `host` and `declaresEvents`.
 - **Protected inputs table** (keyed by `instance_id`): stores host-supplied `protected_inputs` (such as `lcn.pm_input` for `logos_package_manager`) and supports atomic updates via `replaceProtected` while an instance is `unloaded` with no active inbound handoff. At realization, the Loader writes the bytes to `<state_dir>/.lcn-protected-input` (`protinput.nim`) and unlinks the file immediately after `_MODULE_init` returns, at release, or at retirement.
 
 ### Mobile & Standalone Embedding (`directstatic.nim`, `docs/MOBILE.md`, `docs/STANDALONE-APP.md`)
 
 - **Standalone C++20/Native Hosts:** Link `liblogos_runtime`, enable `builtin_orchestrator: true`, and link a tiny `direct_static` **app-bridge module** to expose typed calls/callbacks to `main()` while keeping `logos_runtime.h` strictly lifecycle-only.
-- **Mobile Builds (`-d:lcnDirectStaticOnly`):** Enabled automatically on Android (API 33+, 16 KiB ELF alignment) and iOS (15.0+). Eliminates all `dlopen`/`dlsym`/`posix_spawn`/`fork`/`exec*` symbols so every library passes `mobile-audit`, restricts the Loader to `direct_static` alone, and enables `-d:lcnInProcessRemote` (`runtime/remoteinproc.nim`) to realize `logos.remote.tls-tcp` in-process over anonymous `socketpair` legs with zero filesystem sockets. That form gives up G410's separation (G1003, owner decision B1 on mobile): the P-256 key, the signer, the TLS record parser and every `direct_static` module share one address space, so a memory error in any of them reaches the key ([REMOTE.md](REMOTE.md), [MOBILE.md](MOBILE.md) §5).
+- **Mobile Builds (`-d:lcnDirectStaticOnly`):** Enabled automatically on Android (API 33+, 16 KiB ELF alignment) and iOS (15.0+). Eliminates all `dlopen`/`dlsym`/`posix_spawn`/`fork`/`exec*` symbols so every library passes `mobile-audit`, restricts the Loader to `direct_static` alone, and enables `-d:lcnInProcessRemote` (`runtime/remoteinproc.nim`) to realize `logos.remote.tls-tcp` in-process over anonymous `socketpair` legs with zero filesystem sockets. That form gives up the separation of the TLS key from the record parser that `logos_remote` gives on desktop (G410; *(local)* G1003, owner decision B1 on mobile): the P-256 key, the signer, the TLS record parser and every `direct_static` module share one address space, so a memory error in any of them reaches the key ([REMOTE.md](REMOTE.md), [MOBILE.md](MOBILE.md) §5).
 
 ---
 
@@ -386,17 +407,18 @@ The Runtime's bootstrap mechanism realizes **only** the `logos_module_loader` in
 | `direct_dynamic` | In-process | Host process | Runtime admission (`host-ambient`) | **Copy-Verify-Map (`runtime/artifact.nim`):** copies `.so`/`.dylib`/`.dll` into a private `0700` directory under `work_dir`, verifies exact BLAKE3-256 hash on the private copy, maps from the copy (eliminating path-replacement TOCTOU), validates `_MODULE_name` and `_MODULE_call_surface`. |
 | `hosted_dynamic` | `process` | Dedicated `logos-module-host` child process | Runtime admission (`host-ambient`) + OS process fault isolation | Verified copy passed to `logos-module-host`; routes forced to `local-transport`. |
 | `hosted_dynamic` | `sandbox` | Dedicated confined `logos-module-host` child process | **OS Kernel Sandbox (`permission-profile.v2`)** installed pre-`dlopen` | Default-deny FS/net/proc/resource confinement; `host-ambient` refused; carrier-brokered route sockets. |
-| `package` | `process` or `sandbox` | Same as `hosted_dynamic` | Same as chosen placement | Resolved fresh via authenticated Package Manager `get_runtime_handoff` before every start, restart, and recovery (`runtime/handoffcheck.nim`). |
+| `package` | `process` or `sandbox` *(local; on `origin/master` always `process`)* | Same as `hosted_dynamic` | Same as chosen placement | Resolved fresh via authenticated Package Manager `get_runtime_handoff` before every start, restart, and recovery (`runtime/handoffcheck.nim`). |
 
 ### `logos-module-host` & The 3-Lane Private Carrier (`src/logos_core/host/`, `runtime/carrier.cddl`)
 
 When `runtime.module_host` is configured (verified at load to be a non-symlink regular file owned by the user or root and not group/world-writable), `HostSupervisor` (`runtime/hostsup.nim`, `runtime/hostspawn.c`) spawns one `logos-module-host` process per hosted realization with a scrubbed environment (`module_host_env` allowlist only), an exclusive restart lock (`<work_dir>/hosts/<hash>.lock`, `runtime/hostlock.nim`) so crashed runs never adopt stale processes, and a private connected `AF_UNIX` stream socket pair carrying `logos-core-nim.carrier.v1` (`runtime/carrier.cddl`):
 
 - **Lane 0 — Loader & Sandbox Lifecycle:** `sandbox` / `sandbox_ack` (for `placement: "sandbox"`, executed while single-threaded **before** thread spawn or `dlopen`), `init` / `initialized` / `init_failed`, `apply` / `applied`, `release` / `released`, `fatal`, and `connect_route` / `connect_route_reply` (carrier-brokered socket handoff for sandboxed consumers).
-- **Lane 1 — Runtime Control Proxy (`host/rcbinding.nim`):** Every Runtime Control call, event subscription, async call, route materialization, and `connect_remote` from the hosted module crosses Lane 1 to the Runtime, which binds the request to the carrier's authenticated attempt (the host can never spoof `consumer`, `instance`, or route tickets).
+- **Lane 1 — Runtime Control Proxy (`host/rcbinding.nim`, `host/consumer.nim`):** Every Runtime Control call, subscription and prepared call (with its bytes), route materialization, and `connect_remote` from the hosted module crosses Lane 1 to the Runtime, which binds the request to the carrier's authenticated attempt (the host can never spoof `consumer`, `instance`, or route tickets). For route handles only the admission crosses: `rc_link_admit` carries the operation and the method or event name, never the payload; route calls, prepared route calls and route subscriptions then go on the host's own transport connection. Lane 1 also carries the hosted provider's payload-free publication routing (`rc_publish`, `rc_deliver`) and handle lifecycle messages (`rc_link_result`, `rc_link_closed`, `rc_link_released`, `route_ended`).
 - **Lane 2 — Provider & Consumer Boundary Admission (`runtime/hostio.nim`, `host/endpoint.nim`, `host/consumer.nim`):**
   - The Runtime creates and validates the provider's listening socket and transfers it (fd 4) to the host.
-  - **Payloads stay peer-to-peer:** Consumers connect directly to the Module Host's endpoint (or via carrier-brokered fd for sandboxed consumers). The host validates deterministic CBOR, schema conformance, and payload commitments locally (`host/selected.nim`, `runtime/callcheck.nim`), sends only lightweight metadata/admission requests over Lane 2 (`io_hello`, `io_dispatch`, `io_subscribe`, `call_ended` with commitments), and executes provider code on its bounded dispatch pool (`host/dispatchcount.nim`).
+  - **Payloads stay peer-to-peer:** Consumers connect directly to the Module Host's endpoint (or via carrier-brokered fd for sandboxed consumers). The host validates deterministic CBOR, schema conformance, and payload commitments locally (`host/selected.nim`, `runtime/callcheck.nim`), sends only metadata and admission requests over Lane 2 (`io_hello`, `io_dispatch` without params, `io_subscribe`, `call_ended` with the requested roots, and the invocation-scoped `scoped_check` / `scoped_admit` / `scoped_done`, none of which carries a payload), and executes provider code on its bounded dispatch pool (`host/dispatchcount.nim`). The Runtime never forwards a successful Response or Event to a host (`runtime/hostio.nim`). What does cross the carrier is control data: Runtime Control params, results and events, configuration bytes, the call surface, the consumer's Hello frame and the HelloAck, and failure text.
+  - The Package Manager's Module Host also receives the system-service listener (fd 6), on which the Runtime connects as a caller for `get_runtime_handoff` (`TRANSPORT` §8.1.2).
 
 ### OS Sandboxing & Permission Profiles (`permissions.nim`, `sandbox.nim`, `docs/PERMISSIONS.md`)
 
@@ -408,24 +430,27 @@ When `runtime.module_host` is configured (verified at load to be a non-symlink r
 | Permission Name | Schema File | Enforced Constraint Domain |
 |---|---|---|
 | `logos-core-nim.host-ambient` | `src/logos_core/permissions/host_ambient.cddl` | Ambient host process access (`{}`); `direct_*` and `process` only. |
-| `logos-core-nim.fs-read` | `src/logos_core/permissions/fs_read.cddl` | Normalized absolute read paths, each its own canonical form: a path with a symbolic link on it is refused, by the Runtime and again by the Module Host (G997); RX only if `process-spawn` also granted. |
-| `logos-core-nim.fs-write` | `src/logos_core/permissions/fs_write.cddl` | Normalized absolute write paths, canonical as for `fs-read` (G997), enforced no-execute (W^X); fails closed if overlapping `store_dir`, `work_dir`, or `endpoint_dir`. |
+| `logos-core-nim.fs-read` | `src/logos_core/permissions/fs_read.cddl` | Normalized absolute read paths, each its own canonical form: a path with a symbolic link on it is refused, by the Runtime and again by the Module Host (*(local)* G997; `origin/master` resolves such paths through `realpath`); RX only if `process-spawn` also granted. |
+| `logos-core-nim.fs-write` | `src/logos_core/permissions/fs_write.cddl` | Normalized absolute write paths, canonical as for `fs-read`, enforced no-execute (W^X); fails closed if overlapping `store_dir`, `work_dir`, or `endpoint_dir`. |
 | `logos-core-nim.net-outbound` | `src/logos_core/permissions/net_outbound.cddl` | Outbound `protocols` (`tcp`/`udp`), `scope` (`loopback`/`any`), `tcp_ports`. |
 | `logos-core-nim.net-listen` | `src/logos_core/permissions/net_listen.cddl` | Inbound listening `protocols`, `scope`, `tcp_ports`. |
-| `logos-core-nim.process-spawn` | `src/logos_core/permissions/process_spawn.cddl` | Subprocess creation (`max_processes` 1..1024). |
-| `logos-core-nim.resources` | `src/logos_core/permissions/resources.cddl` | `max_memory_bytes`, `max_open_files` (>=128), `max_file_size_bytes`, `max_cpu_seconds`. |
+| `logos-core-nim.process-spawn` | `src/logos_core/permissions/process_spawn.cddl` | Subprocess creation (`max_processes` 1..1024 in the schema; every backend refuses a `max_processes` limit). |
+| `logos-core-nim.resources` | `src/logos_core/permissions/resources.cddl` | `max_memory_bytes` (refused by every backend), `max_open_files` (>=128), `max_file_size_bytes`, `max_cpu_seconds`. |
+
+The schemas accept more than the backends enforce; what a backend cannot enforce it refuses, so the realization fails closed. Every advertised backend refuses `process-spawn.max_processes` and `resources.max_memory_bytes`. Linux also refuses `scope: "loopback"`, needs Landlock ABI ≥ 4 for `tcp_ports`, and refuses some TCP/UDP combinations it cannot express (`sandbox.nim`, `host/sandbox_linux.c`).
 
 **Platform Sandbox Backends (`sandbox.nim`):**
-The Loader runs `sandboxCapabilities()` at startup and advertises `placement: "sandbox"` **only** if the host OS supports confinement (otherwise `realize` fails closed with `unsupported-strategy`). What each backend leaves open is listed in [PERMISSIONS.md](PERMISSIONS.md) (G996):
-- **Linux (`host/sandbox_linux.c`):** `setrlimit` → `PR_SET_NO_NEW_PRIVS` → Landlock LSM (ABI 3 or later, Linux 6.2+: below it `sandbox` is not advertised and the host refuses to apply, G996; TCP ports on ABI ≥ 4, abstract-socket/signal scoping on ABI ≥ 6) → seccomp-bpf (with `AUDIT_ARCH_*` verification, `AF_UNIX` blocked, `CLONE_THREAD` permitted for threads while `clone3` returns `ENOSYS`).
-- **macOS (`host/sandbox_darwin.c`):** Probed via `sandbox_check` (fails closed inside nested Seatbelt such as Nix build sandboxes) → `setrlimit` → `sandbox_init` with escaped SBPL rules over canonical paths (a granted path with a symbolic link on it is refused, G997), trailing W^X `noexec`, and `AF_UNIX` denied.
-- **Windows (`transport/io/winhandoff.nim`): not advertised (G998).** The probe answers "unsupported" unless a build sets `-d:lcnWindowsSandbox`, which none does: the backend has never passed a live suite and has known defects (W1–W6). It is AppContainer (`CreateAppContainerProfile` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`) + extended Job Object + child-process mitigation + per-instance scoped DACLs (cleaned up before release confirmation).
+The Loader runs `sandboxCapabilities()` at startup and advertises `placement: "sandbox"` **only** if the host OS supports confinement (otherwise `realize` fails closed with `unsupported-strategy`). What each backend leaves open is listed in [PERMISSIONS.md](PERMISSIONS.md) (*(local)* G996):
+- **Linux (`host/sandbox_linux.c`):** `setrlimit` → `PR_SET_NO_NEW_PRIVS` → Landlock LSM (*(local)* ABI 3 or later, Linux 6.2+: below it `sandbox` is not advertised and the host refuses to apply, G996; `origin/master` has no such floor; TCP ports on ABI ≥ 4, abstract-socket/signal scoping on ABI ≥ 6) → seccomp-bpf (with `AUDIT_ARCH_*` verification; `socket(AF_UNIX, …)` refused, while *(local)* `socketpair(AF_UNIX, SOCK_STREAM|SOCK_SEQPACKET)` is allowed (G1070) and other pairs refused; when `process-spawn` is not granted, fork/exec are refused, `clone` is allowed only with `CLONE_THREAD`, and `clone3` returns `ENOSYS`).
+- **macOS (`host/sandbox_darwin.c`):** Probed via `sandbox_check` (fails closed inside nested Seatbelt such as Nix build sandboxes) → `setrlimit` → `sandbox_init` with escaped SBPL rules over canonical paths (*(local)* a granted path with a symbolic link on it is refused, G997), trailing W^X `noexec`, and `AF_UNIX` denied.
+- **Windows (`transport/io/winhandoff.nim`, `transport/io/sock_win.c`): not advertised** *(local, G998; on `origin/master` Windows is probed with no build gate)*. The probe answers "unsupported" unless a build sets `-d:lcnWindowsSandbox`, which none does: the backend has never passed a live suite and has known defects (W1–W6). It is AppContainer (`CreateAppContainerProfile`, Job Object and DACLs in `winhandoff.nim`; the spawn with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` and the child-process policy in `sock_win.c`) + per-instance scoped DACLs (cleaned up before release confirmation).
+- **View-host confinement** *(local)*: `host/view_host_sandbox.{c,h}` confine Basecamp's QML view host, a process outside the Module Host model, and ship as the `view-host-sandbox` static archive; see [PERMISSIONS.md](PERMISSIONS.md), "The view host".
 - **Brokered Route Connections:** Because sandboxed hosts have `AF_UNIX` blocked and cannot access `runtime.endpoint_dir`, `host/consumer.nim` requests `connect_route(link)` over Lane 0; the Runtime connects to the authorized provider endpoint and passes the connected socket fd via `SCM_RIGHTS` (POSIX) or `WSADuplicateSocketW` (Windows).
 
 ### Core Dump Suppression (`src/logos_core/coredumps.nim`)
 
-Every standalone executable (`logos-module-host`, `logos_remote`, `lcn-pkg`, plus `logosd`, `logosctl`, `logos_keyholder`) calls `guardCoreDumps()` **before** loading modules, snapshots, or keys:
-- **Linux:** Sets `RLIMIT_CORE` soft and hard to `1` (which aborts both file dumps and piped `core_pattern` dumps) **and** writes `0` to `/proc/self/coredump_filter` so no heap, stack, or static memory is dumped.
+`logos-module-host`, `logos_remote`, `lcn-pkg` and `logosd-nim`'s `logos_keyholder` call `guardCoreDumps()` **before** loading modules, snapshots, or keys. `logosd` and `logosctl` use the two-step `holdCoreDumps()` then `settleCoreDumps(allow)`, so that `logosd` can honour its own `allow_core_dumps` setting once its configuration is read:
+- **Linux:** Sets `RLIMIT_CORE` soft and hard to `1` (which aborts both file dumps and piped `core_pattern` dumps; a hard limit already inherited as `0` stays `0`) **and** writes `0` to `/proc/self/coredump_filter` so no heap, stack, or static memory is dumped.
 - **macOS:** Sets `RLIMIT_CORE` soft and hard to `0`.
 - Opt-in debugging override `runtime.allow_core_dumps: true` passes `--allow-core-dumps` and logs a warning that marked payloads and keys may reach core images. `liblogos_runtime` never modifies the embedding host's process limits.
 
@@ -470,7 +495,7 @@ flowchart TB
 
 ## 6. Capability Authority & Audit Evidence
 
-The Capability Authority (`src/logos_core/authority/`, `docs/AUTHORITY-POLICY.md`) runs as the `direct_static` module `logos_capability_authority` on its own dedicated single-owner thread (`authority/core.nim`), communicating over value-only channels. When `policy.kind == "capability-authority"`, it is the sole policy decision point for the Runtime (an embedding host may select `"allow-all"` only for fully trusted local-only deployments; `remote.enabled` refuses `"allow-all"`).
+The Capability Authority (`src/logos_core/authority/`, `docs/AUTHORITY-POLICY.md`) runs as the `direct_static` module `logos_capability_authority` on its own dedicated single-owner thread (`authority/core.nim`), communicating over value-only channels. When `policy.kind == "capability-authority"`, it is the sole policy decision point for the Runtime (an embedding host may select `"allow-all"` only for fully trusted local-only deployments; the in-process remote form, `remote.in_process`, refuses `"allow-all"`, while the out-of-process `runtime.remote_program` form leaves that check to the host, as `logosd` does).
 
 ### Policy Model (`logos-core-nim.authority-policy.v1`, `authority/policy.{cddl,nim}`)
 
@@ -498,13 +523,13 @@ The Capability Authority (`src/logos_core/authority/`, `docs/AUTHORITY-POLICY.md
 - **Revocation & Policy-Change Cascades (`runtime/execauth.nim`, `engine.nim`):** Whenever a grant is revoked, expires, or policy is replaced (`replacePolicy`), the authority emits `grant_changed` / `policy_changed` to the Runtime:
   - Cached decisions dependent on the revoked grant or changed policy revision are evicted immediately.
   - Affected active routes are re-authorized or terminated (`authority-revoked`), closing underlying local/remote sessions and cancelling subscriptions.
-  - Affected running instances whose execution authorization is invalidated—or whose periodic background execution renewal (`execauth.nim`) fails or narrows an installed permission—are stopped immediately (`authority-revoked`) while retaining execution intent and origin for orchestration.
+  - Affected running instances whose execution authorization ends are stopped and end `unloaded` with a `failure` that names the cause, while retaining execution intent and origin for orchestration (`execauth.nim`): a revocation gives `authority-revoked`; a renewal that is denied or narrows an installed permission gives `authority-denied`; a renewal whose evaluation fails is retried, and if the decision's validity ends first the instance stops with `authority-expired`.
 
 ### Durable Persistence, Audit Ring & Signed Call Evidence
 
 - **Authority State (`authority/persist.nim`, `authority/state.cddl`):** Stored in the authority instance's own `0700` state directory (`lock`, `meta.cbor` holding policy digest/revision and last 64 policy changes, `grants/<id>.cbor` fsynced *before* replying or notifying, and `audit/<seq>.cbor` 256-record segments flushed asynchronously).
-- **Fail-Closed Audit Backlog (`authority/audit.nim`):** Evaluation audit records are acknowledged in memory up to a backlog limit of **4,096 unwritten records**; if the backlog fills or a disk write fails, every subsequent `evaluate` fails closed with `authority-unavailable` until persistence recovers.
-- **Runtime Call Records & SLH-DSA Call Evidence (`runtime/callaudit.nim`, `runtime/evidence.nim`, `CA` §9.1):** Distinct from authority audit records, when an `allow` decision specifies `commitment` retention (`request` and/or `response`), the Runtime computes the payload commitments at the invocation boundary and appends a `call` record to its in-memory ring (`call_audit.call_records`, default 4,096) and optional host sink (`runtimeSetCallRecordSink`). `exportCallEvidence(rt, index)` wraps a retained record into a signed **`logos.call-evidence.cose-sign1-slh-dsa-sha2-192s`** container using the Runtime's dedicated 96-byte FIPS 205 evidence key (`call_audit.evidence`).
+- **Fail-Closed Audit Backlog (`authority/audit.nim`):** Evaluation audit records are acknowledged in memory up to a backlog limit of **4,096 unwritten records**; if the backlog fills or a disk write fails, every subsequent `evaluate` fails closed with `authority-unavailable` until persistence recovers. This check runs before any rule is evaluated, so it fails denies too.
+- **Runtime Call Records & SLH-DSA Call Evidence (`runtime/callaudit.nim`, `runtime/evidence.nim`, `CA` §9.1):** Distinct from authority audit records, when an `allow` decision specifies `commitment` retention (`request` and/or `response`), the payload commitments are computed at the invocation boundary (by the Runtime for a direct provider; by the provider's Module Host for a hosted one, which reports them in `call_ended`) and the Runtime appends a `call` record to its in-memory ring (`call_audit.call_records`, default 4,096) and optional host sink (`runtimeSetCallRecordSink`). `exportCallEvidence(rt, index)` wraps a retained record into a signed **`logos.call-evidence.cose-sign1-slh-dsa-sha2-192s`** container using the Runtime's dedicated 96-byte FIPS 205 evidence key (`call_audit.evidence`).
 
 ```mermaid
 flowchart TD
@@ -514,22 +539,24 @@ flowchart TD
   CACHE -->|"Miss"| LANE["Authz Evaluation Lane\n(runtime/authbinding.nim)"]
   CHK -->|"Yes"| LANE
 
-  LANE --> FACTS["Read Protected SharedFacts\n(authority/facts.nim)"]
-  FACTS -->|"Unavailable / missing signer"| FAIL_CLOSED["authority-unavailable\n(Fail Closed)"]
+  LANE --> AUD{"Audit backlog < 4096\n& disk writes healthy?"}
+  AUD -->|"No"| FAIL_CLOSED["authority-unavailable\n(Fail Closed)"]
+  AUD -->|"Yes"| FACTS["Read Protected SharedFacts\n(authority/facts.nim)"]
+  FACTS -->|"Unavailable"| FAIL_CLOSED
   FACTS -->|"OK"| EVAL["Evaluate Policy + Active Grants\n(authority/core.nim)"]
 
-  EVAL --> DENY{"Any matching deny rule?\n(consumer-denied before target-denied)"}
+  EVAL --> SIGNER{"A deny or allow rule could match\nonce a missing signer is known?"}
+  SIGNER -->|"Yes"| FAIL_CLOSED
+  SIGNER -->|"No"| DENY{"Any matching deny rule?\n(consumer-denied before target-denied)"}
   DENY -->|"Yes"| RES_DENY["Deny (consumer-denied / target-denied)"]
   DENY -->|"No"| COVER{"Single allow rule OR single active grant\ncovers ALL requested scopes?"}
-  COVER -->|"Yes"| AUD{"Audit backlog < 4096\n& disk writes healthy?"}
-  AUD -->|"No"| FAIL_CLOSED
-  AUD -->|"Yes"| RES_ALLOW["Allow(decision_id, valid_until,\ncommitment_reqs union)"]
+  COVER -->|"Yes"| RES_ALLOW["Allow(decision_id, valid_until,\ncommitment_reqs union)"]
   COVER -->|"No"| REASON["Deny in spec order:\ngrant-revoked -> grant-expired ->\nscope-denied -> not-granted"]
 
   REV["Grant Revoked / Expired\nor Policy Revision Changed"] --> NOTIFY["grant_changed / policy_changed\n(Runtime-only event)"]
   NOTIFY --> EVICT["Evict Affected Cache Entries"]
   NOTIFY --> REAUTH["Re-evaluate Active Routes\n& Terminate Denied Sessions"]
-  NOTIFY --> STOP["Stop Affected Running Instances\n(authority-revoked, keep intent)"]
+  NOTIFY --> STOP["Stop Affected Running Instances\n(authority-revoked / -denied / -expired,\nkeep intent)"]
 ```
 
 ---
@@ -541,18 +568,18 @@ flowchart TD
 The wire protocol is completely decoupled from OS sockets and event loops so the exact same state machine drives both local Unix streams and remote TLS streams:
 
 - **Framing (`framing.nim`, `TRANSPORT` §2.1):** 4-byte big-endian unsigned length prefix followed by one Logos deterministic-CBOR envelope body (`frame_limit` ≥ 16 MiB, configurable via `app_transport`).
-- **Ten Message Kinds (`envelope.nim`, `protocddl.nim`, `pins.nim`, `TRANSPORT` §1.2–§1.3):**
+- **Ten Message Kinds (`envelope.nim`, `protocddl.nim`, and the mirrored §1.1/§1.3 documents in `src/logos_core/pins.nim`, `TRANSPORT` §1.2–§1.3):**
   `0` `Hello`, `1` `Request`, `2` `Response`, `3` `Subscribe`, `4` `Unsubscribe`, `5` `Event`, `6` `ProtocolError`, `7` `Cancel`, `8` `SubscriptionResult`, `9` `SubscriptionEnd`.
 - **Route Tickets (`ticket.nim`, `hello.nim`, `TRANSPORT` §8.1.1):** `logos.route-ticket.random-256` issues 32 random bytes per route establishment/renewal, stored in the Runtime **only as its BLAKE3-256 digest** (`runtime/sessionauth.nim`), single-use, valid for at most 60 seconds (or the route's expiry if sooner), bound to the exact consumer, provider, contract, and authority decision.
-- **System-Service Sessions (`TRANSPORT` §8.1.2, `runtime/sysbind.nim`):** Used by the Runtime to bind to the hosted `logos_package_manager` over a dedicated pre-wired fd (fd 6) with its own ticket store.
+- **System-Service Sessions (`TRANSPORT` §8.1.2, `runtime/sysbind.nim`):** The Runtime creates a system-service endpoint and hands its listener to the Package Manager's Module Host before the spawn (fd 6; `--system` on Windows). The host serves it, and the Runtime connects to it as a caller with its own ticket store (`sysTickets`). It carries one method, `get_runtime_handoff`, and no events.
 - **Session State Machine & Boundary (`session.nim`, `boundary.nim`, `access.nim`, `limits.nim`):** Enforces request/response correlation, subscription lifecycle, cancellation, route access scope (allowed method/event subtree roots), and payload commitment verification on every message.
 
 ### Local IPC: `logos.local.unix-stream` (`src/logos_core/transport/io/`)
 
-A single Runtime-owned chronos I/O thread (`loop.nim`, `api.nim`) drives all local stream connections via value-only `IoCommand` / `IoEvent` queues:
+Each process that uses the transport runs one chronos I/O thread (`loop.nim`, `api.nim`): the Runtime's, started at open when needed (§4), and each Module Host's own. It drives that process's stream connections via value-only `IoCommand` / `IoEvent` queues:
 
-- **Endpoint Hardening (`endpoint.nim`):** Creates `<endpoint_dir>/<8 hex>/logos_<module>.sock` (shortening the filename automatically when needed for `sun_path` bounds: 104 bytes on macOS, 108 on Linux), requiring an owner-only `0700` directory (or root sticky directory) and `0600` sockets.
-- **Peer Credential Verification (`peercred.nim`, `sock.c`, `sock_win.c`):** Before sending or accepting a single byte of Hello, both sides verify peer identity at the kernel level:
+- **Endpoint Hardening (`endpoint.nim`):** The base `endpoint_dir` must be a real directory owned by the effective user with no group or other write permission, or a root-owned sticky directory. Each endpoint gets a fresh `0700` `<endpoint_dir>/<8 hex>/` directory and a `0600` socket `logos_<module>.sock` (the filename is shortened automatically when needed for `sun_path` bounds: 104 bytes on macOS, 108 on Linux).
+- **Peer Credential Verification (`peercred.nim`, `caller.nim`, `sock.c`, `sock_win.c`, `TRANSPORT` §8.2):** Before sending a single byte of Hello, the caller verifies that the endpoint belongs to the Runtime that bound it; on a mismatch it closes the connection without disclosing the ticket. The callee records the peer's credentials for diagnostics only and admits the consumer by its one-time route ticket. The kernel sources are:
   - **Linux & Android:** `SO_PEERCRED` (UID + PID).
   - **macOS & iOS:** `getpeereid` + `LOCAL_PEERPID`.
   - **Windows (`TRANSPORT` §8.2.1, `winbuild.nim`, `winasync.nim`, `winhandoff.nim`):** Qualified OS + `afunix.sys` build verification, `SIO_AF_UNIX_GETPEERPID` checked against a held `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE` handle, `WSAEventSelect` + chronos waitable readiness, and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` restricted handle inheritance.
@@ -562,22 +589,22 @@ A single Runtime-owned chronos I/O thread (`loop.nim`, `api.nim`) drives all loc
 
 Remote communication connects independently administered Runtimes over mutual-TLS 1.3 (`TRANSPORT` §8.4.1, `docs/REMOTE.md`; `logos.remote.quic` is explicitly out-of-scope and refused fail-closed):
 
-- **Identity, Direct Anchors & Clock Floor (`tls/p256.nim`, `x509.nim`, `trust.nim`, `trustsnap.nim`, `verify.nim`):**
+- **Identity, Direct Anchors & Clock Floor (`tls/p256.nim`, `x509.nim`, `trust.nim`, `trustsnap.nim`, `verify.nim`):** *(The trust-mark text below describes `logosd` together with core; `logosd` keeps the mark and its reestablish command.)*
   - Each Runtime has a persistent lowercase UUIDv4 `runtime_instance_id` and a P-256 self-signed X.509 certificate held by peers as an exact **direct anchor** (DER byte-equal; no external CA chain).
   - Handshakes verify certificate validity against the host wall clock with a hard clock floor (`2026-11-17T00:00:00Z`) to catch epoch resets.
-  - Trust snapshots (`lcn.rch_snapshot`) are loaded offline at startup with strict anti-rollback continuity marks (`remote-trust-mark.cbor`): a stale record, or a key the mark holds that the snapshot omits, refuses the start. A missing mark refuses it too: under logosd always (`logosctl remote trust reestablish --revision N`, G408), and in the in-process form unless the store is new (`remote.in_process.trust_reestablish_revision`, G1002). Deleting the whole store still resets the mark: a store that did not exist, or held nothing but its lock file, when the start took the store lock is new, and its first start takes the snapshot whole (G1002).
-- **Isolated Signing Seam (`tls/signing.nim`, `signsvc.nim`):** on desktop, `logos_remote` processes hold **zero private keys** (G410); the in-process form for mobile gives this up (G1003, below). During each TLS 1.3 handshake, `engine.nim` sends the `CertificateVerify` input over Lane 1 of `remote/carrier.cddl` to the host signing service (`logosd` by default, or isolated `logos_keyholder`), which verifies the fixed TLS role (`client` or `server`), ECDSA P-256 + SHA-256 algorithm, and a token-bucket rate limit (100 sig/s, burst 200).
+  - Trust snapshots (`lcn.rch_snapshot`) are loaded offline at startup with strict anti-rollback continuity marks (`remote-trust-mark.cbor`): a stale record, or a key the mark holds that the snapshot omits, refuses the start. A missing mark refuses it too: under logosd always (`logosctl remote trust reestablish --revision N`, G408), and *(local)* in the in-process form unless the store is new (`remote.in_process.trust_reestablish_revision`, G1002). *(local)* Deleting the whole store still resets the mark: a store that did not exist, or held nothing but its lock file, when the start took the store lock is new, and its first start takes the snapshot whole (G1002).
+- **Isolated Signing Seam (`tls/signing.nim`, `runtime/signsvc.nim`):** on desktop, `logos_remote` processes hold **zero private keys** (G410); the in-process form for mobile gives this up (*(local)* G1003, below). During each TLS 1.3 handshake, `tls/engine.nim` hands the `CertificateVerify` input to a `Signer`; in a `logos_remote` process that signer sends a `sign` request over Lane 1 of `remote/carrier.cddl` to the host's sign hook (under `logosd`, `logosd` itself or the isolated `logos_keyholder`; in the in-process form, `signsvc.nim`), which verifies the fixed TLS role (`client` or `server`), ECDSA P-256 + SHA-256 algorithm, and a token-bucket rate limit (100 sig/s, burst 200).
 - **Process Separation (`src/logos_remote.nim`, `remote/{listener,listener_core,target,target_core}.nim`, `runtime/remotesup.nim`):**
-  - **Listener process** (one per enabled listener record): Accepts inbound TLS 1.3 connections on fd 4, validates peer against the startup trust snapshot, folds failed handshakes (`failfold.nim`), relays remote Runtime Control calls (`runtime/remoterc.nim`) for forwarded consumers, and bridges provider sessions over a **local leg** (`remote/leg.nim`) directly to the provider's served endpoint (direct or hosted) using a Runtime-minted local ticket and RFC 9266 `tls-exporter` channel binding. **No module payload passes through the Runtime engine.**
-  - **Target process** (one per connected remote Runtime): Maintains outbound mTLS connections for `connect_remote` bindings (`runtime/remotesrc.nim`), remote provider routes, and transparent **remote-module facades** (`runtime/facades.nim`, `remote.facades` in `app-config.v1`) with bounded continuation hops (`max_continuation_hops`).
-  - **Parent-Death Coupling:** Every `logos_remote` process registers `PR_SET_PDEATHSIG` (Linux) or a dedicated `kqueue` `NOTE_EXIT` thread (macOS) so it exits cleanly if its parent daemon dies abruptly.
-  - **Durable Disables (`runtime/remoterecords.nim`, `remotepersist.nim`):** Disabling a listener or provider export via Runtime Control persists across restarts (`remote-exposure.cbor`), whereas enabling lasts for the current run only.
+  - **Listener process** (one per enabled listener record): Accepts inbound TLS 1.3 connections on fd 4, validates peer against the startup trust snapshot, folds failed handshakes (`failfold.nim`), relays remote Runtime Control calls (`runtime/remoterc.nim`) for forwarded consumers, and bridges provider sessions over a **local leg** (`remote/leg.nim`) directly to the provider's served endpoint using a Runtime-minted local ticket and RFC 9266 `tls-exporter` channel binding. The listener relays the TLS stream and the leg itself; the Runtime only judges Hello and admits calls. **For a hosted provider no module payload passes through the Runtime process.** For a `direct_*` provider the leg ends at the Runtime process's own endpoint, so the payloads are handled on its I/O thread, the Runtime thread and the call workers (§4, "Payload path").
+  - **Target process** (one per connected remote Runtime, and one per started facade; spawned on demand and ended after a 2 s idle grace): Maintains outbound mTLS connections for `connect_remote` bindings (`runtime/remotesrc.nim`), remote provider routes, and transparent **remote-module facades** (`runtime/facades.nim`, `remote.facades` in `app-config.v1`; facades themselves do no I/O) with bounded continuation hops (`max_continuation_hops`). A hosted consumer's Module Host connects directly to the target process's fd-4 local leg with a local ticket, and the target relays the stream; only Runtime Control for the binding passes through the Runtime. A `direct_*` consumer's link runs on the Runtime's I/O thread and its frames are handled on the Runtime thread.
+  - **Parent-Death Coupling:** Every `logos_remote` process ends when its parent dies: on Linux `PR_SET_PDEATHSIG(SIGKILL)` plus a watcher on the control fd's hang-up; on macOS a `kqueue` `NOTE_EXIT` thread that then calls `exitnow`. Neither path runs cleanup (`logos-sdk-common` `base/parentwatch.nim`).
+  - **Durable Disables:** Disabling a listener or provider export via Runtime Control persists across restarts, whereas enabling lasts for the current run only. Under `logosd`, `logosd` keeps them (`logos_daemon/remoteexposure.nim`, `state/remote-exposure.cbor`); `runtime/remotepersist.nim` is the in-process form's store (`<store_dir>/remote-exposure.cbor`).
   - **Marked Payload Refusal (`runtime/remotemarked.nim`):** Because TLS libraries retain plaintext inside opaque record buffers, routes whose allowed scope includes any `_sensitive` method are refused before ticket issuance (`LOGOS_ERR_INVALID_PARAMS`).
 
 ```mermaid
 flowchart LR
   subgraph NodeA["Source Runtime (Node A)"]
-    CA_MOD["Local Consumer Module\n(Direct or Hosted)"]
+    CA_MOD["Local Consumer Module\n(hosted; a direct one links\nthrough Runtime A's I/O thread)"]
     RT_A["Runtime A\n(facades.nim, remotesrc.nim)"]
     TGT["logos_remote (target role)\nBoringSSL TLS 1.3 Client\n(holds NO private key)"]
     SIGN_A["Signing Service\n(logosd or logos_keyholder)"]
@@ -587,7 +614,7 @@ flowchart LR
     LST["logos_remote (listener role)\nBoringSSL TLS 1.3 Server\n(holds NO private key)"]
     SIGN_B["Signing Service\n(logosd or logos_keyholder)"]
     RT_B["Runtime B\n(remoterc.nim, remoteroutes.nim,\nCapability Authority)"]
-    PROV_B["Exported Provider\n(logos-module-host or direct served endpoint)"]
+    PROV_B["Exported Provider\n(logos-module-host; a direct one is\nserved by Runtime B's own endpoint)"]
   end
 
   CA_MOD -->|"Route via remote facade or connect_remote"| RT_A
@@ -630,7 +657,7 @@ sequenceDiagram
   RTB-->>P: Admit(session, consumer=NodeA/C)
   P-->>LST: HelloAck
   LST-->>RTA: HelloAck
-  Note over C,P: Framed payloads stream end-to-end (Consumer <-> Target <-> Listener <-> Provider) without crossing Runtime B engine
+  Note over C,P: Framed payloads stream end-to-end (Consumer <-> Target <-> Listener <-> Provider) without crossing either Runtime, when both ends are hosted
 ```
 
 ---
@@ -647,12 +674,14 @@ Logos Core separates **mechanism** (the Runtime engine) from **policy of bring-u
   4. **Operational Reconciliation:** Subscribes to five Runtime Control events (`module_state_changed`, `execution_state_changed`, `inventory_changed`, `configuration_state_changed`, `permission_settings_changed`), coalescing callbacks into a 128-slot shared-memory hint ring (overflow triggers a full traversal), plus periodic `resync_ms` full passes.
 - **Guarded Startup Defaults & Ordering (`config.cddl`, `settings.nim`):** Applies configured `defaults` (`start` or `stop`) **only** while an instance's durable intent is `uninitialized`—never overriding an operator's persisted intent after a restart. Respects `ordering` prerequisites (`dependent` waits until `prerequisite` is `ready`) and dispatches up to 16 concurrent asynchronous lifecycle calls (`prepare_call`), re-reading `get_readiness` after every completion.
 - **Restart Policy & Persistent Retry Accounting (`policy.nim`, `accounting.nim`, `state.cddl`):**
-  - Supports `disabled` (mandatory on mobile for single-instance-per-process modules like `storage`, `delivery`, `rln`) and `backoff` (`initial_delay_ms`, `max_delay_ms`, `multiplier`, optional `max_attempts`, `stable_ms`).
+  - Supports `disabled` and `backoff` (`initial_delay_ms`, `max_delay_ms`, `multiplier`, optional `max_attempts`, `stable_ms`).
   - Persists per-instance retry episodes keyed by `intent_revision` to `<state_dir>/orchestrator-state.cbor`. Distinguishes **resumptions** (recovery after permission reconciliation or enforcement stops, which do not burn retry budget) from **failure retries**.
-- **W3-S Stop & Two-Phase Shutdown Preparation (`prepare.nim`):**
-  - Before stopping a module or shutting down the Runtime, a host can ask the orchestrator's preparation service to invoke deployment-configured preparation methods (e.g., flushing state or draining connections) in reverse dependency order.
+  - [MOBILE.md](MOBILE.md) makes `disabled` a deployment rule on mobile for single-instance-per-process modules such as `storage`, `delivery` and `rln`; the code does not enforce it.
+- **Stop & Two-Phase Shutdown Preparation (`orchestration.nim`, `prepare.nim`):**
+  - Before stopping a module or shutting down the Runtime, a host can ask the orchestrator's preparation service to invoke deployment-configured preparation methods (e.g., flushing state or draining connections). `prepareForStop(runtimeId, module, instance)` prepares only the instance being stopped. `prepareForShutdown(runtimeId, preparations, prepareGraceMs)` prepares every configured member, dependents before their prerequisites.
   - Each preparation opens an ephemeral single-method route (`lprep-*` key), invokes the method with its bounded deadline (up to 16 concurrent), releases the route, and refuses any `_sensitive` method (since preparation requests are deployment configuration).
-  - A shutdown preparation phase **quiesces** the orchestrator (suppressing `start_module`/`recover_module` for up to `QuiesceLimitMs` = 60 s or until `endPreparation` / destroy). If an operator aborts or a phase fails, `undoPreparation` executes the configured `undo` method for already-prepared instances.
+  - A shutdown preparation phase **quiesces** the orchestrator (suppressing `start_module`/`recover_module` for up to `QuiesceLimitMs` = 60 s or until `endPreparation` / destroy).
+  - Undo is for a stop or shutdown that did not happen. `undoPreparation(runtimeId, module, instance)` runs the configured `undo` method for one instance whose stop was refused (or whose outcome is unknown) after it was prepared or timed out. `endPreparation(runtimeId, prepareGraceMs)`, called when a shutdown phase is not followed by a shutdown, ends quiescing and runs `undo` for the prepared or timed-out members, prerequisites first. A failed phase triggers no undo by itself. `cancelPreparation` aborts a running phase.
 
 ```mermaid
 sequenceDiagram
@@ -671,8 +700,8 @@ sequenceDiagram
   Orch->>RT: start_module(ModB) [now that ModA is ready]
   RT-->>Orch: module_state_changed(ModB -> ready)
 
-  Note over Host,ModA: W3-S Two-Phase Graceful Shutdown
-  Host->>Orch: prepareShutdown(preparations, grace_ms)
+  Note over Host,ModA: Two-Phase Graceful Shutdown
+  Host->>Orch: prepareForShutdown(runtimeId, preparations, prepareGraceMs)
   Orch->>Orch: Enter quiesced mode (block new starts/recoveries)
   Orch->>RT: Open ephemeral single-method route to ModB
   Orch->>ModB: Call prepare method (dependent before prerequisite)
@@ -684,15 +713,16 @@ sequenceDiagram
   Orch->>RT: Close route to ModA
   Orch-->>Host: PreparationReport(outcomes)
 
-  alt Abort / Undo Requested
-    Host->>Orch: undoPreparation()
-    Orch->>ModA: Call undo method (prepared members)
-    Orch->>Orch: Leave quiesced mode (endPreparation)
+  alt Shutdown refused or not carried out
+    Host->>Orch: endPreparation(runtimeId, prepareGraceMs)
+    Orch->>Orch: Leave quiesced mode
+    Orch->>ModA: Call undo method (prepared / timed-out members, prerequisites first)
+    Orch->>ModB: Call undo method
   else Proceed to Shutdown
     Host->>RT: logos_runtime_request_shutdown()
-    RT->>ModB: Stop & drain -> _MODULE_destroy -> release
+    RT->>ModB: Stop & drain -> _MODULE_destroy -> release (dependents first)
     RT->>ModA: Stop & drain -> _MODULE_destroy -> release
-    RT->>Orch: Stop -> _MODULE_destroy -> release
+    Note over RT,Orch: The orchestrator is released like any instance; no rule makes it last
     Host->>RT: logos_runtime_wait_for_shutdown() -> LOGOS_OK
   end
 ```
@@ -721,10 +751,10 @@ Resolution (`PM` §11) is implemented as a deterministic, heap-allocated, **resu
 
 ### The Hosted `logos_package_manager` Service (`src/logos_core/pm/`, `src/logos_package_manager.nim`)
 
-`logos_package_manager` runs in its own `hosted_dynamic` Module Host process as the reserved instance `package_manager` (`docs/PACKAGE-MANAGER.md`):
+The reserved module `logos_package_manager` runs in its own `hosted_dynamic` Module Host process (placement `process` or `sandbox`), as the instance the host's top-level `package_manager` entry names (`logosd` calls it `package_manager`; `runtime/host_config.nim`, `docs/PACKAGE-MANAGER.md`):
 
 - **Protected Input (`pm/input.{cddl,nim}`):** Delivered via `<state_dir>/.lcn-protected-input` (`SideTable` protected realization input, never via module configuration), supplying the accepted `trust.v2` bytes, `lcn.storage_fetch` provider bindings, pinned catalog `{storage, object, digest}`, required `resolver_limits`, operational bounds, and authorized `readers`.
-- **Zero Linked Storage Library:** All catalog and archive bytes are fetched exclusively over Runtime routes to `lcn.storage_fetch` providers (`pm/fetcher.nim`, `pm/shell.nim`, 1 MiB chunked reads with bounded retries). Flake check `lint-nostorage` guarantees no storage library ever enters `pm/` or `package/` dependencies.
+- **Zero Linked Storage Library:** All catalog and archive bytes are fetched exclusively over Runtime routes to `lcn.storage_fetch` providers (`pm/fetcher.nim`, `pm/shell.nim`, 1 MiB chunked reads with bounded retries), on the Package Manager host's own connections. With a hosted storage provider the bytes go host to host; with a `direct_*` one they pass through the Runtime process (§4, "Payload path"). Flake check `lint-nostorage` guarantees no storage library ever enters `pm/` or `package/` dependencies.
 - **Catalog Pinning & Verification Cache (`pm/catalog.{cddl,nim}`, `pm/vcache.nim`):** The catalog document is verified against its operator-pinned BLAKE3-256 digest and checked for monotonic `sequence` against `catalog.kept` (anti-mistype continuity, making no freshness claim). An LRU in-memory verification cache (bounded by `cache_entries` and 256 KiB per entry) caches verified inspections by archive BLAKE3-256, re-checking every cache hit against the active trust anchors (`PKG-0077`).
 - **Spooled Atomic Extraction & Installed Store (`pm/worker.nim`, `jobs.nim`, `spool.nim`, `extract.nim`, `store.nim`, `installed.{cddl,nim}`, `admission.nim`):**
   - Archives (up to 1 GiB) are streamed to disk spool files—never buffered whole in memory—verified by the background worker, and extracted via POSIX descriptor-relative syscalls (`openat` / `O_NOFOLLOW`) into staged directories before atomic commit into the installed index.
@@ -760,7 +790,7 @@ flowchart LR
 
   LGX --> OBJ
   CAT --> OBJ
-  OBJ -->|"1 MiB chunked read_object\n(peer-to-peer local-transport)"| ENG
+  OBJ -->|"1 MiB chunked read_object\n(local-transport, host to host\nfor a hosted provider)"| ENG
   PIN --> ENG
   ENG <--> VC
   ENG <-->|"Ref-free jobs"| WRK
@@ -778,18 +808,20 @@ flowchart LR
 
 `logos-core-nim` enforces strict separation between **structural validation** (deterministic CBOR, CDDL schema conformance, valid commitments) and **trust decisions** (who signed a package, which Runtime enrolled a peer certificate, which policy rule grants a capability). Neither a module, a catalog, a Storage provider, nor a remote peer can inject trust anchors, bypass admission, or forge caller identity:
 
-- **Caller Authentication Is Always Bound to the Channel:** Direct bindings, Module Host carriers, local Unix-stream peer credentials + one-time tickets, and mTLS direct-anchor certificates + `tls-exporter` channel bindings determine caller identity—never a field inside a payload.
-- **Fail-Closed Defaults Everywhere:** Missing sandbox capability omits `sandbox` placement; missing audit capacity closes evaluation; missing signer facts close signer-dependent decisions; stale remote trust marks or unsupported profile selections (QUIC, Nix, SLSA provenance, catalog freshness profiles) refuse startup rather than downgrading silently.
+- **Caller Authentication Is Always Bound to the Channel:** Direct bindings, Module Host carriers, Runtime-minted one-time route tickets (local Unix stream), and mTLS direct-anchor certificates + `tls-exporter` channel bindings determine caller identity—never a field inside a payload. Peer credentials on a Unix stream work the other way: they let the caller authenticate the endpoint, that is, the Runtime that bound the listener (`TRANSPORT` §8.2).
+- **Fail-Closed Defaults Everywhere:** Missing sandbox capability omits `sandbox` placement; missing audit capacity closes evaluation; missing signer facts close signer-dependent decisions; stale remote trust marks or unsupported profile selections (QUIC, Nix, SLSA provenance, catalog freshness profiles) refuse startup rather than downgrading silently. (The in-process part of the missing-mark rule is *(local)*, G1002.)
 
 ### `_sensitive` Payload Erasure Lifecycle (`INTERFACE` §1.2.1, §1.4.1)
 
 Contracts may mark sensitive request or response declarations with `_sensitive = ["..."]`. Because sensitivity participates in canonical schema identity, neither providers nor callers can strip it:
 
 - **Explicit Buffer Wiping:** Across the Runtime, served endpoints, Module Host, transport buffers, commitment intermediates, hashers, and `lcn-gen`-generated codecs, every owned copy of a marked payload is zeroed before deallocation or reuse (`logos_sdk_common/base/wipe`), including on validation failures, cancellations, and errors.
-- **ORC/ARC Requirement:** Marked contracts are permitted only in ORC/ARC builds (which provide deterministic destructor/wipe control); `refc` Runtime or Module Host builds refuse every marked contract before route establishment.
+- **ORC/ARC Requirement:** Marked contracts are permitted only in ORC/ARC builds (which provide deterministic destructor/wipe control); `refc` Runtime or Module Host builds refuse every marked contract before route establishment, with `LOGOS_ERR_MODULE`.
 - **Zero Leakage:** Marked payloads and their `value_root`s never enter logs, diagnostics, carrier metadata, or `INVALID_PARAMS` error details (error reporting stops before any payload-derived key).
 - **Policy Retention Conflict Refusal:** If active Capability Authority policy requires retaining the value commitment of a marked payload (`call_audit`), the Runtime refuses the call with `LOGOS_ERR_NOT_AUTHORISED` **before** dispatch (`IFC-0581`).
 - **Remote Prohibition (`runtime/remotemarked.nim`):** Remote transport profiles (`logos.remote.tls-tcp`, `logos.remote.quic`) cannot guarantee erasure inside third-party TLS record buffers, so any remote route whose allowed scope covers a marked method is rejected with `LOGOS_ERR_INVALID_PARAMS`.
+
+The diagram below shows the boundary role. For a direct provider that is the Runtime; for a hosted provider it is the provider's Module Host, which validates, runs and commits the call itself, while the Runtime receives only `io_dispatch` without params and answers with `admit_verdict`, which is where the retention refusal (`IFC-0581`) is decided. The host then reports only the requested commitments in `call_ended`.
 
 ```mermaid
 sequenceDiagram
@@ -797,8 +829,8 @@ sequenceDiagram
   participant Host as Embedding Host
   participant ST as SideTable & Loader
   participant C as Consumer (ORC build)
-  participant RT as Runtime / Boundary
-  participant P as Provider (Direct or Hosted)
+  participant RT as Boundary (Runtime for direct; provider's Module Host for hosted)
+  participant P as Provider
 
   Note over Host,ST: Protected Realization Input Lifecycle (non-secret deployment config)
   Host->>ST: app-config.v1 protected_inputs (or replaceProtected while unloaded)
@@ -809,7 +841,7 @@ sequenceDiagram
   Note over C,P: Marked _sensitive Payload Invocation Lifecycle
   C->>RT: establish_route(contract with _sensitive)
   alt Remote Transport or refc Build
-    RT-->>C: Refused (LOGOS_ERR_INVALID_PARAMS / unsupported)
+    RT-->>C: Refused (remote: LOGOS_ERR_INVALID_PARAMS; refc: LOGOS_ERR_MODULE)
   else Local ORC/ARC Route
     RT-->>C: Route Established
     C->>RT: call(marked_method, sensitive_params)
@@ -831,11 +863,11 @@ sequenceDiagram
 
 - **Crash-Safe Persistence (`src/logos_core/durable.nim`):** Every durable file (Runtime store, Capability Authority metadata & grants, remote exposure & trust marks, orchestrator retry accounting, Package Manager kept catalog & installed index) is written to `<name>.tmp`, flushed to storage (`fsync` on Linux, `fcntl(F_FULLFSYNC)` on macOS, `FlushFileBuffers` + `MOVEFILE_WRITE_THROUGH` on Windows), atomically renamed, and parent-directory synced. Directories enforce exclusive `flock`/`LockFileEx` locks and strict owner-only permissions (`0700` dirs, `0600` files, or self-only Windows DACLs).
 - **Automated Architectural & Conformance Gates (`nix flake check`):**
-  - `spectrace check` / `spectrace gate`: Verifies every pinned spec unit across all 12 specifications has live test or inspection coverage (0 deferred units across Tiers 1–5).
+  - `spec-ledger` (runs `spectrace check`), `spec-gate`, `spec-mirrors`, `spec-pins`, `spec-owners`, `spec-pending`: verify that every pinned unit in core's nine ledgers (TRN, IFC, RUN, CFG, LDR, PKG, CAP, SEC, BCP) has live test or inspection coverage (0 deferred units across Tiers 1–5), and that pins and mirrors match the spec text. The cdCDDLe, COMMITMENT and HASH ledgers are gated in `logos-sdk-common`.
   - `no-test-hooks`: Guarantees test-only hooks (`-d:lcnTestHooks`, `-d:logosTestSigning`, `testsigner.nim`) never appear in release binaries.
-  - `lint-nostorage`: Enforces that `pm/` and `package/` never link a storage implementation library.
-  - `mobile-audit`: Enforces exact symbol export lists, zero cross-library dynamic links, 16 KiB Android page alignment, and zero `dlopen`/`dlsym`/`fork`/`exec*` references in mobile builds.
-  - Sanitizers (`nimble --useSystemNim test_asan`, `test_tsan`) and multi-GC test suites (`test`, `test_refc`, `test_release`).
+  - `lint-nostorage`: Enforces that `pm/` and `package/` never link a storage implementation library (it also checks every dependency list).
+  - `mobile-audit` (`logos-sdk-common`'s `tools/libaudit.py`): run while installing the Android runtime libraries (`logos-runtime-android-{x86_64,arm64}`, which are checks where Android outputs exist) and by the `build-ios-runtime` app, which is not a check. It enforces exact symbol export lists, dynamic links to platform libraries only (Android: libc, libm, libdl, liblog; iOS: libSystem, libc++), 16 KiB Android page alignment, and zero `dlopen`/`dlsym`/`fork`/`exec*` references.
+  - Per-suite flake checks `<suite>-{orc,refc,orc-release}`, plus `-asan`, `-tsan` and `-msan` on Linux. The same runs exist as nimble tasks: `test`, `test_refc`, `test_release` (orc with `-d:release`), `test_asan`, `test_tsan`, `test_msan`.
 
 ### Deep-Dive Documentation Index
 
@@ -843,7 +875,7 @@ sequenceDiagram
 |---|---|
 | [HOST-CONFIG.md](HOST-CONFIG.md) | Complete schema and field reference for `logos-core-nim.app-config.v1`, deadlines, state transfers, protected inputs, and `lcn_orchestrator` duties. |
 | [AUTHORITY-POLICY.md](AUTHORITY-POLICY.md) | Complete specification of `logos-core-nim.authority-policy.v1`, G47 facts, rule/scope semantics, limits, audit retention, and `watch_changes`. |
-| [PERMISSIONS.md](PERMISSIONS.md) | `permission-profile.v1` and `permission-profile.v2`, the 7 permission definitions, the Linux and macOS sandbox enforcement matrices (Windows not advertised), what each leaves open, and fail-closed boundaries. |
+| [PERMISSIONS.md](PERMISSIONS.md) | `permission-profile.v1` and `permission-profile.v2`, the 7 permission definitions, the Linux and macOS sandbox enforcement matrices, and fail-closed boundaries; *(local)* Windows not advertised, what each backend leaves open, and the view-host section. |
 | [REMOTE.md](REMOTE.md) | `logos.remote.tls-tcp` operator guide: UUIDv4 identities, direct-anchor enrollment, key cutover rotation, signing seam (`logos_keyholder`), listeners, exports, and remote Runtime Control. |
 | [PACKAGE-MANAGER.md](PACKAGE-MANAGER.md) | `logos_package_manager` internals: protected input, pinned catalog, `lcn.storage_fetch` retrieval, verification cache, resumable resolution, spooling, and installed state. |
 | [MOBILE.md](MOBILE.md) | Direct-static embedding guide for Android (API 33+) and iOS (15.0+), mandatory host rules, in-process remote transport, backup exclusions, and module matrix. |
