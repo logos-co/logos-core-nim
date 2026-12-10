@@ -621,8 +621,10 @@ when defined(posix):
       withConfig = false,
       extraData = "",
       implements: seq[Digest] = @[],
+      requests = true,
   ): seq[byte] =
     ## Builds a real signed LGX package containing `binBytes` for every host variant.
+    ## Without `requests` its manifest requests no permission.
     let binRel =
       when defined(macosx):
         "lib/lib" & artId & ".dylib"
@@ -654,18 +656,19 @@ when defined(posix):
       )
     )
     # Requested permission with explanatory reason (PKG-0335).
-    modEntries.add(
-      (
-        cbor("requested_permissions"),
-        cborArray(
-          cborMap(
-            (cbor("permission"), cbor("host-ambient")),
-            (cbor("constraints"), cbor(encodeCbor(cborMap()))),
-            (cbor("reason"), cbor("telemetry reading")),
-          )
-        ),
+    if requests:
+      modEntries.add(
+        (
+          cbor("requested_permissions"),
+          cborArray(
+            cborMap(
+              (cbor("permission"), cbor("host-ambient")),
+              (cbor("constraints"), cbor(encodeCbor(cborMap()))),
+              (cbor("reason"), cbor("telemetry reading")),
+            )
+          ),
+        )
       )
-    )
     var artList = @[
       cborMap(
         (cbor("id"), cbor(artId)),
@@ -753,6 +756,7 @@ when defined(posix):
       primary = Opt.some(meterRoot),
       extraExtends: seq[Digest] = @[],
       extraData = "",
+      requests = true,
   ): seq[byte] =
     buildModulePackage(
       name,
@@ -766,6 +770,7 @@ when defined(posix):
       extraExtends,
       withConfig = false,
       extraData = extraData,
+      requests = requests,
     )
 
   # Build the signed LGX packages once (SLH-DSA signing takes ~1s each).
@@ -847,6 +852,9 @@ when defined(posix):
     )
     # Another package with the same module and a higher version.
     pkgOther900 = buildMeterPackage("logos.other", "9.0.0", "org1", orgKey1)
+    # [G970] The same package requesting no permission.
+    pkgOther900Bare =
+      buildMeterPackage("logos.other", "9.0.0", "org1", orgKey1, requests = false)
     allPkgs = @[
       "logos.badext", "logos.fetch", "logos.fetchless", "logos.fetchmore",
       "logos.meter", "logos.other", "logos.probe", "logos.tuner", "logos.wrong",
@@ -2338,7 +2346,11 @@ when defined(posix):
         stateDir,
         "f",
         catMain,
-        [("meter-1.0.0", pkgMeter100), ("meter-2.0.0", pkgMeter200)],
+        [
+          ("meter-1.0.0", pkgMeter100),
+          ("meter-2.0.0", pkgMeter200),
+          ("other-9.0.0", pkgOther900Bare),
+        ],
       )
 
       let policyBytesRaw = policyBytes(
@@ -2623,11 +2635,12 @@ when defined(posix):
       check hInfo.signerPublicKey == @orgPub1
       check hInfo.primaryContract == Opt.some(meterRoot)
       check hInfo.providerId.len > 0
-      # [IMPL; basecamp per-app §2.5] the verified requested permissions, as
-      # declared (PKG-0335), for logosd's permission-set check.
+      # [G970] the verified requested permissions, as declared (PKG-0335),
+      # for logosd's permission-set check; the reason crosses with them.
       check hInfo.requestedPermissions.len == 1
       check hInfo.requestedPermissions[0].permission == "host-ambient"
       check hInfo.requestedPermissions[0].constraints == encodeCbor(cborMap())
+      check hInfo.requestedPermissions[0].reason == Opt.some("telemetry reading")
 
       # Verify facts table populated selection.package and selection.signer (orgPub1),
       # so a rule naming signers: [orgPub2] denies starting instId.
@@ -2749,6 +2762,19 @@ when defined(posix):
         LogosNSRuntimeControlRetireModuleResponse.decode(retRes.response).tryGet
       check retResp.kind == LogosNSRuntimeControlRetireModuleResponseKind.Map
       check retiredCount.load == 1
+
+      # [G970] A package that requests nothing: its handoff's list is empty.
+      installPkg(pm, "logos.other", "9.0.0")
+      check ErrorCode(
+        runtimeSetPackagePin(rt, MeterModule, "logos.other", "9.0.0").code
+      ) == ecOk
+      let bare = createViaRc(rc, MeterModule, "ca-k9")
+      check bare.kind ==
+        LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module
+      let bareInfo =
+        runtimeInstanceHandoff(rt, bare.arm_Map_instance_module.instance).tryGet
+      check bareInfo.resolved and bareInfo.package == "logos.other"
+      check bareInfo.requestedPermissions.len == 0
 
     test "[PKG-0423] [RUN-0996] signer-based policy facts: form (a)/(b), targets/providers/consumer subject, negative matching, grants & audit":
       let baseDir = work / "pkg-signer-policy"

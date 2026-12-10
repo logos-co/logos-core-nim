@@ -443,9 +443,10 @@ type
     implements*: seq[Digest]
     extends*: seq[Digest]
     requestedPermissions*: seq[RequestedPermission]
-      ## [IMPL; basecamp per-app §2.5] the verified handoff's
-      ## `requested_permissions`, as declared (PKG-0335): logosd limits a
-      ## package instance's permission settings to them.
+      ## [G970] the verified handoff's `requested_permissions`, as declared
+      ## (PKG-0335): logosd limits a package instance's permission settings to
+      ## them. Each `reason` crosses too: it is the package's own text, so
+      ## whoever shows it clips and escapes it; logosd's check ignores it.
     resolved*: bool
 
   ExposureField* = enum
