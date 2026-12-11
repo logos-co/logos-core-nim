@@ -11,9 +11,13 @@
 ## The new thread is set up as the worker is (`setup`), so every thread-kind
 ## marker the handler's rules read is on it.
 ##
-## Every hosted suite then delivers each module callback once on a thread that
-## module's library never saw, and under orc without `useMalloc` a missing
-## registration faults there. A module compiled into the Runtime's own image
+## A callback met this way runs once on a thread its module's library never
+## saw, and under orc without `useMalloc` a missing registration faults there.
+## The Runtime's workers do it in every suite, whose Runtime is built with test
+## hooks. The Module Host's workers do it only in a host built with test hooks:
+## the suites' own host is built without them (`testing/modulehostbuild`), and
+## today only `test_hosted_routes` S-18d and S-18e run one (DECISIONS G466,
+## narrowed 2026-12-11). A module compiled into the Runtime's own image
 ## shares its Nim runtime, which registered the thread, so there it proves
 ## nothing; the probe (`logos_sdk_common/testing/freshthread`) covers that case.
 ## Events a direct route delivers on the publishing thread stay there

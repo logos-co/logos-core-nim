@@ -3868,7 +3868,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   admitted before its route ended and looked up after found its subscription deactivated, and answered INVALID_PARAMS
   ("no active subscription of this handle has that id") instead of the route's code. It never waited. Now, under the
   lock, a handle whose route has a cause answers that cause first, "the handle's path ended", as the Runtime's
-  admission and a direct handle (`linkUnsubscribe`) do. A separate commit, which Fable's review may drop.
+  admission and a direct handle (`linkUnsubscribe`) do.
 - **Tests:** `test_hosted_routes`, all POSIX only: nothing stops a Windows process without ending it.
   - S-18c: a consumer's thread inside a route `subscribe` or `unsubscribe` when the consumer stops, hosted and
     direct, with the provider's host suspended. The call returns NOT_READY, "the handle's path ended", and the stop
@@ -15407,10 +15407,14 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
   (Runtime Control drains, transported subscription drains, subscription-end reports), the Module
   Host's consumer workers (drains, end observers, subscription-end reports, completions) and the
   Runtime Control binding's event and completion pools. Each callback's pointer is read under the
-  lock its delivery reads it under. Outside test hooks it is the call itself. Every hosted suite
-  then delivers each module callback once on a thread its library never saw; a module compiled into
-  the test program shares that program's runtime, which registered the new thread, so there it shows
-  nothing and the probe covers it.
+  lock its delivery reads it under. Outside test hooks it is the call itself. **Where it runs
+  (narrowed 2026-12-11; Fable's route-subscribe-stop code review, planning):** the Runtime's workers
+  do it in every suite, whose Runtime is built with test hooks. The Module Host's workers do it only
+  in a host built with test hooks. The suites' own host is built without them
+  (`testing/modulehostbuild`), and today only `test_hosted_routes` S-18d and S-18e run one
+  (`moduleHostProgramWithHooks`, G1071). Building the suites' host with test hooks is a step of its
+  own after v0.6.1. A module compiled into the test program shares that program's runtime, which
+  registered the new thread, so there it shows nothing and the probe covers it.
 - **Direct-route events stay on the publishing thread** (planning). A direct publish runs every
   applicable subscriber callback on the publishing thread before it returns (INTERFACE l.1918-1920),
   and the Runtime must not put an event-delivery thread in its place (RUNTIME l.1100-1103); moving
