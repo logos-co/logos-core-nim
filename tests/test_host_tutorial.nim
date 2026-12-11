@@ -1184,6 +1184,12 @@ extern "C" {
 #include <thread>
 #include <vector>
 
+// How long the host waits for its modules: the doc's 15 s. The test passes a
+// longer bound for sanitizer builds.
+#ifndef HOST_WAIT_MS
+#define HOST_WAIT_MS 15000
+#endif
+
 namespace {
 
 volatile std::sig_atomic_t g_stop_server = 0;
@@ -1288,7 +1294,7 @@ int main(int argc, char** argv) {
             sigaction(SIGTERM, &sa_stop, nullptr);
 
             char provider_id[128] = {0};
-            if (app_bridge_export_counter(listen_host.c_str(), listen_port, 15000,
+            if (app_bridge_export_counter(listen_host.c_str(), listen_port, HOST_WAIT_MS,
                                           provider_id, sizeof(provider_id),
                                           err, sizeof(err)) == 0) {
                 say("SERVER_READY ", listen_host, ":", listen_port, " provider=", provider_id);
@@ -1299,7 +1305,7 @@ int main(int argc, char** argv) {
             } else {
                 std::cerr << "host_app: export_counter failed: " << err << "\n";
             }
-        } else if (app_bridge_wait_ready(15000, err, sizeof(err)) != 0) {
+        } else if (app_bridge_wait_ready(HOST_WAIT_MS, err, sizeof(err)) != 0) {
             std::cerr << "host_app: wait_ready failed: " << err << "\n";
         } else {
             const std::uint64_t batch[3] = {10, 25, 5};
@@ -1622,10 +1628,14 @@ int main(int argc, char** argv) {
           extraObjs.add(sanObj)
 
         let hostApp = work / "host_app"
+        # [IMPL] The host's waits for its modules: the doc's 15 s, times `Slow`.
+        # Under TSan the Runtime's start, the authority's and the counter's Module
+        # Host take most of 15 s on an idle machine (11.8 s measured on Linux).
+        let waitMs = "-DHOST_WAIT_MS=" & $(15_000 * Slow)
         var cxxCmd =
           @[
             cxxCompiler(), "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wpedantic",
-            "-Werror", "-pthread", "-Iinclude", "-Igenerated", "host_app.cpp",
+            "-Werror", "-pthread", "-Iinclude", "-Igenerated", waitMs, "host_app.cpp",
           ] & extraObjs &
           @[
             "-L" & (work / "lib"),
