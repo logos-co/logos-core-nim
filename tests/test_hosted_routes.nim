@@ -2487,6 +2487,7 @@ when defined(posix) or defined(windows):
         check "the handle's path ended" in s.outcome
         check s.state == ord(msUnloaded)
         check s.took < initDuration(seconds = Within)
+        check not e.diagnostics().anyIt("stop deadline" in it)
         check c.linesOf("destroyed").len == 1
         if pid > 0:
           check signalPid(pid, SIGCONT) == 0
