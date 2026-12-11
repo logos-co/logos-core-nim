@@ -1248,6 +1248,22 @@ whitespace, comments, declaration placement permitted by §2.1, include layout a
   the engine's encoded bytes, each its own deterministic encoding.
 - **Status:** built 5-6a-1 (I140).
 
+### G986 — A module's events carry no secret
+- **Kind:** IMPL, on the Basecamp plan's condition BC-C3 (plan §6.2; port review §1.7, partly met) · **Specs:**
+  INTERFACE §1.5 l.390-400 (an event's body is a map, its name ends in `_event`, at most 128 ASCII bytes: mandated,
+  labelled `[SPEC INTERFACE §1.5]`, not this row); INTERFACE l.211-215 (`_sensitive` names method request and
+  response declarations only).
+- **Decision:** an event carries no secret, receipt, raw intent payload, passphrase or key. INTERFACE gives an event
+  no `_sensitive` mark, so such a value on an event would be neither wiped nor kept off remote routes. A module that
+  must hand one out does so in a method response it marks `_sensitive`, to a caller the Capability Authority allows.
+- **Enforced by:** review only. Basecamp's `CborListSource` checks an event name's suffix and length (it accepts any
+  printable ASCII) and nothing checks an event's fields.
+- **Open:** chat_module's `content` (the plaintext of end-to-end encrypted chat) is in method payloads that are not
+  `_sensitive`. That is the chat contract question (§6 step 6), not this row.
+- **Status:** intents_module's C++ labels name it (`bc-fixes/presenter-settings`). Its contract's `.cddl` labels and
+  logos-blockchain-ui's wait for each contract's next change; blockchain-ui's `tools/embed_schema_cbor.py` (its
+  BC-C10) goes with step 12's deletion of the app copies.
+
 ## 4. Error codes the specs require but do not assign
 
 Background: INTERFACE §5.1 fixes a closed registry (0 OK, 1 METHOD_NOT_FOUND, 2 INVALID_PARAMS,
@@ -6941,6 +6957,7 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   The Package Manager's shell reads it once in `_MODULE_init` (`readProtectedInput`, bounded at 16 MiB) and logs a
   refusal, since the Runtime records only `_MODULE_init`'s code.
 - **Status:** decided 2026-11-21 (planning's ruling Q4 on the plan); built in part 5-3b-2 (I116).
+  Amended by G965 (2026-12-09): an unloaded instance's protected input may be replaced.
 
 ### G401 — The catalog document, the protected catalog and its acquisition
 - **Kind:** FREE (amends G90, replaces G150; Tier 5 step 5-3b; plan §3.3) · **Specs:** PACKAGE MANAGER l.834-835
@@ -9159,6 +9176,99 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
 
 ---
 
+### G964 — The Package Manager's Storage bindings in logosd, and their locators
+- **Kind:** owner decision (2026-12-09) for `https_fetch_module`; IMPL for the record · **Specs:** PM l.857.
+- **Decision:** the record names three bindings and their locator encodings:
+  - `lcn_local_store`: a 32-byte BLAKE3-256 digest, the file `<root>/<64 lowercase hex>`;
+  - `storage_module`: a binary manifest CID (logos-sdk-nim STORAGE-FETCH.md §5);
+  - `https_fetch_module`: the bytes of an `https://` URL, at most 4096, with no fragment or userinfo. It refuses private
+    and special addresses at lookup and at every redirect.
+
+  logosd is to ship `https_fetch_module` (owner, 2026-12-09); this logosd does not yet.
+- **Open:** the host allowlist and method-narrowed routes for `https_fetch_module`, and whether `lcn_local_store`
+  stays. Both go to Fable, then the owner (§6 step 6).
+- **Status:** recorded in logosd's DEPLOYMENT.md §1 (`bc-fixes/per-app-views`). Shipping `https_fetch_module` is a
+  later step.
+
+### G965 — G400 amended: the protected input of an unloaded instance may be replaced
+- **Kind:** IMPL, amending G400, on the owner's O-BC1 (2026-12-06; `owner-decisions.md` l.119) · **Specs:** LOADER
+  l.368-370 (the bytes' digest is in the realization request's key, so a swap needs no realization to exist);
+  RUNTIME §13.3 l.3884-3895 (the C library's six functions).
+- **What G400 said:** the engine copies each protected input into the side table once, before any thread starts, and
+  keeps it for the instance's life.
+- **Decision:**
+  - An in-process host may replace an instance's protected input: `runtimeReplaceProtectedInput` (Nim only, never in
+    `liblogos_runtime`; RUN-0849's test keeps the export list at six).
+  - The engine accepts it only while the instance is `unloaded` with nothing in flight: no attempt, teardown,
+    realization, calls in flight, waiting stops, pending authorization, reconciliation, pending start or previous
+    host (`engine.nim` l.13399-13401 at `8139841f`). It refuses while the Runtime is shutting down, for an unknown
+    instance, for one with no state assignment, and for bytes outside 1 byte to 16 MiB (G400's bounds).
+  - The side table refuses while the instance has an inbound handoff, under its lock. The old bytes are zeroed and
+    freed.
+  - The next `start_module` hands the new bytes to the Loader, as G400 describes.
+  - The side table can also insert an entry for an instance that had none. Nothing uses that: the engine applies
+    G400's create-time rules first, and the daemon's Package Manager always has an entry. Fable's finding 7: drop it, or keep it as
+    written here. Kept.
+- **Tests:** core `tests/test_protected_input.nim` (busy refusal at the table; refusal while `ready`, unknown,
+  empty, no state assignment; stop, replace, start that reads the new bytes, direct and hosted; the host call; the
+  export list). POSIX only. Not covered: a replace asked while a `realize` is in flight in a real engine.
+- **Status:** built in core `d8f754cc`; Fable's review keeps it. The code's labels cite this row (they cited the
+  plan's BC-C7 and O-BC1 before).
+
+### G969 — The approved manifest commitment binds `module create --package`
+- **Kind:** IMPL, Fable's F4 · **Specs:** PM l.850 (`manifest_commitment`), l.1581-1586; BCP l.386.
+- **Decision:** `logosctl module create --package NAME@VER --expect-commitment HEX` sends the approved commitment's
+  `value_root` with `set-package-pin` (`expected_manifest_root`), and logosd keeps it with the pin. After each
+  `create_module` of that module the `logosctl` instance reads the instance's verified handoff
+  (`runtimeInstanceHandoff`); on another value root, model, profile or suite it retires the instance at once,
+  issues none of its automatic grants and answers `invalid-params` with the reason. A create without `--package`
+  after a restart is checked the same way. A UI app's create needs the flag (G971: the pair records the root).
+  - Fable's stage-2 points §5.4: `start_module` and `recover_module` through `logosctl` of an instance whose module's
+    pin carries a root are refused unless its verified handoff carries that commitment; at each start, logosd
+    stops and retires every such instance whose handoff carries another (a refused create whose retirement failed,
+    or a crash between a create and its check). A create replayed with its request key after a refusal is told
+    that the instance it names was refused and retired.
+- **Not covered:** the instance exists, unloaded, between the create and the retirement; nothing but `logosctl`'s
+  own requests and the orchestrator could start it then, and neither does.
+- **Tests:** `tests/test_logosd_pkg_selection.nim` (Fable's test 5: a 2.0.0 commitment refuses a 1.0.0 create and
+  leaves no instance and no grant; the right one creates with two grants, also after a restart).
+- **Status:** built on logosd `bc-fixes/per-app-views`, with Fable's §5.4 fixes and their test: an instance nobody
+  approved is not started, and the next start retires it.
+
+### G970 — A package instance's permission settings, only as its verified manifest requests
+- **Kind:** IMPL, plan §2.5 · **Specs:** RUNTIME l.2468-2470 (settings never from `requested_permissions`,
+  RUN-0894); PM PKG-0335 (requests kept as declared); CA l.214-218.
+- **Decision:**
+  - The `logosctl` instance refuses an `update_permission_settings` for a package-backed instance of this Runtime
+    (`not-authorised`, logged) when a setting is not one its verified handoff requests, permission and constraints
+    byte for byte. The owner approves a subset of the requests and the installer applies exactly that. Other
+    targets go to the Runtime as before.
+  - Core: `InstanceHandoffInfo` gains `requestedPermissions`, the verified handoff's requests (additive).
+  - Fable's stage-2 points §5.3: the check fails closed (a handoff that cannot be read refuses, except the two
+    answers that leave a request to the Runtime: not package-backed, unknown instance). The profile's minimum for a
+    `process` realization, `host-ambient` with its constraints (G110, G253), passes as it is: without it no such
+    instance could start. The check is on the owner's socket; nothing else changes a package instance's settings,
+    and the comparison may not be loosened.
+- **Tests:** `tests/test_logosd_pkg_selection.nim` (an unrequested permission and other constraints refused and
+  nothing changed; the requested set and none applied); core `tests/test_package_selection.nim` (the handoff's
+  requests).
+- **Status:** built on logosd `bc-fixes/per-app-views`, and in core on `bc-fixes/handoff-permissions`:
+  `runtimeInstanceHandoff` carries the verified requested permissions, with Fable's three conditions (the `[G970]`
+  tag, `reason` noted and tested, an empty request tested).
+
+### G987 — `lcn-pkg pack` packages a module's other artifacts and its requested permissions
+- **Kind:** IMPL, on the Basecamp plan's condition BC-C4 (port review §1.7: met) · **Specs:** PM §4 (manifest
+  artifacts, `requested_permissions`; canonical array order), §7.1 (LGX layout); G93 (installed paths are not
+  module-visible; a deployment convention reaches them).
+- **Decision:** `pack` takes `--resource:ID=PATH`, `--data:ID=PATH` and `--schema:ID=PATH` (a UTF-8 CDDL document,
+  accepted as a supporting schema or an interface contract; a reserved common schema refused) beside the module's
+  binary, each artifact id once, and `--permissions:FILE.cbor`, a deterministic CBOR array of
+  `requested_permission` maps, each checked against permission-profile v2. `manifest build` orders every canonical
+  array (artifacts by id). Basecamp's UI packages use `--schema` for the backend's `.cddl` and `--data` for its
+  `.lcnbd`; their QML resources are flattened (port review I-14).
+- **Status:** in core master since `d8f754cc` (Phase 0A, 2026-12-06), with `tests/test_lcn_pkg.nim`. The code's labels
+  cite this row (they cited the plan's BC-C4 before).
+
 ## 10. logosctl, logosd and the session
 
 These follow from D13 (loopback mTLS remote Runtime Control). The CLI process embeds its own small
@@ -10698,6 +10808,743 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
   configured record changes (not compared with the desktop).
 
 ---
+
+### G958 — Basecamp's managed mode never deletes a directory
+- **Kind:** IMPL · **Review:** I-3 (`basecamp-port-review.md`).
+- **What was wrong:** before `logosctl init`, the shell ran `QDir(sessionDir).removeRecursively()` on the node's
+  session directory, and that directory could be Basecamp's own data directory. Its plugins, modules, logs and keyring
+  were removed with it.
+- **Decision:**
+  - The managed node's session is a directory of its own (G959).
+  - A session directory that holds files but no runtime state is refused, and the message names it. Basecamp deletes
+    nothing; removing it is the user's choice.
+- **Tests:** `live_daemon_test` (a stray file in `<data>/node` is refused, and the user's files are intact).
+- **Status:** built on Basecamp `bc-fixes/stage1`; its unit tests on macOS.
+
+### G959 — The managed node's session: `<data>/node`, or a persistent short directory under `$HOME`
+- **Kind:** IMPL, on G58 (as amended 2026-11-21) · **Review:** I-3, M2.
+- **What was wrong:**
+  - The session was Basecamp's data directory itself.
+  - When that path was too long for a socket, the whole session moved under `/tmp`, which the operating system clears.
+  - The bound used was a stale 47 bytes.
+- **Decision:**
+  - The session is `<data dir>/node`.
+  - When that is longer than logosd's bound (75 bytes on macOS, 79 on Linux; DAEMON.md §2), the session is
+    `$HOME/.lcn-bc/<first 8 hex of BLAKE3-256(data dir)>`: persistent, with an owner-only parent, and never under
+    `/tmp` or `TMPDIR`.
+  - The same data directory always maps to the same session.
+- **Tests:** `short_socket_dir_test` (the bound on each OS; the fallback under `$HOME`, unmoved by `TMPDIR`; the parent
+  0700); `live_daemon_test`.
+- **Status:** built on Basecamp `bc-fixes/stage1`.
+
+### G960 — Basecamp turns development trust on only when the operator selects it
+- **Kind:** IMPL on BCP l.403-405 and D27 · **Review:** S-5.
+- **What was wrong:** `allowDevTrust = true` passed `--development` to `logosctl init` for every node Basecamp
+  manages, and nothing told the user the node was non-production (l.404).
+- **Decision:**
+  - Off unless Basecamp is started with `--development-trust`. It applies only at `logosctl init`; a session keeps the
+    switch its trust file holds.
+  - A node that reports `deployment: non-production` gets a log warning and a NON-PRODUCTION line in Settings → Node
+    Connection.
+  - A build mode never selects it (l.405).
+- **Effect:** packages signed with a per-build development key (`devSign`, I-6) no longer verify on a default node.
+  Step 11's production signing step replaces them.
+- **Tests:** `live_daemon_test` (a default managed node reports `production`).
+- **Status:** built on Basecamp `bc-fixes/stage1`.
+
+### G961 — The shell never writes the node's trust file
+- **Kind:** IMPL, on I179 and O-BC1 · **Review:** I-6, M4.
+- **What was wrong:** `PublisherKeyring` wrote `trust.cbor` itself (`QSaveFile` plus chmod), outside `logosctl` and
+  the trust mark.
+- **Decision:**
+  - Adding a publisher goes only to the running node, as `reload-package-trust`: owner-only and additive only. The
+    node checks it, persists it with its mark, and applies it.
+  - With no node running, or on a refusal, the change fails and nothing is written. The message names
+    `logosctl trust anchor add` for offline use.
+  - Removing a publisher is a withdrawal, which applies only offline (I179). The shell refuses it and names
+    `logosctl --session-dir <dir> trust anchor remove --kid <kid>`.
+- **Tests:** `publisher_keyring_test` (an offline node, a refusal and a removal leave `trust.cbor`'s bytes unchanged;
+  with no node, no file is created).
+- **Status:** built on Basecamp `bc-fixes/stage1`.
+
+### G963 — logosd's deployment record matches the Basecamp bridge, and a session with `ui_bridge` claims no complete system
+- **Kind:** IMPL, narrowing E1 (TF-43) · **Review:** S-3, S-4 · **Specs:** BCP l.360-410, PM l.857.
+- **What was wrong:** DEPLOYMENT.md described logosd before the port:
+  - protected inputs replaced only offline;
+  - no presentation surface;
+  - an administrative path of offline edits only;
+  - two activation surfaces.
+
+  Every `package_manager` session still claimed a complete Logos module system, although the approval sheets the
+  bridge serves do not meet l.386.
+- **Decision:**
+  - Rows 2, 5b, 15a/15b, 18a-c, 19 and 20 describe the code at `56f666e`: the online reloads (O-BC1), the bridge and
+    its `ui-bridge.v1` wire, `admin_op`, and the `basecamp://` links.
+  - A new duty row, PM l.857, names the Storage bindings (`lcn_local_store`, `storage_module`, `https_fetch_module`)
+    and their locator encodings (see G964).
+  - §0: a session with a `ui_bridge` section makes no complete-system claim until the approval sheets meet l.386 and
+    the per-app model lands (G967 onwards).
+- **Tests:** `spec-deploydoc`: 42 item rows, 27 duty rows, 38/38 units. Its three failures are `ARCHITECTURE.md` links
+  that came with `56f666e` and fail on master too (§6 step 1, red-masters).
+- **Status:** built in logosd's DEPLOYMENT.md on `bc-fixes/deployment-record`, part of `bc-fixes/per-app-views`. With
+  G967 the bridge is withdrawn: DEPLOYMENT.md describes `ui_views`, and §0 says a session with `ui_views` makes no
+  complete-system claim. Marked for planning and Fable when built, since it narrows E1's scope.
+
+### G966 — logosd's online reload of the Package Manager's trust and catalog pin
+- **Kind:** IMPL, on the owner's O-BC1 (2026-12-06), amending Batch C C2 and G397's "applies at the next start" for
+  additions; relies on G396 (the trust file), G398 (the mark), G137 (the development switch), I179 · **Specs:** PM
+  l.401-403 (monotonic revision, the high-water state survives restart), l.420, l.443-444; BCP l.364, l.367, l.385.
+- **Decision:**
+  - Two commands of the owner-only control socket (`ctlwire.nim`: only logosd's own user), each logged with the
+    caller's uid and pid: `reload-package-trust <file>` and `reload-package-catalog --storage --object --digest`.
+    They replace only the `package_manager` instance's protected input (G965); other instances keep running.
+  - **Additive only, for trust.** The new file must decode and pass the start's rules, raise the revision, keep the
+    development switch, keep the catalog and provenance selections (Fable's finding 5), keep every anchor with its
+    key and development marker, and keep every package name. It may add anchors and names. Anything else is
+    refused, naming the restart that applies it (I179: nothing invalidates signer facts live).
+  - **Refused over a pending offline edit** (finding 6): when `trust.cbor` on disk is not the trust in force, the
+    reload is refused and says so.
+  - **The catalog pin** has no revision: it may move to any digest the owner names, as an offline edit could.
+  - Everything is validated, and the new input built and decoded, before anything stops or is written.
+  - **Order** (finding 4): stop `package_manager` to `unloaded`; write `trust.cbor` (or `daemon-config.cbor`);
+    swap; commit in memory; advance `trust-mark.cbor`; start. A crash between the swap and the mark leaves a newer
+    file with an older mark, which every start accepts as an advance. The mark never goes down.
+  - **Failures** (finding 3):
+    - the stop fails: nothing is written;
+    - the write fails, or the swap is refused: the previous file is put back, the previous input stays in force,
+      logosd starts `package_manager` again with it, and the reply says whether it is running or left stopped;
+    - the file cannot be put back after a refused swap: the reply says the newer file waits for the next start;
+    - the mark cannot be advanced: logged; the next start advances it;
+    - the start after a good swap fails: the new input is already committed, so a retry or a plain
+      `logosctl module start package_manager` recovers.
+- **Tests:** logosd `tests/test_ctl_extensions.nim`: the comparison, with the two selections; staging, the
+  file-then-mark order and rollback without a daemon; a pending offline edit refused with disk unchanged; the live
+  run (a lower revision and a withdrawal refused; a failed write leaves `package_manager` running with the old
+  input and says so; an addition applied, a package signed by the new anchor installs, a sibling never restarted;
+  a catalog move). Not covered: a refused swap in a live daemon (the engine refuses only under a race), and a start
+  by someone else between the stop and the swap.
+- **Status:** built in logosd `9382d47`; Fable's fixes 3-6 on `bc-fixes/deployment-record`, part of
+  `bc-fixes/per-app-views`.
+
+### G967 — One consumer instance per UI app: the `basecamp_view` relay, and the shared bridge withdrawn
+- **Kind:** IMPL, on the owner's choice of per-app separation (2026-12-09) and Fable's per-app plan review
+  (`fable-checks/basecamp-per-app-plan-review.md`, Q-A, Q-B) · **Specs:** BCP l.378, l.385-397 (activation, the five
+  items, Core meaning kept), l.393; RUNTIME l.133 (a view is presentation); replaces `[BC-C1]`, `[BC-C2]`, `[BC-C10]`.
+- **Decision:**
+  - daemon-config `ui_views` replaces `ui_bridge`, with no compatibility layer: `artifact`, `socket_dir`,
+    `idle_timeout_ms`, `auto_start`, `system_packages`, `in_process` (protected, offline) and `intents` (the
+    `intents_module` instance, its contract root and its presenter declaration roots).
+  - One consumer-only module, `basecamp_view` (`libbasecamp_view`, `hosted_dynamic`, `process`), is a relay with
+    fixed targets. Its protected settings name each target with its contract root and the methods and events it
+    may reach; a frame names a target by index, never a module, an application or an instance.
+  - It runs as `basecamp_shell` (composed at start) and as one view instance per UI application (created by the
+    pairing, G971 and later). The wire is `logos-core-nim.ui-view.v1`: `hello {role}` first, one connection per
+    role, `read` of a shell-passed descriptor by `file_id`. `admin_op`, `basecamp_inspector` and the inspector
+    socket are gone; administration is `logosctl.sock` and `lcn_call.sock`.
+  - Reserved: instance `basecamp_shell` and module `basecamp_view`. The `logos_view_` prefix is gone (G975): a view's
+    id is the Runtime's, and only the pair record names it.
+- **Tests:** logosd `tests/test_ui_views.nim`: every wire arm round-trips; hostile and mutated frames (property
+  test, Fable's test 7); settings checks; files; compose; the e2e in a live logosd (roles, a second shell refused,
+  Fable's test 6; routes by root to the granted instance; calls, scoped events, subscriptions, cancel; a bad frame
+  closes the connection).
+- **Status:** built on logosd `bc-fixes/per-app-views`: the relay, its fix and its documents; the view-instance shape
+  with G975 and G976.
+
+### G968 — `basecamp_shell`'s authority: rules S16 to S18
+- **Kind:** IMPL, on Fable's Q-B conditions · **Specs:** CA l.214-218, l.744; BCP l.385.
+- **Decision:**
+  - **S16:** every instance of `basecamp_view` (module-wide, one of the two module-wide rules) may call Runtime
+    Control's `get_self`, `establish_route`, `renew_route` and `close_route`. `describe_provider`: `basecamp_shell`
+    by its own rule; a view only on its backend, through its grant (G975; Fable's stage-2 points §2). Every Runtime
+    Control event and every execution decision is denied `basecamp_shell` (`consumer-denied`).
+  - **S17:** discover, route and call access to its targets, each scope naming the provider (the Capability
+    Authority never narrows an allow, so a route's access equals the grant): the Package Manager's
+    `inspect_package`, `list_installed_packages`, `list_packages`, `watch_installed_packages` and
+    `installed_packages_changed_event` (it is a Package Manager reader), and with `ui_views.intents` that
+    instance's presenter methods and events. Calls and subscriptions are separate patterns.
+  - **S18:** `logosctl` may not `update_configuration`, `apply_configuration` or `update_permission_settings` on
+    any instance of module `basecamp_view`. **Amended with G975:** the plan
+    and Fable's stage-2 points §4 (question 3, condition 3) had `retire_module` in the module-wide deny, but logosd
+    retires views itself (the start sweep, an undone pairing, uninstall) through the same `logosctl` instance, and
+    the deny refused that (found by the pairing's e2e test: uninstall answered `retire_module: NOT_AUTHORISED`).
+    Policy cannot tell logosd's call from a client's, and a runtime-control deny names modules alone (the policy
+    loader refuses one that names an instance), so `basecamp_shell` cannot have a deny of its own either. As Fable
+    ruled for `create_module`, the socket refuses a client's `retire_module` of an instance whose Runtime record
+    names `basecamp_view`, `basecamp_shell` included (`not-authorised`; a lookup that fails refuses). That is weaker
+    than a policy deny only against code that reaches the Runtime as the `logosctl` instance without its socket,
+    which is logosd itself. Planning sends this to Fable.
+- **Tests:** `tests/test_ui_views.nim` (compose: targets, reader, adoption, start; PM only; refused with no target)
+  and its e2e (a route by root reaches only the granted instance).
+- **Status:** built on logosd `bc-fixes/per-app-views`; S16's split with G976.
+
+### G971 — The pair record, `state/view-pairs.cbor`
+- **Kind:** IMPL, Fable's Q-D and F2 · **Specs:** BCP l.387 (provenance), l.389.
+- **Decision:** `logos-core-nim.view-pairs.v1`, owner-only, beside `package-auto-grants.cbor`. One entry per UI
+  app: `pair` (8 random lowercase hex digits), `app` (the package name, byte for byte), `backend` and `view`
+  (instance ids, each absent until created), `socket` (`v<pair>`; `run/views/v<pair>.sock`), `commitment` (the
+  approved value root, G969) and `state` (`creating`, `ready`, `removing`). Checked at every read and write: one
+  pair per app, an instance in one pair and one role, `ready` only with both instances, ascending ids; a file that
+  breaks a rule fails closed.
+- **Tests:** `tests/test_ui_views.nim`, the pair record suite.
+- **Status:** built on logosd `bc-fixes/per-app-views`: the format, and the pairing that writes it (G975).
+
+### G972 — In-process UI apps on macOS and Windows: only those the operator marks
+- **Kind:** owner decision Q-C (a), 2026-12-09 (`owner-decisions.md` l.128) · **Specs:** BCP l.385-394.
+- **Decision:**
+  - On macOS and Windows a UI app's QML may run inside the shell's process only when the operator lists the
+    package in protected configuration: daemon-config `ui_views.in_process`, offline. The mark comes from protected
+    input (the operator's list, or later a signer class), never from the package.
+  - What that means, in the record and in DEPLOYMENT.md: an in-process app holds the shell's whole authority,
+    `logosctl.sock` included. Its `<app>_view` instance gives attribution, not isolation.
+  - `logosctl view-pairs` reports the list, so the shell reads it from logosd, never from a package.
+- **Tests:** `tests/test_ui_views.nim` (the list's checks); the shell's side is G982.
+- **Status:** built on logosd `bc-fixes/per-app-views`: the list and its report. The mark names its signer since
+  G1050. The shell's path is Basecamp's (G982).
+
+### G973 — "Screens only": in a `ui_views` session every non-system package instance runs in `sandbox`
+- **Kind:** owner decision, 2026-12-09 (`owner-decisions.md` l.129) · **Specs:** LOADER §3 (placements);
+  PERMISSIONS.md l.196.
+- **Decision:**
+  - In a session with `ui_views`, every package instance that is not a system package (`ui_views.system_packages`)
+    runs in `sandbox`, UI or not. Sessions without `ui_views` keep today's placement.
+  - Windows has no sandbox: a `ui_views` session there runs no third-party package.
+  - Starts carry v2 permission scopes under one rule written at init (Fable's stage-2 points §6): for the
+    `logosctl` instance, `start` of any `sandbox` instance in `local-transport` mode with any of profile v2's six
+    names. What an instance holds is decided by the owner's approval, applied within the manifest's requests (G970).
+  - **S19**, the rule: subject the `logosctl` instance; one `module-execution` pattern (`targets: {}`, `start`,
+    `local-transport`, `sandbox`) and one permission pattern per OS-enforced name of profile v2, without
+    constraints. Written only with `ui_views` under profile v2 (under v1 the names would not load), and it shows
+    in the policy's load report. It is S3's counterpart for `sandbox`, narrower than S3. A name the profile gains
+    later is denied until `daemon config set` writes the policy again.
+- **Not chosen** (Fable's §6): the signers' keys (fails for an anchor added online, G966); a protected grant at
+  each create (it widens what the owner approved, so it would be the owner's call); one offline rule per package
+  (against D1(b)).
+- **Tests:** `tests/test_ui_views.nim` (S19 under v2 with `ui_views`: one rule, its scopes, the six names, no
+  `host-ambient`; none under v1, none without `ui_views`). Fable's four behaviour tests (a sandboxed package
+  instance with two approved settings starts; the same start is denied without the rule; a `process` start with a
+  v2 scope is not covered; an app from an anchor added online starts with no restart) need sandboxed package
+  instances, below.
+- **Status:** S19 built on logosd `bc-fixes/per-app-views`. **Placement not built:** core's run-time pins carry no
+  placement (`runtimeSetPackagePin` selects `process`), so sandboxed installed apps need a core change in
+  `engine.nim`, with planning's go.
+
+### G974 — Files by id: the relay's eight rules
+- **Kind:** IMPL, Fable's stage-2 points §1 · **Specs:** BCP l.389-394 (the five items).
+- **Decision:**
+  - A `file` frame comes only on a view instance's shell connection, with its descriptor; the descriptor must be a
+    regular file opened read-only. On the view connection, or on any hello, a descriptor ends the connection (the
+    kernel discards it, and the read sees `MSG_CTRUNC`).
+  - The id is for that instance only, never reused; it lives until `close_file`, the end of either connection, or
+    the instance's stop.
+  - `read {file_id, offset, length}`: `pread`, at most 1 MiB, offset plus length bounded; errors keep the
+    connection.
+  - `hello` once per connection; the shell sends both hellos and reads both `ready`s before it spawns the view
+    host. `ready` names the instance (`get_self`), so the shell can compare it with the pair's `view`.
+- **Costs, in DAEMON.md §7c:** a file replaced after the pick is not read (the descriptor is); the view host can read
+  any byte of a picked file, but no other file.
+- **Tests:** `tests/test_ui_views.nim` (`O_WRONLY` and `O_RDWR` refused; the overflow; descriptors where none is
+  accepted; `ready` names the instance).
+- **Status:** built on logosd `bc-fixes/per-app-views`.
+
+### G975 — The pairing: a UI app's view instance, from `module create --package` to uninstall
+- **Kind:** IMPL, plan §2.2, Fable's stage-2 points §2 and §4 · **Specs:** RUNTIME l.3491-3492 (a create carries no
+  id), l.1367 (names prove nothing), l.1600-1601 (protected construction input); BCP l.387, l.393.
+- **Decision:**
+  - **The order,** under one lock, one pairing at a time: (1) the package's UI resource read verified (G977; nothing
+    written; a UI app needs the approved root, G969); (2) the pair `creating`; (3) the backend created and checked
+    (G969), its automatic grants (G728, G729), the pair names it; (4) logosd's own `create_module` of
+    `basecamp_view` through the composed declaration (the Runtime gives the id, written at once); (4b) the view's
+    settings set as its protected input (G976); (5) the view's grant, recorded in `package-auto-grants.cbor` with
+    the view as grantee and the backend's package; (6) the pair `ready`. A failure after (3) undoes the view, its
+    grant and the pair, keeps the backend and says so. A create that is refused or fails leaves no `creating` pair.
+    A second create of a paired app's module is retired and refused; a replay keeps its answer.
+  - **The view's grant:** `discover` on every contract of the backend's surface, with no providers (the view could
+    learn other providers of an interface contract; only the relay holds it, and its wire has no frame that asks);
+    `call`, `establish-route`, `renew-route` and `subscribe-event` on the primary contract, on the backend's provider
+    alone; Runtime Control `describe_provider` on that provider alone.
+  - **Identity** is the Runtime's record, never a name: a view is valid only as an instance whose record names
+    module `basecamp_view`, which logosd alone declares, from the artifact whose digest it composes. Nothing parses
+    an id. A client's `create_module` of `basecamp_view` is refused at the socket.
+  - **At each start,** off the start's path and after G969's check: `creating` and `removing` pairs are removed
+    with their views; each `ready` pair is checked (both instances, the view's module, its recorded grant, the
+    backend's handoff commitment) and its view's input set, an `error` view stopped first, a host that still holds
+    its lock waited 30 s at most; past that the pair is unusable, `logosctl view-pairs` says why, and the input is
+    set before that view's next start. Then every `basecamp_view` instance other than `basecamp_shell` that no
+    `ready` pair names is retired.
+  - **Starting a view** through `logosctl`: only a `ready` pair's view whose input this run set.
+  - **Uninstall** (`revoke-auto-grants`, `clear-package-pin`): the pair `removing`, the view retired, its grant
+    revoked, the backend's own steps, then the pair removed; a start that finds `removing` finishes it.
+  - **The settings select; the grants authorize** (G400 claims no isolation between one user's processes). Settings
+    that name another backend get `NOT_AUTHORISED`; `ready`'s instance closes the socket-name confusion.
+  - **G400 amended again** (with G965): the host may add an input for an instance created at run time, between the
+    create and its first start, and again at each start. "The instance is listed in `modules`"
+    (`host_config.cddl` l.337) holds for the configuration form only. Core keeps the insertion (finding 7 closes as
+    "keep it"); an entry is never freed before logosd restarts, so logosd bounds the settings at 16 KiB.
+  - **Follow-ups for core, recorded and not built:** a host call that creates an instance with its input in one step
+    (removes the start's window and the sweep); freeing a side-table entry at retirement.
+  - `logosctl view-pairs`: revision, `in_process`, and per pair its socket path, state, and whether its view may
+    start in this run, with the reason.
+- **Tests:** `tests/test_logosd_pkg_selection.nim` (a UI app with no root, a client's `basecamp_view`, a native
+  plugin: refused; the pairing, a replay, a second create refused; the view starts and its `ready` names it; a clean
+  restart sets the input again; a `creating` pair left by a crash is removed; uninstall retires the view and drops
+  the pair); `tests/test_ui_views.nim` (the declaration, the module-wide setting, no prefix).
+- **Status:** built on logosd `bc-fixes/per-app-views`, with S18's retire on the socket, its tests and its documents.
+
+### G976 — `basecamp_view`'s settings are its protected input, never a configuration
+- **Kind:** IMPL · **Specs:** CONFIG §3-§4 (a configured instance needs a value to start), RUNTIME l.1600-1601;
+  G400.
+- **Decision:**
+  - Core refuses to start a configured instance with no configuration value (`configuration-missing`), and nothing
+    may give a run-time view one through `update_configuration` (S18). So `basecamp_view`'s kit has no
+    configuration. Every instance reads `basecamp_view.settings` from its protected input at init: `basecamp_shell`
+    from `protected_inputs` (it gains the state assignment `basecamp_shell`), an app's view from
+    `runtimeReplaceProtectedInput`.
+  - No state directory, no input, or an input that does not decode or check fails the init, and nothing is bound
+    (Fable's §4 condition 2). The Loader removes a leftover file before an attempt without input.
+  - Settings encode canonically (their digest keys the realization request), at most 16 KiB.
+- **Tests:** `tests/test_ui_views.nim` (the shell's input decodes and re-encodes equal; no configuration; Fable's
+  planted control: no state directory, no input, bytes that do not decode, settings that do not check, an oversized
+  input and a link all fail the settings read that runs before the bind).
+- **Status:** built on logosd `bc-fixes/per-app-views`, with its planted control.
+
+### G977 — logosd reads a UI app's resource from the Package Manager's store, verified
+- **Kind:** IMPL, Fable's stage-2 points §5.1, option (a) · **Specs:** PM l.1179, l.1182-1183 (the access
+  convention is the implementation's and documented), l.1186, l.1191.
+- **Decision:**
+  - The convention: logosd reads the Package Manager's installation root, read-only, through core's layout and
+    decoders (`install/index`, then `r/<rid>/m/manifest.cbor`, `m/record.<g>`, `a/<path>`; G444, G445). Another
+    `format` refuses.
+  - The chain: the approved root equals the commitment recomputed over `m/manifest.cbor` (model, profile, suite);
+    the record's entry for `basecamp-app-meta` is not a `module-binary`; the file's bytes give its signed hash.
+    After the create, G969 compares the instance's handoff with the same root.
+  - Reading: below the record's directory by descriptor, no link followed, a regular file, bounded, read once.
+    logosd holds nothing in the store and never takes its lock; a failed read refuses the create.
+  - The resource (`lcn.basecamp_app_meta.v1`) names its backend only as the module the create makes, and its
+    `app_id`, if present, equals the package's name byte for byte.
+  - Native code in a UI resource is refused: a `resource` that is a shared library (ELF, Mach-O, PE) or named like
+    one, or a `qmldir` with a `plugin` line.
+  - One reader, three users: the pairing, the native-code refusal, and what the consent sheet shows.
+- **Later, when core opens:** a library call that returns a verified artifact by id.
+- **Tests:** `tests/test_ui_views.nim` (the resource's rules; native code); `tests/test_logosd_pkg_selection.nim`
+  (installed through the real Package Manager and read back; refused on a changed byte, another manifest, `format`
+  2, a link).
+- **Status:** built on logosd `bc-fixes/per-app-views`, and used by the pairing (G975).
+
+### G978 — S15 gains `list_grants`
+- **Kind:** IMPL, the plan's §2.4 ("listing grants: `lcn_call call capability_authority list_grants`") · **Specs:**
+  CA l.806 (what a list shows is an `inspect` rule's), §4, §7.
+- **Decision:** S15's provider-access to `authority` names `issue_grant`, `list_grants` and `revoke_grant`. The
+  route and the call are allowed; which grants a list returns is the operator's offline `inspect` rule, as issuance
+  and revocation are the `issue` and `revoke` rules'. Without one, the list shows nothing. Basecamp's grant list and
+  its uninstall check (no grant left) go through `lcn_call` (G980).
+- **Tests:** the DAEMON.md listing of S15 (`test_daemon_config`).
+- **Status:** built on logosd `bc-fixes/per-app-views`.
+
+### G979 — Uninstall cleanup online: `revoke-auto-grants` and `clear-package-pin`
+- **Kind:** IMPL, on Gemini's BC-C5 (review §1.7) and the owner's G728 (automatic grants stay after retirement) ·
+  **Specs:** CA l.688 (the protected path issues and revokes the deployment's own grants), CAP-0155; BCP l.385.
+- **Decision:**
+  - Two commands of the owner-only `logosctl.sock` (§7; only logosd's own user, logged with uid and pid).
+  - `revoke-auto-grants [--instance I] [--package P]` (one at least) revokes the automatic grants
+    `state/package-auto-grants.cbor` records for that instance or package, through `runtimeRevokeProtectedGrant`
+    with source `logosd.runtime-package-grants`, and drops them from the record.
+  - `clear-package-pin MODULE` clears a live run-time package pin (`runtimeClearPackagePin`) and removes it from
+    `state/package-pins.cbor`.
+  - With `ui_views` both also undo the app's view pair (G975).
+  - Neither retires an instance or uninstalls a package. The uninstall order is `revoke-auto-grants`, then retire,
+    then the Package Manager's uninstall.
+  - **Why:** G728 keeps automatic grants after retirement and a pin outlives its instance, so an uninstall needs
+    an online way to end both.
+- **Tests:** `tests/test_ctl_extensions.nim` (both commands); `tests/test_logosd_pkg_selection.nim` (a UI app's
+  uninstall, G975).
+- **Status:** built in the port (logosd `56f666e`). The code's labels, the generated `ctl.cddl` comment, its copy in
+  `ctl_types.nim` and DAEMON.md §7's mirror cite this row (they cited the plan's BC-C5 before).
+
+### G984 — Built-in apps are configured pairs: `ui_views.builtin_apps`
+- **Kind:** IMPL, Fable's ruling items 1-3, 5-7, 9, 10 · **Specs:** BCP l.365, l.372 (deployment modules'
+  trust is the bundle's and the artifact hash); RUNTIME §9.2; G975 (the pairing), G968 (S17).
+- **Decision:**
+  - Protected configuration states each built-in app: `ui_views.builtin_apps: [* {app, backend, contract_root}]`,
+    changed offline only. Load checks: `backend` is a `hosted_dynamic` entry of `modules` (`process` or
+    `sandbox`), not package-backed, not a reserved instance; `contract_root` equals the entry's primary contract
+    root when it gives one; each `app` and each `backend` appears once; at most 16; no `modules` entry takes a
+    view's id.
+  - logosd composes one `basecamp_view` instance of shape `view` per entry, `basecamp_view_<pair>`, with that one
+    target (its settings its protected input, G976), as it composes `basecamp_shell`: the shell's artifact,
+    `process`, its own state assignment, in `artifact_adoption`, started on demand. The pair id is the first four
+    bytes of BLAKE3 over `logos-core-nim.builtin-view-pair.v1`, a zero byte and the app's name (8 hex digits),
+    stable across starts; neither id nor socket holds the name; two apps whose ids collide are refused; a
+    package's new pair id avoids them. G975's start gate accepts the view, and its start sweep spares it.
+  - Its authority is the composition rule S20, like S17: the scopes of a paired view's grant, to its one backend
+    (discover on its primary contract; call, establish/renew route, subscribe on it at that backend; Runtime
+    Control `describe_provider` on that backend). S16 covers the rest.
+  - Nothing installs under a configured app's name: `set-package-pin` of a package named like one is refused
+    (`not-authorised`), so `module create --package` creates nothing, pin included; the pairing refuses it too
+    (a pin from before the app was configured). `revoke-auto-grants` (by package, backend or view),
+    `clear-package-pin` (of the backend's module) and a client's retire (of backend or view) are refused.
+  - `logosctl view-pairs` reports configured pairs first, with `configured: true`, `ready`, usable; it answers
+    with no composed Package Manager when there is a built-in app. The pair record does not hold them.
+  - DEPLOYMENT.md §15: built-in apps are deployment modules, not packages; no package signature covers them;
+    the storage-fetch limit (a backend allowed `read_object` at the HTTPS fetch module can make the node fetch a
+    public address it picks). DAEMON.md §5 (S20), §7c.
+  - Basecamp's half (managed mode writes the two `modules` entries and `builtin_apps`; the bundle stages the
+    libraries; the refusal in `PluginLoader.cpp` goes) is session `basecamp-ui`'s.
+- **Open:** whether the backends keep `install_package`/`update_package`/`remove_package` or the shell executes
+  after approval (asked of planning 2026-12-09); the operator rules managed mode writes follow that answer. An
+  `ui_views.intents` instance that is not a `modules` entry gets no S21 (G985).
+- **Tests:** Fable's six, each with its planted control.
+  - `test_ui_views` (unit): the composition (pair, view record, settings, adoption, not started, readers:
+    built-in backends in, the third-party one out; control: without `builtin_apps` the shell is the only view);
+    the load refusals (package-backed, absent, reserved, another root, app twice, backend twice, a taken view
+    id, 17 apps; controls: `process` and `sandbox` backends and 16 apps load); S20 at the Capability Authority
+    (the view reaches its backend with no grant; not the other backend; no admin, create or list; control: a
+    `basecamp_view` instance no rule names is refused all of it).
+  - `test_logosd_pkg_selection` (live): view-pairs reports the configured pair; its view starts and answers
+    `ready` with one target; a package's pair beside it is not marked; the six online removals refused; the
+    start sweep retires a stray view and keeps the configured one, which answers again (control: the same
+    revoke for the package's app passes). A package named like a built-in app: refused at create, no
+    instance, no pin, no pair (control: the same module from `logos.meter` is created).
+  - The intents test is G985's.
+- **Status:** built on logosd `bc-fixes/per-app-views`. Basecamp's half is session `basecamp-ui`'s.
+
+### G988 — S22: a built-in backend's Package Manager and storage-fetch reads, composed by logosd
+- **Kind:** IMPL on Fable's built-in-backends ruling (b) and its rule table (`basecamp-builtin-backends.md`
+  l.170-262); planning approved the form 2026-12-09 · **Specs:** CA §3 (a provider-access scope's
+  `providers`); RUNTIME l.1423 (a `single` route request enumerates no candidates and needs no `discover`
+  decision; core takes the first candidate the authority allows); PM §15.1 l.1738-1745 (the watch needs its own
+  provider-access authority and the subscription; hints are never broadcast); `lcn.storage_fetch`
+  (logos-sdk-nim `docs/STORAGE-FETCH.md`, logos-sdk-common `contracts/lcn_storage_fetch.cddl`).
+- **Decision:** for each built-in app's backend (`ui_views.builtin_apps`) that `package_manager.readers` lists,
+  logosd composes three allow rules, its subject that backend:
+  - Runtime Control's `establish_route`, `renew_route` and `close_route`. No `list_modules`, no
+    `describe_provider`: the next two rules name one provider each, so a `single` route with no selector
+    reaches it.
+  - The Package Manager at `package_manager` alone: `inspect_package`, `list_installed_packages`,
+    `list_packages` and `watch_installed_packages`, and the subscription to `installed_packages_changed_event`.
+    These are basecamp_shell's reads (S17).
+  - `lcn.storage_fetch`'s `stat_object` and `read_object` at the provider of the catalog's binding
+    (`package_manager.catalog.storage`) alone.
+
+  Nothing else of either provider: no operation, no `get_runtime_handoff`, no `operation_progress`, no
+  `fetch_readiness`, no other binding. A built-in backend readers does not list gets none, and an absent
+  `readers` list (its defaults: `lcn_call`, `basecamp_shell`) names no backend.
+- **Why logosd composes them:** Logos Basecamp holds no description of those two providers. Their roots are in
+  the pinned Package Manager contract and in logos-sdk-common's generated `lcn.storage_fetch` roots, which logosd
+  already uses for S9 and S17. Hand-typed roots are ruled out. `intents_module`'s package ships its description
+  (`intents_module.lcnbd`), so managed mode writes the intents rules from it.
+- **One difference from Fable's table:** the table lists the event `installed_packages_changed` and three methods.
+  The event arrives only through a `watch_installed_packages` call's own scope, never broadcast (PM l.1744-1745;
+  core PACKAGE-MANAGER.md l.669), so S22 holds the watch too. It is a read.
+- **Who gives a backend its Runtime Control (Fable's addendum, condition 4): S22 does, and no `discover`.**
+  - S22 holds the three route methods. Managed mode writes none of them, so the backend's whole authority on these
+    two providers is in one composed rule set, from protected input.
+  - No `discover` on either contract. A `single` request asks none (RUNTIME l.1423). Core asks `discover` for a
+    `single` request in one case only: when no provider offers the contract, to choose between "not found" and
+    "not authorised" (core `engine.nim` `establishRoute`, the `allowed.len == 0` branch). Without it the backend
+    reads "not authorised", as RUNTIME l.3060 asks for a caller without discovery authority. A backend asking
+    `all-runtime-visible` is refused; the C++ SDK's `route_request()` asks `single` by default.
+  - Not `list_modules` either: a backend names no provider record, and the Runtime picks the one the rule names.
+- **Fable's three unchecked points (addendum, "Not checked"):**
+  - *A configured `sandbox` module where `sandbox` is not offered:* logosd starts; the instance does not run. Its
+    start is refused at the authority's execution scope (core `authscopes.nim`, `skExecution`: `sandbox` with no
+    sandbox is unenforceable) or by the Loader (`unsupported-strategy`), and the module's code never runs.
+    `test_daemon_sandbox` shows it for a `logosctl` start (its `not sandboxSupported()` branch: code 4, no
+    output file, the summary still `sandbox`). A start from `orchestration.start` is the orchestrator's, which
+    retries with backoff and gives up after its attempts (`orchestration/worker.nim`); the daemon stays up. So
+    `view-pairs` is asked, and the configured pair must carry the reason: that is the view-pairs work (Fable's
+    point 1), with a live test of the bootstrap case under the forced-unsupported hook. Read, not yet run.
+  - *Whether the two backends call `fetch_readiness`:* they must not, and S22 gives them none. The port's
+    backends have no storage client yet (basecamp-apps writes it, brief §2: `stat_object` and `read_object`
+    only). A `read_object` while the provider is starting answers the `not-ready` failure, which the backend
+    shows as "catalog not available yet" and retries; it never needs the readiness method. Added to the brief.
+  - *Which provider managed mode binds to the catalog:* the local store. Basecamp's managed configuration
+    (`logos-basecamp` `bc-fixes/per-app-ui` `f547aac`, `app/lcn/LcnCoreRuntime.cpp`) writes `catalog.storage =
+    "local"` and the binding `local` → `local_store`, the catalog addressed by its digest. So S22's storage rule
+    names `local_store`, and the HTTPS-fetch limit (DEPLOYMENT.md §15) applies only where an operator binds the
+    catalog to `https_fetch`. What a built-in backend can read there is every object the local store holds,
+    by its locator: the packages and catalogs the owner added. A rule cannot name one locator, so the narrowing
+    to the catalog is the backend's own (its protected configuration names the locator, brief §2). For Fable:
+    whether that is enough, or the local store should serve a backend the catalog object only.
+- **Tests:** `tests/test_ui_views.nim`:
+  - the composed rules, checked exactly. Planted controls on copies: each of `install_package`,
+    `update_package` and `remove_package` added to the methods is caught, and so is the second binding's provider
+    added to the storage rule;
+  - the backend readers does not list, and default readers, get none;
+  - at the Capability Authority, with two bindings: the listed backend's reads, the watch, the event,
+    `stat_object` and `read_object` at the catalog's provider, and the three Runtime Control methods are allowed.
+    Each route is asked with the access a client asks (the reads and the event; `stat_object` and `read_object`).
+    Refused: the operations and the handoff, `operation_progress`, `fetch_readiness`, a route whose access adds a
+    write method or `fetch_readiness`, the second provider, discovery, Runtime Control's lists, and lifecycle. The controls: an unlisted backend, and the same backend
+    under default readers, are refused every one of them.
+  - Live (Fable's addendum, condition 5), `tests/test_logosd_pkg_selection.nim`, "S22 live": three
+    `beacon_module` probes, each running `route` commands from its own binding in its init
+    (`tests/kit/daemon_sandbox_probe_impl.nim`), under the Capability Authority, no operator rule naming any of
+    them. bi-probe (a built-in backend that readers lists) lists packages (`logos.uimeter` among them) and reads
+    the catalog's first 16 bytes from the fetch fake. Refused for bi-probe: `install_package`, `update_package`
+    and `remove_package`, each asked in a route's access and called on the read route, and a route asking
+    `fetch_readiness`. Refused for bi-probe2 (a built-in backend readers leaves out) and rp-other (a reader no
+    built-in app names): both reads. bi-probe's reads are the planted control for every refusal.
+  - basecamp_shell on the storage contract (condition 5's third control), at the Capability Authority in
+    `test_ui_views`: `stat_object`, `read_object` and `fetch_readiness` calls and both route methods refused;
+    its Package Manager read allowed (the control). The shell's live input names its targets only (one per
+    contract it reads), so no live call of it can ask the storage contract.
+  - A third-party backend: a run-time package instance's id is the Runtime's, and `module create --package` of
+    a package named like a built-in app is refused (G984 item 5), so S22's subjects never name one. The live
+    refusals of bi-probe2 and rp-other show that one key alone gets nothing.
+- **Docs:** DAEMON.md §5 (S22, with the `discover` sentence); DEPLOYMENT.md §15 (S22 for the two providers, operator
+  rules for any other; the storage-fetch limit, and managed mode's local store).
+- **Status:** built on logosd `bc-fixes/per-app-views`, with the live test, the shell control and the documents of
+  condition 4.
+
+### G1032 — The shell's own intents: `ui_views.intents.requester_methods`
+- **Kind:** IMPL on Fable's ruling (D) (planning, 2026-12-09) · **Specs:** CA §3 (a provider-access scope's
+  `access`); RUNTIME §9.3 (a route's access).
+- **Decision:**
+  - `ui_views.intents` gains `? requester_methods: [* bstr .size 32]`: the declaration roots of the requester
+    methods basecamp_shell may call as well, for the shell's own intents (`invoke_intent`, `get_intent_result`,
+    `cancel_intent`). Managed mode writes them from `intents_module.lcnbd`, as the presenter roots. Present, it
+    names at least one method, none twice, and none `presenter_methods` holds; otherwise the load is refused.
+  - S17 grants them with the presenter methods, in the same call and route pattern at the configured instance,
+    and the shell's intents target asks them in its access. Absent, the shell asks no intent of its own: the
+    Capability Authority refuses its `invoke_intent`.
+  - What the module then decides stays its own: the presenter is never a confirmation requester (init refuses it,
+    G985), so the shell's `invoke_intent` of a confirmation is `unauthorised`; an intent it has not declared in its
+    `uses` is `not-declared`.
+- **Tests:** `test_ui_views`: the refusals (an empty list, a root twice, a root in both lists); the shell's settings
+  ask both lists in ascending order; at the Capability Authority, with the list the three methods are allowed to
+  basecamp_shell, and a route asking both lists; without it (the planted control) neither; the presenter method
+  either way; a root in neither list never. intents_module's `test_engine_presenter_requests` (G985) for the
+  module's side.
+- **Docs:** DAEMON.md (the `ui_views` comment, S17); `daemon_config.cddl`.
+- **Status:** built on logosd `bc-fixes/per-app-views`. Basecamp's shell calls them; managed mode writes the roots.
+
+### G1033 — Fable's Stage 2 review: logosd fixes 2-9 and the smaller points
+- **Kind:** IMPL fixes on Fable's `basecamp-stage2-review.md` (planning's request (A), 2026-12-09) · **Specs:**
+  INTERFACE §5 (the error channel's bounds), RUNTIME l.5237 reading (a start names its module); G974, G975, G977,
+  G984, G985.
+- **Decision:**
+  - **(2) `scoped_events`:** a call names at most 16, none twice, and they count against the connection's 256
+    subscriptions with its plain ones (`ecInvalidParams` / `ecNotReady`). CDDL has no count bound in this model
+    (only `?`, one and `*`), so the bound is the relay's and the CDDL comment states it.
+  - **(3) The counter:** a scoped event's drain takes its one back, as a plain one's does; an event the hub refuses
+    takes it back too. A scoped subscription's overflow is not sticky: past 1024 waiting, events wait for the client,
+    then flow again.
+  - **(4)** `plan.existing` is checked before `onInstanceCreated`: a second create of a paired app is retired with
+    no automatic grant recorded.
+  - **(5)** `endAppRemoval` leaves the pair `removing` when the backend's step failed; `view-pairs` shows it, and a
+    retry or the next start finishes it.
+  - **(6)** `completePairing` compares the backend's handoff commitment with the pair's before it writes the
+    backend; a pin changed mid-create fails the pairing (undone as any failed pairing).
+  - **(7) Text the relay sends:** a target's message is made valid UTF-8 (else a fixed text) and clipped to the
+    wire's 512 bytes; a detail over 4096 is dropped; the binding's own refusal texts go through the same. A module
+    cannot produce an over-long or invalid status itself (the ABI's `readStatus` bounds both), so the open path was
+    the binding's subscribe refusal.
+  - **(8)** `ui_views.intents.instance` must be a `modules` entry (S21 holds only then), and a built-in app's
+    backend may not be that instance (load refuses both). [IMPL; basecamp-ui's finding] That entry must state
+    `contract_root`, as its `primary_contract` or in `implements`: else the Runtime's record offers no such
+    contract and the shell's first call by that root finds no provider (managed mode once wrote the entry
+    without it). A built-in app's backend is checked only for a mismatch, not for an absent contract: noted
+    for Fable, not changed.
+  - **Smaller:** the start gate's reading is commented (the Runtime's `lookup` refuses a mismatched module, the
+    schema an empty one); retiring `basecamp_shell` is refused whenever `ui_views` is set; `clear-package-pin`
+    removes a pair only for the backend's own module; `isNativeCode` matches a library by its name's end (and a
+    versioned `.so.N`), not by a part of it; a view instance's files close before its role is free; a completion
+    that would pass twice the 32 MiB outbound bound loses its payload and says so (`ecTransport`); `builtinsOf`
+    fails closed on its own buffer; a replay whose pair is `creating` or `removing` answers that the view is not
+    there; the `session.nim` comment is back under its constant.
+- **Tests:** `test_ui_views`: `wireText` (cut between characters, invalid input, a surrogate); `isNativeCode`
+  (`app.bundle.js`, `a.so.js`, `libfoo.so.1.` not native; `libfoo.so.1.2`, `.bundle` native; ELF bytes win);
+  the live shell: 17 scoped names and a name twice refused with the connection kept, one call's 1040 scoped events
+  all delivered and all 1040 taken by the module's callback (a kit module, `tests/kit/uv_meter_impl.nim`, channel
+  40: two bursts of 520; the call asks the relay's 300 s deadline, as one scoped publication took about 25 ms
+  on the Mac's debug build, in the publish path, not the relay), retiring
+  `basecamp_shell` with no Package Manager refused; the intents refusals each with its own text (no entry, an entry
+  for another instance, an entry stating no contract or another root; controls: the root as primary contract,
+  and in `implements`); a built-in backend that is the intents instance; S3's empty-settings
+  `sandbox` start with and without S19. `test_logosd_pkg_selection` "Stage 2": files by id through the running
+  relay (both roles on a view instance, second of each refused; read at an offset, at and past the end; each
+  message on the wrong role refused with the connection kept; write-only and directory refused; `close_file`; 64
+  held, the 65th refused; every file closed with the shell connection and with the view connection); a second
+  create gets no grant; a start naming another module refused by the Runtime; `clear-package-pin` of another module
+  pinned to the app's package keeps the pair; with pins disabled offline, `clear-package-pin` fails after the view
+  went and the pair stays `removing`, and a replay of the backend's create says the view is being removed; the next
+  start finishes it; `clear-package-pin` with a pair; a pin set before its package became a built-in app's name.
+- **Not tested:** fix 6's race (it needs a hook between plan and create).
+- **Open (Fable's list, not fixes):** teardown releasing route handles with calls in flight (unchecked by Fable and
+  here); the `PERMISSIONS.md` l.196 cite becomes l.284 once `track-b-fixes` lands; fix 1 (the locks) is planned
+  only, after core's branch lands.
+- **Status:** built on logosd `bc-fixes/per-app-views`. The first live run found the channel-40 call timing out at the
+  relay's 30 s default after 1118 of 1200 events (a scoped publication takes about 25 ms there); the test now asks the
+  300 s deadline and two bursts of 520.
+
+### G1034 — The upgrade held-package guard: `held-packages`, and `package remove|update` refuse a held version
+- **Kind:** IMPL on Fable's `basecamp-app-upgrade.md`, "The logosctl refusal" and its three conditions (planning's
+  request (G)) · **Specs:** PM §15 l.1693-1719 (remove drops the record; update swaps the current root for the
+  target); RUNTIME l.3483-3490 (runtime package pins); G967, G969, G975, G979.
+- **Decision:**
+  - **`held-packages`**, a new logosctl.sock command (ctl.cddl): by package then version, each installed version
+    something would start from. `pins`: the modules whose durable pins name it, read from `package-pins.cbor`
+    whether or not this run replays them. `instances`: the Runtime's instances whose retained selection it is
+    (`runtimeInstanceHandoff`, any state: each can start again; a retired instance is not listed). A pin or an
+    instance that cannot be read fails the command; never a partial answer. (Condition 1: retained selections, not
+    only pins.)
+  - **The guard** (condition 2: one operation on logosctl.sock, for both the CLI and Basecamp): `logosctl package
+    remove` and `package update PACKAGE VERSION` ask `held-packages` first and refuse a held version (exit 4, code
+    `held`), naming the pins and instances. `--even-if-held` skips it (named, never a default; refused on other
+    commands). A guard, not a boundary: a raw `logosctl call package_manager remove_package` never meets it
+    (DEPLOYMENT.md §15). Update counts as well as remove: the PM drops the current version once the target commits.
+  - **`view-pairs`** (condition 3): a `ready` pair whose backend's package version is not installed is not usable,
+    with "its backend's package P@V is not installed; installing that version again makes the app usable"; a store
+    that cannot be read is not usable either, with the error.
+  - **Two existing tests remove a held version on purpose** (a removal refusal at start, and the signer rotation that
+    removes and installs the same version): they pass `--even-if-held`.
+- **Tests:** `test_logosd_pkg_selection` "[G1034]": nothing held at first; a create with `--package` makes the pin
+  and the instance hold it; remove and update refused naming both, the version still installed; `--even-if-held` on
+  `package list` refused; with the pin cleared the instance still holds it; retired, nothing holds it and the
+  remove goes through (control); a UI app's backend version removed with `--even-if-held`: `view-pairs` marks the
+  pair not usable with the reason, and installing it again makes it usable.
+- **Not tested:** a raw `call package_manager remove_package` (the same PM operation as the forced remove).
+- **Status:** built on logosd `bc-fixes/per-app-views`.
+
+### G1038 — No pin under another version's instance; a built-in backend states its primary contract
+- **Kind:** IMPL, on Fable's basecamp-ui review (`fable-checks/basecamp-ui-code-review.md`): F4 ("the real guard is
+  logosd's") and question 4 · **Specs:** RUNTIME l.3411, l.3483-3490 (a pin selects for later creates; an
+  existing instance keeps its selection), l.3492.
+- **Decision:**
+  - Online, `set-package-pin` is refused (`invalid-params`) while a live instance of the module, in any state,
+    runs another package version than the pin names (its verified handoff; unreadable refuses). Refused
+    (`not-ready`) while a `create_module` of the module through `logosctl.sock` is in flight: one lock from that
+    check to the pin's write, which a create takes to enter and to leave. A pin every instance agrees with
+    passes (a second instance of the same version; the pin set again after `clear-package-pin`).
+  - The commitment is not compared: a later approval replaces the root (Fable's §5.4 finding 4) and G969 refuses
+    and retires an instance without it.
+  - `clear-package-pin` is not guarded (the uninstall order clears before it retires; G1034 keeps the version).
+  - Not covered: a create by a subject an operator rule allows, outside `logosctl.sock`, is not tracked in flight.
+  - `ui_views.builtin_apps`: a backend whose `modules` entry states no `primary_contract` is refused at load, as
+    one that states another (was: checked only when stated).
+- **Fable's Stage 2 recheck, addendum 2: agreed.** The narrower rule keeps what the guard is for. `pinRefusal`'s
+  comment now says `pinGate` is held across the Runtime's instance list.
+- **Status:** built on logosd `bc-fixes/per-app-views`; tests in `test_logosd_pkg_selection` (G1038's own test, with
+  an in-flight case through the test-build hook `LCN_TEST_CTL_CREATE_HOLD_MS`) and `test_ui_views`.
+
+### G1050 — A package's in-process mark names its signer
+- **Kind:** IMPL, on the owner's Q-C (a) (G972) and Fable's ruling on the QML write hole
+  (`fable-checks/qml-textdocument-write.md`, point 5 and §2 item 1) · **Specs:** PKG `package_signer`,
+  `runtime_handoff.signer` (the verified handoff names the signer); the trust file's anchors bind a key to names.
+- **What the code did (checked, as Fable read the documents):**
+  - `ui_views.in_process` was a list of names (`config.nim` `checkPackageNames`: no duplicates, at most 256).
+  - logosd passed it unchanged to `view-pairs` (`ctlmodule.nim`, `inProcessOf`). Basecamp opens an app's view in
+    its own process when the name is in that list (`LcnCoreRuntime::appMayRunInProcess`, `ViewPairs.cpp`
+    `decideViewOpening`, at `8d64782`).
+  - Nothing compared the signer. A name stayed marked across a removal and a new install. A trust file that lets
+    a second anchor sign the name, or a trust reload that moves it, handed the mark to another publisher.
+- **Decision:** Fable's first option, the mark names the signer.
+  - `ui_views.in_process` names **built-in apps only** (`builtin_apps`). No package may take a built-in app's
+    name (G984), so the name is a safe mark. Any other name is refused at load, and the message points to the new
+    field.
+  - **New `ui_views.in_process_packages: [* {package, signer: bstr .size 48}]`:** the signer's public key, as
+    `logosctl` prints the verified signer. No package twice, none with a built-in app's name, at most 256.
+  - **`view-pairs`' `in_process` stays a list of names,** so Basecamp's reader is unchanged. It is computed at
+    each answer:
+    - every built-in name;
+    - every marked package whose pair is `ready` and whose backend's verified handoff is resolved and names that
+      package, that key and the package signing profile.
+
+    Another signer, an unreadable handoff or no pair: not listed. The shell then refuses the in-process view, as
+    for any unmarked app.
+  - **Not taken:**
+    - Dropping the mark at uninstall. The mark is protected offline configuration, which logosd does not
+      rewrite, and state that overrode it would leave a mark that silently stops holding.
+    - The install sheet's note. It covers only installs through the shell, not `logosctl`, and with the key
+      bound it is not needed.
+  - **The mark's words** (Fable's §2 item 1): the CDDL comment, `DAEMON.md` §7c and `DEPLOYMENT.md` say "its
+    screens can write any file you can".
+  - **No system has a confined view host yet** (Basecamp's `confinementAvailable()` is false; basecamp-ui's
+    note). The text no longer says "macOS and Windows". A marked view opens in the shell's process where there is
+    no view host (macOS, Windows), and in an unconfined view host on Linux. Either way it can write any file you
+    can. The field keeps its name, `in_process`.
+- **Not closed in logosd:** the shell reads `view-pairs`, then loads the app's files from the installed store. A
+  removal and a new install between the two are the shell's to notice.
+  - **basecamp-ui's side,** `bc-fixes/per-app-ui`: `f2feba2` reads `view-pairs` again just before the surface loads
+    and once it is ready. It refuses or closes the view when the pair (id, backend, view) or its mark changed, or
+    when `view-pairs` cannot be read. `0e4544b` lists only resolved built-ins in managed mode.
+  - **Its limits, as it states them:**
+    - the check after load cannot undo what swapped QML ran when it was created;
+    - an uninstall through `logosctl`, outside Basecamp, does not close a running in-process view. Its engine
+      could later load the next same-name package's files from `<root>/<name>`. Basecamp's own uninstall unloads
+      the view first.
+- **Same class, not in this row:** `ui_views.system_packages` is names only too. It changes nothing today: run-time
+  pins select `process` for every package backend (`DEPLOYMENT.md`, "Not built yet"). It gets the signer the same
+  way when sandbox placement is built.
+- **Basecamp:** managed mode writes built-in names only (`LcnCoreRuntime.cpp` l.746-753), so it keeps working,
+  with one condition. It must list only the built-in apps that resolved into `builtin_apps` (l.735-744 skips a
+  bundle that fails); a name it skips would now refuse the configuration at load.
+- **Fable's Stage 2 recheck, addendum 2: passed, one Low finding, fixed.** "Installed" meant a name and
+  a version. Now a ready pair is usable only while the installed record of its backend's `package@version` has the
+  manifest commitment and the signer the backend's verified handoff names (`runsInstalled`), and the mark is listed
+  only for a usable pair (Fable's smaller point). The manifest names no signer, so the same bytes under another key
+  have the same commitment: both are compared. DEPLOYMENT.md says that after a signer rotation the mark holds again
+  only once the new key is written. The planted test: under a running marked backend, the removal, then another
+  publisher's same bytes, then the mark's own key with other bytes, each not usable and not marked; the control,
+  the package the backend runs installed again, is usable and marked.
+- **Status:** built on logosd `bc-fixes/per-app-views`. Tests, each with a planted control:
+  - `test_ui_views`: the load refusals (a package's name in `in_process`, a package twice, a built-in's name, a
+    short key), with a control that loads;
+  - `test_logosd_pkg_selection`: org1's package under org1's mark is listed. After the removal, org2's package of
+    the same name and version, which the trust file also lets org2 sign, is paired and not listed. The control:
+    the mark names org2's key and holds.
+- **The mark's sentence** (Fable's addendum on the worker probes and the opener,
+  `fable-checks/qml-surface-design-review.md` from l.731; the owner's yes, 2026-12-10): "Its screens are not confined:
+  they can do what you can, such as read and write your files, start programs and reach the network." In
+  `daemon_config.cddl` and DAEMON.md §3's copy, DAEMON.md's "The mark", DEPLOYMENT.md, and `config.nim`'s comment on
+  `checkInProcess`.
+
+### G1051 — The relay's write frame for the save service (Fable's QML design addendum, F11)
+- **Kind:** IMPL, on QML surface design draft 2 §3.8 and Fable's five conditions on F11
+  (`fable-checks/qml-surface-design-review.md` l.443-470) · **Specs:** RUNTIME l.3779 (a platform capability
+  handed to a module instance: its five items).
+- **Decision:** `tier5-plans/relay-write-frame.md`, draft 2, agreed with basecamp-ui; **draft 3 after Fable's review**
+  (`fable-checks/relay-write-frame-review.md`: passed, two changes and two write-ins, all taken):
+  - **W1:** no mode check in the relay (a volume without modes shows group and other bits on every file); the mode is
+    the shell's `open`;
+  - **W2:** `file_closed` for a write id carries `written` and `failed: true`, kept for the last 64 closed; the shell
+    renames only a file not failed whose length equals `written`;
+  - **W3:** a `pwrite` that never returns holds every close: the shell's wait has a deadline, and the stop rests on
+    the Runtime;
+  - **W4:** the cost is disk, up to `max_bytes` per chosen file.
+
+  Draft 2's points, as built:
+  - `file` on the shell connection gains `? write: { ? max_bytes }`. Absent, `max_bytes` is `MaxWriteBytes`
+    (64 GiB `[IMPL]`).
+  - **The relay checks the descriptor itself:** a regular file, size 0, `st_nlink == 1`, and an access mode of
+    exactly `O_WRONLY` (draft 3: no mode check).
+  - **The view connection gets `write {req_id, file_id, data ≤ 1 MiB, ? sensitive}`.** It is append only: the
+    relay `pwrite`s at its own position and never uses the shared offset.
+    - `written` comes on every answer for a known write id.
+    - An over-max write and an I/O error each mark the file failed, and every later write on it is refused.
+  - **Every close of a write id is a barrier,** the relay's own included. A `close_file` on an id already closed
+    answers `file_closed`.
+  - The view instance ignores SIGXFSZ, so a write past `RLIMIT_FSIZE` answers `EFBIG`.
+  - **The file is the shell's to create:** `O_CREAT | O_EXCL` with mode `0600` in the same `open`, never a later
+    `fchmod` (Fable's read of QML design draft 3). The relay creates no file.
+  - **The rename is the shell's,** after `file_closed`, its device and inode check, and `fsync`. The relay never
+    sees a path.
+- **Status:** built on logosd `bc-fixes/write-frame` (with G1052), on `bc-fixes/per-app-views`. A `close_file` of an
+  id another close is still closing waits for it, so `file_closed` never comes before a held write ends. Basecamp
+  builds the shell's half against it.
+
+### G1052 — S6: a call to a marked method must come flagged (Fable's QML design addendum, F14)
+- **Kind:** IMPL, on QML surface design draft 2 §3.9 (S6) and Fable's F14 ruling ("build it in step 1, in the same
+  logosd change as the write frame").
+- **Decision:** in the relay's `handleCall`, a call to a method marked sensitive (request or response) whose
+  frame has no `sensitive: true` is refused `INVALID_PARAMS`. Its params are wiped and the backend sees nothing.
+  This holds on every instance, view and basecamp_shell alike. It replaces the relay flagging such a call itself.
+  It refuses nothing today (basecamp-ui, W3), and basecamp-ui will flag calls on either mark in ShellClient and
+  the view runtime.
+- **Status:** built with G1051; Fable agreed it in the same review. The live test uses the ledger fixture's `seal`,
+  marked on both its request and its response: unflagged and flagged-false are refused, flagged returns the sealed
+  bytes, and the unmarked `post` passes unflagged. There is no fixture marked on its response only; the check reads
+  either mark the same way.
 
 ## 11. Payload and dependency modules
 
@@ -13186,6 +14033,84 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
 - **Status:** decided and documented 2026-12-02 (logos-rln-modules `42c2dd3`); accepted by planning the same day.
 
 ---
+
+### G962 — The blockchain UI shows a spend that may have happened as uncertain, never as failed
+- **Kind:** IMPL, on G472 and G763 (the UI side) · **Review:** I-4 · **Specs:** INTERFACE l.2024-2026.
+- **What was wrong:**
+  - `blockchain_ui_backend` showed every error answer to a spend as `failed`, including timeouts, cancellations,
+    transport errors and the module's `request-interrupted` and `request-in-flight`.
+  - A user who retried could pay twice.
+- **Decision:**
+  - These answers leave the pending row `interrupted`, with the uncertain-spend banner and warning:
+    - an SDK `Timeout`, `Cancelled` or `Transport` failure;
+    - an SDK `Module` failure (a binding-level module error);
+    - `request-interrupted`;
+    - `request-in-flight`.
+  - Only a module's own `failed {code}` answer (nothing spent) and the refusals before a post (`busy`, `not-ready`,
+    `invalid-argument`, `request-id-reused`, `spend-refused`) mark the row `failed`.
+  - A status poll answering `unknown` keeps an uncertain row uncertain.
+  - The pending-spend store is written 0600, fsynced and renamed, with the directory fsynced.
+- **Tests:** `test_uncertain_spend_answers` (4 spend methods × 6 uncertain answers; 6 failing answers; the row survives
+  a reload; store permissions). 472 checks pass on Linux.
+- **Status:** built on logos-blockchain-ui `bc-fixes/uncertain-spends`.
+
+### G985 — `intents_module` binds its presenter and the confirmation requesters by configuration
+- **Kind:** IMPL, Fable's ruling item 4; the plan's §2.4 (the presenter bound like the Package Manager's readers) ·
+  **Specs:** CONFIG §2-§4, §6 (a startup-only configuration, required to start); INTERFACE (the caller is the one
+  the Runtime authenticated).
+- **Decision:**
+  - The module declares a configuration, `contracts/intents_config.cddl`, root `intents_config.config`:
+    `{ presenter: instance, confirm_requesters: [* instance], ? restricted_intents: [* {intent, requesters}] }`. A deployment writes the module's declaration
+    (the package output's `share/logos-core/configuration-declaration.cbor`, built from the roots
+    `lcn-common describe` computed, never typed) in its `modules` entry's `configuration`, and the value in
+    `provisioned_configuration`. The module does not start without one (CONFIG; the SDK's configured init).
+  - `register_presenter` from any instance other than `presenter` is refused (`unauthorised`), first caller or
+    not. The configured presenter may register again without its secret (Fable's condition 2: a Basecamp
+    restarted on a running node has none): it gets a new secret, and every pending request is settled `cancelled`,
+    never approved: the sheets and the general intents waiting on a handler alike. The old secret then answers no
+    confirmation. A general intent the presenter itself provides never needed the secret, so "the old one stops
+    working" is true of confirmations only (Fable's Stage 2 review, intents smaller points). With its current secret, a registration changes nothing
+    pending. A request that carries `restricted_intents` is refused (`bad_request`): the configuration is the one
+    source. The field stays in the contract, so its root does not change.
+  - `confirm_install`, `confirm_upgrade` and `confirm_uninstall` (and an `invoke_intent` of their names) are
+    asked only by the instances in `confirm_requesters`, by the authenticated caller. Another intent named in
+    `restricted_intents` (`basecamp.apps.launch`, Fable's smaller point: one mechanism) only by its `requesters`;
+    a restriction naming a confirmation intent, an intent twice or an invalid name refuses the init. So does a
+    presenter that is also in `confirm_requesters` (the instance that answers a confirmation never asks one), and
+    any name of the `system:` form, the module's identity of a system service (Fable's Stage 2 review; the shell's
+    own intents, (D)). Other
+    intents are limited by the Capability Authority's grants alone. An engine with no binding refuses every presenter, so every
+    confirmation fails closed.
+  - Why (a bug found in the port, intents_module `52a28ba` with Basecamp's port): nothing limited who may ask
+    the three confirmations. The module restricted intents only by the first presenter's own
+    `restricted_intents`; the shell's `main.cpp` sent none, and its table used other names
+    (`basecamp.packages.confirm_*` against the module's `basecamp.confirm_*`). So any instance that could reach
+    `confirm_install` had it routed to the presenter as a request for a sheet. Whether a sheet then showed
+    depended on the shell, whose handlers matched only its own names (`basecamp-ui`, 2026-12-09); the shell's
+    rename to the module's names is `basecamp-ui`'s, on `bc-fixes/per-app-ui`.
+  - No online command changes it (Fable's condition 1): logosd's S21 denies `logosctl`
+    `update_configuration`, `apply_configuration` and `update_permission_settings` on the module of the `modules`
+    entry `ui_views.intents` names (a runtime-control deny names modules). An `intents` instance that is not a
+    `modules` entry gets none, as logosd provisions no configuration for it.
+- **Tests:** `tests/test_lcn_intents.cpp`: another instance cannot claim, even first; a configured presenter's
+  request with `restricted_intents` is refused and claims nothing (control: the same without it claims); an
+  unlisted requester's three confirmations are refused (control: both configured backends asked); an unbound
+  engine refuses every presenter (control: the same caller claims a bound one); over the C ABI, no init without a
+  configuration or with one missing `confirm_requesters` (control: init with a value of the schema), a rogue
+  presenter and requester refused before the real ones succeed; the presenter registering again (control: with
+  its secret, nothing pending changes; without it, a new secret, the pending sheet `cancelled`, the old secret
+  refused, the new one answers); a restricted general intent (control: an unnamed intent by the same caller);
+  init refused for a restriction on a confirmation, an intent twice, or an invalid name (control: the valid
+  value, with a restriction, starts it); `lcn-conform` inits it with that value.
+- **Tests, Fable's Stage 2 smaller points and (D):** the restart cancels a general intent waiting on a handler too;
+  init refused for a presenter among the requesters, a `system:` presenter, requester or restricted requester
+  (control: the valid value starts it); the presenter as a requester (`test_engine_presenter_requests`): an intent
+  it declares is accepted, one it does not is `not-declared`, `invoke_intent` of `basecamp.confirm_install` is
+  `unauthorised` (control: a configured requester's `confirm_install` is accepted). The tests name the presenter
+  `basecamp_shell`. `docs/security.md` gains the Logos Core variant's table.
+- **Status:** built on `intents_module` `bc-fixes/presenter-settings` (from `52a28ba`): the configured presenter and
+  requesters, `lcn-conform`'s configured init, condition 2 and `restricted_intents`, the smaller points and (D). S21
+  in logosd `bc-fixes/per-app-views`.
 
 ## 12. Platforms, build, CI and tooling
 
@@ -18429,6 +19354,25 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
   - `test_hosted_routes` C-7c: a hosted consumer's stop ends its route while its handle connects.
   - `test_transported`: `close_route` while a direct handle connects.
 
+### G989 — The window's timing changes: kept, and what they hid
+- **Kind:** IMPL record, on the port review's step 1 (Fable's addition: "check whether the window's timing changes
+  hid a failure") · **Evidence:** `red-masters`' report §3 (planning's side-session notes), 2026-12-09.
+- **What the window changed, with no row:** core `867595af` (two synchronous test checks became waits; the hosted
+  Hello timeout scaled), `764b5b6d` (a TLS handshake timeout scaled), `b4875072` (MSan timeouts: the handoff, and
+  `setOpenTimeoutForTests`).
+- **Decision: keep all three.**
+  - `867595af`'s two waits fix races in the tests, not the product. Reverted, `test_runtime_authority`'s poll fails
+    1/20 on the Mac (foreground, load 24) and `test_protected_input`'s wait fails 10/10 at background QoS.
+  - The scaling hid slow runners, not a regression, as far as local load reproduces CI. Reverted at core master
+    and at v0.5.3 (before Tracks A and B), each affected suite passed ×5 under its CI sanitizer
+    (`test_orchestration_host`-msan 305-308 s against 298-309 s; `test_remote_facades`-tsan 294-335 s, the same at
+    v0.5.3). The CI runners were about 4× slower under MSan/TSan (1,160-1,310 s against 307 s).
+  - Caveat: local load was lower than CI's. The hosted Hello and remote open paths run through files both tracks
+    changed (Track A `api.nim`, `caller.nim`, `callee.nim`, `remote/*`; Track B `transport/io/api.nim`, `sock.c`,
+    `runtime/hostsup.nim`), so Fable's track reviews should know the scaling sits there.
+- **Status:** in core master since 2026-12-07. Red-masters' own fixes (G289's window, the msan shard weight, logosd's
+  retry after a restart) are theirs to record.
+
 ## 13. Implementation defaults chosen without a separate question
 
 These were set while writing the plan, are not spec matters, and can be vetoed at any time:
@@ -18982,6 +19926,34 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G954 | `builtin_orchestrator`: the library registers its reference orchestrator | IMPL | 6 |
 | G955 | the built-in orchestrator for a host that is not Nim: diagnostics, build-time data, no P7 | IMPL | 6 |
 | G956 | on a phone, a `"disabled"` restart override for storage, delivery and rln | IMPL | 6 |
+| G958 | Basecamp's managed mode never deletes a directory | IMPL | 10 |
+| G959 | the managed node's session: `<data>/node`, or a persistent short directory under `$HOME` | IMPL | 10 |
+| G960 | Basecamp turns development trust on only when the operator selects it | IMPL | 10 |
+| G961 | the shell never writes the node's trust file | IMPL | 10 |
+| G962 | the blockchain UI shows a spend that may have happened as uncertain, never as failed | IMPL | 11 |
+| G963 | logosd's deployment record matches the Basecamp bridge; no complete-system claim with it | IMPL | 10 |
+| G964 | the Package Manager's Storage bindings in logosd, and their locators | IMPL (owner, 2026-12-09) | 9 |
+| G965 | G400 amended: the protected input of an unloaded instance may be replaced | IMPL (owner's O-BC1) | 9 |
+| G966 | logosd's online reload of the Package Manager's trust and catalog pin | IMPL (owner's O-BC1) | 10 |
+| G967 | one consumer instance per UI app: the `basecamp_view` relay; the shared bridge withdrawn | IMPL (owner, 2026-12-09) | 10 |
+| G968 | `basecamp_shell`'s authority: rules S16 to S18 | IMPL | 10 |
+| G969 | the approved manifest commitment binds `module create --package` | IMPL | 9 |
+| G970 | a package instance's permission settings, only as its verified manifest requests | IMPL | 9 |
+| G971 | the pair record, `state/view-pairs.cbor` | IMPL | 10 |
+| G972 | in-process UI apps: only those the operator marks | Choice (owner's Q-C (a)) | 10 |
+| G973 | "screens only": in a `ui_views` session every non-system package instance runs in `sandbox` | Choice (owner, 2026-12-09) | 10 |
+| G974 | files by id: the relay's eight rules | IMPL | 10 |
+| G975 | the pairing: a UI app's view instance, from `module create --package` to uninstall | IMPL | 10 |
+| G976 | `basecamp_view`'s settings are its protected input, never a configuration | IMPL | 10 |
+| G977 | logosd reads a UI app's resource from the Package Manager's store, verified | IMPL | 10 |
+| G978 | S15 gains `list_grants` | IMPL | 10 |
+| G979 | uninstall cleanup online: `revoke-auto-grants` and `clear-package-pin` | IMPL | 10 |
+| G984 | built-in apps are configured pairs: `ui_views.builtin_apps` | IMPL | 10 |
+| G985 | `intents_module` binds its presenter and the confirmation requesters by configuration | IMPL | 11 |
+| G986 | a module's events carry no secret | IMPL | 3 |
+| G987 | `lcn-pkg pack` packages a module's other artifacts and its requested permissions | IMPL | 9 |
+| G988 | S22: a built-in backend's Package Manager and storage-fetch reads, composed by logosd | IMPL | 10 |
+| G989 | the window's timing changes: kept, and what they hid | IMPL | 12 |
 | G990 | the Loader and the host enforce operating-system permissions for `sandbox` placement | Choice (owner, 2026-12-09) | 7 |
 | G991 | `permission-profile.v2` | FREE | 7 |
 | G992 | a hosted instance's placement in its execution scope | FREE | 7 |
@@ -19002,6 +19974,13 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1007 | no run-time revocation; the unused `closePeer` removed | IMPL | 10 |
 | G1008 | the in-process suite's added and remaining cases | IMPL | 10 |
 | G1009 | finding 10's small points | IMPL | 10 |
+| G1032 | the shell's own intents: `ui_views.intents.requester_methods` | IMPL | 10 |
+| G1033 | Fable's Stage 2 review: logosd fixes 2-9 and the smaller points | IMPL | 10 |
+| G1034 | the upgrade held-package guard: `held-packages`; `package remove` and `update` refuse a held version | IMPL | 10 |
+| G1038 | no pin under another version's instance; a built-in backend states its primary contract | IMPL | 10 |
+| G1050 | a package's in-process mark names its signer | IMPL | 10 |
+| G1051 | the relay's write frame for the save service | IMPL | 10 |
+| G1052 | S6: a call to a marked method must come flagged | IMPL | 10 |
 | G1060 | core's view-host confinement entry | IMPL | 7 |
 | G1061 | what a view host is granted and refused | IMPL | 7 |
 | G1062 | a view host's descriptors and sockets | IMPL | 7 |
