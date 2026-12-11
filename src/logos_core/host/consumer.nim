@@ -1563,13 +1563,15 @@ proc routeReleaseResponseOp(
   releaseGiven(response) # [DECISIONS G276]
 
 when defined(lcnTestHooks):
-  proc awaitRouteEndForTests(l: ptr HLink) =
-    ## [IMPL] A hosted test's seam, `LCN_TEST_SUBSCRIBE_AFTER_ROUTE_END` (unset:
-    ## none): a `subscribe` the Runtime admitted creates the file it names, then
-    ## waits, before it is listed, until its route has ended or its connection
-    ## closed, so that a case can end the route inside that window (G1071;
-    ## `test_hosted_routes` S-18d). Read here, on the subscribing thread.
-    let marker = getEnv("LCN_TEST_SUBSCRIBE_AFTER_ROUTE_END")
+  proc awaitRouteEndForTests(l: ptr HLink, variable: string) =
+    ## [IMPL] A hosted test's seam, `LCN_TEST_SUBSCRIBE_AFTER_ROUTE_END` for a
+    ## `subscribe`, `LCN_TEST_UNSUBSCRIBE_AFTER_ROUTE_END` for an `unsubscribe`
+    ## (unset: none): the operation the Runtime admitted creates the file it
+    ## names, then waits, before it lists or looks up its subscription, until
+    ## its route has ended or its connection closed, so that a case can end the
+    ## route inside that window (G1071; `test_hosted_routes` S-18d, S-18e). Read
+    ## here, on the calling thread.
+    let marker = getEnv(variable)
     if marker.len == 0:
       return
     try:
@@ -1610,7 +1612,7 @@ proc routeSubscribeOp(
   if a.failed:
     return status(failureOf(a))
   when defined(lcnTestHooks):
-    awaitRouteEndForTests(l)
+    awaitRouteEndForTests(l, "LCN_TEST_SUBSCRIBE_AFTER_ROUTE_END")
   let o = newOutcome()
   let s = createShared(LSub)
   s.handler = handler
@@ -1671,28 +1673,40 @@ proc routeUnsubscribeOp(
   let a = l.admit(2, "")
   if a.failed:
     return status(failureOf(a))
+  when defined(lcnTestHooks):
+    awaitRouteEndForTests(l, "LCN_TEST_UNSUBSCRIBE_AFTER_ROUTE_END")
   let o = newOutcome()
   var s: ptr LSub
   var ended = false
+  var cause = Opt.none(ErrorCode)
   withLock cl:
-    var p = addr l.subs
-    while p[] != nil:
-      let x = p[]
-      if x.id == uint64(id) and x.ended and x.unsubscribing == nil:
-        # [SPEC INTERFACE l.1482; G225] The provider ended it: LOGOS_OK once.
-        p[] = x.next
-        x.gone = true
-        x.keep = true
-        s = x
-        ended = true
-        break
-      if x.id == uint64(id) and x.active and not x.paused:
-        s = x
-        break
-      p = addr x.next
-    if s != nil and not ended:
-      s.paused = true
-      s.unsubscribing = o
+    if l.hasRouteCause:
+      # [DECISIONS G1071] The route ended after the Runtime admitted this
+      # Unsubscribe: its code first, as the admission and a direct handle
+      # answer it, not INVALID_PARAMS for a subscription the end deactivated.
+      cause = Opt.some(l.routeCause)
+    else:
+      var p = addr l.subs
+      while p[] != nil:
+        let x = p[]
+        if x.id == uint64(id) and x.ended and x.unsubscribing == nil:
+          # [SPEC INTERFACE l.1482; G225] The provider ended it: LOGOS_OK once.
+          p[] = x.next
+          x.gone = true
+          x.keep = true
+          s = x
+          ended = true
+          break
+        if x.id == uint64(id) and x.active and not x.paused:
+          s = x
+          break
+        p = addr x.next
+      if s != nil and not ended:
+        s.paused = true
+        s.unsubscribing = o
+  if cause.isSome:
+    freeOutcome(o)
+    return status(cause.get, "the handle's path ended")
   if s == nil:
     freeOutcome(o)
     return status(ecInvalidParams, "no active subscription of this handle has that id")

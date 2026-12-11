@@ -2449,6 +2449,52 @@ when defined(posix) or defined(windows):
       else:
         skip()
 
+    test "[IMPL-DECISION G1071] S-18e a hosted consumer's route ends after the Runtime admitted its unsubscribe and before the host looked up the subscription: the unsubscribe fails NOT_READY with the route's cause, as a direct handle's does, not INVALID_PARAMS":
+      ## The route's end deactivated the subscription; the lookup found none
+      ## active. The host's seam (`LCN_TEST_UNSUBSCRIBE_AFTER_ROUTE_END`, in a
+      ## host built with test hooks) holds the unsubscribe there until its route
+      ## ended, at the consumer's stop. The provider's host answers nothing.
+      when defined(posix):
+        const Seam = "LCN_TEST_UNSUBSCRIBE_AFTER_ROUTE_END"
+        let program = moduleHostProgramWithHooks()
+        var cfg = hosted()
+        cfg.moduleHost = Opt.some(program)
+        cfg.moduleHostEnv.add(Seam)
+        cfg.stopDeadline = initDuration(seconds = 4 * Within)
+        var c = cfg.serving()
+        let marker = c.dir / "in-seam"
+        putEnv(Seam, marker)
+        defer:
+          delEnv(Seam)
+        let e = fixtureEngine(cfg)
+        discard e.started(hostedMeter(), "hm")
+        discard e.started(consumerRecord(), "c")
+        let route = c.establishVia("k")
+        check c.materializeVia(0, route) == Opt.some(ecOk)
+        let sub = c.run("subscribe 0 meter.changed_event s1")
+        check codeIn(sub) == Opt.some(ecOk)
+        let pid = e.signalHost("hm", SIGSTOP)
+        check pid > 0
+        let n = c.post("unsubscribe 0 " & valueIn(sub))
+        # Admitted, and held before its lookup.
+        check waitUntil(
+          proc(): bool =
+            fileExists(marker)
+        )
+        check c.outcome(n, seconds = 1) == "none"
+        let s = e.stopWhileWaiting(c, n)
+        check codeIn(s.outcome) == Opt.some(ecNotReady)
+        check "the handle's path ended" in s.outcome
+        check s.state == ord(msUnloaded)
+        check s.took < initDuration(seconds = Within)
+        check c.linesOf("destroyed").len == 1
+        if pid > 0:
+          check signalPid(pid, SIGCONT) == 0
+        e.finish()
+        check noHostLeft(program)
+      else:
+        skip()
+
     test "[IMPL-DECISION G339] C-14 a consumer written with the typed helpers, hosted and direct_dynamic: kit/routes opens its route at initialization, the typed subscribe hears the meter's event, the typed invoke reads through the route, and its RouteSet closes at destroy; a failed initialization closes the set before it returns":
       for (listenerHosted, providerHosted) in [
         (true, false), (true, true), (false, true)

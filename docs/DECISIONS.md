@@ -3864,16 +3864,20 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   admission and the route's end both run on the Runtime thread (`linkSubscribeRefusal`).
 - **No new bound** (G260's note of this day). A stop ends a waiting `subscribe` or `unsubscribe` through its route's
   end, in both placements, before `_MODULE_destroy`.
-- **Not changed:** `routeUnsubscribeOp` has the same window. An `unsubscribe` admitted before its route ended and
-  looked up after it finds its subscription inactive, and answers INVALID_PARAMS instead of the route's code. It does
-  not wait.
-- **Tests:** `test_hosted_routes`, both POSIX only: nothing stops a Windows process without ending it.
+- **The same window in `routeUnsubscribeOp` (found while building this row; planning, 2026-12-11):** an `unsubscribe`
+  admitted before its route ended and looked up after found its subscription deactivated, and answered INVALID_PARAMS
+  ("no active subscription of this handle has that id") instead of the route's code. It never waited. Now, under the
+  lock, a handle whose route has a cause answers that cause first, "the handle's path ended", as the Runtime's
+  admission and a direct handle (`linkUnsubscribe`) do. A separate commit, which Fable's review may drop.
+- **Tests:** `test_hosted_routes`, all POSIX only: nothing stops a Windows process without ending it.
   - S-18c: a consumer's thread inside a route `subscribe` or `unsubscribe` when the consumer stops, hosted and
     direct, with the provider's host suspended. The call returns NOT_READY, "the handle's path ended", and the stop
     ends `unloaded` well inside its deadline. The control: with no stop, it is still waiting after as long.
   - S-18d: the window itself, held by the host's test seam `LCN_TEST_SUBSCRIBE_AFTER_ROUTE_END` until the consumer's
     stop ended the route. The seam exists only with `lcnTestHooks`, and the suites' own host is built without them,
     so this case runs a host built with them (`testing/modulehostbuild.moduleHostProgramWithHooks`).
+  - S-18e: the same for an `unsubscribe`, held by `LCN_TEST_UNSUBSCRIBE_AFTER_ROUTE_END` before its lookup. Without
+    the check it answered INVALID_PARAMS.
 
 ### G261 — Event output overflow on a transported subscriber
 - **Kind:** FREE (TRANSPORT l.804-817 leaves the bound to the implementation; D3) · **Specs:** TRANSPORT
