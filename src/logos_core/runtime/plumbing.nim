@@ -1001,7 +1001,7 @@ type
     rqInstanceHandoff
       ## [5-8] protected in-process host call: query verified handoff info for `instance`
     rqReplaceProtected
-      ## [BC-C7; O-BC1] protected in-process host call: atomically replace `instance`'s
+      ## [G965] protected in-process host call: atomically replace `instance`'s
       ## protected realization input (`payload`) while `unloaded` with no transition
       ## or stop in flight
     rqFacadeLifecycleCommit

@@ -22,7 +22,7 @@
 ##   asynchronous entries, its context, whether it declares events). The
 ##   Loader writes it when a realization becomes active and withdraws it once
 ##   `_MODULE_destroy` has returned (LDR-0152).
-## - **Protected inputs** ([IMPL-DECISION G400]; [BC-C7]), keyed by module
+## - **Protected inputs** ([IMPL-DECISION G400]; [G965]), keyed by module
 ##   instance: each instance's protected realization input, copied in once when
 ##   the engine is made (or atomically replaced via `replaceProtected` while
 ##   the instance is `unloaded` with no inbound handoff active), and freed with
@@ -254,7 +254,7 @@ proc addProtected*(
 proc replaceProtected*(
     t: SideTable, instance: string, data: openArray[byte]
 ): Result[void, string] =
-  ## [BC-C7; O-BC1] Atomically replaces (or inserts) `instance`'s protected
+  ## [G965] Atomically replaces (or inserts) `instance`'s protected
   ## realization input bytes. Refuses while an inbound handoff is active for
   ## `instance` so a realization in flight never observes a freed buffer.
   let k = toKey(instance).valueOr:

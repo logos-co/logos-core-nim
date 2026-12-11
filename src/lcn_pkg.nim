@@ -607,7 +607,7 @@ func bytesToString(data: openArray[byte]): string =
 proc loadPermissionsFile(
     path: string, seenPerms: var Table[string, bool], permItems: var seq[CborValue]
 ): Result[void, string] =
-  ## [BC-C4; PM §4] Validates a deterministic CBOR array of
+  ## [G987; PM §4] Validates a deterministic CBOR array of
   ## `logos.package_manifest.requested_permission` maps and appends them.
   let raw = ?readBytes(path)
   let v = decodeCbor(raw).valueOr:
@@ -829,7 +829,7 @@ proc packCmd*(
       cfgEntries.add((cbor("live_reconfiguration"), cbor(true)))
     cfgField = Opt.some(cborMap(cfgEntries))
 
-  # Extra artifacts: --resource, --data, --schema (BC-C4).
+  # Extra artifacts: --resource, --data, --schema (G987).
   for spec in resources:
     let (id, srcPath) = parseArtifactSpec("resource", spec).valueOr:
       return fail(error)

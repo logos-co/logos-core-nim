@@ -284,12 +284,12 @@ when defined(posix):
       check refusal(@[input, input], @[module("a")]) ==
         "protected_inputs: a has two entries"
 
-  suite "SideTable.replaceProtected & runtimeReplaceProtectedInput (BC-C7 / O-BC1 / BC-C6)":
+  suite "SideTable.replaceProtected & runtimeReplaceProtectedInput [G965]":
     const
       MarkerV2 = "lcn-protected-input-marker-updated-9f12e30b"
       MarkerV3 = "lcn-protected-input-marker-host-c481a72d"
 
-    test "(BC-C7) SideTable.replaceProtected atomically updates or inserts and refuses active inbound handoffs":
+    test "[G965] SideTable.replaceProtected atomically updates or inserts and refuses active inbound handoffs":
       let st = newSideTable()
       defer:
         freeSideTable(st)
@@ -324,7 +324,7 @@ when defined(posix):
 
     for hosted in [false, true]:
       let placement = (if hosted: "hosted" else: "direct")
-      test "(BC-C7) " & placement &
+      test "[G965] " & placement &
         ": engine.replaceProtectedInput refuses while ready, succeeds while unloaded, and next start reads new bytes":
         let cfg = piConfig(hosted)
         let dir = cfg.prepare("protected")
@@ -369,7 +369,7 @@ when defined(posix):
           traceMarkers([])
           check noHostLeft()
 
-    test "(BC-C7) engine.replaceProtectedInput refuses an instance without state_assignment":
+    test "[G965] engine.replaceProtectedInput refuses an instance without state_assignment":
       let cfg = piConfig(false, input = Opt.none(string))
       let e = fixtureEngine(cfg)
       var rec = probe(false)
@@ -380,7 +380,7 @@ when defined(posix):
       check r.error.code == ecInvalidParams
       e.finish()
 
-    test "(BC-C7) host.runtimeReplaceProtectedInput enforces unloaded state and delivers new bytes on next start_module":
+    test "[G965] host.runtimeReplaceProtectedInput enforces unloaded state and delivers new bytes on next start_module":
       # Null handle is ecInvalidParams.
       let nilRes = runtimeReplaceProtectedInput(nil, "pi", bytesOf(MarkerV3))
       check nilRes.isErr
@@ -515,7 +515,7 @@ when defined(posix):
         @["file " & hex(Marker), "file " & hex(MarkerV3)]
       check reservedLeft(piDir).len == 0
 
-    test "[RUN-0849] (BC-C6) liblogos_runtime keeps strictly its 6 canonical RUN §13.3 exports":
+    test "[RUN-0849] liblogos_runtime keeps strictly its 6 canonical RUN §13.3 exports":
       let src = readFile(repo / "src" / "liblogos_runtime.nim")
       var exported: seq[string] = @[]
       for line in src.splitLines:

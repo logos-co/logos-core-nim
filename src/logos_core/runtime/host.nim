@@ -1253,7 +1253,7 @@ proc runtimeInstanceHandoff*(
 proc runtimeReplaceProtectedInput*(
     rt: ptr LogosRuntimeHandle, instance: string, data: openArray[byte]
 ): Result[void, EngineError] =
-  ## [BC-C7; O-BC1] In-process hosts only (not exported in `liblogos_runtime`):
+  ## [G965] In-process hosts only (not exported in `liblogos_runtime`):
   ## atomically replaces `instance`'s protected realization input bytes while
   ## the instance is `unloaded` with no active transition or stop in flight, so
   ## the next `start_module` delivers the updated input.

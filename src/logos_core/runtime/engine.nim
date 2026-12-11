@@ -13434,7 +13434,7 @@ proc handle(st: State, q: Request) {.gcsafe.} =
         info.requestedPermissions = x.record.requestedPermissions
       q.reply.answer(Reply(handoff: Opt.some(info)))
   of rqReplaceProtected:
-    # [BC-C7; O-BC1] Replace an instance's protected realization input strictly
+    # [G965] Replace an instance's protected realization input strictly
     # while it is unloaded with no active transition or stop in flight.
     if st.shuttingDown:
       q.reply.answerError(ecNotReady, "the Runtime is shutting down")
@@ -16872,7 +16872,7 @@ proc instanceHandoff*(
 proc replaceProtectedInput*(
     e: Engine, instance: string, data: openArray[byte]
 ): Result[void, EngineError] =
-  ## [BC-C7; O-BC1] Protected in-process host call: atomically replaces
+  ## [G965] Protected in-process host call: atomically replaces
   ## `instance`'s protected realization input bytes while the instance is
   ## `unloaded` with no active transition or stop in flight, so the next
   ## `start_module` delivers the updated input.
