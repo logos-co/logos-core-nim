@@ -56,6 +56,8 @@
 
 import std/[atomics, locks, monotimes, times]
 from std/os import sleep
+when defined(lcnTestHooks):
+  from std/os import getEnv
 import results
 import logos_sdk_common/abi/[checks, cstatus, types]
 import logos_sdk_common/base/[perthread, ptrset, wipe]
@@ -1560,6 +1562,24 @@ proc routeReleaseResponseOp(
 ) {.cdecl, lcnNoNimHeap: "releaseGiven: zeroes and frees a C allocation".} =
   releaseGiven(response) # [DECISIONS G276]
 
+when defined(lcnTestHooks):
+  proc awaitRouteEndForTests(l: ptr HLink) =
+    ## [IMPL] A hosted test's seam, `LCN_TEST_SUBSCRIBE_AFTER_ROUTE_END` (unset:
+    ## none): a `subscribe` the Runtime admitted creates the file it names, then
+    ## waits, before it is listed, until its route has ended or its connection
+    ## closed, so that a case can end the route inside that window (G1071;
+    ## `test_hosted_routes` S-18d). Read here, on the subscribing thread.
+    let marker = getEnv("LCN_TEST_SUBSCRIBE_AFTER_ROUTE_END")
+    if marker.len == 0:
+      return
+    try:
+      writeFile(marker, "")
+    except IOError:
+      discard
+    withLock cl:
+      while not l.hasRouteCause and not l.closedKnown:
+        wait(cc, cl)
+
 proc routeSubscribeOp(
     route: ptr LogosRouteHandle,
     eventName: cstring,
@@ -1589,6 +1609,8 @@ proc routeSubscribeOp(
   )
   if a.failed:
     return status(failureOf(a))
+  when defined(lcnTestHooks):
+    awaitRouteEndForTests(l)
   let o = newOutcome()
   let s = createShared(LSub)
   s.handler = handler
@@ -1596,15 +1618,26 @@ proc routeSubscribeOp(
   s.outId = outId
   s.subscribing = o
   var cmd: IoCommand
+  var listed = false
   withLock cl:
-    inc l.nextSub
-    s.id = l.nextSub
-    s.next = l.subs
-    l.subs = s
-    cmd = IoCommand(
-      conn: l.num, kind: IoCommandKind.cmdSubscribe, subId: s.id, subEvent: name
-    )
-  if submitCmd(cmd) != sbOk:
+    if l.hasRouteCause:
+      # [DECISIONS G1071] The route ended after the Runtime admitted this
+      # Subscribe and before it is listed: `routeEnded` found nothing to fail.
+      # It fails here with the route's cause, as a listed one does, and
+      # nothing goes to the provider, which might never answer.
+      o.failLocked(l.routeCause, "the handle's path ended")
+    else:
+      inc l.nextSub
+      s.id = l.nextSub
+      s.next = l.subs
+      l.subs = s
+      cmd = IoCommand(
+        conn: l.num, kind: IoCommandKind.cmdSubscribe, subId: s.id, subEvent: name
+      )
+      listed = true
+  if not listed:
+    freeShared(s)
+  elif submitCmd(cmd) != sbOk:
     withLock cl:
       if s.subscribing != nil:
         var p = addr l.subs

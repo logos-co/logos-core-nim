@@ -3840,6 +3840,40 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - **Test:** `test_hosted_routes` S-18b, hosted and direct consumer, a provider that answers its cancellation and one
     that does not.
   - The amended row is on the owner's list for the next approval.
+- **A synchronous route operation has no time limit of its own (2026-12-11, G1071; Fable's ruling,
+  `tier5-plans/fable-checks/route-subscribe-no-limit-decision.md`):** while its module runs, a route `call`,
+  `subscribe` or `unsubscribe` waits until the provider's result, the route's end, the connection's end, or the
+  handle's release by another thread. At the route's end a waiting `subscribe` or `unsubscribe` fails with the route's
+  code (NOT_READY for a close, a stop or a shutdown; NOT_AUTHORISED for an authority end), and a `call` gets what the
+  rows above give it (at a consumer's stop, TRANSPORT_ERROR G575's margin before the deadline). A stop closes the
+  stopping instance's routes before `_MODULE_destroy` (RUNTIME l.589), so a destroy that joins such a thread is not
+  held by a `subscribe` or an `unsubscribe`, and by a `call` only until that margin. RUNTIME l.3123 leaves the timeout
+  policy to the implementation; no bound is added.
+
+### G1071 — A hosted route subscribe whose route ended after its admission fails with the route's cause
+- **Kind:** IMPL · **Specs:** INTERFACE l.1429-1432 (a route's terminal state deactivates its subscriptions; a
+  `subscribe` that has not returned is not named: comments document `121b44ac`); RUNTIME l.589, l.3123. **Plan:**
+  route-subscribe-stop, from Fable's ruling (`tier5-plans/fable-checks/route-subscribe-no-limit-decision.md`), asked
+  from basecamp-fixes' notes.
+- **Found by reading (Fable), not by a failure.** A Module Host's `routeSubscribeOp` listed its subscription after the
+  Runtime's admission without looking at the route's cause. A `route_ended` read between the two found nothing to
+  fail, and the Subscribe went on to the provider. A draining session refuses it (G260, amended 2026-11-19); a
+  provider's host that answers nothing leaves it waiting.
+- **Decision:** under the host's lock, a Subscribe whose handle already has its route's cause fails with it, "the
+  handle's path ended", as a listed one does, and nothing is sent. The engine's direct handle has no such window: its
+  admission and the route's end both run on the Runtime thread (`linkSubscribeRefusal`).
+- **No new bound** (G260's note of this day). A stop ends a waiting `subscribe` or `unsubscribe` through its route's
+  end, in both placements, before `_MODULE_destroy`.
+- **Not changed:** `routeUnsubscribeOp` has the same window. An `unsubscribe` admitted before its route ended and
+  looked up after it finds its subscription inactive, and answers INVALID_PARAMS instead of the route's code. It does
+  not wait.
+- **Tests:** `test_hosted_routes`, both POSIX only: nothing stops a Windows process without ending it.
+  - S-18c: a consumer's thread inside a route `subscribe` or `unsubscribe` when the consumer stops, hosted and
+    direct, with the provider's host suspended. The call returns NOT_READY, "the handle's path ended", and the stop
+    ends `unloaded` well inside its deadline. The control: with no stop, it is still waiting after as long.
+  - S-18d: the window itself, held by the host's test seam `LCN_TEST_SUBSCRIBE_AFTER_ROUTE_END` until the consumer's
+    stop ended the route. The seam exists only with `lcnTestHooks`, and the suites' own host is built without them,
+    so this case runs a host built with them (`testing/modulehostbuild.moduleHostProgramWithHooks`).
 
 ### G261 — Event output overflow on a transported subscriber
 - **Kind:** FREE (TRANSPORT l.804-817 leaves the bound to the implementation; D3) · **Specs:** TRANSPORT
@@ -19993,6 +20027,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1068 | what a confined view host still reaches | IMPL | 7 |
 | G1069 | system paths are core's; `read_only` is Basecamp's | IMPL | 7 |
 | G1070 | a module's `socketpair` makes `AF_UNIX` stream and sequenced-packet pairs only | IMPL | 7 |
+| G1071 | a hosted route subscribe whose route ended after its admission fails with the route's cause | IMPL | 6 |
 
 ---
 

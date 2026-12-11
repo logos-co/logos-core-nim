@@ -92,6 +92,9 @@ when defined(posix) or defined(windows):
     # costs nothing more while it comes in time.
     Answer = 60 * Slow ## seconds
     Wait = 1000 * Answer ## ms
+    Within = 3 * Slow
+      ## seconds: S-18c's and S-18d's bound on a stop whose deadline is four
+      ## times as long, and how long their control waits first
     MeterModule = "meter_module"
 
   let
@@ -186,10 +189,10 @@ when defined(posix) or defined(windows):
     ## Every call held on channel 22 returns.
     writeFile(dir / "open", "")
 
-  proc noHostLeft(): bool =
+  proc noHostLeft(program = hostProgram): bool =
     waitUntil(
       proc(): bool =
-        hostPids(hostProgram).len == 0
+        hostPids(program).len == 0
     )
 
   proc failureOf(v: InstanceView): string =
@@ -1545,6 +1548,35 @@ when defined(posix) or defined(windows):
     dropHost(h)
     pid > 0 and signalPid(pid, SIGKILL) == 0
 
+  when defined(posix):
+    proc signalHost(e: Engine, instance: string, sig: cint): int =
+      ## `sig` to the instance's host process, from outside the Runtime: its
+      ## pid, or 0 when none was signalled.
+      let h = e.moduleHostForTests(instance)
+      if h.isNil:
+        return 0
+      result = pidOf(h)
+      dropHost(h)
+      if result <= 0 or signalPid(result, sig) != 0:
+        result = 0
+
+  type TimedStop = object
+    outcome: string ## the waiting command's answer, or `none`
+    took: Duration ## from the stop's call to its return
+    state: int ## the state the stop answered, as `stopReply`
+
+  proc stopWhileWaiting(e: Engine, c: Consumer, n: int): TimedStop =
+    ## Stops instance `c` from another thread while the probe's command `n`
+    ## waits; `n`'s answer is awaited for `Within` seconds.
+    stopReply.store(-2)
+    let began = getMonoTime()
+    var t: Thread[(Engine, string)]
+    createThread(t, stopOn, (e, "c"))
+    result.outcome = c.outcome(n, seconds = Within)
+    joinThread(t)
+    result.took = getMonoTime() - began
+    result.state = stopReply.load
+
   func endLine(tag: string, code: ErrorCode): string =
     tag & " " & $ord(code)
 
@@ -2327,6 +2359,95 @@ when defined(posix) or defined(windows):
           dir.open()
           e.finish()
           check noHostLeft()
+
+    test "[IMPL-DECISION G1071] [IMPL-DECISION G260] S-18c a consumer stopped while a thread of its own waits inside a route's subscribe or unsubscribe, hosted and direct, to a provider whose host answers nothing: the route's end fails it NOT_READY, destroy, which joins that thread, returns, and the stop completes well inside its deadline with no cleanup-timeout; with no stop it is still waiting after as long":
+      ## A route `subscribe` or `unsubscribe` has no time limit of its own. A
+      ## stop closes the stopping module's routes before `_MODULE_destroy`, and
+      ## a route's end fails a waiting one at once (G1071).
+      when defined(posix):
+        for hostedConsumer in [true, false]:
+          for op in ["subscribe", "unsubscribe"]:
+            checkpoint("hosted consumer " & $hostedConsumer & ", " & op)
+            var cfg = hosted()
+            cfg.stopDeadline = initDuration(seconds = 4 * Within)
+            var c = cfg.serving()
+            let e = fixtureEngine(cfg)
+            discard e.started(hostedMeter(), "hm")
+            discard e.started(consumerRecord(hostedConsumer), "c")
+            let route = c.establishVia("k")
+            check c.materializeVia(0, route) == Opt.some(ecOk)
+            var line = "subscribe 0 meter.changed_event s1"
+            if op == "unsubscribe":
+              let sub = c.run(line)
+              check codeIn(sub) == Opt.some(ecOk)
+              line = "unsubscribe 0 " & valueIn(sub)
+            # The provider's host answers nothing from now on: not the result,
+            # and not its session's own failed result at the route's end.
+            let pid = e.signalHost("hm", SIGSTOP)
+            check pid > 0
+            let n = c.post(line)
+            # The control: with no stop, still waiting after as long as the
+            # stop below is given.
+            check c.outcome(n, seconds = Within) == "none"
+            let s = e.stopWhileWaiting(c, n)
+            check codeIn(s.outcome) == Opt.some(ecNotReady)
+            check "the handle's path ended" in s.outcome
+            # An overrun answers `stopping`, with `cleanup-timeout`.
+            check s.state == ord(msUnloaded)
+            check s.took < initDuration(seconds = Within)
+            check not e.diagnostics().anyIt("stop deadline" in it)
+            check c.linesOf("destroyed").len == 1 # it ran to its end
+            if pid > 0:
+              check signalPid(pid, SIGCONT) == 0
+            e.finish()
+            check noHostLeft()
+      else:
+        skip() # nothing here stops a process without ending it
+
+    test "[IMPL-DECISION G1071] S-18d a hosted consumer's route ends after the Runtime admitted its subscribe and before the host listed it, to a provider whose host answers nothing: the subscribe fails NOT_READY with the route's cause at once, and the stop completes well inside its deadline":
+      ## `routeEnded` finds no subscription to fail in that window. The host's
+      ## seam (`LCN_TEST_SUBSCRIBE_AFTER_ROUTE_END`, in a host built with test
+      ## hooks) holds the subscribe there until its route ended: here, at the
+      ## consumer's stop.
+      when defined(posix):
+        const Seam = "LCN_TEST_SUBSCRIBE_AFTER_ROUTE_END"
+        let program = moduleHostProgramWithHooks()
+        var cfg = hosted()
+        cfg.moduleHost = Opt.some(program)
+        cfg.moduleHostEnv.add(Seam)
+        cfg.stopDeadline = initDuration(seconds = 4 * Within)
+        var c = cfg.serving()
+        let marker = c.dir / "in-seam"
+        putEnv(Seam, marker)
+        defer:
+          delEnv(Seam)
+        let e = fixtureEngine(cfg)
+        discard e.started(hostedMeter(), "hm")
+        discard e.started(consumerRecord(), "c")
+        let route = c.establishVia("k")
+        check c.materializeVia(0, route) == Opt.some(ecOk)
+        let pid = e.signalHost("hm", SIGSTOP)
+        check pid > 0
+        let n = c.post("subscribe 0 meter.changed_event s1")
+        # Admitted, and held before it is listed.
+        check waitUntil(
+          proc(): bool =
+            fileExists(marker)
+        )
+        check c.outcome(n, seconds = 1) == "none"
+        let s = e.stopWhileWaiting(c, n)
+        check codeIn(s.outcome) == Opt.some(ecNotReady)
+        check "the handle's path ended" in s.outcome
+        check s.state == ord(msUnloaded)
+        check s.took < initDuration(seconds = Within)
+        check not e.diagnostics().anyIt("stop deadline" in it)
+        check c.linesOf("destroyed").len == 1
+        if pid > 0:
+          check signalPid(pid, SIGCONT) == 0
+        e.finish()
+        check noHostLeft(program)
+      else:
+        skip()
 
     test "[IMPL-DECISION G339] C-14 a consumer written with the typed helpers, hosted and direct_dynamic: kit/routes opens its route at initialization, the typed subscribe hears the meter's event, the typed invoke reads through the route, and its RouteSet closes at destroy; a failed initialization closes the set before it returns":
       for (listenerHosted, providerHosted) in [

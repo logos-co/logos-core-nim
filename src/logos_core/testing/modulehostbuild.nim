@@ -1,6 +1,7 @@
 ## The `logos-module-host` program for the hosted suites (Tier 4b step 4b-3;
 ## plan §4.1, R20, R21): built once per test process with the suite's memory
-## manager, mode and sanitizer, and without test hooks (the host has none).
+## manager, mode and sanitizer, and without test hooks. A case that needs one of
+## the host's own test seams runs `moduleHostProgramWithHooks` instead (G1071).
 ## `LCN_TEST_MODULE_HOST` may name a prebuilt one; it is test support only, the
 ## Runtime never reads the environment for the host. Otherwise it is core's own
 ## source, from `coreSrcDir` (DECISIONS G459), so a suite in another repository
@@ -39,6 +40,22 @@ proc moduleHostProgram*(): string =
           coreSrcDir / "logos_module_host.nim", "logos-module-host", "module-host"
         )
   built
+
+var builtWithHooks: string
+
+proc moduleHostProgramWithHooks*(): string =
+  ## [IMPL] The host built from core's source with `lcnTestHooks`, for a case
+  ## that drives one of the host's own test seams (G1071's
+  ## `LCN_TEST_SUBSCRIBE_AFTER_ROUTE_END`). Built on first use, once per test
+  ## process; never a prebuilt `LCN_TEST_MODULE_HOST`.
+  if builtWithHooks.len == 0:
+    builtWithHooks = buildChild(
+      coreSrcDir / "logos_module_host.nim",
+      "logos-module-host",
+      "module-host-hooks",
+      defines = @["lcnTestHooks"],
+    )
+  builtWithHooks
 
 when defined(macosx) and not defined(ios):
   # The iOS SDK has no `libproc.h`, and no suite that lists processes runs on a
