@@ -252,10 +252,13 @@ when defined(posix):
 
   proc caseProviderStop(d: Driver): seq[string] =
     # [row 13] a provider's stop: its routes end NOT_READY first; a read then
-    # is refused NOT_READY
+    # is refused NOT_READY. A route request then, with no provider ready, is
+    # refused NOT_READY, not answered with no routes [SPEC RUNTIME l.3063;
+    # Fable's conform-route-refusal decision S1].
     d.stopMeter()
     result.add "ends " & d.counted("ends", "8:1")
     result.add "read " & $d.p(2, channel = 4).code
+    result.add "reopen " & $d.p(1).code
 
   let
     Cases = {
@@ -295,7 +298,7 @@ when defined(posix):
         @["subscribe 0", "ends 8:1", "subends ", "heard 0"],
         @["subscribe 0", "ends ", "subends ", "heard 0"],
       ],
-      "provider stop": @[@["ends 8:1", "read 8"]],
+      "provider stop": @[@["ends 8:1", "read 8", "reopen 8"]],
     }.toTable
 
   proc ordersOf(name: string): seq[Order] =
