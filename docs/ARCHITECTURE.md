@@ -722,7 +722,7 @@ sequenceDiagram
     Host->>RT: logos_runtime_request_shutdown()
     RT->>ModB: Stop & drain -> _MODULE_destroy -> release (dependents first)
     RT->>ModA: Stop & drain -> _MODULE_destroy -> release
-    Note over RT,Orch: The orchestrator is released like any instance; no rule makes it last
+    Note over RT,Orch: The orchestrator is released like any instance (no rule makes it last)
     Host->>RT: logos_runtime_wait_for_shutdown() -> LOGOS_OK
   end
 ```
@@ -829,7 +829,7 @@ sequenceDiagram
   participant Host as Embedding Host
   participant ST as SideTable & Loader
   participant C as Consumer (ORC build)
-  participant RT as Boundary (Runtime for direct; provider's Module Host for hosted)
+  participant RT as Boundary (Runtime for direct, provider's Module Host for hosted)
   participant P as Provider
 
   Note over Host,ST: Protected Realization Input Lifecycle (non-secret deployment config)
@@ -841,7 +841,7 @@ sequenceDiagram
   Note over C,P: Marked _sensitive Payload Invocation Lifecycle
   C->>RT: establish_route(contract with _sensitive)
   alt Remote Transport or refc Build
-    RT-->>C: Refused (remote: LOGOS_ERR_INVALID_PARAMS; refc: LOGOS_ERR_MODULE)
+    RT-->>C: Refused (remote: LOGOS_ERR_INVALID_PARAMS, refc: LOGOS_ERR_MODULE)
   else Local ORC/ARC Route
     RT-->>C: Route Established
     C->>RT: call(marked_method, sensitive_params)
