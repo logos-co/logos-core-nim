@@ -2599,11 +2599,16 @@ suite "run.host-api: shutdown and destruction (RUNTIME §13.2, §10.2) [G60]":
       rt = registered(deployment())
       check runtimeStart(rt).ec == ecOk
       check runtimeRequestShutdown(rt).ec == ecOk
-      # The first destroy races completion; later ones wait 1 ms each, up to a
-      # deadline. A bound of 100 000 back-to-back tries ran out on a slow macOS
-      # runner before its shutdown completed.
-      let deadline = getMonoTime() + initDuration(seconds = 30)
+      # [G1001] A refused destroy is one atomic load, so only the first try
+      # after the engine's flag flips races completion. The first 100 000 tries
+      # go back to back to meet that flip; a slower shutdown then gets tries
+      # 1 ms apart, up to a 30 s deadline.
+      var tries = 0
       var destroyed = runtimeDestroy(rt).ec == ecOk
+      while not destroyed and tries < 100_000:
+        inc tries
+        destroyed = runtimeDestroy(rt).ec == ecOk
+      let deadline = getMonoTime() + initDuration(seconds = 30)
       while not destroyed and getMonoTime() < deadline:
         sleep(1)
         destroyed = runtimeDestroy(rt).ec == ecOk
