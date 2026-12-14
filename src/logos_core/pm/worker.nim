@@ -10,6 +10,18 @@
 ##   reference (`jobs.refFree`). An answer is handed to the module thread by the
 ##   kit's `post`: one post at a time, re-armed by the drain (`posted`), so a
 ##   burst of answers costs one callback.
+## - **Each channel is used only under a lock of ours** ([IMPL]; upstream drafts
+##   8 and 251): Nim's `Channel` reads its capacity outside its own lock in
+##   `sendImpl` and `recvImpl`, while a `send` that grows it writes it holding
+##   that lock, a data race to ThreadSanitizer. `tests/support/sanitizers.c`
+##   suppresses it by function name, but under GCC's sanitizers a library that a
+##   process dlopens after its first symbolization is never symbolized, so in a
+##   Module Host the suppression cannot match and the host ends at the report
+##   (CI on e5da1ecc, `test_pm_hosted-tsan`). Every `send`, `tryRecv` and `close`
+##   here runs under `jobsLock` or `resultsLock`, so both accesses are ordered.
+##   The channels still hold the values, so they are still copied under refc and
+##   moved under orc. The worker waits for a job on `jobsReady`, under
+##   `jobsLock`, and not in the channel's `recv`.
 ## - **No failure event** (G447, D2): a job's failure is its answer (a spool
 ##   write that failed, an archive refused or unavailable). A Defect ends the
 ##   process, as it would on the module thread: no handler here catches
@@ -28,7 +40,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/atomics
+import std/[atomics, locks]
 import results
 import chronos
 import logos_sdk/confined
@@ -43,7 +55,10 @@ type
     ## Receives each answer on the module thread.
 
   WorkerShared = object
+    jobsLock: Lock ## every use of `jobs`
+    jobsReady: Cond ## the worker waits here, under `jobsLock`, for a job
     jobs: Channel[WorkerJob]
+    resultsLock: Lock ## every use of `results`
     results: Channel[WorkerResult]
     stop: Atomic[bool] ## read by an inspection under way (`LgxStop`)
     posted: Atomic[bool] ## a drain is queued on the module thread
@@ -69,14 +84,44 @@ proc drainClose[T](ch: var Channel[T]) =
         break
     ch.close()
 
+proc sendJob(w: Worker, job: sink WorkerJob) =
+  ## Queues `job` and wakes the worker, under `jobsLock`.
+  withLock w.jobsLock:
+    {.cast(raises: []).}:
+      w.jobs.send(job)
+    signal(w.jobsReady)
+
+proc takeJob(w: Worker): WorkerJob =
+  ## On the worker thread: the next job, waiting under `jobsLock` until there is one.
+  withLock w.jobsLock:
+    while true:
+      var got: (bool, WorkerJob)
+      {.cast(raises: []).}:
+        got = w.jobs.tryRecv()
+      if got[0]:
+        result = move got[1]
+        break
+      wait(w.jobsReady, w.jobsLock)
+
+proc sendResult(w: Worker, r: sink WorkerResult) =
+  ## On the worker thread: queues an answer, under `resultsLock`.
+  withLock w.resultsLock:
+    {.cast(raises: []).}:
+      w.results.send(r)
+
+proc tryResult(w: Worker): (bool, WorkerResult) =
+  ## On the module thread: the next answer, if there is one, under `resultsLock`.
+  withLock w.resultsLock:
+    {.cast(raises: []).}:
+      result = w.results.tryRecv()
+
 proc drainWorker(payload: pointer) {.lcnModuleThread.} =
-  ## [G447] On the module thread: every answer queued, to the owner.
+  ## [G447] On the module thread: every answer queued, to the owner. Each is
+  ## delivered with no lock held.
   let w = cast[Worker](payload)
   w.posted.store(false)
   while true:
-    var got: (bool, WorkerResult)
-    {.cast(raises: []).}:
-      got = w.results.tryRecv()
+    var got = w.tryResult()
     if not got[0]:
       break
     if not w.closing:
@@ -86,24 +131,26 @@ proc workerMain(w: Worker) {.thread.} =
   var state: WorkerState
   let stop = LgxStop(addr w.stop)
   while true:
-    var job: WorkerJob
-    {.cast(raises: []).}:
-      job = w.jobs.recv()
+    var job = w.takeJob()
     if job.kind == wjQuit:
       break
     if w.stop.load and job.kind != wjDrop:
       continue # stopping: only deletions still run
     let r = state.runJob(job, stop)
     if r.isSome:
-      {.cast(raises: []).}:
-        w.results.send(r.get)
+      w.sendResult(r.get)
       if not w.posted.exchange(true):
         post(w.poster, entered(drainWorker), cast[pointer](w))
   state.close()
 
 proc freeWorker(w: Worker) =
-  w.jobs.drainClose()
-  w.results.drainClose()
+  withLock w.jobsLock:
+    w.jobs.drainClose()
+  withLock w.resultsLock:
+    w.results.drainClose()
+  deinitCond(w.jobsReady)
+  deinitLock(w.jobsLock)
+  deinitLock(w.resultsLock)
   deallocShared(w)
 
 proc startWorker*(
@@ -112,13 +159,15 @@ proc startWorker*(
   ## [G447] The worker thread, started with `config`; answers go to `deliver(owner, …)`
   ## on the module thread `poster` names.
   let w = cast[Worker](allocShared0(sizeof(WorkerShared)))
+  initLock(w.jobsLock)
+  initCond(w.jobsReady)
+  initLock(w.resultsLock)
   w.jobs.open()
   w.results.open()
   w.poster = poster
   w.owner = owner
   w.deliver = deliver
-  {.cast(raises: []).}:
-    w.jobs.send(WorkerJob(kind: wjStart, config: config))
+  w.sendJob(WorkerJob(kind: wjStart, config: config))
   try:
     createThread(w.thread, workerMain, w)
   except ResourceExhaustedError as e:
@@ -132,16 +181,15 @@ proc submit*(w: Worker, job: sink WorkerJob) =
   ## what it queues (`SpoolLag` pieces per retrieval).
   if w.closing:
     return
-  {.cast(raises: []).}:
-    w.jobs.send(job)
+  w.sendJob(job)
 
 proc abandonWorker*(w: Worker) =
   ## [G500] At a failed `_MODULE_init`: a worker that has answered nothing (only its
   ## `wjStart` was queued) is stopped, joined and freed at once.
   w.closing = true
   w.stop.store(true)
+  w.sendJob(WorkerJob(kind: wjQuit))
   {.cast(raises: []).}:
-    w.jobs.send(WorkerJob(kind: wjQuit))
     joinThread(w.thread)
   if not w.posted.load:
     w.freeWorker()
@@ -153,8 +201,8 @@ proc stopWorker*(w: Worker): Future[void] {.async: (raises: []).} =
     return
   w.closing = true
   w.stop.store(true)
+  w.sendJob(WorkerJob(kind: wjQuit))
   {.cast(raises: []).}:
-    w.jobs.send(WorkerJob(kind: wjQuit))
     joinThread(w.thread)
   let until = Moment.now() + StopWait
   while w.posted.load and Moment.now() < until:
