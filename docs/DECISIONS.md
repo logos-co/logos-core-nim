@@ -744,12 +744,17 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
     holds, at most 2^24 entries (the closures, each choice's arm and field profiles, names and literal lists,
     refinement's keys while they exist, the rare search's arm sets), and the work it does, at most 2^27 units (the
     closure walk, merges, fields analysed, refinement, each pair of arms with what it merges and every field test
-    past its first, the rare search's steps). A step of the closure walk and a field an arm lists count 8 units;
-    counted as one, item 9's third shape spent 47 s within the bound. Past either bound, or past 65,536 arm sets in
-    the rare search, the choice is refused; the refusal names the three bounds and the choice. Acceptance, the
-    prepared set and each selector built per call start their own budget; the prepared set visits a document's
-    choices in acceptance's order and its closures only make later walks cheaper, so a document accepted is never
-    refused when prepared.
+    past its first, each literal once more for each primitive it is tried against, the rare search's steps). A step
+    of the closure walk and a field an arm lists count 8 units; counted as one, item 9's third shape spent 47 s
+    within the bound. A field's value over an arm's map nodes is gathered once and held once, and a closure lists one
+    primitive per kind and size bounds (Fable's second addendum B2: merged one map at a time, each union was held,
+    and a union of 200 tagged maps used as an arm of 205 choices, 21 KB, was refused; 3,000 maps in one). Past
+    either bound, or past 65,536 arm sets in the rare search, the choice is refused; the refusal names the three
+    bounds and the choice. Acceptance, the prepared set and each selector built per call start their own budget; the
+    prepared set visits a document's choices in acceptance's order and its closures only make later walks cheaper,
+    so a document accepted is never refused when prepared. A selector built per call (without a prepared set, or at
+    a choice the set did not reach) analyses its choice alone, without the closures the document's other choices
+    built, so it can refuse a choice its document's acceptance passed (Fable's second addendum B6).
   - **Selection walks the construction** for the value at hand: the first test that makes progress on the current
     arms, the one outcome the value has, and again. That is the path the tree would take, so the arm is the same. A
     prepared set builds the steps ahead of time up to 4,194,304 units of work. Past them, a call keeps the path of
@@ -760,7 +765,9 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
     cap bounds the memory and not only the count (a 920 KB list of small spines grew its call's cache by 74.7 MiB,
     now 9.6 MiB); past it the rest of the way is walked for that value alone and nothing of it is kept. The walk's
     map-field steps share one field queue and drop the arms the value rules out, so each candidate's field is looked
-    at about once, and a step's literals are read only where its outcome needs them.
+    at about once, and a step's literals are read only where its outcome needs them: a spine's step keeps the arms
+    its other outcome keeps once a value takes it (Fable's second addendum B3), and a value several arms share is
+    read once (B7).
   - **The prepared set** (`PlannedSet`, I101) holds each reachable choice's selector, each document's schema root,
     the identity of every node of every declaration body, and for every local reference the declaration its chain
     of aliases ends at. Validation and commitment both take them from it; no digest changes, and a test compares
@@ -780,7 +787,8 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
   document, the blockchain module's, has 830 nodes). Items 1, 2, 6 and 7 made a message cost far more than its size,
   and items 8, 9 and 10 made acceptance cost far more than the document; **they are fixed for common v0.1.13**, the
   release that claims §5.3's limits: the budget bounds a document's analysis and `MaxKeptArms` what a message keeps.
-  Item 3 and item 7's many paths are known costs within those bounds. The times are the Mac's, release build.
+  Item 3 and item 7's many paths are known costs within those bounds. Item 11, the prepared set's memory, is known
+  and has no bound. The times are the Mac's, release build.
   1. **Fixed: one message could walk a very long plan.** With N arms `{f0: uint8} / {f1: uint8} / ...` each step
      drops one arm, and the budget builds the whole plan only up to some 1,700 arms. At 32,000 arms (64,002 nodes,
      704 KB) a message of a few bytes that picks the last arm visited 5 x 10^8 arms and kept their lists, some
@@ -811,7 +819,10 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
      long path, not for many** (Fable's addendum A4). With 16,000 arms `{a: demo.tag, fNNNNN: uint8}`, a tag of 64
      literals and one arm whose `a` is another literal, each tag value has its own path of some 32,000 units, so a
      call keeps 32 of them and elements with the other tags walk all the arms: 640 elements (8 KB) took 6.8 s to
-     validate, 10.7 ms an element on average (11.3 ms at 36402ba); with 16 tags, 0.12 ms.
+     validate, 10.7 ms an element on average (11.3 ms at 36402ba); with 16 tags, 0.12 ms. A new path also collects,
+     once, the literals of a step where one arm is open and the others name an enumeration (Fable's second addendum
+     B3 and B7): with 490 arms naming one of 33,500 literals (380 KB) the first element takes 0.003 s, but 0.37 s
+     when each arm names an alias of its own (393 KB); the following elements on that path take microseconds.
   8. **Fixed: accepting a choice of very many map arms spent its time in the C mapping** (found during
      A430-CM-02's tests; older than G1073). `cmap.nim`'s `sccs` copied a node's successor list on every visit, and
      a choice's union has one per arm: accepting the chain took 1.94 s at 8,000 arms, 7.5 s at 16,000 and 37 s at
@@ -830,25 +841,39 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
      more than 300 s and 3.7 GiB (stopped), now refused in 1.0 s and 312 MiB. 16,000 declarations
      `demo.cN = demo.cN+1 / {fN: uint8}` (736 KB) took more than 300 s and 3.2 GiB (stopped), now refused in 4.9 s
      and 90 MiB; chains of them are accepted up to 1,900 declarations (87 KB, 4.0 s) and refused at 2,000 (92 KB,
-     4.3 s).
+     4.3 s). A fourth (Fable's second addendum B4): the budget counted the literals two values are asked about, not
+     the primitives each is tried against. `demo.x`, 1,300 maps whose five text fields each have a size of their
+     own, against 2,200 arms whose fields name 4,500 text literals (443 KB) made 6.4 x 10^10 checks within the
+     budget, accepted after 440 s; each literal now counts a unit for each primitive too, and it is refused in 1.7 s.
   10. **Fixed: the C mapping copied a definition for each member that names it** (found with item 9's first shape;
       older than G1073, as item 8). `cmap.nim`'s `ordered` asked whether a name has a forward typedef through a copy
       of its whole definition, and each of the 16,000 arms names the 33,500-literal choice: accepting the shape as a
       contract set took 45.0 s, 18.3 s at 16,000 x 16,750 and 10.3 s at 4,000 x 33,500. It reads them from a set
       built once now: 0.65 s, 0.53 s and 0.31 s. Every committed C header is unchanged.
+  11. **Known: the prepared set's memory has no bound** (Fable's second addendum B6; older than G1073, since v0.1.12
+      kept whole plans). Past its work budget a prepared set still builds each choice's root step, and a root has an
+      outcome for each literal: with choices `{a: demo.e, b: bool} / {a: demo.g, c: bool}` over two enumerations of
+      16,000 literals, 500 of them (337 KB) take 8.7 s to prepare and hold 1,910 MiB, and 1,000 (366 KB) 16.8 s and
+      3,813 MiB, 3.8 MiB a root. The Runtime prepares a module's contract in each thread that loads it
+      (`runtime/callcheck.nim:27`). Building no root past the budget, each built on first use by the call, bounds
+      the set (139 MiB at 500 choices, 149 MiB at 4,000) but moves the cost to the calls: one value for each of 500
+      choices (8 KB) then took 1.8 s to validate, and for each of 4,000 (64 KB) 15 s, where the prepared roots take
+      0.007 s for 500. Each call collects again the literals of every root it reaches. Not taken; held for a
+      decision.
 - **Measured** (the Mac, release build; before, then after): accepting the 18-arm contract 56.95 s, then 0.022 s;
   `checkParams` on a 900 KB request 11.55 s, then 0.167 s, and on a 9 KB one 23.45 s, then 0.0011 s; committing
   them 1.176 s, then 0.304 s, and 0.0513 s, then 0.0019 s. Choices at the §5.3 limits are accepted, prepared,
   validated and refused by `describe` within 60 s each, and the rare shape and a rare shape whose every step is
   costly are refused within it (`test_choice_limits`, which also holds the tests of items 1, 2, 6, 7, 8, 9 and 10,
-  A3.2's many small spines and A3.3's prepared chain).
+  A3.2's many small spines, A3.3's prepared chain and the second addendum's B2, B3 and B4 shapes).
 - **Found by:** audit-report 430 (A430-CM-01, A430-CM-02).
 - **Status:** decided and built 2026-12-16 (Round A): logos-sdk-common's `commitment/selection.nim`, `choice.nim`,
   `normalize.nim`, `iface/payload.nim`, `iface/cmap.nim` and `codegen/describe.nim`, with `test_choice_plan` (the
   new check against the old construction on random choices, selecting with a shared cache, a new one and one that
   keeps nothing, and random choices whose arms share enumerations, which catch a spine key without its spine, step
   or outcome) and `test_choice_limits`; the budget, the kept tables' count and the dropped analysis (Fable's
-  addendum A3.1-A3.4) the same day; in core, `transport/boundary.nim`, `transport/protocddl.nim`,
+  addendum A3.1-A3.4), then the fields gathered once, the stored other outcome and the primitives' count (Fable's
+  second addendum B2-B4, B7) the same day; in core, `transport/boundary.nim`, `transport/protocddl.nim`,
   `runtime/callcheck.nim`, `runtime/invoke.nim` and `package/manifest.nim`. The Package Manager's claim, record and
   installed-file schemas (`package/signing.nim`, `package/records.nim`, `pm/installed.nim`) build their sets once
   per thread and validate over them as plain sets: no set per call, but each call builds the selectors of the
