@@ -29,6 +29,7 @@ when defined(posix):
   import ../src/logos_core/testing/kit/vault_impl
   import ../src/logos_core/testing/generated/[vault_module_calls, vault_module_types]
   from ../src/logos_core/transport/tls/p256 import toPkcs8
+  import ./support/requirelog
 
   static:
     doAssert DirectStaticOnly and InProcessRemote,
