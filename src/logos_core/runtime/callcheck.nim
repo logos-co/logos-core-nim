@@ -25,21 +25,21 @@ type Selected* = object ## One selected contract, as this thread loaded it.
   validator*: ContractValidator
 
 proc buildSelected*(
+    set: ContractSet, root: Digest, depth: int
+): Result[Selected, string] =
+  ## [IMPL] (DECISIONS I101, G1073) One prepared set per document serves the
+  ## validator and the boundary: both read the same contract set.
+  let v = ?validator(set, depth)
+  let bd = ?boundary(set, root, v.plannedSets)
+  ok(Selected(boundary: bd, validator: v))
+
+proc buildSelected*(
     schema: openArray[byte], root: Digest, depth: int
 ): Result[Selected, string] =
   ## [SPEC INTERFACE §5.1] The contract `root` from its construction input,
   ## with payloads nested at most `depth` deep.
   let set = ?acceptSchemaResponse(schema, root, AcceptOptions(system: true))
-  let bd = ?boundary(set, root)
-  let v = ?validator(set, depth)
-  ok(Selected(boundary: bd, validator: v))
-
-proc buildSelected*(
-    set: ContractSet, root: Digest, depth: int
-): Result[Selected, string] =
-  let bd = ?boundary(set, root)
-  let v = ?validator(set, depth)
-  ok(Selected(boundary: bd, validator: v))
+  buildSelected(set, root, depth)
 
 func marked*(sel: Selected, bare: string): tuple[request, response: bool] =
   ## [SPEC INTERFACE §1.2.1] Which payloads of method `bare` `_sensitive` marks.

@@ -19,7 +19,7 @@ export results
 
 type
   Target = object
-    set: SchemaSet ## the defining document is document 0
+    set: PlannedSet ## the defining document is document 0
     declaration: string
 
   Boundary* = object
@@ -27,8 +27,11 @@ type
     contracts*: ContractSet
     selected*: Digest ## the root the Hello bound
     surface*: CallSurface ## what the selected contract exposes, and nothing else
-    sets: seq[SchemaSet] ## one per `contracts.documents` entry
-    common: SchemaSet
+    sets: seq[PlannedSet]
+      ## one per `contracts.documents` entry, prepared once: its choices'
+      ## selectors, its schema root and its identities [IMPL] (DECISIONS I101,
+      ## G1073); shared with the validator built from the same set
+    common: PlannedSet
     wellKnown: seq[string]
     scoped: bool ## whether a route access scope restricts the selected contract
     methodScope, eventScope: HashSet[string]
@@ -63,18 +66,28 @@ func reject(
 ): Reject =
   Reject(kind: kind, cause: cause, failure: InvocationFailure(code: code), msg: msg)
 
-func boundary*(s: ContractSet, selected: Digest): Result[Boundary, string] =
+func boundary*(
+    s: ContractSet, selected: Digest, prepared: seq[PlannedSet] = @[]
+): Result[Boundary, string] =
   ## [SPEC TRANSPORT §3.1, §8.1] The session's selected contract: the primary
   ## concrete contract (its whole call surface), or one implemented interface
   ## (only that interface's methods and events; never the provider's others).
+  ## `prepared`: the prepared sets of a validator built from `s`, one per
+  ## document (`plannedSets`), taken as they are; without them each document
+  ## is prepared here.
   var b = Boundary(
     contracts: s,
     selected: selected,
-    common: schemaSet(s.context.commonModel),
+    common: planned(schemaSet(s.context.commonModel)),
     wellKnown: wellKnownMethods(s.context),
   )
-  for c in s.documents:
-    b.sets.add(schemaSetFor(c.model, s.context))
+  if prepared.len > 0:
+    if prepared.len != s.documents.len:
+      return err("the prepared sets are not one per document of the contract set")
+    b.sets = prepared
+  else:
+    for c in s.documents:
+      b.sets.add(planned(schemaSetFor(c.model, s.context)))
   let full = s.callSurface
   if selected == s.primary.root:
     b.surface = full
@@ -154,11 +167,11 @@ func isIntrospection*(b: Boundary, methodName: string): bool =
   b.isWellKnown(methodName)
 
 func subtreeRoot(t: Target): Digest =
-  let m = t.set.docs[0]
-  declarationRoot(m, m.find(t.declaration).get)
+  ## As `planned` computed it: the declaration is not hashed per payload.
+  t.set.subtreeRoot(0, t.declaration).get
 
 func validate(t: Target, v: CborValue): Result[void, seq[CborValue]] =
-  t.set.validatePath(0, t.set.docs[0].find(t.declaration).get.body, v)
+  t.set.validatePath(0, t.set.schemaSet.docs[0].find(t.declaration).get.body, v)
 
 func commit(t: Target, v: CborValue): Result[PayloadCommitment, string] =
   ## [SPEC TRANSPORT §4.1] The roots of a validated value: the declaration's
