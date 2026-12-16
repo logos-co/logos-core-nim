@@ -743,10 +743,12 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
     choice invalid, as before.
   - **Selection walks the construction** for the value at hand: the first test that makes progress on the current
     arms, the one outcome the value has, and again. That is the path the tree would take, so the arm is the same.
-    A prepared set builds the steps ahead of time up to 4,194,304 units of work. Past them a call builds and keeps
-    one step per value, while its kept steps list at most 1,048,576 arms (`MaxKeptArms`); the rest of the way is
-    walked for that value alone and nothing of it is kept. The walk's map-field steps share one field queue and
-    drop the arms the value rules out, so each candidate's field is looked at about once.
+    A prepared set builds the steps ahead of time up to 4,194,304 units of work. Past them, a call keeps the path of
+    map-field steps a map without the fields takes (a spine) once, and each value leaves it at the first step at a
+    field it has; the arms that outcome keeps start the next spine, also kept for the call. Other steps are built one
+    per value and kept. What a call keeps lists at most 1,048,576 arms, fields and literals (`MaxKeptArms`); past
+    that the rest of the way is walked for that value alone and nothing of it is kept. The walk's map-field steps
+    share one field queue and drop the arms the value rules out, so each candidate's field is looked at about once.
   - **The prepared set** (`PlannedSet`, I101) holds each reachable choice's selector, each document's schema root,
     the identity of every node of every declaration body, and for every local reference the declaration its chain
     of aliases ends at. Validation and commitment both take them from it; no digest changes, and a test compares
@@ -761,16 +763,17 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
   - **The decoded request** of a direct call is dropped before the provider runs (`invoke.nim`), as the
     asynchronous path already did.
 - **Costs** (Fable's review §4; each needs a contract far larger than any of ours, whose largest document, the
-  blockchain module's, has 830 nodes). Items 1, 2 and 6 made a message cost far more than its size; **they are
-  fixed for common v0.1.13**, the release that claims §5.3's limits. The times are the Mac's, release build.
+  blockchain module's, has 830 nodes). Items 1, 2, 6 and 7 made a message cost far more than its size, and item 8
+  made acceptance cost far more than the document; **they are fixed for common v0.1.13**, the release that claims
+  §5.3's limits. The times are the Mac's, release build.
   1. **Fixed: one message could walk a very long plan.** With N arms `{f0: uint8} / {f1: uint8} / ...` each step
      drops one arm, and the budget builds the whole plan only up to some 1,700 arms. At 32,000 arms (64,002 nodes,
      704 KB) a message of a few bytes that picks the last arm visited 5 x 10^8 arms and kept their lists, some
      4 GB, until the call returned; at 8,000 arms it took 0.834 s and 291 MB. The walk now keeps one field queue
      from step to step: 0.002 s at 8,000 arms and 0.010 s at 32,000, with no memory growth.
   2. **Fixed: the per-call cache of steps had no limit**, and a long list whose elements take different paths kept
-     a step for each. Steps past 1,048,576 kept arms are now built and not kept: 1,000 elements over 8,000 arms keep
-     1,047,195 arms, against 7,324,500 without the limit.
+     a step for each: 1,000 elements over 8,000 arms kept 7,324,500 arms. What a call keeps past 1,048,576 is now
+     built and not kept (1,047,195 kept); with item 7's spines those elements keep 15,646.
   3. **Known: the pair check is quadratic inside a block.** Measured with 13,000 one-field arms (each with
      `? z: bool`) and two loose arms that hold every field optional and tie them into one block (871 KB, 65,010
      nodes): building the schema takes 20.6 s; 4,000 arms take 1.9 s.
@@ -782,22 +785,27 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
      G1073). With 40,000 aliases (877 KB), 10 values took 5.3 s to validate, so a list of 1,000 about 9 minutes.
      The prepared set now records where each local reference's chain ends: the list of 1,000 is validated and
      committed in about a millisecond.
-  7. **Known: a list whose elements walk a long plan costs per element.** Each element past the steps built ahead
-     walks the rest at about the candidates' fields: with the 32,000-arm chain, 100 elements (905 bytes) take
-     0.76 s, about 7.6 ms each.
-  8. **Known: accepting a choice of very many map arms spends its time in the C mapping.** `cmap.nim`'s `sccs`
-     copies a node's successor list on every visit: the 32,000-arm chain takes 55 s to accept, 8,000 arms 2.0 s.
-     Older than G1073.
+  7. **Fixed: a list whose elements walk a long plan cost per element** (found while measuring item 1). Each
+     element past the steps built ahead walked the rest again, some 7.6 ms an element on the 32,000-arm chain: a
+     list of 1,100 such elements (9.9 KB) took 8.0 s to validate and 8.2 s to commit, and 11,000 (99 KB) 74 s each.
+     A provider's contract reaches its consumers this way, through responses. A call now keeps the path once as a
+     spine (above): 0.009 s and 0.010 s, then 0.022 s and 0.039 s, with no memory growth.
+  8. **Fixed: accepting a choice of very many map arms spent its time in the C mapping** (found during
+     A430-CM-02's tests; older than G1073). `cmap.nim`'s `sccs` copied a node's successor list on every visit, and
+     a choice's union has one per arm: accepting the chain took 1.94 s at 8,000 arms, 7.5 s at 16,000 and 37 s at
+     32,000. It reads the lists in place now: 0.18 s, 0.37 s and 0.81 s. Acceptance runs at run time as well as in
+     the build tools: the Package Manager accepts each contract document of a package it opens, the configuration
+     schemas are accepted when configured, and each module kit accepts its documents when it starts.
 - **Measured** (the Mac, release build; before, then after): accepting the 18-arm contract 56.95 s, then 0.022 s;
   `checkParams` on a 900 KB request 11.55 s, then 0.167 s, and on a 9 KB one 23.45 s, then 0.0011 s; committing
   them 1.176 s, then 0.304 s, and 0.0513 s, then 0.0019 s. Choices at the §5.3 limits are accepted, prepared,
   validated and refused by `describe` within 60 s each, and the rare shape and a rare shape whose every step is
-  costly are refused within it (`test_choice_limits`, which also holds the tests of items 1, 2 and 6).
+  costly are refused within it (`test_choice_limits`, which also holds the tests of items 1, 2, 6, 7 and 8).
 - **Found by:** audit-report 430 (A430-CM-01, A430-CM-02).
 - **Status:** decided and built 2026-12-16 (Round A): logos-sdk-common's `commitment/selection.nim`, `choice.nim`,
-  `normalize.nim`, `iface/payload.nim` and `codegen/describe.nim`, with `test_choice_plan` (the new check against
-  the old construction on random choices, selecting with a shared cache, a new one and one that keeps nothing) and
-  `test_choice_limits`; in core, `transport/boundary.nim`, `transport/protocddl.nim`, `runtime/callcheck.nim`,
+  `normalize.nim`, `iface/payload.nim`, `iface/cmap.nim` and `codegen/describe.nim`, with `test_choice_plan` (the
+  new check against the old construction on random choices, selecting with a shared cache, a new one and one that
+  keeps nothing) and `test_choice_limits`; in core, `transport/boundary.nim`, `transport/protocddl.nim`, `runtime/callcheck.nim`,
   `runtime/invoke.nim` and `package/manifest.nim`. The Package Manager's claim, record and installed-file schemas
   (`package/signing.nim`, `package/records.nim`, `pm/installed.nim`) build their sets once per thread and validate
   over them as plain sets: no set per call, but each call builds the selectors of the choices it meets.
