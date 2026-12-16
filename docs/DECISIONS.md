@@ -11176,7 +11176,8 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
       that holds a byte outside ASCII (Qt splits its words at every Unicode space) or a `plugin` line;
     - compiled QML (`.qmlc`, `.jsc`, `.mjsc`, by name), which Qt's disk cache can load in place of its source.
   - Names are compared without ASCII case. For native code and compiled QML the long s (U+017F), which macOS opens
-    as `s`, is read as `s`.
+    as `s`, is read as `s`. A file named with a character HFS+ ignores in a name (U+200C to U+200F, U+202A to
+    U+202E, U+206A to U+206F, U+FEFF) refuses the create, since `qml<U+200C>dir` opens there as `qmldir`.
   - A module binary stays, since a view loads a library only through a `qmldir`'s `plugin` line, and no `qmldir` of
     the package may hold one.
   - Each file but a `module-binary` that is not a `qmldir` is read whole, at most 64 MiB; a larger one refuses the
@@ -11189,9 +11190,9 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
   the long s); `tests/test_logosd_pkg_selection.nim` (installed through the real Package Manager and read back;
   refused on a changed byte, another manifest, `format` 2, a link, a file grown past 64 MiB; and each create
   refused on its own for a `qmldir` spaced with U+00A0 or U+3000, a `plugin` line in the app's own
-  `QtQuick/Layouts`, a `qmldir` or a library packed as `data`, and compiled QML).
+  `QtQuick/Layouts`, a `qmldir` or a library packed as `data`, compiled QML, and a `qmldir` named with U+200C).
 - **Status:** built on logosd `bc-fixes/per-app-views`, and used by the pairing (G975). The wider native-code rule is
-  on logosd `qmldir-unicode` (e9460dd, 2026-12-16), for v0.6.2.
+  on logosd `qmldir-unicode` (dd348c3, 2026-12-16), for v0.6.2.
 
 ### G978 — S15 gains `list_grants`
 - **Kind:** IMPL, the plan's §2.4 ("listing grants: `lcn_call call capability_authority list_grants`") · **Specs:**
