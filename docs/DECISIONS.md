@@ -17544,19 +17544,27 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
   - **The reds:** master runs 47750895269 (867595af), 49423282490 (13303a73) and 49448423254 (4c684ec0), MSan 4/5 on
     the shared x86 runner, exit 1 with no failure text. A `require` failed in the case: unittest2 quits inside it
     before it prints the failure, and the suite did not import `support/requirelog` (it does now). The case ended
-    77.7 s, 76.4 s and 81.5 s after it began; passing runs there finish it in 68.5 to 70.2 s.
+    77.7 s, 76.4 s and 81.5 s after it began; passing runs there finish it in 68.5 to 70.2 s. The red runs' runners
+    were slower: the e2e case before it took 94.6 s, 151.1 s and 173.1 s there, against 48.2 s and 49.9 s in those
+    passes. Scaled by that, each red came well before the case would have ended, which fits the first establish
+    (`b-to-c`) better than the second, which comes near the case's end; the scale is rough.
   - **Not the source:** the generated C of 44fce530 (green) and 13303a73 (red) differs only in line numbers, and
     867595af's red came before 13303a73's changes. Unloaded on our Linux host, both commits pass ×3 under MSan.
   - **Under load** (MSan, the case alone on one CPU beside busy loops, at 4c684ec0): beside 12 loops it runs as long
     as on the shared runner (62 to 69 s), and its refresh's calls take up to 3 161 ms of the 5 s, its opens up to
-    3 519 ms of the 15 s. Beside 20 loops one call took 5 336 ms and its answer still won, and in one run of five
-    the first establish's call met the cap: TIMEOUT "timed out waiting for remote Runtime Control response" at
-    5 014 ms, the establish NOT_READY after 21 331 ms, and the `require` on `estB.code == ecOk` ended the process
-    with exit 1, as on CI. With the hooks, three runs beside 20 loops passed.
+    3 519 ms of the 15 s. Beside 20 loops one call took 5 336 ms and its answer still won. Without the hooks 2 runs
+    of 10 were red, each where the first establish's call met the cap: TIMEOUT "timed out waiting for remote Runtime
+    Control response" at 5 014 ms and 5 003 ms, the establish NOT_READY after 21 331 ms and 21 012 ms, and the
+    `require` on `estB.code == ecOk` ended the process with exit 1, as on CI. With the hooks 8 runs of 8 passed;
+    their slowest call took 5 548 ms of the 15 s.
+  - **An ordinary build under the same load** (orc, so `Slow` is 1 and the bounds stay 5 s and 15 s; one CPU beside
+    20 loops, ×3, all passed): the case takes 16.5 to 18.1 s, its refresh's calls up to 728 ms of the 5 s, its opens
+    up to 977 ms of the 15 s, and each establish 3.4 to 4.0 s.
   - **The change:** the case sets the hooks as `remotepair` does (`5_000 * min(Slow, 3)`, and the open's
     `15_000 * min(Slow, 4)`, G989) and resets them after; `establishOn` prints a failed establish's code, message
     and time, and a success's from 1 s. A likely fix, not a proven one: the reds' logs do not name the failed line.
-    A red at the raised cap after it is the nesting above; a red at another line comes back to this row.
+    After it, a red at the raised cap on `a-via-b-to-c` is the nesting above. One on `b-to-c` is not, since B asks
+    C directly; it comes back to this row, as does a red at another line.
 - **Status:** built 2026-12-04 for v0.5.1 (branch `v051-msan`). Tagged v0.5.1 at 80067778 before any CI run at that
   commit had ended, on the owner's word (2026-12-04): "we've gotten blocked by this for too long. Can we make things
   move forward? maybe just merge and push the tag as it is, we can keep working on this issue in parallel while the
