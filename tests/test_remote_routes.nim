@@ -40,6 +40,7 @@ when defined(posix) or defined(windows):
   from std/times import initDuration, epochTime
   import unittest2
   import logos_sdk_common/testing/repopaths
+  import ./support/requirelog
   import logos_sdk_common/cbor
   import logos_sdk_common/crypto/blake3
   import logos_sdk_common/base/hex

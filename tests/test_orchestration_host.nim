@@ -21,6 +21,7 @@ import std/[atomics, locks, monotimes, os, strutils, tables, times, typedthreads
 import unittest2
 import logos_sdk_common/testing/[hosttools, repopaths]
 from ../src/logos_core/directstatic import DirectStaticOnly
+import ./support/requirelog
 import ../src/logos_core/runtime/[engine, host, store]
 import ../src/logos_core/runtime/host_config_types except
   LcnAuthorityPolicy, LcnAuthorityPolicyAuditMap
