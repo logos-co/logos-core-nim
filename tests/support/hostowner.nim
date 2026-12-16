@@ -1,7 +1,8 @@
 ## The test owner of one Module Host (Tier 4b step 4b-3; plan §4.3,
 ## `test_module_host`): it spawns `logos-module-host` as the supervision does
 ## (`hostsup.spawnProcess`), holds the Runtime's end of the carrier and speaks
-## lane 0 itself, with no engine. Every wait is scaled by `Slow`.
+## lane 0 itself, with no engine. Every wait is scaled by `Slow`. It sends `hello` with
+## this build's protocol first (G1114), as the Loader does, unless a case asks it not to.
 
 import std/[monotimes, os, times]
 when defined(posix):
@@ -10,11 +11,11 @@ elif defined(windows):
   import std/[strutils, sysrand]
   import ../../src/logos_core/transport/io/winhandoff
 import results
-import ../../src/logos_core/runtime/[carrier, hostlock, hostsup]
+import ../../src/logos_core/runtime/[carrier, carrierid, hostlock, hostsup]
 import ../../src/logos_core/transport/io/sock
 import ../../src/logos_core/testing/[sanitizerenv, signals, slowdown]
 
-export carrier, sanitizerenv, slowdown
+export carrier, carrierid, sanitizerenv, slowdown
 
 type HostRun* = object
   pid*: int
@@ -46,12 +47,14 @@ proc startHost*(
     sanitizerEnv = true,
     args = Opt.none(seq[string]),
     system = cint(-1),
+    hello = true,
 ): HostRun =
   ## `env` (`NAME=value` entries) is the host's whole environment, as the supervision's
   ## allow-list makes it. [G442] With `sanitizerEnv`, the default, this process's `SanitizerEnv`
   ## settings are added, so the host reports where the sanitizer check reads; a case turns it off
   ## only to show a host without them. `args`: the host's arguments in place of
-  ## `--parent=<this process>`. `system`: its fd 6 (G492).
+  ## `--parent=<this process>`. `system`: its fd 6 (G492). `hello`: send this build's
+  ## `hello` first (G1114); false leaves the first frame to the case.
   var whole = env
   if sanitizerEnv:
     whole.add(sanitizerSettings())
@@ -62,7 +65,7 @@ proc startHost*(
     let pid = spawnProcess(program, whole, fds[1], listener, lock, args, system)
     discard fdClose(fds[1])
     doAssert pid.isOk, "the host did not start: " & pid.error
-    HostRun(pid: pid.get, fd: fds[0], reader: newCarrierReader())
+    result = HostRun(pid: pid.get, fd: fds[0], reader: newCarrierReader())
   elif defined(windows):
     var rnd: array[6, byte]
     doAssert urandom(rnd)
@@ -81,7 +84,7 @@ proc startHost*(
       winSpawnHostProc(program, whole, fds[1], listener, lock, args, system, job = job)
     discard fdClose(fds[1])
     doAssert wp.isOk, "the host did not start: " & wp.error
-    HostRun(
+    result = HostRun(
       pid: int(wp.get.pid),
       fd: fds[0],
       reader: newCarrierReader(),
@@ -89,6 +92,19 @@ proc startHost*(
       winJob: job,
       carrierDir: cdir,
     )
+  if hello:
+    let f = frameOf(toMessage(LcnCarrierHello(protocol: carrierProtocol())))
+    doAssert f.isOk
+    var off = 0
+    let bytes = f.get
+    while off < bytes.len:
+      let n = sockSend(result.fd, unsafeAddr bytes[off], csize_t(bytes.len - off))
+      if n <= 0:
+        if wouldBlock(n):
+          sleep(1)
+          continue
+        break # the host's end is gone: the case sees it
+      off += int(n)
 
 proc sendRaw*(r: HostRun, bytes: openArray[byte]): bool =
   ## Every byte, or false once the host's end is gone.

@@ -27,7 +27,7 @@ when defined(posix) or defined(windows):
     import ../src/logos_core/testing/corelimits
   import ../src/logos_core/runtime/engine
   import ../src/logos_core/sandbox
-  import ../src/logos_core/runtime/[hostlock, hostsup, store]
+  import ../src/logos_core/runtime/[carrierid, hostlock, hostsup, store]
   import logos_sdk_common/abi/types
   import logos_sdk_common/cbor
   import logos_sdk_common/commitment
@@ -628,6 +628,40 @@ when defined(posix) or defined(windows):
       check hosted == direct
 
   # S-6 ---------------------------------------------------------------------------------
+
+  suite "run.hosted: the carrier protocol (C1; G1114, G1128)":
+    teardown:
+      setHelloProtocolForTests("")
+      leftover()
+      check noHostLeft()
+
+    test "[IMPL-DECISION G1114] [IMPL-DECISION G1128] a Module Host program that speaks another carrier protocol: `loader-realization-failed` naming both identifiers, also when `init` does not fit the socket (1 MiB of configuration)":
+      let other = "lcn.carrier/" & repeat('e', 64)
+      let said =
+        "the Module Host speaks carrier protocol " & carrierProtocol() &
+        "; this Runtime speaks " & other & ": build both from one core revision"
+      for pad in [0, 1 shl 20]:
+        checkpoint("configuration pad " & $pad)
+        setHelloProtocolForTests(other)
+        let cfg = hostedConfig()
+        let dir = cfg.prepare()
+        let e = fixtureEngine(cfg)
+        var r = probe()
+        var accepted = Opt.none(AcceptedConfiguration)
+        if pad > 0:
+          let a = tunerAccepted(default = Opt.some(tunerValue(pad = pad)))
+          r.configuration = Opt.some(a.digest)
+          accepted = Opt.some(a)
+        discard e.create(r, "p", configuration = accepted).tryGet
+        let v = e.start("p").tryGet
+        check v.state != msReady
+        check v.failureOf == "loader-realization-failed"
+        let diag = e.diagnostics().filterIt("the realization of p failed: " in it)
+        checkpoint("diagnostics: " & $diag)
+        check diag.anyIt(said in it)
+        check lines(dir, "inits").len == 0
+        e.finish()
+        check noHostLeft()
 
   suite "run.hosted: what is not hosted (LOADER §3, §6; RUNTIME §8)":
     teardown:

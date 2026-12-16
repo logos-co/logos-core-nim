@@ -48,7 +48,7 @@ import results
 import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/base/[perthread, utf8clip, wipe]
 import logos_sdk_common/iface/accept
-import ../runtime/realizer
+import ../runtime/[carrierid, realizer]
 import ../sandbox
 from ../runtime/hostsup import SandboxFlag
 when defined(lcnWipeAudit):
@@ -507,19 +507,18 @@ proc policyFromMsg(sb: LcnCarrierSandbox): SandboxPolicy =
   result.maxFileSizeBytes = sb.max_file_size_bytes
   result.maxCpuSeconds = sb.max_cpu_seconds
 
-proc applyInitialSandbox(
+proc nextInitialFrame(
     reader: var FrameReader,
-    remainingFrames: var seq[seq[byte]],
+    pending: var seq[seq[byte]],
     receivedFds: var seq[cint],
     ctruncCount: var int,
-) =
-  ## [Track B; B-C2] Runs on the single-threaded main thread immediately after
-  ## `initHostShared`, BEFORE `initBinding()`, `initConsumer()`, `lifeThread`,
-  ## and `mapStaged()` (`dlopen`). Reads the initial `lcn.carrier_sandbox`
-  ## frame, installs OS sandbox controls, and sends `lcn.carrier_sandbox_ack`.
-  ## Any failure fails closed with `exit(70)` before any module code loads.
-  var frames: seq[seq[byte]]
-  while frames.len == 0:
+    closedWhy: string,
+): seq[byte] =
+  ## Main thread, before any thread starts: the next frame, from `pending` (what an
+  ## earlier read brought beyond the frame it wanted) or from the carrier. The carrier's
+  ## end first is carrier loss.
+  while pending.len == 0:
+    var frames: seq[seq[byte]]
     when defined(posix):
       var p = TPollfd(fd: hs.fd, events: POLLIN)
       discard posix.poll(addr p, 1, -1)
@@ -532,11 +531,63 @@ proc applyInitialSandbox(
       var ready: uint8
       discard winPollSockets(0, addr fd, 1, 0, -1, addr ready, nil)
       let (outcome, why) = readFrames(hs.fd, reader, frames)
-    if frames.len == 0 and outcome != roFrames:
-      carrierLost(if why.len > 0: why else: "carrier closed before sandbox policy")
-  let first = frames[0]
-  for i in 1 ..< frames.len:
-    remainingFrames.add(frames[i])
+    for f in frames.mitems:
+      pending.add(move f)
+    if pending.len == 0 and outcome != roFrames:
+      carrierLost(if why.len > 0: why else: closedWhy)
+  result = move pending[0]
+  pending.delete(0)
+
+proc checkHello(
+    reader: var FrameReader,
+    pending: var seq[seq[byte]],
+    receivedFds: var seq[cint],
+    ctruncCount: var int,
+) =
+  ## [G1114; docs/HOST-PROGRAM.md §4] Main thread, before the sandbox and before any
+  ## thread starts: the first frame must be `hello` naming this build's carrier
+  ## protocol. Otherwise the host answers `hello_refused` with both identifiers, says
+  ## so on stderr and ends with 3; nothing else has been read or done.
+  let f = nextInitialFrame(
+    reader, pending, receivedFds, ctruncCount, "the carrier closed before hello"
+  )
+  let ours = carrierProtocol()
+  let m = decodeMessage(f)
+  var theirs: string
+  if m.isOk and m.get.kind == LcnCarrierMessageKind.lcn_Carrier_hello:
+    theirs = m.get.arm_lcn_Carrier_hello.protocol
+    if theirs == ours:
+      return
+  elif m.isOk:
+    theirs = "(none: " & ($m.get.kind).replace("lcn_Carrier_", "") & ")"
+  else:
+    theirs = "(none: a frame that does not decode)"
+  hs.stopping.store(true) # a Runtime that already left: the answer is best effort
+  send(toMessage(LcnCarrierHelloRefused(host: ours, runtime: theirs)))
+  try:
+    stderr.writeLine(
+      "logos-module-host: the Runtime speaks carrier protocol " & theirs &
+        "; this host program speaks " & ours & ": build both from one core revision"
+    )
+  except IOError:
+    discard
+  exitnow(ExitProtocolRefused)
+
+proc applyInitialSandbox(
+    reader: var FrameReader,
+    pending: var seq[seq[byte]],
+    receivedFds: var seq[cint],
+    ctruncCount: var int,
+) =
+  ## [Track B; B-C2] Runs on the single-threaded main thread immediately after
+  ## `checkHello`, BEFORE `initBinding()`, `initConsumer()`, `lifeThread`,
+  ## and `mapStaged()` (`dlopen`). Reads the initial `lcn.carrier_sandbox`
+  ## frame, installs OS sandbox controls, and sends `lcn.carrier_sandbox_ack`.
+  ## Any failure fails closed with `exit(70)` before any module code loads.
+  ## `pending` keeps the frames read beyond it, for the carrier loop.
+  let first = nextInitialFrame(
+    reader, pending, receivedFds, ctruncCount, "carrier closed before sandbox policy"
+  )
   let m = decodeMessage(first).valueOr:
     carrierLost("initial sandbox frame does not decode")
   if m.kind != LcnCarrierMessageKind.lcn_Carrier_sandbox:
@@ -699,6 +750,7 @@ proc runHost*() {.noreturn.} =
   var initialFrames: seq[seq[byte]]
   var receivedFds: seq[cint]
   var ctruncCount = 0
+  checkHello(reader, initialFrames, receivedFds, ctruncCount)
   if sandboxFlag:
     # [Track B; B-C2] Single-threaded pre-dlopen OS sandbox lockdown BEFORE
     # starting any threads (`parentWatchThread`, `lifeThread`) or binding/dlopen.

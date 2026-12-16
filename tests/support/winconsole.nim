@@ -84,6 +84,7 @@ when defined(windows):
       id: 1,
       module: "no_module",
       artifact_path: outFile & ".dll",
+      artifact_hash: newSeq[byte](32),
       live: false,
       max_payload_depth: 16,
     )

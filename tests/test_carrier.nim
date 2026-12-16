@@ -5,19 +5,24 @@
 ## the carrier's limit are refused; frames split at any byte boundary are
 ## reassembled. Portable: a socket is involved in the last suite alone, on POSIX.
 ##
+## C1 (G1114): the protocol's identifier is the digest of what the build embeds, each
+## input moves it, and the shapes of `hello` and `hello_refused` are frozen: fixed bytes
+## decode to them and they encode back to the same bytes.
+##
 ## Part 4b-3.2 (G273): a hosted provider's loop events and the Runtime's
 ## orders for it cross lane 2 and come back as the same event or command, in
 ## the Runtime's numbers on its side and the host's on the other; the caller
 ## side's events and commands, and the loop's own end, never cross.
 
-import std/[sequtils, strutils]
+import std/[os, sequtils, strutils]
 import unittest2
 import results
 import logos_sdk_common/abi/checks
 import logos_sdk_common/cbor
 import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/outcome
-import ../src/logos_core/runtime/[carrier, hostio]
+import logos_sdk_common/testing/repopaths
+import ../src/logos_core/runtime/[carrier, carrierid, hostio]
 import ../src/logos_core/transport/io/api except decodeMessage
 
 when defined(posix):
@@ -42,7 +47,11 @@ proc samples(): seq[LcnCarrierMessage] =
   @[
     toMessage(
       LcnCarrierInit(
-        id: 1, module: "probe_module", artifact_path: "/w/a.so", max_payload_depth: 64
+        id: 1,
+        module: "probe_module",
+        artifact_path: "/w/a.so",
+        artifact_hash: newSeq[byte](32),
+        max_payload_depth: 64,
       )
     ),
     toMessage(
@@ -50,6 +59,7 @@ proc samples(): seq[LcnCarrierMessage] =
         id: 2,
         module: "probe_module",
         artifact_path: "/w/a.so",
+        artifact_hash: toSeq(0'u8 .. 31'u8),
         state_dir: Opt.some("/w/state/p"),
         configuration: Opt.some(@[0xA1'u8, 0x61, 0x61, 0x01]),
         live: true,
@@ -298,6 +308,8 @@ proc samples(): seq[LcnCarrierMessage] =
       )
     ),
     toMessage(LcnCarrierSandboxAck(id: 25)),
+    toMessage(LcnCarrierHello(protocol: "lcn.carrier/00")),
+    toMessage(LcnCarrierHelloRefused(host: "lcn.carrier/01", runtime: "(none: init)")),
     toMessage(LcnCarrierSandboxAck(id: 26, error: Opt.some("sandbox failed"))),
     toMessage(LcnCarrierConnectRoute(id: 27, link: 4'u64)),
     toMessage(LcnCarrierConnectRouteReply(id: 27, passed_fd: Opt.some(true))),
@@ -402,6 +414,78 @@ proc roundTrip(ev: IoEvent): IoEvent =
 proc roundTrip(cmd: IoCommand): IoCommand =
   ## Runtime to host: the command the host's loop takes.
   toCommand(crossed(toMessage(cmd))).tryGet.get
+
+proc hexBytes(h: string): seq[byte] =
+  doAssert h.len mod 2 == 0
+  for i in countup(0, h.high, 2):
+    result.add(byte(parseHexInt(h[i .. i + 1])))
+
+suite "run.carrier: the protocol's identifier (C1, G1114) [IMPL]":
+  test "[IMPL-DECISION G1114] the identifier is the digest of the schema's bytes, the transport fields in order and the process text":
+    let doc = readFile(repoRoot(1) / "src" / "logos_core" / "runtime" / "carrier.cddl")
+    check doc == CarrierDocument
+    var names = ""
+    var c: TransportConfig
+    for name, _ in c.fieldPairs:
+      names.add(name & "\n")
+    check names == TransportFieldNames
+    for item in ["--parent=", "--sandbox", "fd 3", "fd 4", "fd 5", "fd 6", "frame"]:
+      check item in ProcessText
+    let id = carrierProtocol()
+    check id == protocolOf(doc, names, ProcessText)
+    check id.startsWith("lcn.carrier/")
+    check id.len == "lcn.carrier/".len + 64 and id.len <= 128
+    check id[12 ..^ 1].allIt(it in {'0' .. '9', 'a' .. 'f'})
+    # Each input moves it: a comment, two transport fields swapped, a descriptor.
+    check protocolOf(doc & "; a comment\n", names, ProcessText) != id
+    var lines = names.splitLines()
+    swap(lines[0], lines[1])
+    check protocolOf(doc, lines.join("\n"), ProcessText) != id
+    check protocolOf(doc, names, ProcessText & "fd 7: a channel\n") != id
+
+  test "[IMPL-DECISION G1114] hello and hello_refused are frozen: fixed bytes decode to them and encode back":
+    # {"kind": "hello", "protocol": "lcn.carrier/ab"}
+    let hello = hexBytes(
+      "a2" & "646b696e64" & "6568656c6c6f" & "6870726f746f636f6c" &
+        "6e6c636e2e636172726965722f6162"
+    )
+    let h = decodeMessage(hello)
+    check h.isOk
+    if h.isOk:
+      check h.get.kind == LcnCarrierMessageKind.lcn_Carrier_hello
+      check h.get.arm_lcn_Carrier_hello.protocol == "lcn.carrier/ab"
+      check bodyOf(h.get) == hello
+    # {"host": "lcn.carrier/01", "kind": "hello_refused", "runtime": "(none: init)"}
+    let refused = hexBytes(
+      "a3" & "64686f7374" & "6e6c636e2e636172726965722f3031" & "646b696e64" &
+        "6d68656c6c6f5f72656675736564" & "6772756e74696d65" &
+        "6c286e6f6e653a20696e697429"
+    )
+    let r = decodeMessage(refused)
+    check r.isOk
+    if r.isOk:
+      check r.get.kind == LcnCarrierMessageKind.lcn_Carrier_hello_refused
+      check r.get.arm_lcn_Carrier_hello_refused.host == "lcn.carrier/01"
+      check r.get.arm_lcn_Carrier_hello_refused.runtime == "(none: init)"
+      check bodyOf(r.get) == refused
+
+  test "[IMPL-DECISION G1115] init carries exactly 32 digest bytes and the BLAKE3-256 suite":
+    var m = LcnCarrierInit(
+      id: 1,
+      module: "probe_module",
+      artifact_path: "/w/a.so",
+      artifact_hash: newSeq[byte](31),
+      max_payload_depth: 64,
+    )
+    let short = frameOf(toMessage(m))
+    check short.isErr or decodeMessage(short.get[4 ..^ 1]).isErr
+    m.artifact_hash = toSeq(1'u8 .. 32'u8)
+    let back = decodeMessage(bodyOf(toMessage(m)))
+    check back.isOk
+    if back.isOk:
+      let i = back.get.arm_lcn_Carrier_init
+      check i.artifact_hash == toSeq(1'u8 .. 32'u8)
+      check i.hash_suite == "logos.hash-suite.blake3-256"
 
 suite "run.carrier: a hosted provider's loop over lane 2 (G273) [IMPL]":
   let runtimeConn = hostedConn(Index, HostConn).get

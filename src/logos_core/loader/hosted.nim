@@ -6,9 +6,13 @@
 ##
 ## - **Start** (`startHosted`): stage the artifact (the verified read-only
 ##   private copy, LOADER l.212-214), spawn the host through the Runtime's
-##   supervision (`hostsup.spawn`), send `init` and wait for `initialized`,
-##   `init_failed` or the end of the host. On failure the host is ended and
-##   reaped before the error returns, and nothing is retained (l.418-421).
+##   supervision (`hostsup.spawn`), send `hello` (G1114), then `sandbox` for a
+##   sandbox placement, then `init`, and wait for `initialized`, `init_failed`,
+##   `hello_refused` or the end of the host. On failure the host is ended and
+##   reaped before the error returns, and nothing is retained (l.418-421). A
+##   write that fails is followed by a read of lane 0 to its end (G1128): a
+##   host that refused the protocol and exited before the write is reported as
+##   refusing it.
 ## - **Release** (`releaseHosted`): `release`, then the confirmed end
 ##   (LDR-0117, LDR-0138; l.587). The host owns the context and destroys it
 ##   exactly once (LDR-0119).
@@ -23,7 +27,7 @@
 import results
 import logos_sdk_common/abi/checks
 import logos_sdk_common/iface/outcome
-import ../runtime/[hostsup, realizer, sidetable]
+import ../runtime/[carrierid, hostsup, realizer, sidetable]
 import ./core
 
 type HostedOutcome* = object
@@ -40,6 +44,25 @@ proc endHost(h: Host, why: string) =
   ## [SPEC LOADER l.418-421] Ended and reaped before the error returns.
   h.terminate(why)
   discard h.awaitEnd()
+
+func refusal(r: LcnCarrierHelloRefused, ours: string): LoaderError =
+  ## [G1114] The host speaks another carrier protocol.
+  realizationFailed(
+    "the Module Host speaks carrier protocol " & r.host & "; this Runtime speaks " & ours &
+      ": build both from one core revision"
+  )
+
+proc refusedOr(h: Host, why, fallback, ours: string): HostedOutcome =
+  ## [G1128] A write to the host failed: the host is ended and reaped, then lane 0 is
+  ## read to its end, since what the host wrote last is read before its end is final
+  ## (`hostsup.confirm`, R3). A `hello_refused` there is the reason; else `fallback`.
+  h.endHost(why)
+  while true:
+    let m = h.awaitLane0().valueOr:
+      break
+    if m.kind == LcnCarrierMessageKind.lcn_Carrier_hello_refused:
+      return failedWith(refusal(m.arm_lcn_Carrier_hello_refused, ours))
+  failedWith(realizationFailed(fallback))
 
 func codeOf(c: LcnCarrierInitFailedCodeChoice): LoaderErrorCode =
   type K = LcnCarrierInitFailedCodeChoiceKind
@@ -78,6 +101,18 @@ proc startHosted*(
     # [SPEC LOADER l.622] Module Host creation failed.
     return failedWith(realizationFailed("the Module Host was not created: " & error))
   type K = LcnCarrierMessageKind
+  # [G1114] The exact protocol first; no answer is awaited: a refusal comes in
+  # place of the next lane-0 answer.
+  var ours = carrierProtocol()
+  when defined(lcnTestHooks):
+    let forced = helloProtocolForTests()
+    if forced.len > 0:
+      ours = forced
+  h.sendMsg(toMessage(LcnCarrierHello(protocol: ours))).isOkOr:
+    return h.refusedOr(
+      "the hello message was not sent",
+      "the Module Host ended before it was initialized", ours,
+    )
   if h.isSandboxed():
     # [Track B; B-C2] Send OS sandbox policy BEFORE `init`, while the host is
     # still single-threaded and has not loaded any module code via dlopen().
@@ -85,9 +120,10 @@ proc startHosted*(
       h.endHost("the sandbox policy could not be encoded")
       return failedWith(realizationFailed("the OS sandbox policy failed: " & error))
     h.sendMsg(toMessage(sbMsg)).isOkOr:
-      h.endHost("the sandbox message was not sent")
-      return
-        failedWith(realizationFailed("the Module Host ended before sandbox lockdown"))
+      return h.refusedOr(
+        "the sandbox message was not sent",
+        "the Module Host ended before sandbox lockdown", ours,
+      )
     let ack = h.awaitLane0().valueOr:
       discard h.awaitEnd()
       return
@@ -99,6 +135,9 @@ proc startHosted*(
         h.endHost("OS sandbox lockdown failed")
         return
           failedWith(realizationFailed("OS sandbox lockdown failed: " & a.error.get))
+    of K.lcn_Carrier_hello_refused:
+      h.endHost("it refused the carrier protocol")
+      return failedWith(refusal(ack.arm_lcn_Carrier_hello_refused, ours))
     of K.lcn_Carrier_fatal:
       h.endHost("OS sandbox lockdown failed")
       return failedWith(
@@ -115,6 +154,8 @@ proc startHosted*(
     id: h.nextRequest(),
     module: spec.module,
     artifact_path: path,
+    artifact_hash: @(spec.artifact.hash),
+    hash_suite: spec.artifact.hashSuite,
     state_dir: spec.stateDir,
     live: call.live,
     max_payload_depth: uint64(maxPayloadDepth),
@@ -149,9 +190,10 @@ proc startHosted*(
       b[i] = call.configuration[i]
     init.configuration = Opt.some(b)
   h.sendMsg(toMessage(init)).isOkOr:
-    h.endHost("the init message was not sent")
-    return
-      failedWith(realizationFailed("the Module Host ended before it was initialized"))
+    return h.refusedOr(
+      "the init message was not sent",
+      "the Module Host ended before it was initialized", ours,
+    )
   let m = h.awaitLane0().valueOr:
     discard h.awaitEnd()
     return
@@ -184,6 +226,9 @@ proc startHosted*(
     if f.cause.isSome:
       e.cause = Opt.some(toAbi(f.cause.get))
     failedWith(e)
+  of K.lcn_Carrier_hello_refused:
+    h.endHost("it refused the carrier protocol")
+    failedWith(refusal(m.arm_lcn_Carrier_hello_refused, ours))
   of K.lcn_Carrier_fatal:
     h.endHost("it failed")
     failedWith(

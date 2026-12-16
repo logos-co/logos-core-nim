@@ -4,8 +4,9 @@
 ;
 ; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR
 ; lcn.carrier_message (runtime/carrier.nim). Its `kind` fixes its lane:
-;   lane 0, the Loader:       init, apply, release / initialized, init_failed,
-;                             applied, released, fatal
+;   lane 0, the Loader:       hello, sandbox, init, apply, release /
+;                             hello_refused, sandbox_ack, initialized,
+;                             init_failed, applied, released, fatal
 ;   lane 1, Runtime Control:  rc_reply, rc_event, async_done, route_ended,
 ;                             rc_subscription_ended /
 ;                             rc_call, rc_subscribe, rc_unsubscribe,
@@ -30,6 +31,8 @@
 ; request it answers.
 
 lcn.carrier_message =
+  lcn.carrier_hello /
+  lcn.carrier_hello_refused /
   lcn.carrier_sandbox /
   lcn.carrier_sandbox_ack /
   lcn.carrier_init /
@@ -103,6 +106,19 @@ lcn.carrier_failure = {
 
 ; Lane 0, the Loader -> the host ---------------------------------------------------
 
+; [DECISIONS G1114; docs/HOST-PROGRAM.md §4] The first frame on every carrier:
+; the exact protocol the Runtime speaks, `lcn.carrier/` and the lowercase hex
+; BLAKE3-256 of this file's bytes, the transport limits' field names in
+; `init.transport`'s order and the fixed text on the program's arguments and
+; descriptors (runtime/carrierid.nim). A host speaking another protocol, or
+; given another first frame, answers `hello_refused` and exits 3. FROZEN: the
+; shapes of `hello` and `hello_refused` never change, so every revision reads
+; them; test_carrier decodes fixed bytes of each.
+lcn.carrier_hello = {
+  kind: "hello",
+  protocol: tstr .size (1..128),
+}
+
 ; [Track B; B-C2] Sent before `init` on a `placement: "sandbox"` host so OS
 ; sandbox controls are installed on the single-threaded main thread before
 ; spawning threads or calling dlopen().
@@ -161,6 +177,11 @@ lcn.carrier_connect_route_reply = {
 ; the Runtime's `transport` limits (runtime/hostio.nim gives their order) and
 ; its `runtime_id` for the invocation context's caller view. [part 4b-3.3]
 ; Every host gets `transport`: a consumer's own connections use it.
+; [DECISIONS G1115] `artifact_hash` and `hash_suite`: the accepted artifact
+; record's digest (LOADER l.207-209), which `stage` checked the staged copy at
+; `artifact_path` against. The host hands them to a host program's
+; before-load hook (docs/HOST-PROGRAM.md §6.1) and does nothing else with
+; them.
 ; [DECISIONS I92] `wipe_audit`, in test builds only: the patterns an audit
 ; build of the host searches every released block for (base/wipeaudit.nim).
 ; Only a test-hook Runtime writes it, after a test's `setWipeAuditForTests`.
@@ -179,6 +200,8 @@ lcn.carrier_init = {
   id: uint64,
   module: tstr .size (1..64),
   artifact_path: tstr .size (1..4096),
+  artifact_hash: bstr .size 32,
+  hash_suite: "logos.hash-suite.blake3-256",
   ? state_dir: tstr .size (1..4096),
   ? configuration: bstr,
   live: bool,
@@ -203,6 +226,16 @@ lcn.carrier_release = {
 }
 
 ; Lane 0, the host -> the Loader ---------------------------------------------------
+
+; [DECISIONS G1114] The host's answer to a `hello` naming another protocol, or
+; to a first frame that is not `hello`: its own identifier (`host`) and the
+; Runtime's (`runtime`; "(none: <kind>)" when the first frame was no
+; `hello`). An orderly end, as `init_failed` is (G1128). FROZEN, as `hello`.
+lcn.carrier_hello_refused = {
+  kind: "hello_refused",
+  host: tstr .size (1..128),
+  runtime: tstr .size (1..128),
+}
 
 lcn.carrier_initialized = {
   kind: "initialized",

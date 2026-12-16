@@ -3991,6 +3991,61 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   case objects (Nim 2.2.14's `=wasMoved`, as in `MsgKind`).
 - **Status:** decided and built 2026-11-14 (I91, part 4b-3.1a). `test_carrier`, `test_module_host`.
 
+### G1114 — The carrier protocol's identifier: `hello` first, a host refuses any other
+- **Kind:** IMPL (not spec-mandated: the carrier is core's private protocol, G266; no spec names it) · **Specs:**
+  none; LOADER l.97-98, l.107-110 (a host program is Loader machinery chosen by deployment). **Plan:** C1
+  core-host-kit (`tier5-plans/c1-core-host-kit-plan.md` §2.4), the condition Fable set for keeping the plain host
+  in core once another repository builds a host program (`basecamp-refactor-plan-review-2.md` §2). Uses nothing
+  from the shared-module-host amendment (D32).
+- **Decision:** the Runtime's first frame on every carrier is `lcn.carrier_hello` with the exact identifier of the
+  protocol it speaks: `lcn.carrier/` and the lowercase hex BLAKE3-256 of `runtime/carrier.cddl`'s bytes (comments
+  included), then `TransportConfig`'s field names in declaration order (`init.transport` is a bare list of numbers
+  in that order), then a fixed text on the program's arguments, fds 3 to 6 and the frame limit
+  (`runtime/carrierid.nim`). All three come from what the build embeds; none is typed by hand.
+  - The Runtime does not wait for an answer: a refusal comes in place of the next lane-0 answer (`sandbox_ack` or
+    `initialized`).
+  - The host checks the first frame on its main thread before the sandbox and before any thread starts. Another
+    identifier, or a first frame that is not `hello` (a Runtime from before this rule, or one that does not
+    decode): `lcn.carrier_hello_refused` with both identifiers, both on stderr, exit **3**. A later `hello` is a
+    carrier violation (70).
+  - The Runtime fails the realization with `loader-realization-failed`: "the Module Host speaks carrier protocol
+    <host>; this Runtime speaks <ours>: build both from one core revision". With both identifiers it is 249 bytes,
+    under the 256 at which the Runtime's log cuts a module's or the Loader's text (common `base/logtext.nim`
+    `ForeignTextLimit`), so the advice survives.
+  - The shapes of `hello` and `hello_refused` are frozen, so every revision reads them; `test_carrier` decodes
+    fixed bytes of each.
+- **What it does not make clearer:** a host built before this rule fails to decode `hello` and exits 70; the
+  Runtime reports the host's end.
+- **Tests:** `test_carrier` (the identifier recomputed from its inputs, each input moving it; the frozen shapes),
+  `test_module_host` H-19 to H-22 (another identifier, `init` first, an undecodable first frame, a second
+  `hello`), `test_hosted` and `test_sandbox` (a forced identifier, the test hook `setHelloProtocolForTests`).
+- **Status:** built 2026-12-16 (I220, C1 part A).
+
+### G1115 — The accepted artifact's digest in `init`
+- **Kind:** IMPL · **Specs:** LOADER l.207-209 (the artifact record: `hash`, `hash_suite`), l.212-215 (the
+  verified private copy). **Plan:** C1 §2.5.
+- **Decision:** `lcn.carrier_init` carries `artifact_hash` (32 bytes) and `hash_suite`
+  (`logos.hash-suite.blake3-256`), both required: the accepted record's values, which `stage` checked the staged
+  copy at `artifact_path` against. The host hands them to a host program's before-load hook (G1113;
+  docs/HOST-PROGRAM.md §6.1) and does nothing else with them. They are not secret; the carrier trace of test
+  builds may show them.
+- **Status:** built 2026-12-16 (I220, C1 part A). `test_carrier`.
+
+### G1128 — A failed write to a host reads lane 0 first: the refusal is never lost
+- **Kind:** IMPL · **Specs:** LOADER l.418-421 (a failed start ends and reaps the host before the error returns).
+  **Plan:** C1 §2.4, from Fable's review of the plan (`fable-checks/c1-core-host-kit-plan-review.md` §2).
+- **Found by reading (Fable):** for a `process` placement the Runtime sends `hello` and then `init` at once. A host
+  that has refused and exited makes the `init` write fail, and `loader/hosted.nim` reported "the Module Host ended
+  before it was initialized" without reading lane 0. A large configuration makes it likely: `init` then does not
+  fit the socket's buffer. The same held for the `sandbox` message.
+- **Decision:** when the `hello`, `sandbox` or `init` write fails, the Loader ends and reaps the host, then reads
+  lane 0 to its end (`refusedOr`): what the host wrote last is read before its end is final (`hostsup.confirm`,
+  R3). A `hello_refused` there is the error; otherwise the old message stands. `hello_refused` is an orderly end
+  in the supervisor, as `init_failed` is (R7 (c)), so the record keeps the Loader's message.
+- **Tests:** `test_hosted` (a refusal with 1 MiB of configuration), `test_sandbox` (a sandbox placement's
+  refusal before its policy).
+- **Status:** built 2026-12-16 (I220, C1 part A).
+
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
 - **Description:** a host shares an address space with module code, so what authority it may hold
@@ -20314,6 +20369,9 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1069 | system paths are core's; `read_only` is Basecamp's | IMPL | 7 |
 | G1070 | a module's `socketpair` makes `AF_UNIX` stream and sequenced-packet pairs only | IMPL | 7 |
 | G1071 | a hosted route subscribe whose route ended after its admission fails with the route's cause | IMPL | 6 |
+| G1114 | the carrier protocol's identifier: `hello` first, a host refuses any other | IMPL | 6 |
+| G1115 | the accepted artifact's digest in `init` | IMPL | 6 |
+| G1128 | a failed write to a host reads lane 0 first: the refusal is never lost | IMPL | 6 |
 | G1170 | `consent_prompt` lives in a Qt-free contract repository of its own, its root computed by `lcn-common` | IMPL | 10 |
 | G1171 | `consent_prompt` version 1: one method, `prompt_secret`, its response marked | IMPL | 10 |
 | G1172 | rules for every provider and caller of `consent_prompt` | IMPL | 10 |

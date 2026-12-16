@@ -67,6 +67,8 @@ template arm(T: typedesc, k, field: untyped) =
   func toMessage*(x: sink T): LcnCarrierMessage =
     LcnCarrierMessage(kind: LcnCarrierMessageKind.k, field: x)
 
+arm(LcnCarrierHello, lcn_Carrier_hello, arm_lcn_Carrier_hello)
+arm(LcnCarrierHelloRefused, lcn_Carrier_hello_refused, arm_lcn_Carrier_hello_refused)
 arm(LcnCarrierSandbox, lcn_Carrier_sandbox, arm_lcn_Carrier_sandbox)
 arm(LcnCarrierSandboxAck, lcn_Carrier_sandbox_ack, arm_lcn_Carrier_sandbox_ack)
 arm(LcnCarrierConnectRoute, lcn_Carrier_connect_route, arm_lcn_Carrier_connect_route)

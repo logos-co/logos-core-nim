@@ -45,7 +45,7 @@ when defined(posix) or defined(windows):
   import ../src/logos_core/sandbox
   import ../src/logos_core/authority/facts
   import ../src/logos_core/runtime/engine
-  import ../src/logos_core/runtime/[hostsup, settings, store]
+  import ../src/logos_core/runtime/[carrierid, hostsup, settings, store]
   import ../src/logos_core/loader/core
   import logos_sdk_common/abi/types
   import logos_sdk_common/cbor
@@ -1685,6 +1685,33 @@ when defined(posix) or defined(windows):
             echo "  G1070 on ", seen
           check got < 0
           e.finish()
+
+      test "[IMPL-DECISION G1114] [IMPL-DECISION G1128] a sandbox placement whose Module Host refuses the carrier protocol: `loader-realization-failed` with both identifiers, and the module never runs":
+        requireLive()
+        let other = "lcn.carrier/" & repeat('d', 64)
+        setHelloProtocolForTests(other)
+        defer:
+          setHelloProtocolForTests("")
+        var cfg = sbConfig(probeSettings = @[])
+        let stateDir = writeCmds(cfg, "sp", "read /etc/passwd")
+        let e = fixtureEngine(cfg)
+        discard
+          e.create(sbProbeRecord(placement = "sandbox", state = "sp"), "probe").tryGet
+        discard e.start("probe")
+        let v = e.view("probe").tryGet
+        check v.state != msReady
+        check failureOf(v) == "loader-realization-failed"
+        let diag = e.diagnostics.filterIt("the realization of probe failed: " in it)
+        checkpoint("diagnostics: " & $diag)
+        check diag.anyIt(
+          (
+            "the Module Host speaks carrier protocol " & carrierProtocol() &
+            "; this Runtime speaks " & other
+          ) in it
+        )
+        check not fileExists(stateDir / "sandbox.out")
+        e.finish()
+        check noHostLeft()
 
       test "[Fable's finding 3] a sandbox start whose Module Host carries no policy fails before the module runs":
         requireLive()

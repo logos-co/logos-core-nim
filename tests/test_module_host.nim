@@ -35,7 +35,8 @@ when defined(posix) or defined(windows):
       winSetInherit, winWaitProcess, wouldBlock
     import ../src/logos_core/runtime/hostlock
     from ../src/logos_core/transport/io/winhandoff import createCarrierPair
-  from ../src/logos_core/host/state import ExitCarrierLost, ExitNotStartedByLoader
+  from ../src/logos_core/host/state import
+    ExitCarrierLost, ExitNotStartedByLoader, ExitProtocolRefused
   import
     ../src/logos_core/testing/[childbuild, modulehostbuild, shortdir],
     ./support/hostowner
@@ -69,7 +70,12 @@ when defined(posix) or defined(windows):
       dir: string, module = "probe_module", path = probe, live = false
   ): LcnCarrierMessage =
     var m = LcnCarrierInit(
-      id: 1, module: module, artifact_path: path, live: live, max_payload_depth: 1024
+      id: 1,
+      module: module,
+      artifact_path: path,
+      artifact_hash: newSeq[byte](32), # [G1115] the host passes it on, no more
+      live: live,
+      max_payload_depth: 1024,
     )
     if dir.len > 0:
       m.state_dir = Opt.some(dir)
@@ -161,6 +167,57 @@ when defined(posix) or defined(windows):
       check parentArg(newSeq[string]()).isNone
       check parentArg(["--parent", "1"]).isNone
 
+  suite "host.module: the carrier protocol (C1, G1114)":
+    proc refusedWith(r: var HostRun): Opt[LcnCarrierHelloRefused] =
+      let m = r.next()
+      check m.kindOf == $LcnCarrierMessageKind.lcn_Carrier_hello_refused
+      if m.isSome and m.get.kind == LcnCarrierMessageKind.lcn_Carrier_hello_refused:
+        result = Opt.some(m.get.arm_lcn_Carrier_hello_refused)
+      check r.waitExit() and r.exitedWith == ExitProtocolRefused
+
+    test "[IMPL-DECISION G1114] H-19 a hello naming another protocol: hello_refused with both identifiers, exit 3, nothing loaded":
+      let dir = stateDir()
+      let other = "lcn.carrier/" & repeat('0', 64)
+      var r = startHost(host, hello = false)
+      defer:
+        r.stop()
+      check r.send(toMessage(LcnCarrierHello(protocol: other)))
+      discard r.send(initMsg(dir)) # it may have ended already
+      let got = r.refusedWith()
+      if got.isSome:
+        check got.get.host == carrierProtocol()
+        check got.get.runtime == other
+      check lines(dir, "inits").len == 0
+
+    test "[IMPL-DECISION G1114] H-20 init first, as a Runtime from before the rule sends: refused, exit 3, nothing loaded":
+      let dir = stateDir()
+      var r = startHost(host, hello = false)
+      defer:
+        r.stop()
+      check r.send(initMsg(dir))
+      let got = r.refusedWith()
+      if got.isSome:
+        check got.get.host == carrierProtocol()
+        check got.get.runtime == "(none: init)"
+      check lines(dir, "inits").len == 0
+
+    test "[IMPL-DECISION G1114] H-21 a first frame that does not decode: refused, exit 3":
+      var r = startHost(host, hello = false)
+      defer:
+        r.stop()
+      check r.sendRaw([0'u8, 0, 0, 1, 0xff])
+      let got = r.refusedWith()
+      if got.isSome:
+        check got.get.runtime == "(none: a frame that does not decode)"
+
+    test "[IMPL-DECISION G1114] H-22 a second hello is a carrier violation: exit 70":
+      var r = startHost(host)
+      defer:
+        r.stop()
+      check r.send(toMessage(LcnCarrierHello(protocol: carrierProtocol())))
+      check r.next().isNone
+      check r.waitExit() and r.exitedWith == ExitCarrierLost
+
   suite "host.module: lane 0 init (LOADER §6)":
     test "[LDR-0040] [LDR-0042] [LDR-0053] [IMPL-DECISION G442] H-2 a consumer-only module: initialized without a call surface; its state directory and only the given environment reach it, with this process's five sanitizer variables beside it":
       putEnv("LCN_PROBE_SECRET", "not for the host")
@@ -240,6 +297,7 @@ when defined(posix) or defined(windows):
         id: 1,
         module: module,
         artifact_path: meter,
+        artifact_hash: newSeq[byte](32),
         live: false,
         max_payload_depth: 1024,
         endpoint: Opt.some(path),

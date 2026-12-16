@@ -33,6 +33,8 @@ export carrier
 
 const
   ExitNotStartedByLoader* = 2 ## [plan §2.2 step 3] fd 3 is not a carrier
+  ExitProtocolRefused* = 3
+    ## [G1114] the Runtime speaks another carrier protocol, or sent no `hello`
   ExitCarrierLost* = 70
     ## [plan §2.9; RUN-0812] the carrier failed or broke the protocol
   ExitWipeAudit* = 97

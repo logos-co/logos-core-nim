@@ -193,7 +193,7 @@ const
   MaxTransportWords = 64 ## [IMPL] room for `transportWords`
   WinTerminatedExitCode = 0xC000013A'u32
     ## Windows NTSTATUS exit code passed to TerminateJobObject so abnormal kills
-    ## are distinguished from normal `_exit(code)` statuses (0, 2, 70, 97).
+    ## are distinguished from normal `_exit(code)` statuses (0, 2, 3, 70, 97).
 
 type
   HostEnd* = object ## [R7 (c)] How a host ended, as supervision saw it.
@@ -204,7 +204,7 @@ type
     released*: bool ## it answered `released` first (an orderly end)
     orderly*: bool
       ## [R7 (c)] a terminal lane-0 message came first (`released`,
-      ## `init_failed`, `fatal`): the Loader's answer decides
+      ## `init_failed`, `fatal`, `hello_refused`): the Loader's answer decides
     byRuntime*: bool
       ## [R7 (d)] the Runtime ended it (a deadline, its Loader's loss): the
       ## Runtime's classification stays
@@ -990,6 +990,21 @@ when defined(posix) or defined(windows):
       withLock traceLock:
         {.cast(gcsafe).}:
           result = auditPatterns
+
+    # [G1114] The identifier the Loader sends in `hello` in place of this
+    # build's, so a test meets a Module Host that refuses the protocol.
+    var helloOverride: string ## under `traceLock`
+
+    proc setHelloProtocolForTests*(protocol: string) =
+      ## Empty: this build's identifier again.
+      withLock traceLock:
+        {.cast(gcsafe).}:
+          helloOverride = protocol
+
+    proc helloProtocolForTests*(): string =
+      withLock traceLock:
+        {.cast(gcsafe).}:
+          result = helloOverride
 
     proc holds(f: openArray[byte], m: openArray[byte]): bool =
       if m.len == 0 or m.len > f.len:
@@ -2724,7 +2739,9 @@ when defined(posix) or defined(windows):
         h.lane0.send(f)
       except Exception:
         discard
-    of K.lcn_Carrier_init_failed, K.lcn_Carrier_fatal:
+    of K.lcn_Carrier_init_failed, K.lcn_Carrier_fatal, K.lcn_Carrier_hello_refused:
+      # [G1128] A protocol refusal is an orderly end too: the record keeps the
+      # Loader's message.
       withLock h.lock:
         h.orderly = true # [R7 (c)]
       try:
@@ -3541,3 +3558,9 @@ else:
 
     proc wipeAuditInit*(): seq[seq[byte]] =
       @[]
+
+    proc setHelloProtocolForTests*(protocol: string) =
+      discard
+
+    proc helloProtocolForTests*(): string =
+      ""
