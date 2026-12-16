@@ -17539,6 +17539,24 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
   process-wide, so A and B have the same 15 s. A's call can still end at the cap while B is inside its own bounds; a
   chain red at the cap after the hook is that nesting, not a new bound. So far B's whole hop fit in 5 s in every
   chain success.
+- **`test_remote_inproc`'s facades case** (2026-12-16): its 3-Runtime case (A's facade `fac-via-b` through B's
+  `fac-meter-c` to C, in one process) was not in this row's list and kept 5 s and 15 s.
+  - **The reds:** master runs 47750895269 (867595af), 49423282490 (13303a73) and 49448423254 (4c684ec0), MSan 4/5 on
+    the shared x86 runner, exit 1 with no failure text. A `require` failed in the case: unittest2 quits inside it
+    before it prints the failure, and the suite did not import `support/requirelog` (it does now). The case ended
+    77.7 s, 76.4 s and 81.5 s after it began; passing runs there finish it in 68.5 to 70.2 s.
+  - **Not the source:** the generated C of 44fce530 (green) and 13303a73 (red) differs only in line numbers, and
+    867595af's red came before 13303a73's changes. Unloaded on our Linux host, both commits pass ×3 under MSan.
+  - **Under load** (MSan, the case alone on one CPU beside busy loops, at 4c684ec0): beside 12 loops it runs as long
+    as on the shared runner (62 to 69 s), and its refresh's calls take up to 3 161 ms of the 5 s, its opens up to
+    3 519 ms of the 15 s. Beside 20 loops one call took 5 336 ms and its answer still won, and in one run of five
+    the first establish's call met the cap: TIMEOUT "timed out waiting for remote Runtime Control response" at
+    5 014 ms, the establish NOT_READY after 21 331 ms, and the `require` on `estB.code == ecOk` ended the process
+    with exit 1, as on CI. With the hooks, three runs beside 20 loops passed.
+  - **The change:** the case sets the hooks as `remotepair` does (`5_000 * min(Slow, 3)`, and the open's
+    `15_000 * min(Slow, 4)`, G989) and resets them after; `establishOn` prints a failed establish's code, message
+    and time, and a success's from 1 s. A likely fix, not a proven one: the reds' logs do not name the failed line.
+    A red at the raised cap after it is the nesting above; a red at another line comes back to this row.
 - **Status:** built 2026-12-04 for v0.5.1 (branch `v051-msan`). Tagged v0.5.1 at 80067778 before any CI run at that
   commit had ended, on the owner's word (2026-12-04): "we've gotten blocked by this for too long. Can we make things
   move forward? maybe just merge and push the tag as it is, we can keep working on this issue in parallel while the

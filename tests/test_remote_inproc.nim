@@ -26,6 +26,8 @@ when defined(posix):
   import ../src/logos_core/testing/slowdown
   from ../src/logos_core/runtime/bindings import
     bindingLegClosesForTests, resetBindingLegClosesForTests
+  from ../src/logos_core/runtime/remotesrc import
+    setOpenTimeoutForTests, setRefreshCapForTests
   import ../src/logos_core/testing/kit/vault_impl
   import ../src/logos_core/testing/generated/[vault_module_calls, vault_module_types]
   from ../src/logos_core/transport/tls/p256 import toPkcs8
@@ -625,9 +627,17 @@ when defined(posix):
     if provider.isSome:
       req.provider =
         Opt.some(LogosNSRuntimeModuleProviderAddress(provider: provider.get))
+    let t0 = getMonoTime()
     let r = rcCall(rb, "establish_route", encode(req).tryGet)
+    let ms = (getMonoTime() - t0).inMilliseconds
     if r.code != ecOk:
+      # [IMPL; G797] which bound a failed establish met
+      echo "  establish ",
+        key, " via ", provider.get("-"), ": ", r.code, " ", r.msg, " after ", ms, " ms"
       return (r.code, LogosNSRuntimeControlEstablishRouteResponse(), r.msg)
+    if ms >= 1_000:
+      # [IMPL; G797] a slow success: how near it came to a bound
+      echo "  establish ", key, " via ", provider.get("-"), ": OK after ", ms, " ms"
     (ecOk, LogosNSRuntimeControlEstablishRouteResponse.decode(r.bytes).tryGet, "")
 
   proc materializeOn(
@@ -1274,6 +1284,14 @@ when defined(posix):
   suite "run.remote_inproc.facades: remote facades and 3-Runtime continuations":
     test "[G125 (b)] [G355] [G356] configured started remote facade and 3-Runtime A -> B -> C continuation":
       resetClients()
+      # [IMPL; G797] as the remote pair: a facade refresh's calls wait 5 s at most,
+      # and the open of a connection 15 s; a sanitized build on a slow host gets
+      # those times `Slow`, never more than three and four times
+      setRefreshCapForTests(5_000 * min(Slow, 3))
+      setOpenTimeoutForTests(15_000 * min(Slow, 4))
+      defer:
+        setRefreshCapForTests(0)
+        setOpenTimeoutForTests(0)
       let dir = caseDir("facades-cont")
       let portB = freePort()
       let portC = freePort()
