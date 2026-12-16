@@ -1,0 +1,348 @@
+# Host programs and the host kit
+
+**Draft 2 (2026-12-16), for one member per host.** Step C1 of the Basecamp refactor
+(`basecamp-refactor-plan.md` §3, phase 1). Specs at `6cac8335`; `l.N` is a line of the named spec at that
+revision. Host groups (several members in one host) are not in this revision of the document: a host program
+serves exactly one module instance (LOADER l.200). Rows: G1110–G1128. Draft 2 takes in Fable's review of draft 1.
+
+A **host program** is the program the Module Loader starts for a `hosted_dynamic` realization. Core ships one,
+`logos-module-host` (the plain host). A deployment may name others in protected configuration and choose one per
+module (§7). Every host program is built on the **host kit**: the member runtime, which core publishes as the C
+library `liblcn_member` (§8), and links statically into the plain host.
+
+This document is the contract between core and a host program. It says how the Loader starts one, what it
+receives, what it must do, what it may do, and what it must not do. Anything it does not allow is not allowed.
+
+## 1. What a host program is
+
+- **Loader machinery.** A Module Host has no module identity, route, authority or lifecycle of its own (LOADER
+  l.97-98). It performs the process-local ABI operations for one instance and destroys the context before an
+  orderly end (l.93-95). [SPEC LOADER §1]
+- **Deployment input.** Which program runs a module is a choice of process supervision and platform settings,
+  which deployment configuration makes (LOADER l.107-110). It is not a field of a realization descriptor, a
+  package manifest or a module's configuration. [SPEC LOADER l.107-110; G1121]
+- **One instance.** In this revision a host program serves exactly one module instance (LOADER l.200). The kit
+  keeps all of a member's state in one object (§5), so a later revision can run several members in one process
+  without private copies of the library.
+- **The ABI caller.** The kit is the ABI caller of LOADER §6 (l.385-403): it maps the staged library, resolves the
+  ABI symbols, checks the module's name, initializes, serves, and destroys. A host program never does any of these
+  itself (§6).
+
+## 2. How the Loader starts a host program
+
+The Runtime's supervision starts it (`runtime/hostsup.nim`, `runtime/hostspawn.c`). [G264, I147]
+
+**On Linux and macOS:**
+
+| What | Value |
+|---|---|
+| program | the absolute path that protected configuration names (§7), checked when the configuration is read: not a symbolic link, a regular file owned by the Runtime's user or by root, writable by its owner only, executable by its owner |
+| `argv[0]` | the program's file name |
+| arguments | `--parent=<pid>` (the Runtime's process); `--sandbox` for a `sandbox` placement; `--allow-core-dumps` when the host configuration allows core dumps (G795). Nothing else, and nothing per instance. |
+| environment | only the names the configuration lists for that program (`env`, else `runtime.module_host_env`), each with the Runtime's own value; not even `PATH` |
+| fd 0 | `/dev/null` |
+| fds 1, 2 | the Runtime's own (its log) |
+| fd 3 | **the carrier**: a connected `AF_UNIX` stream socket, the Runtime's private channel to this instance (`runtime/carrier.cddl`) |
+| fd 4 | a provider's listener, when the instance provides a contract; else closed |
+| fd 5 | the restart lock (G275); else closed |
+| fd 6 | the system-service listener of the marked Package Manager (G492); else closed |
+| other descriptors | closed |
+| process | a process group of its own; every signal unblocked; SIGPIPE, SIGTERM, SIGINT and SIGHUP at their defaults; started with `posix_spawn`, never `fork` |
+| macOS only | with `disclaim_responsibility` set for the program (§7), the spawn disclaims responsibility, so the system's privacy prompts name the program's own bundle whatever started the Runtime [G1101, G1123] |
+
+**On Windows** the plain host is the only host program in this revision: the kit's C library is not published
+there (§8). The arguments carry the handles (`--carrier=`, `--parent-handle=`, `--listener=`, `--lock=`,
+`--system=`), as `host/main.nim` reads them today.
+
+## 3. What a host program must do first: the process duties
+
+Before any member runs, and before anything else of the program's own that could start a thread, load a library
+or open a descriptor that a module could later reach, a host program calls **`lcn_host_start`** (§8) on its main
+thread. It does what the plain host does today, in this order: [G264, G795, G1111]
+
+1. **Core dumps** off, unless `--allow-core-dumps` is among the arguments (G795).
+2. **SIGPIPE ignored.** A write to a closed connection returns an error instead of ending the process.
+3. **The parent.** On Linux the parent-death signal is set (`PR_SET_PDEATHSIG`); then, on every platform, the
+   `--parent` pid is compared with the process's parent, so a Runtime that ended before that point is noticed. No
+   `--parent` ends the process with status 2; one that does not match, with 70. **macOS has no parent watch:**
+   there the carrier's end (§5) is what ends the host when the Runtime goes. None is added: it would need a thread,
+   which the sandbox entry forbids (§9).
+4. **fds 4 to 6** are kept close-on-exec. An open one is checked: fds 4 and 6 must be listening local stream
+   sockets, fd 5 a regular file (the lock); anything else ends the process with status 2, since load-time code of
+   the program could have opened that number before `lcn_host_start` ran. A number the Runtime left closed is held
+   on `/dev/null`, so nothing the program opens later takes it and is served as a listener.
+5. **The carrier.** fd 3 must be a connected local stream socket, or the program was not started by a Loader: it
+   prints that and ends with status 2. The carrier moves to a close-on-exec descriptor above 64 and is made
+   non-blocking.
+
+`lcn_host_start` returns the member's descriptors and whether `--sandbox` was given (§8), so a host program never
+reads the arguments itself. It never returns on a failure: it ends the process with the status above, as the
+plain host does, so every host program fails the same way.
+
+A host program may do its own process duties after `lcn_host_start` (a GUI toolkit's settings, for example), as
+long as they follow §6 and §9.
+
+## 4. The carrier protocol
+
+The carrier is private to core: its messages are `runtime/carrier.cddl`, and a host program never reads or writes
+the carrier itself. The kit does.
+
+- **The protocol's identifier.** The first frame the Runtime sends is `hello`, with the exact identifier of the
+  protocol it speaks: `lcn.carrier/` and the lowercase hex BLAKE3-256 digest of, in order, `runtime/carrier.cddl`'s
+  bytes (comments included), the names of the transport settings' fields in the order `init.transport` lists them
+  (`carrier.cddl` l.161), and a fixed text describing the program's arguments and fds 3 to 6 (§2). It is computed
+  from what the build embeds, never typed by hand. [G1114]
+- **A different identifier is refused.** The kit compares it with its own. On a difference it sends
+  `hello_refused` with both identifiers, prints them, and ends the process with status 3; the Runtime fails the
+  realization with `realization-failed`: "the Module Host speaks carrier protocol <its>; this Runtime
+  speaks <ours>: build both from one core revision". A first frame that is not `hello` (a Runtime older than this
+  rule) is refused the same way. The shapes of `hello` and `hello_refused` never change, so every version can read
+  them. [G1114]
+- **The Runtime never loses the refusal.** It sends `hello` and goes on without waiting; when a later write fails
+  because the host has already ended, it reads lane 0 before reporting the end, and `hello_refused` is an orderly
+  end whose message the record keeps. [G1128]
+- **So the Runtime and every host program must come from one core revision.** Basecamp's flake follows the core
+  revision logosd is built with.
+- **Then**, for a `sandbox` placement, the `sandbox` message (§9); then `init`, and the instance's lane-0, lane-1
+  and lane-2 traffic as `carrier.cddl` describes.
+- **`init` carries the accepted artifact's digest** (`artifact_hash`, 32 bytes, and `hash_suite`), the values the
+  Runtime accepted from the Package Manager or from protected bootstrap input (LOADER l.207-209), beside the
+  staged path. The kit passes them to the before-load hook (§6.1). [G1115]
+
+## 5. Running a member
+
+A host program creates the member with `lcn_member_new` (the descriptors from `lcn_host_start`, its hooks) and
+runs it with `lcn_member_run` on a thread of its choice. [G1110, G1111]
+
+- **The thread that calls `lcn_member_run` reads the carrier** and never runs module code. The plain host calls it
+  on its main thread. A host program whose main thread runs an event loop calls it on another thread.
+- **The kit's own threads, per member:** the lifecycle thread (`init`, `apply`, `release` in order), the event and
+  completion workers of the Runtime Control binding, the consumer's workers, its transport loop and its timer,
+  and, for a provider, the endpoint's loop and dispatch workers. Module code runs on these, and on threads the
+  module makes itself.
+- **Every member's state is one object** (`host/member.nim`): its carrier and reply slots, its lifecycle, its
+  binding, its consumer, its endpoint and its selected contracts. Nothing per instance is a process global. A
+  callback from the module finds its member through the pointer the ABI hands back (the Runtime Control
+  binding's `state`, the publish callback's user data, a handle); a kit thread knows its member from the start.
+  [G1110]
+- **The release.** At `release` the kit waits for the callbacks in flight, calls `_MODULE_destroy` exactly once,
+  and sends `released` (LOADER §9; G267). Then, by default, it **ends the process at once** with status 0 (97 in
+  an armed audit build, I92), without exit handlers, as the plain host always has. A host program that sets
+  `LCN_MEMBER_RETURN` instead gets `lcn_member_run`'s return with that status, once the member's threads have
+  ended and its descriptors are closed. It must then end the process with that status promptly: the Runtime
+  waits for the process's end (LDR-0117, LDR-0138), bounded by the stop deadline. [G1112]
+- **Carrier loss ends the process** at once with status 70, without destroying the context, in every mode
+  (RUNTIME l.909-911; RUN-0812): a frame that does not decode, an unexpected message, a reply to no request, the
+  carrier's end before `released`. [SPEC RUNTIME l.909-911]
+- **Initialization failures** come back to the Runtime as `init_failed`, and the Runtime ends the host. A host
+  program does nothing for them.
+- **Under `--sandbox`, no member runs unsandboxed:** if `lcn_host_start` reported `--sandbox` and
+  `lcn_member_sandbox` was never called, or returned -1, `lcn_member_run` ends the process with status 70 (§9).
+- **An ended member leaves a small block behind** for the life of the process: the binding's `state` and the publish
+  callback's user data point at it, so a module thread that outlives `_MODULE_destroy` (a module fault) gets an
+  error from the kit instead of reading freed memory. [G1110]
+
+## 6. Hooks
+
+A host program passes `lcn_member_hooks_t` to `lcn_member_new`. Each hook may be `NULL`.
+
+### 6.1 Before the load: "may this be loaded?"
+
+`before_load(host_data, module, hash_suite, digest, digest_len, path, reason, reason_cap)` [G1113]
+
+- **When.** On the member's lifecycle thread, after `init` arrived and after the sandbox was applied (§9), before
+  the library at `path` is mapped. Once per member.
+- **What it gets.** `module`: the expected module name (`init.module`, which the ABI symbols must carry,
+  LOADER l.391-392). `hash_suite` and `digest`: the accepted artifact's digest (§4). `path`: the Loader's private,
+  read-only copy of the library, which `stage` checked against that digest before the host was started
+  (`runtime/artifact.nim`; LOADER l.212-215).
+- **What it answers.** 0: load it. Anything else: refuse, with a reason in `reason` (at most `reason_cap` bytes,
+  UTF-8, NUL-terminated). The kit replaces invalid bytes and clips the whole message below to 512 bytes (the
+  limit of `init_failed`'s message), so a long reason loses its end.
+- **A refusal fails that member alone:** `init_failed` with `realization-failed` in phase `bind`, message "the host
+  program refused to load <module>: <reason>". The library is never mapped and none of its code runs. [G1113]
+- **It compares digests, not files.** The bytes the kit maps are the bytes the Loader checked against the same
+  digest. The hook needs no second read; it must not open another file in the library's place, and must not keep
+  `path` for later.
+- **It must return promptly** (the startup deadline bounds the whole start) and must not call back into the kit.
+- **A host program whose library path can reach code that only a checked module may load** (an adapter its stubs
+  forward to, for example) **must have this hook,** and must not give that code's folder to any other host
+  program.
+
+### 6.2 The main thread: "run this there"
+
+`run_on_main(host_data, fn, arg)` [G1116]
+
+- **What the kit runs through it:** exactly the three lifecycle entries of the module, `_MODULE_init`, the live
+  configuration hook, and `_MODULE_destroy`. Nothing else: provider calls, event handlers and completions run on
+  the kit's workers (INTERFACE l.1942-1947), and the ABI makes no fixed thread part of it (RUNTIME l.1066-1067).
+- **All three `_MODULE_destroy` calls go through it:** at release, after an `init` that returned an invalid
+  result, and when the provider's endpoint cannot be served.
+- **What it must do:** run `fn(arg)` on the program's main thread and return after `fn` returned. Called on the main
+  thread itself, it calls `fn` at once. The kit's lifecycle thread waits meanwhile.
+- **`fn` marks the thread for the call:** it makes the member current and marks the thread as the host's (the mark
+  Runtime Control calls carry as `runtime_thread`), and restores both after. The host program does nothing for it.
+- **The library's load-time code** (its constructors, static initializers) runs on the lifecycle thread when the
+  kit maps it, not through this hook. It must create no toolkit objects; a toolkit's libraries that modules need
+  are linked into the host program itself.
+- **Without it** (`NULL`) the kit calls the entries on its lifecycle thread, as the plain host does.
+- **The main thread's rules** while a member lives:
+  - it keeps running its loop, so posted work runs;
+  - it never waits for something a lifecycle entry may need: a member's `init` or `destroy` could be waiting for
+    it. The case to name: with the executor set, a synchronous Runtime Control call made on the main thread whose
+    completion needs a lifecycle entry of another member of the same host (stopping, starting or reconfiguring
+    it) cannot finish, and the stop deadline then ends the host (design note O7's "known price"). With one member
+    per host, as in this revision, it cannot happen. It is a rule for host programs and the modules they run; the
+    kit refuses no such call, since the spec allows it and one member cannot deadlock on it;
+  - its loop ends only after `lcn_member_run` has returned (or the process has ended at release).
+- **A module still must not rely on the main thread** (RUNTIME l.1066; INTERFACE l.1946): another host program, or
+  a direct realization, calls it elsewhere. An adapter that needs a toolkit's thread moves its work there itself;
+  the hook only saves it a hop.
+
+## 7. Choosing the host program
+
+[G1121, G1122, G1123]
+
+- **`runtime.module_host`** stays the default program for every `hosted_dynamic` instance (docs/HOST-CONFIG.md).
+- **`runtime.host_programs`** names further programs: each a `name` (1 to 64 bytes), an absolute `path` checked as
+  `module_host` is, an optional `env` list, and, on macOS only, `disclaim_responsibility`.
+- **`host_program_assignments`** chooses one per module: an entry names a `module` and optionally an `instance`,
+  and the `program` by name. The entry naming the instance wins, else the module's entry, else `module_host`. A
+  name no program defines is refused when the configuration is read.
+- **An installer picks a name, never a path.** The names and their paths are protected deployment input; only the
+  assignment of a defined name to a module may come from an installer's approval, through the daemon that writes
+  the configuration. A module, a package or a caller never supplies a path.
+- **Changing an assignment at run time.** An in-process daemon calls `runtimeSetHostProgram(rt, module, program)`
+  (not exported from `liblogos_runtime`, like `runtimeReplaceProtectedInput`, G965): `program` names a program
+  `host_programs` defines, or none to remove the module's entry. It applies to hosts started afterwards; a
+  running host keeps its program. It does not write the configuration: the daemon writes the entry too, so it
+  survives a restart. Without it a newly installed module's assignment would wait for the node's restart. [G1126]
+- **Optionally, package-backed processes need an assignment.** With `runtime.require_host_assignment`, a
+  package-backed instance placed in `process` with no assignment is refused at its start (`realization-failed`,
+  naming the module), whoever granted its permissions; an explicit assignment to the plain host's path is then how
+  a deployment states that a module runs unsandboxed. [G1127: waits for the design session's confirmation]
+- **`disclaim_responsibility`** (macOS): the spawn calls `responsibility_spawnattrs_setdisclaim`. It is for a
+  program inside an app bundle, so the privacy prompts of the system name that bundle whatever started the
+  Runtime (spike experiment 1, G1101). A configuration that sets it on another platform is refused.
+
+## 8. The library: `liblcn_member`
+
+The Nix output `lcn-member` holds `lib/liblcn_member.so` (Linux) or `lib/liblcn_member.dylib` (macOS, install name
+`@rpath/liblcn_member.dylib`), `include/lcn/member.h` and `lib/pkgconfig/lcn-member.pc`. C and C++. [G1124]
+
+```c
+#define LCN_MEMBER_API_VERSION 1
+
+typedef struct lcn_member lcn_member_t;
+
+typedef struct {
+  uint32_t size;          /* sizeof(lcn_member_fds_t) */
+  int carrier, listener, lock, system;   /* -1: none */
+  int sandbox;            /* 1: started with --sandbox; call lcn_member_sandbox (§9) */
+} lcn_member_fds_t;
+
+typedef int (*lcn_member_before_load_fn)(void *host_data, const char *module,
+    const char *hash_suite, const uint8_t *digest, size_t digest_len,
+    const char *path, char *reason, size_t reason_cap);
+typedef void (*lcn_member_run_on_main_fn)(void *host_data, void (*fn)(void *), void *arg);
+
+#define LCN_MEMBER_RETURN 1u  /* lcn_member_run returns at release instead of ending the process */
+
+typedef struct {
+  uint32_t size;          /* sizeof(lcn_member_hooks_t) */
+  uint32_t flags;
+  void *host_data;
+  lcn_member_before_load_fn before_load;   /* NULL: every load is allowed */
+  lcn_member_run_on_main_fn run_on_main;   /* NULL: the lifecycle thread */
+} lcn_member_hooks_t;
+
+/* §3. Never returns on a failure. */
+void lcn_host_start(int argc, char **argv, lcn_member_fds_t *out);
+
+/* §9. Main thread, one thread in the process, before lcn_member_run. 0, or -1 and err. */
+typedef struct {
+  uint32_t size;
+  const char *const *read_only; size_t read_only_len;
+  const int *keep_fds;          size_t keep_fds_len;
+} lcn_sandbox_extra_t;
+int lcn_member_sandbox(lcn_member_t *m, const lcn_sandbox_extra_t *extra, char *err, size_t err_cap);
+
+lcn_member_t *lcn_member_new(const lcn_member_fds_t *fds, const lcn_member_hooks_t *hooks,
+                             char *err, size_t err_cap);
+int lcn_member_run(lcn_member_t *m);     /* §5 */
+void lcn_member_free(lcn_member_t *m);   /* after lcn_member_run returned */
+const char *lcn_member_protocol(void);   /* §4's identifier */
+```
+
+- **A struct's `size`** is the caller's `sizeof`; the kit reads only the fields that size covers, and refuses a
+  size smaller than version 1's.
+- **The library holds its own Nim runtime,** started when it is loaded, and installs no signal handler (built
+  with `-d:noSignalHandler`, G340). It exports only the `lcn_` functions above.
+- **Build the host program and the Runtime from one core revision** (§4).
+- **Windows:** not published in this revision. The plain host there links the same member code.
+
+## 9. The sandbox entry
+
+For a `sandbox` placement the Runtime starts the program with `--sandbox` and sends the `sandbox` message before
+`init`. A host program then calls **`lcn_member_sandbox`** before `lcn_member_run`, on its main thread, while the
+process has one thread: before it starts a toolkit, a thread pool or anything else that may start a thread.
+[G1117–G1120]
+
+- **What it does.** It reads `hello` first and checks the protocol (§4), so a wrong protocol is refused before
+  anything changes. Then it reads the `sandbox` message from the member's carrier: the policy the Runtime compiled
+  from the instance's permission settings (`sandbox.compileSandboxPolicy`): reads, writes, network, process
+  creation and limits. It adds the caller's read-only paths and kept descriptors, applies the platform's sandbox
+  (Linux: Landlock, seccomp and `NO_NEW_PRIVS`; macOS: the Seatbelt profile), and acknowledges. On a failure it
+  reports it to the Runtime and returns -1 with the reason. Nothing of the module has been loaded.
+- **The kit does not rely on the program to stop.** After a -1, and when `lcn_host_start` reported `--sandbox` but
+  the entry was never called, `lcn_member_run` ends the process itself with status 70. [G1118]
+- **The parameters name only read-only paths and descriptors.** Network, process creation and limits come from the
+  permission settings alone, and the caller has no second deny list. [G1117]
+  - **`read_only`**: the program's own install files it must read after the sandbox (its libraries, plugins, data
+    files). Each absolute, canonical (the path is its own `realpath`), present, and not `/`. Read is enough to
+    load a library: Landlock checks execute only at `execve` (G1061), and on macOS `file-read*` lets a library load
+    under a default-deny profile (checked on macOS 27.2). Never a path from the program's arguments
+    or environment, from a package or from a module.
+  - **`keep_fds`**: descriptors the program opened before the sandbox and keeps after it: a channel to another
+    process, for example. Each above 6 and a connected `AF_UNIX` stream or sequenced-packet socket that is not
+    listening. A file or a listening socket is refused: an open file keeps the access it was opened with, and
+    files are granted as paths.
+- **Every other descriptor is closed,** besides 0 to 2 and the member's own (the carrier, fds 4 to 6). [G1118]
+- **One thread.** The entry refuses to run in a process with more than one thread: Landlock binds the calling
+  thread, and a thread started before it would run unconfined. [G1119]
+- **What comes later (C2).** A module's resource folder in the `sandbox` message, from protected configuration
+  (PM l.1181-1183), since it arrives only in `init`, after the sandbox; and the display permission (one connected
+  local socket to a display provider, plus the system's font paths). With those two, this entry replaces
+  `host/view_host_sandbox.c`, which Basecamp's current view host calls until the refactor's end. [G1120]
+- **Off Linux and macOS** the entry refuses: Windows advertises no `sandbox` placement (G998).
+
+## 10. What a host program must not do
+
+- Read or write the carrier, fds 4 to 6, or a member's descriptors after handing them to the kit.
+- Map, load or call into the module's library itself, or load any other copy of it.
+- Pass anything from its own arguments, environment or files to a module as configuration, state or a path. A
+  module's inputs come from the Runtime in `init`.
+- Change SIGPIPE's disposition, or install handlers for signals the kit's threads rely on.
+- Create a child with `fork` while a member lives.
+- End the process while a member's `init` or `destroy` runs, except through the kit (§5).
+
+## 11. Tests
+
+- **The plain host** links the member code statically and runs every hosted suite as before.
+- **Through the C entry:** `tests/support/cmember_host.c` is a host program written against `include/lcn/member.h`
+  and linked to `liblcn_member`. `test_module_host`, `test_hosted`, `test_hosted_routes` and `test_sandbox` run with
+  it as well as with the plain host (`LCN_TEST_HOST_FORM=c`, test support only), so the published entry is tested.
+- **Per-member state:** the same C host runs two members on two carriers in one process (test support only; the
+  Runtime starts no such host in this revision), each initialized, called, subscribed and released on its own,
+  with `LCN_MEMBER_RETURN`.
+- **The hooks:** a refusal from `before_load` (phase `bind`, no code mapped, the reason in the record); the
+  arguments it gets; `run_on_main` running the three entries on the C host's main thread and nothing else there.
+- **The protocol:** a host program from another protocol is refused with both identifiers, and a first frame
+  other than `hello` is refused; the refusal reaches the record even when the Runtime's next write fails (a 1 MiB
+  configuration).
+- **The C form runs with `LCN_MEMBER_RETURN`;** the plain host keeps ending the process at release, so both endings
+  are tested.
+- **Start and sandbox:** wrong kinds on fds 4 to 6 end with 2; `lcn_member_run` ends with 70 when the sandbox entry
+  failed or was skipped under `--sandbox`.
+- **Host programs:** an assignment chooses the program, the instance's entry wins, `runtimeSetHostProgram` changes
+  the program of the next start, and an undefined name is refused.
