@@ -11154,8 +11154,9 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
 - **Status:** built on logosd `bc-fixes/per-app-views`, with its planted control.
 
 ### G977 — logosd reads a UI app's resource from the Package Manager's store, verified
-- **Kind:** IMPL, Fable's stage-2 points §5.1, option (a) · **Specs:** PM l.1179, l.1182-1183 (the access
-  convention is the implementation's and documented), l.1186, l.1191.
+- **Kind:** IMPL, Fable's stage-2 points §5.1, option (a); the native-code rule widened after Fable's view-stub-rule
+  review §1, §3 and review of the qmldir fix §3-§5 · **Specs:** PM l.1179, l.1182-1183 (the access convention is the
+  implementation's and documented), l.1186, l.1191.
 - **Decision:**
   - The convention: logosd reads the Package Manager's installation root, read-only, through core's layout and
     decoders (`install/index`, then `r/<rid>/m/manifest.cbor`, `m/record.<g>`, `a/<path>`; G444, G445). Another
@@ -11167,14 +11168,30 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
     logosd holds nothing in the store and never takes its lock; a failed read refuses the create.
   - The resource (`lcn.basecamp_app_meta.v1`) names its backend only as the module the create makes, and its
     `app_id`, if present, equals the package's name byte for byte.
-  - Native code in a UI resource is refused: a `resource` that is a shared library (ELF, Mach-O, PE) or named like
-    one, or a `qmldir` with a `plugin` line.
+  - Native code in a UI app is refused, in every file of the package and whatever its artifact kind: the view
+    reaches them all, since Basecamp roots a view at the install dir. Refused:
+    - a shared library (ELF, Mach-O, PE, by its first bytes) or a file named like one, unless it is a
+      `module-binary`;
+    - any `qmldir` (named without ASCII case, trailing dots and spaces dropped), a `module-binary` one included,
+      that holds a byte outside ASCII (Qt splits its words at every Unicode space) or a `plugin` line;
+    - compiled QML (`.qmlc`, `.jsc`, `.mjsc`, by name), which Qt's disk cache can load in place of its source.
+  - Names are compared without ASCII case. For native code and compiled QML the long s (U+017F), which macOS opens
+    as `s`, is read as `s`.
+  - A module binary stays, since a view loads a library only through a `qmldir`'s `plugin` line, and no `qmldir` of
+    the package may hold one.
+  - Each file but a `module-binary` that is not a `qmldir` is read whole, at most 64 MiB; a larger one refuses the
+    create.
+  - The check runs when a create is asked for. An app created before it is not checked again; Basecamp's own check
+    when a view loads covers that one.
   - One reader, three users: the pairing, the native-code refusal, and what the consent sheet shows.
 - **Later, when core opens:** a library call that returns a verified artifact by id.
-- **Tests:** `tests/test_ui_views.nim` (the resource's rules; native code); `tests/test_logosd_pkg_selection.nim`
-  (installed through the real Package Manager and read back; refused on a changed byte, another manifest, `format`
-  2, a link).
-- **Status:** built on logosd `bc-fixes/per-app-views`, and used by the pairing (G975).
+- **Tests:** `tests/test_ui_views.nim` (the resource's rules; native code; a `qmldir` as Qt reads it; compiled QML;
+  the long s); `tests/test_logosd_pkg_selection.nim` (installed through the real Package Manager and read back;
+  refused on a changed byte, another manifest, `format` 2, a link, a file grown past 64 MiB; and each create
+  refused on its own for a `qmldir` spaced with U+00A0 or U+3000, a `plugin` line in the app's own
+  `QtQuick/Layouts`, a `qmldir` or a library packed as `data`, and compiled QML).
+- **Status:** built on logosd `bc-fixes/per-app-views`, and used by the pairing (G975). The wider native-code rule is
+  on logosd `qmldir-unicode` (e9460dd, 2026-12-16), for v0.6.2.
 
 ### G978 — S15 gains `list_grants`
 - **Kind:** IMPL, the plan's §2.4 ("listing grants: `lcn_call call capability_authority list_grants`") · **Specs:**
