@@ -74,6 +74,10 @@ type
     names*: seq[string] ## rule names in document order
     rules: Table[string, PType]
     common: SchemaModel
+    commonSet: PlannedSet
+      ## [IMPL] (DECISIONS I101, G1073) the common schema prepared once, for
+      ## the values its declarations check: not a schema set and selectors per
+      ## value
 
 func `$`*(k: PKey): string =
   if k.isInt:
@@ -357,7 +361,7 @@ proc loadProtocolSchema*(
 ): Result[ProtocolSchema, string] =
   ## The rules of `documents`, with names they do not define resolved against the
   ## common schema `common`.
-  var s = ProtocolSchema(common: common)
+  var s = ProtocolSchema(common: common, commonSet: planned(schemaSet(common)))
   for d in documents:
     ?parseRules(d, s)
   for name in s.names:
@@ -469,8 +473,8 @@ func matches*(s: ProtocolSchema, t: PType, v: CborValue, depth = 0): bool =
     let r = s.rule(t.name)
     r.isSome and s.matches(r.get, v, depth + 1)
   of pkCommon:
-    let d = s.common.find(t.name)
-    d.isSome and schemaSet(s.common).validates(0, d.get.body, v)
+    let d = s.commonSet.schemaSet.docs[0].find(t.name)
+    d.isSome and s.commonSet.validates(0, d.get.body, v)
   of pkChoice:
     for a in t.arms:
       if s.matches(a, v, depth + 1):
