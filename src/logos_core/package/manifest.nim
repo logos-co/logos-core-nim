@@ -109,7 +109,9 @@ type
 
 type ManifestSchema = ref object
   contracts: ContractSet
-  set: SchemaSet
+  set: PlannedSet
+    ## prepared once per thread: validating and committing a manifest reuse
+    ## its selectors, schema root and identities [IMPL] (DECISIONS I101, G1073)
   body: SchemaNode
 
 proc loadManifestSchema(): Result[ManifestSchema, string] =
@@ -125,7 +127,7 @@ proc loadManifestSchema(): Result[ManifestSchema, string] =
   if declarationRoot(m, d).toHex != PackageManifestSubtreeRoot:
     return
       err("the manifest subtree root is not the pinned " & PackageManifestSubtreeRoot)
-  ok(ManifestSchema(contracts: c, set: c.schemaSet, body: d.body))
+  ok(ManifestSchema(contracts: c, set: planned(c.schemaSet), body: d.body))
 
 proc loadPinnedManifestSchema(): ManifestSchema =
   let s = loadManifestSchema()
