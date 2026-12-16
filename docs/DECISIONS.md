@@ -11110,6 +11110,11 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
     its lock waited 30 s at most; past that the pair is unusable, `logosctl view-pairs` says why, and the input is
     set before that view's next start. Then every `basecamp_view` instance other than `basecamp_shell` that no
     `ready` pair names is retired.
+    **Amended 2026-12-16 (v0.6.2 CI; RUNTIME l.1735, l.3631):** the orchestrator recovers a view that ran at the last
+    stop meanwhile (l.3631), and the Runtime refuses the input (`NOT_READY`) unless the view is `unloaded` with
+    nothing in flight. A refused set stops the view and sets its input again, every 100 ms within the same 30 s. A
+    view stopped here, an `error` one or a refused one, stays stopped: the stop ends its run intent (l.1735), so the
+    orchestrator does not recover it, and it starts when its app is opened (`module start`).
   - **Starting a view** through `logosctl`: only a `ready` pair's view whose input this run set.
   - **Uninstall** (`revoke-auto-grants`, `clear-package-pin`): the pair `removing`, the view retired, its grant
     revoked, the backend's own steps, then the pair removed; a start that finds `removing` finishes it.
@@ -11125,9 +11130,11 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
     start in this run, with the reason.
 - **Tests:** `tests/test_logosd_pkg_selection.nim` (a UI app with no root, a client's `basecamp_view`, a native
   plugin: refused; the pairing, a replay, a second create refused; the view starts and its `ready` names it; a clean
-  restart sets the input again; a `creating` pair left by a crash is removed; uninstall retires the view and drops
-  the pair); `tests/test_ui_views.nim` (the declaration, the module-wide setting, no prefix).
-- **Status:** built on logosd `bc-fixes/per-app-views`, with S18's retire on the socket, its tests and its documents.
+  restart sets the input again; a restart whose view left `unloaded` before the set, through a test hook, sets it
+  again and leaves the view `unloaded`; a `creating` pair left by a crash is removed; uninstall retires the view and
+  drops the pair); `tests/test_ui_views.nim` (the declaration, the module-wide setting, no prefix).
+- **Status:** built on logosd `bc-fixes/per-app-views`, with S18's retire on the socket, its tests and its documents;
+  the retry (2026-12-16) on logosd `view-input-race`.
 
 ### G976 — `basecamp_view`'s settings are its protected input, never a configuration
 - **Kind:** IMPL · **Specs:** CONFIG §3-§4 (a configured instance needs a value to start), RUNTIME l.1600-1601;
