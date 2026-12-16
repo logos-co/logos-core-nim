@@ -743,46 +743,64 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
     choice invalid, as before.
   - **Selection walks the construction** for the value at hand: the first test that makes progress on the current
     arms, the one outcome the value has, and again. That is the path the tree would take, so the arm is the same.
-    A prepared set builds the steps ahead of time up to 4,194,304 units of work; a step past that is built for
-    the call.
-  - **The prepared set** (`PlannedSet`, I101) holds each reachable choice's selector, each document's schema root
-    and the identity of every node of every declaration body. Validation and commitment both take them from it;
-    no digest changes, and a test compares them with the old ones on every vector. The payload validator, the
-    transport boundary (with the validator's own sets: one set per document serves both), the generated kits and
-    the Package Manager's manifest use one. Its tables sit behind one reference, so a copy costs a count.
-  - **A description** refuses a plan over 4,096 nodes, naming the choice. That is the description format's limit:
-    the contract is valid, and a field with its own literal in each arm keeps a plan small.
+    A prepared set builds the steps ahead of time up to 4,194,304 units of work. Past them a call builds and keeps
+    one step per value, while its kept steps list at most 1,048,576 arms (`MaxKeptArms`); the rest of the way is
+    walked for that value alone and nothing of it is kept. The walk's map-field steps share one field queue and
+    drop the arms the value rules out, so each candidate's field is looked at about once.
+  - **The prepared set** (`PlannedSet`, I101) holds each reachable choice's selector, each document's schema root,
+    the identity of every node of every declaration body, and for every local reference the declaration its chain
+    of aliases ends at. Validation and commitment both take them from it; no digest changes, and a test compares
+    them with the old ones on every vector. The payload validator, the transport boundary (with the validator's own
+    sets: one set per document serves both), the generated kits, the Package Manager's manifest and the protocol
+    rules' common schema (`protocddl.nim`) use one. Its tables sit behind one reference, so a copy costs a count.
+  - **A description** refuses a plan over 4,096 nodes, and a plan that would nest deeper than a description reader
+    decodes (1,024 arrays and maps: three per plan level, so a chain of some 340 arms), naming the choice. Those
+    are the description format's limits: the contract is valid, and a field with its own literal in each arm keeps
+    a plan small and shallow.
   - **Erasure:** looking up a marked value's literal zeroes its encoding (G276).
   - **The decoded request** of a direct call is dropped before the provider runs (`invoke.nim`), as the
     asynchronous path already did.
-- **Known costs** (Fable's review §4; each needs a contract far larger than any of ours, whose largest document,
-  the blockchain module's, has 830 nodes; the times are Fable's estimates). **Items 1, 2 and 6 are fixed before a
-  release that claims §5.3's limits:** in them a message costs far more than its size.
-  1. One message can walk a very long plan. With N arms `{f0: uint8} / {f1: uint8} / ...` each step drops one arm,
-     and the budget builds the whole plan only up to some 1,700 arms. At 32,000 arms (64,002 nodes, 480 KB), a
-     message of a few bytes that picks the last arm visits 5 x 10^8 arms and keeps 4 GB of arm lists until the
-     call returns. The fix: keep the field queue from step to step and drop arms as the value rules them out.
-  2. The per-call cache of steps has no limit: a long list whose elements take different paths stores a step for
-     each. The fix: stop storing past a number of kept arms, and go on computing.
-  3. The pair check is quadratic inside a block: some 16,000 arms that two loose arms tie into one block make
-     1.3 x 10^8 pairs. Tens of seconds, to be measured first.
+- **Costs** (Fable's review §4; each needs a contract far larger than any of ours, whose largest document, the
+  blockchain module's, has 830 nodes). Items 1, 2 and 6 made a message cost far more than its size; **they are
+  fixed for common v0.1.13**, the release that claims §5.3's limits. The times are the Mac's, release build.
+  1. **Fixed: one message could walk a very long plan.** With N arms `{f0: uint8} / {f1: uint8} / ...` each step
+     drops one arm, and the budget builds the whole plan only up to some 1,700 arms. At 32,000 arms (64,002 nodes,
+     704 KB) a message of a few bytes that picks the last arm visited 5 x 10^8 arms and kept their lists, some
+     4 GB, until the call returned; at 8,000 arms it took 0.834 s and 291 MB. The walk now keeps one field queue
+     from step to step: 0.002 s at 8,000 arms and 0.010 s at 32,000, with no memory growth.
+  2. **Fixed: the per-call cache of steps had no limit**, and a long list whose elements take different paths kept
+     a step for each. Steps past 1,048,576 kept arms are now built and not kept: 1,000 elements over 8,000 arms keep
+     1,047,195 arms, against 7,324,500 without the limit.
+  3. **Known: the pair check is quadratic inside a block.** Measured with 13,000 one-field arms (each with
+     `? z: bool`) and two loose arms that hold every field optional and tie them into one block (871 KB, 65,010
+     nodes): building the schema takes 20.6 s; 4,000 arms take 1.9 s.
   4. The node limit is checked after the choices: acceptance builds the schema, which checks the choices, before
      it counts the nodes. A 1 MiB document with too many nodes pays for the analysis first. The order is older.
   5. Each document's prepared set prepares its dependencies again: 256 interfaces that share one large supporting
      schema do that work 256 times. With the reference, the sets could share one table per document.
-  6. A long alias chain is followed again for every value, in validation and in commitment. A 1 MiB contract
-     holds 40,000 aliases; a 1 KB list of 1,000 values of such a type costs minutes. The fix: the prepared set
-     records where each local reference's chain ends. This is older than G1073.
+  6. **Fixed: a long alias chain was followed again for every value**, in validation and in commitment (older than
+     G1073). With 40,000 aliases (877 KB), 10 values took 5.3 s to validate, so a list of 1,000 about 9 minutes.
+     The prepared set now records where each local reference's chain ends: the list of 1,000 is validated and
+     committed in about a millisecond.
+  7. **Known: a list whose elements walk a long plan costs per element.** Each element past the steps built ahead
+     walks the rest at about the candidates' fields: with the 32,000-arm chain, 100 elements (905 bytes) take
+     0.76 s, about 7.6 ms each.
+  8. **Known: accepting a choice of very many map arms spends its time in the C mapping.** `cmap.nim`'s `sccs`
+     copies a node's successor list on every visit: the 32,000-arm chain takes 55 s to accept, 8,000 arms 2.0 s.
+     Older than G1073.
 - **Measured** (the Mac, release build; before, then after): accepting the 18-arm contract 56.95 s, then 0.022 s;
   `checkParams` on a 900 KB request 11.55 s, then 0.167 s, and on a 9 KB one 23.45 s, then 0.0011 s; committing
   them 1.176 s, then 0.304 s, and 0.0513 s, then 0.0019 s. Choices at the §5.3 limits are accepted, prepared,
   validated and refused by `describe` within 60 s each, and the rare shape and a rare shape whose every step is
-  costly are refused within it (`test_choice_limits`).
+  costly are refused within it (`test_choice_limits`, which also holds the tests of items 1, 2 and 6).
 - **Found by:** audit-report 430 (A430-CM-01, A430-CM-02).
 - **Status:** decided and built 2026-12-16 (Round A): logos-sdk-common's `commitment/selection.nim`, `choice.nim`,
-  `normalize.nim` and `iface/payload.nim`, with `test_choice_plan` (the new check against the old construction on
-  random choices) and `test_choice_limits`; in core, `transport/boundary.nim`, `runtime/callcheck.nim`,
-  `runtime/invoke.nim` and `package/manifest.nim`.
+  `normalize.nim`, `iface/payload.nim` and `codegen/describe.nim`, with `test_choice_plan` (the new check against
+  the old construction on random choices, selecting with a shared cache, a new one and one that keeps nothing) and
+  `test_choice_limits`; in core, `transport/boundary.nim`, `transport/protocddl.nim`, `runtime/callcheck.nim`,
+  `runtime/invoke.nim` and `package/manifest.nim`. The Package Manager's claim, record and installed-file schemas
+  (`package/signing.nim`, `package/records.nim`, `pm/installed.nim`) build their sets once per thread and validate
+  over them as plain sets: no set per call, but each call builds the selectors of the choices it meets.
 
 ### G119 — Are literal-element lists packable?
 - **Kind:** GAP · **Specs:** HASH §4 l.162-165 (packable scalar kinds: bool, uint8..uint64, int8..int64;
