@@ -724,6 +724,66 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
 - **Decision:** (a).
 - **Settled 2026-11-10 (6a4dfa28):** CM-06: literal tests follow references and choice alternatives without descending into containers (COMMITMENT §3.1, with examples). Matches.
 
+### G1073 — Which choices are valid, how a value selects its arm, and the bounds on both
+- **Kind:** IMPL (Fable's ruling on audit 430, `tier5-plans/fable-checks/audit-triage-review.md` §3, and its review
+  of the build, `tier5-plans/fable-checks/sec-a-choice-review.md`; row added 2026-12-16), on G9 and I101 ·
+  **Specs:** COMMITMENT §3.1 (the plan's construction, l.490-503; an equivalent dispatcher, l.399), INTERFACE §5.3
+  (a document of at most 1 MiB and 65,536 schema nodes).
+- **Description:** construction accepted a choice by building its whole selection plan, and validation selected an
+  arm by walking that tree. The tree can have 2^(N-1) leaves for N arms that all stay separable: audit 430's
+  contract took 43 s to accept at 18 arms, twice as long for each further arm (A430-CM-02). And every validator
+  but the generated kits' built a choice's plan again each time a value met it: 7 s for a 900 KB request, 14 s
+  for a 9 KB one with a 200-value enumeration (A430-CM-01).
+- **Decision:**
+  - **Validity without the tree.** A choice is valid when every pair of its arms is told apart by one test that
+    uses the two arms' own facts. Otherwise (the rare shape: two arms that only other arms' literals tell apart)
+    the construction is followed from the root, only into the branches that hold such a pair, deciding each arm
+    set once. The choice is refused past 65,536 arm sets or 2^27 units of search work; the refusal names both
+    bounds and the choice. Arms that keep every outcome (a reference cycle, an unresolved reference) make the
+    choice invalid, as before.
+  - **Selection walks the construction** for the value at hand: the first test that makes progress on the current
+    arms, the one outcome the value has, and again. That is the path the tree would take, so the arm is the same.
+    A prepared set builds the steps ahead of time up to 4,194,304 units of work; a step past that is built for
+    the call.
+  - **The prepared set** (`PlannedSet`, I101) holds each reachable choice's selector, each document's schema root
+    and the identity of every node of every declaration body. Validation and commitment both take them from it;
+    no digest changes, and a test compares them with the old ones on every vector. The payload validator, the
+    transport boundary (with the validator's own sets: one set per document serves both), the generated kits and
+    the Package Manager's manifest use one. Its tables sit behind one reference, so a copy costs a count.
+  - **A description** refuses a plan over 4,096 nodes, naming the choice. That is the description format's limit:
+    the contract is valid, and a field with its own literal in each arm keeps a plan small.
+  - **Erasure:** looking up a marked value's literal zeroes its encoding (G276).
+  - **The decoded request** of a direct call is dropped before the provider runs (`invoke.nim`), as the
+    asynchronous path already did.
+- **Known costs** (Fable's review §4; each needs a contract far larger than any of ours, whose largest document,
+  the blockchain module's, has 830 nodes; the times are Fable's estimates). **Items 1, 2 and 6 are fixed before a
+  release that claims §5.3's limits:** in them a message costs far more than its size.
+  1. One message can walk a very long plan. With N arms `{f0: uint8} / {f1: uint8} / ...` each step drops one arm,
+     and the budget builds the whole plan only up to some 1,700 arms. At 32,000 arms (64,002 nodes, 480 KB), a
+     message of a few bytes that picks the last arm visits 5 x 10^8 arms and keeps 4 GB of arm lists until the
+     call returns. The fix: keep the field queue from step to step and drop arms as the value rules them out.
+  2. The per-call cache of steps has no limit: a long list whose elements take different paths stores a step for
+     each. The fix: stop storing past a number of kept arms, and go on computing.
+  3. The pair check is quadratic inside a block: some 16,000 arms that two loose arms tie into one block make
+     1.3 x 10^8 pairs. Tens of seconds, to be measured first.
+  4. The node limit is checked after the choices: acceptance builds the schema, which checks the choices, before
+     it counts the nodes. A 1 MiB document with too many nodes pays for the analysis first. The order is older.
+  5. Each document's prepared set prepares its dependencies again: 256 interfaces that share one large supporting
+     schema do that work 256 times. With the reference, the sets could share one table per document.
+  6. A long alias chain is followed again for every value, in validation and in commitment. A 1 MiB contract
+     holds 40,000 aliases; a 1 KB list of 1,000 values of such a type costs minutes. The fix: the prepared set
+     records where each local reference's chain ends. This is older than G1073.
+- **Measured** (the Mac, release build; before, then after): accepting the 18-arm contract 56.95 s, then 0.022 s;
+  `checkParams` on a 900 KB request 11.55 s, then 0.167 s, and on a 9 KB one 23.45 s, then 0.0011 s; committing
+  them 1.176 s, then 0.304 s, and 0.0513 s, then 0.0019 s. Choices at the §5.3 limits are accepted, prepared,
+  validated and refused by `describe` within 60 s each, and the rare shape and a rare shape whose every step is
+  costly are refused within it (`test_choice_limits`).
+- **Found by:** audit-report 430 (A430-CM-01, A430-CM-02).
+- **Status:** decided and built 2026-12-16 (Round A): logos-sdk-common's `commitment/selection.nim`, `choice.nim`,
+  `normalize.nim` and `iface/payload.nim`, with `test_choice_plan` (the new check against the old construction on
+  random choices) and `test_choice_limits`; in core, `transport/boundary.nim`, `runtime/callcheck.nim`,
+  `runtime/invoke.nim` and `package/manifest.nim`.
+
 ### G119 — Are literal-element lists packable?
 - **Kind:** GAP · **Specs:** HASH §4 l.162-165 (packable scalar kinds: bool, uint8..uint64, int8..int64;
   lists of tstr, bstr, reference, choice or composite values are not packable).
@@ -20636,6 +20696,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1070 | a module's `socketpair` makes `AF_UNIX` stream and sequenced-packet pairs only | IMPL | 7 |
 | G1071 | a hosted route subscribe whose route ended after its admission fails with the route's cause | IMPL | 6 |
 | G1072 | a description reader refuses a name that `describe` could not have written | IMPL | 12 |
+| G1073 | which choices are valid, how a value selects its arm, and the bounds on both | IMPL | 2 |
 | G1074 | an unknown map key enters a failure path only as text | IMPL | 6 |
 | G1110 | per-member host state: nothing per instance is a process global | IMPL | 6 |
 | G1111 | the host kit: process duties and members as procs; fd kinds checked; the spawner closes fds 4 and 5 | IMPL | 6 |
