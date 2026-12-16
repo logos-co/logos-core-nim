@@ -213,7 +213,7 @@ deferred past the re-pin.
 
 ## Contents
 
-1. Scope and process (D1–D31)
+1. Scope and process (D1–D32)
 2. Commitment model, hash profile, cdCDDLe
 3. Interface: schemas, C mapping, code generation
 4. Error codes the specs require but do not assign
@@ -610,6 +610,27 @@ deferred past the re-pin.
   An `@rpath` install name for core's libraries removes the second reason. The first needs a Nim
   fix: upstream's, or a patch in our overlay after the lift. Stripping symbols does not remove it,
   since the type ids derived from that hash sit in data the code reads (pre-lift survey 2, §6).
+
+### D32 — Building on the shared-module-host amendment before the spec owner answers
+- **Kind:** SCOPE · **Specs:** the shared-module-host amendment (sent to the spec owner on the logos-lips
+  discussion branch) and the LOADER, RUNTIME, CA, TRANSPORT, SECURITY and BCP text it changes; D9.
+- **Question:** may work build on an amendment the spec owner has not answered yet?
+- **Decision (owner, 2026-12-16):** yes. "let's start the refactor assuming our amendment to the specs is
+  accepted"; after the plan's reviews, "Lift the hold and start phase 1".
+- **Scope:** only sentences the amendment's quoted text mandates. They are cited `[AMEND X §n]` and get
+  requirement ids of their own, each with an owner and a test. Any other gap found while building,
+  including one in the amendment's own text, still stops its work item under D9.
+- **How:** the specs stay pinned at `6cac8335`, and `l.N` always means that revision. The amendment is a
+  patch file in logos-sdk-common (`spec/overlay/shared-module-host.patch`) that the spec checks apply to
+  the fetched specs; `SpecRevision` stays `6cac8335`, plus the overlay's name and digest. The
+  remote-admission amendment and the unsent `carrier-lost` addition are not in the overlay.
+- **Phases:** the Basecamp refactor's phases 1 and 2 use nothing from the amendment and merge under the
+  usual rules. Phase 3, where the Module Loader, Capability Authority and Runtime Control roots move, waits
+  for the owner's answers on merging and on saved authority state.
+- **Until the spec owner answers:** SPEC-STATUS says that builds with the overlay do not conform to the
+  published Module Loader, Capability Authority and Runtime Control contracts, and today's
+  `basecamp_view` form stays. If the text changes, the patch is rebased (the roots move again if its CDDL
+  changes); if the amendment is refused, the shape is decided then.
 
 ## 2. Commitment model, hash profile, cdCDDLe
 
@@ -19500,7 +19521,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 
 | ID | Topic | Kind | Section |
 |---|---|---|---|
-| D1–D31 | scope and process | SCOPE / FREE / GAP | 1 |
+| D1–D32 | scope and process | SCOPE / FREE / GAP | 1 |
 | G1 | alias chain value identity | GAP | 2 |
 | G2 | schema root below imported references | GAP | 2 |
 | G3 | unqualified common names | CONTRA | 2 |
