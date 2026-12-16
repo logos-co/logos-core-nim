@@ -235,11 +235,15 @@ proc callProvider*(
   let sel = selectedOf(blob).valueOr:
     return err(failure(ecModule, "the selected contract cannot be loaded"))
   let marked = sel.marked(bare)
-  let request = ?checkRequest(sel, bare, params, trail)
-  let refused = authorityRefusal(adm, engine, $consumer, $route, bare, request)
-  if marked.request:
-    wipe(request) # [DECISIONS G276] the tree serves the authority check only
-  ?refused
+  block:
+    # [IMPL] The decoded tree serves the authority check only: it goes at the
+    # block's end, before the provider runs, not when the call returns (some
+    # 57 bytes of heap per payload byte). The asynchronous path does the same.
+    let request = ?checkRequest(sel, bare, params, trail)
+    let refused = authorityRefusal(adm, engine, $consumer, $route, bare, request)
+    if marked.request:
+      wipe(request) # [DECISIONS G276]
+    ?refused
   var inv =
     invocationFor(adm, consumer, route, generation, blob, engine, conn, requestId)
   initContext(inv)
