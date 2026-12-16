@@ -3,7 +3,7 @@
 ## tickets, correlation, requests, cancellation, multiplexing, subscriptions,
 ## route termination, per-connection limits and protocol evolution.
 
-import std/[importutils, os, sequtils, sets, strutils]
+import std/[algorithm, importutils, os, sequtils, sets, strutils]
 import unittest2
 import logos_sdk_common/[cbor, hash, commitment], ../src/logos_core/transport
 import logos_sdk_common/iface/[accept, surface, outcome, payload]
@@ -901,6 +901,143 @@ suite "trn.dcbor: deterministic CBOR and validation (TRANSPORT §2.3, §8.3)":
     # In an envelope field, invalid UTF-8 is a field-type failure.
     let m = toCbor(samples()[1]).with("method", invalidText)
     check envelopeError(m).field == "method"
+
+  test "[IMPL-DECISION G1074] an unknown key of each kind through a provider session: INVALID_PARAMS, its detail valid, never MODULE_ERROR":
+    # [SPEC INTERFACE l.3080-3081, l.3183, l.3304] The detail's path holds an
+    # unknown key only as valid UTF-8 text without U+0000; otherwise it stops
+    # at the map that holds it. Before G1074 an integer key read as an index,
+    # and any other kind made the detail invalid, which the session sends as
+    # MODULE_ERROR (`respond`).
+    proc detail(path: varargs[string]): string =
+      toHex(
+        encodeCbor(
+          cborMap(
+            (cbor("path"), cborArray(@path.mapIt(cbor(it)))),
+            (cbor("reason"), cbor("schema-mismatch")),
+          )
+        )
+      )
+
+    proc owned(
+        set: ContractSet, methodName, declaration: string, params: CborValue
+    ): Opt[InvocationFailure] =
+      ## `params` received by a provider session of `set`, and its owner's
+      ## failure as the session sends it.
+      let m = set.primary.model
+      let commitment =
+        PayloadCommitment(subtreeRoot: declarationRoot(m, m.find(declaration).get))
+      var callee = calleeConn(boundary(set, set.primary.root).get)
+      let acts = callee.receive(rawRequest(0, methodName, params, commitment))
+      check callee.state == csOpen
+      let d = dispatched(acts)
+      check d.len == 1 and sent(acts).len == 0
+      if d.len != 1:
+        return
+      # Its owner fails it after admission (re-pin P4b); the session carries
+      # that failure.
+      let f = validator(set).checkParams(methodName, encodeCbor(d[0].params))
+      check f.isErr
+      if f.isErr:
+        let r = decodeMessage(
+          callee.respond(0, CallOutcome(ok: false, failure: f.error.toFailure)).get
+        ).get.response
+        check not r.ok
+        return Opt.some(r.failure)
+
+    proc withKey(fields: seq[CborEntry], key: CborValue): CborValue =
+      var es = fields & @[(key, cbor(0'u64))]
+      es.sort(
+        proc(a, b: CborEntry): int =
+          cmpBytes(encodeCbor(a.key), encodeCbor(b.key))
+      )
+      cborMap(es)
+
+    let
+      texts = [
+        cbor("zz"),
+        cbor("a\0b"),
+        CborValue(kind: ckText, text: "a\xff", validUtf8: false),
+      ]
+      others = [
+        cbor(0'u64),
+        cbor(-1'i64),
+        cbor(@[0x7a'u8, 0x7a]),
+        cbor(false),
+        cborArray(cborArray()),
+        cborMap(),
+      ]
+    # At the top level only a text key reaches the owner: `params` is
+    # `{ * tstr => any }` (TRANSPORT l.161). The detail bytes are the Rust SDK's
+    # (sec-a-g1074-vectors).
+    for i, key in texts:
+      checkpoint "top level " & toHex(encodeCbor(key))
+      let f = owned(
+        storage,
+        "exists",
+        "storage.exists_request",
+        withKey(@[(cbor("cid"), cbor("bafy"))], key),
+      )
+      check f.isSome
+      if f.isSome:
+        check f.get.code == ecInvalidParams
+        check f.get.detail.map(
+          proc(d: seq[byte]): string =
+            toHex(d)
+        ) ==
+          Opt.some(
+            if i == 0:
+              detail("zz")
+            else:
+              detail()
+          )
+    # Any other key there fails the envelope: INVALID_PARAMS, then close
+    # (TRANSPORT §2.3), before any owner sees it.
+    let m = storage.primary.model
+    for key in others:
+      checkpoint "top level " & toHex(encodeCbor(key))
+      var callee = calleeConn(storageBoundary)
+      let acts = callee.receive(
+        rawRequest(
+          0,
+          "exists",
+          withKey(@[(cbor("cid"), cbor("bafy"))], key),
+          PayloadCommitment(
+            subtreeRoot: declarationRoot(m, m.find("storage.exists_request").get)
+          ),
+        )
+      )
+      check dispatched(acts).len == 0
+      var closed = Opt.none(ErrorCode)
+      for a in acts:
+        if a.kind == caClose:
+          closed = Opt.some(a.close.code)
+      check closed == Opt.some(ecInvalidParams)
+    # In a nested map every kind reaches the owner.
+    let nested = acceptContractSet(
+      "_module = \"demo_module\"\n\ndemo.check_request = {inner: {reason: tstr}}\n" &
+        "demo.check_response = {}\n"
+    ).get
+    for i, key in @texts & @others:
+      checkpoint "nested " & toHex(encodeCbor(key))
+      let f = owned(
+        nested,
+        "check",
+        "demo.check_request",
+        cborMap((cbor("inner"), withKey(@[(cbor("reason"), cbor("x"))], key))),
+      )
+      check f.isSome
+      if f.isSome:
+        check f.get.code == ecInvalidParams
+        check f.get.detail.map(
+          proc(d: seq[byte]): string =
+            toHex(d)
+        ) ==
+          Opt.some(
+            if i == 0:
+              detail("inner", "zz")
+            else:
+              detail("inner")
+          )
 
 suite "trn.hello: Hello and route tickets (TRANSPORT §3.1, §3.3, §8.1)":
   test "[TRN-0068] [TRN-0070] [TRN-0071] [TRN-0075] [TRN-0147] [TRN-0164] [TRN-0176] [TRN-0149] [TRN-0175] a Hello with a live ticket establishes the session":
