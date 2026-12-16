@@ -777,11 +777,10 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
   - **The decoded request** of a direct call is dropped before the provider runs (`invoke.nim`), as the
     asynchronous path already did.
 - **Costs** (Fable's review §4 and its addendum; each needs a contract far larger than any of ours, whose largest
-  document, the blockchain module's, has 830 nodes). Items 1, 2, 6 and 7 made a message cost far more than its
-  size, and items 8 and 9 made acceptance cost far more than the document; **they are fixed for common v0.1.13**,
-  the release that claims §5.3's limits: the budget bounds a document's analysis and `MaxKeptArms` what a message
-  keeps. Item 3 and item 7's many paths are known costs within those bounds. The times are the Mac's, release
-  build.
+  document, the blockchain module's, has 830 nodes). Items 1, 2, 6 and 7 made a message cost far more than its size,
+  and items 8, 9 and 10 made acceptance cost far more than the document; **they are fixed for common v0.1.13**, the
+  release that claims §5.3's limits: the budget bounds a document's analysis and `MaxKeptArms` what a message keeps.
+  Item 3 and item 7's many paths are known costs within those bounds. The times are the Mac's, release build.
   1. **Fixed: one message could walk a very long plan.** With N arms `{f0: uint8} / {f1: uint8} / ...` each step
      drops one arm, and the budget builds the whole plan only up to some 1,700 arms. At 32,000 arms (64,002 nodes,
      704 KB) a message of a few bytes that picks the last arm visited 5 x 10^8 arms and kept their lists, some
@@ -832,11 +831,16 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
      `demo.cN = demo.cN+1 / {fN: uint8}` (736 KB) took more than 300 s and 3.2 GiB (stopped), now refused in 4.9 s
      and 90 MiB; chains of them are accepted up to 1,900 declarations (87 KB, 4.0 s) and refused at 2,000 (92 KB,
      4.3 s).
+  10. **Fixed: the C mapping copied a definition for each member that names it** (found with item 9's first shape;
+      older than G1073, as item 8). `cmap.nim`'s `ordered` asked whether a name has a forward typedef through a copy
+      of its whole definition, and each of the 16,000 arms names the 33,500-literal choice: accepting the shape as a
+      contract set took 45.0 s, 18.3 s at 16,000 x 16,750 and 10.3 s at 4,000 x 33,500. It reads them from a set
+      built once now: 0.65 s, 0.53 s and 0.31 s. Every committed C header is unchanged.
 - **Measured** (the Mac, release build; before, then after): accepting the 18-arm contract 56.95 s, then 0.022 s;
   `checkParams` on a 900 KB request 11.55 s, then 0.167 s, and on a 9 KB one 23.45 s, then 0.0011 s; committing
   them 1.176 s, then 0.304 s, and 0.0513 s, then 0.0019 s. Choices at the §5.3 limits are accepted, prepared,
   validated and refused by `describe` within 60 s each, and the rare shape and a rare shape whose every step is
-  costly are refused within it (`test_choice_limits`, which also holds the tests of items 1, 2, 6, 7, 8 and 9,
+  costly are refused within it (`test_choice_limits`, which also holds the tests of items 1, 2, 6, 7, 8, 9 and 10,
   A3.2's many small spines and A3.3's prepared chain).
 - **Found by:** audit-report 430 (A430-CM-01, A430-CM-02).
 - **Status:** decided and built 2026-12-16 (Round A): logos-sdk-common's `commitment/selection.nim`, `choice.nim`,
