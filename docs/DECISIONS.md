@@ -787,8 +787,8 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
   document, the blockchain module's, has 830 nodes). Items 1, 2, 6 and 7 made a message cost far more than its size,
   and items 8, 9 and 10 made acceptance cost far more than the document; **they are fixed for common v0.1.13**, the
   release that claims §5.3's limits: the budget bounds a document's analysis and `MaxKeptArms` what a message keeps.
-  Item 3 and item 7's many paths are known costs within those bounds. Item 11, the prepared set's memory, is known
-  and has no bound. The times are the Mac's, release build.
+  Item 3 and item 7's many paths are known costs within those bounds. Item 11, the prepared set's memory, is known:
+  only the analysis budget bounds it, and the next release fixes it. The times are the Mac's, release build.
   1. **Fixed: one message could walk a very long plan.** With N arms `{f0: uint8} / {f1: uint8} / ...` each step
      drops one arm, and the budget builds the whole plan only up to some 1,700 arms. At 32,000 arms (64,002 nodes,
      704 KB) a message of a few bytes that picks the last arm visited 5 x 10^8 arms and kept their lists, some
@@ -822,7 +822,9 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
      validate, 10.7 ms an element on average (11.3 ms at 36402ba); with 16 tags, 0.12 ms. A new path also collects,
      once, the literals of a step where one arm is open and the others name an enumeration (Fable's second addendum
      B3 and B7): with 490 arms naming one of 33,500 literals (380 KB) the first element takes 0.003 s, but 0.37 s
-     when each arm names an alias of its own (393 KB); the following elements on that path take microseconds.
+     when each arm names an alias of its own (393 KB); the following elements on that path take microseconds while
+     the call's cache has room (`MaxKeptArms`, 1,048,576 units). After that, each element pays it again (Fable's
+     third addendum C2).
   8. **Fixed: accepting a choice of very many map arms spent its time in the C mapping** (found during
      A430-CM-02's tests; older than G1073). `cmap.nim`'s `sccs` copied a node's successor list on every visit, and
      a choice's union has one per arm: accepting the chain took 1.94 s at 8,000 arms, 7.5 s at 16,000 and 37 s at
@@ -850,16 +852,29 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
       of its whole definition, and each of the 16,000 arms names the 33,500-literal choice: accepting the shape as a
       contract set took 45.0 s, 18.3 s at 16,000 x 16,750 and 10.3 s at 4,000 x 33,500. It reads them from a set
       built once now: 0.65 s, 0.53 s and 0.31 s. Every committed C header is unchanged.
-  11. **Known: the prepared set's memory has no bound** (Fable's second addendum B6; older than G1073, since v0.1.12
-      kept whole plans). Past its work budget a prepared set still builds each choice's root step, and a root has an
-      outcome for each literal: with choices `{a: demo.e, b: bool} / {a: demo.g, c: bool}` over two enumerations of
-      16,000 literals, 500 of them (337 KB) take 8.7 s to prepare and hold 1,910 MiB, and 1,000 (366 KB) 16.8 s and
-      3,813 MiB, 3.8 MiB a root. The Runtime prepares a module's contract in each thread that loads it
-      (`runtime/callcheck.nim:27`). Building no root past the budget, each built on first use by the call, bounds
-      the set (139 MiB at 500 choices, 149 MiB at 4,000) but moves the cost to the calls: one value for each of 500
-      choices (8 KB) then took 1.8 s to validate, and for each of 4,000 (64 KB) 15 s, where the prepared roots take
-      0.007 s for 500. Each call collects again the literals of every root it reaches. Not taken; held for a
-      decision.
+  11. **Known: only the analysis budget bounds the prepared set's memory** (Fable's second addendum B6, third
+      addendum C4-C5; older than G1073, since v0.1.12 kept whole plans). Past its work budget a prepared set still
+      builds each choice's root step, and a root has an outcome for each literal: with choices `{a: demo.e, b:
+      bool} / {a: demo.g, c: bool}` over two enumerations of 16,000 literals, 500 of them (337 KB) take 8.7 s to
+      prepare and hold 1,910 MiB, and 1,000 (366 KB) 16.8 s and 3,813 MiB, 3.8 MiB a root. Acceptance refuses
+      that shape from its 4,167th choice (548 KB), so at that rate a copy holds at most about 15.5 GiB.
+      - **Who prepares a set:** the Runtime, for the contracts its direct modules use (`runtime/bindings.nim:509`,
+        l.641, through `runtime/callcheck.nim:27`; for a hosted module it only accepts the contract, which the
+        budget bounds); the transport thread (`transport/io/caller.nim:47`, `transport/io/callee.nim:221-223`);
+        and a Module Host, for each call refused as `NOT_READY` or `INVALID_PARAMS` (`host/consumer.nim:668`).
+      - **Who can supply such a contract:** only the author of a module the operator installed, or the provider of
+        a paired Runtime whose method a local user calls. A consumer with a fixed contract names its root, so a
+        provider can't swap in another; `lcn_call` takes any provider's contract. The cost falls on the Module
+        Host of that module or of its caller: memory and time, with no check giving another answer.
+      - **Fixes** (Fable's third addendum C3): (a) charge each root at acceptance, 16 held entries for each outcome
+        and one for each kept arm, which refuses some valid documents within §5.3's limits; (b) past the step
+        budget, keep a large root small: its field, its arms and the arms its other outcome keeps, found once in
+        `prepare`, each value then looked up once and searched in each arm's sorted literals. That refuses no
+        contract. Building each root per call instead bounds the set (139 MiB at 500 choices, 149 MiB at 4,000)
+        but collects the roots' literals again in every call: one value for each of 500 choices (8 KB) took
+        1.8 s to validate, and for each of 4,000 (64 KB) 15 s, where the prepared roots take 0.007 s for 500.
+      - **The owner's decision** (2026-12-16, `tier5-plans/owner-decisions.md`): tag common v0.1.13 with this
+        recorded, and fix it in the next release by (b), refusing no contract; no limit now.
 - **Measured** (the Mac, release build; before, then after): accepting the 18-arm contract 56.95 s, then 0.022 s;
   `checkParams` on a 900 KB request 11.55 s, then 0.167 s, and on a 9 KB one 23.45 s, then 0.0011 s; committing
   them 1.176 s, then 0.304 s, and 0.0513 s, then 0.0019 s. Choices at the §5.3 limits are accepted, prepared,
