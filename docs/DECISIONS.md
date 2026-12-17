@@ -18483,8 +18483,10 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   anyone who reaches it can take one without credentials; at 10 s, keeping all 64 taken needs about six new
   connections a second, at 600 s one every nine seconds. **One field for both sides:** a dial-only field
   would leave a slow peer's listener ending the handshake at 10 s.
-- **The freshness minimum** is 100 ms, as the 5-7b row and `docs/HOST-CONFIG.md` record and logosd checks;
-  `MinFacadeFreshnessMs` was 1.
+- **Correction (2026-12-17): the freshness minimum is 100 ms.** G697 (5-7b) and `docs/HOST-CONFIG.md` give
+  `facade_freshness_ms` 100 to 3 600 000 ms, and logosd refuses under 100, but core's `MinFacadeFreshnessMs` was 1.
+  Core now refuses 1 to 99 as well: a host configuration with such a freshness, which core took until now, is
+  refused ("remote.facade_freshness_ms must be 100 to 3600000 milliseconds"). No core or logosd test used one.
 - **Left fixed:** the local leg's connect and first frame (`remote/leg.nim` `LegConnectMs`, 10 s) and an
   opened session nobody connected to (`target_core.PendingLegTtlMs`, 60 s). No run has met either; a red
   after the suites' retries go looks there first.
