@@ -70,7 +70,9 @@ when defined(posix):
       test "[IMPL] [IMPL-DECISION G795] a Module Host and logos_remote in both roles: soft and hard limit 1 and no memory in a dump, and nothing said":
         for (name, program, args) in children(@[]):
           checkpoint(name & " " & args.join(" "))
-          var c = startChild(program, args, carrier = true)
+          var c = startChild(
+            program, args, carrier = true, carrierOnly = name == "logos-module-host"
+          )
           check c.pid.becomes(inherited.offUnder) == inherited.offUnder
           let (text, _) = c.finish()
           check "core dump" notin text
@@ -78,7 +80,9 @@ when defined(posix):
       test "[IMPL] [IMPL-DECISION G795] with --allow-core-dumps: as inherited, and one warning line":
         for (name, program, args) in children(@[AllowCoreDumpsFlag]):
           checkpoint(name & " " & args.join(" "))
-          var c = startChild(program, args, carrier = true)
+          var c = startChild(
+            program, args, carrier = true, carrierOnly = name == "logos-module-host"
+          )
           check c.wrote(name & ": " & CoreDumpsAllowed & "\n")
           check c.pid.coreSettings.restored(inherited)
           let (text, _) = c.finish()
@@ -91,7 +95,9 @@ when defined(posix):
         ]:
           for (name, program, args) in children(@[bad]):
             checkpoint(name & " " & args.join(" "))
-            var c = startChild(program, args, carrier = true)
+            var c = startChild(
+              program, args, carrier = true, carrierOnly = name == "logos-module-host"
+            )
             check c.pid.becomes(inherited.offUnder) == inherited.offUnder
             discard c.finish()
 

@@ -91,9 +91,16 @@ when defined(linux):
   const Filling = '\x01'
 
   proc startChild*(
-      program: string, args: openArray[string], stuck = false, carrier = false
+      program: string,
+      args: openArray[string],
+      stuck = false,
+      carrier = false,
+      carrierOnly = false,
   ): LimitChild =
     ## `program` with this process's environment; its name in `argv` is the file's.
+    ## A `carrier` is on fds 3, 4 and 5 (`logos_remote` checks its listener and
+    ## lock are open), or with `carrierOnly` on fd 3 alone: a Module Host takes
+    ## fds 4 and 5 only as a listener and a lock file (DECISIONS G1111).
     var pipeFds, pair: array[2, cint]
     doAssert pipe(pipeFds) == 0
     for fd in pipeFds:
@@ -119,7 +126,7 @@ when defined(linux):
       doAssert theirs >= 0
       discard posix.close(pair[1])
       pair[1] = theirs
-      for fd in [cint(3), 4, 5]:
+      for fd in (if carrierOnly: @[cint(3)] else: @[cint(3), 4, 5]):
         doAssert posix_spawn_file_actions_adddup2(actions, theirs, fd) == 0
       result.carrier = pair[0]
     let argv = allocCStringArray(@[program.extractFilename] & @args)
