@@ -11804,17 +11804,17 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   works); menus, popups and dialogs inside the view
   (`Popup.Item`); the build-time checker's refusals as an early message; the Qt host's process settings; the QML
   sandbox and the resource checks before the engine; no file dialog of its own. An embedder's trusted dialogs are
-  its own (Widgets, window-modal, a sheet on macOS), never in a view's window. It claims every
+  its own (Widgets, window-modal, a sheet on macOS), never in a view's window, and uses `logos-qt-host`'s
+  trusted-dialog helper: it ends a half-typed shortcut when it becomes active; it claims every
   `QEvent::ShortcutOverride` except, on macOS, one with no text and Cmd or Ctrl held (the menu bar's question) and,
-  elsewhere, its own buttons' mnemonics; and it ends a half-typed shortcut when it becomes active. A matcher alone is
-  not enough: a Controls `Action` and a `Button`'s `&` letter register with QtQuick.Templates' matcher directly, and
-  while a sequence is half typed Qt does not ask the dialog. No view in the dialog's process has a window that can
-  take the focus (form B: `QQuickWidget`s and the guard; form A: the compositor gives a view no keyboard focus while
-  a trusted dialog is open, not yet tested). Every Qt host also loads QtQuick.Templates itself and, before it loads a
+  elsewhere, its own buttons' mnemonics; and while it is open the host refuses view-window activation (Q2 picks the
+  mechanism with Fable; form B meets it with `QQuickWidget`s and the guard, form A with the compositor giving a view
+  no keyboard focus, not yet tested). A matcher alone is not enough: a Controls `Action` and a `Button`'s `&` letter
+  register with QtQuick.Templates' matcher directly, and while a sequence is half typed Qt does not ask the dialog. Every Qt host also loads QtQuick.Templates itself and, before it loads a
   view, installs the combined shortcut matcher (a `Shortcut` of either context matches only if Qt Quick's and
   QtQuick.Templates' matchers both match it as `Qt::WindowShortcut`), with a startup check; it no longer protects the
-  dialogs. A test in form B covers `Shortcut`s of both contexts, `Action`s including a half-typed two-key sequence,
-  and plain letters. Accepting every `ShortcutOverride` with no exception cost the menu keys and mnemonics. Limit:
+  dialogs. A test in form B covers `Shortcut`s of both contexts, `Action`s including half-typed sequences, and plain
+  letters with the focus on a dialog button; Q2's covers a view's `requestActivate()` on real macOS windows. Accepting every `ShortcutOverride` with no exception cost the menu keys and mnemonics. Limit:
   off macOS a view's `Action` on a dialog button's mnemonic letter runs, though it types nothing.
 - **Status:** documented; Q1 (library), Q2, Q4, Q5, B1.
 
