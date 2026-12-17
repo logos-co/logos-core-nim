@@ -87,6 +87,8 @@
 {.push raises: [].}
 
 import std/[algorithm, atomics, os, strutils]
+when defined(posix):
+  from std/posix import Pthread, pthread_detach
 import logos_sdk_common/abi/types
 import logos_sdk/codegen/kitrt
 
@@ -715,6 +717,11 @@ proc probeInit(
         l.meth[i] = meth[i]
       try:
         createThread(l.thread, lateMain, l)
+        when defined(posix):
+          # [G1110] It outlives its instance by design and nobody joins it:
+          # ThreadSanitizer reports an ended thread that is neither joined nor
+          # detached when its host exits (as deferred_adapter's later threads).
+          discard pthread_detach(cast[Pthread](l.thread.handle))
         p.note("inits", "late-rc started")
       except ResourceExhaustedError:
         p.note("inits", "late-rc not started")
