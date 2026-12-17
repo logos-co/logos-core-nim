@@ -136,9 +136,14 @@ type
       ## [SPEC INTERFACE §2.5 l.1476] the binding's registration; a member has
       ## one instance and one binding
     remoteBindings: ptr RemoteHostBinding ## under `subLock`
+    subsClosed: bool
+      ## under `subLock`: [G1112] `_MODULE_destroy` returned, so no event
+      ## handler or subscription-end report of the module's begins
     callLock: Lock
     callCond: Cond
     calls: ptr HostCall
+    callsClosed: bool
+      ## under `callLock`: [G1112] the same for a submitted call's completion
     nextCall: Atomic[uint64]
     binding: LogosRuntimeControlBinding ## `state`: the member's handle
 
@@ -307,7 +312,8 @@ proc reportRemoteEnd(handle, sub: uint64, code: uint8) =
   ## binding's release waits for a running report.
   var rb: ptr RemoteHostBinding
   withLock subLock:
-    rb = findRemote(handle)
+    if not bs.subsClosed:
+      rb = findRemote(handle)
     if rb != nil:
       inc rb.reports
   if rb == nil:
@@ -329,6 +335,11 @@ proc runDelivery(f: seq[byte]) =
     if e.remote.isSome:
       reportRemoteEnd(e.remote.get, e.sub, e.code)
       return
+    var closed: bool
+    withLock subLock:
+      closed = bs.subsClosed
+    if closed:
+      return
     {.cast(gcsafe).}:
       discard bindingSubEnd.report(LogosSubscriptionId(e.sub), ErrorCode(e.code))
     return
@@ -344,7 +355,8 @@ proc runDelivery(f: seq[byte]) =
     var s = findLocal(d.local)
     while s != nil and not s.ready and not s.failed:
       wait(subCond, subLock)
-    if s != nil and s.ready:
+    if s != nil and s.ready and not bs.subsClosed:
+      # [G1112] After `_MODULE_destroy` the entry is only acknowledged.
       handler = s.handler
       userData = s.userData
   if handler != nil:
@@ -397,7 +409,8 @@ proc runCompletion(f: seq[byte]) =
   let d = m.arm_lcn_Carrier_async_done
   var c: ptr HostCall
   withLock callLock:
-    c = findCall(d.call)
+    if not bs.callsClosed: # [G1112] none begins after `_MODULE_destroy`
+      c = findCall(d.call)
     if c != nil:
       c.phase = hcCompleting
       c.completer = getThreadId()
@@ -1214,6 +1227,16 @@ proc suppressReports*() =
   {.cast(gcsafe).}:
     bindingSubEnd.suppress()
   events.awaitIdle()
+
+proc closeBindingCallouts*() =
+  ## [G1112] Lifecycle thread, at the release, once `_MODULE_destroy` returned
+  ## (or `_MODULE_init` failed without a context): no event handler,
+  ## subscription-end report or completion of the binding begins after this.
+  ## A delivery is still acknowledged (`rc_delivered`).
+  withLock subLock:
+    bs.subsClosed = true
+  withLock callLock:
+    bs.callsClosed = true
 
 proc awaitCallbacks*() =
   ## Lifecycle thread, at the release, before `_MODULE_destroy` (DECISIONS

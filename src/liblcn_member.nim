@@ -31,6 +31,10 @@ import ./logos_core/runtime/carrierid
 
 {.passc: "-I" & currentSourcePath().parentDir.} # `lcn/member.h`, beside it
 
+func newerHeader(name: string): string =
+  name &
+    " is larger than this library's: a newer header (build the host program and the library from one core revision)"
+
 type
   CFds {.importc: "lcn_member_fds_t", header: "lcn/member.h", bycopy.} = object
     size: uint32
@@ -103,6 +107,19 @@ proc lcnMemberNew(
   if fds.isNil or fds.size < uint32(sizeof(CFds)):
     putErr(err, errCap, "no lcn_member_fds_t, or one smaller than version 1's")
     return nil
+  if fds.size > uint32(sizeof(CFds)):
+    # [G1124] A header newer than the library: a field it adds would be
+    # ignored without a word (docs/HOST-PROGRAM.md §4: one core revision).
+    putErr(err, errCap, newerHeader("lcn_member_fds_t"))
+    return nil
+  for fd in [fds.listener, fds.lock, fds.system]:
+    if fd in 0 .. 2:
+      # [G1124] Only a struct left at zero names these: none is -1.
+      putErr(
+        err, errCap,
+        "lcn_member_fds_t names fd 0, 1 or 2 as a listener, lock or system listener (none is -1)",
+      )
+      return nil
   let carrier = checkCarrier(fds.carrier)
   if carrier.isErr:
     putErr(err, errCap, carrier.error)
@@ -112,6 +129,9 @@ proc lcnMemberNew(
   if not h.isNil:
     if h.size < uint32(sizeof(CHooks)):
       putErr(err, errCap, "lcn_member_hooks_t is smaller than version 1's")
+      return nil
+    if h.size > uint32(sizeof(CHooks)):
+      putErr(err, errCap, newerHeader("lcn_member_hooks_t"))
       return nil
     if (h.flags and not MemberReturn) != 0:
       putErr(err, errCap, "lcn_member_hooks_t has a flag this version does not know")
@@ -145,6 +165,9 @@ proc lcnMemberSandbox(
   if not extra.isNil:
     if extra.size < uint32(sizeof(CExtra)):
       putErr(err, errCap, "lcn_sandbox_extra_t is smaller than version 1's")
+      return -1
+    if extra.size > uint32(sizeof(CExtra)):
+      putErr(err, errCap, newerHeader("lcn_sandbox_extra_t"))
       return -1
     if extra.read_only_len > 0 or extra.keep_fds_len > 0:
       # [G1117] They come with the sandbox entry's own part (I221).

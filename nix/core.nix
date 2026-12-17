@@ -213,6 +213,7 @@ let
             #include <signal.h>
             #include <stdio.h>
             #include <string.h>
+            #include <sys/socket.h>
             /* No handler of the library's: what the process had (G340). */
             static int dfl(int sig) {
               struct sigaction sa;
@@ -227,10 +228,31 @@ let
               memset(&fds, 0, sizeof fds);
               fds.size = 4; /* smaller than version 1's */
               lcn_member_t *m = lcn_member_new(&fds, NULL, err, sizeof err);
+              /* [G1124] A newer header's larger struct, and fd 0 named. */
+              char e2[256] = "", e3[256] = "", e4[256] = "";
+              fds.size = sizeof fds + 4;
+              int larger = lcn_member_new(&fds, NULL, e2, sizeof e2) == NULL &&
+                           strstr(e2, "newer header") != NULL;
+              int sv[2];
+              int pair = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0;
+              fds.size = sizeof fds;
+              fds.carrier = sv[0];
+              fds.listener = 0;
+              fds.lock = -1;
+              fds.system = -1;
+              int low = pair && lcn_member_new(&fds, NULL, e3, sizeof e3) == NULL &&
+                        strstr(e3, "fd 0, 1 or 2") != NULL;
+              fds.listener = -1;
+              lcn_member_hooks_t h;
+              memset(&h, 0, sizeof h);
+              h.size = sizeof h + 8;
+              int hooks = pair && lcn_member_new(&fds, &h, e4, sizeof e4) == NULL &&
+                          strstr(e4, "newer header") != NULL;
               int ok = strncmp(p, "lcn.carrier/", 12) == 0 && strlen(p) == 12 + 64 && m == NULL &&
-                       strstr(err, "version 1") != NULL && dfl(SIGINT) && dfl(SIGSEGV) &&
-                       dfl(SIGPIPE) && dfl(SIGBUS);
-              printf("protocol=%s err=%s ok=%d\n", p, err, ok);
+                       strstr(err, "version 1") != NULL && larger && low && hooks &&
+                       dfl(SIGINT) && dfl(SIGSEGV) && dfl(SIGPIPE) && dfl(SIGBUS);
+              printf("protocol=%s err=%s larger=%d low=%d hooks=%d ok=%d\n", p, err, larger, low,
+                     hooks, ok);
               return ok ? 0 : 1;
             }
           EOF

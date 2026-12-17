@@ -133,8 +133,11 @@ runs it with `lcn_member_run` on a thread of its choice. A member may run on ano
   an armed audit build, I92), without exit handlers, as the plain host always has. A host program that sets
   `LCN_MEMBER_RETURN` instead gets `lcn_member_run`'s return with that status, once the member's threads have
   ended and its descriptors are closed; the restart lock (fd 5) stays open until the process ends (G275). Nothing
-  follows `released` on the carrier in either mode. The Runtime's stop waits for the process's end, so a program
-  ends promptly after its last member returns. It must then end the process with that status promptly: the Runtime
+  the Runtime waits for follows `released` on the carrier in either mode. Once `_MODULE_destroy` has returned, no
+  callback of the module's begins: no event handler, observer, subscription-end report or completion, whether of
+  a route handle or of the Runtime Control binding (a module that left one open at destroy is at fault, as with a
+  leaked handle). The Runtime's stop waits for the process's end, so a program ends promptly after its last
+  member returns. It must then end the process with that status promptly: the Runtime
   waits for the process's end (LDR-0117, LDR-0138), bounded by the stop deadline. [G1112]
 - **Carrier loss ends the process** at once with status 70, without destroying the context, in every mode
   (RUNTIME l.909-911; RUN-0812): a frame that does not decode, an unexpected message, a reply to no request, the
@@ -185,7 +188,10 @@ A host program passes `lcn_member_hooks_t` to `lcn_member_new`. Each hook may be
 - **All three `_MODULE_destroy` calls go through it:** at release, after an `init` that returned an invalid
   result, and when the provider's endpoint cannot be served.
 - **What it must do:** run `fn(arg)` on the program's main thread and return after `fn` returned. Called on the main
-  thread itself, it calls `fn` at once. The kit's lifecycle thread waits meanwhile.
+  thread itself, it calls `fn` at once. The kit's lifecycle thread waits meanwhile. A hook that returns without
+  having run `fn` ends the process with 70: the entry's result would otherwise read as success. Qt's
+  `BlockingQueuedConnection` returns so when the receiver's loop ended before the call ran, so the loop must keep
+  running until `lcn_member_run` has returned (below).
 - **`fn` marks the thread for the call:** it makes the member current and marks the thread as the host's (the mark
   Runtime Control calls carry as `runtime_thread`), and restores both after. The host program does nothing for it.
 - **The library's load-time code** (its constructors, static initializers) runs on the lifecycle thread when the
@@ -280,8 +286,11 @@ void lcn_member_free(lcn_member_t *m);   /* after lcn_member_run returned */
 const char *lcn_member_protocol(void);   /* §4's identifier */
 ```
 
-- **A struct's `size`** is the caller's `sizeof`; the kit reads only the fields that size covers, and refuses a
-  size smaller than version 1's.
+- **A struct's `size`** is the caller's `sizeof`, and must be this library's: a size smaller than version 1's
+  is refused, and so is a larger one, which comes from a newer header than the library (§4: build both from one
+  core revision).
+- **`lcn_member_new` refuses fd 0, 1 or 2** as `listener`, `lock` or `system`: none is -1, and only a struct left
+  at zero names them.
 - **The library holds its own Nim runtime,** started when it is loaded, and installs no signal handler (built
   with `-d:noSignalHandler`, G340). It exports the `lcn_` functions above and, as every Nim library built with
   `libvisibility` does, its own `liblcn_memberNimMain` and `liblcn_memberNimDestroyGlobals` and BLAKE3's

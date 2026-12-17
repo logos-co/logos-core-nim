@@ -9,13 +9,13 @@
    - fd 3 the carrier, fd 4 the transferred listener, fd 5 the restart lock
      and fd 6 the system endpoint's listener (step 5-6a-2; DECISIONS G492),
      each only when given (>= 0);
-   - no other descriptor: POSIX_SPAWN_CLOEXEC_DEFAULT on Darwin only,
-     posix_spawn_file_actions_addclosefrom_np on glibc 2.34 and later (from 7
-     for the host given fd 6, from 6 for every other, so none keeps the
-     daemon's fd 6), with fds 4 and 5 closed there when not given (the
-     host's start refuses an open fd 4 or 5 of another kind, DECISIONS
-     G1111; glibc ignores the close of a descriptor that is not open), and
-     everywhere the daemon's own close-on-exec descriptors;
+   - no other descriptor: POSIX_SPAWN_CLOEXEC_DEFAULT on Darwin only;
+     elsewhere fds 4, 5 and 6 closed when not given (the host's start refuses
+     an open fd 4 to 6 of another kind, DECISIONS G1111; a close action on a
+     descriptor that is not open does not fail the spawn on glibc, checked on
+     2.44; musl and Bionic are expected to ignore it too, not tested), and on glibc 2.34 and later
+     posix_spawn_file_actions_addclosefrom_np from 7; and everywhere the
+     daemon's own close-on-exec descriptors;
    - a process group of its own (its pid), so ending the group reaches what
      the module itself spawned;
    - an empty signal mask and the default action for SIGPIPE, SIGTERM, SIGINT
@@ -96,13 +96,16 @@ int lcn_host_spawn(const char *path, char *const argv[], char *const envp[],
   if (l >= 0 && (r = posix_spawn_file_actions_adddup2(&fa, l, 4)) != 0) goto done;
   if (k >= 0 && (r = posix_spawn_file_actions_adddup2(&fa, k, 5)) != 0) goto done;
   if (y >= 0 && (r = posix_spawn_file_actions_adddup2(&fa, y, 6)) != 0) goto done;
-#ifdef LCN_HAVE_CLOSEFROM
-  /* [G1111] A daemon's fd 4 or 5 that is not close-on-exec never reaches the
-     host in place of a listener or lock it was not given. */
+#ifndef LCN_HAVE_CLOEXEC_DEFAULT
+  /* [G1111] A daemon's fd 4, 5 or 6 that is not close-on-exec never reaches
+     the host in place of a descriptor it was not given (musl, Bionic and an
+     older glibc have no closefrom action). */
   if (l < 0 && (r = posix_spawn_file_actions_addclose(&fa, 4)) != 0) goto done;
   if (k < 0 && (r = posix_spawn_file_actions_addclose(&fa, 5)) != 0) goto done;
-  if ((r = posix_spawn_file_actions_addclosefrom_np(&fa, y >= 0 ? 7 : 6)) != 0)
-    goto done;
+  if (y < 0 && (r = posix_spawn_file_actions_addclose(&fa, 6)) != 0) goto done;
+#endif
+#ifdef LCN_HAVE_CLOSEFROM
+  if ((r = posix_spawn_file_actions_addclosefrom_np(&fa, 7)) != 0) goto done;
 #endif
   pid_t pid = 0;
   r = posix_spawn(&pid, path, &fa, &at, argv, envp);

@@ -142,6 +142,7 @@ type
     destroyFn: ModuleDestroyFn
     ctx: ptr LogosModuleContext
     res: LogosResult
+    ran: bool ## the entry ran (`runMainCall`), which `onMain` checks
 
   LifeState = object ## [G1110] One member's lifecycle and descriptors.
     lifeCh: ptr Channel[seq[byte]]
@@ -238,24 +239,60 @@ proc runMainCall(arg: pointer) {.cdecl, gcsafe, raises: [].} =
     c.res = c.applyFn(c.ctx, c.config, c.configLen)
   of mcDestroy:
     c.destroyFn(c.ctx)
+  c.ran = true
   discard swapHostOwned(owned)
 
 proc onMain(c: var MainCall) =
   ## Lifecycle thread: `c` through the host program's `run_on_main`, or here
   ## without one, as the plain host always has. The thread waits for it.
+  ## [G1116] A hook that returns without running it (a main loop that already
+  ## ended, with Qt's blocking queued call) ends the host: its zeroed result
+  ## would read as LOGOS_OK.
   c.member = currentMember()
   let h = lifeState.hooks
   if h.runOnMain.isNil:
     runMainCall(addr c)
   else:
     h.runOnMain(h.hostData, runMainCall, addr c)
+    if not c.ran:
+      carrierLost("run_on_main returned without running the entry")
+
+when defined(lcnTestHooks):
+  from std/os import fileExists, getEnv
+
+  proc afterCalloutsForTests() =
+    ## [IMPL] A test seam, `LCN_TEST_AFTER_CALLOUTS=<file>` (unset: none): once
+    ## `_MODULE_destroy` returned and the callouts closed, the lifecycle thread
+    ## creates `<file>` and waits until `<file>.go` exists, so that a case can
+    ## bring completions, Events and subscription ends in that window (G1112;
+    ## `test_module_host` H-28). Then every job they made has run before the
+    ## release goes on, so that a callback which began would be seen.
+    let marker = getEnv("LCN_TEST_AFTER_CALLOUTS")
+    if marker.len == 0:
+      return
+    try:
+      writeFile(marker, "")
+    except IOError:
+      discard
+    while not fileExists(marker & ".go"):
+      os.sleep(5)
+    awaitCallbacks()
+
+proc closeAllCallouts() =
+  ## [G1112] No callback of the module's begins from now on: the route
+  ## handles' (`closeCallouts`) and the Runtime Control binding's
+  ## (`closeBindingCallouts`).
+  closeCallouts()
+  closeBindingCallouts()
 
 proc destroyOnMain(fn: ModuleDestroyFn, ctx: ptr LogosModuleContext) =
   ## [G1116] Every `_MODULE_destroy` goes through `run_on_main`. [G1112] Once
-  ## it returned no callback of the module's begins (`closeCallouts`).
+  ## it returned no callback of the module's begins (`closeAllCallouts`).
   var c = MainCall(kind: mcDestroy, destroyFn: fn, ctx: ctx)
   onMain(c)
-  closeCallouts()
+  closeAllCallouts()
+  when defined(lcnTestHooks):
+    afterCalloutsForTests()
 
 func repairUtf8(s: string): string =
   ## Each byte that does not begin valid UTF-8 replaced by U+FFFD.
@@ -1200,6 +1237,9 @@ proc memberRun*(m: Member): cint =
   except Exception:
     discard
   joinThread(lifeThread)
+  # An `_MODULE_init` that failed without a context never reached
+  # `destroyOnMain`: its callouts close here, before the threads stop.
+  closeAllCallouts()
   stopServing()
   stopEndpointPools()
   stopConsumer()

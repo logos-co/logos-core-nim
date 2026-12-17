@@ -295,6 +295,9 @@ type
     liveLinks: RawPtrSet
       ## under `cl`: live held `ptr HLink` handles (core hardening A/B/E)
     cloop: Loop ## the consumer's own transport loop, started on first use
+    cusers: Atomic[int] ## [G1112] submits inside the loop now (`loopSubmit`)
+    cstopping: Atomic[bool]
+      ## [G1112] `stopConsumer` began: no submit enters, and no loop starts
     transportWords: ptr UncheckedArray[uint64]
     transportLen: int
     depth: int
@@ -621,29 +624,40 @@ proc takeEarlyLocked(l: ptr HLink) =
 
 # Commands ---------------------------------------------------------------------------------
 
+proc loopSubmit(cmd: var IoCommand): SubmitResult =
+  ## [G1112] `trySubmit` on the consumer's loop, guarded as the Runtime's port
+  ## (`runtime/tport.nim`): a call counts itself in `cusers` and checks
+  ## `cstopping` before it touches the loop, which `stopConsumer` stops only
+  ## once no call is inside. A worker, or a module thread left after
+  ## `_MODULE_destroy`, may still submit while the return mode stops it.
+  discard cs.cusers.fetchAdd(1)
+  if cs.cstopping.load or cloop == nil:
+    discard cs.cusers.fetchSub(1)
+    return sbStopped
+  result = cloop.trySubmit(cmd)
+  discard cs.cusers.fetchSub(1)
+
 proc submitCmd(cmd: var IoCommand): SubmitResult =
   ## Waits while the loop's output budget is full; never on the I/O thread.
-  if cloop == nil:
-    return sbStopped
   while true:
-    result = cloop.trySubmit(cmd)
+    result = loopSubmit(cmd)
     if result != sbBusy:
       return
     sleep(BusyStepMs)
 
 proc release(l: ptr HLink, credit: int) =
   ## [SPEC TRANSPORT l.790-801] An Event's bytes are done with.
-  if credit > 0 and cloop != nil:
+  if credit > 0:
     var cmd =
       IoCommand(conn: l.num, kind: IoCommandKind.cmdRelease, releaseBytes: credit)
-    discard cloop.trySubmit(cmd)
+    discard loopSubmit(cmd)
 
 proc closeLocked(l: ptr HLink) =
   ## Under `cl`: the connection goes, once.
   if l.phase != lpClosed and not l.closeSent and cloop != nil:
     l.closeSent = true
     var cmd = IoCommand(conn: l.num, kind: IoCommandKind.cmdClose)
-    discard cloop.trySubmit(cmd)
+    discard loopSubmit(cmd)
 
 # Outcomes ---------------------------------------------------------------------------------
 
@@ -1125,11 +1139,11 @@ proc consumerEvent(ev: sink IoEvent, ctx: pointer) {.nimcall, gcsafe, raises: []
   withLock cl:
     let l = findLocked(ev.conn)
     if l == nil:
-      if ev.kind == IoEventKind.evEvent and cloop != nil:
+      if ev.kind == IoEventKind.evEvent:
         var cmd = IoCommand(
           conn: ev.conn, kind: IoCommandKind.cmdRelease, releaseBytes: ev.credit
         )
-        discard cloop.trySubmit(cmd)
+        discard loopSubmit(cmd)
       return
     case ev.kind
     of IoEventKind.evConnected:
@@ -1247,8 +1261,11 @@ proc runCompletion(c: ptr HAsync) =
   withLock cl:
     if c.phase == apTerminal and calloutsClosed:
       # [G1112] After `_MODULE_destroy` the completion never runs; its outcome
-      # is wiped (DECISIONS G276).
+      # is wiped (DECISIONS G276), and a module thread left in `releaseOp`
+      # stops waiting for it.
       zeroOutcome(addr c.o)
+      c.phase = apDone
+      broadcast(cc)
     elif c.phase == apTerminal:
       c.phase = apCompleting
       c.completer = getThreadId()
@@ -2097,6 +2114,9 @@ routeVtable = LogosRouteVtable(
 
 proc ensureLoop(): Result[void, string] =
   ## Under `cl`: the consumer's own loop, with the Runtime's Transport limits.
+  ## [G1112] None starts once the return mode stops the consumer.
+  if cs.cstopping.load:
+    return err("the module instance is released")
   if cloop != nil:
     return ok()
   if transportLen == 0:
@@ -2257,7 +2277,7 @@ proc materialize*(
   zeroMem(addr legTicket[0], sizeof(legTicket))
   var sent = sbStopped
   if not brokerFailed and started.isOk:
-    sent = cloop.trySubmit(cmd)
+    sent = loopSubmit(cmd)
     # A queued command was moved, and reset with its ticket; one the loop did
     # not take still holds it.
     if cmd.kind == IoCommandKind.cmdConnect:
@@ -2433,7 +2453,6 @@ proc closeCallouts*() =
   ## until the consumer's loop stops (the plain host's exit follows at once,
   ## the return mode's teardown later). Events already queued are dropped,
   ## wiped (DECISIONS G276).
-  var dropped: seq[(ptr HLink, ptr QEvent)]
   withLock cl:
     calloutsClosed = true
     var l = links
@@ -2445,18 +2464,18 @@ proc closeCallouts*() =
       while s != nil:
         var e = s.head
         while e != nil:
-          dropped.add((l, e))
-          e = e.next
+          let next = e.next
+          # Under `cl`, as `routeReleaseOp` drops a queue: the link stays.
+          release(l, e.credit)
+          freeText(e.name)
+          freeBytes(e.data, e.len)
+          freeShared(e)
+          e = next
         s.head = nil
         s.tail = nil
         s = s.next
       l = l.next
     broadcast(cc)
-  for (l, e) in dropped:
-    release(l, e.credit)
-    freeText(e.name)
-    freeBytes(e.data, e.len)
-    freeShared(e)
 
 proc awaitConsumer*()
 
@@ -2468,10 +2487,15 @@ proc stopConsumer*() =
   stopConsumerTimer()
   var lp: Loop
   withLock cl:
-    lp = cloop
-    cloop = nil
+    # Under `cl`, so that `ensureLoop` starts no other.
+    if not cs.cstopping.exchange(true):
+      lp = cloop
   if lp != nil:
+    while cs.cusers.load > 0:
+      sleep(1)
     lp.stopTransport()
+    withLock cl:
+      cloop = nil
   if workers == nil:
     return
   awaitConsumer()

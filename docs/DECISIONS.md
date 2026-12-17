@@ -4042,11 +4042,14 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     `lcn_host_start` and could have opened one). An open fd 4 or 6 must be a listening local stream socket, an open
     fd 5 a regular file (the restart lock); anything else ends the process with 2. A closed one is held on
     `/dev/null`, as before. Windows passes them as arguments and checks them where they are used, as before.
-  - **The spawner closes fds 4 and 5 when it does not give them** (found while building). On Linux
-    `hostspawn.c` closed descriptors from 6 (7 with a system listener) up only, so a daemon's fd 4 or 5 that was
-    not close-on-exec reached a host given no listener or lock; the old host kept it and never used it, the kind
-    check refuses it (every hosted suite failed). glibc ignores a close action for a descriptor that is not open
-    (checked on glibc 2.44); the Mac's `POSIX_SPAWN_CLOEXEC_DEFAULT` already closed them.
+  - **The spawner closes fds 4, 5 and 6 when it does not give them**, on every platform but the Mac (found while
+    building; fd 6 and the platforms after Fable's code review §5). On Linux `hostspawn.c` closed descriptors from
+    6 (7 with a system listener) up only, and only on glibc 2.34 and later, so a daemon's fd 4 or 5 that was not
+    close-on-exec reached a host given no listener or lock; the old host kept it and never used it, the kind check
+    refuses it (every hosted suite failed). musl, Bionic and an older glibc have no closefrom action, so fd 6 is
+    closed the same way there, and `closefrom` from 7 stays on glibc 2.34 and later. glibc ignores a close action
+    for a descriptor that is not open (checked on glibc 2.44); musl and Bionic are expected to (not tested). The
+    Mac's `POSIX_SPAWN_CLOEXEC_DEFAULT` already closes them.
   - **A member** (G1110) runs on the carrier it is given: fd 3, or for `lcn_member_new` any connected local stream
     socket, made non-blocking and close-on-exec as fd 3 is. `memberRun` runs on the calling thread, which reads
     the carrier and runs no module code: `hello` (G1114) unless the sandbox entry read it, the member's threads,
@@ -4067,8 +4070,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Decision:** by default the release ends the process, as the plain host always has: `released`, then the exit
   (0, or 97 in an armed audit build) from the lifecycle thread. With `LCN_MEMBER_RETURN` the lifecycle thread
   sends `released`, shuts the carrier for writing (`endWrites`), ends the member (G1110's `ended`), wakes the
-  carrier loop through a pipe and returns; the loop returns. Nothing follows `released` on the carrier, as at the
-  plain host's exit: a thread still waiting for room to write (a request a worker began just before, to a Runtime
+  carrier loop through a pipe and returns; the loop returns. Nothing the Runtime waits for follows `released` on
+  the carrier (whole frames other threads finish before the shutdown may), as at the plain host's exit: a thread
+  still waiting for room to write (a request a worker began just before, to a Runtime
   that is no longer reading) fails at once instead of holding the member's end, which the Runtime's stop waits for
   (found by `test_hosted_routes_c` S-18b under refc); `memberRun` then stops and joins the threads the kit started for the member (the endpoint's order
   thread, transport loop and dispatch workers; the consumer's timer, transport loop and workers; the binding's
@@ -4079,17 +4083,35 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   after its last member (docs/HOST-PROGRAM.md §5). A carrier that ends after an orderly end (an `init_failed`) returns the
   same way. Loss of the carrier is terminal (70) in both modes.
   - **After `_MODULE_destroy`** (each one: the release's and an `init`'s failure), in both modes, no handler,
-    observer, subscription-end report or completion of the module's begins (`closeCallouts`), though its routes
+    observer, subscription-end report or completion of the module's begins (`closeAllCallouts`), though its routes
     can still bring Events until the consumer's loop stops: Events still queued, and those that arrive later, are
-    dropped, wiped (G276). `stopConsumer` lets every job left run to its end (none runs module code; a job may post
-    another and grow the pool) before it counts the workers, quits and joins them.
+    dropped, wiped (G276). That covers the route handles' callbacks (`closeCallouts`) and the Runtime Control
+    binding's (`closeBindingCallouts`, after Fable's code review §2): a submitted call's completion, and a remote
+    binding's event handlers and subscription-end reports; a delivery is still acknowledged (`rc_delivered`). Each
+    is decided under the lock its record is listed under, so one decided just before the flag is set may still
+    run; none is decided after. An `init` that failed without a context never reaches `_MODULE_destroy`, so
+    `memberRun` closes them too, before it stops the threads. A route handle's completion that is dropped marks the
+    call done, so a module thread left in its release does not wait for it. `stopConsumer` lets every job left run
+    to its end (none runs module code; a job may post another and grow the pool) before it counts the workers,
+    quits and joins them.
+  - **The two transport loops are guarded as the Runtime's port is** (`runtime/tport.nim`; Fable's code review
+    §1): the endpoint's (`loopSubmit`, `closeLoop`) and the consumer's (`loopSubmit`, `stopConsumer`). Every submit
+    counts itself and checks `stopping` before it touches the loop; the stop sets `stopping`, waits until no
+    submit is inside, then stops the loop. A module's own thread may publish until `_MODULE_destroy` returns,
+    which is after `stopServing`, and a consumer's worker or a module thread may submit while the return mode stops
+    the consumer: each gets `sbStopped`, never a freed or nil loop. No consumer loop starts once it stops. A second
+    stop does nothing.
   - **After the return:** a module's own threads are not the kit's and are not joined; one that calls its binding
     gets NOT_READY ("the module instance is released"). A second `memberRun` of one member ends the process with
     70.
   - Linux and macOS only (the wake pipe); a Windows member that asks for it ends with 70.
   - `memberFree` frees the read-ahead only; the member's state stays for the life of the process (G1110).
 - **Tests:** `test_module_host_c`, `test_hosted_c`, `test_hosted_routes_c` and `test_sandbox_c` (every case of the
-  four suites, whose C host returns at the release); H-26 (two members, one released while the other serves).
+  four suites, whose C host returns at the release); H-26 (two members, one released while the other serves);
+  `test_module_host` H-28 (a completion, a remote binding's Event and its subscription's end that come once the
+  callouts closed reach no callback; a test seam, `LCN_TEST_AFTER_CALLOUTS`, holds the release there). The route
+  handles' side is not tested through the Runtime: it closes a stopping consumer's routes before its release
+  (`routesFollow`), so no Event of theirs can be admitted after `_MODULE_destroy`.
 - **Status:** built 2026-12-16 (I220, C1 part C).
 
 ### G1113 — The before-load hook
@@ -4155,7 +4177,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   (`hostOwned`, so a Runtime Control call from it carries `runtime_thread`), both restored after. Calls, events
   and completions never go through it. Without the hook the lifecycle thread runs them, as the plain host does.
   The lifecycle thread waits for the main thread, so a main thread that waits for the member deadlocks
-  (docs/HOST-PROGRAM.md §6.2).
+  (docs/HOST-PROGRAM.md §6.2). A hook that returns without having run `fn` ends the process with 70 (Fable's code
+  review §3): the entry's zeroed result would read as LOGOS_OK, an apply as applied and a destroy as done. Qt's
+  blocking queued call returns so when its loop ended before the event ran.
 - **Tests:** `test_module_host_c` H-25 (`init`, `apply` and `destroy` each once on the C host's main thread; a Runtime
   Control call from `init` says `runtime_thread`; an invalid result's `destroy` goes through it too).
 - **Status:** built 2026-12-16 (I220, C1 part C).
@@ -4171,6 +4195,10 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     (G340), with `libvisibility`. It exports the six `lcn_` functions, its own `liblcn_memberNimMain` and
     `liblcn_memberNimDestroyGlobals`, and BLAKE3's functions, as `libvisibility` says of every Nim library.
   - **A struct's `size`** smaller than version 1's is refused, and so is a hook flag this version does not know.
+    A size larger than this library's is refused too (Fable's code review §5): it comes from a newer header, whose
+    added field would be ignored without a word (docs/HOST-PROGRAM.md §4: one core revision). `lcn_member_new`
+    refuses fd 0, 1 or 2 as a listener, lock or system listener: only a struct left at zero names them, and the
+    return mode would close fd 0.
   - **`lcn_member_sandbox`** refuses extra read-only paths and kept descriptors until the sandbox entry's own part
     (I221).
   - **Nix:** `lib.mkLcnMember { pkgs }` builds it from the caller's nixpkgs with common's Nim overlay and core's

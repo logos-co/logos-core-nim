@@ -773,6 +773,125 @@ when defined(posix) or defined(windows):
           r.stop()
         check r.waitExit() and r.exitedWith == ExitCarrierLost
 
+    test "[IMPL-DECISION G1112] H-28 once _MODULE_destroy returned, no callback of the module's begins: a submitted call's completion, an Event of a remote binding's subscription and that subscription's end, which come once the callouts closed (a test seam), reach none of the module's callbacks; the Event is still acknowledged, then released and exit 0":
+      ## The probe leaves the call and the remote binding open at destroy, a
+      ## module's fault (INTERFACE l.3891). The seam
+      ## (`LCN_TEST_AFTER_CALLOUTS`, in the plain host built with test hooks)
+      ## holds the release once the callouts closed, and lets it go on only
+      ## after every job the case's frames made has run.
+      if hostFormC():
+        skip() # the seam is the plain host's, built with test hooks
+      else:
+        when defined(posix):
+          let dir = stateDir("serve")
+          let marker = dir / "after-callouts"
+          var r = startHost(
+            moduleHostProgramWithHooks(), env = @["LCN_TEST_AFTER_CALLOUTS=" & marker]
+          )
+          defer:
+            r.stop()
+          check r.initialized(dir)
+          var n = 0
+          proc post(line: string) =
+            ## One command for the probe's command thread, written whole.
+            inc n
+            let path = dir / ("cmd-" & $n)
+            writeFile(path & ".tmp", line)
+            moveFile(path & ".tmp", path)
+
+          proc answer(): string =
+            ## The probe's answer to the last command.
+            let path = dir / ("out-" & $n)
+            let until =
+              getMonoTime() + initDuration(milliseconds = DefaultWaitMs * Slow)
+            while not fileExists(path) and getMonoTime() < until:
+              sleep(5)
+            try:
+              readFile(path)
+            except IOError:
+              "none"
+
+          # A prepared Runtime Control call, submitted.
+          post("prepare rc 0 get_self a0 -")
+          let prep = r.next()
+          check prep.kindOf == $K.lcn_Carrier_rc_prepare
+          var call = 0'u64
+          if prep.isSome and prep.get.kind == K.lcn_Carrier_rc_prepare:
+            call = prep.get.arm_lcn_Carrier_rc_prepare.call
+            check r.send(
+              toMessage(LcnCarrierRcReply(id: prep.get.arm_lcn_Carrier_rc_prepare.id))
+            )
+          check answer().startsWith("0 ")
+          post("submit 0")
+          check r.nextKind() == $K.lcn_Carrier_rc_async_submit
+          check answer().startsWith("0 ")
+          # A remote binding, a subscription on it and its end observed.
+          post("connect-remote-keep 0 a0 " & repeat("00", 32))
+          let conn = r.next()
+          check conn.kindOf == $K.lcn_Carrier_rc_connect_remote
+          if conn.isSome and conn.get.kind == K.lcn_Carrier_rc_connect_remote:
+            check r.send(
+              toMessage(
+                LcnCarrierRcReply(
+                  id: conn.get.arm_lcn_Carrier_rc_connect_remote.id,
+                  remote: Opt.some(77'u64),
+                )
+              )
+            )
+          check answer().startsWith("0 ")
+          post("subscribe r0 meter.changed_event t1")
+          let sub = r.next()
+          check sub.kindOf == $K.lcn_Carrier_rc_subscribe
+          var local = 0'u64
+          if sub.isSome and sub.get.kind == K.lcn_Carrier_rc_subscribe:
+            local = sub.get.arm_lcn_Carrier_rc_subscribe.local
+            check r.send(
+              toMessage(
+                LcnCarrierRcReply(
+                  id: sub.get.arm_lcn_Carrier_rc_subscribe.id, sub: Opt.some(5'u64)
+                )
+              )
+            )
+          check answer() == "0 5"
+          post("sub-end r0 e1")
+          check answer().startsWith("0 ")
+          # The release, held once the callouts closed.
+          check r.send(toMessage(LcnCarrierRelease(id: 9)))
+          let until = getMonoTime() + initDuration(milliseconds = DefaultWaitMs * Slow)
+          while not fileExists(marker) and getMonoTime() < until:
+            sleep(5)
+          check fileExists(marker)
+          check lines(dir, "destroyed") == @["destroyed"]
+          check r.send(
+            toMessage(LcnCarrierAsyncDone(call: call, value: Opt.some(@[0xa0'u8])))
+          )
+          check r.send(
+            toMessage(
+              LcnCarrierRcSubscriptionEnded(
+                sub: 5, code: uint8(ord(ecModule)), remote: Opt.some(77'u64)
+              )
+            )
+          )
+          check r.send(
+            toMessage(
+              LcnCarrierRcDelivery(
+                local: local, seq: 1, name: "meter.changed_event", data: @[0xa0'u8]
+              )
+            )
+          )
+          let ack = r.next()
+          check ack.kindOf == $K.lcn_Carrier_rc_delivered
+          if ack.isSome and ack.get.kind == K.lcn_Carrier_rc_delivered:
+            check ack.get.arm_lcn_Carrier_rc_delivered.local == local
+          writeFile(marker & ".go", "")
+          check r.nextKind() == $K.lcn_Carrier_released
+          check r.waitExit() and r.exitedWith == 0
+          check lines(dir, "done").len == 0
+          check lines(dir, "deliveries").len == 0
+          check lines(dir, "subends").len == 0
+        else:
+          skip() # the probe's command files and the seam are checked on POSIX
+
   suite "host.module: release and the carrier's end (LOADER §9; RUNTIME l.911)":
     test "[LDR-0117] [LDR-0119] [LDR-0138] H-7 release: destroy exactly once, released, exit 0; a release before init breaks the protocol":
       let dir = stateDir()

@@ -147,6 +147,8 @@ type
 
   Served = object
     loop: Loop
+    users: Atomic[int] ## [G1112] submits inside the loop now (`loopSubmit`)
+    stopping: Atomic[bool] ## [G1112] `closeLoop` began: no submit enters
     lock: Lock
     cond: Cond
     serve: ServeState
@@ -187,6 +189,31 @@ template sv(): untyped =
 
 template serving(): untyped =
   ep.serving
+
+# The loop -----------------------------------------------------------------------------
+
+proc loopSubmit(cmd: var IoCommand): SubmitResult =
+  ## [G1112] `trySubmit` on the member's loop, guarded as the Runtime's port
+  ## (`runtime/tport.nim`): a call counts itself in `users` and checks
+  ## `stopping` before it touches the loop, which `closeLoop` stops only once
+  ## no call is inside. A module's own thread may publish until
+  ## `_MODULE_destroy` returns, after `stopServing`.
+  discard sv.users.fetchAdd(1)
+  if sv.stopping.load or sv.loop == nil:
+    discard sv.users.fetchSub(1)
+    return sbStopped
+  result = sv.loop.trySubmit(cmd)
+  discard sv.users.fetchSub(1)
+
+proc closeLoop() =
+  ## [G1112] Lifecycle thread: stops the loop once no submit is inside; later
+  ## ones get `sbStopped`, and a second close does nothing.
+  if sv.stopping.exchange(true):
+    return
+  while sv.users.load > 0:
+    sleep(1)
+  sv.loop.stopTransport()
+  sv.loop = nil
 
 # Requests ------------------------------------------------------------------------------
 
@@ -288,7 +315,7 @@ proc commit(d: ptr HostInv, cmd: var IoCommand, success: bool) =
     withLock sv.lock:
       if d.answered:
         return
-      let r = sv.loop.trySubmit(cmd)
+      let r = loopSubmit(cmd)
       if r == sbBusy:
         busy = true
       else:
@@ -417,7 +444,7 @@ proc submitWaiting(cmd: var IoCommand): SubmitResult =
   ## [SPEC TRANSPORT §5.2 l.794-795; D3 (a)] Waits while the output budget is
   ## full, with no finite bound; ends once the loop is stopping.
   while true:
-    result = sv.loop.trySubmit(cmd)
+    result = loopSubmit(cmd)
     if result != sbBusy:
       return
     sleep(BusyStepMs)
@@ -970,7 +997,7 @@ proc runtimeAnswer(cmd: var IoCommand) =
       let d = findLocked(cmd.conn, cmd.requestId)
       if d != nil and d.answered:
         return
-      let r = sv.loop.trySubmit(cmd)
+      let r = loopSubmit(cmd)
       if r == sbBusy:
         busy = true
       elif d != nil:
@@ -1020,7 +1047,7 @@ proc submitLoop() =
       # provider instance left `ready`.
       var also =
         IoCommand(kind: IoCommandKind.cmdStopServing, stopEndpoint: HostSystemEndpoint)
-      while sv.loop.trySubmit(also) == sbBusy:
+      while loopSubmit(also) == sbBusy:
         sleep(BusyStepMs)
     if cmd.kind == IoCommandKind.cmdAdmit and cmd.verdict.kind == avEstablished:
       # [G394; synthesis §3] A session on an earlier contract takes its input
@@ -1029,7 +1056,7 @@ proc submitLoop() =
       # host.
       cmd.verdict.earlier = earlierInputOf(cmd.verdict.binding.contract)
     while true:
-      let r = sv.loop.trySubmit(cmd)
+      let r = loopSubmit(cmd)
       if r != sbBusy:
         break # `sbStopped`: the loop is ending, and its sessions with it
       sleep(BusyStepMs)
@@ -1117,7 +1144,7 @@ proc publishConn*(conn: uint64, name: string, data: seq[byte]): SubmitResult =
   ## [plan §2.7; E1; D3 (a), G165 (a)] An ordinary Event to one subscriber
   ## session the Runtime admitted: waits for the output budget with no finite
   ## bound; an Event over the subscriber's frame maximum closes it.
-  if sv == nil or sv.loop == nil:
+  if sv == nil:
     return sbStopped
   var cmd = IoCommand(
     conn: conn,
@@ -1190,7 +1217,7 @@ proc serveEndpoint*(
     served: CalleeEndpoint(endpoint: path, provider: module, contracts: served.roots),
     contract: served.primary,
   )
-  if sv.loop.trySubmit(cmd) != sbOk:
+  if loopSubmit(cmd) != sbOk:
     return err("the transport loop did not take the listener")
   if system.isSome:
     var sys = IoCommand(
@@ -1203,7 +1230,7 @@ proc serveEndpoint*(
       contract: served.primary,
       serveSystem: true,
     )
-    if sv.loop.trySubmit(sys) != sbOk:
+    if loopSubmit(sys) != sbOk:
       return err("the transport loop did not take the system-service listener")
   var failed = ""
   withLock sv.lock:
@@ -1215,8 +1242,7 @@ proc serveEndpoint*(
         failed[i] = sv.serveError[i]
   if failed.len > 0 or sv.serve != ssListening:
     serving.store(nil, moRelease)
-    sv.loop.stopTransport()
-    sv.loop = nil
+    closeLoop()
     return err("the listener cannot be served: " & failed)
   try:
     createThread(sv.submitter, submitMain, currentMember())
@@ -1227,14 +1253,14 @@ proc serveEndpoint*(
 proc stopServing*() =
   ## Lifecycle thread, at the release [R13]: no new connection, every
   ## admitted call ends, then the loop stops and its sessions close.
-  if sv == nil or sv.loop == nil:
+  if sv == nil or sv.stopping.load:
     return
   var cmd = IoCommand(kind: IoCommandKind.cmdStopServing, stopEndpoint: HostEndpoint)
-  discard sv.loop.trySubmit(cmd)
+  discard loopSubmit(cmd)
   if sv.system:
     var sys =
       IoCommand(kind: IoCommandKind.cmdStopServing, stopEndpoint: HostSystemEndpoint)
-    discard sv.loop.trySubmit(sys)
+    discard loopSubmit(sys)
   withLock sv.lock:
     while sv.running > 0:
       wait(sv.cond, sv.lock)
@@ -1243,8 +1269,7 @@ proc stopServing*() =
     joinThread(sv.submitter)
   except Exception:
     discard
-  sv.loop.stopTransport()
-  sv.loop = nil # [G1112] a second stop does nothing
+  closeLoop() # [G1112] a second stop does nothing
   # [DECISIONS G276] Requests never admitted: their params go before the exit.
   var gone: seq[ptr HostInv]
   withLock sv.lock:

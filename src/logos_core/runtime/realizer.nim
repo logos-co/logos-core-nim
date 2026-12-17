@@ -839,9 +839,12 @@ proc completeInitChecked*(
 proc checkInit*(
     res: LogosResult, ctx: ptr LogosModuleContext
 ): (Result[void, AbiFailure], bool) =
-  ## [SPEC INTERFACE §2.6, §2.7] What `_MODULE_init` returned, checked on the
-  ## thread that called it (its message lives in that thread's storage), as
-  ## plain values for `completeInitChecked`.
+  ## [SPEC INTERFACE §2.6, §2.7] What `_MODULE_init` returned, as plain values
+  ## for `completeInitChecked`. Its message lives in the calling thread's
+  ## storage until the next call into the module on that thread (INTERFACE
+  ## l.1786-1788), so it is checked before any: here on the thread that
+  ## called it, and in a Module Host on the lifecycle thread once the host
+  ## program's main thread ran it (G1116), which makes no other call first.
   (checkOutcome(res, contextShape(ctx)), int64(res.code) == 0)
 
 proc completeInit*(
