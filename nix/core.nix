@@ -216,10 +216,12 @@ let
             #include <stdio.h>
             #include <string.h>
             #include <sys/socket.h>
-            /* No handler of the library's: what the process had (G340). */
+            /* No handler of the library's: what the process had (G340). A default or ignored
+               disposition is no handler whatever its flags: a Darwin Nix build starts with
+               SIGSEGV's default carrying SA_SIGINFO. */
             static int dfl(int sig) {
               struct sigaction sa;
-              return sigaction(sig, NULL, &sa) == 0 && !(sa.sa_flags & SA_SIGINFO) &&
+              return sigaction(sig, NULL, &sa) == 0 &&
                      (sa.sa_handler == SIG_DFL || sa.sa_handler == SIG_IGN);
             }
             int main(void) {
