@@ -1,5 +1,5 @@
 /* The C test host (C1 plan §2.8; DECISIONS G1110-G1113, G1116, G1125): a
- * Module Host program written against include/lcn/member.h only, as a
+ * Module Host program written against lcn/member.h only, as a
  * Basecamp-style host program is. `cmember_host.nim` links it to the kit from
  * the tree under test, with the suite's memory manager and sanitizer.
  * `testing/modulehostbuild` returns it for LCN_TEST_HOST_FORM=c.

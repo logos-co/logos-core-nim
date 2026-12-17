@@ -1,5 +1,6 @@
 ## `liblcn_member`: the Module Host kit as a C library, for host programs
-## (DECISIONS G1111, G1124; docs/HOST-PROGRAM.md §8; `include/lcn/member.h`).
+## (DECISIONS G1111, G1124; docs/HOST-PROGRAM.md §8; `lcn/member.h` beside it,
+## installed as `include/lcn/member.h`).
 ## Each function is the Nim proc of `logos_core/host/main` the plain host calls
 ## (G1125). The header is included in this module's C file, so the C compiler
 ## refuses a definition that differs from its prototype; the structs are the
@@ -23,14 +24,12 @@ import logos_sdk_common/base/libvisibility
 import logos_sdk_common/base/hostsignals # before anything that imports chronos
 import logos_sdk_common/abi/cstatus
 import logos_sdk_common/base/utf8clip
+from std/os import parentDir
 import results
 import ./logos_core/host/[main, state]
 import ./logos_core/runtime/carrierid
 
-const IncludeDir =
-  currentSourcePath()[0 ..< currentSourcePath().len - len("src/liblcn_member.nim")] &
-  "include"
-{.passc: "-I" & IncludeDir.}
+{.passc: "-I" & currentSourcePath().parentDir.} # `lcn/member.h`, beside it
 
 type
   CFds {.importc: "lcn_member_fds_t", header: "lcn/member.h", bycopy.} = object

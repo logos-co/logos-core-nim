@@ -9,9 +9,9 @@
 ##
 ## [DECISIONS G1125] With `LCN_TEST_HOST_FORM=c` (test support only, as
 ## `LCN_TEST_MODULE_HOST`) it is the C test host instead
-## (`tests/support/cmember_host.c`): a program written against
-## `include/lcn/member.h`, with the kit linked in from this tree, whose members
-## run with `LCN_MEMBER_RETURN`. Linux and macOS, core's own suites only.
+## (`testing/cmember_host.c`, from `coreSrcDir`): a program written against
+## `lcn/member.h`, with the kit linked in from this tree, whose members run
+## with `LCN_MEMBER_RETURN`. Linux and macOS.
 ##
 ## `hostPids` finds the hosts still running by their executable: a host's
 ## argv is its bare name (plan §2.3), so a match on the command line would
@@ -44,7 +44,7 @@ proc moduleHostProgram*(): string =
   built =
     if hostFormC():
       buildChild(
-        "tests/support/cmember_host.nim",
+        coreSrcDir / "logos_core/testing/cmember_host.nim",
         "cmember-host",
         "cmember-host",
         defines = @["noSignalHandler"],

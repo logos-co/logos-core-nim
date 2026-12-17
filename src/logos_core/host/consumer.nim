@@ -302,6 +302,9 @@ type
     timerOn: bool ## under `cl`
     timerMade: bool ## under `cl`: `timer` was started and not yet joined
     timerStop: bool ## under `cl`: the release ends the timer and arms no other
+    calloutsClosed: bool
+      ## under `cl`: [G1112] `_MODULE_destroy` returned, so no handler, observer,
+      ## subscription-end report or completion of the module's begins
     timer: Thread[Member]
     sandboxBrokered: Atomic[bool]
       ## [Track B; B-C1] when true, route connections are brokered over CarrierFd
@@ -369,6 +372,9 @@ template timerStop(): untyped =
 
 template timer(): untyped =
   cs.timer
+
+template calloutsClosed(): untyped =
+  cs.calloutsClosed
 
 template sandboxBrokered(): untyped =
   cs.sandboxBrokered
@@ -1162,6 +1168,7 @@ proc runDrain(l: ptr HLink, s: ptr LSub) =
   let me = getThreadId()
   while true:
     var e: ptr QEvent
+    var deliver = true
     withLock cl:
       if s.gone or not s.active or s.paused or l.hasRouteCause or s.head == nil:
         s.draining = false
@@ -1173,11 +1180,15 @@ proc runDrain(l: ptr HLink, s: ptr LSub) =
       s.head = e.next
       if s.head == nil:
         s.tail = nil
-      s.runner = me
-    s.handler(e.name, (if e.len == 0: nil else: e.data), csize_t(e.len), s.userData)
-    withLock cl:
-      s.runner = 0
-      broadcast(cc)
+      # [G1112] After `_MODULE_destroy` an Event is dropped, wiped, unseen.
+      deliver = not calloutsClosed
+      if deliver:
+        s.runner = me
+    if deliver:
+      s.handler(e.name, (if e.len == 0: nil else: e.data), csize_t(e.len), s.userData)
+      withLock cl:
+        s.runner = 0
+        broadcast(cc)
     release(l, e.credit)
     freeText(e.name)
     freeBytes(e.data, e.len)
@@ -1189,7 +1200,9 @@ proc runObserver(l: ptr HLink) =
   var run = false
   var code: ErrorCode
   withLock cl:
-    if l.obs == obScheduled:
+    if l.obs == obScheduled and calloutsClosed:
+      l.obs = obSuppressed # [G1112] after `_MODULE_destroy`
+    elif l.obs == obScheduled:
       l.obs = obRunning
       l.obsRunner = getThreadId()
       run = true
@@ -1225,12 +1238,18 @@ proc ownedRelease(
   cFree(o.detail)
   cFree(o)
 
+proc zeroOutcome(o: ptr Outcome)
+
 proc runCompletion(c: ptr HAsync) =
   ## [SPEC INTERFACE l.2010-2015, l.2048-2056] The call's one completion; its
   ## response owner frees a copy of its own.
   var go = false
   withLock cl:
-    if c.phase == apTerminal:
+    if c.phase == apTerminal and calloutsClosed:
+      # [G1112] After `_MODULE_destroy` the completion never runs; its outcome
+      # is wiped (DECISIONS G276).
+      zeroOutcome(addr c.o)
+    elif c.phase == apTerminal:
       c.phase = apCompleting
       c.completer = getThreadId()
       go = true
@@ -2407,9 +2426,45 @@ proc wipeConsumer*() =
         w = w.next
       l = l.next
 
+proc closeCallouts*() =
+  ## [G1112] Lifecycle thread, at the release, once `_MODULE_destroy` returned:
+  ## no handler, observer, subscription-end report or completion of the
+  ## module's begins after this, though its routes can still bring Events
+  ## until the consumer's loop stops (the plain host's exit follows at once,
+  ## the return mode's teardown later). Events already queued are dropped,
+  ## wiped (DECISIONS G276).
+  var dropped: seq[(ptr HLink, ptr QEvent)]
+  withLock cl:
+    calloutsClosed = true
+    var l = links
+    while l != nil:
+      l.subEnd.suppress()
+      if l.obs == obInstalled:
+        l.obs = obSuppressed
+      var s = l.subs
+      while s != nil:
+        var e = s.head
+        while e != nil:
+          dropped.add((l, e))
+          e = e.next
+        s.head = nil
+        s.tail = nil
+        s = s.next
+      l = l.next
+    broadcast(cc)
+  for (l, e) in dropped:
+    release(l, e.credit)
+    freeText(e.name)
+    freeBytes(e.data, e.len)
+    freeShared(e)
+
+proc awaitConsumer*()
+
 proc stopConsumer*() =
   ## [G1112] The kit's return mode, after the release: the consumer's loop
-  ## stops, then its workers end and are joined, and its timer.
+  ## stops, then every job left runs to its end (none runs module code), then
+  ## the workers end and are joined, and its timer. A job may post another
+  ## and grow the pool, so the workers are counted only once none is left.
   stopConsumerTimer()
   var lp: Loop
   withLock cl:
@@ -2419,6 +2474,7 @@ proc stopConsumer*() =
     lp.stopTransport()
   if workers == nil:
     return
+  awaitConsumer()
   var n: int
   withLock workers.lock:
     n = workers.count

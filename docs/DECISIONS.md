@@ -4078,6 +4078,11 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   is held as long as the host or anything it forked lives (G275), and a program in the return mode ends promptly
   after its last member (docs/HOST-PROGRAM.md §5). A carrier that ends after an orderly end (an `init_failed`) returns the
   same way. Loss of the carrier is terminal (70) in both modes.
+  - **After `_MODULE_destroy`** (each one: the release's and an `init`'s failure), in both modes, no handler,
+    observer, subscription-end report or completion of the module's begins (`closeCallouts`), though its routes
+    can still bring Events until the consumer's loop stops: Events still queued, and those that arrive later, are
+    dropped, wiped (G276). `stopConsumer` lets every job left run to its end (none runs module code; a job may post
+    another and grow the pool) before it counts the workers, quits and joins them.
   - **After the return:** a module's own threads are not the kit's and are not joined; one that calls its binding
     gets NOT_READY ("the module instance is released"). A second `memberRun` of one member ends the process with
     70.
@@ -4159,7 +4164,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Kind:** IMPL · **Plan:** C1 §2.2; docs/HOST-PROGRAM.md §8.
 - **Decision:** `src/liblcn_member.nim` exports `lcn_host_start`, `lcn_member_new`, `lcn_member_sandbox`,
   `lcn_member_run`, `lcn_member_free` and `lcn_member_protocol`, the C entry to G1111's procs, declared in
-  `include/lcn/member.h`. The library's own C file includes the header and uses its structs, so the compiler
+  `lcn/member.h` (`src/lcn/member.h` in the tree, beside the library's source, so no installed code climbs out of
+  `src/` for it, G506; installed as `include/lcn/member.h`). The library's own C file includes the header and uses its structs, so the compiler
   refuses a definition that differs from its prototype (`const` included).
   - **Built as `liblogos_runtime` is:** `--app:lib --mm:orc --nimMainPrefix:liblcn_member -d:noSignalHandler`
     (G340), with `libvisibility`. It exports the six `lcn_` functions, its own `liblcn_memberNimMain` and
@@ -4177,8 +4183,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Kind:** IMPL · **Plan:** C1 §2.8; Fable's plan review §6, question 3.
 - **Decision:** `logos-module-host` is `hostStart`, `memberNew` with no hooks, `memberSandbox` when `--sandbox`, and
   `memberRun` in the default mode, on its main thread, statically linked. Nothing the Runtime sees changes.
-  - **The C test host** (`tests/support/cmember_host.c`) is a program written against the header, linked to the
-    kit from the tree under test (`tests/support/cmember_host.nim`, `--noMain`), with the suite's memory manager
+  - **The C test host** (`src/logos_core/testing/cmember_host.c`, installed test support found from
+    `coreSrcDir`, G459) is a program written against the header, linked to the kit from the tree under test
+    (`testing/cmember_host.nim`, `--noMain`), with the suite's memory manager
     and sanitizer. Its members run with `LCN_MEMBER_RETURN`, so the plain host covers the exit at release and the C
     host the return. Switches: `--record`, `--refuse-load=`, `--main-loop`, `--two-members=`. It ends with
     `_exit`, as the plain host does.

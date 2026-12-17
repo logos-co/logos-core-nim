@@ -341,7 +341,7 @@ process has one thread: before it starts a toolkit, a thread pool or anything el
 ## 11. Tests
 
 - **The plain host** links the member code statically and runs every hosted suite as before.
-- **Through the C entry:** `tests/support/cmember_host.c` is a host program written against `include/lcn/member.h`
+- **Through the C entry:** `src/logos_core/testing/cmember_host.c` is a host program written against `lcn/member.h`
   and linked to `liblcn_member`. `test_module_host`, `test_hosted`, `test_hosted_routes` and `test_sandbox` run with
   it as well as with the plain host (`LCN_TEST_HOST_FORM=c`, test support only), so the published entry is tested.
 - **Per-member state:** the same C host runs two members on two carriers in one process (test support only; the

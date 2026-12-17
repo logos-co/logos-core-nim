@@ -527,9 +527,9 @@ proc bindingMember(b: ptr LogosRuntimeControlBinding): Member =
   memberOf(b.state)
 
 template enterBinding(b: ptr LogosRuntimeControlBinding) =
-  ## A local binding entry's start: its member current until the entry
-  ## returns; an ended member's binding refuses [G1110].
-  bindingEnter()
+  ## A local binding entry's start, after its `bindingEnter()`: its member
+  ## current until the entry returns; an ended member's binding refuses
+  ## [G1110].
   let entered = bindingMember(b)
   if entered == nil:
     return status(ecNotReady, "the module instance is released")
@@ -544,6 +544,7 @@ proc rcCallOp(
     outLen: ptr csize_t,
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE §5.2; RUNTIME §9] As `bindings.rcCallOp`.
+  bindingEnter()
   enterBinding(binding)
   if outBuf == nil or outLen == nil:
     return status(ecInvalidParams, "null response outputs")
@@ -590,6 +591,7 @@ proc rcSubscribeOp(
     outId: ptr LogosSubscriptionId,
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE l.3868; G178] As `rcevents.rcSubscribe`.
+  bindingEnter()
   enterBinding(binding)
   if eventName == nil or handler.isNil or outId == nil:
     return status(ecInvalidParams, "a null event name, handler or subscription output")
@@ -627,6 +629,7 @@ proc rcUnsubscribeOp(
     binding: ptr LogosRuntimeControlBinding, id: LogosSubscriptionId
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE l.3868; G178] As `rcevents.rcUnsubscribe`.
+  bindingEnter()
   enterBinding(binding)
   let rid = nextId()
   var u = LcnCarrierRcUnsubscribe(id: rid, sub: uint64(id))
@@ -660,6 +663,7 @@ proc rcMaterializeOp(
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE §5.2 l.3901-3924] A hosted consumer's handle
   ## (`consumer.nim`, part 4b-3.3).
+  bindingEnter()
   enterBinding(binding)
   consumer.materialize(routeId, expectedRoot, schema, schemaLen, outRoute)
 
@@ -947,6 +951,7 @@ proc rcConnectRemoteOp(
 ): LogosResult {.cdecl.} =
   ## As `bindings.rcConnectRemoteOp`: the input checks here, the rest by the
   ## Runtime.
+  bindingEnter()
   enterBinding(binding)
   if outBinding != nil:
     outBinding.vtable = nil
@@ -998,6 +1003,7 @@ proc rcPrepareCallOp(
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE §2.9.1; RUNTIME §7.5] The checks `asynccall.prepare`
   ## makes first, then the Runtime prepares the call.
+  bindingEnter()
   enterBinding(binding)
   if outCall == nil:
     return status(ecInvalidParams, "a null call output")
@@ -1054,6 +1060,7 @@ proc rcObserveSubscriptionEndOp(
     userData: pointer,
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE §2.5 l.1476-1484] Kept in the host (`subend`).
+  bindingEnter()
   enterBinding(binding)
   {.cast(gcsafe).}:
     bindingSubEnd.register(handler, userData)

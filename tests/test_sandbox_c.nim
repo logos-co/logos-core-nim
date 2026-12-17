@@ -1,6 +1,6 @@
 ## `test_sandbox` in the C form (C1 plan §2.8; DECISIONS G1125): every case
-## against the C test host (`tests/support/cmember_host.c`), a program written
-## against `include/lcn/member.h` whose members run with `LCN_MEMBER_RETURN`.
+## against the C test host (`logos_core/testing/cmember_host.c`), a program
+## written against `lcn/member.h` whose members run with `LCN_MEMBER_RETURN`.
 ## `testing/modulehostbuild` builds it for `LCN_TEST_HOST_FORM=c`. Linux and
 ## macOS: the library is not published for Windows or a phone.
 

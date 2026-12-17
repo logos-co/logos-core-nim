@@ -251,9 +251,11 @@ proc onMain(c: var MainCall) =
     h.runOnMain(h.hostData, runMainCall, addr c)
 
 proc destroyOnMain(fn: ModuleDestroyFn, ctx: ptr LogosModuleContext) =
-  ## [G1116] Every `_MODULE_destroy` goes through `run_on_main`.
+  ## [G1116] Every `_MODULE_destroy` goes through `run_on_main`. [G1112] Once
+  ## it returned no callback of the module's begins (`closeCallouts`).
   var c = MainCall(kind: mcDestroy, destroyFn: fn, ctx: ctx)
   onMain(c)
+  closeCallouts()
 
 func repairUtf8(s: string): string =
   ## Each byte that does not begin valid UTF-8 replaced by U+FFFD.

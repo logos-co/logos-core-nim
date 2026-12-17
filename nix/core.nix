@@ -61,7 +61,7 @@ let
       installPhase = ''
         runHook preInstall
         install -Dm755 build/lib/${libName} $out/lib/${libName}
-        install -Dm644 include/lcn/member.h $out/include/lcn/member.h
+        install -Dm644 ${tree.src}/lcn/member.h $out/include/lcn/member.h
         mkdir -p $out/lib/pkgconfig
         cat > $out/lib/pkgconfig/lcn-member.pc <<EOF
       prefix=$out
