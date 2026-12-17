@@ -25,7 +25,7 @@ when defined(posix) or defined(windows):
   from ../src/logos_core/runtime/bindings import attemptOf
   from ../src/logos_core/runtime/callside import AttemptServices
   import ../src/logos_core/testing/[remotebuild, shortdir, slowdown, tls_fixtures]
-  import ./support/[fakeca, remotepair, scriptedtarget]
+  import ./support/[fakeca, remotepair, roomytransport, scriptedtarget]
 
   let
     repo = repoRoot(1)
@@ -387,7 +387,9 @@ when defined(posix) or defined(windows):
     doAssert waitUntil(
       proc(): bool =
         fileExists(r),
-      30_000 * Slow,
+      # [IMPL] Longer than the Hello deadline (`roomytransport`): a late Hello
+      # then answers with the Runtime's reason, not a probe timeout.
+      RoomyHelloMs + 10_000 * Slow,
     ), "probe timed out on: " & cmd
     for attempt in 0 ..< 50:
       try:

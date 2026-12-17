@@ -8,7 +8,7 @@
 ## helpers. Module code runs on the engine's workers, so the test modules keep
 ## their state in atomics. Bounds that only limit a wait scale with `Slow`.
 
-import ./relayfixture, ../../src/logos_core/testing/slowdown
+import ./[relayfixture, roomytransport], ../../src/logos_core/testing/slowdown
 
 # The consumer module --------------------------------------------------------------
 
@@ -258,6 +258,10 @@ proc config(policy = allowAll(), extra: seq[StaticRegistration] = @[]): EngineCo
   # Mac about 40 ms under refc and 140 ms under ASan), which a loaded CI host
   # pushed past 300 ms × `Slow` (2026-11-13).
   result.stopDeadline = initDuration(seconds = 10 * Slow)
+  # [IMPL] The Hello and admission deadlines only bound a wait here, for every
+  # suite, and a suite with Module Hosts or local transport waits on them
+  # (`roomytransport`); a suite that sets its own `transport` keeps it.
+  result.transport = Opt.some(roomyTransport())
   result.statics = @[
     checkStaticRegistration("client", clientTable()).tryGet,
     checkStaticRegistration("slow", slowTable()).tryGet,

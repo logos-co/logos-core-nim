@@ -31,7 +31,7 @@ when defined(posix):
   import ../src/logos_core/testing/kit/vault_impl
   import ../src/logos_core/testing/generated/[vault_module_calls, vault_module_types]
   from ../src/logos_core/transport/tls/p256 import toPkcs8
-  import ./support/requirelog
+  import ./support/[requirelog, roomytransport]
 
   static:
     doAssert DirectStaticOnly and InProcessRemote,
@@ -443,6 +443,9 @@ when defined(posix):
       ),
       orchestration: OrchId,
       modules: mods,
+      # [IMPL] Its in-process legs run a Hello (`roomytransport`).
+      transport:
+        Opt.some(LcnAppTransport(hello_timeout_ms: Opt.some(uint32(RoomyHelloMs)))),
       remote: Opt.some(rem),
     )
 

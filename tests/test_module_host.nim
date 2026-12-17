@@ -42,7 +42,7 @@ when defined(posix) or defined(windows):
   import
     ../src/logos_core/testing/[childbuild, modulehostbuild, shortdir],
     ./support/hostowner
-  import ./support/trnowner
+  import ./support/[roomytransport, trnowner]
 
   let
     work =
@@ -351,7 +351,7 @@ when defined(posix) or defined(windows):
         live: false,
         max_payload_depth: 1024,
         endpoint: Opt.some(path),
-        transport: Opt.some(transportWords(defaultTransportConfig())),
+        transport: Opt.some(transportWords(roomyTransport())),
         runtime_id: Opt.some("7f3a2c1e-5b4d-4e6f-8a9b-0c1d2e3f4a5b"),
         system: (if system.isSome: Opt.some(true) else: Opt.none(bool)),
         system_endpoint: system,

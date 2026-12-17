@@ -32,7 +32,7 @@ when defined(linux) or defined(macosx):
   import std/[algorithm, os, osproc, posix, streams, strutils, tables, times]
   import results
   import unittest2
-  import ./support/requirelog
+  import ./support/[requirelog, roomytransport]
   import logos_sdk_common/base/hex
   import logos_sdk_common/cbor
   import logos_sdk_common/crypto/blake3
@@ -474,6 +474,10 @@ when defined(linux) or defined(macosx):
         ),
       ),
       orchestration: "orch",
+      # [IMPL] The test's own deployments: a route to the hosted counter and the
+      # remote legs run a Hello (`roomytransport`).
+      transport:
+        Opt.some(LcnAppTransport(hello_timeout_ms: Opt.some(uint32(RoomyHelloMs)))),
       builtin_orchestrator: Opt.some(true),
       modules: @[
         orchModule(orchSet),
@@ -602,6 +606,8 @@ when defined(linux) or defined(macosx):
         ),
       ),
       orchestration: "orch",
+      transport:
+        Opt.some(LcnAppTransport(hello_timeout_ms: Opt.some(uint32(RoomyHelloMs)))),
       builtin_orchestrator: Opt.some(true),
       modules: @[
         orchModule(srvOrch),
@@ -684,6 +690,8 @@ when defined(linux) or defined(macosx):
         ),
       ),
       orchestration: "orch",
+      transport:
+        Opt.some(LcnAppTransport(hello_timeout_ms: Opt.some(uint32(RoomyHelloMs)))),
       builtin_orchestrator: Opt.some(true),
       modules: @[
         orchModule(cliOrch),

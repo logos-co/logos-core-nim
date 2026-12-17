@@ -28,7 +28,7 @@ when defined(posix) or defined(windows):
     ../../src/logos_core/runtime/
       [authscopes, authz, bindings, engine, plumbing, remoterc, remotesrc, remotesup]
   from ../../src/logos_core/runtime/remoterecords import addressKey
-  from ../../src/logos_core/transport/io/api import defaultTransportConfig
+  import ./roomytransport
   from ../../src/logos_core/runtime/hostsup import nil
   import
     ../../src/logos_core/testing/
@@ -547,6 +547,7 @@ when defined(posix) or defined(windows):
     dstCfg.runtimeInstanceId = dstParty.id
     dstCfg.stateRoot = Opt.some(dstDir / "state")
     dstCfg.endpointDir = shortBase / "dst"
+    dstCfg.transport = Opt.some(roomyTransport())
     dstCfg.stopDeadline = initDuration(seconds = 10 * Slow)
     dstCfg.statics = @[meterStatic, vaultStatic, clientStatic, caStaticRegistration()]
     dstCfg.authority = Opt.some(
@@ -657,7 +658,7 @@ when defined(posix) or defined(windows):
     srcCfg.runtimeInstanceId = srcParty.id
     srcCfg.stateRoot = Opt.some(srcDir / "state")
     srcCfg.endpointDir = shortBase / "src"
-    srcCfg.transport = Opt.some(defaultTransportConfig())
+    srcCfg.transport = Opt.some(roomyTransport())
     srcCfg.remote = Opt.some(
       RemoteSetup(
         driver: srcSup.driver,

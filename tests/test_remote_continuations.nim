@@ -25,7 +25,7 @@ when defined(posix) or defined(windows):
     ../src/logos_core/runtime/
       [authscopes, authz, bindings, engine, plumbing, remoterc, remotesrc, remotesup]
   from ../src/logos_core/runtime/remoterecords import addressKey
-  from ../src/logos_core/transport/io/api import defaultTransportConfig
+  import ./support/roomytransport
   import
     ../src/logos_core/testing/
       [modulehostbuild, remotebuild, sanitizerenv, shortdir, slowdown, tls_fixtures]
@@ -254,7 +254,9 @@ when defined(posix) or defined(windows):
     doAssert waitUntil(
       proc(): bool =
         fileExists(r),
-      30_000 * Slow,
+      # [IMPL] Longer than the Hello deadline (`roomytransport`): a late Hello
+      # then answers with the Runtime's reason, not a probe timeout.
+      RoomyHelloMs + 10_000 * Slow,
     ), "probe timed out on: " & cmd
     result = readFile(r).strip()
     noteProbe(cmd, result, t0)
@@ -597,6 +599,7 @@ when defined(posix) or defined(windows):
     cfgC.runtimeInstanceId = partyC.id
     cfgC.stateRoot = Opt.some(dirC / "state")
     cfgC.endpointDir = s / "rtc"
+    cfgC.transport = Opt.some(roomyTransport())
     cfgC.stopDeadline = initDuration(seconds = 10 * Slow)
     cfgC.statics = @[meterStatic, clStatic, caStaticRegistration()]
     cfgC.authority = Opt.some(
@@ -690,6 +693,7 @@ when defined(posix) or defined(windows):
     cfgB.runtimeInstanceId = partyB.id
     cfgB.stateRoot = Opt.some(dirB / "state")
     cfgB.endpointDir = s / "rtb"
+    cfgB.transport = Opt.some(roomyTransport())
     cfgB.stopDeadline = initDuration(seconds = 10 * Slow)
     cfgB.statics = @[clStatic, caStaticRegistration()]
     cfgB.authority = Opt.some(
@@ -770,7 +774,7 @@ when defined(posix) or defined(windows):
     cfgA.runtimeInstanceId = partyA.id
     cfgA.stateRoot = Opt.some(dirA / "state")
     cfgA.endpointDir = s / "rta"
-    cfgA.transport = Opt.some(defaultTransportConfig())
+    cfgA.transport = Opt.some(roomyTransport())
     cfgA.stopDeadline = initDuration(seconds = 10 * Slow)
     cfgA.statics = @[clStatic]
     if withModuleHost:

@@ -1172,10 +1172,11 @@ when defined(posix) or defined(windows):
           writeFile(tmpPath, cmd)
           moveFile(tmpPath, cmdPath)
           let outPath = probeState / ("out-" & $cmdSeq)
-          check waitUntil(
-            proc(): bool =
-              fileExists(outPath)
-          )
+          # [IMPL] Longer than the Hello deadline (`roomytransport`): a late Hello
+          # then answers with the Runtime's reason, not a missing file.
+          let answered = proc(): bool =
+            fileExists(outPath)
+          check waitUntil(answered, seconds = RoomyHelloMs div 1000 + 10 * Slow)
           readFile(outPath).strip
 
         # Establish route from sandboxed consumer to sandboxed meter provider
