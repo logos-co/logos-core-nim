@@ -44,7 +44,8 @@ when not DirectStaticOnly and defined(posix):
   # [G1200] the remote timeouts' cases: a Runtime with `remote_program`
   from logos_sdk_common/iface/accept import AcceptOptions, acceptContractSet
   from ../src/logos_core/testing/remotebuild import remoteProgram
-  from ../src/logos_core/testing/tls_fixtures import Party, newParty, enrolled, IdA, IdB
+  from ../src/logos_core/testing/tls_fixtures import
+    Party, newParty, free, enrolled, IdA, IdB
   from ../src/logos_core/remote/carrier import snapshotMessage
   from ../src/logos_core/remote/carrier_types import LcnRchMessage, encode
   from ../src/logos_core/runtime/remotesup import RemoteHooks
@@ -1843,14 +1844,23 @@ when not DirectStaticOnly and defined(posix):
   # [G1200] A Runtime made from an `lcn.app_config` with `remote_program`, as
   # logosd makes one: its own TLS identity signs through the remote hooks, and
   # its trust snapshot enrolls one peer, which a case listens for or not.
-  let
-    remoteSelf = newParty(IdA)
-    remotePeer = newParty(IdB)
+  type RemoteParties = object
+    self: Party ## the Runtime's identity
+    peer: Party ## the one enrolled peer
+
+  proc newRemoteParties(): RemoteParties =
+    ## A case's own, freed by it once its Runtime is finished: their keys are
+    ## BoringSSL's, which LeakSanitizer reports when nothing frees them.
+    RemoteParties(self: newParty(IdA), peer: newParty(IdB))
+
+  proc free(p: RemoteParties) =
+    p.self.free()
+    p.peer.free()
 
   proc remoteSign(
       data: pointer, process: uint64, role: TlsRole, alg: uint16, input: seq[byte]
   ): SignResult {.nimcall, gcsafe, raises: [].} =
-    ## Signs as `remoteSelf`, as logosd's key holder would.
+    ## Signs with the key `data` is, as logosd's key holder would.
     if checkSignInput(role, alg, input).isErr:
       return refused()
     let key {.cursor.} = cast[P256Key](data)
@@ -1861,6 +1871,7 @@ when not DirectStaticOnly and defined(posix):
       signed(sig.get)
 
   proc remoteDeployment(
+      parties: RemoteParties,
       program: string,
       handshakeMs = Opt.none(uint32),
       openMs = Opt.none(uint32),
@@ -1868,31 +1879,45 @@ when not DirectStaticOnly and defined(posix):
   ): LcnAppConfig =
     ## `deployment()` with `remote_program` and the given `remote` timeouts.
     result = deployment()
+    # [G58 amended 2026-11-21] With `remote`, the start makes the endpoint
+    # directory and checks that it leaves `sun_path` room for an endpoint.
+    # Under `work`, in a Darwin build sandbox (`/nix/var/nix/builds/nix-<n>/…`,
+    # macOS's 104 bytes), it does not: the work directory is a short one, its
+    # own per case, so a failed case's kept base outlives the next case.
+    let short = makeShortBase(
+      "lcrem" & $handles,
+      deepest = "/w/endpoints/12345678/logos_meter_module.sock",
+      perCase = true,
+    )
+    result.runtime.work_dir = short / "w"
+    result.runtime.state_root = Opt.some(short / "w" / "state")
     # a configured identity needs a store, apart from the work directory
     result.runtime.store_dir = Opt.some(work / ("h" & $handles & "-store"))
-    result.runtime.runtime_instance_id = Opt.some(remoteSelf.id)
+    result.runtime.runtime_instance_id = Opt.some(parties.self.id)
     result.runtime.remote_program = Opt.some(program)
     result.remote = Opt.some(
       LcnAppRemote(
-        snapshot: Opt.some(snapshotMessage(enrolled([remotePeer])).encode.get),
+        snapshot: Opt.some(snapshotMessage(enrolled([parties.peer])).encode.get),
         handshake_timeout_ms: handshakeMs,
         open_timeout_ms: openMs,
         process_start_timeout_ms: startMs,
       )
     )
 
-  proc remoteStarted(c: LcnAppConfig): ptr LogosRuntimeHandle =
+  proc remoteStarted(parties: RemoteParties, c: LcnAppConfig): ptr LogosRuntimeHandle =
     ## `c` registered, given the remote hooks, and started.
     result = registered(c)
     check runtimeSetRemoteHooks(
       result,
       RemoteHooks(
-        certificate: remoteSelf.cert,
+        certificate: parties.self.cert,
         sign: remoteSign,
-        signData: cast[pointer](remoteSelf.key),
+        signData: cast[pointer](parties.self.key),
       ),
     ).ec == ecOk
-    check runtimeStart(result).ec == ecOk
+    let r = runtimeStart(result)
+    checkpoint "runtimeStart: " & r.text # a refusal says why
+    check r.ec == ecOk
 
   proc silentPort(): tuple[fd: SocketHandle, port: uint16] =
     ## A loopback TCP listener nobody accepts on: each connection's TCP
@@ -1909,8 +1934,10 @@ when not DirectStaticOnly and defined(posix):
     doAssert posix.getsockname(fd, cast[ptr SockAddr](addr sa), addr ln) == 0
     (fd, posix.ntohs(sa.sin_port))
 
-  proc connectPeer(port: uint16): tuple[code: ErrorCode, msg: string, ms: int64] =
-    ## `connect_remote` from the orchestrator to `remotePeer` at `port`, timed.
+  proc connectPeer(
+      parties: RemoteParties, port: uint16
+  ): tuple[code: ErrorCode, msg: string, ms: int64] =
+    ## `connect_remote` from the orchestrator to `parties.peer` at `port`, timed.
     let rc = cast[ptr LogosRuntimeControlBinding](orchRc.load)
     doAssert rc != nil and rc.vtable != nil and rc.vtable.connectRemote != nil
     let docs = rcDocuments()
@@ -1919,7 +1946,7 @@ when not DirectStaticOnly and defined(posix):
     )
     let ep = encode(
       LogosNSRuntimeControlRuntimeEndpoint(
-        runtime_instance_id: Opt.some(remotePeer.id),
+        runtime_instance_id: Opt.some(parties.peer.id),
         address: LogosNSRuntimeControlRuntimeAddress(
           kind:
             LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
@@ -2886,6 +2913,10 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
     hookNames.store(0)
     hookData.store(nil)
 
+  teardown:
+    # A case's short work directories (G1200's): kept if it failed (`shortdir`).
+    endCaseBases(testStatusIMPL == TestStatus.FAILED)
+
   test "[IMPL-DECISION G304] a null handle or hook is INVALID_PARAMS; set before start OK; after a start attempt NOT_READY":
     check runtimeSetTerminationHook(nil, onTermination, nil).ec == ecInvalidParams
     let rt = registered(deployment())
@@ -2980,12 +3011,15 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
       let silent = silentPort()
       defer:
         discard posix.close(silent.fd)
-      let rt = remoteStarted(
-        remoteDeployment(remoteProgram(), handshakeMs = Opt.some(1_000'u32))
+      let parties = newRemoteParties()
+      defer:
+        parties.free() # after `rt.finish()`, below
+      let rt = parties.remoteStarted(
+        parties.remoteDeployment(remoteProgram(), handshakeMs = Opt.some(1_000'u32))
       )
       defer:
         rt.finish()
-      let r = connectPeer(silent.port)
+      let r = parties.connectPeer(silent.port)
       checkpoint("connect_remote: " & $r.code & " " & r.msg & " after " & $r.ms & " ms")
       echo "  connect_remote to a silent peer answered after ", r.ms, " ms"
       check r.code == ecTransport
@@ -3001,11 +3035,15 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
       let silent = silentPort()
       defer:
         discard posix.close(silent.fd)
-      let rt =
-        remoteStarted(remoteDeployment(remoteProgram(), openMs = Opt.some(1_000'u32)))
+      let parties = newRemoteParties()
+      defer:
+        parties.free() # after `rt.finish()`, below
+      let rt = parties.remoteStarted(
+        parties.remoteDeployment(remoteProgram(), openMs = Opt.some(1_000'u32))
+      )
       defer:
         rt.finish()
-      let r = connectPeer(silent.port)
+      let r = parties.connectPeer(silent.port)
       checkpoint("connect_remote: " & $r.code & " " & r.msg & " after " & $r.ms & " ms")
       echo "  connect_remote's open answered after ", r.ms, " ms"
       check r.code == ecTransport
@@ -3030,11 +3068,15 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
       let neverReady = work / "g1200-never-ready"
       writeFile(neverReady, "#!/bin/sh\nexec " & sleepExe & " 60\n")
       setFilePermissions(neverReady, {fpUserRead, fpUserWrite, fpUserExec})
-      let rt =
-        remoteStarted(remoteDeployment(neverReady, startMs = Opt.some(1_000'u32)))
+      let parties = newRemoteParties()
+      defer:
+        parties.free() # after `rt.finish()`, below
+      let rt = parties.remoteStarted(
+        parties.remoteDeployment(neverReady, startMs = Opt.some(1_000'u32))
+      )
       defer:
         rt.finish()
-      let r = connectPeer(silent.port)
+      let r = parties.connectPeer(silent.port)
       checkpoint("connect_remote: " & $r.code & " " & r.msg & " after " & $r.ms & " ms")
       echo "  connect_remote answered after ", r.ms, " ms"
       check r.code == ecTransport
