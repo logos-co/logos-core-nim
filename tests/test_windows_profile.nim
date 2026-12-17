@@ -979,7 +979,13 @@ when defined(windows):
       # backpressure); releasing credits resumes FD_READ cleanly and delivers all Events!
       var cfg = fastConfig()
       cfg.callerUndeliveredBytes = int(cfg.frameLimit)
-      cfg.writeStallTimeout = 5000 * Ms * Slow
+      # Longer than `waitKind`'s 15 s on purpose: at this deadline the callee tries
+      # a write before it closes, so a shorter one would restart the output after a
+      # lost FD_WRITE and hide it. It must also outlast the hold, in which the callee
+      # writes nothing until this thread has taken the held Events. Under refc, Nim's
+      # Channel copies a payload one byte at a time (512 KiB: about 0.25 s each way in
+      # a Windows debug build), so the hold can last tens of seconds.
+      cfg.writeStallTimeout = 120_000 * Ms * Slow
       let srv = newOwner(cfg)
       let cli = newOwner(cfg)
       defer:

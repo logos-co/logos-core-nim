@@ -1759,6 +1759,16 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   changes one of them, or `loopprobe` shows a change: then our own wait threads over
   `WaitForMultipleObjects`, waking the loop through `ThreadSignalPtr`; (a) is the last resort; (d) rests
   on an undocumented IOCTL and is not used.
+- **The readiness test's write-stall deadline (2026-12-17; test-only):** 120 s × Slow in every build, in the
+  G329 test of `tests/test_windows_profile.nim` (it was 5 s).
+  - **Why longer than the hold:** under refc the test failed every run (got 34 of 40 events): the client holds
+    its 16 MiB of Events until the test thread takes them, and refc's `Channel` copies each 512 KiB payload one
+    element at a time (`docs/CONFORMANCE.md` l.1082-1087, l.1735-1736; about 0.3 s a copy in a Windows debug
+    build). The callee wrote nothing for 5 s and closed as not writable; no readiness event was lost.
+  - **Why longer than `waitKind`'s 15 s:** the callee tries a write before it closes, and at 5 s that trial
+    write restarted the output after a lost FD_WRITE and hid it (shown on a Windows VM with FD_WRITE dropped:
+    passes at 5 s, fails at 120 s).
+  - **Not guarded by CI:** Windows CI runs orc only (`ci.yml` l.341), so no CI run covers the refc case.
 - **Status:** built and claimed in step 5-9 (`src/logos_core/transport/io/watch.nim`, I177).
 
 ### G330 — Peer attribution and the expected process on Windows
