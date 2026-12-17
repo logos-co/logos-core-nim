@@ -50,6 +50,7 @@ when defined(posix):
   import logos_sdk_common/codegen/common_types
   import logos_sdk_common/testing/[kitruntime, standin], logos_sdk/testing/kitbuild
   import logos_sdk/testing/fixtures/meter_impl
+  import ../src/logos_core/testing/slowdown
   import
     logos_sdk/testing/generated/
       [meter_module_calls, meter_module_types, watch_module_types]
@@ -59,7 +60,13 @@ when defined(posix):
     watchVar = "LCN_SR_WATCH"
     stateVar = "LCN_SR_STATE"
     Quiet = 200 ## ms: how long a settled count must stay as it is
-    Bound = 20_000 ## ms: a wait for what the table says comes
+    Bound = 20_000 * Slow ## ms: a wait for what the table says comes
+    Timeout = 2_000 * Slow
+      ## ms: the timeout case's call. It must reach the meter before its
+      ## deadline, and a thread's first call through a route builds the
+      ## route's contract: on CI's MSan runner (run 50066781820) the
+      ## stand-in's call took more than 300 ms to get there, and timed out
+      ## before the meter saw it.
 
   # One table, two drivers -------------------------------------------------------------
 
@@ -146,8 +153,10 @@ when defined(posix):
 
   proc caseTimeout(d: Driver): seq[string] =
     # [row 3] TIMEOUT without waiting for the provider, the invocation
-    # cancelled; the late answer, once the case lets channel 23 go, dropped
-    let a = d.p(3, channel = 23, value = 300)
+    # cancelled; the late answer, once the case lets channel 23 go, dropped.
+    # `held` first, so a call that missed its deadline says so.
+    let a = d.p(3, channel = 23, value = uint64(Timeout))
+    result.add "held " & $d.holds()
     result.add "timeout " & $d.settled(a.value).code
     result.add "cancel seen " &
       $seen(
@@ -277,7 +286,8 @@ when defined(posix):
       # Each case's results: the Runtime gives one of them; the stand-in, under
       # the i-th of `ordersOf`, the i-th.
       "read": @[@["read 0 40", "prepare 0", "prepared 0 50", "done 0:1"]],
-      "timeout": @[@["timeout 6", "cancel seen true", "after 6", "done 6:1"]],
+      "timeout":
+        @[@["held true", "timeout 6", "cancel seen true", "after 6", "done 6:1"]],
       "release": @[@["held true", "release 0", "released 9", "done 9:1"]],
       "cancel first": @[@["early 9", "dispatched 0", "done 9:1"]],
       "publication": @[
@@ -327,7 +337,7 @@ when defined(posix):
   proc onStage(
       name: string, order: Order, body: proc(d: Driver): seq[string]
   ): seq[string] =
-    let s = newStage(order)
+    let s = newStage(order, caseMs = 60_000 * Slow) # past the waits (`Bound`)
     let mdir = getEnv(stateVar) / (name & "-" & $order & "-m")
     let wdir = getEnv(stateVar) / (name & "-" & $order & "-w")
     for dir in [mdir, wdir]:
@@ -484,7 +494,7 @@ when defined(posix):
         var orders: set[Order]
         for o in ordersOf(name):
           orders.incl o
-        for (o, c) in runOrders("parity " & name, orders, env):
+        for (o, c) in runOrders("parity " & name, orders, env, 180_000 * Slow):
           checkpoint("the stand-in under " & $o & ": " & c.describe)
           check c.passed
         let saw = onRuntime(run)
