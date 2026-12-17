@@ -1868,6 +1868,8 @@ when not DirectStaticOnly and defined(posix):
   ): LcnAppConfig =
     ## `deployment()` with `remote_program` and the given `remote` timeouts.
     result = deployment()
+    # a configured identity needs a store, apart from the work directory
+    result.runtime.store_dir = Opt.some(work / ("h" & $handles & "-store"))
     result.runtime.runtime_instance_id = Opt.some(remoteSelf.id)
     result.runtime.remote_program = Opt.some(program)
     result.remote = Opt.some(
