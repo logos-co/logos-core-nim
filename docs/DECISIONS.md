@@ -878,9 +878,18 @@ App B.1 adds a normative chain vector (G1). G17 and D7 cite the old statement; t
 - **Measured** (the Mac, release build; before, then after): accepting the 18-arm contract 56.95 s, then 0.022 s;
   `checkParams` on a 900 KB request 11.55 s, then 0.167 s, and on a 9 KB one 23.45 s, then 0.0011 s; committing
   them 1.176 s, then 0.304 s, and 0.0513 s, then 0.0019 s. Choices at the §5.3 limits are accepted, prepared,
-  validated and refused by `describe` within 60 s each, and the rare shape and a rare shape whose every step is
-  costly are refused within it (`test_choice_limits`, which also holds the tests of items 1, 2, 6, 7, 8, 9 and 10,
-  A3.2's many small spines, A3.3's prepared chain and the second addendum's B2, B3 and B4 shapes).
+  validated and refused by `describe` within a time bound each, and the rare shape and a rare shape whose every
+  step is costly are refused within one (`test_choice_limits`, which also holds the tests of items 1, 2, 6, 7, 8, 9
+  and 10, A3.2's many small spines, A3.3's prepared chain and the second addendum's B2, B3 and B4 shapes). Its
+  bounds count the thread's processor time in units of accepting a 104 KB contract with no choice in the same run
+  (0.04 s on the Mac in release, 0.26 to 0.44 s in debug under refc, up to 0.96 s under tsan), at three times or
+  more the most each test took over twenty runs, in debug and release, under orc and refc, under the sanitizers
+  and on loaded machines: bounds in seconds failed on CI's loaded runners, on Windows and under the sanitizers.
+  Where the old code's time is known for a test's shape, its bound is 4 or more times below it (the C mapping's
+  two, measured in debug against the old code: 560 to 1,810 units against bounds of 120). Item 3's guard is the
+  work budget, not its time bound: without the lookup of required fields the document would cost about
+  3.4 x 10^8 units of work against 2^27 and be refused (checked by removing the lookup); a walk that charges
+  nothing, as the old one did (4.6 times its time now), the bound does not tell apart.
 - **Found by:** audit-report 430 (A430-CM-01, A430-CM-02).
 - **Status:** decided and built 2026-12-16 (Round A): logos-sdk-common's `commitment/selection.nim`, `choice.nim`,
   `normalize.nim`, `iface/payload.nim`, `iface/cmap.nim` and `codegen/describe.nim`, with `test_choice_plan` (the
