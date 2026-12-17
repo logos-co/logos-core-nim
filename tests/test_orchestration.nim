@@ -656,10 +656,16 @@ suite "orch: the reference orchestration module (RUNTIME §10.1) [IMPL-DECISION 
 
   test "[RUN-0686] [RUN-1063] [RUN-1065] an episode continues charged across an orchestration restart; a failure while it was down is resumed once, uncharged":
     flaky[0].failInits.store(3)
+    # `stable` keeps flaky 0's episode after it is ready, until the case reads it:
+    # at the default 100 ms the module closed it first on a loaded CI runner (run
+    # 50173854629). 60 s is longer than `Patience`, the longest any wait here
+    # lasts. The case is not about the closure (rule 4c).
     let e = boot(
       value(
         defaults = starts(0, 1),
-        restart = Opt.some(restart(initial = 50, maxMs = 3000, mult = 16, attempts = 9)),
+        restart = Opt.some(
+          restart(initial = 50, maxMs = 3000, mult = 16, attempts = 9, stable = 60_000)
+        ),
       ),
       slots = @[0, 1],
     )
@@ -684,6 +690,9 @@ suite "orch: the reference orchestration module (RUNTIME §10.1) [IMPL-DECISION 
     sleep(int(ms(150)))
     check recovers(flakyInstance(1)) == before # nothing while it is down (l.3668)
     check e.cleaned(Orch)
+    # The third recovery is the restarted module's, so the episode it charges is
+    # the one the restart carried.
+    check recovers(flakyInstance(0)) == 2
     let r = e.view(Orch).tryGet.execution.revision
     check e.recover(Orch, r).tryGet.state == msReady
     check waitUntil(e.isReady(flakyInstance(1)))
@@ -691,6 +700,7 @@ suite "orch: the reference orchestration module (RUNTIME §10.1) [IMPL-DECISION 
     check entryOf(flakyInstance(1)).isNone # a resumption is never charged
     check waitUntil(e.isReady(flakyInstance(0)))
     check entryOf(flakyInstance(0)).get.attempts == 3 # the episode went on at 2
+    check recovers(flakyInstance(0)) == 3
     e.finish()
 
   test "[RUN-1065] [RUN-0684] another consumer's instance is recovered, and keeps its origin":
