@@ -200,6 +200,22 @@ socket exists in a view host to send to a path-named socket outside.
   person installed for themselves (`~/.local/share/fonts`, `~/.fonts`) do not show in a view; the
   system's fonts do.
 
+## A host program's sandbox entry (G1117–G1120)
+
+A host program of its own (docs/HOST-PROGRAM.md §9) confines itself with the kit's entry,
+`lcn_member_sandbox`, and the policy is the instance's, as for `logos-module-host`: the `sandbox`
+message the Runtime compiles from its settings, the backends' rules above. The program adds only what
+it brings itself, never a widening of network, process creation or limits:
+
+- **Its read-only paths** (at most 64): its own install files, each absolute, canonical, present and
+  not `/`. Read only, never execute, whatever `process_spawn` says; a library still loads from them.
+- **Its kept descriptors** (at most 64): connected `AF_UNIX` stream or sequenced-packet sockets that
+  are not listening, above 2 and none of the member's own.
+
+The entry refuses, changing nothing, unless the process has one thread and made one member; every
+other descriptor is closed; a refusal ends the host. The view host's entry above stays until the
+refactor's step C2 maps it onto this one (G1120).
+
 ## `logos-core-nim.host-ambient`
 
 | | |

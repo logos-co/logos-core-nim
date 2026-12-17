@@ -1289,6 +1289,13 @@ TF-54 to TF-62 (DECISIONS, "Open items"). TL-01, TL-02, TF-04, TF-12, TF-14 and 
     RUN-0033 and RUN-1154 have tests as well (`tests/test_remote_facades.nim`, `tests/test_runtime_authority.nim`,
     `tests/test_remote_routes.nim`). No unit changes status by it.
 
+- 2026-12-17, Basecamp refactor step C1 `core-host-kit` (I220, I221; G1110-G1128): under LOADER §5, the
+  hosted strategy's Module Host is any program on the host kit (`liblcn_member`, docs/HOST-PROGRAM.md), chosen per
+  module from `runtime.host_programs` (LOADER l.107-108: each is protected deployment input, as `module_host` is).
+  What the Loader and the Runtime do for a hosted realization does not change, so no unit changes status and
+  no spec item is opened: `hello`'s protocol identifier, the digest in `init` and the sandbox entry's extras are
+  the private carrier's and the program's (G266), not a spec's.
+
 ## Tiers at f4f83471 (the original plan)
 
 | Tier | Area | Verdict |

@@ -217,26 +217,39 @@ A host program passes `lcn_member_hooks_t` to `lcn_member_new`. Each hook may be
 [G1121, G1122, G1123]
 
 - **`runtime.module_host`** stays the default program for every `hosted_dynamic` instance (docs/HOST-CONFIG.md).
-- **`runtime.host_programs`** names further programs: each a `name` (1 to 64 bytes), an absolute `path` checked as
-  `module_host` is, an optional `env` list, and, on macOS only, `disclaim_responsibility`.
+- **`runtime.host_programs`** names further programs: each a `name` (1 to 64 bytes, each once), an absolute `path`
+  checked as `module_host` is, an optional `env` list that replaces `module_host_env` for it (absent: it gets
+  `module_host_env`'s names), and, on macOS only, `disclaim_responsibility`. They need `module_host`.
 - **`host_program_assignments`** chooses one per module: an entry names a `module` and optionally an `instance`,
-  and the `program` by name. The entry naming the instance wins, else the module's entry, else `module_host`. A
-  name no program defines is refused when the configuration is read.
+  and the `program` by name; each module, and each instance, once. The entry naming the instance (under that
+  module) wins, else the module's entry, else `module_host`; created instances and package-backed ones resolve
+  the same way, by their module. A name no program defines, and the Module Loader, are refused when the
+  configuration is read. The engine picks the program where the realization goes to the Loader, and the
+  supervisor spawns that path with that program's environment.
 - **An installer picks a name, never a path.** The names and their paths are protected deployment input; only the
   assignment of a defined name to a module may come from an installer's approval, through the daemon that writes
   the configuration. A module, a package or a caller never supplies a path.
-- **Changing an assignment at run time.** An in-process daemon calls `runtimeSetHostProgram(rt, module, program)`
-  (not exported from `liblogos_runtime`, like `runtimeReplaceProtectedInput`, G965): `program` names a program
-  `host_programs` defines, or none to remove the module's entry. It applies to hosts started afterwards; a
-  running host keeps its program. It does not write the configuration: the daemon writes the entry too, so it
-  survives a restart. Without it a newly installed module's assignment would wait for the node's restart. [G1126]
-- **Optionally, package-backed processes need an assignment.** With `runtime.require_host_assignment`, a
-  package-backed instance placed in `process` with no assignment is refused at its start (`realization-failed`,
-  naming the module), whoever granted its permissions; an explicit assignment to the plain host's path is then how
-  a deployment states that a module runs unsandboxed. [G1127: waits for the design session's confirmation]
-- **`disclaim_responsibility`** (macOS): the spawn calls `responsibility_spawnattrs_setdisclaim`. It is for a
-  program inside an app bundle, so the privacy prompts of the system name that bundle whatever started the
-  Runtime (spike experiment 1, G1101). A configuration that sets it on another platform is refused.
+- **Changing an assignment at run time.** An in-process daemon calls
+  `runtimeSetHostProgram(rt, module, program: Opt[string])` (not exported from `liblogos_runtime`, like
+  `runtimeReplaceProtectedInput`, G965): `program` names a program `host_programs` defines, or none to remove the
+  module's entry. Module-wide entries only: an instance's entry stays the configuration's. It applies to hosts
+  started afterwards (starts, restarts, created instances); a running host keeps its program. Anything refused
+  changes nothing. It does not write the configuration: the daemon writes the entry too, in the same operation,
+  so it survives a restart, where the configuration is the truth. Without it a newly installed module's
+  assignment would wait for the node's restart. [G1126]
+- **Optionally, package-backed processes need an assignment.** With `runtime.require_host_assignment: true`, a
+  package-backed instance placed in `process` with no assignment (instance or module) is refused at each start,
+  restarts included (`loader-realization-failed`, the message naming the module), whoever granted its
+  permissions. Configured entries that are not package-backed keep `module_host`. An explicit assignment to a
+  program whose path is the plain host is then how a deployment states that a module runs unsandboxed (Windows
+  needs it). [G1127]
+- **`disclaim_responsibility`** (macOS): the spawn looks up `responsibility_spawnattrs_setdisclaim` with
+  `dlsym` (a private call: nothing links against it) and calls it on the spawn's attributes, so the program is
+  responsible for itself. It is for a program inside an app bundle, so the privacy prompts of the system name that
+  bundle whatever started the Runtime (spike experiment 1, G1101). Without the call, or if it fails, the spawn
+  fails (`loader-realization-failed`): the operator asked for it. A configuration that sets it on another
+  platform is refused. Only a named program's spawn uses it; `module_host`, the remote programs and listeners do
+  not. [G1123]
 
 ## 8. The library: `liblcn_member`
 
@@ -377,5 +390,10 @@ process has one thread: before it starts a toolkit, a thread pool or anything el
   closed; no member is made after it; each refusal (a second thread, `/`, a relative path, a link, an absent path,
   a kept file, listening socket, datagram socket, 0 to 2 or the member's own, another member made first) is
   acknowledged with its reason and the run ends with 70.
-- **Host programs:** an assignment chooses the program, the instance's entry wins, `runtimeSetHostProgram` changes
-  the program of the next start, and an undefined name is refused.
+- **Host programs** (`test_hosted`, "host programs per module", with a stand-in program,
+  `tests/support/hostprogstand.nim`, that records its path, its variables and its responsibility, then becomes the
+  host): an assignment chooses the program and its variables replace `module_host_env`, the instance's entry wins,
+  `runtimeSetHostProgram` changes the program of the next start and not a running host's, none removes it, and an
+  undefined name is refused; on the Mac the disclaimed program is responsible for itself and a missing call fails
+  the start. `test_host` refuses each wrong configuration; `test_package_selection` refuses a package-backed
+  process with no assignment under `require_host_assignment`.
