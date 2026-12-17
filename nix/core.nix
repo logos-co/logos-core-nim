@@ -30,6 +30,8 @@ let
     let
       p = pkgs.extend common.overlays.default;
       requirement = common.lib.nimRequirementOf (tree.root + "/${tree.nimble}");
+      # Tied to the overlay's names: it pins 2.2.14 by overriding nixpkgs' own `nim-2_2`, which
+      # nixpkgs 26.11 removed. To follow when common's overlay exports a name of its own.
       nim =
         assert lib.assertMsg (common.lib.meets requirement p.nim-2_2.version)
           "${tree.nimble} requires Nim ${requirement}, but this nixpkgs with common's overlay gives ${p.nim-2_2.version}";
