@@ -11631,6 +11631,197 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
   bytes, and the unmarked `post` passes unflagged. There is no fixture marked on its response only; the check reads
   either mark the same way.
 
+**Basecamp refactor phase 1: K1 and P1 (G1170–G1179).** Steps I217 (K1 `consent-prompt`: the `consent_prompt`
+interface contract in the new Qt-free repository `logos-ui-contracts`) and I218 (P1 `presentation-profile`: the Qt
+host presentation profile in `logos-qt-host` `docs/PRESENTATION-PROFILE.md`, and Basecamp's selection in its
+`docs/presentation-profile.md`) of the Basecamp all-modules refactor (`tier5-plans/basecamp-refactor-plan.md` draft
+2.1; D32). Plan `tier5-plans/k1-p1-plan.md` draft 2; Fable's reviews `tier5-plans/fable-checks/k1-p1-plan-review.md`
+and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
+
+### G1170 — `consent_prompt` lives in a Qt-free contract repository of its own, its root computed by `lcn-common`
+- **Kind:** IMPL, on the owner's layering (2026-12-16) and Fable's review-2 §2 (backends are Qt-free and must not
+  depend on the Qt repository). The repository's name is the owner's Q-D.
+- **Decision:**
+  - A new repository, `logos-ui-contracts` (provisional), holds interface contracts through which modules reach a
+    deployment's user interface, with no user-interface code. Its flake's outputs depend on `logos-sdk-common` only.
+  - Each contract is `contracts/<stem>.cddl`; `nix run .#regen` writes `contracts/generated/<stem>.lcnbd` and
+    `<stem>_types.h` with `lcn-common describe`, `<stem>.root` (64 hex digits) copied out of the header's
+    `LOGOS_DOCUMENT_<ns>_ROOT_0..3`, and `<stem>.schema.cbor`, the `logos.schema_response` a route needs
+    (INTERFACE l.3902-3904): `{schema: <document>, interface_schemas: [], supporting_schemas: []}`, written by
+    `tools/schema_response.py` for a document that imports nothing (regen refuses one that does). No root or schema
+    response is typed by hand: no SDK renders the schema response for an interface-only description, and
+    `lcn-common` has no command for it, so this follows common's own `lcn_storage_fetch_root.nim` (G395, G402).
+  - Consumers read the files from the flake source, or `lib.contracts.<stem>.{cddl,description,header,root,schema}`.
+  - Checks: `generated-current` (regenerate and compare), `schema-response-known-answer` (the script's bytes for
+    common's `lcn.storage_fetch` equal common's own `LcnStorageFetchSchema`), `provider-accepts` (G1172). The SDK
+    checks are in `checks/flake.nix`, a flake of its own, so a module using the repository locks only common through
+    it (Fable). Common v0.1.12 (0f4605a) now, v0.1.13 once tagged; the SDKs at Nim v0.2.13, Rust v0.1.5, C++
+    v0.1.4.
+  - The contract's root does not depend on the pinned common schema (it imports nothing from it), so phase 3's
+    overlay leaves it unchanged.
+- **Status:** built; `logos-ui-contracts` master 839308f (local, not pushed).
+
+### G1171 — `consent_prompt` version 1: one method, `prompt_secret`, its response marked
+- **Kind:** IMPL, on the design note O3, O4 · **Specs:** INTERFACE l.155, l.204, l.211-222.
+- **Decision:**
+  - `_interface = "consent_prompt"`, bare: not a core (`lcn.`) contract, not Logos-defined; its identity is its root.
+  - `prompt_secret {purpose: "unlock"/"create"/"enter", message: tstr 1..512, ? min_bytes: uint16, ? max_bytes:
+    uint16}` → `{secret: bstr 1..1024}` / `{failure: {code: "declined"/"busy"/"invalid-request"/"not-local"/
+    "unavailable", ? detail: tstr 1..256}}`; `_sensitive = ["consent_prompt.prompt_secret_response"]`.
+  - `unlock` asks once, `create` twice (answers only on a match), `enter` once for a secret that is not a password.
+    `min_bytes`/`max_bytes` are 1..1024 by rule, min not above max, held by the dialog before it answers.
+  - The secret is the UTF-8 text as typed: no normalization, no terminator. A backend that derives a key normalizes.
+  - No title, label or app name in the request: the provider names the caller from the invocation context.
+  - The lists are closed (l.204): a later method comes as an extension; a changed list is a new contract.
+  - Root `eb0d586ad29d538834a27098bfd0fb2a45f784e5ed83e242597376daf4010c8c` at the time of writing; the file
+    `contracts/generated/consent_prompt.root` is authoritative.
+- **Status:** built; `logos-ui-contracts` master 839308f (local, not pushed).
+
+### G1172 — Rules for every provider and caller of `consent_prompt`
+- **Kind:** IMPL, on Fable's review of the plan §1 · **Specs:** BCP l.383, l.386; RUNTIME l.1808, l.2935, l.2939;
+  INTERFACE l.207, l.221, l.361, l.368-369, l.375, l.2114-2115, l.2140-2146.
+- **Decision (`docs/CONSENT-PROMPT.md` §2, §3):**
+  - The dialog's own words from `purpose`; the caller named from the authenticated invocation context; `message` as
+    plain text, apart and marked as the caller's (BCP l.386's rule). The dialog keeps every key typed into it (Qt:
+    accepts every `QEvent::ShortcutOverride`; G1178).
+  - `message` refused (`invalid-request`) with C0/C1 controls but LF, U+2028/U+2029, bidi embedding, override and
+    isolate controls, U+200E/U+200F/U+061C, or more than 8 lines.
+  - An input control whose buffer the provider can erase (l.361, l.368); Qt's `QLineEdit` cannot (undo history).
+  - A prompt shows at once only when the caller's app is in front; otherwise the provider signals and waits.
+  - One pending prompt per caller instance; the queue's bound documented per caller and in total (BCP l.383); `busy`
+    beyond. A provider may answer `declined` without showing anything for a while after refusals.
+  - Remote prompts are refused by Runtime (l.2939); `not-local` as a second line for a caller of another Runtime or a
+    system service.
+  - On `request_cancel` the prompt closes and the call is still completed once (`unavailable`) and released
+    (l.2085); when the provider begins to stop, every pending prompt is answered `unavailable`, before
+    `_MODULE_destroy` (l.2114-2115).
+  - The provider records caller, purpose, time and whether a dialog was shown: nothing of the response, whose
+    failure arm is marked too (l.375). Callers log nothing of the response (l.221, l.375), and put nothing secret in
+    `message`. `message` also refuses DEL (U+007F).
+- **Tests:** `provider-accepts` (a provider naming the computed root is accepted and keeps the mark; an old root, and
+  a provider method named `prompt_secret`, are refused). The dialog rules are B1's to build and test.
+- **Status:** documented in `logos-ui-contracts` master 839308f (local); B1 builds the provider.
+
+### G1173 — How a backend requires and calls `consent_prompt`, and what a deployment configures
+- **Kind:** IMPL, on the design note O3, O4 · **Specs:** RUNTIME l.712-713, l.1424, l.1427-1428; INTERFACE l.377.
+- **Decision:**
+  - The module declaration lists `requires: [{contract: <root>, cardinality: "single"}]` (advisory; the installer
+    reads it to tell the person and to write the grant).
+  - The bindings are generated from the repository's files by the backend's own SDK: Nim `lcn-gen calls` (typed
+    `invoke` naming the marked response); Rust `logos-sdk-gen render` (types only: v0.1.5 renders no client for an
+    interface contract, so the caller uses `Route::call_async_sensitive` or `call_typed(.., false, true)`); C++
+    `logos-cpp-gen render` and `client` (`ConsentPromptClient`, response marked; no `route_request()` for an
+    interface contract). The build supports marked payloads (Nim: orc or arc).
+  - Callers use the asynchronous calls, which take a deadline (minutes): Nim `prepareInvoke`/`invokeAsync`, Rust
+    `call_async_sensitive`, C++ `prompt_secret_async`/`prepare_prompt_secret`. The synchronous ones take none, and
+    Rust's is refused `NOT_READY` on a confined module's thread.
+  - The route is opened with the root and `consent_prompt.schema.cbor`'s bytes; it reaches the contract's one method
+    and `logos.schema` (RUNTIME l.868-870, l.2935); a failed route (no shell, remote, headless) is a normal outcome the
+    app explains.
+  - No operator command module (logosd's `lcn_call`) is granted the contract; automatic grants for run-time package
+    instances are checked for it.
+  - The deployment grants the route only to the one provider it trusts (Basecamp: the shell, by module name), and
+    makes only that provider visible (l.1424); audit policy does not retain the response's value commitment
+    (l.377); the contract is not exported for remote use.
+- **Tests:** `checks/flake.nix`: binding generation in Nim, Rust and C++ with the mark carried, and the C++ provider
+  side with the response marked.
+- **SDK follow-ups (not K1's):** a Rust typed client for interface contracts; `route_request()` in the C++ client for
+  an interface contract; each SDK rendering the schema response of an interface-only description.
+- **Status:** documented in `logos-ui-contracts` master 839308f (local); B1 (provider, grants) and B2 (apps) build on it.
+
+### G1174 — The presentation profile: where it lives, its name
+- **Kind:** IMPL, on BCP l.346, l.378 and RUNTIME l.3750-3756 · **Review:** Fable (plan), question 1.
+- **Decision:** the generic profile, "the Qt host presentation profile, version 1" (`qt-host.presentation.1`), is
+  `logos-qt-host/docs/PRESENTATION-PROFILE.md`: every rule in it is enforced by `logos-qt-host` code, and another
+  deployment of the Qt host can select it. Basecamp's selection and platform integration (BCP l.378, l.389) is
+  logos-basecamp `docs/presentation-profile.md`. Nothing in core or logosd. The profile claims no interoperability
+  (BCP l.346); its identifier has no `logos.` prefix.
+- **Status:** written; `logos-qt-host` master 7d255e0 (local) and logos-basecamp `p1/presentation-profile` 05e839c3
+  (local, not pushed).
+
+### G1175 — A view module under the profile: stub, `view.cbor`, `resource_folder`
+- **Kind:** IMPL, on the NP-03 answer, PM l.1182-1186, PM l.315-320, CONFIGURATION l.130 · **Review:** Fable (plan)
+  §4.
+- **Decision:**
+  - The native artifact is the view stub (format 1), checked by the Qt host before every load.
+  - Entry metadata: a `resource` artifact at `<module name>/view.cbor`, `{format: 1, entry, title, ? icon,
+    stub_format}`; `entry` and `icon` relative to that folder, no `..`, each a listed `resource` artifact; the icon a
+    PNG of at most 256 KiB and 1024 by 1024; `title` under `message`'s text rules, shown as the app's text;
+    `stub_format` a hint only.
+  - That folder is the view's resource folder. It reaches the view as `resource_folder` of its configuration
+    (schema `qt_view.config`), written by the deployment from the installed location; the package declares no
+    default for it (the view kit builds none, the installer refuses one, the deployment accepts none: CONFIGURATION
+    l.134, l.141), and no principal gets `update_configuration` on a view.
+  - A view keeps no persistent state, and initializes without a surface or an embedder (RUNTIME l.1052-1053).
+- **Status:** documented; Q5 (view kit) and the installer build it.
+
+### G1176 — The two hand-over forms and the rules for both
+- **Kind:** IMPL, on the design note §4 and G1102, G1109 · **Specs:** RUNTIME l.3755-3756; BCP l.524-526; INTERFACE
+  l.1956-1958, l.2041.
+- **Decision:**
+  - Form A (a host of its own; Linux): a Unix stream socket pair the Runtime sets up between the two named modules'
+    hosts carries bounded control messages and, from the embedder only, descriptors: the display (a Wayland client
+    socket, six globals, no clipboard or drag and drop), picked files and save pipes. `hello` first (10 s), then
+    `welcome` with the version and the display, or `refused` and the channel closed; then `active`, `density`, the
+    heartbeat, file requests, `withdraw`. The compositor shows the first toplevel only. When the embedder's host ends,
+    a view runs on without a surface and gets no new channel; the embedder, once back, restarts the views it shows.
+  - Form B (a shared host; macOS, Windows; needs the amendment): a process-local registry, one `QQuickWidget` per
+    view, `QApplication`; the registry takes a view's identity from the host program (the member's own `host_data`),
+    never from a name the view passes; the embedder role from the host's protected configuration (D2); `active` and
+    `density` through the registry.
+  - Both: nothing waits on Runtime Control or a route on the toolkit's thread [IMPL]; a completion callback never
+    waits for it; the surface is withdrawn before `_MODULE_destroy` returns: form B by G1109, form A by a withdraw
+    message whose answer the view waits for at most 500 ms, or not at all.
+- **Status:** documented; Q2, Q3, Q4 and B1 build it.
+
+### G1177 — Picked and saved files
+- **Kind:** IMPL, on RUNTIME l.3776-3786 and `qml-surface-design.md` §3.8 · **Review:** Fable (plan) §3.
+- **Decision:** both under RUNTIME l.3779's five points, in the profile's §8:
+  - picked: an open read-only description of one regular file the person chose in the embedder's dialog, with its
+    base name and size; read at an offset and the size only; until released, the view's end or the host's end; at most
+    8 open per view; the embedder cannot revoke a descriptor already held (stopping the view does); withdrawing a
+    grant closes nothing the view holds;
+  - asking: only the view in front, by the embedder's knowledge (`not-active`); the dialog names the app from its
+    authenticated identity; `title`, filter names and the suggested name under `message`'s text rules, one line;
+  - picked: also, today, `fchmod`/`fsetxattr`/`futimens` through the read-only descriptor in core's Linux sandbox
+    (a stated limit; refusing them is C2's display permission);
+  - saved: the view gets the write end of a pipe, never the file; the embedder creates a new, empty, owner-only,
+    single-link file beside the chosen one (`O_CREAT|O_EXCL`, mode 0600 in the `open`, the chosen part of its name
+    cut to 64 bytes), appends what it reads under a stated bound, commits on `done` with the byte count once it has
+    read exactly that, after an inode check and `fsync`, and removes the file on every other end, the embedder's
+    crash included (Fable's review of the work, question c);
+  - binding: form A by the Runtime-made channel (authenticated by construction), form B by the registry's identity
+    (holds against everything but code that corrupts memory);
+  - the embedder opens away from the toolkit's thread, checks a regular file after opening, and closes its own copy
+    once handed over. Bytes reach a backend through routes in bounded chunks, never a descriptor or path.
+- **Status:** documented; B1 (embedder side), Q2/Q3 (view side).
+
+### G1178 — What a view may show
+- **Kind:** IMPL, on the design note §4, O13, `fable-checks/covering-windows.md`, `native-menus-review.md` and
+  Fable's shortcut test (`k1-p1-plan-review.md` §2).
+- **Decision:** a view shows only its own surface. The show-time window guard; both `Qt::AA_DontUseNativeMenuWindows`
+  and `Qt::AA_DontUseNativeMenuBar`, the embedder's own bar native (a view's `MenuBar` is then drawn inside it and
+  works); menus, popups and dialogs inside the view
+  (`Popup.Item`); the build-time checker's refusals as an early message; the Qt host's process settings; the QML
+  sandbox and the resource checks before the engine; no file dialog of its own. An embedder's trusted dialogs, and
+  their input controls, accept every `QEvent::ShortcutOverride`.
+- **Status:** documented; Q1 (library), Q2, Q4, Q5, B1.
+
+### G1179 — Basecamp's presentation profile documentation
+- **Kind:** IMPL, on BCP l.378, l.385-387, l.389 and the amended BCP §5.4 (D32's scope).
+- **Decision:** Basecamp selects `qt-host.presentation.1`: form A on Linux, form B in host group `ui` on macOS and
+  Windows once the amendment is built (the Stage 2 form until then, and kept until the spec owner answers); mobile not
+  covered. It documents its trusted dialogs, activation, the departure from the amended §5.4's SHOULD NOT (the shell
+  shares `ui` with trusted views, and which code can control it), the limits by platform (O11), the clipboard, the Qt
+  crash, and where recovery after a shared failure is documented (D2). Activation [IMPL]: a `basecamp://` link is
+  application input under a shell-minted requester; the launcher (macOS cold start; every link on Linux and Windows)
+  starts what is missing and hands the link with `logosctl call` to the shell's own link contract, via `lcn_call`,
+  the text on standard input; `lcn_call` is granted that contract only, never `consent_prompt`, so the shell's grants
+  are explicit, not logosd's automatic ones; if the node or shell fails, the launcher says so. No package default
+  for `qt_view.config`. logosd's `docs/DEPLOYMENT.md` rows 15a, 15b, 18b and 19 keep describing the Stage 2 form
+  until logosd's D1 and D2 change them.
+- **Status:** written on logos-basecamp `p1/presentation-profile` 05e839c3 (local, not pushed).
+
 ## 11. Payload and dependency modules
 
 ### G417 — Remote audit and observation
@@ -20108,6 +20299,16 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1069 | system paths are core's; `read_only` is Basecamp's | IMPL | 7 |
 | G1070 | a module's `socketpair` makes `AF_UNIX` stream and sequenced-packet pairs only | IMPL | 7 |
 | G1071 | a hosted route subscribe whose route ended after its admission fails with the route's cause | IMPL | 6 |
+| G1170 | `consent_prompt` lives in a Qt-free contract repository of its own, its root computed by `lcn-common` | IMPL | 10 |
+| G1171 | `consent_prompt` version 1: one method, `prompt_secret`, its response marked | IMPL | 10 |
+| G1172 | rules for every provider and caller of `consent_prompt` | IMPL | 10 |
+| G1173 | how a backend requires and calls `consent_prompt`, and what a deployment configures | IMPL | 10 |
+| G1174 | the presentation profile: where it lives, its name | IMPL | 10 |
+| G1175 | a view module under the profile: stub, `view.cbor`, `resource_folder` | IMPL | 10 |
+| G1176 | the two hand-over forms and the rules for both | IMPL | 10 |
+| G1177 | picked and saved files | IMPL | 10 |
+| G1178 | what a view may show | IMPL | 10 |
+| G1179 | Basecamp's presentation profile documentation | IMPL | 10 |
 
 ---
 
