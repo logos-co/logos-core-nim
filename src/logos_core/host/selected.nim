@@ -10,6 +10,10 @@
 ## first use and drops it with its other tables (`releasePerThread`). An
 ## earlier contract the module extends (re-pin P8b; DECISIONS G394) is built on
 ## its first use from the kept call surface, then kept.
+##
+## [C1; G1110] The inputs are the current member's (`mpSelected`); a thread's
+## copies are keyed by member and root, so a thread that served two members
+## never mixes their selections.
 
 {.push raises: [], gcsafe.}
 
@@ -22,6 +26,7 @@ import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/[accept, outcome, payload, provider, surface]
 import ../runtime/[callcheck, servedroots]
 import ../transport/io/api
+import ./state
 
 export callcheck
 
@@ -52,14 +57,16 @@ type
     moduleLen: int
     opts: AcceptOptions ## what the binding was accepted with
 
-var inputs: ptr Inputs ## written once, before the endpoint serves
+template inputs(): ptr Inputs =
+  ## The current member's inputs, written once, before the endpoint serves.
+  part(Inputs, mpSelected)
 
 var
-  cache {.threadvar.}: Table[Digest, Selected]
+  cache {.threadvar.}: Table[(uint64, Digest), Selected]
   hooked {.threadvar.}: bool
 
 proc dropCache() {.nimcall, gcsafe, raises: [].} =
-  cache = default(Table[Digest, Selected])
+  cache = default(Table[(uint64, Digest), Selected])
   hooked = false
 
 proc copyShared(b: openArray[byte]): ptr UncheckedArray[byte] =
@@ -109,7 +116,7 @@ proc keepContracts*(
       answerLen: answer.len,
     )
     p.count = i + 1
-  inputs = p
+  currentMember().parts[mpSelected] = p
   ok()
 
 proc earlierSchema(root: Digest): Result[seq[byte], string] =
@@ -161,16 +168,17 @@ proc selectedFor*(root: Digest): Result[Selected, string] =
   if not hooked:
     hooked = true
     onThreadRelease(dropCache)
-  if root in cache:
+  let key = (currentMember().id, root)
+  if key in cache:
     try:
-      return ok(cache[root])
+      return ok(cache[key])
     except KeyError:
       discard
   let x = inputOf(root)
   if x == nil:
     return err("the module provides no contract with the selected root")
   let s = ?buildSelected(x.schema.toOpenArray(0, x.schemaLen - 1), root, inputs.depth)
-  cache[root] = s
+  cache[key] = s
   ok(s)
 
 proc keepProvider*(

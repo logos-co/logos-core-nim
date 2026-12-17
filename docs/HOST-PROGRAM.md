@@ -120,7 +120,7 @@ runs it with `lcn_member_run` on a thread of its choice. [G1110, G1111]
   completion workers of the Runtime Control binding, the consumer's workers, its transport loop and its timer,
   and, for a provider, the endpoint's loop and dispatch workers. Module code runs on these, and on threads the
   module makes itself.
-- **Every member's state is one object** (`host/member.nim`): its carrier and reply slots, its lifecycle, its
+- **Every member's state is one object** (`host/state.nim`): its carrier and reply slots, its lifecycle, its
   binding, its consumer, its endpoint and its selected contracts. Nothing per instance is a process global. A
   callback from the module finds its member through the pointer the ABI hands back (the Runtime Control
   binding's `state`, the publish callback's user data, a handle); a kit thread knows its member from the start.

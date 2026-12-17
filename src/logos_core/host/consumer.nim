@@ -51,6 +51,12 @@
 ##   another thread is waited for, the Runtime drops the pin and the
 ##   observer's registration (`rc_link_released`), and the connection closes
 ##   once no prepared call awaits its Response (IF l.1487).
+## - **Per member (C1; DECISIONS G1110).** All of this is the current member's
+##   (`ConsumerState`, `mpConsumer`), read through templates with the old
+##   globals' names. Each member has its own copy of the route-handle vtable,
+##   which names the member's handle: an entry finds its member from the
+##   handle's vtable, checked against every member's copy before it is read,
+##   so a released or foreign handle is still refused without reading it.
 
 {.push raises: [], gcsafe.}
 
@@ -135,9 +141,245 @@ type MaterialObj = object
   ticket: RouteTicket
   next: ptr MaterialObj
 
-var
-  matLock: Lock
-  materials: ptr MaterialObj
+# Links ------------------------------------------------------------------------------------
+
+type
+  Outcome = object ## One wait's answer, filled by another thread under `cl`.
+    done: bool
+    ok: bool
+    code: ErrorCode
+    message: cstring ## nil: none
+    detail: ptr UncheckedArray[uint8] ## nil: none
+    detailLen: int
+    recheck: bool ## the session refused the request locally as INVALID_PARAMS
+    value: ptr UncheckedArray[uint8]
+    valueLen: int
+
+  CallWait = object
+    tag: uint64
+    o: ptr Outcome
+    next: ptr CallWait
+
+  QEvent = object
+    name: cstring
+    data: ptr UncheckedArray[uint8]
+    len, credit: int
+    next: ptr QEvent
+
+  LSub = object
+    id: uint64
+    handler: LogosEventHandler
+    userData: pointer
+    outId: ptr LogosSubscriptionId
+    active, paused, gone: bool
+    ended: bool
+      ## [SPEC TRANSPORT l.752-756; DECISIONS G225] the provider ended it:
+      ## `unsubscribe` answers LOGOS_OK once
+    keep: bool ## gone, and its unsubscriber frees it, not its drain
+    subscribing, unsubscribing: ptr Outcome
+    head, tail: ptr QEvent
+    draining: bool
+    runner: int ## the thread running one of its handlers; 0: none
+    next: ptr LSub
+
+  LinkPhase = enum
+    lpConnecting
+    lpOpen
+    lpClosed
+
+  ObserverState = enum
+    obNone
+    obInstalled
+    obScheduled
+    obRunning
+    obDone
+    obSuppressed
+
+  AsyncPhase = enum
+    apPrepared
+    apSubmitted
+    apTerminal
+    apCompleting
+    apDone
+
+  HAsync = object
+    member: Member ## [G1110] its handle's member
+    link: ptr HLink
+    tag: uint64 ## on the link, once sent
+    sent: bool
+    methodName: cstring
+    params: ptr UncheckedArray[uint8]
+    paramsLen: int
+    hasTimeout: bool
+    timeoutMs: uint64
+    deadline: MonoTime
+    complete: LogosAsyncCompleteFn
+    userData: pointer
+    phase: AsyncPhase
+    cancelledEarly: bool
+    o: Outcome
+    completer: int
+    jobs: int ## queued or running jobs that hold it
+    released: bool ## the module released it; the last job frees it
+    next: ptr HAsync
+
+  HLink = object
+    num: uint64 ## the Runtime's number for the handle, and the loop's ConnId
+    route: cstring
+    root: Digest
+    schema: ptr UncheckedArray[uint8] ## the construction input, for rechecks
+    schemaLen: int
+    phase: LinkPhase
+    connected, connectFailed: bool
+    failCause: ConnectFailure
+    failCode: ErrorCode
+    closedKnown: bool ## the loop reported the connection's end
+    closed: ErrorCode
+    hasRouteCause: bool
+    routeCause: ErrorCode
+    hasFirst: bool ## the Runtime gave the handle's first terminal cause
+    first: ErrorCode
+    observer: LogosRouteEndHandler
+    observerData: pointer
+    obs: ObserverState
+    subEnd: SubscriptionEndSlot ## [SPEC INTERFACE §2.5 l.1476] (`subend`)
+    obsRunner: int
+    held: bool ## returned to the module and not released
+    closeSent: bool
+    calls: ptr CallWait
+    subs: ptr LSub
+    asyncs: ptr HAsync
+    nextTag, nextSub: uint64
+    refs: int ## the handle, each prepared call, each queued job
+    next: ptr HLink
+
+  JobKind = enum
+    jkQuit
+    jkDrain
+    jkObserver
+    jkComplete
+    jkSubmit
+    jkClosed
+    jkSubEnd ## [G225] one subscription-end report (`subId`, `reason`)
+
+  Job = object
+    kind: JobKind
+    link: ptr HLink
+    sub: ptr LSub
+    call: ptr HAsync
+    subId: uint64
+    reason: ErrorCode
+
+  Workers = object
+    ch: Channel[Job]
+    lock: Lock
+    done: Cond
+    idle, count, pending: int
+    threads: array[MaxWorkers, Thread[Member]]
+
+  EarlyEnd = object
+    ## [DECISIONS G953] A route's end the main thread read for a handle not
+    ## yet in `links`: its `rc_materialize` was answered, and the module
+    ## thread had not listed it yet. `materialize` takes it as it lists it.
+    num: uint64
+    code, first: ErrorCode
+    next: ptr EarlyEnd
+
+  ConsumerState = object ## [G1110] One member's consumer.
+    cl: Lock ## every link, subscription and prepared call
+    cc: Cond ## with `cl`: something a waiter waits for changed
+    links: ptr HLink
+    earlyEnds: ptr EarlyEnd
+      ## under `cl`, newest first: route ends for handles not listed yet
+    earlyCount: int ## under `cl`
+    liveLinks: RawPtrSet
+      ## under `cl`: live held `ptr HLink` handles (core hardening A/B/E)
+    cloop: Loop ## the consumer's own transport loop, started on first use
+    transportWords: ptr UncheckedArray[uint64]
+    transportLen: int
+    depth: int
+    workers: ptr Workers
+    timerOn: bool ## under `cl`
+    timerMade: bool ## under `cl`: `timer` was started and not yet joined
+    timerStop: bool ## under `cl`: the release ends the timer and arms no other
+    timer: Thread[Member]
+    sandboxBrokered: Atomic[bool]
+      ## [Track B; B-C1] when true, route connections are brokered over CarrierFd
+      ## instead of calling socket(AF_UNIX)/connect() inside the sandbox
+    matLock: Lock
+    materials: ptr MaterialObj ## under `matLock`
+    route: RouteVtableOf ## this member's copy of the route-handle vtable
+
+  RouteVtableOf = object
+    ## [G1110] A member's route-handle vtable: the vtable first, so a handle's
+    ## `vtable` pointer is this object's.
+    vtable: LogosRouteVtable
+    handle: ptr MemberHandle
+
+var routeVtables: PtrSet
+  ## [G1110] Every member's `RouteVtableOf`: a handle's vtable is read only once
+  ## it is found here. Never shrinks (a member's state outlives it).
+
+routeVtables.init()
+
+template cs(): ptr ConsumerState =
+  part(ConsumerState, mpConsumer)
+
+template cl(): untyped =
+  cs.cl
+
+template cc(): untyped =
+  cs.cc
+
+template links(): untyped =
+  cs.links
+
+template earlyEnds(): untyped =
+  cs.earlyEnds
+
+template earlyCount(): untyped =
+  cs.earlyCount
+
+template liveLinks(): untyped =
+  cs.liveLinks
+
+template cloop(): untyped =
+  cs.cloop
+
+template transportWords(): untyped =
+  cs.transportWords
+
+template transportLen(): untyped =
+  cs.transportLen
+
+template depth(): untyped =
+  cs.depth
+
+template workers(): untyped =
+  cs.workers
+
+template timerOn(): untyped =
+  cs.timerOn
+
+template timerMade(): untyped =
+  cs.timerMade
+
+template timerStop(): untyped =
+  cs.timerStop
+
+template timer(): untyped =
+  cs.timer
+
+template sandboxBrokered(): untyped =
+  cs.sandboxBrokered
+
+# Retained material: keeping and taking -----------------------------------------------
+
+template matLock(): untyped =
+  cs.matLock
+
+template materials(): untyped =
+  cs.materials
 
 proc burn(m: ptr MaterialObj) =
   zeroMem(addr m.ticket[0], m.ticket.len)
@@ -221,177 +463,18 @@ proc dropMaterial(route: string) =
   if m != nil:
     burn(m)
 
-# Links ------------------------------------------------------------------------------------
-
-type
-  Outcome = object ## One wait's answer, filled by another thread under `cl`.
-    done: bool
-    ok: bool
-    code: ErrorCode
-    message: cstring ## nil: none
-    detail: ptr UncheckedArray[uint8] ## nil: none
-    detailLen: int
-    recheck: bool ## the session refused the request locally as INVALID_PARAMS
-    value: ptr UncheckedArray[uint8]
-    valueLen: int
-
-  CallWait = object
-    tag: uint64
-    o: ptr Outcome
-    next: ptr CallWait
-
-  QEvent = object
-    name: cstring
-    data: ptr UncheckedArray[uint8]
-    len, credit: int
-    next: ptr QEvent
-
-  LSub = object
-    id: uint64
-    handler: LogosEventHandler
-    userData: pointer
-    outId: ptr LogosSubscriptionId
-    active, paused, gone: bool
-    ended: bool
-      ## [SPEC TRANSPORT l.752-756; DECISIONS G225] the provider ended it:
-      ## `unsubscribe` answers LOGOS_OK once
-    keep: bool ## gone, and its unsubscriber frees it, not its drain
-    subscribing, unsubscribing: ptr Outcome
-    head, tail: ptr QEvent
-    draining: bool
-    runner: int ## the thread running one of its handlers; 0: none
-    next: ptr LSub
-
-  LinkPhase = enum
-    lpConnecting
-    lpOpen
-    lpClosed
-
-  ObserverState = enum
-    obNone
-    obInstalled
-    obScheduled
-    obRunning
-    obDone
-    obSuppressed
-
-  AsyncPhase = enum
-    apPrepared
-    apSubmitted
-    apTerminal
-    apCompleting
-    apDone
-
-  HAsync = object
-    link: ptr HLink
-    tag: uint64 ## on the link, once sent
-    sent: bool
-    methodName: cstring
-    params: ptr UncheckedArray[uint8]
-    paramsLen: int
-    hasTimeout: bool
-    timeoutMs: uint64
-    deadline: MonoTime
-    complete: LogosAsyncCompleteFn
-    userData: pointer
-    phase: AsyncPhase
-    cancelledEarly: bool
-    o: Outcome
-    completer: int
-    jobs: int ## queued or running jobs that hold it
-    released: bool ## the module released it; the last job frees it
-    next: ptr HAsync
-
-  HLink = object
-    num: uint64 ## the Runtime's number for the handle, and the loop's ConnId
-    route: cstring
-    root: Digest
-    schema: ptr UncheckedArray[uint8] ## the construction input, for rechecks
-    schemaLen: int
-    phase: LinkPhase
-    connected, connectFailed: bool
-    failCause: ConnectFailure
-    failCode: ErrorCode
-    closedKnown: bool ## the loop reported the connection's end
-    closed: ErrorCode
-    hasRouteCause: bool
-    routeCause: ErrorCode
-    hasFirst: bool ## the Runtime gave the handle's first terminal cause
-    first: ErrorCode
-    observer: LogosRouteEndHandler
-    observerData: pointer
-    obs: ObserverState
-    subEnd: SubscriptionEndSlot ## [SPEC INTERFACE §2.5 l.1476] (`subend`)
-    obsRunner: int
-    held: bool ## returned to the module and not released
-    closeSent: bool
-    calls: ptr CallWait
-    subs: ptr LSub
-    asyncs: ptr HAsync
-    nextTag, nextSub: uint64
-    refs: int ## the handle, each prepared call, each queued job
-    next: ptr HLink
-
-  JobKind = enum
-    jkQuit
-    jkDrain
-    jkObserver
-    jkComplete
-    jkSubmit
-    jkClosed
-    jkSubEnd ## [G225] one subscription-end report (`subId`, `reason`)
-
-  Job = object
-    kind: JobKind
-    link: ptr HLink
-    sub: ptr LSub
-    call: ptr HAsync
-    subId: uint64
-    reason: ErrorCode
-
-  Workers = object
-    ch: Channel[Job]
-    lock: Lock
-    done: Cond
-    idle, count, pending: int
-    threads: array[MaxWorkers, Thread[void]]
-
-  EarlyEnd = object
-    ## [DECISIONS G953] A route's end the main thread read for a handle not
-    ## yet in `links`: its `rc_materialize` was answered, and the module
-    ## thread had not listed it yet. `materialize` takes it as it lists it.
-    num: uint64
-    code, first: ErrorCode
-    next: ptr EarlyEnd
-
-var
-  cl: Lock ## every link, subscription and prepared call
-  cc: Cond ## with `cl`: something a waiter waits for changed
-  links: ptr HLink
-  earlyEnds: ptr EarlyEnd
-    ## under `cl`, newest first: route ends for handles not listed yet
-  earlyCount: int ## under `cl`
-  liveLinks: RawPtrSet
-    ## under `cl`: live held `ptr HLink` handles (core hardening A/B/E)
-  cloop: Loop ## the consumer's own transport loop, started on first use
-  transportWords: ptr UncheckedArray[uint64]
-  transportLen: int
-  depth: int
-  workers: ptr Workers
-  timerOn: bool ## under `cl`
-  timerMade: bool ## under `cl`: `timer` was started and not yet joined
-  timerStop: bool ## under `cl`: the release ends the timer and arms no other
-  timer: Thread[void]
-  sandboxBrokered: Atomic[bool]
-    ## [Track B; B-C1] when true, route connections are brokered over CarrierFd
-    ## instead of calling socket(AF_UNIX)/connect() inside the sandbox
-
 # Workers --------------------------------------------------------------------------------
 
 proc runJob(j: Job)
 
+type JobAt = object
+  member: Member
+  job: ptr Job
+
 proc runJobAt(p: pointer) =
-  runJob(cast[ptr Job](p)[])
+  let a = cast[ptr JobAt](p)
+  memberScope(a.member) # [G1110] also on a handover thread (G466)
+  runJob(a.job[])
 
 when defined(lcnTestHooks):
   proc jobKey(j: Job): pointer =
@@ -410,7 +493,8 @@ when defined(lcnTestHooks):
       of jkClosed, jkSubmit, jkQuit:
         result = nil
 
-proc workerMain() {.thread.} =
+proc workerMain(m: Member) {.thread.} =
+  enterMember(m)
   markHostThread()
   while true:
     var j: Job
@@ -424,7 +508,8 @@ proc workerMain() {.thread.} =
       dec workers.idle
     # [DECISIONS G466] Under test hooks the first job to each module callback
     # runs on a new thread.
-    firstOnFreshThread(jobKey(j), runJobAt, addr j, markHostThread)
+    var a = JobAt(member: m, job: addr j)
+    firstOnFreshThread(jobKey(j), runJobAt, addr a, markHostThread)
     withLock workers.lock:
       inc workers.idle
       dec workers.pending
@@ -445,7 +530,7 @@ proc post(j: Job) =
       inc workers.idle
   if grow:
     try:
-      createThread(workers.threads[slot], workerMain)
+      createThread(workers.threads[slot], workerMain, currentMember())
     except Exception:
       carrierLost("a consumer worker cannot start")
   try:
@@ -1022,7 +1107,9 @@ proc onClosed(l: ptr HLink, ev: IoEvent): seq[ptr HAsync] =
     post(Job(kind: jkClosed, link: l))
 
 proc consumerEvent(ev: sink IoEvent, ctx: pointer) {.nimcall, gcsafe, raises: [].} =
-  ## I/O thread: one event of a handle's connection; never blocks.
+  ## I/O thread: one event of a handle's connection; never blocks. `ctx` is
+  ## the member [G1110].
+  memberScope(cast[Member](ctx))
   ## [DECISIONS G276] A Response's result is copied into its outcome: the
   ## event's is wiped, as is a failure's text.
   var ev = ev
@@ -1271,8 +1358,9 @@ proc runJob(j: Job) =
 
 # Timeouts ----------------------------------------------------------------------------------
 
-proc timerMain() {.thread.} =
+proc timerMain(m: Member) {.thread.} =
   ## [SPEC INTERFACE l.2016-2020] Measured from submission, monotonic.
+  enterMember(m)
   while true:
     var done: seq[ptr HAsync]
     var cancels: seq[(uint64, uint64)]
@@ -1316,7 +1404,7 @@ proc armTimerLocked() =
   timerOn = true
   timerMade = true
   try:
-    createThread(timer, timerMain)
+    createThread(timer, timerMain, currentMember())
   except Exception:
     carrierLost("the consumer's timer cannot start")
 
@@ -1334,6 +1422,7 @@ proc submitOp(call: ptr LogosAsyncCall) {.cdecl.} =
   let c = callOf(call)
   if c == nil:
     return
+  memberScope(c.member)
   var post = false
   var decided = false
   withLock cl:
@@ -1377,6 +1466,7 @@ proc cancelOp(call: ptr LogosAsyncCall) {.cdecl.} =
   let c = callOf(call)
   if c == nil:
     return
+  memberScope(c.member)
   var won = false
   withLock cl:
     case c.phase
@@ -1398,6 +1488,7 @@ proc releaseOp(call: ptr LogosAsyncCall) {.cdecl.} =
   let c = callOf(call)
   if c == nil:
     return
+  memberScope(c.member)
   let me = getThreadId()
   var won = false
   withLock cl:
@@ -1449,11 +1540,23 @@ var asyncVtable = LogosAsyncCallVtable(
 # The route handle's vtable ------------------------------------------------------------------
 
 var routeVtable: LogosRouteVtable
+  ## What each member's copy (`ConsumerState.route`) is made from.
+
+proc routeMember(route: ptr LogosRouteHandle): Member =
+  ## [G1110] The member whose handle `route` is, read only once its vtable is
+  ## found among the members'; nil for any other handle, or once the member
+  ## ended.
+  if route == nil or route.vtable == nil or
+      not routeVtables.contains(cast[pointer](route.vtable)):
+    return nil
+  memberOf(cast[ptr RouteVtableOf](route.vtable).handle)
 
 proc borrowLiveLink(route: ptr LogosRouteHandle): ptr HLink =
   ## [core hardening A/E] Validates `route` and retains `l.refs` under `cl` so a
   ## concurrent `release` cannot free `l` while an operation is starting.
-  if route == nil or route.vtable != (addr routeVtable) or route.state == nil:
+  ## Under the handle's member (`routeMember`), made current by the entry.
+  if route == nil or currentMemberOrNil() == nil or
+      route.vtable != (addr cs.route.vtable) or route.state == nil:
     return nil
   withLock cl:
     if liveLinks.contains(route.state):
@@ -1465,7 +1568,8 @@ proc borrowLiveLink(route: ptr LogosRouteHandle): ptr HLink =
 proc claimLiveLink(route: ptr LogosRouteHandle): ptr HLink =
   ## [core hardening A/E] Validates `route` and atomically removes `l` from
   ## `liveLinks` on the first `release`.
-  if route == nil or route.vtable != (addr routeVtable) or route.state == nil:
+  if route == nil or currentMemberOrNil() == nil or
+      route.vtable != (addr cs.route.vtable) or route.state == nil:
     return nil
   withLock cl:
     if liveLinks.remove(route.state):
@@ -1490,6 +1594,7 @@ proc routeCallOp(
   ## `bindings.routeCallOp` and `transported.linkCall`: admitted by the
   ## Runtime, sent on the handle's connection, answered by its Response.
   bindingEnter()
+  memberScope(routeMember(route))
   if outBuf == nil or outLen == nil:
     return status(ecInvalidParams, "null response outputs")
   outBuf[] = nil
@@ -1593,6 +1698,7 @@ proc routeSubscribeOp(
   ## `events.linkSubscribe`: LOGOS_OK only after the provider's successful
   ## SubscriptionResult, with `*outId` written and the subscription active.
   bindingEnter()
+  memberScope(routeMember(route))
   if handler.isNil or outId == nil:
     return status(ecInvalidParams, "a null handler or subscription output")
   let name = checkEventName(eventName).valueOr:
@@ -1665,6 +1771,7 @@ proc routeUnsubscribeOp(
   ## LOGOS_OK once the provider confirmed it, the subscription is inactive and
   ## no handler of it runs on another thread.
   bindingEnter()
+  memberScope(routeMember(route))
   let l = borrowLiveLink(route)
   if l == nil:
     return deadLink("unsubscribe")
@@ -1755,6 +1862,7 @@ proc routePrepareCallOp(
   ## `asynccall.prepare`: copies what the call keeps and runs nothing; the
   ## admission is at submission. [Rev R5] It keeps the handle's connection.
   bindingEnter()
+  memberScope(routeMember(route))
   if outCall == nil:
     return status(ecInvalidParams, "a null call output")
   if `method` == nil:
@@ -1773,6 +1881,7 @@ proc routePrepareCallOp(
   defer:
     dropLink(l)
   let c = createShared(HAsync)
+  c.member = currentMember()
   c.link = l
   c.methodName = sharedText($`method`)
   c.params = sharedBytes(params.toOpenArray(0, int(paramsLen) - 1))
@@ -1796,6 +1905,7 @@ proc routeObserveEndOp(
   ## the Runtime, which keeps the registration's capacity (I86); an already
   ## terminal handle returns its first cause and installs nothing.
   bindingEnter()
+  memberScope(routeMember(route))
   if handler.isNil:
     return status(ecInvalidParams, "a null handler")
   let l = borrowLiveLink(route)
@@ -1824,6 +1934,7 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
   ## thread is waited for; the logical route and the calls prepared through
   ## the handle stay.
   bindingEnter()
+  memberScope(routeMember(route))
   let l = claimLiveLink(route)
   if l == nil:
     writeDiagnostic(
@@ -1934,6 +2045,7 @@ proc routeObserveSubscriptionEndOp(
   ## a terminal handle returns its retained code from the Runtime and installs
   ## nothing (l.1459; DECISIONS I105).
   bindingEnter()
+  memberScope(routeMember(route))
   if handler.isNil:
     return status(ecInvalidParams, "a null subscription-end handler")
   let l = borrowLiveLink(route)
@@ -1971,7 +2083,7 @@ proc ensureLoop(): Result[void, string] =
   for i in 0 ..< transportLen:
     words[i] = transportWords[i]
   let config = ?transportOf(words)
-  cloop = ?startTransport(config, consumerEvent, nil)
+  cloop = ?startTransport(config, consumerEvent, cast[pointer](currentMember()))
   ok()
 
 proc materialize*(
@@ -2194,7 +2306,7 @@ proc materialize*(
       post(Job(kind: jkClosed, link: l))
   if set.primary.root == root:
     discard # [IMPL] the selected contract is rebuilt on demand (`recheck`)
-  outRoute.vtable = addr routeVtable
+  outRoute.vtable = addr cs.route.vtable
   outRoute.state = l
   LogosResult()
 
@@ -2206,7 +2318,13 @@ proc setConsumerSandboxBrokered*(on: bool) =
   sandboxBrokered.store(on)
 
 proc initConsumer*() =
-  ## Main thread, at startup.
+  ## Main thread, at startup: the current member's consumer [G1110].
+  let m = currentMember()
+  let c = createShared(ConsumerState)
+  c.route.vtable = routeVtable
+  c.route.handle = m.handle
+  discard routeVtables.insert(addr c.route)
+  m.parts[mpConsumer] = c
   initLock(matLock)
   initLock(cl)
   initCond(cc)

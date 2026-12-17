@@ -67,6 +67,7 @@ when defined(posix) or defined(windows):
   from ../src/logos_core/testing/tls_fixtures import IdA, IdB, IdC, newParty, free
   from ../src/logos_core/host/selected import
     earlierInputOf, keepProvider, publishedBy, schemaAnswer, selectedFor
+  from ../src/logos_core/host/state import enterMember, newMember
   from ../src/logos_core/transport/limits import MaxPayloadDepth
   from ../src/logos_core/transport/boundary import knowsEvent
 
@@ -2277,6 +2278,8 @@ when defined(posix) or defined(windows):
       check noHostLeft()
 
     test "[IMPL-DECISION G394] a Module Host keeps an extending provider's contracts in process (synthesis Q4): an earlier view's input is its own answer, built on first use, and the view adds no publication contract":
+      # [G1110] Host code runs under a member: this thread's, with no carrier.
+      enterMember(newMember(-1))
       check keepProvider(relayBinding(), false, MaxPayloadDepth, relayDescriptor).isOk
       check earlierInputOf(relayRoot).isNone
       check earlierInputOf(pulseRoot).isNone

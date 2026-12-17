@@ -78,6 +78,7 @@ type
     ## provider, its invocation, kept until execution is released.
     inv: LogosProviderInvocation ## first: the provider's pointer is this object's
     context: LogosInvocationContext
+    member: Member ## [G1110] whose endpoint dispatched it
     conn, request: uint64 ## the loop's numbers
     introspection: bool
     methodName: cstring
@@ -137,6 +138,7 @@ type
     pkSystemAfter ## the same, of system-service calls
 
   DispatchPool = object
+    member: Member ## [G1110]
     ch: Channel[Job]
     lock: Lock
     counts: DispatchCounts
@@ -162,17 +164,28 @@ type
     calls: ptr HostInv ## under `lock`
     running: int ## admitted calls not yet ended, under `lock`
     orders: Channel[seq[byte]] ## lane-2 orders for the ordering thread
-    submitter: Thread[void]
+    submitter: Thread[Member]
     pools: array[PoolKind, DispatchPool]
     threads: array[PoolKind, array[MaxDispatchWorkers, Thread[ptr DispatchPool]]]
 
-var sv: ptr Served
-  ## Set on the lifecycle thread; the threads `serveEndpoint` starts read it.
-var serving: Atomic[ptr Served]
-  ## [IMPL] `sv` once its loop runs, for the main thread (`order`), which was
-  ## running before it was set. That thread learns of it only through the
-  ## Runtime (a lane-2 order comes after `initialized`), and nothing in this
-  ## process orders that, so the store releases and `order`'s load acquires.
+  EndpointState = object ## [G1110] One member's endpoint.
+    sv: ptr Served
+      ## Set on the lifecycle thread; the threads `serveEndpoint` starts read it.
+    serving: Atomic[ptr Served]
+      ## [IMPL] `sv` once its loop runs, for the main thread (`order`), which
+      ## was running before it was set. That thread learns of it only through
+      ## the Runtime (a lane-2 order comes after `initialized`), and nothing in
+      ## this process orders that, so the store releases and `order`'s load
+      ## acquires.
+
+template ep(): ptr EndpointState =
+  part(EndpointState, mpEndpoint)
+
+template sv(): untyped =
+  ep.sv
+
+template serving(): untyped =
+  ep.serving
 
 # Requests ------------------------------------------------------------------------------
 
@@ -233,6 +246,7 @@ proc freeInv(d: ptr HostInv) =
 proc newInv(ev: IoEvent) =
   ## I/O thread: a Request the loop dispatched, kept until it ends.
   let d = createShared(HostInv)
+  d.member = currentMember()
   initLock(d.lock)
   d.conn = ev.conn
   d.request = ev.requestId
@@ -361,6 +375,7 @@ proc callerOp(
   if invocation == nil or outCaller == nil:
     return status(ecInvalidParams, "null caller output")
   let d = cast[ptr HostInv](invocation.state)
+  memberScope(d.member)
   if not d.enter():
     return status(ecModule, "the invocation was released")
   outCaller[] =
@@ -388,6 +403,7 @@ proc isCancelledOp(invocation: ptr LogosInvocationContext): bool {.cdecl.} =
   if invocation == nil:
     return false
   let d = cast[ptr HostInv](invocation.state)
+  memberScope(d.member)
   if not d.enter():
     return true
   result = d.cancelled.load
@@ -477,6 +493,7 @@ proc publishOp(
   if data == nil and dataLen > 0:
     return status(ecInvalidParams, "null event data with a length")
   let d = cast[ptr HostInv](invocation.state)
+  memberScope(d.member)
   if not d.enter():
     return status(ecNotReady, "the invocation was released")
   withLock d.lock:
@@ -641,6 +658,7 @@ proc completeOp(
   if inv == nil:
     return
   let d = cast[ptr HostInv](inv)
+  memberScope(d.member)
   var first = false
   withLock d.lock:
     if not d.completed and not d.released:
@@ -680,6 +698,7 @@ proc executionReleaseOp(inv: ptr LogosProviderInvocation) {.cdecl.} =
   if inv == nil:
     return
   let d = cast[ptr HostInv](inv)
+  memberScope(d.member)
   var early, last = false
   withLock d.lock:
     if d.released:
@@ -804,6 +823,7 @@ proc poolLoop(p: ptr DispatchPool) =
       discard p.counts.finished()
 
 proc poolMain(p: ptr DispatchPool) {.thread.} =
+  enterMember(p.member)
   poolLoop(p)
   releasePerThread()
 
@@ -1003,7 +1023,8 @@ proc submitLoop() =
         break # `sbStopped`: the loop is ending, and its sessions with it
       sleep(BusyStepMs)
 
-proc submitMain() {.thread.} =
+proc submitMain(m: Member) {.thread.} =
+  enterMember(m)
   submitLoop()
   releasePerThread()
 
@@ -1021,7 +1042,8 @@ proc order*(f: seq[byte]) =
 proc loopEvent(ev: sink IoEvent, ctx: pointer) {.nimcall, gcsafe, raises: [].} =
   ## I/O thread: the serve outcome is the host's; a dispatched Request's
   ## params stay here; every other event of the callee side goes to the
-  ## Runtime as it came, with no payload.
+  ## Runtime as it came, with no payload. `ctx` is the member [G1110].
+  memberScope(cast[Member](ctx))
   var ev = ev
   defer:
     wipe(ev) # [DECISIONS G276] the params are copied into the record
@@ -1056,6 +1078,11 @@ proc loopEvent(ev: sink IoEvent, ctx: pointer) {.nimcall, gcsafe, raises: [].} =
       send(m.get)
 
 # Ordinary publications (lane 1, `rcbinding.nim`) ------------------------------------------
+
+proc initEndpoint*() =
+  ## Main thread, at startup: the current member's endpoint, serving nothing
+  ## yet [G1110].
+  currentMember().parts[mpEndpoint] = createShared(EndpointState)
 
 proc publishConn*(conn: uint64, name: string, data: seq[byte]): SubmitResult =
   ## [plan §2.7; E1; D3 (a), G165 (a)] An ordinary Event to one subscriber
@@ -1112,6 +1139,7 @@ proc serveEndpoint*(
   initLock(sv.lock)
   initCond(sv.cond)
   for p in sv.pools.mitems:
+    p.member = currentMember()
     initLock(p.lock)
     p.ch.open()
   sv.orders.open()
@@ -1124,7 +1152,7 @@ proc serveEndpoint*(
   sv.serve = ssWaiting
   sv.wanted = (if system.isSome: 2 else: 1)
   sv.system = system.isSome
-  sv.loop = ?startTransport(config, loopEvent, nil)
+  sv.loop = ?startTransport(config, loopEvent, cast[pointer](currentMember()))
   serving.store(sv, moRelease)
   var cmd = IoCommand(
     kind: IoCommandKind.cmdServe,
@@ -1162,7 +1190,7 @@ proc serveEndpoint*(
     sv.loop = nil
     return err("the listener cannot be served: " & failed)
   try:
-    createThread(sv.submitter, submitMain)
+    createThread(sv.submitter, submitMain, currentMember())
   except Exception:
     return err("the order thread cannot start")
   ok()

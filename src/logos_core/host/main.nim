@@ -71,11 +71,7 @@ const
   FirstHighFd = cint(64)
 
 when defined(windows):
-  var
-    winListenerFd: cint = -1
-    winSystemFd: cint = -1
-    winLockHandle: uint64 = 0
-    parentWatchThread: Thread[uint64]
+  var parentWatchThread: Thread[uint64] ## the process's, not a member's
 
 type
   Phase = enum
@@ -90,13 +86,37 @@ type
     context: ptr LogosModuleContext
     live: bool ## the startup handoff declared live reconfiguration
 
-var
-  lifeCh: ptr Channel[seq[byte]]
-  lifeThread: Thread[void]
-  maxPayloadDepth: int ## [plan §2.7] what `init` carried, for the endpoint's checks
-  sandboxActive: bool ## [Track B; B-C2] set on main thread before spawning threads
-  sandboxArtifactPath: cstring ## shared immutable copy set before spawning threads
-  sandboxStateDir: cstring ## shared immutable copy (nil: none)
+  LifeState = object ## [G1110] One member's lifecycle and descriptors.
+    lifeCh: ptr Channel[seq[byte]]
+    lifeThread: Thread[Member]
+    maxPayloadDepth: int ## [plan §2.7] what `init` carried, for the endpoint's checks
+    sandboxActive: bool ## [Track B; B-C2] set on main thread before spawning threads
+    sandboxArtifactPath: cstring ## shared immutable copy set before spawning threads
+    sandboxStateDir: cstring ## shared immutable copy (nil: none)
+    listenerFd: cint ## the endpoint's listener (fd 4, or `--listener` on Windows)
+    systemFd: cint ## [G492] the system-service listener (fd 6, or `--system`)
+    lockHandle: uint64 ## Windows: the restart lock's handle, kept open (G275)
+
+template lifeState(): ptr LifeState =
+  part(LifeState, mpLife)
+
+template lifeCh(): untyped =
+  lifeState.lifeCh
+
+template lifeThread(): untyped =
+  lifeState.lifeThread
+
+template maxPayloadDepth(): untyped =
+  lifeState.maxPayloadDepth
+
+template sandboxActive(): untyped =
+  lifeState.sandboxActive
+
+template sandboxArtifactPath(): untyped =
+  lifeState.sandboxArtifactPath
+
+template sandboxStateDir(): untyped =
+  lifeState.sandboxStateDir
 
 # Lane 0: the lifecycle thread ------------------------------------------------------------
 
@@ -237,8 +257,8 @@ proc initialize(life: var Lifecycle, m: LcnCarrierInit) =
       else:
         # [G492; TRN-0330] The marked Package Manager's system-service
         # listener, fd 6 (or `--system` on Windows), is served beside it.
-        let useListener = when defined(windows): winListenerFd else: ListenerFd
-        let useSystem = when defined(windows): winSystemFd else: SystemFd
+        let useListener = lifeState.listenerFd
+        let useSystem = lifeState.systemFd
         let system =
           if m.system_endpoint.isSome:
             Opt.some((path: m.system_endpoint.get, listener: useSystem))
@@ -333,14 +353,17 @@ proc lifecycleLoop() =
     else:
       carrierLost("an unexpected lane-0 message")
 
-proc lifecycleMain() {.thread.} =
+proc lifecycleMain(m: Member) {.thread.} =
+  enterMember(m)
   lifecycleLoop()
   releasePerThread()
 
 # The carrier loop ------------------------------------------------------------------------
 
 when defined(lcnWipeAudit):
-  var auditArmed: bool ## main thread
+  var auditArmed: bool
+    ## main thread; the process's audit, armed by the first `init` that carries
+    ## patterns (`armWipeAudit` is process-wide)
 
   proc auditInit(f: var seq[byte], m: var LcnCarrierMessage) =
     ## [DECISIONS I92] An audit build arms its scan with the patterns of the
@@ -611,6 +634,14 @@ proc applyInitialSandbox(
 
 # Startup ---------------------------------------------------------------------------------
 
+proc startMember(m: Member, listenerFd, systemFd: cint) =
+  ## [G1110] The main thread's member, made current, with its lifecycle part.
+  enterMember(m)
+  let life = createShared(LifeState)
+  life.listenerFd = listenerFd
+  life.systemFd = systemFd
+  m.parts[mpLife] = life
+
 proc notStarted(why: string) {.noreturn.} =
   try:
     stderr.writeLine("logos-module-host: " & why & "; it is started by a Module Loader")
@@ -690,7 +721,7 @@ proc runHost*() {.noreturn.} =
     keepPrivate(LockFd)
     keepPrivate(SystemFd)
     let fd = carrierFd()
-    initHostShared(fd)
+    startMember(newMember(fd), ListenerFd, SystemFd)
   elif defined(windows):
     if not unixStreamSupported():
       notStarted("hosted placement is not supported on this Windows build")
@@ -720,6 +751,9 @@ proc runHost*() {.noreturn.} =
       notStarted("carrier is not a connected local stream socket")
     if setNonblock(fd) < 0:
       notStarted("the carrier cannot be made non-blocking")
+    var winListenerFd: cint = -1
+    var winSystemFd: cint = -1
+    var winLockHandle: uint64 = 0
     let lOpt = parseU64Flag(args, "--listener=")
     if lOpt.isSome and lOpt.get <= uint64(high(cint)):
       winListenerFd = cint(lOpt.get)
@@ -745,7 +779,12 @@ proc runHost*() {.noreturn.} =
     if sidLen <= 0:
       carrierLost("cannot read current user SID")
     let selfSid = $cast[cstring](addr sidBuf[0])
-    initHostShared(fd, parentHandle = parentH, selfSid = selfSid)
+    startMember(
+      newMember(fd, parentHandle = parentH, selfSid = selfSid),
+      winListenerFd,
+      winSystemFd,
+    )
+    lifeState.lockHandle = winLockHandle
   var reader = newCarrierReader()
   var initialFrames: seq[seq[byte]]
   var receivedFds: seq[cint]
@@ -755,7 +794,6 @@ proc runHost*() {.noreturn.} =
     # [Track B; B-C2] Single-threaded pre-dlopen OS sandbox lockdown BEFORE
     # starting any threads (`parentWatchThread`, `lifeThread`) or binding/dlopen.
     applyInitialSandbox(reader, initialFrames, receivedFds, ctruncCount)
-    setConsumerSandboxBrokered(true)
   when defined(windows):
     try:
       createThread(parentWatchThread, parentWatcherMain, hs.parentHandle)
@@ -763,10 +801,13 @@ proc runHost*() {.noreturn.} =
       carrierLost("the parent watcher thread cannot start")
   initBinding()
   initConsumer()
+  initEndpoint()
+  if sandboxFlag:
+    setConsumerSandboxBrokered(true)
   lifeCh = createShared(Channel[seq[byte]])
   lifeCh[].open()
   try:
-    createThread(lifeThread, lifecycleMain)
+    createThread(lifeThread, lifecycleMain, currentMember())
   except Exception:
     carrierLost("the lifecycle thread cannot start")
   carrierLoop(reader, initialFrames, receivedFds, ctruncCount)

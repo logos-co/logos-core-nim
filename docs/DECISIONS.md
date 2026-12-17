@@ -3991,6 +3991,41 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   case objects (Nim 2.2.14's `=wasMoved`, as in `MsgKind`).
 - **Status:** decided and built 2026-11-14 (I91, part 4b-3.1a). `test_carrier`, `test_module_host`.
 
+### G1110 — Per-member host state: nothing per instance is a process global
+- **Kind:** IMPL (the Module Host's layout is core's, G264, G266; no spec names it) · **Specs:** none. **Plan:** C1
+  core-host-kit (`tier5-plans/c1-core-host-kit-plan.md` §2.1), the first step to a host process holding more than
+  one module instance (a host program, HOST-PROGRAM.md §5; host groups later, D32). Uses nothing from the
+  shared-module-host amendment.
+- **Decision:** everything a module instance's host holds is one `MemberObj` in shared memory (`host/state.nim`):
+  the carrier writer and reply slots (`HostShared`), and one part per host module, each a state object of its own
+  (`LifeState` in `main.nim`, `BindingState`, `ConsumerState`, `EndpointState`, the selected contracts' inputs).
+  Each module reads its part through templates with the old globals' names, so the logic is unchanged.
+  - **A kit thread** (lifecycle, binding pools, consumer workers and timer, endpoint pools and order thread, both
+    transport loops through their callback's context, the main thread) is given its member when it starts. A
+    test build's handover thread (G466) gets the member of the job it runs.
+  - **An entry the module calls** finds its member from what it is handed, makes it current for the call, and
+    restores the previous one after: the Runtime Control binding's `state` and the publish callback's user data
+    (the member's handle), a remote binding, a prepared call or an invocation (each record names its member, and
+    keeps the lifetime it had).
+  - **A route handle** is checked before it is read, as before: each member has its own copy of the route-handle
+    vtable, which names the member's handle, and every copy is in one process-wide set that only grows. A
+    handle's vtable is read only once it is found there; then the member's own `liveLinks` under its `cl` decides,
+    as before. The plan's process-wide handle index under one lock is not needed: there is no lock order between
+    members.
+  - **The member's handle** (`MemberHandle`) is kept for the life of the process and carries `ended`: a call
+    through the binding, the publish callback or a route handle of an ended member is refused (NOT_READY, "the
+    module instance is released"; a route handle as a released one), not served from freed memory. A member's
+    state is never freed. (Nothing sets `ended` before the kit's return mode, G1112.)
+  - **Code with no member** ends the process with status 70 and "host code ran with no member", in every build.
+  - **Per thread, as before:** `selected`'s cache, now keyed by the member's number as well, the entry frame,
+    `currentDelivery`, `hostOwned`. **Per process:** the wipe audit of test builds (armed by the first `init` that
+    carries patterns), the parent watch, carrier loss (70).
+- **What it does not make clearer:** a test build's "first delivery on a fresh thread" (G466) is per process, so
+  two members running the same callback get one handover between them.
+- **Tests:** every suite that starts a Module Host, unchanged (C1 part B makes no change in behaviour); the
+  two-member and ended-member cases come with the kit's C entry (C1 part C).
+- **Status:** built 2026-12-16 (I220, C1 part B).
+
 ### G1114 — The carrier protocol's identifier: `hello` first, a host refuses any other
 - **Kind:** IMPL (not spec-mandated: the carrier is core's private protocol, G266; no spec names it) · **Specs:**
   none; LOADER l.97-98, l.107-110 (a host program is Loader machinery chosen by deployment). **Plan:** C1
@@ -20369,6 +20404,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1069 | system paths are core's; `read_only` is Basecamp's | IMPL | 7 |
 | G1070 | a module's `socketpair` makes `AF_UNIX` stream and sequenced-packet pairs only | IMPL | 7 |
 | G1071 | a hosted route subscribe whose route ended after its admission fails with the route's cause | IMPL | 6 |
+| G1110 | per-member host state: nothing per instance is a process global | IMPL | 6 |
 | G1114 | the carrier protocol's identifier: `hello` first, a host refuses any other | IMPL | 6 |
 | G1115 | the accepted artifact's digest in `init` | IMPL | 6 |
 | G1128 | a failed write to a host reads lane 0 first: the refusal is never lost | IMPL | 6 |

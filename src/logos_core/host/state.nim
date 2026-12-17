@@ -1,6 +1,17 @@
-## The Module Host's process-wide state (Tier 4b step 4b-3; DECISIONS G264,
-## G266; plan §2.1, §2.2) [IMPL]. One host serves one realization, so this is
-## one object in shared memory, made at startup.
+## The Module Host's state (Tier 4b step 4b-3; DECISIONS G264, G266; plan
+## §2.1, §2.2) [IMPL], per member (C1; DECISIONS G1110): everything a module
+## instance's host holds is one `MemberObj` in shared memory, so a process can
+## hold more than one member (docs/HOST-PROGRAM.md §5).
+##
+## - **The current member.** Code finds its member through a thread variable:
+##   a kit thread sets it when it starts, an ABI entry sets it from the pointer
+##   it is handed (`memberScope`) and restores the previous one at its end.
+##   Each host module keeps its state in a part of the member (`parts`) and
+##   reads it through templates with the old globals' names. Code that runs
+##   with no member is a bug: it ends the process with 70, in every build.
+## - **The handle.** A member's `MemberHandle` outlives it: the binding's
+##   `state` and the publish callback's user data point at it, so a call after
+##   the member ended finds `ended` instead of freed memory.
 ##
 ## - **The carrier.** The main thread is its only reader; any thread writes a
 ##   whole frame under the writer's lock. Losing it ends the process with
@@ -93,20 +104,101 @@ type
     free: ptr SlotObj ## slots no request uses, under `lock`
     stopping*: Atomic[bool] ## the release completed: the carrier's end is expected
 
-var hs*: ptr HostShared
+  MemberPart* = enum
+    ## The part of a member each host module keeps its state in.
+    mpLife ## `main.nim`: the lifecycle
+    mpMaterials ## `consumer.nim`: retained route material
+    mpConsumer ## `consumer.nim`: handles, its loop, workers, timer
+    mpBinding ## `rcbinding.nim`: subscriptions, prepared calls, pools
+    mpEndpoint ## `endpoint.nim`: the served endpoint
+    mpSelected ## `selected.nim`: the selected contracts' inputs
+
+  MemberObj* = object
+    ## [G1110] One module instance's host: its carrier and reply slots, and the
+    ## state of every host module.
+    shared*: HostShared
+    parts*: array[MemberPart, pointer]
+    handle*: ptr MemberHandle
+    id*: uint64 ## unique in the process, never reused (a thread's caches key on it)
+
+  Member* = ptr MemberObj
+
+  MemberHandle* = object
+    ## [G1110] Kept for the life of the process, so a module thread that calls
+    ## after its member ended reads `ended`, never freed memory.
+    member*: Member
+    ended*: Atomic[bool]
+
+var current {.threadvar.}: Member
+var memberIds: Atomic[uint64]
 var hostOwned {.threadvar.}: bool
 
-proc initHostShared*(fd: cint, parentHandle = 0'u64, selfSid = "") =
-  hs = createShared(HostShared)
-  hs.fd = fd
+proc noMember*() {.noreturn.} =
+  ## [G1110] Host code ran with no member: a bug in the kit. Ends the process
+  ## with 70 and says so, in every build.
+  try:
+    stderr.writeLine("logos-module-host: host code ran with no member (G1110)")
+  except IOError:
+    discard
+  exitnow(ExitCarrierLost)
+
+proc currentMember*(): Member {.inline.} =
+  ## The member of the code running on this thread.
+  result = current
+  if result == nil:
+    noMember()
+
+proc currentMemberOrNil*(): Member {.inline.} =
+  current
+
+proc swapMember*(m: Member): Member {.inline.} =
+  ## Makes `m` current on this thread and returns the one it replaces.
+  result = current
+  current = m
+
+proc enterMember*(m: Member) =
+  ## A kit thread's first act: its member, for the rest of its life.
+  current = m
+
+template memberScope*(m: Member) =
+  ## `m` is the current member until the enclosing proc returns; the previous
+  ## one comes back then. For an ABI entry a module calls on its own thread.
+  let prevMember = swapMember(m)
+  defer:
+    discard swapMember(prevMember)
+
+template hs*(): ptr HostShared =
+  ## The current member's carrier and reply slots.
+  addr currentMember().shared
+
+template part*(T: typedesc, p: MemberPart): ptr T =
+  ## The current member's state of one host module.
+  cast[ptr T](currentMember().parts[p])
+
+proc memberOf*(handle: pointer): Member =
+  ## [G1110] The live member a `MemberHandle` names; nil once it ended.
+  let h = cast[ptr MemberHandle](handle)
+  if h == nil or h.ended.load:
+    return nil
+  h.member
+
+proc newMember*(fd: cint, parentHandle = 0'u64, selfSid = ""): Member =
+  ## A member on carrier `fd`, with its handle; its parts are each module's
+  ## to fill (`initBinding`, `initConsumer`, ...). Not made current.
+  result = createShared(MemberObj)
+  result.id = memberIds.fetchAdd(1) + 1
+  result.handle = createShared(MemberHandle)
+  result.handle.member = result
+  let h = addr result.shared
+  h.fd = fd
   when defined(windows):
-    hs.parentHandle = parentHandle
-    let n = min(selfSid.len, hs.selfSid.len - 1)
+    h.parentHandle = parentHandle
+    let n = min(selfSid.len, h.selfSid.len - 1)
     for i in 0 ..< n:
-      hs.selfSid[i] = selfSid[i]
-    hs.selfSid[n] = '\0'
-  hs.writer.initWriter(fd)
-  initLock(hs.lock)
+      h.selfSid[i] = selfSid[i]
+    h.selfSid[n] = '\0'
+  h.writer.initWriter(fd)
+  initLock(h.lock)
 
 proc markHostThread*() =
   hostOwned = true

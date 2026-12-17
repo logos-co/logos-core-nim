@@ -70,16 +70,118 @@ const
   MaxEventWorkers = 4 ## [G178] handlers of one subscriber at once
   MaxCompletionWorkers = 64 ## [IMPL] as the Runtime's call workers
 
-type Pool = object
-  ch: Channel[seq[byte]]
-  lock: Lock
-  done: Cond ## signalled when `pending` reaches 0
-  idle, count, max: int
-  pending: int ## frames posted whose callback has not returned
-  threads: array[MaxCompletionWorkers, Thread[ptr Pool]]
-  run: proc(f: seq[byte]) {.nimcall, gcsafe, raises: [].}
+type
+  Pool = object
+    member: Member ## [G1110] whose callbacks it runs
+    ch: Channel[seq[byte]]
+    lock: Lock
+    done: Cond ## signalled when `pending` reaches 0
+    idle, count, max: int
+    pending: int ## frames posted whose callback has not returned
+    threads: array[MaxCompletionWorkers, Thread[ptr Pool]]
+    run: proc(f: seq[byte]) {.nimcall, gcsafe, raises: [].}
 
-var events, completions: ptr Pool
+  LocalSub = object
+    local: uint64
+    handler: LogosEventHandler
+    userData: pointer
+    outId: ptr LogosSubscriptionId
+    ready: bool ## `*outId` is written
+    failed: bool ## the subscribe failed: no delivery can come
+    id: uint64
+    next: ptr LocalSub
+
+  RemoteHostBinding = object ## One `connect_remote` binding (G573).
+    member: Member ## [G1110]
+    handle: uint64
+    subEnd: SubscriptionEndSlot
+    reports: int ## [G712] event workers inside `subEnd`; under `subLock`
+    next: ptr RemoteHostBinding
+
+  CallPhase = enum
+    hcOpen
+    hcCompleting
+    hcDone
+
+  Retains = enum ## a method whose answer this host reads before the module (RUN-0174)
+    rtNone = ""
+    rtEstablish = "establish_route"
+    rtRenew = "renew_route"
+
+  HostCall = object
+    member: Member ## [G1110]
+    local: uint64
+    complete: LogosAsyncCompleteFn
+    userData: pointer
+    retains: Retains
+    phase: CallPhase
+    received: bool ## its completion came
+    completer: int
+    next: ptr HostCall
+
+  Owned = object ## A completion's response and diagnostics, released by its owner.
+    response: ptr UncheckedArray[uint8]
+    message: cstring
+    detail: ptr UncheckedArray[uint8]
+
+  BindingState = object
+    ## [G1110] One member's Runtime Control binding, publish callback and
+    ## invocation access.
+    events, completions: ptr Pool
+    subLock: Lock
+    subCond: Cond
+    subs: ptr LocalSub
+    nextLocal: Atomic[uint64]
+    bindingSubEnd: SubscriptionEndSlot
+      ## [SPEC INTERFACE §2.5 l.1476] the binding's registration; a member has
+      ## one instance and one binding
+    remoteBindings: ptr RemoteHostBinding ## under `subLock`
+    callLock: Lock
+    callCond: Cond
+    calls: ptr HostCall
+    nextCall: Atomic[uint64]
+    binding: LogosRuntimeControlBinding ## `state`: the member's handle
+
+var currentDelivery {.threadvar.}: uint64
+
+template bs(): ptr BindingState =
+  part(BindingState, mpBinding)
+
+template events(): untyped =
+  bs.events
+
+template completions(): untyped =
+  bs.completions
+
+template subLock(): untyped =
+  bs.subLock
+
+template subCond(): untyped =
+  bs.subCond
+
+template subs(): untyped =
+  bs.subs
+
+template nextLocal(): untyped =
+  bs.nextLocal
+
+template bindingSubEnd(): untyped =
+  bs.bindingSubEnd
+
+template remoteBindings(): untyped =
+  bs.remoteBindings
+
+template callLock(): untyped =
+  bs.callLock
+
+template callCond(): untyped =
+  bs.callCond
+
+template calls(): untyped =
+  bs.calls
+
+template nextCall(): untyped =
+  bs.nextCall
 
 type FrameArgs = object
   p: ptr Pool
@@ -87,6 +189,7 @@ type FrameArgs = object
 
 proc runFrameAt(arg: pointer) =
   let a = cast[ptr FrameArgs](arg)
+  memberScope(a.p.member) # [G1110] also on a handover thread (G466)
   a.p.run(a.f[])
 
 when defined(lcnTestHooks):
@@ -94,6 +197,7 @@ when defined(lcnTestHooks):
     ## [DECISIONS G466] The module callback a frame goes to, or nil.
 
 proc poolLoop(p: ptr Pool) =
+  enterMember(p.member)
   markHostThread()
   while true:
     var f: seq[byte]
@@ -123,6 +227,7 @@ proc newPool(
     max: int, run: proc(f: seq[byte]) {.nimcall, gcsafe, raises: [].}
 ): ptr Pool =
   result = createShared(Pool)
+  result.member = currentMember()
   result.ch.open()
   initLock(result.lock)
   initCond(result.done)
@@ -170,23 +275,6 @@ proc stopPool(p: ptr Pool) =
 
 # Subscriptions ---------------------------------------------------------------------------
 
-type LocalSub = object
-  local: uint64
-  handler: LogosEventHandler
-  userData: pointer
-  outId: ptr LogosSubscriptionId
-  ready: bool ## `*outId` is written
-  failed: bool ## the subscribe failed: no delivery can come
-  id: uint64
-  next: ptr LocalSub
-
-var
-  subLock: Lock
-  subCond: Cond
-  subs: ptr LocalSub
-  nextLocal: Atomic[uint64]
-  currentDelivery {.threadvar.}: uint64
-
 proc findLocal(local: uint64): ptr LocalSub =
   ## Under `subLock`.
   var p = subs
@@ -204,18 +292,6 @@ proc unlink(s: ptr LocalSub) =
       p[] = s.next
       return
     p = addr p[].next
-
-var bindingSubEnd: SubscriptionEndSlot
-  ## [SPEC INTERFACE §2.5 l.1476] the binding's registration; the host has one
-  ## instance and one binding
-
-type RemoteHostBinding = object ## One `connect_remote` binding (G573).
-  handle: uint64
-  subEnd: SubscriptionEndSlot
-  reports: int ## [G712] event workers inside `subEnd`; under `subLock`
-  next: ptr RemoteHostBinding
-
-var remoteBindings: ptr RemoteHostBinding ## under `subLock`
 
 proc findRemote(handle: uint64): ptr RemoteHostBinding =
   ## Under `subLock`.
@@ -288,38 +364,6 @@ proc runDelivery(f: seq[byte]) =
   send(toMessage(LcnCarrierRcDelivered(local: d.local, seq: d.seq)))
 
 # Prepared calls --------------------------------------------------------------------------
-
-type
-  CallPhase = enum
-    hcOpen
-    hcCompleting
-    hcDone
-
-  Retains = enum ## a method whose answer this host reads before the module (RUN-0174)
-    rtNone = ""
-    rtEstablish = "establish_route"
-    rtRenew = "renew_route"
-
-  HostCall = object
-    local: uint64
-    complete: LogosAsyncCompleteFn
-    userData: pointer
-    retains: Retains
-    phase: CallPhase
-    received: bool ## its completion came
-    completer: int
-    next: ptr HostCall
-
-  Owned = object ## A completion's response and diagnostics, released by its owner.
-    response: ptr UncheckedArray[uint8]
-    message: cstring
-    detail: ptr UncheckedArray[uint8]
-
-var
-  callLock: Lock
-  callCond: Cond
-  calls: ptr HostCall
-  nextCall: Atomic[uint64]
 
 proc findCall(local: uint64): ptr HostCall =
   ## Under `callLock`.
@@ -429,12 +473,14 @@ proc submitOp(call: ptr LogosAsyncCall) {.cdecl.} =
   bindingEnter()
   let c = callOf(call)
   if c != nil:
+    memberScope(c.member)
     send(toMessage(LcnCarrierRcAsyncSubmit(call: c.local)))
 
 proc cancelOp(call: ptr LogosAsyncCall) {.cdecl.} =
   bindingEnter()
   let c = callOf(call)
   if c != nil:
+    memberScope(c.member)
     send(toMessage(LcnCarrierRcAsyncCancel(call: c.local)))
 
 proc releaseOp(call: ptr LogosAsyncCall) {.cdecl.} =
@@ -445,6 +491,7 @@ proc releaseOp(call: ptr LogosAsyncCall) {.cdecl.} =
   let c = callOf(call)
   if c == nil:
     return
+  memberScope(c.member)
   let id = nextId()
   discard request(toMessage(LcnCarrierRcAsyncRelease(id: id, call: c.local)), id)
   let me = getThreadId()
@@ -469,6 +516,22 @@ var asyncVtable = LogosAsyncCallVtable(
 
 # The Runtime Control vtable --------------------------------------------------------------
 
+proc bindingMember(b: ptr LogosRuntimeControlBinding): Member =
+  ## [G1110] The live member whose local binding `b` is: its `state` is the
+  ## member's handle. Nil once the member ended.
+  if b == nil:
+    return nil
+  memberOf(b.state)
+
+template enterBinding(b: ptr LogosRuntimeControlBinding) =
+  ## A local binding entry's start: its member current until the entry
+  ## returns; an ended member's binding refuses [G1110].
+  bindingEnter()
+  let entered = bindingMember(b)
+  if entered == nil:
+    return status(ecNotReady, "the module instance is released")
+  memberScope(entered)
+
 proc rcCallOp(
     binding: ptr LogosRuntimeControlBinding,
     `method`: cstring,
@@ -478,7 +541,7 @@ proc rcCallOp(
     outLen: ptr csize_t,
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE §5.2; RUNTIME §9] As `bindings.rcCallOp`.
-  bindingEnter()
+  enterBinding(binding)
   if outBuf == nil or outLen == nil:
     return status(ecInvalidParams, "null response outputs")
   outBuf[] = nil
@@ -524,7 +587,7 @@ proc rcSubscribeOp(
     outId: ptr LogosSubscriptionId,
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE l.3868; G178] As `rcevents.rcSubscribe`.
-  bindingEnter()
+  enterBinding(binding)
   if eventName == nil or handler.isNil or outId == nil:
     return status(ecInvalidParams, "a null event name, handler or subscription output")
   discard checkEventName(eventName).valueOr:
@@ -561,7 +624,7 @@ proc rcUnsubscribeOp(
     binding: ptr LogosRuntimeControlBinding, id: LogosSubscriptionId
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE l.3868; G178] As `rcevents.rcUnsubscribe`.
-  bindingEnter()
+  enterBinding(binding)
   let rid = nextId()
   var u = LcnCarrierRcUnsubscribe(id: rid, sub: uint64(id))
   if currentDelivery != 0:
@@ -594,7 +657,7 @@ proc rcMaterializeOp(
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE §5.2 l.3901-3924] A hosted consumer's handle
   ## (`consumer.nim`, part 4b-3.3).
-  bindingEnter()
+  enterBinding(binding)
   consumer.materialize(routeId, expectedRoot, schema, schemaLen, outRoute)
 
 var remoteRcVtable: LogosRuntimeControlVtable
@@ -622,6 +685,7 @@ proc remoteCallOp(
   let rb = remoteOf(binding)
   if rb == nil:
     return status(ecNotReady, "the remote binding is released")
+  memberScope(rb.member)
   let id = nextId()
   let a = request(
     toMessage(
@@ -654,6 +718,7 @@ proc remoteSubscribeOp(
   let rb = remoteOf(binding)
   if rb == nil:
     return status(ecNotReady, "the remote binding is released")
+  memberScope(rb.member)
   let s = createShared(LocalSub)
   s.local = nextLocal.fetchAdd(1) + 1
   s.handler = handler
@@ -692,6 +757,7 @@ proc remoteUnsubscribeOp(
   let rb = remoteOf(binding)
   if rb == nil:
     return status(ecNotReady, "the remote binding is released")
+  memberScope(rb.member)
   let rid = nextId()
   var u = LcnCarrierRcUnsubscribe(id: rid, sub: uint64(id), remote: Opt.some(rb.handle))
   if currentDelivery != 0:
@@ -727,6 +793,7 @@ proc remoteMaterializeOp(
       outRoute.vtable = nil
       outRoute.state = nil
     return status(ecNotReady, "the remote binding is released")
+  memberScope(rb.member)
   consumer.materialize(
     routeId,
     expectedRoot,
@@ -758,6 +825,7 @@ proc remoteReleaseOp(binding: ptr LogosRuntimeControlBinding) {.cdecl.} =
   let rb = remoteOf(binding)
   if rb == nil:
     return
+  memberScope(rb.member)
   rb.subEnd.suppress()
   let rid = nextId()
   discard request(toMessage(LcnCarrierRcReleaseRemote(id: rid, remote: rb.handle)), rid)
@@ -796,7 +864,9 @@ proc remotePrepareCallOp(
   let rb = remoteOf(binding)
   if rb == nil:
     return status(ecNotReady, "the remote binding is released")
+  memberScope(rb.member)
   let c = createShared(HostCall)
+  c.member = currentMember()
   c.local = nextCall.fetchAdd(1) + 1
   c.complete = callbacks.complete
   c.userData = callbacks.userData
@@ -838,6 +908,7 @@ proc remoteObserveSubscriptionEndOp(
   let rb = remoteOf(binding)
   if rb == nil:
     return status(ecNotReady, "the remote binding is released")
+  memberScope(rb.member)
   rb.subEnd.register(handler, userData)
 
 remoteRcVtable = LogosRuntimeControlVtable(
@@ -863,7 +934,7 @@ proc rcConnectRemoteOp(
 ): LogosResult {.cdecl.} =
   ## As `bindings.rcConnectRemoteOp`: the input checks here, the rest by the
   ## Runtime.
-  bindingEnter()
+  enterBinding(binding)
   if outBinding != nil:
     outBinding.vtable = nil
     outBinding.state = nil
@@ -888,6 +959,7 @@ proc rcConnectRemoteOp(
   if not a.hasRemote:
     return status(ecModule, "connect_remote succeeded without a binding handle")
   let rb = createShared(RemoteHostBinding)
+  rb.member = currentMember()
   rb.handle = a.remote
   withLock subLock:
     rb.next = remoteBindings
@@ -913,7 +985,7 @@ proc rcPrepareCallOp(
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE §2.9.1; RUNTIME §7.5] The checks `asynccall.prepare`
   ## makes first, then the Runtime prepares the call.
-  bindingEnter()
+  enterBinding(binding)
   if outCall == nil:
     return status(ecInvalidParams, "a null call output")
   if `method` == nil:
@@ -925,6 +997,7 @@ proc rcPrepareCallOp(
   checkAsyncCallbacks(callbacks).isOkOr:
     return status(error)
   let c = createShared(HostCall)
+  c.member = currentMember()
   c.local = nextCall.fetchAdd(1) + 1
   c.complete = callbacks.complete
   c.userData = callbacks.userData
@@ -968,7 +1041,7 @@ proc rcObserveSubscriptionEndOp(
     userData: pointer,
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE §2.5 l.1476-1484] Kept in the host (`subend`).
-  bindingEnter()
+  enterBinding(binding)
   {.cast(gcsafe).}:
     bindingSubEnd.register(handler, userData)
 
@@ -1005,6 +1078,10 @@ proc publishOp(
   ## event the module's contracts do not declare or whose data is not a value
   ## of its type; LOGOS_OK otherwise. The Runtime records no refused one.
   bindingEnter()
+  let entered = memberOf(userData) # [G1110] the member's handle
+  if entered == nil:
+    return CErrorCode(ord(ecNotReady))
+  memberScope(entered)
   let name = checkEventName(eventName).valueOr:
     return CErrorCode(ord(ecInvalidParams))
   if cborData == nil or cborDataLen == 0:
@@ -1049,20 +1126,20 @@ proc publishOp(
       break
   CErrorCode(ord(ecOk))
 
-var
-  bindingState: int ## [SPEC INTERFACE §5.2] non-null; the host has one instance
-  binding = LogosRuntimeControlBinding(vtable: addr rcVtable, state: addr bindingState)
-  accessState: int
+var accessState: int
+  ## [SPEC INTERFACE §2.9.3] non-null; the access reads the calling thread's
+  ## entry, whichever member's, so every member shares it
 
 proc hostServices*(): (
   ptr LogosRuntimeControlBinding, LogosPublishFn, pointer, LogosInvocationAccess
 ) =
   ## The instance's Runtime Control binding, publish callback (with its user
   ## data) and invocation access.
+  let m = currentMember()
   (
-    addr binding,
+    addr bs.binding,
     publishOp,
-    nil,
+    cast[pointer](m.handle), # [G1110] the publish callback's user data
     # [SPEC INTERFACE §2.9.3] The context of the provider entry running on
     # the calling thread (`endpoint.nim` makes it current), as direct.
     LogosInvocationAccess(state: addr accessState, current: entryframe.currentOp),
@@ -1071,6 +1148,11 @@ proc hostServices*(): (
 # Startup and frames from the main thread -------------------------------------------------
 
 proc initBinding*() =
+  ## Main thread, at startup: the current member's binding [G1110].
+  let m = currentMember()
+  let b = createShared(BindingState)
+  b.binding = LogosRuntimeControlBinding(vtable: addr rcVtable, state: m.handle)
+  m.parts[mpBinding] = b
   initLock(subLock)
   initCond(subCond)
   initLock(callLock)
