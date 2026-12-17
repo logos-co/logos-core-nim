@@ -261,6 +261,7 @@ type
     jkSubmit
     jkClosed
     jkSubEnd ## [G225] one subscription-end report (`subId`, `reason`)
+    jkWarm ## [IMPL] load the carrier's schema on this worker (`ensureLoop`)
 
   Job = object
     kind: JobKind
@@ -499,20 +500,12 @@ when defined(lcnTestHooks):
         result = j.link.subEnd.handlerKeyForTests
       of jkComplete:
         result = cast[pointer](j.call.complete)
-      of jkClosed, jkSubmit, jkQuit:
+      of jkClosed, jkSubmit, jkQuit, jkWarm:
         result = nil
 
 proc workerMain(m: Member) {.thread.} =
   enterMember(m)
   markHostThread()
-  # [IMPL] The carrier's schema loads once per thread (carrier_types), on the
-  # first message the thread encodes. A worker loads it before its first job,
-  # so a job never pays for it, and the worker `ensureLoop` starts takes that
-  # cost outside any stop. Measured on a channel-23 stop of S-18b (G260): the
-  # close report's first frame took 57 ms (orc, the Mac) and 277 ms (ASan,
-  # Linux), and the return mode's `stopConsumer` waits for it; on CI's
-  # sanitizer runners it pushed the host's end past the stop deadline.
-  discard carrierSchema()
   while true:
     var j: Job
     try:
@@ -533,22 +526,6 @@ proc workerMain(m: Member) {.thread.} =
       if workers.pending == 0:
         broadcast(workers.done)
   releasePerThread()
-
-proc startFirstWorker() =
-  ## [IMPL] Under `cl`, once the consumer's loop runs: one idle worker, so
-  ## the consumer's first job (a connection's close report during a stop, for
-  ## one) finds a thread already made and warm (`workerMain`).
-  var start = false
-  withLock workers.lock:
-    if workers.count == 0:
-      start = true
-      inc workers.count
-      inc workers.idle
-  if start:
-    try:
-      createThread(workers.threads[0], workerMain, currentMember())
-    except Exception:
-      carrierLost("a consumer worker cannot start")
 
 proc post(j: Job) =
   ## Any thread: one job; the pool grows while every worker is busy.
@@ -1415,6 +1392,8 @@ proc runJob(j: Job) =
     jobDone(j.call)
   of jkQuit:
     discard
+  of jkWarm:
+    discard carrierSchema()
 
 # Timeouts ----------------------------------------------------------------------------------
 
@@ -2150,7 +2129,17 @@ proc ensureLoop(): Result[void, string] =
     words[i] = transportWords[i]
   let config = ?transportOf(words)
   cloop = ?startTransport(config, consumerEvent, cast[pointer](currentMember()))
-  startFirstWorker()
+  # [IMPL; G1112] The carrier's schema loads once per thread (carrier_types),
+  # on the first message the thread encodes. The first worker loads it here, as
+  # a job of its own, outside any stop: the return mode's `stopConsumer` waits
+  # for every job, and the close report of a route a stop ends is often the
+  # consumer's first. Measured on S-18b's channel-23 stop (G260), that report's
+  # first frame took 57 ms (orc) and 114 ms (refc) on the Mac and 277 ms under
+  # ASan on Linux, and pushed the host's end past the stop deadline on CI's
+  # runners. A worker counts as busy while it loads, and one the pool adds
+  # later loads the schema only if its job needs it; so a report that goes to
+  # a later worker (the first one busy at the drain) still pays for the load.
+  post(Job(kind: jkWarm))
   ok()
 
 proc materialize*(

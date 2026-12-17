@@ -136,9 +136,10 @@ runs it with `lcn_member_run` on a thread of its choice. A member may run on ano
   the Runtime waits for follows `released` on the carrier in either mode. Once `_MODULE_destroy` has returned, no
   callback of the module's begins: no event handler, observer, subscription-end report or completion, whether of
   a route handle or of the Runtime Control binding (a module that left one open at destroy is at fault, as with a
-  leaked handle). The Runtime's stop waits for the process's end, so a program ends promptly after its last
-  member returns. It must then end the process with that status promptly: the Runtime
-  waits for the process's end (LDR-0117, LDR-0138), bounded by the stop deadline. [G1112]
+  leaked handle). A program ends the process with that status promptly after its last member returns: the
+  Runtime's stop waits for the process's end (LDR-0117, LDR-0138), bounded by the stop deadline, and the member's
+  own end in the return mode (its threads stopped and joined, its jobs run to their end) counts against that
+  deadline too. [G1112]
 - **Carrier loss ends the process** at once with status 70, without destroying the context, in every mode
   (RUNTIME l.909-911; RUN-0812): a frame that does not decode, an unexpected message, a reply to no request, the
   carrier's end before `released`. [SPEC RUNTIME l.909-911]

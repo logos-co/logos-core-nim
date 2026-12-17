@@ -4093,7 +4093,11 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     `memberRun` closes them too, before it stops the threads. A route handle's completion that is dropped marks the
     call done, so a module thread left in its release does not wait for it. `stopConsumer` lets every job left run
     to its end (none runs module code; a job may post another and grow the pool) before it counts the workers,
-    quits and joins them.
+    quits and joins them. So the consumer's first worker loads the carrier's schema, a per-thread load, as a job
+    of its own (`jkWarm`) when the consumer's loop starts: the close report of a route a stop ends is often the
+    consumer's first job, and on a cold worker its first frame pushed the host's end past S-18b's stop deadline
+    on CI's runners (run 49964227192: refc on macOS, asan, tsan and msan on Linux). A report that goes to a
+    worker the pool adds later still pays for the load.
   - **The two transport loops are guarded as the Runtime's port is** (`runtime/tport.nim`; Fable's code review
     §1): the endpoint's (`loopSubmit`, `closeLoop`) and the consumer's (`loopSubmit`, `stopConsumer`). Every submit
     counts itself and checks `stopping` before it touches the loop; the stop sets `stopping`, waits until no
