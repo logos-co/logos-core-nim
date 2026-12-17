@@ -14,8 +14,9 @@ typedef struct {
   char *const *fs_write;
   int fs_write_len;
   /* [G1117] The host program's own read-only paths (the sandbox entry's
-     extra): read only, never executable, whatever process_spawn says;
-     each canonical, as a grant is. NULL/0: none. */
+     extra): file-read* only, each canonical, as a grant is. A library loads
+     from them; under process_spawn's global process-exec a program there can
+     run, inheriting this sandbox. NULL/0: none. */
   char *const *extra_read;
   int extra_read_len;
   int net_outbound_tcp;

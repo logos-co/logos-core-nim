@@ -208,7 +208,8 @@ message the Runtime compiles from its settings, the backends' rules above. The p
 it brings itself, never a widening of network, process creation or limits:
 
 - **Its read-only paths** (at most 64): its own install files, each absolute, canonical, present and
-  not `/`. Read only, never execute, whatever `process_spawn` says; a library still loads from them.
+  not `/`. Read only; a library still loads from them. On Linux a program there is never executed; on
+  macOS, when `process_spawn` is granted, one can run, confined as the module is.
 - **Its kept descriptors** (at most 64): connected `AF_UNIX` stream or sequenced-packet sockets that
   are not listening, above 2 and none of the member's own.
 

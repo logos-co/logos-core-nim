@@ -756,6 +756,23 @@ when defined(posix) or defined(windows):
         check starts().len == before
         e2.finish()
 
+      test "[IMPL-DECISION G1121] an assignment to a program host_programs does not define, in a configuration built in code, fails the start; it never means module_host":
+        var cfg = programsConfig()
+        cfg.hostAssignments.byModule["probe_module"] = "gamma"
+        discard cfg.prepare()
+        let e = fixtureEngine(cfg)
+        discard e.create(probe(), "p").tryGet
+        let v = e.start("p").tryGet
+        check v.state != msReady
+        check v.failureOf == "other"
+        check e.diagnostics().anyIt(
+          "the start of p is refused: host program gamma is not one host_programs defines" in
+            it
+        )
+        check starts().len == 0
+        check hostsLeft().len == 0
+        e.finish()
+
       test "[IMPL-DECISION G1126] setHostProgram: a program set for a module starts at its next start; a running host keeps its program; none removes it; an undefined program or the Module Loader is refused and changes nothing":
         let cfg = programsConfig()
         discard cfg.prepare()

@@ -45,7 +45,8 @@ lcn.app_config = {
   ? builtin_orchestrator: bool,
   ; [G1121, G1122] The host program each module's (or instance's) Module Host
   ; runs: the entry naming the instance (with its module), else the module's
-  ; entry, else runtime.module_host. Each (module, instance) at most once, each
+  ; entry, else runtime.module_host. Each module's entry once and each
+  ; instance's entry once (a listed instance under its own module), each
   ; program one runtime.host_programs defines, never the Module Loader.
   ? host_program_assignments: [* lcn.app_host_program_assignment],
 }
@@ -98,8 +99,9 @@ lcn.app_host_program = {
 ; G795); absent or false: they turn it off.
 ; host_programs: the named host programs host_program_assignments choose from;
 ; they need module_host. require_host_assignment (G1127): a package-backed
-; instance in the process placement needs an assignment, or its start is
-; refused (realization-failed, naming the module).
+; instance in the process placement needs an assignment, or the Runtime
+; refuses its start before the Module Loader is called (classification
+; other, the reason naming the module).
 lcn.app_env_name = tstr .size (1..128)
 
 lcn.app_path = tstr .size (1..4096)

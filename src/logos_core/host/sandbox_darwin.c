@@ -324,10 +324,12 @@ int lcn_sandbox_darwin_apply(const lcn_sandbox_darwin_cfg_t *cfg,
 
   /* [G1117] The host program's own read-only paths: file-read* alone, which
      lets a library load under this default-deny profile (checked on macOS
-     27.2: dlopen from a path granted file-read* only). Not the
-     file-map-executable the fs-read rule above adds under process_spawn for
-     programs run from there: these paths are the host program's, not the
-     module's. */
+     27.2: dlopen from a path granted file-read* only). Leaving out
+     file-map-executable does not keep programs from running there: under
+     process_spawn the global (allow process-exec) lets one run, inheriting
+     this sandbox, and file-read* is enough (Fable's M2 code review, finding
+     3; test_sandbox_c "sandbox.entry"). The paths are the program's own, and
+     the module already holds process creation. */
   for (int i = 0; i < cfg->extra_read_len; i++) {
     char p[PATH_MAX];
     if (resolve_grant(cfg->extra_read[i], p, errbuf, errcap) != 0) {

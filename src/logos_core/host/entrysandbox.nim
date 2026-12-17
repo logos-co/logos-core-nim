@@ -11,7 +11,9 @@ import results
 
 type SandboxExtra* = object
   ## [G1117] What a host program adds: its own install files it reads after
-  ## the sandbox (read only, never executed as a program), and descriptors it
+  ## the sandbox (read only; never executed as a program on Linux, while on
+  ## macOS one there can run, confined, when the settings allow process
+  ## creation), and descriptors it
   ## opened before and keeps. Network, process creation and limits are the
   ## permission settings' alone: nothing here widens or narrows them.
   readOnly*: seq[string]
@@ -32,7 +34,7 @@ when EntrySupported:
   ): cint {.importc: "lcn_msb_one_thread", header: Header.}
 
   proc cCheckRead(
-    path: cstring, errbuf: ptr char, errcap: cint
+    index: cint, path: cstring, errbuf: ptr char, errcap: cint
   ): cint {.importc: "lcn_msb_check_read", header: Header.}
 
   proc cCheckKeep(
@@ -66,8 +68,8 @@ proc checkEntry*(extra: SandboxExtra, own: openArray[cint]): Result[void, string
     return err("more than " & $MaxExtra & " kept descriptors")
   when EntrySupported:
     ?cCall(cOneThread(addr errBuf[0], cint(errBuf.len)))
-    for p in extra.readOnly:
-      ?cCall(cCheckRead(cstring(p), addr errBuf[0], cint(errBuf.len)))
+    for i, p in extra.readOnly:
+      ?cCall(cCheckRead(cint(i), cstring(p), addr errBuf[0], cint(errBuf.len)))
     var seen: seq[cint]
     for fd in extra.keepFds:
       if fd <= 2:

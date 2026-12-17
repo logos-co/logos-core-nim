@@ -1228,6 +1228,15 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
         ]
       )
       check parse(c).rejects("host_program_assignments names instance probe-2 twice")
+      # A listed instance under another module could never apply: refused.
+      c.host_program_assignments =
+        Opt.some(@[assign("probe_module", "alpha", Opt.some("meter-1"))])
+      check parse(c).rejects(
+        "host_program_assignments names instance meter-1 under module probe_module, but modules lists it with module meter_module"
+      )
+      c.host_program_assignments =
+        Opt.some(@[assign("meter_module", "alpha", Opt.some("meter-1"))])
+      check parse(c).isOk
       c.host_program_assignments = Opt.some(@[assign(LoaderModuleName, "alpha")])
       check parse(c).rejects(
         "host_program_assignments names the reserved Module Loader"

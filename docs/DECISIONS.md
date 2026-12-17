@@ -4382,10 +4382,15 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   `sandbox.compileSandboxPolicy` compiles them). **Plan:** C1 §2.9; docs/HOST-PROGRAM.md §9.
 - **Decision:** `lcn_member_sandbox(m, extra, …)` takes `lcn_sandbox_extra_t`, at most 64 of each:
   - **`read_only`:** the program's own install files it reads after the sandbox. Each absolute, its own canonical
-    form (`realpath` gives it back), present, and not `/`. They are granted read only, never execute, whatever
-    `process_spawn` says: Linux, a Landlock read rule held to a grant's canonical check (no `EXECUTE`: a library
-    still maps, Landlock checks execute at `execve` only, G1061); macOS, `file-read*` alone, from which a library
-    loads (checked on macOS 27.2). Not a path from the program's arguments, environment, a package or a module.
+    form (`realpath` gives it back), present, and not `/`. They are granted read only: Linux, a Landlock read rule
+    held to a grant's canonical check (no `EXECUTE`: a library still maps, Landlock checks execute at `execve`
+    only, G1061; a program there is never executed, whatever `process_spawn` says); macOS, `file-read*` alone,
+    from which a library loads (checked on macOS 27.2), and from which, under `process_spawn`'s global
+    `process-exec`, a program can run, inheriting the sandbox (Fable's M2 code review, finding 3: the files are
+    the program's own and the module already holds process creation, so the text was corrected, not the rule).
+    Not a path from the program's arguments, environment, a package or a module. A refusal names the entry by
+    its position (`read_only[2] is not canonical`), never the path: it reaches the Loader's error, which names no
+    host path (LOADER l.633-635; the review's finding 2).
   - **`keep_fds`:** descriptors opened before and kept. Each above 2, none of the member's own (the carrier and
     fds 4 to 6), named once, and a connected `AF_UNIX` stream or sequenced-packet socket that is not listening
     (G1062's reasons: a datagram socket could reach any socket the user may write, a listening one hands out
@@ -4395,7 +4400,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - The plan said "above 6"; above 2 and not the member's is enough, since fd 3 is free once `lcn_host_start`
     moved the carrier above 64, and a program's first socket lands there.
 - **Tests:** `test_sandbox_c` "sandbox.entry" (a read-only path readable and a library loaded from it after the
-  sandbox, a path outside not; the kept socket carries the report; each refusal with its reason).
+  sandbox, a path outside not; the kept socket carries the report; each refusal with its reason, none naming a
+  path; with `process_spawn`, a program in the path refused on Linux and run on macOS).
 - **Status:** built 2026-12-17 (I221, C1 part D).
 
 ### G1118 — The sandbox entry closes every other descriptor, runs one member, and cannot be skipped
@@ -4462,11 +4468,14 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 ### G1122 — Which host program a Module Host runs
 - **Kind:** IMPL · **Specs:** none. **Plan:** C1 §2.10.
 - **Decision:** `lcn.app_config` gains `? host_program_assignments: [* {module, ? instance, program}]`.
-  - **Checked at create:** present means non-empty; each module, and each instance, once; each `program` one
-    `host_programs` defines; never the Module Loader's module or instance.
+  - **Checked at create:** present means non-empty; each module's entry once, and each instance's entry once
+    under any module; each `program` one `host_programs` defines; never the Module Loader's module or instance;
+    an instance that `modules` lists only under its own module (an entry under another could never apply:
+    Fable's M2 code review, finding 6).
   - **Precedence, as G561's `stop_deadlines`:** the entry naming the instance wins, when its `module` is the
-    instance's module (an entry naming the instance under another module does not apply); else the module's
-    entry; else `module_host`. Created instances (`create_module`) and package-backed ones resolve the same way,
+    instance's module (an entry naming a created instance under another module does not apply); else the module's
+    entry; else `module_host`. A configuration built in code (an `EngineConfig`) that names a program
+    `host_programs` does not define fails the start (`other`), never runs `module_host` (the review's finding 5). Created instances (`create_module`) and package-backed ones resolve the same way,
     by their module.
   - **Where:** `engine.realizeThroughLoader`, where the attempt's `hostsup.Host` is made, so starts, restarts and
     recoveries all look it up afresh.
@@ -4538,7 +4547,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   never reloads it, so without the call a newly installed module's assignment would wait for a restart.
   - `program` names one `host_programs` defines (else `INVALID_PARAMS` naming it, and nothing changes), or none to
     remove the module's entry (back to `module_host`). The module's name passes INTERFACE §1.5's check; the
-    Module Loader is refused.
+    Module Loader is refused; during shutdown it is `NOT_READY`, as its neighbours are.
   - **Module-wide only:** an instance's entry stays the configuration's, and it still wins.
   - **Hosts started afterwards** (starts, restarts, created instances) run it; a running host keeps its program.
     It is a Runtime-thread request (`rqSetHostProgram`), so it is ordered with starts.
@@ -4555,9 +4564,11 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Decision:** `lcn.app_runtime` gains `? require_host_assignment: true`. With it, a package-backed instance
   (a configured `package` entry, or a created instance of an installed package) placed in `process` with no
   assignment, instance or module, is refused at each start, restarts included, before its restart lock is taken
-  or a host is made: `loader-realization-failed`, the reason naming the module and the option (a reason that
-  names no host path, so it is not held internal). Configured entries that are not package-backed keep
-  `module_host`.
+  or a host is made. The Runtime refuses before it calls the Loader, so the classification is `other`, never
+  `loader-realization-failed` (RUNTIME l.3607-3608 keeps `loader-` for a typed error the bound Loader returned;
+  Fable's M2 code review, finding 1, which the plan had wrong too). The reason names the module and the option
+  and no host path, so it is not held internal, and the host's log has it ("the start of … is refused: …").
+  Configured entries that are not package-backed keep `module_host`.
   - logosd (D1) sets it and keeps its ordered write (the assignment, then the permission; removal in reverse), so
     its own path never trips it; Basecamp's installer check stays.
   - On Windows a package-backed process then needs an explicit assignment to a program whose path is the plain

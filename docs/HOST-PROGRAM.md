@@ -239,8 +239,8 @@ A host program passes `lcn_member_hooks_t` to `lcn_member_new`. Each hook may be
   assignment would wait for the node's restart. [G1126]
 - **Optionally, package-backed processes need an assignment.** With `runtime.require_host_assignment: true`, a
   package-backed instance placed in `process` with no assignment (instance or module) is refused at each start,
-  restarts included (`loader-realization-failed`, the message naming the module), whoever granted its
-  permissions. Configured entries that are not package-backed keep `module_host`. An explicit assignment to a
+  restarts included, by the Runtime before it calls the Loader (classification `other`, the reason naming the
+  module; the host's log says so too), whoever granted its permissions. Configured entries that are not package-backed keep `module_host`. An explicit assignment to a
   program whose path is the plain host is then how a deployment states that a module runs unsandboxed (Windows
   needs it). [G1127]
 - **`disclaim_responsibility`** (macOS): the spawn looks up `responsibility_spawnattrs_setdisclaim` with
@@ -309,8 +309,7 @@ const char *lcn_member_protocol(void);   /* §4's identifier */
   with `-d:noSignalHandler`, G340). It exports the `lcn_` functions above and, as every Nim library built with
   `libvisibility` does, its own `liblcn_memberNimMain` and `liblcn_memberNimDestroyGlobals` and BLAKE3's
   functions (`blake3_`, and on x86_64 Linux its assembly's `_blake3_` names; the flake check `lcn-member-link`).
-- **`lcn_member_sandbox` in this revision** takes no extra read-only paths or kept descriptors (§9): a non-empty
-  `lcn_sandbox_extra_t` is refused. They come with the sandbox entry's own part (C1 merge M2).
+- **`lcn_member_sandbox`** takes the program's extra read-only paths and kept descriptors (§9).
 - **Nix:** `packages.<system>.lcn-member`, or `lib.mkLcnMember { pkgs }` to build it from another nixpkgs (common's
   Nim overlay applied to it; whether Nim and the locked dependencies build there is the caller's check).
 - **Build the host program and the Runtime from one core revision** (§4).
@@ -336,8 +335,11 @@ process has one thread: before it starts a toolkit, a thread pool or anything el
   - **`read_only`**: the program's own install files it must read after the sandbox (its libraries, plugins, data
     files). Each absolute, canonical (the path is its own `realpath`), present, and not `/`. Read is enough to
     load a library: Landlock checks execute only at `execve` (G1061), and on macOS `file-read*` lets a library load
-    under a default-deny profile (checked on macOS 27.2). Never a path from the program's arguments
-    or environment, from a package or from a module.
+    under a default-deny profile (checked on macOS 27.2). A program there is never executed on Linux (no `EXECUTE`
+    in the rule); on macOS, when the permission settings allow process creation, one can run, inheriting the
+    sandbox. Never a path from the program's arguments or environment, from a package or from a module. A refusal
+    names the entry by its position (`read_only[2]`), never the path: it reaches the Loader's error (LOADER
+    l.633-635).
   - **`keep_fds`**: descriptors the program opened before the sandbox and keeps after it: a channel to another
     process, for example. Each above 2, none of the member's own (the carrier, fds 4 to 6), and a connected
     `AF_UNIX` stream or sequenced-packet socket that is not listening. A file or a listening socket is refused: an
@@ -346,6 +348,9 @@ process has one thread: before it starts a toolkit, a thread pool or anything el
   - At most 64 of each.
 - **Every other descriptor is closed,** besides 0 to 2, the member's own (the carrier, fds 4 to 6) and `keep_fds`,
   after the checks and before the sandbox: Linux `close_range`, macOS the process's own list. [G1118]
+  - **macOS guarded descriptors.** A system library may open a descriptor with a close guard, and closing one ends
+    the process with signal 9: the host is gone with no reason acknowledged. That fails closed, but call the entry
+    before anything that may open one (a framework's start-up, say), as the one-thread rule already asks.
 - **One member.** The sandbox confines the whole process to one member's policy: the entry refuses when the process
   made another member, and `lcn_member_new` refuses after it. [G1118]
 - **One thread.** The entry refuses to run in a process with more than one thread: Landlock binds the calling

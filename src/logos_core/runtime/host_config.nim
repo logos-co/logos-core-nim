@@ -1351,10 +1351,11 @@ proc checkHostPrograms(c: var HostConfig, r: LcnAppRuntime): Result[void, Config
 proc checkHostAssignments(
     c: var HostConfig, entries: Opt[seq[LcnAppHostProgramAssignment]]
 ): Result[void, ConfigError] =
-  ## [IMPL-DECISION G1122] `host_program_assignments`: each (module, instance)
-  ## at most once, each program one `host_programs` defines, never the Module
-  ## Loader. An instance entry names its module too: it applies only to that
-  ## module's instance of that id, a created one as well.
+  ## [IMPL-DECISION G1122] `host_program_assignments`: each module's entry
+  ## once and each instance's entry once, each program one `host_programs`
+  ## defines, never the Module Loader. An instance entry names its module too:
+  ## it applies only to that module's instance of that id, a created one as
+  ## well; for an instance `modules` lists, its module must be that one.
   if entries.isNone:
     return ok()
   if entries.get.len == 0:
@@ -1382,6 +1383,16 @@ proc checkHostAssignments(
       if i in c.hostAssignments.byInstance:
         return
           err(configError("host_program_assignments names instance " & i & " twice"))
+      for m in c.modules:
+        if m.instance == i and m.record.module != e.module:
+          # A mistake in the configuration: the entry could never apply
+          # (Fable's M2 code review, finding 6).
+          return err(
+            configError(
+              "host_program_assignments names instance " & i & " under module " &
+                e.module & ", but modules lists it with module " & m.record.module
+            )
+          )
       c.hostAssignments.byInstance[i] = (e.module, e.program)
     else:
       if e.module in c.hostAssignments.byModule:

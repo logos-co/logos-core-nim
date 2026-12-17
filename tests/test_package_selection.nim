@@ -1296,12 +1296,17 @@ when defined(posix):
       check refused.failure.isSome
       if refused.failure.isSome:
         let f = refused.failure.get
-        check f.classification == "loader-realization-failed"
+        # The Runtime refuses before it calls the Loader: `other`, not
+        # `loader-…` (RUNTIME l.3607-3608; Fable's M2 code review, finding 1).
+        check f.classification == "other"
         checkpoint(f.reason)
         check (
           "module " & MeterModule &
           " is package-backed and has no host program assignment"
         ) in f.reason
+      check e.diagnostics().anyIt(
+        "the start of m1 is refused: module " & MeterModule & " is package-backed" in it
+      )
       check e.setHostProgram(MeterModule, Opt.some("plain")).isOk
       let started = e.start("m1")
       checkpoint (if started.isErr: started.error.message else: "ok")

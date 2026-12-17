@@ -653,7 +653,9 @@ proc applySandbox*(
   ## [B-C2] Installs OS sandbox controls on the current (single-threaded)
   ## Module Host process BEFORE spawning any threads or calling `dlopen()`.
   ## [G1117] `extraRead`: the host program's own read-only paths (the sandbox
-  ## entry's), read only, never executable, whatever `pol` grants.
+  ## entry's), read only. Linux never executes a program there; macOS can,
+  ## confined, when `pol` allows process creation (Fable's M2 code review,
+  ## finding 3).
   when DirectStaticOnly:
     err("sandboxing is not supported in direct-static-only builds")
   elif defined(linux) and not defined(android):

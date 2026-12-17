@@ -90,31 +90,35 @@ int lcn_msb_one_thread(char *errbuf, int errcap) {
   return 0;
 }
 
-int lcn_msb_check_read(const char *path, char *errbuf, int errcap) {
+int lcn_msb_check_read(int index, const char *path, char *errbuf, int errcap) {
+  /* [LOADER l.633-635] The message reaches the Loader's error, which names no
+     host path: the entry is named by its position in read_only, which the
+     program knows (Fable's M2 code review, finding 2). */
+  char msg[160];
   if (!path || path[0] != '/') {
-    msb_err(errbuf, errcap, "a read-only path is not absolute");
+    snprintf(msg, sizeof msg, "read_only[%d] is not absolute", index);
+    msb_err(errbuf, errcap, msg);
     return -1;
   }
   if (path[1] == '\0') {
-    msb_err(errbuf, errcap, "a read-only path is /");
+    snprintf(msg, sizeof msg, "read_only[%d] is /", index);
+    msb_err(errbuf, errcap, msg);
     return -1;
   }
   if (strlen(path) >= PATH_MAX) {
-    msb_err(errbuf, errcap, "a read-only path is too long");
+    snprintf(msg, sizeof msg, "read_only[%d] is too long", index);
+    msb_err(errbuf, errcap, msg);
     return -1;
   }
   char resolved[PATH_MAX];
   if (!realpath(path, resolved)) {
-    char msg[PATH_MAX + 64];
-    snprintf(msg, sizeof msg, "the read-only path %s cannot be resolved", path);
+    snprintf(msg, sizeof msg, "read_only[%d] cannot be resolved", index);
     msb_errno(errbuf, errcap, msg, errno);
     return -1;
   }
   if (strcmp(resolved, path) != 0) {
-    char msg[PATH_MAX + 96];
     snprintf(msg, sizeof msg,
-             "the read-only path %s is not canonical (a symbolic link is on it, or . or ..)",
-             path);
+             "read_only[%d] is not canonical (a symbolic link is on it, or . or ..)", index);
     msb_err(errbuf, errcap, msg);
     return -1;
   }

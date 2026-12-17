@@ -15,7 +15,7 @@ int lcn_msb_one_thread(char *errbuf, int errcap);
 
 /* [G1117] 0 when `path` is absolute, its own canonical form, present and not
    `/`; else -1 with the reason in errbuf. Changes nothing. */
-int lcn_msb_check_read(const char *path, char *errbuf, int errcap);
+int lcn_msb_check_read(int index, const char *path, char *errbuf, int errcap);
 
 /* [G1117] 0 when `fd` is a connected AF_UNIX stream or sequenced-packet
    socket that is not listening; else -1 with the reason in errbuf. Changes

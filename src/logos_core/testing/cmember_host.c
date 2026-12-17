@@ -32,6 +32,7 @@
  *                          each: "closed <1: the --sandbox-open descriptor is
  *                          closed>", "read <path> <1: readable>",
  *                          "dlopen <1: loaded> <its lcn_probe_value()>",
+ *                          "exec <1: spawned>",
  *                          "new_member <1: made> <the refusal>", "end"
  *   --sandbox-keep-file=<f>, --sandbox-keep-listen=<sock>, --sandbox-keep-dgram,
  *   --sandbox-keep-fd=<n>  keeps a regular file, a listening socket, one end
@@ -40,6 +41,9 @@
  *   --sandbox-thread       starts a thread first
  *   --sandbox-probe=<path> reads <path> after the sandbox (repeatable, at most 8)
  *   --sandbox-dlopen=<lib> loads <lib> after the sandbox
+ *   --sandbox-exec=<prog>  spawns <prog> after the sandbox, with no arguments,
+ *                          no environment and the report closed in it, and
+ *                          waits for it
  *   --sandbox-new-member   asks for another member after the sandbox
  *
  * It ends with _exit(status): as the plain host, no exit handlers run (and a
@@ -49,6 +53,8 @@
 #endif
 #include <dlfcn.h>
 #include <errno.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -239,7 +245,7 @@ int main(int argc, char **argv) {
   const char *sb_read[8], *sb_probe[8];
   size_t n_read = 0, n_probe = 0;
   const char *sb_keep = NULL, *sb_keep_file = NULL, *sb_keep_listen = NULL;
-  const char *sb_open = NULL, *sb_dlopen = NULL;
+  const char *sb_open = NULL, *sb_dlopen = NULL, *sb_exec = NULL;
   int sb_keep_dgram = 0, sb_keep_fd = -1, sb_thread = 0, sb_new_member = 0;
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
@@ -258,6 +264,7 @@ int main(int argc, char **argv) {
     else if (strncmp(a, "--sandbox-keep-fd=", 18) == 0) sb_keep_fd = atoi(a + 18);
     else if (strncmp(a, "--sandbox-open=", 15) == 0) sb_open = a + 15;
     else if (strncmp(a, "--sandbox-dlopen=", 17) == 0) sb_dlopen = a + 17;
+    else if (strncmp(a, "--sandbox-exec=", 15) == 0) sb_exec = a + 15;
     else if (strcmp(a, "--sandbox-thread") == 0) sb_thread = 1;
     else if (strcmp(a, "--sandbox-new-member") == 0) sb_new_member = 1;
   }
@@ -343,6 +350,21 @@ int main(int argc, char **argv) {
       void *h = dlopen(sb_dlopen, RTLD_NOW | RTLD_LOCAL);
       int (*value)(void) = h ? (int (*)(void))dlsym(h, "lcn_probe_value") : NULL;
       dprintf(report, "dlopen %d %d\n", h != NULL, value ? value() : -1);
+    }
+    if (sb_exec) {
+      /* [G1117; Fable's M2 code review, finding 3] Linux never executes a
+         read-only path; macOS does under process_spawn, confined. */
+      (void)fcntl(report, F_SETFD, FD_CLOEXEC);
+      char *const av[] = {(char *)sb_exec, NULL};
+      char *const ev[] = {NULL};
+      pid_t pid = -1;
+      int rc = posix_spawn(&pid, sb_exec, NULL, NULL, av, ev);
+      if (rc == 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+        }
+      }
+      dprintf(report, "exec %d\n", rc == 0);
     }
     if (sb_new_member) {
       char why[512] = "";

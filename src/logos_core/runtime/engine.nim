@@ -5395,16 +5395,27 @@ proc realizeThroughLoader(st: State, a: Attempt) =
     if program.isNone and st.cfg.requireHostAssignment and x.packagePin.isSome and
         x.record.placement == "process":
       # [IMPL-DECISION G1127] A package-backed instance in a process of its own
-      # runs only the host program an assignment names.
+      # runs only the host program an assignment names. The Runtime refuses
+      # before it calls the Loader, so this is `other`, never `loader-…`
+      # (RUNTIME l.3607-3608; Fable's M2 code review, finding 1).
       let why =
         "module " & x.record.module &
         " is package-backed and has no host program assignment " &
         "(require_host_assignment)"
-      st.failAttempt(
-        a, Failure(kind: fkLoader, loader: lecRealizationFailed, reason: why)
-      )
-      st.finishAttempt(a)
-      return
+      st.diagnose("the start of " & x.id & " is refused: " & why)
+      fail(why)
+    let programIndex =
+      if program.isSome:
+        st.hostProgramIndex(program.get)
+      else:
+        -1
+    if program.isSome and programIndex < 0:
+      # [G1121] A configuration read from bytes, or `runtimeSetHostProgram`,
+      # never names an undefined program; an `EngineConfig` built in code can,
+      # and that never means `module_host` (Fable's M2 code review, finding 5).
+      let why = "host program " & program.get & " is not one host_programs defines"
+      st.diagnose("the start of " & x.id & " is refused: " & why)
+      fail(why)
     # [plan §2.6 step 3; G265] The carrier of the attempt's Module Host, whose
     # every lane-1 request is the attempt's own binding's. The attempt's
     # services hold the reference and outlive the host's last request.
@@ -5433,9 +5444,8 @@ proc realizeThroughLoader(st: State, a: Attempt) =
     a.services.adoptHost(h)
     h.forwardSubscriptionEnds()
     host = h
-    if program.isSome:
-      # [G1121] The configuration's check keeps every assignment defined.
-      h.setProgram(st.hostProgramIndex(program.get))
+    if programIndex >= 0:
+      h.setProgram(programIndex) # [G1121]
     if x.record.placement == "sandbox" and sandboxSupported() and
         not sandboxPolicyDroppedForTests():
       # [Track B; G280 option (a) for `sandbox`, G990; B-C3, B-C5] Compile OS
@@ -13448,7 +13458,9 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     # [IMPL-DECISION G1126] The module-wide assignment, for hosts started from
     # now on; a running host keeps its program. Nothing is written.
     let modOk = checkModuleName(q.module, system = false)
-    if modOk.isErr:
+    if st.shuttingDown:
+      q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    elif modOk.isErr:
       q.reply.answerError(ecInvalidParams, modOk.error)
     elif q.module == LoaderModuleName:
       q.reply.answerError(ecInvalidParams, "the Module Loader runs no host program")

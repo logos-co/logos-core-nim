@@ -1823,13 +1823,14 @@ when defined(posix) or defined(windows):
         )
         copyFile(lib, ro / libName)
 
-      proc entryMsg(id: uint64): LcnCarrierMessage =
+      proc entryMsg(id: uint64, processSpawn = false): LcnCarrierMessage =
         toMessage(
           LcnCarrierSandbox(
             id: id,
             artifact_path: art,
             net_outbound_scope: 0'u8,
             net_listen_scope: 0'u8,
+            process_spawn: processSpawn,
           )
         )
 
@@ -1911,14 +1912,46 @@ when defined(posix) or defined(windows):
           check ack.isSome and ack.get.id == 1 and ack.get.error.isNone
           if ack.isSome and ack.get.error.isSome:
             checkpoint("refused: " & ack.get.error.get)
-          check readReport(listener) == @[
-            "closed 1",
-            "read " & ro / "in.txt" & " 1",
-            "read " & outside / "out.txt" & " 0",
-            "dlopen 1 42",
-            "new_member 0 the process is sandboxed for another member: no member is made after it",
-            "end",
-          ]
+          check readReport(listener) ==
+            @[
+              "closed 1",
+              "read " & ro / "in.txt" & " 1",
+              "read " & outside / "out.txt" & " 0",
+              "dlopen 1 42",
+              "new_member 0 the process is sandboxed for another member: no member is made after it",
+              "end",
+            ]
+
+      test "[IMPL-DECISION G1117] with process_spawn, a program in the read-only path is never executed on Linux (no EXECUTE in its Landlock rule); on macOS it runs, confined as the module is":
+        if not hostFormC():
+          skip()
+        else:
+          requireLive()
+          entrySetup()
+          let prog = ro / "prog"
+          copyFile(hostProgram, prog)
+          check chmod(cstring(prog), Mode(0o755)) == 0
+          let keepSock = shortBase / "x.sock"
+          let listener = listenAt(keepSock)
+          defer:
+            discard posix.close(listener)
+          var r = startHost(
+            hostProgram,
+            args = entryArgs(
+              "--sandbox-read=" & ro,
+              "--sandbox-keep=" & keepSock,
+              "--sandbox-exec=" & prog,
+            ),
+          )
+          defer:
+            r.stop()
+          check r.send(entryMsg(4, processSpawn = true))
+          let ack = r.ackOf()
+          check ack.isSome and ack.get.error.isNone
+          if ack.isSome and ack.get.error.isSome:
+            checkpoint("refused: " & ack.get.error.get)
+          let spawned = when defined(macosx): "exec 1" else: "exec 0"
+          check readReport(listener) == @["closed 0", spawned, "end"]
 
       test "[IMPL-DECISION G1117] [IMPL-DECISION G1118] [IMPL-DECISION G1119] refused before anything changes, acknowledged with the reason, and the run ends with 70: a second thread; a read-only path that is /, relative, has a link on it or is absent; a kept file, listening socket, datagram socket, 0 to 2 or the member's own; another member made first":
         if not hostFormC():
@@ -1933,17 +1966,29 @@ when defined(posix) or defined(windows):
           defer:
             discard posix.close(second)
           for (args, why) in [
-            (@["--sandbox-thread"], "threads; call the sandbox entry before any thread starts"),
-            (@["--sandbox-read=/"], "a read-only path is /"),
-            (@["--sandbox-read=relative/ro"], "a read-only path is not absolute"),
-            (@["--sandbox-read=" & link], "is not canonical"),
-            (@["--sandbox-read=" & ework / "absent"], "cannot be resolved"),
+            (
+              @["--sandbox-thread"],
+              "threads; call the sandbox entry before any thread starts",
+            ),
+            (@["--sandbox-read=/"], "read_only[0] is /"),
+            (@["--sandbox-read=relative/ro"], "read_only[0] is not absolute"),
+            (
+              @["--sandbox-read=" & ro, "--sandbox-read=" & link],
+              "read_only[1] is not canonical",
+            ),
+            (@["--sandbox-read=" & ework / "absent"], "read_only[0] cannot be resolved"),
             (@["--sandbox-keep-file=" & ro / "in.txt"], "is not a socket"),
-            (@["--sandbox-keep-listen=" & shortBase / "l.sock"], "is a listening socket"),
+            (
+              @["--sandbox-keep-listen=" & shortBase / "l.sock"],
+              "is a listening socket",
+            ),
             (@["--sandbox-keep-dgram"], "is not a stream or sequenced-packet socket"),
             (@["--sandbox-keep-fd=5"], "is the member's own"),
             (@["--sandbox-keep-fd=2"], "is 0, 1 or 2"),
-            (@["--two-members=" & secondSock & ",", "--second-first"], "the process holds another member"),
+            (
+              @["--two-members=" & secondSock & ",", "--second-first"],
+              "the process holds another member",
+            ),
           ]:
             checkpoint($args)
             removeFile(shortBase / "l.sock")
@@ -1955,6 +2000,8 @@ when defined(posix) or defined(windows):
             check ack.isSome and ack.get.error.isSome and why in ack.get.error.get
             if ack.isSome and ack.get.error.isSome:
               checkpoint(ack.get.error.get)
+              # [LOADER l.633-635] It reaches the Loader's error: no host path.
+              check ework notin ack.get.error.get
             check r.waitExit() and r.exitedWith == ExitCarrierLost
 
       test "[IMPL-DECISION G1114] [IMPL-DECISION G1117] under --sandbox a hello naming another protocol is refused before the sandbox message is read":
@@ -1968,7 +2015,9 @@ when defined(posix) or defined(windows):
           )
           defer:
             r.stop()
-          check r.send(toMessage(LcnCarrierHello(protocol: "lcn.carrier/" & repeat('0', 64))))
+          check r.send(
+            toMessage(LcnCarrierHello(protocol: "lcn.carrier/" & repeat('0', 64)))
+          )
           discard r.send(entryMsg(3)) # it may have ended already
           let m = r.next()
           check m.kindOf == $LcnCarrierMessageKind.lcn_Carrier_hello_refused

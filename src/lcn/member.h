@@ -56,11 +56,13 @@ void lcn_host_start(int argc, char **argv, lcn_member_fds_t *out);
 
 /* §9. What the program adds to the policy (G1117), at most 64 of each.
  * read_only: its own install files it reads after the sandbox (libraries,
- * plugins, data), each absolute, canonical, present and not "/"; read only,
- * never executed as a program. keep_fds: descriptors it opened before and
- * keeps, each above 2, none of the member's (the carrier, fds 4 to 6), and a
- * connected AF_UNIX stream or sequenced-packet socket that is not listening. Network, process creation and limits are the
- * permission settings' alone. */
+ * plugins, data), each absolute, canonical, present and not "/"; read only. A
+ * library loads from them. On Linux a program there is never executed; on
+ * macOS, when the permission settings allow process creation, one can run,
+ * confined as the module is. keep_fds: descriptors it opened before and keeps,
+ * each above 2, none of the member's (the carrier, fds 4 to 6), and a
+ * connected AF_UNIX stream or sequenced-packet socket that is not listening.
+ * Network, process creation and limits are the permission settings' alone. */
 typedef struct {
   uint32_t size; /* sizeof(lcn_sandbox_extra_t) */
   const char *const *read_only;
