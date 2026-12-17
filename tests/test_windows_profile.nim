@@ -1125,8 +1125,9 @@ when defined(windows):
     test "[IMPL-DECISION G750] a process that ends while it starts children leaves none behind: each is in its job from its first moment":
       # The storm runs in a job of the test's own. The job it starts its children
       # in nests inside that one and neither lets a process break away, so this
-      # one counts every process the storm started, and nothing else. (A parent
-      # PID, which Windows reuses, can name an earlier process's children.)
+      # one counts every process the storm started. It holds the storm too, and
+      # any console host Windows starts for them, but no older process, as a
+      # parent PID can: Windows reuses PIDs.
       for round in 0 ..< 5:
         var outer = createKillOnCloseJob().expect("job")
         try:
@@ -1135,24 +1136,29 @@ when defined(windows):
             )
             .expect("spawn spawn-storm")
           let stormCreated = createdAt(storm.procHandle)
-          check waitProcess(storm, 30_000).get == 0'u32
+          # 3: no child started in 10 s.
+          let code = waitProcess(storm, 30_000).get
+          check code == 0'u32
           closeProcess(storm)
           var active = jobActiveCount(outer).expect("count")
           let until = getMonoTime() + initDuration(seconds = 10)
           while active > 0 and getMonoTime() < until:
             sleep(100)
             active = jobActiveCount(outer).expect("count")
-          # The storm started children, and they were counted here.
-          let started = jobTotalProcesses(outer)
-          check started > 1
+          # Its children were counted here.
+          let held = jobTotalProcesses(outer)
+          check held > 1
           if active > 0:
             checkpoint "round " & $round & ": the storm, created " &
-              fileTimeText(stormCreated) & ", started " & $(started - 1) & "; " & $active &
-              " outlived it:"
-            for pid in jobProcessIds(outer):
+              fileTimeText(stormCreated) & "; " & $held &
+              " processes in the job in all, " & $active & " still:"
+            let ids = jobProcessIds(outer)
+            for pid in ids:
               checkpoint "  " & describeInJob(pid, outer, stormCreated, "the storm")
+            if ids.len < int(active):
+              checkpoint "  (the job's process-id list names " & $ids.len & ")"
           check active == 0
-          if active > 0:
+          if code != 0 or held <= 1 or active > 0:
             break
         finally:
           discard terminateJob(outer)

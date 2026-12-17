@@ -15,13 +15,14 @@
 ##   pair-rusher <dir> <stopFile>: connects to every socket file that appears in
 ##     <dir>, until <stopFile> exists; writes how many connections it made there
 ##   spawn-storm: many threads start children in one kill-on-close job, and the
-##     process ends while they do
+##     process ends while they do, 400 ms after the first child started; with 3
+##     when none started in 10 s
 ##   unelevated <role> <args...>: runs that role with this user's unelevated
 ##     token (Administrators deny-only, no administrative privileges), and ends
 ##     with its exit code
 
 when defined(windows):
-  import std/[monotimes, os, strutils, times, widestrs]
+  import std/[atomics, monotimes, os, strutils, times, widestrs]
   import logos_sdk_common/base/hex
   import ../../src/logos_core/durable
   import ../../src/logos_core/transport/io/[endpoint, sock, winhandoff]
@@ -331,12 +332,13 @@ when defined(windows):
   ): cint {.importc: "TerminateProcess", stdcall, dynlib: "kernel32".}
 
   var stormJob: WinJob
+  var stormStarted: Atomic[int]
 
   proc storm(x: int) {.thread.} =
     {.cast(gcsafe).}:
       let exe = getAppFilename()
       while true:
-        discard spawnProcessEx(
+        let child = spawnProcessEx(
           exe,
           quoteShellCommand([exe, "sleep", "20000"]),
           [],
@@ -344,6 +346,8 @@ when defined(windows):
           [],
           job = stormJob,
         )
+        if child.isOk:
+          stormStarted.atomicInc()
 
   proc roleSpawnStorm(): int =
     stormJob = createKillOnCloseJob().valueOr:
@@ -351,6 +355,12 @@ when defined(windows):
     var threads: array[12, Thread[int]]
     for i in 0 ..< threads.len:
       createThread(threads[i], storm, i)
+    # A storm that started no child would show nothing: it ends with 3 then.
+    let until = getMonoTime() + initDuration(seconds = 10)
+    while stormStarted.load == 0 and getMonoTime() < until:
+      sleep(5)
+    if stormStarted.load == 0:
+      discard terminateProcess(currentProcess(), 3)
     sleep(400)
     discard terminateProcess(currentProcess(), 0)
     0
