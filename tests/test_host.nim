@@ -3022,8 +3022,10 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
         discard posix.close(silent.fd)
       # spawned with the supervisor's descriptors, it never answers on fd 3. The
       # child has no PATH, and a Nix sandbox's /bin/sh has no `sleep` of its
-      # own, so the script names it by its absolute path.
-      let sleepExe = findExe("sleep")
+      # own, so the script names it by its absolute path: the link's, since
+      # Nix's `sleep` links to the multi-call `coreutils`, which picks the
+      # program from the name it is run by.
+      let sleepExe = findExe("sleep", followSymlinks = false)
       doAssert sleepExe.len > 0
       let neverReady = work / "g1200-never-ready"
       writeFile(neverReady, "#!/bin/sh\nexec " & sleepExe & " 60\n")
