@@ -1611,19 +1611,26 @@ when defined(posix):
           stopAndDestroy(rtA)
         let t0 = getMonoTime()
         let est = establishOn(rcA, "k-unresp", meterRoot, Opt.some("fac-unresp"))
-        let ms = (getMonoTime() - t0).inMilliseconds
+        let tEnd = getMonoTime()
+        let ms = (tEnd - t0).inMilliseconds
+        # the unanswered call alone, from its Request's arrival at the target to
+        # the answer: the connect and the Hello before it are not the cap's, and
+        # a sanitized build on a loaded host can take seconds for them
+        let tReq = st.firstRequestTicks.load
+        let callMs = (tEnd.ticks - tReq) div 1_000_000
         checkpoint(
           "establish through the unanswered facade: " & $est.code & " " & est.msg &
-            " after " & $ms & " ms"
+            " after " & $ms & " ms, its call " & $callMs & " ms"
         )
-        echo "  the facade's refresh answered after ", ms, " ms"
+        echo "  the facade's refresh answered after ",
+          ms, " ms, its call after ", callMs, " ms"
         check est.code == ecNotReady
         # the unanswered call's own deadline (`callSyncTimed`), not a refused
         # dial, which is NOT_READY too
         check est.msg == "timed out waiting for remote Runtime Control response"
-        # the connect and the Hello, then 500 ms: under the 5 s default the
-        # unanswered call alone would take 5 s
-        check ms < 5_000
+        check tReq > 0
+        # 500 ms configured; at the 5 s default the call alone takes 5 s
+        check callMs < 2_500
 
   # ========================================================================================
   # Suite 4: Durable trust-mark continuity & exposure persistence (A-C1, G408, G412 Q4)

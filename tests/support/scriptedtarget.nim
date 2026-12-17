@@ -7,7 +7,7 @@
 ## unresponsive RC mode (for G575 stop deadline enforcement).
 
 when defined(posix) or defined(windows):
-  import std/[atomics, os]
+  import std/[atomics, monotimes, os]
   when defined(posix):
     import std/posix
     import chronos/selectors2
@@ -118,6 +118,9 @@ when defined(posix) or defined(windows):
         ## the code of the ProtocolError that answered the Hello response, or a
         ## length over the limit; -1: none
       cancels*: Atomic[int] ## in smUnresponsiveRc
+      firstRequestTicks*: Atomic[int64]
+        ## in smUnresponsiveRc: the monotonic time (`getMonoTime().ticks`) the
+        ## first Request came at, 0 before one did (G1200)
       subscribes*, unsubscribes*: Atomic[int]
       emit*: Atomic[int] ## how many Events each subscription has had in all
       pumps: int ## on the server's thread: the `pumpSpawned` that have not ended
@@ -392,6 +395,8 @@ when defined(posix) or defined(windows):
         if rf.isErr or rf.get.isNone:
           return
         discard t.rcRequests.fetchAdd(1)
+        var none = 0'i64
+        discard t.firstRequestTicks.compareExchange(none, getMonoTime().ticks)
         let dm = decodeMessage(rf.get.get.body, defaultLimits().payloadDepth)
         if dm.isOk and dm.get.kind == mkCancel:
           discard t.cancels.fetchAdd(1)
