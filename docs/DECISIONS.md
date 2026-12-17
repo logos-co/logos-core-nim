@@ -3675,6 +3675,15 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   queued call refused and had none: a call was refused while a worker was free, which is not the capacity
   limit MODULE_ERROR stands for. `test_async` finds the refused calls by outcome; a test hook
   (`setLateCallWorkerForTests`, under `lcnTestHooks`) starts the 128th worker late or never.
+- **Test timing, 2026-12-17 (CI runs on 4c0e7034 and 6020fa33, MSan and ASan; reviewed by Fable):** the
+  case "a call worker that never takes a job" times the fallback by the Runtime's and the call workers'
+  own clocks, not by when it sees the held calls. A worker takes its call long before it reaches the
+  meter's gate when 127 of them build the route's contract at once on a loaded host (3.9 s on one CPU
+  under ASan), while the long bound runs from the take; so a check timed from the held calls failed
+  with a correct Runtime. A second hook under `lcnTestHooks`, `refusedCallsForTests`, gives each
+  refused call's time and the latest take the Runtime had seen then; the case checks at least half a
+  period from that take to each refusal and between the two refusals, then lets the late worker go. The
+  Runtime's behaviour is unchanged.
 
 ### G243 — A static record that names a binding the host never registered
 - **Kind:** FREE · **Specs:** RUNTIME §13 (static registration, `start`), l.3442.

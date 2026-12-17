@@ -1476,23 +1476,33 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
     var calls: seq[LogosAsyncCall]
     for i in 0 ..< N:
       calls.add(h.started(req(19), addr many[i]))
-    check waitUntil(
-      proc(): bool =
-        held.load == before + MaxCallWorkers + MaxNestedCallWorkers - 1,
-      Holds,
-    )
-    # The 128th worker is not busy, so nothing is refused after `refuseDelay`.
-    sleep(Period div 2)
-    check completed(N).len == 0
+    # [G242 revised] The times are the Runtime's and the call workers' own:
+    # the Runtime's clock runs from a take, and a worker reaches the meter's
+    # gate long after it takes its call when 127 of them build the route's
+    # contract at once on a loaded host. Seconds on one CPU under ASan, and on
+    # CI's sanitizer runners (the core runs on 4c0e7034 and 6020fa33), so a
+    # test that timed from the held calls saw the first refusal too early.
     const Completes = 60 * Slow ## seconds
     check waitUntil(
       proc(): bool =
-        completed(N).len >= 1,
+        e.refusedCallsForTests().len >= 2,
       Completes,
     )
-    # One each period: no other for half of one.
-    sleep(Period div 2)
-    check completed(N).len == 1
+    # Read before the late worker goes; it then takes the call a third refusal,
+    # a Period after the second, would refuse.
+    let stalls = e.refusedCallsForTests()
+    setLateCallWorkerForTests(-1, 0)
+    check stalls.len == 2
+    if stalls.len >= 2:
+      # The 128th worker is not inside a job, so nothing is refused
+      # `refuseDelay` after the last take, and the clock starts again at each
+      # refusal: one refusal each Period. Half a Period allows for the
+      # Runtime's `now`: it is read at the start of a pass, before the deferred
+      # locks and evaluations, so a take seen in that pass may come after it.
+      const Half = int64(Period div 2) * 1_000_000 ## ns
+      check stalls[0].at - stalls[0].take >= Half
+      check stalls[1].at - stalls[1].take >= Half
+      check stalls[1].at - stalls[0].at >= Half
     check waitUntil(
       proc(): bool =
         completed(N).len >= 2,
@@ -1504,14 +1514,16 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
       check many[i].codeOf == ecModule
       check many[i].messageOf == "no call worker is available"
     check e.diagnostics().countIt("a call worker did not take a queued call" in it) == 2
-    # Once it starts, it takes the one call left; nothing more is refused.
-    setLateCallWorkerForTests(-1, 0)
+    # Once it starts, it takes the one call left; nothing more is refused. The
+    # other workers may still be building the contract.
     check waitUntil(
       proc(): bool =
-        held.load == before + MaxCallWorkers + MaxNestedCallWorkers
+        held.load == before + MaxCallWorkers + MaxNestedCallWorkers,
+      Holds,
     )
     sleep(3 * 100 * Slow)
     check completed(N) == refused
+    check e.refusedCallsForTests().len == 2
     check not e.diagnostics().anyIt("every call worker is busy" in it)
     gate.store(false)
     for i in 0 ..< N:

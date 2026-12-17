@@ -1742,6 +1742,15 @@ type
     when defined(lcnTestHooks):
       faults*: LoaderFaultBox ## [D27 revised; plan §2.12] the injected faults
       ownFaults*: bool ## `faults` is the engine's own, freed with it
+      takeAtForTests*: Atomic[int64]
+        ## [G242 revised] the latest time a call worker took a job, in
+        ## `MonoTime` ticks (ns): the largest stamp, each written after
+        ## `callTaken` counts its take
+      refusalsForTests*: Atomic[int] ## [G242 revised] queued calls refused
+      refusedAtForTests*: array[8, Atomic[int64]]
+        ## [G242 revised] when each of the first eight was refused (ticks)
+      refusedTakeForTests*: array[8, Atomic[int64]]
+        ## [G242 revised] the latest take the Runtime had seen then (ticks)
 
   Engine* = ptr Shared
 

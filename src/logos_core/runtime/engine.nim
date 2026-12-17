@@ -655,6 +655,10 @@ type
     callMoved: MonoTime
       ## [G242 revised] the last time a call worker was seen to take a job, or
       ## one finished
+    when defined(lcnTestHooks):
+      takeSeenAt: int64
+        ## [G242 revised] `Shared.takeAtForTests` when the Runtime last saw
+        ## `callTaken` move
     liveAttempts: HashSet[string]
       ## attempt tokens whose bindings are valid: from acceptance until the
       ## context they made is destroyed, or their outcome is final
@@ -959,6 +963,14 @@ proc activation(s: ptr Shared, job: CallJob) =
     )
   )
 
+when defined(lcnTestHooks):
+  proc noteTakeForTests(s: ptr Shared) =
+    ## [G242 revised] The take's time, kept if it is the latest: workers race.
+    let t = getMonoTime().ticks
+    var seen = s.takeAtForTests.load
+    while seen < t and not s.takeAtForTests.compareExchangeWeak(seen, t):
+      discard
+
 proc callWorkerLoop(s: ptr Shared) =
   while true:
     var job: CallJob
@@ -972,6 +984,8 @@ proc callWorkerLoop(s: ptr Shared) =
     # sent, a refused call it only discards included.
     s.callInJob += 1
     s.callTaken += 1
+    when defined(lcnTestHooks):
+      s.noteTakeForTests()
     case job.kind
     of cjQuit:
       discard
@@ -997,6 +1011,15 @@ when defined(lcnTestHooks):
     ## spawn waits.
     lateCallWorkerMs.store(ms)
     lateCallWorker.store(max(index + 1, 0))
+
+  proc refusedCallsForTests*(e: Engine): seq[tuple[at, take: int64]] =
+    ## [G242 revised] Each queued call refused so far, from either bound (the
+    ## first eight): when, and the latest call worker's take the Runtime had
+    ## seen then, in `MonoTime` ticks (ns). The take may be earlier than the
+    ## last one the Runtime saw, never later.
+    let n = min(e.refusalsForTests.load, e.refusedAtForTests.len)
+    for i in 0 ..< n:
+      result.add((e.refusedAtForTests[i].load, e.refusedTakeForTests[i].load))
 
   proc armLateCallWorker(s: ptr Shared) =
     if lateCallWorker.load == s.callSpawned + 1:
@@ -1734,6 +1757,13 @@ proc refuseQueuedCall(st: State, stalled = false) =
   )
   for a in waiting:
     if asyncOf(a.call).refuseQueued(failure(ecModule, "no call worker is available")):
+      when defined(lcnTestHooks):
+        let s = st.shared
+        let n = s.refusalsForTests.load
+        if n < s.refusedAtForTests.len:
+          s.refusedAtForTests[n].store(getMonoTime().ticks)
+          s.refusedTakeForTests[n].store(st.takeSeenAt)
+        s.refusalsForTests.store(n + 1)
       st.diagnose(
         if stalled:
           "a queued call was refused: a call worker did not take a queued call"
@@ -1779,10 +1809,17 @@ proc checkStarvation(st: State, now: MonoTime) =
         st.callClock = now
         st.callMoved = now
     else:
+      when defined(lcnTestHooks):
+        # Read before `callTaken`, and a take is stamped after it is counted:
+        # a take stamped here is one the Runtime sees, though one it sees may
+        # not be stamped yet.
+        let takeAt = s.takeAtForTests.load
       let taken = s.callTaken.load
       if taken != st.callTakenSeen:
         st.callTakenSeen = taken
         st.callMoved = now
+        when defined(lcnTestHooks):
+          st.takeSeenAt = takeAt
       if s.callInJob.load < s.callSpawned:
         st.callClock = now
         if now - st.callMoved >= st.limits.refuseDelay * CallStallFactor:
