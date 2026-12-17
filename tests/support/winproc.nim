@@ -2,6 +2,7 @@
 ## look at the real Module Host and logos_remote processes.
 
 when defined(windows):
+  import std/times
   import ../../src/logos_core/transport/io/winhandoff
 
   proc spawnWith*(
@@ -102,18 +103,106 @@ when defined(windows):
     h: uint, e: ptr ProcessEntry
   ): cint {.importc: "Process32Next", stdcall, dynlib: "kernel32".}
 
-  proc childrenOf*(pid: int): seq[int] =
-    ## The live processes that `pid` started, itself alive or not.
+  proc entryOf(pid: int): ProcessEntry =
+    ## `pid`'s entry in a process snapshot; `pid` 0 when it has none.
     let h = snapshot(0x2'u32, 0) # TH32CS_SNAPPROCESS
     defer:
       discard closeHandle(h)
     var e = ProcessEntry(size: uint32(sizeof(ProcessEntry)))
     var more = process32First(h, addr e) != 0
-    doAssert more
     while more:
-      if int(e.parent) == pid:
-        result.add(int(e.pid))
+      if int(e.pid) == pid:
+        return e
       more = process32Next(h, addr e) != 0
+
+  proc queryInformationJobObject(
+    job: uint, class: uint32, info: pointer, size: uint32, ret: ptr uint32
+  ): cint {.importc: "QueryInformationJobObject", stdcall, dynlib: "kernel32".}
+
+  proc isProcessInJob(
+    p, job: uint, res: ptr cint
+  ): cint {.importc: "IsProcessInJob", stdcall, dynlib: "kernel32".}
+
+  type
+    JobAccounting = object ## JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+      user, kernel, periodUser, periodKernel: int64
+      pageFaults, total, active, terminated: uint32
+
+    JobProcessIds = object ## JOBOBJECT_BASIC_PROCESS_ID_LIST, room for 1024
+      assigned, listed: uint32
+      ids: array[1024, uint]
+
+  proc jobTotalProcesses*(job: WinJob): int =
+    ## How many processes `job` has held, those of the jobs nested in it and
+    ## those that ended included.
+    var info: JobAccounting
+    doAssert queryInformationJobObject(
+      uint(job.handle), 1, addr info, uint32(sizeof(info)), nil
+    ) != 0 # JobObjectBasicAccountingInformation
+    int(info.total)
+
+  proc jobProcessIds*(job: WinJob): seq[int] =
+    ## The processes in `job` and in the jobs nested in it, the first 1024.
+    var list: JobProcessIds
+    # ERROR_MORE_DATA past 1024 still fills the list.
+    discard queryInformationJobObject(
+      uint(job.handle), 3, addr list, uint32(sizeof(list)), nil
+    ) # JobObjectBasicProcessIdList
+    for i in 0 ..< min(int(list.listed), list.ids.len):
+      result.add(int(list.ids[i]))
+
+  proc createdAt*(process: uint64): int64 =
+    ## When the process behind the handle `process` was created, in 100 ns
+    ## since 1601 (UTC); 0 when that cannot be read.
+    var c, e, k, u: FileTime
+    if getProcessTimes(uint(process), addr c, addr e, addr k, addr u) == 0:
+      return 0
+    int64(uint64(c.high) shl 32 or uint64(c.low))
+
+  proc fileTimeText*(t: int64): string =
+    ## A time `createdAt` gave, as UTC to the microsecond.
+    if t == 0:
+      return "unknown"
+    let unix = t - 116_444_736_000_000_000 # 1601 to 1970, in 100 ns
+    initTime(unix div 10_000_000, int(unix mod 10_000_000) * 100).utc.format(
+      "yyyy-MM-dd'T'HH:mm:ss'.'ffffff'Z'"
+    )
+
+  proc describeInJob*(pid: int, job: WinJob, since: int64, sinceWhat: string): string =
+    ## For a failure's evidence: `pid`'s image name, parent PID and creation
+    ## time, that time also from `since` (a `createdAt` time, of `sinceWhat`),
+    ## and whether it is still in `job`. The handle held meanwhile keeps `pid`
+    ## from being reused.
+    let h = openProcess(0x1000'u32, 0, uint32(pid)) # ..._QUERY_LIMITED_INFORMATION
+    if h == 0:
+      return "process " & $pid & ": gone"
+    defer:
+      discard closeHandle(h)
+    var inJob: cint
+    let member = isProcessInJob(h, uint(job.handle), addr inJob) != 0 and inJob != 0
+    let created = createdAt(uint64(h))
+    var e = entryOf(pid)
+    let image =
+      if e.pid == 0:
+        "?"
+      else:
+        $cast[cstring](addr e.exe[0])
+    let parent =
+      if e.pid == 0:
+        "?"
+      else:
+        $e.parent
+    result =
+      "process " & $pid & " " & image & ", parent " & parent & ", created " &
+      fileTimeText(created)
+    if created != 0 and since != 0:
+      let ms = (created - since) div 10_000
+      result.add(
+        " (" & (if ms >= 0: "+" else: "") & $ms & " ms from " & sinceWhat &
+          "'s creation)"
+      )
+    if not member:
+      result.add(", no longer in the job")
 
   proc getConsoleProcessList(
     pids: ptr uint32, n: uint32

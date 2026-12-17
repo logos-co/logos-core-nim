@@ -1123,21 +1123,40 @@ when defined(windows):
         discard fdClose(fd)
 
     test "[IMPL-DECISION G750] a process that ends while it starts children leaves none behind: each is in its job from its first moment":
+      # The storm runs in a job of the test's own. The job it starts its children
+      # in nests inside that one and neither lets a process break away, so this
+      # one counts every process the storm started, and nothing else. (A parent
+      # PID, which Windows reuses, can name an earlier process's children.)
       for round in 0 ..< 5:
-        let p = startProcess(winPeerExe, args = ["spawn-storm"], options = {})
-        let pid = p.processID
-        check p.waitForExit(30_000) == 0
-        p.close()
-        var left = childrenOf(pid)
-        let until = getMonoTime() + initDuration(seconds = 10)
-        while left.len > 0 and getMonoTime() < until:
-          sleep(100)
-          left = childrenOf(pid)
-        for c in left:
-          discard runCmdOk("taskkill /f /pid " & $c)
-        check left.len == 0
-        if left.len > 0:
-          break
+        var outer = createKillOnCloseJob().expect("job")
+        try:
+          var storm = spawnWith(
+              winPeerExe, quoteShell(winPeerExe) & " spawn-storm", [], outer
+            )
+            .expect("spawn spawn-storm")
+          let stormCreated = createdAt(storm.procHandle)
+          check waitProcess(storm, 30_000).get == 0'u32
+          closeProcess(storm)
+          var active = jobActiveCount(outer).expect("count")
+          let until = getMonoTime() + initDuration(seconds = 10)
+          while active > 0 and getMonoTime() < until:
+            sleep(100)
+            active = jobActiveCount(outer).expect("count")
+          # The storm started children, and they were counted here.
+          let started = jobTotalProcesses(outer)
+          check started > 1
+          if active > 0:
+            checkpoint "round " & $round & ": the storm, created " &
+              fileTimeText(stormCreated) & ", started " & $(started - 1) & "; " & $active &
+              " outlived it:"
+            for pid in jobProcessIds(outer):
+              checkpoint "  " & describeInJob(pid, outer, stormCreated, "the storm")
+          check active == 0
+          if active > 0:
+            break
+        finally:
+          discard terminateJob(outer)
+          closeJob(outer)
 
     test "[IMPL-DECISION G742] ensurePrivateDir: a directory an elevated process made is accepted, elevated and unelevated; one that gives others a right, or that another principal owns, is refused; an endpoint's owner stays the user":
       proc judged(dir: string, unelevated: bool): string =
