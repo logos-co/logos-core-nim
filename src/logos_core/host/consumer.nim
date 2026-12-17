@@ -505,6 +505,14 @@ when defined(lcnTestHooks):
 proc workerMain(m: Member) {.thread.} =
   enterMember(m)
   markHostThread()
+  # [IMPL] The carrier's schema loads once per thread (carrier_types), on the
+  # first message the thread encodes. A worker loads it before its first job,
+  # so a job never pays for it, and the worker `ensureLoop` starts takes that
+  # cost outside any stop. Measured on a channel-23 stop of S-18b (G260): the
+  # close report's first frame took 57 ms (orc, the Mac) and 277 ms (ASan,
+  # Linux), and the return mode's `stopConsumer` waits for it; on CI's
+  # sanitizer runners it pushed the host's end past the stop deadline.
+  discard carrierSchema()
   while true:
     var j: Job
     try:
@@ -525,6 +533,22 @@ proc workerMain(m: Member) {.thread.} =
       if workers.pending == 0:
         broadcast(workers.done)
   releasePerThread()
+
+proc startFirstWorker() =
+  ## [IMPL] Under `cl`, once the consumer's loop runs: one idle worker, so
+  ## the consumer's first job (a connection's close report during a stop, for
+  ## one) finds a thread already made and warm (`workerMain`).
+  var start = false
+  withLock workers.lock:
+    if workers.count == 0:
+      start = true
+      inc workers.count
+      inc workers.idle
+  if start:
+    try:
+      createThread(workers.threads[0], workerMain, currentMember())
+    except Exception:
+      carrierLost("a consumer worker cannot start")
 
 proc post(j: Job) =
   ## Any thread: one job; the pool grows while every worker is busy.
@@ -2126,6 +2150,7 @@ proc ensureLoop(): Result[void, string] =
     words[i] = transportWords[i]
   let config = ?transportOf(words)
   cloop = ?startTransport(config, consumerEvent, cast[pointer](currentMember()))
+  startFirstWorker()
   ok()
 
 proc materialize*(
