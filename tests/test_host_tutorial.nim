@@ -708,6 +708,10 @@ when defined(linux) or defined(macosx):
               certificate_file: Opt.some(cliDir / "cert.der"),
             )
           ),
+          # [IMPL; G1200, G797] Each call of the facade's refresh waits up to 5 s times
+          # `min(Slow, 3)`, as the remote pair's do: under ASan on a shared CI runner the
+          # client's `wait_ready` ran out (45 s), its last error this call's 5 s.
+          facade_refresh_timeout_ms: Opt.some(uint32(5_000 * min(Slow, 3))),
           facades: Opt.some(
             @[
               LcnAppRemoteFacade(
@@ -1023,13 +1027,26 @@ proc app_bridge_wait_ready(
   kitEnter()
   let counterSchema = schemaBytes(CounterCddl)
   let tallySchema = schemaBytes(TallyCddl)
-  let deadline = epochTime() + float(timeout_ms) / 1000.0
+  let start = epochTime()
+  let deadline = start + float(timeout_ms) / 1000.0
   var lastErr = "app_bridge_module did not initialize"
+  # [IMPL] What a failed wait reports besides its last error (Fable's review of the C1
+  # refresh-cap change): the counter route's tries, when the bridge became active and when
+  # the last error came, in ms from the wait's start (-1: never), since `lastErr` can be old.
+  var counterTries = 0
+  var activeAtMs = -1
+  var lastErrAtMs = -1
+  template sinceStart(): int =
+    int((epochTime() - start) * 1000.0)
+
   while epochTime() < deadline:
     var ready = false
     withLock(gLock):
       if gState.active:
+        if activeAtMs < 0:
+          activeAtMs = sinceStart()
         if not gState.hasCounter:
+          inc counterTries
           let opened = gState.routes.openRoute(gState.counterRoot, counterSchema)
           if opened.isOk and opened.get.routes.len == 1 and
               opened.get.routes[0].handle.isOk:
@@ -1037,6 +1054,12 @@ proc app_bridge_wait_ready(
             gState.hasCounter = true
           elif opened.isErr:
             lastErr = "counter route: " & $opened.error
+            lastErrAtMs = sinceStart()
+          else:
+            lastErr =
+              "counter route: opened, no usable handle (" & $opened.get.routes.len &
+              " routes)"
+            lastErrAtMs = sinceStart()
         if gState.hasCounter and not gState.hasSub:
           let s = subscribe(gState.counter, CounterTickedEvent, onTick)
           if s.isOk:
@@ -1044,6 +1067,7 @@ proc app_bridge_wait_ready(
             gState.hasSub = true
           else:
             lastErr = "subscribe ticked_event: " & $s.error
+            lastErrAtMs = sinceStart()
         if gState.hasCounter and gState.hasSub and not gState.hasTally:
           let opened = gState.routes.openRoute(gState.tallyRoot, tallySchema)
           if opened.isOk and opened.get.routes.len == 1 and
@@ -1052,11 +1076,23 @@ proc app_bridge_wait_ready(
             gState.hasTally = true
           elif opened.isErr:
             lastErr = "tally route: " & $opened.error
+            lastErrAtMs = sinceStart()
+          else:
+            lastErr =
+              "tally route: opened, no usable handle (" & $opened.get.routes.len &
+              " routes)"
+            lastErrAtMs = sinceStart()
         ready = gState.hasCounter and gState.hasSub and gState.hasTally
     if ready:
       return 0
     sleep(50)
-  writeCStr(errBuf, errCap, lastErr)
+  # The counts first: the host's buffer is 256 bytes, so a long error is what gets cut.
+  writeCStr(
+    errBuf,
+    errCap,
+    "tries=" & $counterTries & " active=" & $activeAtMs & "ms lastErrAt=" & $lastErrAtMs &
+      "ms waited=" & $sinceStart() & "ms: " & lastErr,
+  )
   -1
 
 proc app_bridge_record_batch(

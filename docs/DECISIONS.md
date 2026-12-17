@@ -18476,9 +18476,11 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   supervisor or a source itself keeps it.
 - **No test hook (D27):** `remotesrc.setRefreshCapForTests` and `setOpenTimeoutForTests` are gone; the module
   keeps its marker for G573's `closesOpenForTests`. A suite made from a configuration sets the fields
-  (`test_remote_inproc`); one that builds its own supervisor or source passes the values (`remotepair`, the
-  continuation chain, which now also raises B to `10_000 * min(Slow, 3)`, as the pair does). A release
-  daemon reads the same fields, so `no-test-hooks` sees nothing new.
+  (`test_remote_inproc`; `test_host_tutorial`'s remote client, `facade_refresh_timeout_ms` at
+  `5_000 * min(Slow, 3)` as the pair's, since under ASan on CI its `wait_ready` ran out (45 s) with this
+  call's 5 s as its last error); one that builds its own supervisor or source passes the values
+  (`remotepair`, the continuation chain, which now also raises B to `10_000 * min(Slow, 3)`, as the pair
+  does). A release daemon reads the same fields, so `no-test-hooks` sees nothing new.
 - **B's top is 120 s,** not 600 s as `TlsConfig.check` allows: a listener holds 64 handshakes at once and
   anyone who reaches it can take one without credentials; at 10 s, keeping all 64 taken needs about six new
   connections a second, at 600 s one every nine seconds. **One field for both sides:** a dial-only field
