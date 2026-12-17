@@ -20,6 +20,7 @@ when defined(posix) or defined(windows):
   import std/[atomics, monotimes, os, sequtils, strutils, tables, times, typedthreads]
   when defined(posix):
     import std/posix except Time
+    import ../src/logos_core/testing/childbuild
   import unittest2
   import logos_sdk_common/testing/repopaths
   import ../src/logos_core/testing/sanitizerenv
@@ -662,6 +663,155 @@ when defined(posix) or defined(windows):
         check lines(dir, "inits").len == 0
         e.finish()
         check noHostLeft()
+
+  when defined(posix):
+    # C1 M2 (plan §2.10, §2.11, §4): host programs named per module. The
+    # stand-in (`support/hostprogstand.nim`) writes a line naming itself, its
+    # variables and whether it is responsible for itself, then becomes the
+    # host, so the start goes on.
+    let progs = work / "host-programs"
+    createDir(progs)
+    let standIn =
+      buildChild("tests/support/hostprogstand.nim", "hostprogstand", "hostprogstand")
+    proc standInCopy(name: string): string =
+      ## Its own file, so the line names which program ran.
+      result = progs / ("hostprog-" & name)
+      copyFile(standIn, result)
+      doAssert chmod(cstring(result), Mode(0o755)) == 0
+
+    let
+      alphaPath = standInCopy("alpha")
+      betaPath = standInCopy("beta")
+      standOut = progs / "starts.txt"
+      standEnv = @SanitizerEnv & @["LCN_STANDIN_OUT", "LCN_STANDIN_HOST"]
+    putEnv("LCN_STANDIN_OUT", standOut)
+    putEnv("LCN_STANDIN_HOST", hostProgram)
+    putEnv("LCN_HP_DEFAULT", "1")
+    putEnv("LCN_HP_ALPHA", "1")
+
+    proc starts(): seq[string] =
+      lines(progs, "starts.txt")
+
+    proc programsConfig(disclaim = false): EngineConfig =
+      ## `hostedConfig` with `alpha` (its own variable added) and `beta`,
+      ## `module_host_env` with a variable neither has.
+      result = hostedConfig()
+      result.moduleHostEnv = @SanitizerEnv & @["LCN_HP_DEFAULT"]
+      result.hostPrograms = @[
+        HostProgram(
+          name: "alpha",
+          path: alphaPath,
+          env: standEnv & @["LCN_HP_ALPHA"],
+          disclaim: disclaim,
+        ),
+        HostProgram(name: "beta", path: betaPath, env: standEnv),
+      ]
+
+    proc ranAs(line, name: string): bool =
+      line.split(' ')[0].endsWith("hostprog-" & name)
+
+    proc envOf(line: string): seq[string] =
+      for part in line.split(' '):
+        if part.startsWith("env="):
+          return part["env=".len .. ^1].split(',')
+
+    suite "run.hosted: host programs per module (C1; G1121, G1122, G1126)":
+      setup:
+        removeFile(standOut)
+      teardown:
+        leftover()
+        check noHostLeft()
+
+      test "[IMPL-DECISION G1121] [IMPL-DECISION G1122] a module's assignment starts its named program with that program's variables in place of module_host_env; the instance's entry wins; one naming the instance under another module does not apply; no assignment runs module_host":
+        var cfg = programsConfig()
+        cfg.hostAssignments.byModule["probe_module"] = "alpha"
+        cfg.hostAssignments.byInstance["q"] = ("probe_module", "beta")
+        cfg.hostAssignments.byInstance["r"] = ("other_module", "beta")
+        for d in ["p", "q", "r"]:
+          discard cfg.prepareAt(d)
+        let e = fixtureEngine(cfg)
+        for d in ["p", "q", "r"]:
+          discard e.create(probe(state = d), d).tryGet
+        for (d, want) in [("p", "alpha"), ("q", "beta"), ("r", "alpha")]:
+          checkpoint(d)
+          let before = starts().len
+          check e.start(d).tryGet.state == msReady
+          let now = starts()
+          check now.len == before + 1
+          if now.len == before + 1:
+            check now[^1].ranAs(want)
+            let env = now[^1].envOf
+            check "LCN_STANDIN_OUT" in env
+            check "LCN_HP_DEFAULT" notin env
+            check ("LCN_HP_ALPHA" in env) == (want == "alpha")
+        e.finish()
+        check noHostLeft()
+        # Without an assignment: module_host, no stand-in.
+        let plain = programsConfig()
+        discard plain.prepare()
+        let e2 = fixtureEngine(plain)
+        discard e2.create(probe(), "p").tryGet
+        let before = starts().len
+        check e2.start("p").tryGet.state == msReady
+        check starts().len == before
+        e2.finish()
+
+      test "[IMPL-DECISION G1126] setHostProgram: a program set for a module starts at its next start; a running host keeps its program; none removes it; an undefined program or the Module Loader is refused and changes nothing":
+        let cfg = programsConfig()
+        discard cfg.prepare()
+        let e = fixtureEngine(cfg)
+        discard e.create(probe(), "p").tryGet
+        let undefinedProgram = e.setHostProgram("probe_module", Opt.some("gamma"))
+        check undefinedProgram.isErr
+        if undefinedProgram.isErr:
+          check undefinedProgram.error.code == ecInvalidParams
+          check "gamma" in undefinedProgram.error.message
+        check e.setHostProgram(LoaderModuleName, Opt.some("alpha")).isErr
+        check e.start("p").tryGet.state == msReady
+        check starts().len == 0
+        check e.stop("p").tryGet.state == msUnloaded
+        check e.setHostProgram("probe_module", Opt.some("alpha")).isOk
+        check e.start("p").tryGet.state == msReady
+        check starts().len == 1 and starts()[^1].ranAs("alpha")
+        # Set while it runs: the running host keeps alpha; the next start is beta.
+        check e.setHostProgram("probe_module", Opt.some("beta")).isOk
+        check e.view("p").tryGet.state == msReady
+        check starts().len == 1
+        check e.stop("p").tryGet.state == msUnloaded
+        check e.start("p").tryGet.state == msReady
+        check starts().len == 2 and starts()[^1].ranAs("beta")
+        check e.stop("p").tryGet.state == msUnloaded
+        check e.setHostProgram("probe_module", Opt.none(string)).isOk
+        check e.start("p").tryGet.state == msReady
+        check starts().len == 2
+        e.finish()
+
+      test "[IMPL-DECISION G1123] disclaim_responsibility: on macOS the program is spawned responsible for itself, and without the system call the spawn fails closed; elsewhere the configuration refuses it (test_host)":
+        when not (defined(macosx) and not defined(ios)):
+          skip()
+        else:
+          var cfg = programsConfig(disclaim = true)
+          cfg.hostAssignments.byModule["probe_module"] = "alpha"
+          discard cfg.prepare()
+          let e = fixtureEngine(cfg)
+          discard e.create(probe(), "p").tryGet
+          check e.start("p").tryGet.state == msReady
+          check starts().len == 1 and "responsible=self" in starts()[^1]
+          check e.stop("p").tryGet.state == msUnloaded
+          check e.setHostProgram("probe_module", Opt.some("beta")).isOk
+          check e.start("p").tryGet.state == msReady
+          check starts().len == 2 and "responsible=other" in starts()[^1]
+          check e.stop("p").tryGet.state == msUnloaded
+          check e.setHostProgram("probe_module", Opt.some("alpha")).isOk
+          failNextDisclaimLookup()
+          let v = e.start("p").tryGet
+          check v.state != msReady
+          check v.failureOf == "loader-realization-failed"
+          let diag = e.diagnostics().filterIt("the realization of p failed: " in it)
+          checkpoint("diagnostics: " & $diag)
+          check diag.anyIt("responsibility_spawnattrs_setdisclaim" in it)
+          check starts().len == 2
+          e.finish()
 
   suite "run.hosted: what is not hosted (LOADER §3, §6; RUNTIME §8)":
     teardown:

@@ -1253,6 +1253,60 @@ when defined(posix):
       let ping = invoke(addr mh, MeterReadRequest(channel: 1'u32))
       check ping.isOk
 
+    test "[IMPL-DECISION G1127] [IMPL-DECISION G1126] require_host_assignment: a package-backed process instance with no host program assignment is refused naming the module; configured entries that are not package-backed keep module_host; once its module has an assignment it starts":
+      # C1 M2 (plan §2.10). The program named is the plain host itself, as a
+      # Windows deployment names it openly.
+      var cfg = hostedConfig(trustOnlyKey1, catMain)
+      cfg.requireHostAssignment = true
+      cfg.hostPrograms =
+        @[HostProgram(name: "plain", path: hostProgram, env: @SanitizerEnv)]
+      writeStorageObjects(
+        cfg.stateRoot.get, "f", catMain, [("meter-1.0.0", pkgMeter100)]
+      )
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        check e.close()
+      check e.started(client(), "c").state == msReady
+      let rc = latestClientRc()
+      # Not package-backed: module_host, no assignment needed.
+      check e.started(fakeRecord(), "hf").state == msReady
+      check e.started(pmRecord(), "pm").state == msReady
+      var driver = openRoute(rc, fakeRoot, fakeSchema)
+      var pm = openRoute(rc, pmRoot, pmSchema)
+      defer:
+        driver.release()
+        pm.release()
+      check invoke(
+        addr driver,
+        FetchFakeSetReadinessRequest(
+          readiness: FetchFakeSetReadinessRequestReadinessChoice(
+            kind: FetchFakeSetReadinessRequestReadinessChoiceKind.Ready
+          )
+        ),
+      ).isOk
+      waitPmReady(e, pm, "logos.meter", "1.0.0")
+      installPkg(pm, "logos.meter", "1.0.0")
+      check e.create(
+        pkgRecord(MeterModule, "logos.meter", "1.0.0", Opt.some("m1")), "m1"
+      ).isOk
+      discard e.start("m1")
+      let refused = e.view("m1").tryGet
+      check refused.state != msReady
+      check refused.failure.isSome
+      if refused.failure.isSome:
+        let f = refused.failure.get
+        check f.classification == "loader-realization-failed"
+        checkpoint(f.reason)
+        check (
+          "module " & MeterModule &
+          " is package-backed and has no host program assignment"
+        ) in f.reason
+      check e.setHostProgram(MeterModule, Opt.some("plain")).isOk
+      let started = e.start("m1")
+      checkpoint (if started.isErr: started.error.message else: "ok")
+      check started.isOk and started.get.state == msReady
+
     test "[RUN-1023] [RUN-1024] [RUN-1025] forms (a2) and (b) create_module: declaration-unavailable, exact pin enforcement, and clearPackagePin":
       let a2Decl = engine.ModuleDeclaration(
         record: pkgRecord(MeterModule, "logos.meter", "1.0.0"), persistentState: true

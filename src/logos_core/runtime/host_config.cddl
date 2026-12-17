@@ -43,6 +43,17 @@ lcn.app_config = {
   ; that binding is refused. It selects code only: the role is orchestration's,
   ; the grants the policy's. false is the same as absent.
   ? builtin_orchestrator: bool,
+  ; [G1121, G1122] The host program each module's (or instance's) Module Host
+  ; runs: the entry naming the instance (with its module), else the module's
+  ; entry, else runtime.module_host. Each (module, instance) at most once, each
+  ; program one runtime.host_programs defines, never the Module Loader.
+  ? host_program_assignments: [* lcn.app_host_program_assignment],
+}
+
+lcn.app_host_program_assignment = {
+  module: tstr .size (1..64),
+  ? instance: lcn.app_instance_id,
+  program: tstr .size (1..64),
 }
 
 lcn.app_runtime = {
@@ -60,6 +71,21 @@ lcn.app_runtime = {
   ? module_host_env: [* lcn.app_env_name],
   ? remote_program: lcn.app_path,
   ? allow_core_dumps: bool,
+  ? host_programs: [* lcn.app_host_program],
+  ? require_host_assignment: true,
+}
+
+; [G1121, G1123] A host program a Module Host may run in place of
+; module_host (docs/HOST-PROGRAM.md §7): names unique, the path checked as
+; module_host is, env the names it gets in place of module_host_env (absent:
+; module_host_env's). disclaim_responsibility (macOS only, refused elsewhere):
+; the program is spawned responsible for itself, so the system asks for its
+; privacy permissions in its own name.
+lcn.app_host_program = {
+  name: tstr .size (1..64),
+  path: lcn.app_path,
+  ? env: [* lcn.app_env_name],
+  ? disclaim_responsibility: true,
 }
 
 ; module_host: the logos-module-host program, an absolute path (Tier 4b step
@@ -70,6 +96,10 @@ lcn.app_runtime = {
 ; enabling a remote listener is MODULE_ERROR (G412).
 ; allow_core_dumps: Module Hosts and remote processes may dump core (DECISIONS
 ; G795); absent or false: they turn it off.
+; host_programs: the named host programs host_program_assignments choose from;
+; they need module_host. require_host_assignment (G1127): a package-backed
+; instance in the process placement needs an assignment, or its start is
+; refused (realization-failed, naming the module).
 lcn.app_env_name = tstr .size (1..128)
 
 lcn.app_path = tstr .size (1..4096)

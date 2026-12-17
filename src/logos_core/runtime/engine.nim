@@ -5346,6 +5346,26 @@ proc start(st: State, q: Request) =
 
 proc transferredMissing(st: State, x: Inst): Opt[string] {.gcsafe.}
 
+func hostProgramOf(st: State, x: Inst): Opt[string] =
+  ## [IMPL-DECISION G1122] The host program `x`'s Module Host runs: the
+  ## assignment naming the instance (with its module), else its module's (set
+  ## at run time too, G1126), else none (`module_host`).
+  let m = x.record.module
+  let (module, program) = st.cfg.hostAssignments.byInstance.getOrDefault(x.id)
+  if program.len > 0 and module == m:
+    return Opt.some(program)
+  let modular = st.cfg.hostAssignments.byModule.getOrDefault(m)
+  if modular.len > 0:
+    return Opt.some(modular)
+  Opt.none(string)
+
+func hostProgramIndex(st: State, name: string): int =
+  ## [G1121] Its index in the supervisor (`addProgram`'s order); -1: none.
+  for i, p in st.cfg.hostPrograms:
+    if p.name == name:
+      return i
+  -1
+
 proc realizeThroughLoader(st: State, a: Attempt) =
   ## [SPEC LOADER §6; RUNTIME l.1554, l.3678-3679; plan §2.6] Every instance
   ## but the Loader: its private handoffs into the side table (D14), then
@@ -5371,6 +5391,20 @@ proc realizeThroughLoader(st: State, a: Attempt) =
   var sandboxDigest: array[64, char]
   var sandboxDigestLen = 0
   if x.record.strategy == stHostedDynamic and st.shared.hosts != nil:
+    let program = st.hostProgramOf(x)
+    if program.isNone and st.cfg.requireHostAssignment and x.packagePin.isSome and
+        x.record.placement == "process":
+      # [IMPL-DECISION G1127] A package-backed instance in a process of its own
+      # runs only the host program an assignment names.
+      let why =
+        "module " & x.record.module &
+        " is package-backed and has no host program assignment " &
+        "(require_host_assignment)"
+      st.failAttempt(
+        a, Failure(kind: fkLoader, loader: lecRealizationFailed, reason: why)
+      )
+      st.finishAttempt(a)
+      return
     # [plan §2.6 step 3; G265] The carrier of the attempt's Module Host, whose
     # every lane-1 request is the attempt's own binding's. The attempt's
     # services hold the reference and outlive the host's last request.
@@ -5399,6 +5433,9 @@ proc realizeThroughLoader(st: State, a: Attempt) =
     a.services.adoptHost(h)
     h.forwardSubscriptionEnds()
     host = h
+    if program.isSome:
+      # [G1121] The configuration's check keeps every assignment defined.
+      h.setProgram(st.hostProgramIndex(program.get))
     if x.record.placement == "sandbox" and sandboxSupported() and
         not sandboxPolicyDroppedForTests():
       # [Track B; G280 option (a) for `sandbox`, G990; B-C3, B-C5] Compile OS
@@ -13407,6 +13444,24 @@ proc handle(st: State, q: Request) {.gcsafe.} =
   of rqClearPackagePin:
     st.runtimePins.del(q.module)
     q.reply.answer(Reply())
+  of rqSetHostProgram:
+    # [IMPL-DECISION G1126] The module-wide assignment, for hosts started from
+    # now on; a running host keeps its program. Nothing is written.
+    let modOk = checkModuleName(q.module, system = false)
+    if modOk.isErr:
+      q.reply.answerError(ecInvalidParams, modOk.error)
+    elif q.module == LoaderModuleName:
+      q.reply.answerError(ecInvalidParams, "the Module Loader runs no host program")
+    elif q.hostProgram.isNone:
+      st.cfg.hostAssignments.byModule.del(q.module)
+      q.reply.answer(Reply())
+    elif st.hostProgramIndex(q.hostProgram.get) < 0:
+      q.reply.answerError(
+        ecInvalidParams, "host_programs does not define program " & q.hostProgram.get
+      )
+    else:
+      st.cfg.hostAssignments.byModule[q.module] = q.hostProgram.get
+      q.reply.answer(Reply())
   of rqInstanceHandoff:
     let x = st.instances.getOrDefault(q.instance)
     if x.isNil:
@@ -16285,6 +16340,9 @@ proc openEngine*(cfg: EngineConfig): Result[Engine, EngineError] =
   if cfg.moduleHost.isSome:
     # [plan §2.3; G265] Its threads start with the first spawn.
     e.hosts = newSupervisor(cfg.moduleHost.get, cfg.moduleHostEnv, cfg.allowCoreDumps)
+    for p in cfg.hostPrograms:
+      # [G1121] Index i is `cfg.hostPrograms[i]` (`hostProgramIndex`).
+      discard addProgram(cast[HostSupervisor](e.hosts), p.path, p.env, p.disclaim)
     setEndNotify(cast[HostSupervisor](e.hosts), hostEndSink, cast[pointer](e))
     setAbandon(cast[HostSupervisor](e.hosts), abandonCall)
   when defined(lcnTestHooks):
@@ -16842,6 +16900,19 @@ proc setPackagePin*(
       persistentState: persistentState,
     )
   )
+  if r.error.isSome:
+    err(r.error.get)
+  else:
+    ok()
+
+proc setHostProgram*(
+    e: Engine, module: string, program: Opt[string]
+): Result[void, EngineError] =
+  ## [IMPL-DECISION G1126] Protected in-process host call: `module`'s Module
+  ## Hosts started afterwards run `program`, one `host_programs` defines (none:
+  ## the configured assignment is removed, so `module_host`). Module-wide only;
+  ## a running host keeps its program; the configuration is not written.
+  let r = e.call(Request(kind: rqSetHostProgram, module: module, hostProgram: program))
   if r.error.isSome:
     err(r.error.get)
   else:

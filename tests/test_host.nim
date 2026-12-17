@@ -22,7 +22,7 @@ from ../src/logos_core/runtime/authscopes import AuthorityModule, caRoots
 from ../src/logos_core/loader/contract import LoaderInstanceId, LoaderModuleName
 from ../src/logos_core/runtime/plumbing import
   LoaderFaults, StateTransfer, TransferMode, MaxTransferBytes, EngineConfig,
-  stopDeadlineFor
+  stopDeadlineFor, HostProgram, HostAssignments
 import ../src/logos_core/permissions
 from ../src/logos_core/crypto/slhdsa import Seed, keyPairFromSeeds
 from std/posix import Mode, chmod
@@ -1115,6 +1115,133 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
           ]
         )
         check parse(c).isOk
+
+  test "[IMPL-DECISION G1121] [IMPL-DECISION G1122] [IMPL-DECISION G1123] [IMPL-DECISION G1127] host_programs: names once, each path checked as module_host is, env in place of module_host_env, only with module_host, disclaim_responsibility on macOS only; host_program_assignments: each module or instance once, each program defined, never the Module Loader":
+    when DirectStaticOnly:
+      skipWithout "a build that realizes strategies other than direct_static, which a direct-static build refuses (G900)"
+    elif not defined(posix):
+      skipWithout "a POSIX build: the programs here are shell scripts with a mode"
+    else:
+      # C1 M2 (plan §2.10, §2.11).
+      let dir = work / "host-programs"
+      createDir(dir)
+      var paths: seq[string]
+      for name in ["logos-module-host", "alpha", "beta"]:
+        let p = dir / name
+        writeFile(p, "#!/bin/sh\nexit 2\n")
+        check chmod(cstring(p), Mode(0o755)) == 0
+        paths.add(p)
+      proc prog(
+          name, path: string, env = Opt.none(seq[string]), disclaim = Opt.none(bool)
+      ): LcnAppHostProgram =
+        LcnAppHostProgram(
+          name: name, path: path, env: env, disclaim_responsibility: disclaim
+        )
+
+      proc assign(
+          module, program: string, instance = Opt.none(string)
+      ): LcnAppHostProgramAssignment =
+        LcnAppHostProgramAssignment(
+          module: module, instance: instance, program: program
+        )
+
+      var c = baseConfig()
+      c.runtime.host_programs = Opt.some(@[prog("alpha", paths[1])])
+      check parse(c).rejects("host_programs needs module_host")
+      c.runtime.module_host = Opt.some(paths[0])
+      c.runtime.module_host_env = Opt.some(@["LCN_HP_DEFAULT"])
+      c.runtime.host_programs = Opt.some(
+        @[
+          prog("alpha", paths[1]),
+          prog("beta", paths[2], env = Opt.some(@["LCN_HP_BETA"])),
+        ]
+      )
+      c.host_program_assignments = Opt.some(
+        @[
+          assign("probe_module", "alpha"),
+          assign("probe_module", "beta", Opt.some("probe-2")),
+          assign("other_module", "beta"),
+        ]
+      )
+      let accepted = parse(c)
+      check accepted.isOk
+      if accepted.isOk:
+        let h = accepted.get
+        check h.hostPrograms.len == 2
+        check h.hostPrograms[0] ==
+          HostProgram(name: "alpha", path: paths[1], env: @["LCN_HP_DEFAULT"])
+        check h.hostPrograms[1] ==
+          HostProgram(name: "beta", path: paths[2], env: @["LCN_HP_BETA"])
+        check h.hostAssignments.byModule.len == 2
+        check h.hostAssignments.byModule.getOrDefault("probe_module") == "alpha"
+        check h.hostAssignments.byModule.getOrDefault("other_module") == "beta"
+        check h.hostAssignments.byInstance.getOrDefault("probe-2") ==
+          ("probe_module", "beta")
+        check not h.requireHostAssignment
+      c.runtime.require_host_assignment = Opt.some(true)
+      check parse(c).get.requireHostAssignment
+      # The programs.
+      let good = c.runtime.host_programs
+      c.runtime.host_programs = Opt.some(newSeq[LcnAppHostProgram]())
+      check parse(c).rejects("host_programs is present but empty")
+      c.runtime.host_programs =
+        Opt.some(@[prog("alpha", paths[1]), prog("alpha", paths[2])])
+      check parse(c).rejects("host_programs names alpha twice")
+      c.runtime.host_programs = Opt.some(@[prog("alpha", "alpha")])
+      check parse(c).rejects("host_programs alpha must be an absolute path")
+      c.runtime.host_programs = Opt.some(@[prog("alpha", dir / "missing")])
+      check parse(c).rejects("host_programs alpha does not exist")
+      check chmod(cstring(paths[1]), Mode(0o775)) == 0
+      c.runtime.host_programs = Opt.some(@[prog("alpha", paths[1])])
+      check parse(c).rejects("host_programs alpha is writable by its group or others")
+      check chmod(cstring(paths[1]), Mode(0o755)) == 0
+      c.runtime.host_programs =
+        Opt.some(@[prog("alpha", paths[1], env = Opt.some(newSeq[string]()))])
+      check parse(c).rejects("host_programs alpha: env is present but empty")
+      c.runtime.host_programs =
+        Opt.some(@[prog("alpha", paths[1], env = Opt.some(@["A", "A"]))])
+      check parse(c).rejects("host_programs alpha: env names A badly or twice")
+      c.runtime.host_programs =
+        Opt.some(@[prog("alpha", paths[1], disclaim = Opt.some(true))])
+      c.host_program_assignments = Opt.some(@[assign("probe_module", "alpha")])
+      when defined(macosx) and not defined(ios):
+        check parse(c).get.hostPrograms[0].disclaim
+      else:
+        check parse(c).rejects(
+          "host_programs alpha: disclaim_responsibility is macOS only"
+        )
+      c.runtime.host_programs = good
+      # The assignments.
+      c.host_program_assignments = Opt.some(newSeq[LcnAppHostProgramAssignment]())
+      check parse(c).rejects("host_program_assignments is present but empty")
+      c.host_program_assignments = Opt.some(@[assign("probe_module", "gamma")])
+      check parse(c).rejects(
+        "host_program_assignments names program gamma, which host_programs does not define"
+      )
+      c.host_program_assignments =
+        Opt.some(@[assign("probe_module", "alpha"), assign("probe_module", "beta")])
+      check parse(c).rejects("host_program_assignments names module probe_module twice")
+      c.host_program_assignments = Opt.some(
+        @[
+          assign("probe_module", "alpha", Opt.some("probe-2")),
+          assign("other_module", "beta", Opt.some("probe-2")),
+        ]
+      )
+      check parse(c).rejects("host_program_assignments names instance probe-2 twice")
+      c.host_program_assignments = Opt.some(@[assign(LoaderModuleName, "alpha")])
+      check parse(c).rejects(
+        "host_program_assignments names the reserved Module Loader"
+      )
+      c.host_program_assignments =
+        Opt.some(@[assign("probe_module", "alpha", Opt.some(LoaderInstanceId))])
+      check parse(c).rejects(
+        "host_program_assignments names the reserved Module Loader"
+      )
+      c.host_program_assignments = Opt.some(@[assign("probe_module", "gamma")])
+      c.runtime.host_programs = Opt.none(seq[LcnAppHostProgram])
+      check parse(c).rejects(
+        "host_program_assignments names program gamma, which host_programs does not define"
+      )
 
   test "[PKG-0003] [PKG-0007] [PKG-0008] [IMPL-DECISION G490] package_manager marks a listed hosted_dynamic logos_package_manager instance; a mark naming no instance, another module, a direct instance, the orchestration or the authority instance is refused":
     when DirectStaticOnly:

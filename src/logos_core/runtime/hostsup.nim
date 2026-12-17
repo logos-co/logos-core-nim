@@ -88,6 +88,7 @@ when defined(posix):
     path: cstring,
     argv, envp: cstringArray,
     carrier, listener, lock, system: cint,
+    disclaim: cint,
     pid: ptr cint,
   ): cint {.importc: "lcn_host_spawn", header: HostSpawnHeader.}
     ## [DECISIONS I147] The one declaration of `hostspawn.c`'s spawn. With
@@ -104,9 +105,19 @@ when defined(posix):
     ## with no pid above 1: below every negated errno, which the spawn's other
     ## failures are.
 
+  const SpawnNoDisclaim* = cint(-100_001)
+    ## [G1123] `LCN_SPAWN_NO_DISCLAIM`: `disclaim` was asked for and the system
+    ## has no `responsibility_spawnattrs_setdisclaim`.
+
   when defined(lcnTestHooks):
     var spawnNoPid: Atomic[bool]
     var groupSignals: Atomic[int]
+    var disclaimMissing: Atomic[bool]
+
+    proc failNextDisclaimLookup*() =
+      ## [G1123] The next host spawn that disclaims looks up a symbol that
+      ## does not exist, as on a system without the call.
+      disclaimMissing.store(true)
 
     proc failNextSpawnPid*() =
       ## [I147] The next `lcnHostSpawn` starts nothing and reports success
@@ -122,6 +133,7 @@ when defined(posix):
       argv, envp: cstringArray,
       carrier, listener, lock, system: cint,
       pid: ptr cint,
+      disclaim = cint(0),
   ): cint =
     ## [I147] Every host, listener and key-holder spawn: `hostspawn.c`'s,
     ## through its one declaration. A spawn that reports success with no pid
@@ -136,9 +148,9 @@ when defined(posix):
         pid[] = -1
         r = 0
       else:
-        r = cHostSpawn(path, argv, envp, carrier, listener, lock, system, pid)
+        r = cHostSpawn(path, argv, envp, carrier, listener, lock, system, disclaim, pid)
     else:
-      r = cHostSpawn(path, argv, envp, carrier, listener, lock, system, pid)
+      r = cHostSpawn(path, argv, envp, carrier, listener, lock, system, disclaim, pid)
     if r == 0 and pid[] <= 1:
       pid[] = -1
       return SpawnNoPid
@@ -148,6 +160,9 @@ when defined(posix):
     ## A failed `lcnHostSpawn`'s reason.
     if r == SpawnNoPid:
       "the spawn reported no process id"
+    elif r == SpawnNoDisclaim:
+      "this system has no responsibility_spawnattrs_setdisclaim, which " &
+        "disclaim_responsibility needs (G1123)"
     else:
       $strerror(abs(r))
 
@@ -315,6 +330,9 @@ type
       ## [G490] the instance the host configuration's `package_manager` marks;
       ## set before the spawn, read by the Loader's thread for `init`
     sandboxed: bool ## [Track B; G280] private sandbox handoff for `placement: "sandbox"`
+    program: int
+      ## [G1121] the supervisor's named program it runs (`setProgram`); -1:
+      ## `module_host`
     sandboxBytes: ptr UncheckedArray[byte]
       ## encoded `LcnCarrierSandbox` template (shared memory, freed in `freeHost`)
     sandboxLen: int
@@ -359,9 +377,18 @@ type
     ## it. Never waits for the Runtime thread; returns once no callback of the
     ## call runs or will (`asynccall.abandonCall`).
 
+  NamedProgram = object
+    ## [G1121, G1123] One of `runtime.host_programs`, in shared memory.
+    path: cstring
+    env: cstringArray ## its allow-listed `NAME=value` entries, nil-terminated
+    disclaim: bool
+
   SupervisorObj = object
     program: cstring
     env: cstringArray ## the allow-listed `NAME=value` entries, nil-terminated
+    programs: ptr UncheckedArray[NamedProgram]
+      ## [G1121] `addProgram`'s, before any spawn; `programCount` of them
+    programCount: int
     allowCoreDumps: bool ## [G795] every host gets `AllowCoreDumpsFlag`
     lock: Lock
     hosts: ptr HostObj
@@ -405,6 +432,24 @@ proc sharedCString(s: string): cstring =
 when defined(posix) or defined(windows):
   # The supervisor --------------------------------------------------------------------------
 
+  proc sharedEnv(envNames: openArray[string]): cstringArray =
+    ## [R4] The `NAME=value` entries of `envNames` set in this process's
+    ## environment, nil-terminated, in shared memory.
+    var entries: seq[string]
+    for n in envNames:
+      if existsEnv(n):
+        entries.add(n & "=" & getEnv(n))
+    result = cast[cstringArray](allocShared0(sizeof(cstring) * (entries.len + 1)))
+    for i, e in entries:
+      result[i] = sharedCString(e)
+
+  proc freeSharedEnv(env: cstringArray) =
+    var i = 0
+    while env[i] != nil:
+      deallocShared(env[i])
+      inc i
+    deallocShared(env)
+
   proc newSupervisor*(
       program: string, envNames: openArray[string], allowCoreDumps = false
   ): HostSupervisor =
@@ -421,13 +466,7 @@ when defined(posix) or defined(windows):
     result = createShared(SupervisorObj)
     result.program = sharedCString(program)
     result.allowCoreDumps = allowCoreDumps
-    var entries: seq[string]
-    for n in envNames:
-      if existsEnv(n):
-        entries.add(n & "=" & getEnv(n))
-    result.env = cast[cstringArray](allocShared0(sizeof(cstring) * (entries.len + 1)))
-    for i, e in entries:
-      result.env[i] = sharedCString(e)
+    result.env = sharedEnv(envNames)
     initLock(result.lock)
     initCond(result.spawned)
     when defined(posix):
@@ -436,6 +475,39 @@ when defined(posix) or defined(windows):
       result.wakeEv = 0
       result.carrierDir = nil
     result.jobs.open()
+
+  proc addProgram*(
+      s: HostSupervisor, path: string, envNames: openArray[string], disclaim: bool
+  ): int =
+    ## [G1121, G1123] A named host program (`runtime.host_programs`), its
+    ## environment copied now as `newSupervisor` copies `module_host`'s; its
+    ## index for `setProgram`. Before the first spawn.
+    let grown = cast[ptr UncheckedArray[NamedProgram]](allocShared0(
+      sizeof(NamedProgram) * (s.programCount + 1)
+    ))
+    for i in 0 ..< s.programCount:
+      grown[i] = s.programs[i]
+    if s.programs != nil:
+      deallocShared(s.programs)
+    s.programs = grown
+    s.programs[s.programCount] = NamedProgram(
+      path: sharedCString(path), env: sharedEnv(envNames), disclaim: disclaim
+    )
+    result = s.programCount
+    inc s.programCount
+
+  proc setProgram*(h: Host, index: int) =
+    ## [G1121] Before the spawn: `h` runs the supervisor's named program
+    ## `index` (`addProgram`) in place of `module_host`.
+    h.program = index
+
+  proc programOf(s: HostSupervisor, h: Host): (cstring, cstringArray, bool) =
+    ## [G1121] What `h`'s spawn starts: its named program, or `module_host`.
+    if h.program >= 0 and h.program < s.programCount:
+      let p = s.programs[h.program]
+      (p.path, p.env, p.disclaim)
+    else:
+      (s.program, s.env, false)
 
   proc setEndNotify*(s: HostSupervisor, fn: EndNotify, ctx: pointer) =
     ## Before the first spawn.
@@ -528,6 +600,7 @@ when defined(posix) or defined(windows):
     h.hostFd = fds[1]
     h.writer.initWriter(fds[0])
     h.pid = -1
+    h.program = -1
     h.index = index
     h.listenerFd = -1
     h.systemFd = -1
@@ -2996,15 +3069,21 @@ when defined(posix) or defined(windows):
             if p.h.sandboxed:
               argv[ai] = cstring(SandboxFlag) # [Track B; B-C2]
               inc ai
+            let (path, env, disclaim) = s.programOf(p.h) # [G1121]
+            var dis = cint(if disclaim: 1 else: 0) # [G1123]
+            when defined(lcnTestHooks):
+              if disclaim and disclaimMissing.exchange(false):
+                dis = 2
             lcnHostSpawn(
-              s.program,
+              path,
               cast[cstringArray](addr argv[0]),
-              s.env,
+              env,
               p.h.hostFd,
               p.listener,
               p.lock,
               p.system,
               addr pid,
+              dis,
             )
         if r == 0:
           let h = p.h
@@ -3086,8 +3165,9 @@ when defined(posix) or defined(windows):
                     artPath = $p.h.sandboxArtifactPath
                   if p.h.sandboxStateDir != nil:
                     statePath = $p.h.sandboxStateDir
+                let (prog, progEnv, _) = s.programOf(p.h) # [G1121]
                 var okAcl =
-                  grant($s.program, 0'i32) and grant(parentDir($s.program), 0'i32) and
+                  grant($prog, 0'i32) and grant(parentDir($prog), 0'i32) and
                   grant(artPath, 0'i32) and grant(parentDir(artPath), 0'i32)
                 if okAcl and statePath.len > 0:
                   okAcl = grant(statePath, 2'i32)
@@ -3126,11 +3206,11 @@ when defined(posix) or defined(windows):
                 else:
                   var envSeq: seq[string]
                   var ei = 0
-                  while s.env[ei] != nil:
-                    envSeq.add($s.env[ei])
+                  while progEnv[ei] != nil:
+                    envSeq.add($progEnv[ei])
                     inc ei
                   let spawned = winSpawnSandboxHostProc(
-                    $s.program,
+                    $prog,
                     envSeq,
                     p.h.hostFd,
                     p.listener,
@@ -3173,13 +3253,14 @@ when defined(posix) or defined(windows):
             errMsg = jobRes.error
           else:
             var job = jobRes.get
+            let (prog, progEnv, _) = s.programOf(p.h) # [G1121]
             var envSeq: seq[string]
             var ei = 0
-            while s.env[ei] != nil:
-              envSeq.add($s.env[ei])
+            while progEnv[ei] != nil:
+              envSeq.add($progEnv[ei])
               inc ei
             let spawned = winSpawnHostProc(
-              $s.program,
+              $prog,
               envSeq,
               p.h.hostFd,
               p.listener,
@@ -3386,12 +3467,13 @@ when defined(posix) or defined(windows):
         deallocShared(s.carrierDir)
         s.carrierDir = nil
     s.jobs.drainClose()
-    var i = 0
-    while s.env[i] != nil:
-      deallocShared(s.env[i])
-      inc i
-    deallocShared(s.env)
+    freeSharedEnv(s.env)
     deallocShared(s.program)
+    for i in 0 ..< s.programCount:
+      freeSharedEnv(s.programs[i].env)
+      deallocShared(s.programs[i].path)
+    if s.programs != nil:
+      deallocShared(s.programs)
     deinitCond(s.spawned)
     deinitLock(s.lock)
     freeShared(s)
@@ -3404,6 +3486,14 @@ else:
       program: string, envNames: openArray[string], allowCoreDumps = false
   ): HostSupervisor =
     nil
+
+  proc addProgram*(
+      s: HostSupervisor, path: string, envNames: openArray[string], disclaim: bool
+  ): int =
+    -1
+
+  proc setProgram*(h: Host, index: int) =
+    discard
 
   proc setEndNotify*(s: HostSupervisor, fn: EndNotify, ctx: pointer) =
     discard

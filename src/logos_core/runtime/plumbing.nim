@@ -736,6 +736,23 @@ type
     byInstance*: Table[string, Duration]
     byModule*: Table[string, Duration]
 
+  HostProgram* = object
+    ## [IMPL-DECISION G1121; docs/HOST-PROGRAM.md §7] One of
+    ## `runtime.host_programs`: a program a Module Host may run in place of
+    ## `moduleHost`, protected deployment input as it is.
+    name*: string
+    path*: string
+    env*: seq[string]
+      ## the variables it gets from this process's environment (absent in the
+      ## configuration: `moduleHostEnv`'s)
+    disclaim*: bool ## [IMPL-DECISION G1123] macOS: spawned responsible for itself
+
+  HostAssignments* = object
+    ## [IMPL-DECISION G1122] `host_program_assignments`: the entry naming the
+    ## instance (with its module), else its module's, else `moduleHost`.
+    byInstance*: Table[string, (string, string)] ## instance -> (module, program)
+    byModule*: Table[string, string] ## module -> program
+
   EngineConfig* = object
     runtimeInstanceId*: string
       ## [SPEC RUNTIME §9.2 l.2586-2594] this Runtime's identity, assigned by
@@ -842,6 +859,15 @@ type
       ## environment; nothing else reaches a host
     allowCoreDumps*: bool
       ## [IMPL-DECISION G795] Module Hosts are started with `AllowCoreDumpsFlag`
+    hostPrograms*: seq[HostProgram]
+      ## [IMPL-DECISION G1121] `runtime.host_programs`, checked; only with
+      ## `moduleHost`
+    hostAssignments*: HostAssignments
+      ## [IMPL-DECISION G1122] the configured assignments; the module-wide ones
+      ## change at run time (`runtimeSetHostProgram`, G1126)
+    requireHostAssignment*: bool
+      ## [IMPL-DECISION G1127] a package-backed `process` instance with no
+      ## assignment is refused at its start
     permissions*: ProfileSource
       ## [I93; G279] the selected permission profile, as the constructor each
       ## thread that needs it builds its own value from (the Runtime thread,
@@ -1000,6 +1026,10 @@ type
       ## [5-8 D1(b)] protected in-process host call: remove runtime pin for `module`
     rqInstanceHandoff
       ## [5-8] protected in-process host call: query verified handoff info for `instance`
+    rqSetHostProgram
+      ## [IMPL-DECISION G1126] protected in-process host call: `module`'s
+      ## host program for hosts started afterwards (`hostProgram`; none:
+      ## `module_host`)
     rqReplaceProtected
       ## [G965] protected in-process host call: atomically replace `instance`'s
       ## protected realization input (`payload`) while `unloaded` with no transition
@@ -1332,6 +1362,7 @@ type
     expiresAt*: Opt[uint64] ## [G416] rqMaterializeRemote: remote route expiry
     packagePin*: PackagePin ## [5-8 D1(b)] rqSetPackagePin: exact package pin
     persistentState*: bool ## [5-8 D1(b)] rqSetPackagePin: fresh state assignment
+    hostProgram*: Opt[string] ## [G1126] rqSetHostProgram: the program, or none
     facadeRun*: uint64 ## [5-7b] facade target process run id
     facadeStops*: uint64 ## `RemoteWork.facadeStops`
     facadeRefresh*: FacadeRefreshCommit ## [5-7b] rqFacadeRefreshCommit

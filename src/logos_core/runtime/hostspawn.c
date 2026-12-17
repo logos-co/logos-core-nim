@@ -19,11 +19,18 @@
    - a process group of its own (its pid), so ending the group reaches what
      the module itself spawned;
    - an empty signal mask and the default action for SIGPIPE, SIGTERM, SIGINT
-     and SIGHUP, whatever the daemon's threads had (C16). */
+     and SIGHUP, whatever the daemon's threads had (C16);
+   - [G1123] with `disclaim`, on macOS, the responsibility for itself, so the
+     system asks for its privacy permissions (camera, screen, files) in its
+     own name, not the daemon's or the app that started it.
+     responsibility_spawnattrs_setdisclaim is a private call: it is looked up
+     with dlsym, so nothing links against it, and a system without it fails
+     the spawn (the operator asked for it). */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -53,12 +60,30 @@ static int lcn_high(int fd) {
   return fcntl(fd, F_DUPFD_CLOEXEC, 64);
 }
 
+/* [G1123] 0, LCN_SPAWN_NO_DISCLAIM, or the call's own error. */
+static int lcn_disclaim(posix_spawnattr_t *at, int disclaim) {
+  if (disclaim == 0) return 0;
+#if defined(__APPLE__)
+  typedef int (*setdisclaim_fn)(posix_spawnattr_t *, int);
+  const char *name = disclaim == 2 ? "lcn_test_no_such_disclaim"
+                                   : "responsibility_spawnattrs_setdisclaim";
+  setdisclaim_fn f = (setdisclaim_fn)dlsym(RTLD_DEFAULT, name);
+  if (!f) return LCN_SPAWN_NO_DISCLAIM;
+  int r = f(at, 1);
+  return r == 0 ? 0 : -(r > 0 ? r : EINVAL);
+#else
+  (void)at;
+  return -ENOTSUP;
+#endif
+}
+
 int lcn_host_spawn(const char *path, char *const argv[], char *const envp[],
                    int carrier, int listener, int lock, int system,
-                   int *pid_out) {
+                   int disclaim, int *pid_out) {
   int c = lcn_high(carrier), l = lcn_high(listener), k = lcn_high(lock),
       y = lcn_high(system);
   int r = 0;
+  int failed = 0; /* [G1123] lcn_disclaim's answer, returned as it is */
   if (c < 0 || (listener >= 0 && l < 0) || (lock >= 0 && k < 0) ||
       (system >= 0 && y < 0)) {
     r = errno ? errno : EBADF;
@@ -86,6 +111,7 @@ int lcn_host_spawn(const char *path, char *const argv[], char *const envp[],
   if ((r = posix_spawnattr_setpgroup(&at, 0)) != 0) goto done;
   if ((r = posix_spawnattr_setsigmask(&at, &empty)) != 0) goto done;
   if ((r = posix_spawnattr_setsigdefault(&at, &dflt)) != 0) goto done;
+  if ((failed = lcn_disclaim(&at, disclaim)) != 0) goto done;
   if ((r = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0)) != 0)
     goto done;
 #ifdef LCN_HAVE_CLOEXEC_DEFAULT
@@ -118,5 +144,6 @@ out:
   if (l >= 0) close(l);
   if (k >= 0) close(k);
   if (y >= 0) close(y);
+  if (failed != 0) return failed;
   return r == 0 ? 0 : -r;
 }

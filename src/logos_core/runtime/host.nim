@@ -754,6 +754,9 @@ proc launch(h: ptr HostRuntime): LogosResult =
     moduleHost: c.moduleHost,
     moduleHostEnv: c.moduleHostEnv,
     allowCoreDumps: c.allowCoreDumps,
+    hostPrograms: c.hostPrograms,
+    hostAssignments: c.hostAssignments,
+    requireHostAssignment: c.requireHostAssignment,
     permissions: c.permissions,
     initialSettings: c.initialSettings,
     defaultPackagePermissions: c.defaultPackagePermissions,
@@ -1249,6 +1252,24 @@ proc runtimeInstanceHandoff*(
   if e == nil:
     return err(engineError(ecNotReady, "the Runtime has not started"))
   e.instanceHandoff(instance)
+
+proc runtimeSetHostProgram*(
+    rt: ptr LogosRuntimeHandle, module: string, program: Opt[string]
+): Result[void, EngineError] =
+  ## [IMPL-DECISION G1126] In-process hosts only (not exported in
+  ## `liblogos_runtime`): `module`'s Module Hosts started afterwards (starts,
+  ## restarts, created instances) run `program`, which `host_programs` must
+  ## define; none removes the module's assignment. Module-wide only: an
+  ## instance's assignment stays the configuration's. A running host keeps its
+  ## program, and nothing is written: the caller writes the configuration
+  ## entry too, which is the truth after a restart. Anything refused changes
+  ## nothing.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.setHostProgram(module, program)
 
 proc runtimeReplaceProtectedInput*(
     rt: ptr LogosRuntimeHandle, instance: string, data: openArray[byte]

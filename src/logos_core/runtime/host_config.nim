@@ -105,6 +105,11 @@ type
     allowCoreDumps*: bool
       ## [IMPL-DECISION G795] `allow_core_dumps`: Module Hosts and remote
       ## processes are started with `AllowCoreDumpsFlag`
+    hostPrograms*: seq[HostProgram] ## [IMPL-DECISION G1121] `runtime.host_programs`
+    hostAssignments*: HostAssignments
+      ## [IMPL-DECISION G1122] `host_program_assignments`, checked
+    requireHostAssignment*: bool
+      ## [IMPL-DECISION G1127] `runtime.require_host_assignment`
     permissions*: ProfileSource
       ## [I93; G279] `permissions.profile`, resolved to a profile this
       ## library ships; nil: none (G229)
@@ -898,6 +903,8 @@ proc checkDirectStatic(c: HostConfig, r: LcnAppRuntime): Result[void, ConfigErro
       )
   if r.module_host.isSome:
     return err(configError("module_host is refused: " & DirectStaticRule))
+  if r.host_programs.isSome:
+    return err(configError("host_programs is refused: " & DirectStaticRule))
   if r.remote_program.isSome:
     return err(configError("remote_program is refused: " & DirectStaticRule))
   ok()
@@ -1299,6 +1306,91 @@ proc checkProtectedInputs(
     c.protectedInputs.add(ProtectedInput(instance: e.instance, input: e.input))
   ok()
 
+proc checkHostPrograms(c: var HostConfig, r: LcnAppRuntime): Result[void, ConfigError] =
+  ## [IMPL-DECISION G1121, G1123, G1127] `host_programs`: names unique, each
+  ## path checked as `module_host` is, `env` as `module_host_env` (absent: its
+  ## names), `disclaim_responsibility` on macOS only; they need `module_host`.
+  ## `require_host_assignment`.
+  c.requireHostAssignment = r.require_host_assignment.get(false)
+  if r.host_programs.isNone:
+    return ok()
+  let programs = r.host_programs.get
+  if programs.len == 0:
+    return err(configError("host_programs is present but empty"))
+  if c.moduleHost.isNone:
+    return err(configError("host_programs needs module_host"))
+  var names = initHashSet[string]()
+  for p in programs:
+    let field = "host_programs " & p.name
+    if p.name in names:
+      return err(configError("host_programs names " & p.name & " twice"))
+    names.incl(p.name)
+    checkProgramFile(field, p.path).isOkOr:
+      return err(configError(error))
+    var env: seq[string]
+    if p.env.isSome:
+      if p.env.get.len == 0:
+        return err(configError(field & ": env is present but empty"))
+      var seen = initHashSet[string]()
+      for n in p.env.get:
+        if '=' in n or n in seen:
+          return err(configError(field & ": env names " & n & " badly or twice"))
+        seen.incl(n)
+        env.add(n)
+    else:
+      env = c.moduleHostEnv
+    let disclaim = p.disclaim_responsibility.get(false)
+    when not (defined(macosx) and not defined(ios)):
+      if disclaim:
+        return err(configError(field & ": disclaim_responsibility is macOS only"))
+    c.hostPrograms.add(
+      HostProgram(name: p.name, path: p.path, env: env, disclaim: disclaim)
+    )
+  ok()
+
+proc checkHostAssignments(
+    c: var HostConfig, entries: Opt[seq[LcnAppHostProgramAssignment]]
+): Result[void, ConfigError] =
+  ## [IMPL-DECISION G1122] `host_program_assignments`: each (module, instance)
+  ## at most once, each program one `host_programs` defines, never the Module
+  ## Loader. An instance entry names its module too: it applies only to that
+  ## module's instance of that id, a created one as well.
+  if entries.isNone:
+    return ok()
+  if entries.get.len == 0:
+    return err(configError("host_program_assignments is present but empty"))
+  for e in entries.get:
+    if e.module == LoaderModuleName:
+      return
+        err(configError("host_program_assignments names the reserved Module Loader"))
+    var defined = false
+    for p in c.hostPrograms:
+      if p.name == e.program:
+        defined = true
+    if not defined:
+      return err(
+        configError(
+          "host_program_assignments names program " & e.program &
+            ", which host_programs does not define"
+        )
+      )
+    if e.instance.isSome:
+      let i = e.instance.get
+      if i == LoaderInstanceId:
+        return
+          err(configError("host_program_assignments names the reserved Module Loader"))
+      if i in c.hostAssignments.byInstance:
+        return
+          err(configError("host_program_assignments names instance " & i & " twice"))
+      c.hostAssignments.byInstance[i] = (e.module, e.program)
+    else:
+      if e.module in c.hostAssignments.byModule:
+        return err(
+          configError("host_program_assignments names module " & e.module & " twice")
+        )
+      c.hostAssignments.byModule[e.module] = e.program
+  ok()
+
 func checkStopDeadlines(
     c: var HostConfig, entries: Opt[seq[LcnAppStopDeadline]]
 ): Result[void, ConfigError] =
@@ -1549,6 +1641,8 @@ proc decodeHostConfig*(
   if DirectStaticOnly:
     ?checkDirectStatic(c, cfg.runtime)
   ?checkModuleHost(c, cfg.runtime)
+  ?checkHostPrograms(c, cfg.runtime)
+  ?checkHostAssignments(c, cfg.host_program_assignments)
   ?checkTransfers(c, cfg.state_transfers)
   ?checkProtectedInputs(c, cfg.protected_inputs)
   ?checkRemote(c, cfg.remote, cfg.runtime)
