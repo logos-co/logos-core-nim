@@ -168,6 +168,9 @@ type
     running: int ## admitted calls not yet ended, under `lock`
     orders: Channel[seq[byte]] ## lane-2 orders for the ordering thread
     submitter: Thread[Member]
+    submitterMade: bool
+      ## `submitter` was started (lifecycle thread): a failed serve may leave
+      ## none to join
     pools: array[PoolKind, DispatchPool]
     threads: array[PoolKind, array[MaxDispatchWorkers, Thread[ptr DispatchPool]]]
 
@@ -212,8 +215,9 @@ proc closeLoop() =
     return
   while sv.users.load > 0:
     sleep(1)
-  sv.loop.stopTransport()
-  sv.loop = nil
+  if sv.loop != nil:
+    sv.loop.stopTransport()
+    sv.loop = nil
 
 # Requests ------------------------------------------------------------------------------
 
@@ -1248,12 +1252,16 @@ proc serveEndpoint*(
     createThread(sv.submitter, submitMain, currentMember())
   except Exception:
     return err("the order thread cannot start")
+  sv.submitterMade = true
   ok()
 
 proc stopServing*() =
   ## Lifecycle thread, at the release [R13]: no new connection, every
-  ## admitted call ends, then the loop stops and its sessions close.
-  if sv == nil or sv.stopping.load:
+  ## admitted call ends, then the loop stops and its sessions close. Also in
+  ## the return mode's teardown after a serve that failed: with no loop
+  ## (`startTransport` failed) it does nothing, and an order thread never
+  ## started is not joined.
+  if sv == nil or sv.loop == nil or sv.stopping.load:
     return
   var cmd = IoCommand(kind: IoCommandKind.cmdStopServing, stopEndpoint: HostEndpoint)
   discard loopSubmit(cmd)
@@ -1264,11 +1272,12 @@ proc stopServing*() =
   withLock sv.lock:
     while sv.running > 0:
       wait(sv.cond, sv.lock)
-  try:
-    sv.orders.send(@[])
-    joinThread(sv.submitter)
-  except Exception:
-    discard
+  if sv.submitterMade:
+    try:
+      sv.orders.send(@[])
+      joinThread(sv.submitter)
+    except Exception:
+      discard
   closeLoop() # [G1112] a second stop does nothing
   # [DECISIONS G276] Requests never admitted: their params go before the exit.
   var gone: seq[ptr HostInv]
