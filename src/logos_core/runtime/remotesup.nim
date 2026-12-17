@@ -19,9 +19,8 @@
 ##   (RUNTIME l.3291-3292), or fails TRANSPORT_ERROR: a bind failure, a lock
 ##   held, a spawn failure, an exit, or no `listening` within the start
 ##   timeout (`remote.process_start_timeout_ms`, 10 s by default; [IMPL;
-##   G1200]). The
-##   bound socket stays with the supervisor while the record is enabled, so a
-##   restart rebinds nothing.
+##   G1200]). The bound socket stays with the supervisor while the record is
+##   enabled, so a restart rebinds nothing.
 ## - **Restarts.** A listener process that ends while its record is enabled is
 ##   started again after 1 s, doubling to 30 s at most [IMPL]; each end is
 ##   noted (`RemoteHooks.note`).

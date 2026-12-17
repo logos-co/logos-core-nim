@@ -1462,6 +1462,38 @@ when defined(posix):
     rem.open_timeout_ms = openMs
     result.remote = Opt.some(rem)
 
+  proc closedAfterMs(port: uint16, limitMs: int): int =
+    ## [G1200] A loopback TCP connection to `port` that sends nothing: the
+    ## milliseconds until the peer ends it, or -1 when it is still open after
+    ## `limitMs`.
+    let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
+    doAssert fd.cint >= 0
+    defer:
+      discard posix.close(fd)
+    var sa: Sockaddr_in
+    sa.sin_family = TSa_Family(posix.AF_INET)
+    sa.sin_port = posix.htons(port)
+    sa.sin_addr.s_addr = posix.htonl(0x7f000001'u32)
+    doAssert posix.connect(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+    var tv: Timeval
+    tv.tv_sec = posix.Time(limitMs div 1000)
+    tv.tv_usec = typeof(tv.tv_usec)((limitMs mod 1000) * 1000)
+    doAssert setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, addr tv, SockLen(sizeof(tv))) == 0
+    let t0 = getMonoTime()
+    var buf: array[256, byte]
+    while true:
+      let n = recv(fd, addr buf[0], buf.len, 0)
+      if n > 0:
+        continue
+      if n < 0:
+        let e = errno
+        if e == EINTR:
+          continue
+        if e == EAGAIN or e == EWOULDBLOCK:
+          return -1
+      # the end of the stream, or a reset
+      return int((getMonoTime() - t0).inMilliseconds)
+
   suite "run.remote_inproc.bounds: the remote timeouts of an in-process Runtime's configuration (G1200)":
     test "[IMPL-DECISION G1200] remote.handshake_timeout_ms reaches the in-process dial: a peer that never answers the TLS handshake ends connect_remote at the configured 1000 ms, and the answer names it":
       resetClients()
@@ -1519,6 +1551,31 @@ when defined(posix):
       # the open's deadline (remotesrc's `tickDeadlines`), not the handshake's
       check conn.msg == "timed out opening remote connection"
 
+    test "[IMPL-DECISION G1200] remote.handshake_timeout_ms reaches the in-process listener: a connection that never starts its TLS handshake is ended at the configured 1000 ms, not at the 10 s default":
+      resetClients()
+      let dir = caseDir("g1200-listener")
+      let portB = freePort()
+      let keyB = writeKeyFile(dir / "b", partyB)
+      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let cfgB = makeRuntimeConfig(
+          dir / "b",
+          partyB,
+          buildSnapshot([partyA]),
+          keyB,
+          polB,
+          listeners = @[cfgListener(portB)],
+        )
+        .withTimeouts(handshakeMs = Opt.some(1_000'u32))
+      let (rtB, _) = startInProcRuntime(cfgB)
+      defer:
+        stopAndDestroy(rtB)
+      let ms = closedAfterMs(portB, 10_000)
+      checkpoint("a silent connection to the listener ended after " & $ms & " ms")
+      echo "  the listener ended a silent connection after ", ms, " ms"
+      # -1: still open at 10 s, the default's bound
+      check ms >= 0
+      check ms < 5_000
+
     test "[IMPL-DECISION G797] [IMPL-DECISION G1200] remote.facade_refresh_timeout_ms reaches a facade's refresh: at the default 30 s freshness, a call its Runtime Control peer takes and never answers ends at the configured 500 ms, well before the 5 s default":
       when deviceTarget:
         skipWithout "the scripted Runtime Control target, which is built for the host only"
@@ -1561,6 +1618,9 @@ when defined(posix):
         )
         echo "  the facade's refresh answered after ", ms, " ms"
         check est.code == ecNotReady
+        # the unanswered call's own deadline (`callSyncTimed`), not a refused
+        # dial, which is NOT_READY too
+        check est.msg == "timed out waiting for remote Runtime Control response"
         # the connect and the Hello, then 500 ms: under the 5 s default the
         # unanswered call alone would take 5 s
         check ms < 5_000

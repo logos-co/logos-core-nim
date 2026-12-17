@@ -3020,9 +3020,13 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
       let silent = silentPort()
       defer:
         discard posix.close(silent.fd)
-      # spawned with the supervisor's descriptors, it never answers on fd 3
+      # spawned with the supervisor's descriptors, it never answers on fd 3. The
+      # child has no PATH, and a Nix sandbox's /bin/sh has no `sleep` of its
+      # own, so the script names it by its absolute path.
+      let sleepExe = findExe("sleep")
+      doAssert sleepExe.len > 0
       let neverReady = work / "g1200-never-ready"
-      writeFile(neverReady, "#!/bin/sh\nexec sleep 60\n")
+      writeFile(neverReady, "#!/bin/sh\nexec " & sleepExe & " 60\n")
       setFilePermissions(neverReady, {fpUserRead, fpUserWrite, fpUserExec})
       let rt =
         remoteStarted(remoteDeployment(neverReady, startMs = Opt.some(1_000'u32)))

@@ -1130,7 +1130,11 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
     above it does nothing for a dial; raise both.
   - `process_start_timeout_ms` (default 10,000 ms; 1,000–600,000 ms): from a remote listener or target
     process's spawn to its `listening` or `target_ready`. It has no effect with `remote.in_process`, which
-    starts no process.
+    starts no process. It comes before `open_timeout_ms`, not inside it, so a `connect_remote` that has to
+    start the target process can take both. `runtime_start` waits up to it for each enabled listener and
+    each started facade, one after the other. A consumer's stop does not end that wait (it ends a dial,
+    G575): with this above `stop_deadline_ms`, a target process that never gets ready can hold the
+    consumer's stop past its deadline, to `cleanup-timeout`.
 
   Two bounds of a target process stay fixed: the local leg's connect and first frame (10 s,
   `remote/leg.nim` `LegConnectMs`) and an opened session nobody connected to (60 s, `PendingLegTtlMs`).
