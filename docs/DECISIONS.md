@@ -4377,6 +4377,69 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   Control call from `init` says `runtime_thread`; an invalid result's `destroy` goes through it too).
 - **Status:** built 2026-12-16 (I220, C1 part C).
 
+### G1117 — The sandbox entry's extras: the program's read-only paths and kept descriptors
+- **Kind:** IMPL · **Specs:** none (the host program is core's; the policy is the permission settings', as
+  `sandbox.compileSandboxPolicy` compiles them). **Plan:** C1 §2.9; docs/HOST-PROGRAM.md §9.
+- **Decision:** `lcn_member_sandbox(m, extra, …)` takes `lcn_sandbox_extra_t`, at most 64 of each:
+  - **`read_only`:** the program's own install files it reads after the sandbox. Each absolute, its own canonical
+    form (`realpath` gives it back), present, and not `/`. They are granted read only, never execute, whatever
+    `process_spawn` says: Linux, a Landlock read rule held to a grant's canonical check (no `EXECUTE`: a library
+    still maps, Landlock checks execute at `execve` only, G1061); macOS, `file-read*` alone, from which a library
+    loads (checked on macOS 27.2). Not a path from the program's arguments, environment, a package or a module.
+  - **`keep_fds`:** descriptors opened before and kept. Each above 2, none of the member's own (the carrier and
+    fds 4 to 6), named once, and a connected `AF_UNIX` stream or sequenced-packet socket that is not listening
+    (G1062's reasons: a datagram socket could reach any socket the user may write, a listening one hands out
+    connections, a file keeps the access it was opened with). macOS answers no `getsockopt(SO_ACCEPTCONN)`, so
+    there the listening bit comes from `proc_pidfdinfo`.
+  - Network, process creation and limits are the message's alone: nothing in `extra` widens or narrows them.
+  - The plan said "above 6"; above 2 and not the member's is enough, since fd 3 is free once `lcn_host_start`
+    moved the carrier above 64, and a program's first socket lands there.
+- **Tests:** `test_sandbox_c` "sandbox.entry" (a read-only path readable and a library loaded from it after the
+  sandbox, a path outside not; the kept socket carries the report; each refusal with its reason).
+- **Status:** built 2026-12-17 (I221, C1 part D).
+
+### G1118 — The sandbox entry closes every other descriptor, runs one member, and cannot be skipped
+- **Kind:** IMPL · **Specs:** none. **Plan:** C1 §2.9; docs/HOST-PROGRAM.md §9.
+- **Decision:**
+  - After the checks (G1117, G1119) and before the platform's sandbox, every descriptor is closed but 0 to 2, the
+    member's own (the carrier, fds 4 to 6, any received before) and `keep_fds`: Linux `close_range` between them,
+    refused when an outer filter refuses it (as `view_host_sandbox.c` step 5); macOS, the process's own list
+    (`proc_pidinfo(PROC_PIDLISTFDS)`), with one thread so nothing opens one meanwhile. The plain host takes the
+    same path with no extras.
+  - **One member:** the sandbox confines the whole process to one member's policy, so the entry refuses when the
+    process made another member, and `lcn_member_new` refuses once a sandbox was applied.
+  - **No skipping:** a refusal is acknowledged to the Runtime with its reason (`sandbox_ack`), and `lcn_member_run`
+    then ends the process with 70; so it does when `lcn_host_start` reported `--sandbox` and the entry was never
+    called (G1111).
+- **Tests:** `test_sandbox_c` "sandbox.entry" (a descriptor opened and not kept is closed; another member made
+  first; `lcn_member_new` after); `test_module_host_c` H-23 (never called: 70).
+- **Status:** built 2026-12-17 (I221, C1 part D).
+
+### G1119 — The sandbox entry runs with one thread
+- **Kind:** IMPL · **Specs:** none. **Plan:** C1 §2.9; docs/HOST-PROGRAM.md §9.
+- **Decision:** the entry refuses, before anything changes, when the process has more than one thread (Linux
+  `/proc/self/task`, macOS `task_threads`), saying how many. Landlock binds the calling thread, so a thread started
+  before would run unconfined; on macOS Seatbelt covers the process, but a thread could open descriptors while
+  they are closed (G1118). A sanitizer's background thread is no exception to see: TSan starts its own at the
+  first `pthread_create`, after the entry.
+- **Tests:** `test_sandbox_c` "sandbox.entry" (a thread started first: refused with the count, then 70).
+- **Status:** built 2026-12-17 (I221, C1 part D).
+
+### G1120 — The view host's confinement maps onto the generic entry; `view_host_sandbox.c` stays until C2
+- **Kind:** IMPL · **Specs:** none. **Plan:** C1 §2.9; the refactor's brief (C1 keeps it).
+- **Decision:** `host/view_host_sandbox.c` (G1060-G1070), its Nix output and its doc text stay: Basecamp's
+  current view host calls it until the refactor's end. Each of its rules maps to the generic entry:
+  - the app root → C2's resource folder in the `sandbox` message (PM l.1181-1183: it arrives in `init`, after
+    the sandbox);
+  - `read_only` → `read_only` (G1117);
+  - `runtime_dir` → the permission settings' writes (`fs-write`);
+  - `keep_fds` → `keep_fds` (G1117; fds 1 and 2 are kept by the generic entry as they are);
+  - core's font and time-zone paths (G1069) → C2's display permission, with its one connected socket to a
+    display provider;
+  - one thread, `close_range`, the socket kinds → the generic entry's own (G1118, G1119, G1117).
+  With C2's two additions the generic entry replaces it.
+- **Status:** recorded 2026-12-17 (I221, C1 part D).
+
 ### G1124 — `liblcn_member`, the published library
 - **Kind:** IMPL · **Plan:** C1 §2.2; docs/HOST-PROGRAM.md §8.
 - **Decision:** `src/liblcn_member.nim` exports `lcn_host_start`, `lcn_member_new`, `lcn_member_sandbox`,
@@ -20834,6 +20897,10 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1114 | the carrier protocol's identifier: `hello` first, a host refuses any other | IMPL | 6 |
 | G1115 | the accepted artifact's digest in `init` | IMPL | 6 |
 | G1116 | the main-thread hook | IMPL | 6 |
+| G1117 | the sandbox entry's extras: the program's read-only paths and kept descriptors | IMPL | 6 |
+| G1118 | the sandbox entry closes every other descriptor, runs one member, and cannot be skipped | IMPL | 6 |
+| G1119 | the sandbox entry runs with one thread | IMPL | 6 |
+| G1120 | the view host's confinement maps onto the generic entry; `view_host_sandbox.c` stays until C2 | IMPL | 6 |
 | G1124 | `liblcn_member`, the published library | IMPL | 6 |
 | G1125 | the plain host on the kit, and the suites in both forms | IMPL | 6 |
 | G1128 | a failed write to a host reads lane 0 first: the refusal is never lost | IMPL | 6 |

@@ -326,10 +326,15 @@ process has one thread: before it starts a toolkit, a thread pool or anything el
     under a default-deny profile (checked on macOS 27.2). Never a path from the program's arguments
     or environment, from a package or from a module.
   - **`keep_fds`**: descriptors the program opened before the sandbox and keeps after it: a channel to another
-    process, for example. Each above 6 and a connected `AF_UNIX` stream or sequenced-packet socket that is not
-    listening. A file or a listening socket is refused: an open file keeps the access it was opened with, and
-    files are granted as paths.
-- **Every other descriptor is closed,** besides 0 to 2 and the member's own (the carrier, fds 4 to 6). [G1118]
+    process, for example. Each above 2, none of the member's own (the carrier, fds 4 to 6), and a connected
+    `AF_UNIX` stream or sequenced-packet socket that is not listening. A file or a listening socket is refused: an
+    open file keeps the access it was opened with, and files are granted as paths. Fd 3 is free once
+    `lcn_host_start` moved the carrier, so a program's first socket may be kept where it lands.
+  - At most 64 of each.
+- **Every other descriptor is closed,** besides 0 to 2, the member's own (the carrier, fds 4 to 6) and `keep_fds`,
+  after the checks and before the sandbox: Linux `close_range`, macOS the process's own list. [G1118]
+- **One member.** The sandbox confines the whole process to one member's policy: the entry refuses when the process
+  made another member, and `lcn_member_new` refuses after it. [G1118]
 - **One thread.** The entry refuses to run in a process with more than one thread: Landlock binds the calling
   thread, and a thread started before it would run unconfined. [G1119]
 - **What comes later (C2).** A module's resource folder in the `sandbox` message, from protected configuration
@@ -366,7 +371,11 @@ process has one thread: before it starts a toolkit, a thread pool or anything el
 - **The C form runs with `LCN_MEMBER_RETURN`;** the plain host keeps ending the process at release, so both endings
   are tested.
 - **Start and sandbox:** wrong kinds on fds 4 to 6 end with 2; `--sandbox` is reported; `lcn_member_run` ends with
-  70 when the sandbox entry failed (`test_sandbox` in the C form) or was never called under `--sandbox`. The entry's
-  extra paths and descriptors are tested with its own part (C1 merge M2).
+  70 when the sandbox entry failed (`test_sandbox` in the C form) or was never called under `--sandbox`.
+- **The sandbox entry's extras** (`test_sandbox_c`, "sandbox.entry"): a read-only path is readable after the
+  sandbox and a library loads from it, a path outside is not; the kept socket works; a descriptor not kept is
+  closed; no member is made after it; each refusal (a second thread, `/`, a relative path, a link, an absent path,
+  a kept file, listening socket, datagram socket, 0 to 2 or the member's own, another member made first) is
+  acknowledged with its reason and the run ends with 70.
 - **Host programs:** an assignment chooses the program, the instance's entry wins, `runtimeSetHostProgram` changes
   the program of the next start, and an undefined name is refused.
