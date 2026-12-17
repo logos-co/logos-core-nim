@@ -67,6 +67,7 @@ when defined(posix) or defined(windows):
   import ../src/logos_core/transport/[boundary, envelope, hello]
   import ../src/logos_core/transport/io/[endpoint, peercred]
   from ../src/logos_core/transport/framing import MinFrameLimit, prefixOf
+  from ../src/logos_core/transport/io/api import TransportConfig, defaultTransportConfig
   from ../src/logos_core/transport/io/sock import
     fdClose, setNonblock, sockRecv, sockSend, wouldBlock
   import ../src/logos_core/transport/session as tsession
@@ -265,6 +266,17 @@ when defined(posix) or defined(windows):
         primaryContract: Opt.some(meterRoot),
       )
 
+  proc roomy(): TransportConfig =
+    ## The defaults, with the Hello and admission deadlines at `AnswerMs` (as
+    ## `test_hosted_routes`' `roomy`): no case here is about them, and a Hello
+    ## to a hosted provider asks the Runtime about its ticket over the carrier,
+    ## where a host thread's first carrier message loads the carrier's schema.
+    ## With the default 10 s, G414's hosted case got TRANSPORT_ERROR under
+    ## x86_64 msan in CI run 49964227192, most likely at that deadline.
+    result = defaultTransportConfig()
+    result.helloTimeout = int64(AnswerMs) * 1_000_000
+    result.admissionTimeout = int64(AnswerMs) * 1_000_000
+
   proc startFx(
       hosted, other: bool, snap = snapshot, persist = false, rcSnap: seq[byte] = @[]
   ): Fx =
@@ -293,6 +305,7 @@ when defined(posix) or defined(windows):
       AuthorityPolicy(instance: Ca, evaluationDeadline: initDuration(seconds = 60))
     )
     cfg.endpointDir = shortBase / ("c" & $cases)
+    cfg.transport = Opt.some(roomy())
     if hosted:
       cfg.stateRoot = Opt.some(cfg.workDir / "state")
       createDir(cfg.stateRoot.get / "m")
@@ -402,13 +415,23 @@ when defined(posix) or defined(windows):
   proc opened(s: TlsStream, hello: seq[byte], module: string, root: Digest): ErrorCode =
     ## Sends `hello` and reads the answer: ecOk for a Hello echoing `module`
     ## and `root` with an empty token, else the ProtocolError's code.
+    ## Each failure says which it was, for a log to tell a late answer from an
+    ## ended connection.
     if (waitFor s.writeFrame(hello)).isErr:
+      checkpoint("the Hello was not written")
       return ecTransport
     let f = s.readWithin(AnswerMs)
-    if f.isErr or f.get.isNone:
+    if f.isErr:
+      checkpoint("no answer to the Hello: " & f.error)
+      return ecTransport
+    if f.get.isNone:
+      checkpoint("the connection ended with the Hello unanswered")
       return ecTransport
     let r = acceptHelloResponse(Hello(module: module, schema: root), f.get.get)
-    if r.isOk: ecOk else: r.error.code
+    if r.isOk:
+      return ecOk
+    checkpoint("the Hello's answer: " & $r.error.code & ", " & r.error.msg)
+    r.error.code
 
   proc refusal(s: TlsStream, hello: seq[byte]): (ErrorCode, string) =
     ## Sends `hello` and reads the answer: a ProtocolError's code and text,
