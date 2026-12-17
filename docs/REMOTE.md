@@ -338,7 +338,7 @@ or detail (TRANSPORT l.993-997). The engine answers the listener process with th
 | `authentication` | after the certificate passed the check: its CertificateVerify or Finished did not verify, or the peer ended the handshake | 10 |
 | `authentication` | the client presented no certificate | 0 |
 | `enrollment` | no Runtime holds the key, several do, or its Runtime is revoked or conflicting | 3 |
-| `timeout` | no handshake within `handshakeTimeoutMs` | |
+| `timeout` | no handshake within `handshakeTimeoutMs` (`remote.handshake_timeout_ms`, 10 s by default; G1200) | |
 | `tls` | anything else before the check: a protocol or version failure, bytes that are not TLS (a scanner, a TCP health check) | |
 | `local` | the listener's own: its signer refused or did not answer, the check could not run, no engine, the channel binding | |
 
@@ -441,6 +441,8 @@ as local execution intent (`RUN-0286`, `RUN-0628`, `RUN-0992`, `RUN-1050`).
   Control connection. Refresh results commit only when `(providerId, configGen)` still matches a locally started,
   non-failed facade (`RUN-1045`–`RUN-1049`). Reflected state older than `facade_freshness_ms` (default 30 s) or
   timed out reports `error` + `remote-state-unknown` (`RUN-1054`, `RUN-1058`, `RUN-1061`, `RUN-1062`, `RUN-1190`).
+  Each call of a refresh waits `min(max(facade_freshness_ms, 500), facade_refresh_timeout_ms)` (5 s by default;
+  G797, G1200).
   State mapping (NL-07 / G355): locally stopped -> `unloaded` (no failure); started with `remote-not-ready` or
   `remote-stopped` -> `loaded`; started with `remote-state-unknown`, `facade-failed`, `remote-unreachable`,
   `remote-failed` or `contract-mismatch` -> `error`; fresh compatible readiness -> `ready`

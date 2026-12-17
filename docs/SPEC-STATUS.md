@@ -1296,6 +1296,12 @@ TF-54 to TF-62 (DECISIONS, "Open items"). TL-01, TL-02, TF-04, TF-12, TF-14 and 
   no spec item is opened: `hello`'s protocol identifier, the digest in `init` and the sandbox entry's extras are
   the private carrier's and the program's (G266), not a spec's.
 
+- 2026-12-17, the remote timeouts in `remote` (G1200, G797 answered by the owner): a facade refresh's call cap,
+  the remote TLS handshake, the open of a connection and a remote process's start are optional host
+  configuration fields with today's values as defaults, in place of two test hooks and two constants. No pinned
+  spec gives these values (TRANSPORT l.1329 asks only that they be finite, enforced and documented), so no unit
+  changes status and no spec item is opened.
+
 ## Tiers at f4f83471 (the original plan)
 
 | Tier | Area | Verdict |

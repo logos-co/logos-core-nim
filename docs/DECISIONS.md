@@ -18367,6 +18367,9 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   branch runs show the premise failing often.
 - **For the owner (next release, not v0.5.1):** whether the 5 s should follow configuration, a product
   question the hook does not answer.
+- **The owner's answer (2026-12-17):** "Yes, configurable" (`tier5-plans/owner-decisions.md`). G1200 makes the
+  cap `remote.facade_refresh_timeout_ms` (5 s by default) and removes `setRefreshCapForTests`; each call's
+  bound stays `min(max(facade_freshness_ms, 500), cap)`. The other two bounds above are fields there too.
 - **Not here:** the fold-window change Fable proposed for G571's test (a held failure only the stop's flush can
   deliver, so `reaches(…, 2)` orders the checks after it). It changes what the test proves; next release.
 - **Reruns:** a branch run of the fix is not a tag attempt, and its reruns are not under the tag's rule (a red
@@ -18447,6 +18450,52 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   rest of the work moves forward". Until then a tag waited for a green run at its commit (as G573's record of
   525c06f0 says). Master run 47340790445 had 1 of its 70 jobs done when the tag was pushed; it ended with the two
   reds above, neither at the cap.
+
+### G1200 — The remote timeouts a host sets in `remote`: the refresh cap, the handshake, the open, a process's start
+- **Kind:** IMPL · **Specs:** no pinned spec gives these values; TRANSPORT l.1329 asks for finite limits that are
+  enforced and documented. G61 (FREE) put the Hello's 10 s "in the deployment profile and overridable"; G797 left
+  the refresh cap to the owner, who answered "Yes, configurable" (2026-12-17). The child-bounds plan, draft 2;
+  Fable's review `tier5-plans/fable-checks/child-bounds-plan-review.md`.
+- **The fields** (`lcn.app_remote`, optional; an absent field keeps today's value):
+
+  | Field | Bounds | Default | Range |
+  |---|---|---|---|
+  | `facade_refresh_timeout_ms` | each call of a facade's refresh: `min(max(facade_freshness_ms, 500), this)` (G797) | 5 000 | 500–600 000 |
+  | `handshake_timeout_ms` | each remote TLS handshake, both sides: a dial's TCP connect, its handshake and its Hello's answer, one after the other; a listener's handshake | 10 000 | 1 000–120 000 |
+  | `open_timeout_ms` | a target's `open_rc` or `open_session`, a dial included | 15 000 | 1 000–600 000 |
+  | `process_start_timeout_ms` | a remote listener's or target process's spawn to `listening` or `target_ready`; nothing in-process | 10 000 | 1 000–600 000 |
+
+  A value outside its range refuses the configuration: "remote.<field> must be <min> to <max> milliseconds".
+- **Where:** `runtime/host_config` checks them; A's, C's and D's defaults and all four ranges are in
+  `runtime/plumbing.nim`, B's default is `transport/tls/params.DefaultHandshakeTimeoutMs` (the transport imports
+  nothing from `runtime/`). `host.nim` gives B to both supervisors (`newRemoteSupervisor`'s `tls` and
+  `newInProcessRemoteSupervisor`'s, which takes one now and passes it to `remoteinproc` in place of
+  `defaultTlsConfig()`), D to the subprocess supervisor (`startTimeoutMs`, which replaces `ListenDeadline`;
+  its log lines print the value), and A and C to `newRemoteSrc` (`refreshCapMs`, `openTimeoutMs`, which
+  replace the hook and `OpenTimeoutMs`). Each parameter defaults to today's value, so a caller that builds a
+  supervisor or a source itself keeps it.
+- **No test hook (D27):** `remotesrc.setRefreshCapForTests` and `setOpenTimeoutForTests` are gone; the module
+  keeps its marker for G573's `closesOpenForTests`. A suite made from a configuration sets the fields
+  (`test_remote_inproc`); one that builds its own supervisor or source passes the values (`remotepair`, the
+  continuation chain, which now also raises B to `10_000 * min(Slow, 3)`, as the pair does). A release
+  daemon reads the same fields, so `no-test-hooks` sees nothing new.
+- **B's top is 120 s,** not 600 s as `TlsConfig.check` allows: a listener holds 64 handshakes at once and
+  anyone who reaches it can take one without credentials; at 10 s, keeping all 64 taken needs about six new
+  connections a second, at 600 s one every nine seconds. **One field for both sides:** a dial-only field
+  would leave a slow peer's listener ending the handshake at 10 s.
+- **The freshness minimum** is 100 ms, as the 5-7b row and `docs/HOST-CONFIG.md` record and logosd checks;
+  `MinFacadeFreshnessMs` was 1.
+- **Left fixed:** the local leg's connect and first frame (`remote/leg.nim` `LegConnectMs`, 10 s) and an
+  opened session nobody connected to (`target_core.PendingLegTtlMs`, 60 s). No run has met either; a red
+  after the suites' retries go looks there first.
+- **Tests:** `test_remote_facades` (each field's default, both ends of its range, the refusal outside it;
+  the freshness minimum); `test_remote_inproc` (in-process: B at 1 000 ms against a peer that never answers
+  the handshake, named in the answer; C at 1 000 ms with B at its default, answered as the open's own
+  timeout; A at 500 ms against a Runtime Control peer that never answers, before 5 s, skipped on a phone,
+  where the scripted target is not built); `test_host` (`remote_program` through the host API: B and C as
+  in-process, and D at 1 000 ms with a stand-in program that never reports ready).
+- **logosd next** (after v0.6.2, with the re-pin): `dc_remote` takes the four, `withTestBounds` raises them by
+  `Slow` in every daemon, and `test_remote_facades_e2e` drops its retries and the two hooks it imports.
 
 ### G798 — The inbound Runtime Control's and the supervisor's channels are drained before they close
 - **Kind:** IMPL · **Specs:** none (the order of the Runtime's shutdown is the implementation's). With G797.
@@ -21018,6 +21067,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1177 | picked and saved files | IMPL | 10 |
 | G1178 | what a view may show | IMPL | 10 |
 | G1179 | Basecamp's presentation profile documentation | IMPL | 10 |
+| G1200 | the remote timeouts a host sets in `remote`: the refresh cap, the handshake, the open, a process's start | IMPL | 12 |
 
 ---
 

@@ -215,6 +215,15 @@ lcn.app_transport = {
 ; lcn.rt_x is logos.runtime.x, generated from the mirrored contract), each
 ; address at most once and each export naming a listener here, validated as
 ; Runtime Control validates them.
+; The four timeouts (DECISIONS G1200, [IMPL]; an absent field keeps its
+; default; docs/HOST-CONFIG.md): facade_refresh_timeout_ms caps each call of
+; a facade's refresh (5 s; 500 to 600000; G797); handshake_timeout_ms is each
+; remote handshake's deadline, a dial's connect, handshake and Hello reply
+; being three, on both the dialing and the listening side (10 s; 1000 to
+; 120000); open_timeout_ms bounds a target's open_rc or open_session, a dial
+; included (15 s; 1000 to 600000); process_start_timeout_ms bounds a remote
+; listener or target process's start (10 s; 1000 to 600000; no effect with
+; in_process).
 lcn.app_remote = {
   ? snapshot: bstr .size (1..16842752),
   ? snapshot_file: lcn.app_path,
@@ -224,6 +233,10 @@ lcn.app_remote = {
   ? facades: [* lcn.app_remote_facade],
   ? facade_freshness_ms: uint32,
   ? max_continuation_hops: uint8,
+  ? facade_refresh_timeout_ms: uint32,
+  ? handshake_timeout_ms: uint32,
+  ? open_timeout_ms: uint32,
+  ? process_start_timeout_ms: uint32,
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.
@@ -1101,6 +1114,26 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   `started: true` requires either `runtime.remote_program` or `remote.in_process` and a `tls-tcp` target
   address. `facade_freshness_ms` bounds reflected-state validity (100 ms–3,600,000 ms, default
   30,000 ms); `max_continuation_hops` bounds transparent continuation resolution (1–16, default 4).
+- **Remote timeouts** (`remote.facade_refresh_timeout_ms`, `remote.handshake_timeout_ms`,
+  `remote.open_timeout_ms`, `remote.process_start_timeout_ms`; DECISIONS G1200, G797, G61; [IMPL]). An
+  absent field keeps its default; a value outside its range refuses the configuration, naming the range.
+  None of them is needed for a deployment: a slow host, a sanitized build or a test sets them.
+  - `facade_refresh_timeout_ms` (default 5,000 ms; 500–600,000 ms): the most each call of a facade's
+    refresh waits. Each call's bound is `min(max(facade_freshness_ms, 500), facade_refresh_timeout_ms)`
+    (G797), so a short freshness still shortens it.
+  - `handshake_timeout_ms` (default 10,000 ms; 1,000–120,000 ms): each remote TLS handshake's deadline, on
+    the dialing and the listening side. A dial waits for it three times, one after the other: for the TCP
+    connect, for the handshake and for the Hello's answer. The top stays low because anyone who reaches a
+    listener can hold one of its 64 handshake slots this long without credentials.
+  - `open_timeout_ms` (default 15,000 ms; 1,000–600,000 ms): the wait for a target's `open_rc` or
+    `open_session`. A dial and its three handshake waits happen inside it, so a `handshake_timeout_ms`
+    above it does nothing for a dial; raise both.
+  - `process_start_timeout_ms` (default 10,000 ms; 1,000–600,000 ms): from a remote listener or target
+    process's spawn to its `listening` or `target_ready`. It has no effect with `remote.in_process`, which
+    starts no process.
+
+  Two bounds of a target process stay fixed: the local leg's connect and first frame (10 s,
+  `remote/leg.nim` `LegConnectMs`) and an opened session nobody connected to (60 s, `PendingLegTtlMs`).
 - **Results.** A result's message and detail stay in the calling thread's storage until that
   thread's next call into the library, or until the thread exits (our reading where RUNTIME l.3953
   is silent); `LOGOS_OK` carries neither.

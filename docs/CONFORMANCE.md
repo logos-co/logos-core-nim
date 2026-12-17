@@ -1209,7 +1209,7 @@ starts. The defaults are `[IMPL]`. "listener" is one listening socket; "conn" is
 
 | Limit | Scope | Default | On exhaustion |
 |---|---|---|---|
-| `handshakeTimeoutMs` (TCP connect and the TLS handshake, signing included) | conn | 10 s | the attempt fails; nothing else is tried |
+| `handshakeTimeoutMs` (each of a dial's three waits: the TCP connect, the TLS handshake with its signing, and the Hello's answer; a listener's handshake) | conn | 10 s; a host sets it with `remote.handshake_timeout_ms` (1–120 s; G1200) | the attempt fails; nothing else is tried |
 | `maxHandshakes` (handshakes in progress) | listener | 64 | the connection is closed at once, unread |
 | `maxConnections` (connections held: handshaking, open, or in teardown) | listener | 1024 | the connection is closed at once, unread |
 | `readBound` (ciphertext read from the socket and not yet consumed) | conn | 64 KiB | the socket is not read until it drains |
@@ -2040,10 +2040,10 @@ The hooks so far (markers `host`, `engine`, `plumbing`, `sidetable`, `loader`, `
   another identity than its Runtime's at a provider session's local leg. `remotesup` passes the variable
   on in a test-hook build only.
 
-- `remotesrc` (DECISIONS G573, G797): `closesOpenForTests` counts `closeAtTarget`'s calls still
-  without an outcome, and `setRefreshCapForTests` sets the most each call of a facade's refresh waits,
-  in place of 5 s (0 gives 5 s back). The remote suites raise it on a sanitized build (`tests/support/remotepair.nim`,
-  the three-Runtime chain); the setting is process-wide.
+- `remotesrc` (DECISIONS G573): `closesOpenForTests` counts `closeAtTarget`'s calls still
+  without an outcome. The refresh cap and the open's bound, test hooks until G1200, are the host
+  configuration's `remote.facade_refresh_timeout_ms` and `remote.open_timeout_ms`, which a suite sets
+  as a deployment would.
 
 - logosctl's closing (DECISIONS I97): `plumbing.holdRcAnswerForTests`, `releaseRcAnswerForTests` and
   `rcAnswerHeldForTests` hold a Runtime Control method's successful call between the Runtime's answer
