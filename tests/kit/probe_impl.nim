@@ -56,7 +56,11 @@
 ##
 ## Other commands: `fail-init` (MODULE_ERROR), `fail-init-context` (a failure
 ## with a context: no destroy may follow), `ok-null` (LOGOS_OK without a
-## context), `block-init` and `block-destroy` (wait until `<state_dir>/go`
+## context), `ok-message` (LOGOS_OK with a context and a message: invalid, the
+## context destroyed once), `late-rc <method>` (a thread that, once
+## `<state_dir>/go-late` exists, calls Runtime Control `<method>` through the
+## binding `_MODULE_init` was given and appends the result to `late`, even
+## after `_MODULE_destroy`), `block-init` and `block-destroy` (wait until `<state_dir>/go`
 ## exists), `sub-end-rc <tag>` (`observe_subscription_end` on the binding
 ## during `_MODULE_init`, reports appended to `subends` as for `sub-end`; its
 ## result appended to `inits`), `block-handler` (each handler, a route's Event handler included,
@@ -491,6 +495,24 @@ proc command(p: ptr Probe, line: string): string =
   except ValueError, IndexDefect:
     return "bad"
 
+type LateRc = object
+  ## [DECISIONS G1110] `late-rc`: a module thread that outlives its instance.
+  ## Its own shared memory, never freed (the probe's may be after destroy).
+  probe: Probe ## a copy of the state directory and the binding
+  meth: array[128, char]
+  methLen: int
+  thread: Thread[ptr LateRc]
+
+proc lateMain(l: ptr LateRc) {.thread.} =
+  ## Once `go-late` exists: one Runtime Control call through the binding
+  ## `_MODULE_init` was given, its answer noted in `late`.
+  let p = addr l.probe
+  waitGo(p.dir, "go-late")
+  var meth = newString(l.methLen)
+  for i in 0 ..< l.methLen:
+    meth[i] = l.meth[i]
+  p.note("late", p.rcLine(meth, ""))
+
 proc serveMain(p: ptr Probe) {.thread.} =
   var n = 1
   while p.serving.load:
@@ -614,6 +636,12 @@ proc probeInit(
     of "ok-null":
       deallocShared(p)
       return
+    of "ok-message":
+      # [DECISIONS G1116] LOGOS_OK with a context and a message: an invalid
+      # result, whose context the host destroys exactly once.
+      result.message = "an OK with a message"
+      outContext[] = cast[ptr LogosModuleContext](p)
+      return
     of "block-init":
       waitGo(p.dir)
     of "block-destroy", "block-handler", "block-subend", "quit-handler":
@@ -676,6 +704,20 @@ proc probeInit(
       # Before `serve`, so the command thread is not making tags yet.
       let r = p.rc.vtable.observeSubscriptionEnd(p.rc, onSubEnd, p.newTag(w[1]))
       p.note("inits", "sub-end-rc " & resultLine(r))
+    of "late-rc":
+      let l = cast[ptr LateRc](allocShared0(sizeof(LateRc)))
+      l.probe.rc = p.rc
+      l.probe.dirBuf = p.dirBuf
+      l.probe.dirLen = p.dirLen
+      let meth = (if w.len > 1: w[1] else: "late")
+      l.methLen = min(meth.len, l.meth.len)
+      for i in 0 ..< l.methLen:
+        l.meth[i] = meth[i]
+      try:
+        createThread(l.thread, lateMain, l)
+        p.note("inits", "late-rc started")
+      except ResourceExhaustedError:
+        p.note("inits", "late-rc not started")
     of "serve":
       p.serving.store(true)
       try:

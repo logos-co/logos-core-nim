@@ -124,6 +124,7 @@ type
     jkAdmit ## run an admitted call (`runAdmitted`)
     jkCancelHook ## run a deferred call's `request_cancel`
     jkComplete ## finish a deferred call off the module thread (Piece (b), G504)
+    jkQuit ## [G1112] the worker ends (the kit's return mode)
 
   Job = object
     inv: int ## a `ptr HostInv`; the workers end with the process
@@ -375,7 +376,8 @@ proc callerOp(
   if invocation == nil or outCaller == nil:
     return status(ecInvalidParams, "null caller output")
   let d = cast[ptr HostInv](invocation.state)
-  memberScope(d.member)
+  enterLive(d.member):
+    return status(ecNotReady, "the module instance is released")
   if not d.enter():
     return status(ecModule, "the invocation was released")
   outCaller[] =
@@ -403,7 +405,8 @@ proc isCancelledOp(invocation: ptr LogosInvocationContext): bool {.cdecl.} =
   if invocation == nil:
     return false
   let d = cast[ptr HostInv](invocation.state)
-  memberScope(d.member)
+  enterLive(d.member):
+    return true
   if not d.enter():
     return true
   result = d.cancelled.load
@@ -493,7 +496,8 @@ proc publishOp(
   if data == nil and dataLen > 0:
     return status(ecInvalidParams, "null event data with a length")
   let d = cast[ptr HostInv](invocation.state)
-  memberScope(d.member)
+  enterLive(d.member):
+    return status(ecNotReady, "the module instance is released")
   if not d.enter():
     return status(ecNotReady, "the invocation was released")
   withLock d.lock:
@@ -658,7 +662,9 @@ proc completeOp(
   if inv == nil:
     return
   let d = cast[ptr HostInv](inv)
-  memberScope(d.member)
+  enterLive(d.member):
+    releaseOwner(owner)
+    return
   var first = false
   withLock d.lock:
     if not d.completed and not d.released:
@@ -698,7 +704,8 @@ proc executionReleaseOp(inv: ptr LogosProviderInvocation) {.cdecl.} =
   if inv == nil:
     return
   let d = cast[ptr HostInv](inv)
-  memberScope(d.member)
+  enterLive(d.member):
+    return
   var early, last = false
   withLock d.lock:
     if d.released:
@@ -808,8 +815,12 @@ proc poolLoop(p: ptr DispatchPool) =
       j = p.ch.recv()
     except Exception:
       return
+    if j.kind == jkQuit:
+      return
     let d = cast[ptr HostInv](j.inv)
     case j.kind
+    of jkQuit:
+      discard
     of jkAdmit:
       d.runAdmitted()
     of jkCancelHook:
@@ -1084,6 +1095,24 @@ proc initEndpoint*() =
   ## yet [G1110].
   currentMember().parts[mpEndpoint] = createShared(EndpointState)
 
+proc stopEndpointPools*() =
+  ## [G1112] The kit's return mode, after `stopServing`: every dispatch worker
+  ## ends and is joined.
+  if sv == nil:
+    return
+  for kind in PoolKind:
+    let p = addr sv.pools[kind]
+    var n: int
+    withLock p.lock:
+      n = p.counts.count
+    for _ in 0 ..< n:
+      try:
+        p.ch.send(Job(kind: jkQuit))
+      except Exception:
+        discard
+    for i in 0 ..< n:
+      joinThread(sv.threads[kind][i])
+
 proc publishConn*(conn: uint64, name: string, data: seq[byte]): SubmitResult =
   ## [plan §2.7; E1; D3 (a), G165 (a)] An ordinary Event to one subscriber
   ## session the Runtime admitted: waits for the output budget with no finite
@@ -1215,6 +1244,7 @@ proc stopServing*() =
   except Exception:
     discard
   sv.loop.stopTransport()
+  sv.loop = nil # [G1112] a second stop does nothing
   # [DECISIONS G276] Requests never admitted: their params go before the exit.
   var gone: seq[ptr HostInv]
   withLock sv.lock:

@@ -119,6 +119,17 @@ proc sendRaw*(r: HostRun, bytes: openArray[byte]): bool =
     off += int(n)
   true
 
+proc attachCarrier*(fd: cint, hello = true): HostRun =
+  ## [DECISIONS G1110] Another member's carrier in a host program already
+  ## started (the C test host's `--two-members`): `fd` is the Runtime's end the
+  ## case accepted. It owns no process: `stop` only closes the carrier, and
+  ## `waitExit` is the first run's.
+  result = HostRun(pid: -1, fd: fd, reader: newCarrierReader(), reaped: true)
+  if hello:
+    discard result.sendRaw(
+      frameOf(toMessage(LcnCarrierHello(protocol: carrierProtocol()))).get
+    )
+
 proc send*(r: HostRun, m: LcnCarrierMessage): bool =
   r.sendRaw(frameOf(m).expect("a test message encodes"))
 

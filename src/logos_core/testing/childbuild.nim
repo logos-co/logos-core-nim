@@ -44,12 +44,16 @@ template coreSrcDir*(): string =
   coreDirAt(coreSrcBuilt)
 
 proc buildChild*(
-    source, name, subdir: string, defines: seq[string] = @[], mm = kitMm
+    source, name, subdir: string,
+    defines: seq[string] = @[],
+    mm = kitMm,
+    extra: seq[string] = @[],
 ): string =
   ## `source` (relative to the suite's repository, the current directory, or
   ## absolute) as `build/<subdir>/<variant>/<name>` under the current directory,
   ## never inside an installed package; `mm` another memory manager than the
-  ## suite's (give it its own `subdir`). A source that no configuration file
+  ## suite's (give it its own `subdir`); `extra` more compiler switches (the C
+  ## test host's `--noMain`, DECISIONS G1125). A source that no configuration file
   ## covers, in an installed package, gets this build's search paths
   ## (`hostPathArgs`, DECISIONS G435).
   let dir = absolutePath("build" / subdir / kitVariant)
@@ -78,6 +82,7 @@ proc buildChild*(
   when defined(windows):
     args.add("-d:BORINGSSL_USE_ASM=false")
   args.add(kitAuditFlags(true))
+  args.add(extra)
   let path =
     if source.isAbsolute:
       source

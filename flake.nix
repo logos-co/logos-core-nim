@@ -137,6 +137,8 @@
     // {
       lib = {
         inherit (lgxLib) mkLgxStage mkMultiPlatformLgxStage;
+        # [DECISIONS G1124] `liblcn_member` from the caller's nixpkgs: `mkLcnMember { pkgs }`.
+        inherit (core.lib) mkLcnMember;
       };
 
       bundlers = sdk.lib.forAllSystems (

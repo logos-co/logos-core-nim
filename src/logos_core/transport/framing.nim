@@ -56,6 +56,18 @@ func buffered*(r: FrameReader): int =
   ## Bytes held for an incomplete frame.
   r.pending.len
 
+func unread*(r: FrameReader): seq[byte] =
+  ## The bytes fed and not yet returned as a frame, in stream order: a new
+  ## reader with the same limit, fed them, is in this one's state [IMPL] (the
+  ## Module Host kit hands its read-ahead from the sandbox entry to the carrier
+  ## loop, DECISIONS G1111).
+  if r.want >= 0:
+    let n = uint32(r.want)
+    result = @[byte(n shr 24), byte(n shr 16), byte(n shr 8), byte(n)]
+    result.add(r.pending)
+  else:
+    result = r.pending
+
 func fits*(bodyLen: int, peerLimit: uint32 = MinFrameLimit): bool =
   ## [SPEC TRANSPORT §2.1] Whether a complete deterministic-CBOR body of
   ## `bodyLen` bytes, envelope and commitments included and the prefix

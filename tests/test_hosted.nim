@@ -53,7 +53,7 @@ when defined(posix) or defined(windows):
 
   let
     repo = repoRoot(1)
-    work = scratchBase(repo / "build") / "hosted" / kitVariant
+    work = scratchBase(repo / "build") / hostFormDir("hosted") / kitVariant
   removeDir(work)
   createDir(work)
 

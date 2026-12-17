@@ -58,6 +58,24 @@ proc initWriter*(w: var CarrierWriter, fd: cint) =
 proc deinitWriter*(w: var CarrierWriter) =
   deinitLock(w.lock)
 
+proc closeWriter*(w: var CarrierWriter) =
+  ## Closes the end under the write lock; a later write fails, none reaches
+  ## a descriptor that reused the number [IMPL] (the Module Host kit's return
+  ## mode, DECISIONS G1112).
+  withLock w.lock:
+    if w.fd >= 0:
+      discard fdClose(w.fd)
+      w.fd = -1
+
+when defined(posix):
+  proc endWrites*(w: var CarrierWriter) =
+    ## Shuts the end for writing, without the write lock: a writer waiting for
+    ## room fails at once, and so does every later write [IMPL] (the Module
+    ## Host kit's return mode after `released`, DECISIONS G1112). The
+    ## descriptor stays open until `closeWriter`.
+    if w.fd >= 0:
+      discard posix.shutdown(SocketHandle(w.fd), SHUT_WR)
+
 proc newCarrierReader*(): FrameReader =
   newFrameReader(CarrierFrameLimit).expect("the carrier limit is over the floor")
 

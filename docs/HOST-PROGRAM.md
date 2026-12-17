@@ -70,7 +70,8 @@ thread. It does what the plain host does today, in this order: [G264, G795, G111
 4. **fds 4 to 6** are kept close-on-exec. An open one is checked: fds 4 and 6 must be listening local stream
    sockets, fd 5 a regular file (the lock); anything else ends the process with status 2, since load-time code of
    the program could have opened that number before `lcn_host_start` ran. A number the Runtime left closed is held
-   on `/dev/null`, so nothing the program opens later takes it and is served as a listener.
+   on `/dev/null`, so nothing the program opens later takes it and is served as a listener. (The Runtime's spawner
+   closes fds 4 and 5 when it gives none, so its own descriptors never arrive there.)
 5. **The carrier.** fd 3 must be a connected local stream socket, or the program was not started by a Loader: it
    prints that and ends with status 2. The carrier moves to a close-on-exec descriptor above 64 and is made
    non-blocking.
@@ -112,7 +113,9 @@ the carrier itself. The kit does.
 ## 5. Running a member
 
 A host program creates the member with `lcn_member_new` (the descriptors from `lcn_host_start`, its hooks) and
-runs it with `lcn_member_run` on a thread of its choice. [G1110, G1111]
+runs it with `lcn_member_run` on a thread of its choice. A member may run on another carrier the program holds:
+`lcn_member_new` takes any connected local stream socket and makes it non-blocking and close-on-exec, as
+`lcn_host_start` does fd 3. [G1110, G1111]
 
 - **The thread that calls `lcn_member_run` reads the carrier** and never runs module code. The plain host calls it
   on its main thread. A host program whose main thread runs an event loop calls it on another thread.
@@ -129,7 +132,9 @@ runs it with `lcn_member_run` on a thread of its choice. [G1110, G1111]
   and sends `released` (LOADER §9; G267). Then, by default, it **ends the process at once** with status 0 (97 in
   an armed audit build, I92), without exit handlers, as the plain host always has. A host program that sets
   `LCN_MEMBER_RETURN` instead gets `lcn_member_run`'s return with that status, once the member's threads have
-  ended and its descriptors are closed. It must then end the process with that status promptly: the Runtime
+  ended and its descriptors are closed; the restart lock (fd 5) stays open until the process ends (G275). Nothing
+  follows `released` on the carrier in either mode. The Runtime's stop waits for the process's end, so a program
+  ends promptly after its last member returns. It must then end the process with that status promptly: the Runtime
   waits for the process's end (LDR-0117, LDR-0138), bounded by the stop deadline. [G1112]
 - **Carrier loss ends the process** at once with status 70, without destroying the context, in every mode
   (RUNTIME l.909-911; RUN-0812): a frame that does not decode, an unexpected message, a reply to no request, the
@@ -138,9 +143,10 @@ runs it with `lcn_member_run` on a thread of its choice. [G1110, G1111]
   program does nothing for them.
 - **Under `--sandbox`, no member runs unsandboxed:** if `lcn_host_start` reported `--sandbox` and
   `lcn_member_sandbox` was never called, or returned -1, `lcn_member_run` ends the process with status 70 (§9).
-- **An ended member leaves a small block behind** for the life of the process: the binding's `state` and the publish
-  callback's user data point at it, so a module thread that outlives `_MODULE_destroy` (a module fault) gets an
-  error from the kit instead of reading freed memory. [G1110]
+- **An ended member's state stays** for the life of the process: the binding's `state`, the publish callback's
+  user data and route handles lead to it, so a module thread that outlives `_MODULE_destroy` (a module fault) gets
+  NOT_READY from the kit instead of reading freed memory. `lcn_member_free` frees only what `lcn_member_run` no
+  longer needs. [G1110]
 
 ## 6. Hooks
 
@@ -277,7 +283,13 @@ const char *lcn_member_protocol(void);   /* §4's identifier */
 - **A struct's `size`** is the caller's `sizeof`; the kit reads only the fields that size covers, and refuses a
   size smaller than version 1's.
 - **The library holds its own Nim runtime,** started when it is loaded, and installs no signal handler (built
-  with `-d:noSignalHandler`, G340). It exports only the `lcn_` functions above.
+  with `-d:noSignalHandler`, G340). It exports the `lcn_` functions above and, as every Nim library built with
+  `libvisibility` does, its own `liblcn_memberNimMain` and `liblcn_memberNimDestroyGlobals` and BLAKE3's
+  functions (`blake3_`, and on x86_64 Linux its assembly's `_blake3_` names; the flake check `lcn-member-link`).
+- **`lcn_member_sandbox` in this revision** takes no extra read-only paths or kept descriptors (§9): a non-empty
+  `lcn_sandbox_extra_t` is refused. They come with the sandbox entry's own part (C1 merge M2).
+- **Nix:** `packages.<system>.lcn-member`, or `lib.mkLcnMember { pkgs }` to build it from another nixpkgs (common's
+  Nim overlay applied to it; whether Nim and the locked dependencies build there is the caller's check).
 - **Build the host program and the Runtime from one core revision** (§4).
 - **Windows:** not published in this revision. The plain host there links the same member code.
 
@@ -333,8 +345,9 @@ process has one thread: before it starts a toolkit, a thread pool or anything el
   and linked to `liblcn_member`. `test_module_host`, `test_hosted`, `test_hosted_routes` and `test_sandbox` run with
   it as well as with the plain host (`LCN_TEST_HOST_FORM=c`, test support only), so the published entry is tested.
 - **Per-member state:** the same C host runs two members on two carriers in one process (test support only; the
-  Runtime starts no such host in this revision), each initialized, called, subscribed and released on its own,
-  with `LCN_MEMBER_RETURN`.
+  Runtime starts no such host in this revision), with `LCN_MEMBER_RETURN`: a Runtime Control call from one
+  reaches its own carrier only, the other keeps serving its endpoint after the first's release, and a thread of
+  the first module that calls its binding after its member ended gets NOT_READY.
 - **The hooks:** a refusal from `before_load` (phase `bind`, no code mapped, the reason in the record); the
   arguments it gets; `run_on_main` running the three entries on the C host's main thread and nothing else there.
 - **The protocol:** a host program from another protocol is refused with both identifiers, and a first frame
@@ -342,7 +355,8 @@ process has one thread: before it starts a toolkit, a thread pool or anything el
   configuration).
 - **The C form runs with `LCN_MEMBER_RETURN`;** the plain host keeps ending the process at release, so both endings
   are tested.
-- **Start and sandbox:** wrong kinds on fds 4 to 6 end with 2; `lcn_member_run` ends with 70 when the sandbox entry
-  failed or was skipped under `--sandbox`.
+- **Start and sandbox:** wrong kinds on fds 4 to 6 end with 2; `--sandbox` is reported; `lcn_member_run` ends with
+  70 when the sandbox entry failed (`test_sandbox` in the C form) or was never called under `--sandbox`. The entry's
+  extra paths and descriptors are tested with its own part (C1 merge M2).
 - **Host programs:** an assignment chooses the program, the instance's entry wins, `runtimeSetHostProgram` changes
   the program of the next start, and an undefined name is refused.

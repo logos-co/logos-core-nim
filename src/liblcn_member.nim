@@ -1,0 +1,179 @@
+## `liblcn_member`: the Module Host kit as a C library, for host programs
+## (DECISIONS G1111, G1124; docs/HOST-PROGRAM.md §8; `include/lcn/member.h`).
+## Each function is the Nim proc of `logos_core/host/main` the plain host calls
+## (G1125). The header is included in this module's C file, so the C compiler
+## refuses a definition that differs from its prototype; the structs are the
+## header's own.
+##
+## Built as `liblogos_runtime` is (`nix/core.nix`, `lcnMember`): `--app:lib`,
+## `--nimMainPrefix:liblcn_member`, `-d:noSignalHandler` (G340), only what
+## `libvisibility` lets through exported. Linux and macOS.
+
+when not defined(noSignalHandler):
+  {.
+    error:
+      "liblcn_member is built with -d:noSignalHandler (DECISIONS G340): otherwise loading it replaces the host program's signal handlers"
+  .}
+when not defined(posix):
+  {.error: "liblcn_member is for Linux and macOS (docs/HOST-PROGRAM.md §8)".}
+
+{.push raises: [].}
+
+import logos_sdk_common/base/libvisibility
+import logos_sdk_common/base/hostsignals # before anything that imports chronos
+import logos_sdk_common/abi/cstatus
+import logos_sdk_common/base/utf8clip
+import results
+import ./logos_core/host/[main, state]
+import ./logos_core/runtime/carrierid
+
+const IncludeDir =
+  currentSourcePath()[0 ..< currentSourcePath().len - len("src/liblcn_member.nim")] &
+  "include"
+{.passc: "-I" & IncludeDir.}
+
+type
+  CFds {.importc: "lcn_member_fds_t", header: "lcn/member.h", bycopy.} = object
+    size: uint32
+    carrier, listener, lock, system: cint
+    sandbox: cint
+
+  CHooks {.importc: "lcn_member_hooks_t", header: "lcn/member.h", bycopy.} = object
+    size: uint32
+    flags: uint32
+    host_data: pointer
+    before_load: pointer ## a `lcn_member_before_load_fn`, cast where it is read
+    run_on_main: pointer ## a `lcn_member_run_on_main_fn`
+
+  CExtra {.importc: "lcn_sandbox_extra_t", header: "lcn/member.h", bycopy.} = object
+    size: uint32
+    read_only: pointer
+    read_only_len: csize_t
+    keep_fds: pointer
+    keep_fds_len: csize_t
+
+  # The header's `const` parameters, named as C names them.
+  ConstFds {.
+    importc: "const lcn_member_fds_t", header: "lcn/member.h", incompleteStruct
+  .} = object
+
+  ConstHooks {.
+    importc: "const lcn_member_hooks_t", header: "lcn/member.h", incompleteStruct
+  .} = object
+
+  ConstExtra {.
+    importc: "const lcn_sandbox_extra_t", header: "lcn/member.h", incompleteStruct
+  .} = object
+  ConstChar {.importc: "const char", nodecl.} = object
+  CMember {.importc: "lcn_member_t", header: "lcn/member.h", incompleteStruct.} = object
+
+let protocolText = carrierProtocol() # [G1114] computed once, at load
+
+proc putErr(err: cstring, cap: csize_t, msg: string) =
+  ## `msg`, clipped at a UTF-8 boundary, NUL-terminated in `err`'s `cap` bytes.
+  if err.isNil or cap == 0:
+    return
+  let s = clipUtf8(msg, int(cap) - 1)
+  let dst = cast[ptr UncheckedArray[char]](err)
+  if s.len > 0:
+    copyMem(addr dst[0], unsafeAddr s[0], s.len)
+  dst[s.len] = '\0'
+
+proc lcnHostStart(
+    argc: cint, argv: cstringArray, outFds: ptr CFds
+) {.exportc: "lcn_host_start", dynlib, cdecl.} =
+  bindingEnter()
+  if outFds.isNil or outFds.size < uint32(sizeof(CFds)):
+    carrierLost("lcn_host_start: no lcn_member_fds_t, or one smaller than version 1's")
+  var args: seq[string]
+  if argv != nil:
+    for i in 1 ..< int(argc):
+      args.add($argv[i])
+  let f = hostStart(args)
+  outFds.carrier = f.carrier
+  outFds.listener = f.listener
+  outFds.lock = f.lock
+  outFds.system = f.system
+  outFds.sandbox = cint(ord(f.sandbox))
+
+proc lcnMemberNew(
+    fdsIn: ptr ConstFds, hooksIn: ptr ConstHooks, err: cstring, errCap: csize_t
+): ptr CMember {.exportc: "lcn_member_new", dynlib, cdecl.} =
+  bindingEnter()
+  let fds = cast[ptr CFds](fdsIn)
+  if fds.isNil or fds.size < uint32(sizeof(CFds)):
+    putErr(err, errCap, "no lcn_member_fds_t, or one smaller than version 1's")
+    return nil
+  let carrier = checkCarrier(fds.carrier)
+  if carrier.isErr:
+    putErr(err, errCap, carrier.error)
+    return nil
+  var hooks: MemberHooks
+  let h = cast[ptr CHooks](hooksIn)
+  if not h.isNil:
+    if h.size < uint32(sizeof(CHooks)):
+      putErr(err, errCap, "lcn_member_hooks_t is smaller than version 1's")
+      return nil
+    if (h.flags and not MemberReturn) != 0:
+      putErr(err, errCap, "lcn_member_hooks_t has a flag this version does not know")
+      return nil
+    hooks = MemberHooks(
+      flags: h.flags,
+      hostData: h.host_data,
+      beforeLoad: cast[BeforeLoadFn](h.before_load),
+      runOnMain: cast[RunOnMainFn](h.run_on_main),
+    )
+  let m = memberNew(
+    MemberFds(
+      carrier: fds.carrier,
+      listener: fds.listener,
+      lock: fds.lock,
+      system: fds.system,
+      sandbox: fds.sandbox != 0,
+    ),
+    hooks,
+  )
+  cast[ptr CMember](m)
+
+proc lcnMemberSandbox(
+    m: ptr CMember, extraIn: ptr ConstExtra, err: cstring, errCap: csize_t
+): cint {.exportc: "lcn_member_sandbox", dynlib, cdecl.} =
+  bindingEnter()
+  if m.isNil:
+    putErr(err, errCap, "no member")
+    return -1
+  let extra = cast[ptr CExtra](extraIn)
+  if not extra.isNil:
+    if extra.size < uint32(sizeof(CExtra)):
+      putErr(err, errCap, "lcn_sandbox_extra_t is smaller than version 1's")
+      return -1
+    if extra.read_only_len > 0 or extra.keep_fds_len > 0:
+      # [G1117] They come with the sandbox entry's own part (I221).
+      putErr(
+        err, errCap, "this revision takes no extra read-only paths or kept descriptors"
+      )
+      return -1
+  let r = memberSandbox(cast[Member](m))
+  if r.isErr:
+    putErr(err, errCap, r.error)
+    return -1
+  0
+
+proc lcnMemberRun(m: ptr CMember): cint {.exportc: "lcn_member_run", dynlib, cdecl.} =
+  bindingEnter()
+  if m.isNil:
+    carrierLost("lcn_member_run: no member")
+  memberRun(cast[Member](m))
+
+proc lcnMemberFree(m: ptr CMember) {.exportc: "lcn_member_free", dynlib, cdecl.} =
+  bindingEnter()
+  memberFree(cast[Member](m))
+
+proc lcnMemberProtocol(): ptr ConstChar {.
+    exportc: "lcn_member_protocol", dynlib, cdecl
+.} =
+  bindingEnter()
+  cast[ptr ConstChar](cstring(protocolText))
+
+# [DECISIONS G340] Last in the library's initializer, after chronos's.
+restoreHostSignals()

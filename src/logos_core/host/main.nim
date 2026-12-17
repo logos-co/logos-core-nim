@@ -34,6 +34,7 @@
 {.push raises: [], gcsafe.}
 
 import std/[atomics, strutils]
+from std/unicode import validateUtf8
 when defined(posix):
   import std/posix
 elif defined(windows):
@@ -45,11 +46,12 @@ elif defined(windows):
   ): DWORD {.stdcall, dynlib: "kernel32", importc: "GetProcessId".}
 
 import results
-import logos_sdk_common/abi/[checks, types]
+import logos_sdk_common/abi/[checks, cstatus, types]
 import logos_sdk_common/base/[perthread, utf8clip, wipe]
 import logos_sdk_common/iface/accept
 import ../runtime/[carrierid, realizer]
 import ../sandbox
+import ../coredumps
 from ../runtime/hostsup import SandboxFlag
 when defined(lcnWipeAudit):
   import logos_sdk_common/base/wipeaudit
@@ -86,6 +88,61 @@ type
     context: ptr LogosModuleContext
     live: bool ## the startup handoff declared live reconfiguration
 
+  SandboxStep = enum
+    sbNotAsked ## no sandbox entry yet
+    sbApplied
+    sbRefused ## the entry failed: the run ends with 70 (G1111)
+
+  BeforeLoadFn* = proc(
+    hostData: pointer,
+    module, hashSuite: cstring,
+    digest: ptr uint8,
+    digestLen: csize_t,
+    path: cstring,
+    reason: ptr char,
+    reasonCap: csize_t,
+  ): cint {.cdecl, gcsafe, raises: [].}
+    ## [G1113; docs/HOST-PROGRAM.md §6.1] 0: load it; anything else refuses.
+
+  MainFn* = proc(arg: pointer) {.cdecl, gcsafe, raises: [].}
+
+  RunOnMainFn* =
+    proc(hostData: pointer, fn: MainFn, arg: pointer) {.cdecl, gcsafe, raises: [].}
+    ## [G1116; docs/HOST-PROGRAM.md §6.2] Runs `fn(arg)` on the program's main
+    ## thread and returns after it.
+
+  MemberHooks* = object
+    ## [G1111] What a host program gives a member; the plain host gives none.
+    flags*: uint32 ## `MemberReturn`
+    hostData*: pointer
+    beforeLoad*: BeforeLoadFn ## nil: every load is allowed
+    runOnMain*: RunOnMainFn ## nil: the lifecycle thread runs the entries
+
+  MemberFds* = object
+    ## [G1111; docs/HOST-PROGRAM.md §3] What the process duties found.
+    carrier*, listener*, lock*, system*: cint ## -1: none
+    sandbox*: bool ## started with `--sandbox`
+    parentHandle*: uint64 ## Windows: the Runtime's process
+    selfSid*: string ## Windows: this process's user
+    lockHandle*: uint64 ## Windows: the restart lock (`--lock`)
+
+  MainCallKind = enum
+    mcInit
+    mcApply
+    mcDestroy
+
+  MainCall = object ## [G1116] One lifecycle entry, for `run_on_main`.
+    member: Member
+    kind: MainCallKind
+    initFn: ModuleInitFn
+    input: ptr LogosModuleInitInput
+    applyFn: ModuleApplyConfigurationFn
+    config: ptr UncheckedArray[uint8]
+    configLen: csize_t
+    destroyFn: ModuleDestroyFn
+    ctx: ptr LogosModuleContext
+    res: LogosResult
+
   LifeState = object ## [G1110] One member's lifecycle and descriptors.
     lifeCh: ptr Channel[seq[byte]]
     lifeThread: Thread[Member]
@@ -96,6 +153,24 @@ type
     listenerFd: cint ## the endpoint's listener (fd 4, or `--listener` on Windows)
     systemFd: cint ## [G492] the system-service listener (fd 6, or `--system`)
     lockHandle: uint64 ## Windows: the restart lock's handle, kept open (G275)
+    lockFd: cint ## POSIX: the restart lock (fd 5), kept open (G275)
+    hooks: MemberHooks
+    sandboxWanted: bool ## started with `--sandbox`
+    sandboxStep: SandboxStep
+    helloChecked: bool
+    carry: ptr UncheckedArray[byte]
+      ## the carrier's read-ahead, frames and a partial one, for the next reader
+    carryLen: int
+    carryFds: ptr UncheckedArray[cint] ## descriptors received with it
+    carryFdsLen: int
+    ctrunc: int
+    wakeRead, wakeWrite: cint
+      ## [G1112] the return mode's: the lifecycle thread wakes the carrier loop
+    running: bool ## `memberRun` was called
+
+const MemberReturn* = 1'u32
+  ## [G1112] `lcn_member_run` returns at the release instead of ending the
+  ## process.
 
 template lifeState(): ptr LifeState =
   part(LifeState, mpLife)
@@ -148,6 +223,75 @@ proc gracefulStatus(): cint =
       return ExitWipeAudit
   0
 
+proc runMainCall(arg: pointer) {.cdecl, gcsafe, raises: [].} =
+  ## [G1116; docs/HOST-PROGRAM.md §6.2] One lifecycle entry, on the thread
+  ## `run_on_main` runs it on (or the lifecycle thread): the member current and
+  ## the thread marked as the host's for the call, both restored after.
+  bindingEnter()
+  let c = cast[ptr MainCall](arg)
+  memberScope(c.member)
+  let owned = swapHostOwned(true)
+  case c.kind
+  of mcInit:
+    (c.res, c.ctx) = initModule(c.initFn, c.input)
+  of mcApply:
+    c.res = c.applyFn(c.ctx, c.config, c.configLen)
+  of mcDestroy:
+    c.destroyFn(c.ctx)
+  discard swapHostOwned(owned)
+
+proc onMain(c: var MainCall) =
+  ## Lifecycle thread: `c` through the host program's `run_on_main`, or here
+  ## without one, as the plain host always has. The thread waits for it.
+  c.member = currentMember()
+  let h = lifeState.hooks
+  if h.runOnMain.isNil:
+    runMainCall(addr c)
+  else:
+    h.runOnMain(h.hostData, runMainCall, addr c)
+
+proc destroyOnMain(fn: ModuleDestroyFn, ctx: ptr LogosModuleContext) =
+  ## [G1116] Every `_MODULE_destroy` goes through `run_on_main`.
+  var c = MainCall(kind: mcDestroy, destroyFn: fn, ctx: ctx)
+  onMain(c)
+
+func repairUtf8(s: string): string =
+  ## Each byte that does not begin valid UTF-8 replaced by U+FFFD.
+  var rest = s
+  while true:
+    let i = validateUtf8(rest)
+    if i < 0:
+      result.add(rest)
+      return
+    result.add(rest[0 ..< i])
+    result.add("\xEF\xBF\xBD")
+    rest = rest[i + 1 .. ^1]
+
+proc beforeLoad(m: LcnCarrierInit): Opt[string] =
+  ## [G1113; docs/HOST-PROGRAM.md §6.1] The host program's answer, before the
+  ## library at `m.artifact_path` is mapped: none to load it, or the refusal's
+  ## whole message, clipped to the 512 bytes of `init_failed`'s.
+  let h = lifeState.hooks
+  if h.beforeLoad.isNil:
+    return Opt.none(string)
+  var reason: array[512, char]
+  let rc = h.beforeLoad(
+    h.hostData,
+    cstring(m.module),
+    cstring(m.hash_suite),
+    (if m.artifact_hash.len > 0: unsafeAddr m.artifact_hash[0]
+    else: nil),
+    csize_t(m.artifact_hash.len),
+    cstring(m.artifact_path),
+    addr reason[0],
+    csize_t(reason.len),
+  )
+  if rc == 0:
+    return Opt.none(string)
+  reason[^1] = '\0'
+  let why = repairUtf8($cast[cstring](addr reason[0]))
+  Opt.some(clipUtf8("the host program refused to load " & m.module & ": " & why, 512))
+
 proc initialize(life: var Lifecycle, m: LcnCarrierInit) =
   ## [SPEC LOADER §6 steps 5-8; plan §2.5 step 8] Bind, then the one
   ## `_MODULE_init` call. The host is ended by the Runtime after a failure.
@@ -187,6 +331,10 @@ proc initialize(life: var Lifecycle, m: LcnCarrierInit) =
   maxPayloadDepth = int(min(m.max_payload_depth, uint64(high(int32))))
   # [plan §2.8] A consumer's own connections use the Runtime's limits.
   setConsumerTransport(m.transport.get(@[]), maxPayloadDepth)
+  let refusal = beforeLoad(m)
+  if refusal.isSome:
+    # [G1113] The library is never mapped: none of its code runs.
+    refuse(loaderError(lecRealizationFailed, refusal.get), P.Bind)
   let code = mapStaged(m.artifact_path).valueOr:
     refuse(error, P.Bind)
   # [G490] Only the host of the instance the host configuration's
@@ -235,7 +383,9 @@ proc initialize(life: var Lifecycle, m: LcnCarrierInit) =
     b.declaresEvents,
   ).valueOr:
     refuse(error, P.Bind)
-  let (res, ctx) = initModule(b.init, addr input)
+  var call = MainCall(kind: mcInit, initFn: b.init, input: addr input)
+  onMain(call) # [G1116]
+  let (res, ctx) = (call.res, call.ctx)
   let (outcome, returnedOk) = checkInit(res, ctx)
   if outcome.isErr:
     if returnedOk and ctx != nil:
@@ -243,7 +393,7 @@ proc initialize(life: var Lifecycle, m: LcnCarrierInit) =
       # status: the instance exists and is destroyed exactly once, its
       # binding's subscription-end reports suppressed first (M5).
       suppressReports()
-      b.destroy(ctx)
+      destroyOnMain(b.destroy, ctx)
     refuse(initFailure(outcome.error), P.Init)
   if m.endpoint.isSome:
     # [SPEC LOADER §5.3; RUN-0200, TRN-0184-TRN-0186] The provider's endpoint
@@ -259,8 +409,12 @@ proc initialize(life: var Lifecycle, m: LcnCarrierInit) =
         # listener, fd 6 (or `--system` on Windows), is served beside it.
         let useListener = lifeState.listenerFd
         let useSystem = lifeState.systemFd
+        # [G1112] The endpoint's transport loop owns what it is handed and
+        # closes it when it stops serving: the member closes it no more.
+        lifeState.listenerFd = -1
         let system =
           if m.system_endpoint.isSome:
+            lifeState.systemFd = -1
             Opt.some((path: m.system_endpoint.get, listener: useSystem))
           else:
             Opt.none(tuple[path: string, listener: cint])
@@ -270,7 +424,7 @@ proc initialize(life: var Lifecycle, m: LcnCarrierInit) =
         )
     if served.isErr:
       suppressReports() # [M5]
-      b.destroy(ctx)
+      destroyOnMain(b.destroy, ctx)
       refuse(
         loaderError(
           lecRealizationFailed, "the endpoint cannot be served: " & served.error
@@ -294,12 +448,27 @@ proc apply(life: var Lifecycle, m: LcnCarrierApply) =
       nil
     else:
       cast[ptr UncheckedArray[uint8]](unsafeAddr m.configuration[0])
-  let res =
-    life.binding.applyConfiguration(life.context, p, csize_t(m.configuration.len))
+  var call = MainCall(
+    kind: mcApply,
+    applyFn: life.binding.applyConfiguration,
+    ctx: life.context,
+    config: p,
+    configLen: csize_t(m.configuration.len),
+  )
+  onMain(call) # [G1116]
+  let res = call.res
   var a = LcnCarrierApplied(id: m.id)
   readStatus(res).isOkOr:
     a.failure = Opt.some(toCarrier(error))
   send(toMessage(a))
+
+proc wakeCarrierLoop() =
+  ## [G1112] Lifecycle thread, in the return mode: the carrier loop returns.
+  ## (POSIX only: the kit's C entry is Linux and macOS; the Windows host ends
+  ## the process at the release.)
+  when defined(posix):
+    var b = 1'u8
+    discard posix.write(lifeState.wakeWrite, addr b, 1)
 
 proc release(life: var Lifecycle, m: LcnCarrierRelease) =
   ## [SPEC LOADER §9 (LDR-0119)] `_MODULE_destroy` exactly once, then
@@ -311,7 +480,7 @@ proc release(life: var Lifecycle, m: LcnCarrierRelease) =
     # pending `apply` hook ran on this thread before the release was read.
     stopServing()
     awaitCallbacks()
-    life.binding.destroy(life.context)
+    destroyOnMain(life.binding.destroy, life.context)
     life.context = nil
     reportLeakedHandles()
     stopConsumerTimer()
@@ -321,7 +490,16 @@ proc release(life: var Lifecycle, m: LcnCarrierRelease) =
   life.phase = phReleased
   hs.stopping.store(true)
   send(toMessage(LcnCarrierReleased(id: m.id)))
-  exitnow(gracefulStatus())
+  if (lifeState.hooks.flags and MemberReturn) == 0:
+    exitnow(gracefulStatus())
+  # [G1112] The return mode: the member ends and the carrier loop returns.
+  # Nothing follows `released` on the carrier: a thread still waiting for
+  # room to write (a Runtime that no longer reads) fails at once, as it would
+  # at the plain host's exit, instead of holding the member's end.
+  when defined(posix):
+    hs.writer.endWrites()
+  endMember(currentMember())
+  wakeCarrierLoop()
 
 proc lifecycleLoop() =
   markHostThread()
@@ -333,6 +511,8 @@ proc lifecycleLoop() =
       f = lifeCh[].recv()
     except Exception:
       carrierLost("the lifecycle queue failed")
+    if f.len == 0:
+      return # [G1112] the return mode's end, with no release
     let m = decodeMessage(f).valueOr:
       carrierLost("a lane-0 frame does not decode")
     case m.kind
@@ -350,6 +530,7 @@ proc lifecycleLoop() =
       if life.phase notin {phActive, phFailed}:
         carrierLost("a release with no realization")
       life.release(m.arm_lcn_Carrier_release)
+      return # [G1112] only in the return mode
     else:
       carrierLost("an unexpected lane-0 message")
 
@@ -461,15 +642,24 @@ proc carrierLoop(
     initialFrames: var seq[seq[byte]],
     receivedFds: var seq[cint],
     ctruncCount: var int,
-) {.noreturn.} =
+) =
+  ## Never returns in the default mode: the release ends the process. In the
+  ## return mode [G1112] it returns once the member was released (the
+  ## lifecycle thread's wake) or the carrier ended after an orderly end.
   for f in initialFrames.mitems:
     route(f, receivedFds, ctruncCount)
   initialFrames.setLen(0)
+  let returning = (lifeState.hooks.flags and MemberReturn) != 0
   var frames: seq[seq[byte]]
   while true:
     when defined(posix):
-      var p = TPollfd(fd: hs.fd, events: POLLIN)
-      discard posix.poll(addr p, 1, -1)
+      var p = [
+        TPollfd(fd: hs.fd, events: POLLIN),
+        TPollfd(fd: lifeState.wakeRead, events: POLLIN),
+      ]
+      discard posix.poll(addr p[0], (if returning: 2 else: 1), -1)
+      if returning and (p[1].revents and POLLIN) != 0:
+        return
       var newFds: seq[cint]
       let (outcome, why) = readFramesWithFds(hs.fd, reader, frames, newFds, ctruncCount)
       for fd in newFds:
@@ -487,6 +677,8 @@ proc carrierLoop(
       discard
     of roClosed:
       if hs.stopping.load:
+        if returning:
+          return
         exitnow(gracefulStatus())
       carrierLost(why)
     of roFailed:
@@ -601,7 +793,7 @@ proc applyInitialSandbox(
     pending: var seq[seq[byte]],
     receivedFds: var seq[cint],
     ctruncCount: var int,
-) =
+): Result[void, string] =
   ## [Track B; B-C2] Runs on the single-threaded main thread immediately after
   ## `checkHello`, BEFORE `initBinding()`, `initConsumer()`, `lifeThread`,
   ## and `mapStaged()` (`dlopen`). Reads the initial `lcn.carrier_sandbox`
@@ -619,28 +811,22 @@ proc applyInitialSandbox(
   let pol = policyFromMsg(sb)
   let applied = applySandbox(sb.artifact_path, sb.state_dir, pol)
   if applied.isErr:
+    # [G1111] Reported to the Runtime; the run then ends with 70.
     hs.stopping.store(true)
     send(
       toMessage(
         LcnCarrierSandboxAck(id: sb.id, error: Opt.some(clipUtf8(applied.error, 512)))
       )
     )
-    exitnow(ExitCarrierLost)
+    return err(applied.error)
   sandboxActive = true
   sandboxArtifactPath = sharedCopy(sb.artifact_path)
   if sb.state_dir.isSome:
     sandboxStateDir = sharedCopy(sb.state_dir.get)
   send(toMessage(LcnCarrierSandboxAck(id: sb.id)))
+  ok()
 
 # Startup ---------------------------------------------------------------------------------
-
-proc startMember(m: Member, listenerFd, systemFd: cint) =
-  ## [G1110] The main thread's member, made current, with its lifecycle part.
-  enterMember(m)
-  let life = createShared(LifeState)
-  life.listenerFd = listenerFd
-  life.systemFd = systemFd
-  m.parts[mpLife] = life
 
 proc notStarted(why: string) {.noreturn.} =
   try:
@@ -665,12 +851,25 @@ when defined(posix):
     if setNonblock(result) < 0:
       notStarted("the carrier cannot be made non-blocking")
 
-  proc keepPrivate(fd: cint) =
+  proc keepPrivate(fd: cint, listening: bool) =
     ## [plan §2.2 steps 4-5] Kept, and not inherited by a module's children. A
     ## number the Runtime left closed is held on /dev/null, so no descriptor the
     ## host opens later takes it and is served as the listener or kept as the
-    ## lock [IMPL].
+    ## lock [IMPL]. [G1111] An open one must be of its kind, since a host
+    ## program's load-time code could have opened anything there: a listening
+    ## local stream socket (fds 4 and 6) or a regular file (fd 5, the lock).
     if fcntl(fd, F_GETFD) >= 0:
+      if listening:
+        var typ, domain, l: cint
+        if sockInfo(fd, addr typ, addr domain, addr l) != 0 or typ != sock.SockStream or
+            domain != sock.AfUnix or l == 0:
+          notStarted(
+            "fd " & $fd & " is open and is not a listening local stream socket"
+          )
+      else:
+        var st: Stat
+        if fstat(fd, st) != 0 or not S_ISREG(st.st_mode):
+          notStarted("fd " & $fd & " is open and is not a regular file")
       discard fcntl(fd, F_SETFD, FD_CLOEXEC)
       return
     let n = posix.open("/dev/null", O_RDONLY or O_CLOEXEC)
@@ -703,10 +902,14 @@ elif defined(windows):
 from std/cmdline import commandLineParams
 from logos_sdk_common/base/parentwatch import bindToParent, parentArg
 
-proc runHost*() {.noreturn.} =
-  ## The whole program.
-  let args = commandLineParams()
-  let sandboxFlag = SandboxFlag in args
+proc hostStart*(args: openArray[string]): MemberFds =
+  ## [G1111; docs/HOST-PROGRAM.md §3] The process duties, in order: core dumps
+  ## (G795), SIGPIPE, the parent (G264), fds 4 to 6, then the carrier. Never
+  ## returns on a failure: the process ends with 2 (not started by a Loader)
+  ## or 70.
+  guardCoreDumps("logos-module-host", args) # [G795] before any module
+  result = MemberFds(carrier: -1, listener: -1, lock: -1, system: -1)
+  result.sandbox = SandboxFlag in args
   when defined(posix):
     discard signal(SIGPIPE, SIG_IGN)
     # [G264, amended 2026-11-21] The parent watch first, then the parent the
@@ -717,15 +920,17 @@ proc runHost*() {.noreturn.} =
     let bound = bindToParent(parent)
     if bound.isErr:
       carrierLost(bound.error)
-    keepPrivate(ListenerFd)
-    keepPrivate(LockFd)
-    keepPrivate(SystemFd)
-    let fd = carrierFd()
-    startMember(newMember(fd), ListenerFd, SystemFd)
+    keepPrivate(ListenerFd, listening = true)
+    keepPrivate(LockFd, listening = false)
+    keepPrivate(SystemFd, listening = true)
+    result.carrier = carrierFd()
+    result.listener = ListenerFd
+    result.lock = LockFd
+    result.system = SystemFd
   elif defined(windows):
     if not unixStreamSupported():
       notStarted("hosted placement is not supported on this Windows build")
-    if not sandboxFlag:
+    if not result.sandbox:
       # [B-C7] AppContainer tokens do not hold SeBackupPrivilege/SeRestorePrivilege.
       disableBackupPrivileges().isOkOr:
         notStarted(error)
@@ -751,23 +956,20 @@ proc runHost*() {.noreturn.} =
       notStarted("carrier is not a connected local stream socket")
     if setNonblock(fd) < 0:
       notStarted("the carrier cannot be made non-blocking")
-    var winListenerFd: cint = -1
-    var winSystemFd: cint = -1
-    var winLockHandle: uint64 = 0
     let lOpt = parseU64Flag(args, "--listener=")
     if lOpt.isSome and lOpt.get <= uint64(high(cint)):
-      winListenerFd = cint(lOpt.get)
+      result.listener = cint(lOpt.get)
       clearInherit(lOpt.get)
-      discard setFlags(winListenerFd)
+      discard setFlags(result.listener)
     let kOpt = parseU64Flag(args, "--lock=")
     if kOpt.isSome and kOpt.get != 0'u64:
-      winLockHandle = kOpt.get
-      clearInherit(winLockHandle)
+      result.lockHandle = kOpt.get
+      clearInherit(result.lockHandle)
     let sOpt = parseU64Flag(args, "--system=")
     if sOpt.isSome and sOpt.get <= uint64(high(cint)):
-      winSystemFd = cint(sOpt.get)
+      result.system = cint(sOpt.get)
       clearInherit(sOpt.get)
-      discard setFlags(winSystemFd)
+      discard setFlags(result.system)
     # Verify parent handle identity & liveness before proceeding (TRN-0360..0365, G264)
     let handlePid = winGetProcessId(Handle(parentH))
     if handlePid == 0 or handlePid != DWORD(parent):
@@ -778,36 +980,255 @@ proc runHost*() {.noreturn.} =
     let sidLen = winSelfSidRaw(addr sidBuf[0], cint(sidBuf.len))
     if sidLen <= 0:
       carrierLost("cannot read current user SID")
-    let selfSid = $cast[cstring](addr sidBuf[0])
-    startMember(
-      newMember(fd, parentHandle = parentH, selfSid = selfSid),
-      winListenerFd,
-      winSystemFd,
+    result.carrier = fd
+    result.parentHandle = parentH
+    result.selfSid = $cast[cstring](addr sidBuf[0])
+
+when defined(posix):
+  proc checkCarrier*(fd: cint): Result[void, string] =
+    ## [G1111] A carrier a host program names (`lcn_member_new`): a connected
+    ## local stream socket, made non-blocking and close-on-exec, as fd 3 is.
+    var typ, domain, listening: cint
+    if sockInfo(fd, addr typ, addr domain, addr listening) != 0:
+      return err("the carrier is not a socket")
+    if typ != sock.SockStream or domain != sock.AfUnix or listening != 0:
+      return err("the carrier is not a connected local stream socket")
+    if setNonblock(fd) < 0 or fcntl(fd, F_SETFD, FD_CLOEXEC) < 0:
+      return err("the carrier cannot be made non-blocking and close-on-exec")
+    ok()
+
+proc memberNew*(fds: MemberFds, hooks: MemberHooks): Member =
+  ## [G1111; docs/HOST-PROGRAM.md §5] A member on the carrier `fds` names, with
+  ## its hooks; current on no thread yet.
+  result =
+    newMember(fds.carrier, parentHandle = fds.parentHandle, selfSid = fds.selfSid)
+  let life = createShared(LifeState)
+  life.listenerFd = fds.listener
+  life.systemFd = fds.system
+  life.lockFd = fds.lock
+  life.lockHandle = fds.lockHandle
+  life.hooks = hooks
+  life.sandboxWanted = fds.sandbox
+  life.wakeRead = -1
+  life.wakeWrite = -1
+  result.parts[mpLife] = life
+
+proc takeCarry(
+    reader: var FrameReader,
+    pending: var seq[seq[byte]],
+    fds: var seq[cint],
+    ctrunc: var int,
+) =
+  ## The carrier's read-ahead an earlier entry kept (`keepCarry`), in a new
+  ## reader on this thread: the frames it completes, and its partial frame.
+  let life = lifeState
+  reader = newCarrierReader()
+  pending.setLen(0)
+  fds.setLen(0)
+  if life.carryLen > 0:
+    let got = reader.feed(toOpenArray(life.carry, 0, life.carryLen - 1))
+    freeWiped(life.carry, life.carryLen)
+    life.carry = nil
+    life.carryLen = 0
+    pending = got.valueOr:
+      carrierLost("the carrier's read-ahead does not frame")
+  for i in 0 ..< life.carryFdsLen:
+    fds.add(life.carryFds[i])
+  if life.carryFds != nil:
+    deallocShared(life.carryFds)
+  life.carryFds = nil
+  life.carryFdsLen = 0
+  ctrunc = life.ctrunc
+
+proc keepCarry(
+    reader: FrameReader, pending: seq[seq[byte]], fds: seq[cint], ctrunc: int
+) =
+  ## [G1111] What `memberSandbox` read beyond the `sandbox` message, kept as
+  ## plain shared bytes, so `memberRun` on another thread reads it first.
+  let life = lifeState
+  var bytes: seq[byte]
+  for f in pending:
+    bytes.add(prefixOf(f.len))
+    bytes.add(f)
+  bytes.add(reader.unread)
+  if bytes.len > 0:
+    life.carry = cast[ptr UncheckedArray[byte]](allocShared(bytes.len))
+    copyMem(life.carry, addr bytes[0], bytes.len)
+    life.carryLen = bytes.len
+    zeroMem(addr bytes[0], bytes.len)
+  if fds.len > 0:
+    life.carryFds = cast[ptr UncheckedArray[cint]](allocShared(fds.len * sizeof(cint)))
+    for i, fd in fds:
+      life.carryFds[i] = fd
+    life.carryFdsLen = fds.len
+  life.ctrunc = ctrunc
+
+proc memberSandbox*(m: Member): Result[void, string] =
+  ## [G1111; docs/HOST-PROGRAM.md §9] For a program started with
+  ## `--sandbox`, on its main thread before anything starts a thread: reads
+  ## `hello` (§4), then the `sandbox` message, applies it and acknowledges. An
+  ## error was reported to the Runtime, and `memberRun` then ends the process
+  ## with 70. (The extra read-only paths and kept descriptors come
+  ## with the sandbox entry's own part, M2.)
+  memberScope(m)
+  let life = lifeState
+  if not life.sandboxWanted:
+    return err("the host program was not started with --sandbox")
+  if life.sandboxStep != sbNotAsked:
+    return err("the sandbox entry was called before")
+  var reader: FrameReader
+  var pending: seq[seq[byte]]
+  var fds: seq[cint]
+  var ctrunc = 0
+  takeCarry(reader, pending, fds, ctrunc)
+  if not life.helloChecked:
+    checkHello(reader, pending, fds, ctrunc)
+    life.helloChecked = true
+  let applied = applyInitialSandbox(reader, pending, fds, ctrunc)
+  keepCarry(reader, pending, fds, ctrunc)
+  if applied.isErr:
+    life.sandboxStep = sbRefused
+    return err(applied.error)
+  life.sandboxStep = sbApplied
+  ok()
+
+when defined(windows):
+  var parentWatchStarted: Atomic[bool] ## the process's watch, started once
+
+proc closeMemberFds(life: ptr LifeState) =
+  ## [G1112] The return mode: the member's descriptors, its carrier last
+  ## under the write lock. A listener the endpoint was handed is its
+  ## transport loop's, closed when it stopped serving. The restart lock (fd 5)
+  ## stays open until the process ends: it is held as long as the host or
+  ## anything it forked lives (G275).
+  when defined(posix):
+    for fd in [life.listenerFd, life.systemFd, life.wakeRead, life.wakeWrite]:
+      if fd >= 0:
+        discard posix.close(fd)
+    life.listenerFd = -1
+    life.systemFd = -1
+    life.wakeRead = -1
+    life.wakeWrite = -1
+  hs.writer.closeWriter()
+  hs.fd = -1
+
+when defined(lcnTestHooks):
+  from std/os import getEnv
+  import logos_sdk_common/base/testhooks
+  testHooksMarker("host_main")
+
+  proc noMemberMain(x: int) {.thread.} =
+    ## [G1110] A test seam's thread with no member: its first read of the
+    ## member ends the process with 70 and the diagnostic.
+    discard currentMember()
+
+  var noMemberThread: Thread[int]
+
+proc memberRun*(m: Member): cint =
+  ## [G1111, G1112; docs/HOST-PROGRAM.md §5] The member's life, on the calling
+  ## thread, which reads the carrier and never runs module code. In the
+  ## default mode the release ends the process (0, or 97 in an armed audit
+  ## build). With `MemberReturn` it returns that status once the member's
+  ## threads have ended and its descriptors are closed.
+  let prev = swapMember(m)
+  let life = lifeState
+  if life.running:
+    carrierLost("the member was run twice")
+  life.running = true
+  if life.sandboxWanted and life.sandboxStep != sbApplied:
+    # [G1111] Under `--sandbox` no member runs unsandboxed.
+    carrierLost(
+      if life.sandboxStep == sbRefused:
+        "the sandbox could not be applied"
+      else:
+        "started with --sandbox, and the sandbox entry was never called"
     )
-    lifeState.lockHandle = winLockHandle
-  var reader = newCarrierReader()
-  var initialFrames: seq[seq[byte]]
-  var receivedFds: seq[cint]
-  var ctruncCount = 0
-  checkHello(reader, initialFrames, receivedFds, ctruncCount)
-  if sandboxFlag:
-    # [Track B; B-C2] Single-threaded pre-dlopen OS sandbox lockdown BEFORE
-    # starting any threads (`parentWatchThread`, `lifeThread`) or binding/dlopen.
-    applyInitialSandbox(reader, initialFrames, receivedFds, ctruncCount)
+  var reader: FrameReader
+  var pending: seq[seq[byte]]
+  var fds: seq[cint]
+  var ctrunc = 0
+  takeCarry(reader, pending, fds, ctrunc)
+  if not life.helloChecked:
+    checkHello(reader, pending, fds, ctrunc)
+    life.helloChecked = true
+  when defined(lcnTestHooks):
+    # [G1110] `LCN_TEST_NO_MEMBER_THREAD=1`: host code on a thread with no
+    # member (`test_module_host` H-27).
+    if getEnv("LCN_TEST_NO_MEMBER_THREAD") == "1":
+      try:
+        createThread(noMemberThread, noMemberMain, 0)
+      except ResourceExhaustedError:
+        discard
   when defined(windows):
-    try:
-      createThread(parentWatchThread, parentWatcherMain, hs.parentHandle)
-    except Exception:
-      carrierLost("the parent watcher thread cannot start")
+    if not parentWatchStarted.exchange(true):
+      try:
+        createThread(parentWatchThread, parentWatcherMain, hs.parentHandle)
+      except Exception:
+        carrierLost("the parent watcher thread cannot start")
   initBinding()
   initConsumer()
   initEndpoint()
-  if sandboxFlag:
+  if life.sandboxWanted:
     setConsumerSandboxBrokered(true)
+  let returning = (life.hooks.flags and MemberReturn) != 0
+  when defined(posix):
+    if returning:
+      var p: array[2, cint]
+      if posix.pipe(p) != 0:
+        carrierLost("the member's wake pipe cannot be made")
+      for fd in p:
+        discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+      life.wakeRead = p[0]
+      life.wakeWrite = p[1]
+  else:
+    if returning:
+      carrierLost("the return mode is for Linux and macOS")
   lifeCh = createShared(Channel[seq[byte]])
   lifeCh[].open()
   try:
-    createThread(lifeThread, lifecycleMain, currentMember())
+    createThread(lifeThread, lifecycleMain, m)
   except Exception:
     carrierLost("the lifecycle thread cannot start")
-  carrierLoop(reader, initialFrames, receivedFds, ctruncCount)
+  carrierLoop(reader, pending, fds, ctrunc)
+  # [G1112] The return mode: the member ends, a lifecycle thread with no
+  # release returns, and every thread the kit started for it is joined.
+  endMember(m)
+  try:
+    lifeCh[].send(@[])
+  except Exception:
+    discard
+  joinThread(lifeThread)
+  stopServing()
+  stopEndpointPools()
+  stopConsumer()
+  stopBinding()
+  closeMemberFds(life)
+  result = gracefulStatus()
+  discard swapMember(prev)
+
+proc memberFree*(m: Member) =
+  ## [G1110, G1111] After `memberRun` returned. The member's state stays for
+  ## the life of the process (a module thread left after `_MODULE_destroy`
+  ## must read no freed memory); what it frees is the read-ahead, if any.
+  if m == nil:
+    return
+  memberScope(m)
+  let life = lifeState
+  if life.carry != nil:
+    freeWiped(life.carry, life.carryLen)
+    life.carry = nil
+    life.carryLen = 0
+
+proc runHost*() {.noreturn.} =
+  ## The plain host [G1125]: the kit with no hooks, on its main thread.
+  let args =
+    try:
+      commandLineParams()
+    except system.OSError: # only in a library build, which has no `runHost`
+      notStarted("no command line")
+  let fds = hostStart(args)
+  let m = memberNew(fds, MemberHooks())
+  if fds.sandbox:
+    discard memberSandbox(m) # a failure ends the run with 70
+  discard memberRun(m) # the default mode: the release ends the process
+  carrierLost("the member returned in the default mode")

@@ -12,8 +12,10 @@
    - no other descriptor: POSIX_SPAWN_CLOEXEC_DEFAULT on Darwin only,
      posix_spawn_file_actions_addclosefrom_np on glibc 2.34 and later (from 7
      for the host given fd 6, from 6 for every other, so none keeps the
-     daemon's fd 6), and everywhere the daemon's own close-on-exec
-     descriptors;
+     daemon's fd 6), with fds 4 and 5 closed there when not given (the
+     host's start refuses an open fd 4 or 5 of another kind, DECISIONS
+     G1111; glibc ignores the close of a descriptor that is not open), and
+     everywhere the daemon's own close-on-exec descriptors;
    - a process group of its own (its pid), so ending the group reaches what
      the module itself spawned;
    - an empty signal mask and the default action for SIGPIPE, SIGTERM, SIGINT
@@ -95,6 +97,10 @@ int lcn_host_spawn(const char *path, char *const argv[], char *const envp[],
   if (k >= 0 && (r = posix_spawn_file_actions_adddup2(&fa, k, 5)) != 0) goto done;
   if (y >= 0 && (r = posix_spawn_file_actions_adddup2(&fa, y, 6)) != 0) goto done;
 #ifdef LCN_HAVE_CLOSEFROM
+  /* [G1111] A daemon's fd 4 or 5 that is not close-on-exec never reaches the
+     host in place of a listener or lock it was not given. */
+  if (l < 0 && (r = posix_spawn_file_actions_addclose(&fa, 4)) != 0) goto done;
+  if (k < 0 && (r = posix_spawn_file_actions_addclose(&fa, 5)) != 0) goto done;
   if ((r = posix_spawn_file_actions_addclosefrom_np(&fa, y >= 0 ? 7 : 6)) != 0)
     goto done;
 #endif

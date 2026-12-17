@@ -1,0 +1,91 @@
+/* liblcn_member: run Logos Core module instances (members) in a host program.
+ *
+ * logos-core-nim docs/HOST-PROGRAM.md is the contract: §3 the process duties
+ * (lcn_host_start), §5 running a member, §6 the hooks, §8 this library, §9 the
+ * sandbox entry. DECISIONS G1110-G1116, G1124.
+ *
+ * Linux and macOS. Build the host program and the Runtime from one core
+ * revision: a host refuses a Runtime with another protocol (§4). */
+#ifndef LCN_MEMBER_H
+#define LCN_MEMBER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define LCN_MEMBER_API_VERSION 1
+
+typedef struct lcn_member lcn_member_t;
+
+/* What lcn_host_start found (§3). */
+typedef struct {
+  uint32_t size; /* sizeof(lcn_member_fds_t) */
+  int carrier, listener, lock, system; /* -1: none */
+  int sandbox; /* 1: started with --sandbox; call lcn_member_sandbox (§9) */
+} lcn_member_fds_t;
+
+/* §6.1. 0: load it. Anything else refuses, with a NUL-terminated reason
+ * written to `reason` (at most reason_cap bytes, NUL included). */
+typedef int (*lcn_member_before_load_fn)(void *host_data, const char *module,
+                                         const char *hash_suite,
+                                         const uint8_t *digest, size_t digest_len,
+                                         const char *path, char *reason,
+                                         size_t reason_cap);
+
+/* §6.2. Runs fn(arg) on the program's main thread and returns after it. */
+typedef void (*lcn_member_run_on_main_fn)(void *host_data, void (*fn)(void *),
+                                          void *arg);
+
+/* lcn_member_run returns at release instead of ending the process (G1112). */
+#define LCN_MEMBER_RETURN 1u
+
+typedef struct {
+  uint32_t size; /* sizeof(lcn_member_hooks_t) */
+  uint32_t flags; /* LCN_MEMBER_RETURN */
+  void *host_data;
+  lcn_member_before_load_fn before_load; /* NULL: every load is allowed */
+  lcn_member_run_on_main_fn run_on_main; /* NULL: the lifecycle thread */
+} lcn_member_hooks_t;
+
+/* §3. The process duties, first in main. Never returns on a failure: the
+ * process ends with 2 (not started by a Loader) or 70. */
+void lcn_host_start(int argc, char **argv, lcn_member_fds_t *out);
+
+/* §9. Main thread, one thread in the process, before lcn_member_run. */
+typedef struct {
+  uint32_t size; /* sizeof(lcn_sandbox_extra_t) */
+  const char *const *read_only;
+  size_t read_only_len;
+  const int *keep_fds;
+  size_t keep_fds_len;
+} lcn_sandbox_extra_t;
+
+/* 0, or -1 with a NUL-terminated message in err (at most err_cap bytes). */
+int lcn_member_sandbox(lcn_member_t *m, const lcn_sandbox_extra_t *extra,
+                       char *err, size_t err_cap);
+
+/* A member on fds->carrier. hooks may be NULL (none). NULL, with err, on a
+ * failure. */
+lcn_member_t *lcn_member_new(const lcn_member_fds_t *fds,
+                             const lcn_member_hooks_t *hooks, char *err,
+                             size_t err_cap);
+
+/* §5. On the thread that should read the carrier. Without LCN_MEMBER_RETURN
+ * the release ends the process; with it, the exit status the plain host would
+ * have ended with. */
+int lcn_member_run(lcn_member_t *m);
+
+/* After lcn_member_run returned. */
+void lcn_member_free(lcn_member_t *m);
+
+/* §4's identifier, "lcn.carrier/" and 64 hex digits. */
+const char *lcn_member_protocol(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -7,6 +7,12 @@
 ## source, from `coreSrcDir` (DECISIONS G459), so a suite in another repository
 ## builds the host from the installed core.
 ##
+## [DECISIONS G1125] With `LCN_TEST_HOST_FORM=c` (test support only, as
+## `LCN_TEST_MODULE_HOST`) it is the C test host instead
+## (`tests/support/cmember_host.c`): a program written against
+## `include/lcn/member.h`, with the kit linked in from this tree, whose members
+## run with `LCN_MEMBER_RETURN`. Linux and macOS, core's own suites only.
+##
 ## `hostPids` finds the hosts still running by their executable: a host's
 ## argv is its bare name (plan §2.3), so a match on the command line would
 ## count every build's hosts, or none.
@@ -18,13 +24,33 @@ import ./childbuild
 
 var built: string
 
+proc hostFormC*(): bool =
+  ## [G1125] The suite runs against the C test host.
+  getEnv("LCN_TEST_HOST_FORM") == "c"
+
+proc hostFormDir*(name: string): string =
+  ## A suite's scratch directory `name`, its own in the C form, so the two
+  ## forms of one suite never share one.
+  if hostFormC():
+    name & "-c"
+  else:
+    name
+
 proc moduleHostProgram*(): string =
   ## The host executable: an absolute path, as `runtime.module_host` is.
   if built.len > 0:
     return built
   let given = getEnv("LCN_TEST_MODULE_HOST")
   built =
-    if given.len > 0 and fileExists(given):
+    if hostFormC():
+      buildChild(
+        "tests/support/cmember_host.nim",
+        "cmember-host",
+        "cmember-host",
+        defines = @["noSignalHandler"],
+        extra = @["--noMain"],
+      )
+    elif given.len > 0 and fileExists(given):
       absolutePath(given)
     else:
       when defined(lcnStepTrace):

@@ -103,6 +103,9 @@ type
     slots: ptr SlotObj ## waiting requests, under `lock`
     free: ptr SlotObj ## slots no request uses, under `lock`
     stopping*: Atomic[bool] ## the release completed: the carrier's end is expected
+    ended: bool
+      ## [G1110, G1112] under `lock`: the member ended (the kit's return mode);
+      ## a request gets NOT_READY at once
 
   MemberPart* = enum
     ## The part of a member each host module keeps its state in.
@@ -203,6 +206,12 @@ proc newMember*(fd: cint, parentHandle = 0'u64, selfSid = ""): Member =
 proc markHostThread*() =
   hostOwned = true
 
+proc swapHostOwned*(v: bool): bool =
+  ## Sets this thread's mark and returns the one it replaces (`run_on_main`,
+  ## G1116).
+  result = hostOwned
+  hostOwned = v
+
 proc onHostThread*(): bool =
   hostOwned
 
@@ -224,8 +233,21 @@ proc send*(m: LcnCarrierMessage) =
       return
     carrierLost("the carrier failed: " & error)
 
+proc released(): Answer =
+  ## [G1110] The answer of a request to an ended member.
+  Answer(
+    failed: true,
+    code: uint8(ord(ecNotReady)),
+    hasMessage: true,
+    message: "the module instance is released",
+    passedFd: -1,
+  )
+
 proc openSlot*(id: uint64): Slot =
+  ## Nil once the member ended.
   withLock hs.lock:
+    if hs.ended:
+      return nil
     result = hs.free
     if result != nil:
       hs.free = result.next
@@ -258,6 +280,8 @@ func traceKind*(m: LcnCarrierMessage): string =
 proc request*(m: LcnCarrierMessage, id: uint64): Answer =
   ## Sends `m` (whose request id is `id`) and waits for its reply.
   let s = openSlot(id)
+  if s == nil:
+    return released()
   send(m)
   stepTrace("request " & $id & " " & traceKind(m) & ": wait begins")
   result = s.await()
@@ -265,6 +289,39 @@ proc request*(m: LcnCarrierMessage, id: uint64): Answer =
     "request " & $id & ": wait ends" &
       (if result.failed: " (failed " & $result.code & ")" else: "")
   )
+
+proc endMember*(m: Member) =
+  ## [G1110, G1112] The kit's return mode, after `released`: the member's
+  ## handle reads ended, so its binding, publish callback and route handles
+  ## refuse; a request still waiting for its reply, and any later one, gets
+  ## NOT_READY. A module thread left running after `_MODULE_destroy` (a fault
+  ## of the module's) gets errors, not a carrier write.
+  m.handle.ended.store(true)
+  var waiting: seq[Slot]
+  withLock m.shared.lock:
+    m.shared.ended = true
+    var p = m.shared.slots
+    while p != nil:
+      waiting.add(p)
+      p = p.next
+    m.shared.slots = nil
+  for s in waiting:
+    try:
+      s.ch.send(released())
+    except Exception:
+      discard
+
+proc liveMember*(m: Member): Member =
+  ## `m`, or nil once it ended.
+  if m == nil or m.handle.ended.load: nil else: m
+
+template enterLive*(m: Member, refused: untyped) =
+  ## An entry's start: `m` current until the entry returns, or `refused` (a
+  ## `return`) once it ended [G1110].
+  let liveM = liveMember(m)
+  if liveM == nil:
+    refused
+  memberScope(liveM)
 
 proc answered*(id: uint64, a: sink Answer) =
   ## Main thread: the reply to request `id`. One no request waits for is a
@@ -281,6 +338,11 @@ proc answered*(id: uint64, a: sink Answer) =
         break
       p = addr p[].next
   if s == nil:
+    var ended: bool
+    withLock hs.lock:
+      ended = hs.ended
+    if ended:
+      return # [G1110] its request was answered NOT_READY when the member ended
     carrierLost("a reply to no request (" & $id & ")")
   try:
     s.ch.send(a)

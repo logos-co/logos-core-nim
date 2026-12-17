@@ -14,7 +14,8 @@
 ## and sanitizer.
 
 when defined(posix) or defined(windows):
-  import std/[atomics, os, sequtils, strutils]
+  import std/[algorithm, atomics, monotimes, os, sequtils, strutils, times]
+  from std/unicode import validateUtf8
   when defined(posix):
     import std/posix
   elif defined(windows):
@@ -28,7 +29,8 @@ when defined(posix) or defined(windows):
   import ../src/logos_core/runtime/[carrier, hostio, hostsup]
   import ../src/logos_core/transport/io/endpoint
   when defined(posix):
-    from ../src/logos_core/transport/io/sock import fdClose, socketPair
+    from ../src/logos_core/transport/io/sock import
+      fdClose, socketPair, sockAccept, sockBind, sockListen, unixSocket
   elif defined(windows):
     from ../src/logos_core/transport/io/sock import
       fdClose, winCloseHandle, winCreateEvent, winDeleteFile, winMkdirProtected,
@@ -43,7 +45,8 @@ when defined(posix) or defined(windows):
   import ./support/trnowner
 
   let
-    work = scratchBase(repoRoot(1) / "build") / "module-host-suite" / kitVariant
+    work =
+      scratchBase(repoRoot(1) / "build") / hostFormDir("module-host-suite") / kitVariant
     host = moduleHostProgram()
     probe = buildKitLibrary("probe_impl.nim", "probe")
     meter = buildKitLibrary("meter_impl.nim", "mhmeter")
@@ -129,6 +132,53 @@ when defined(posix) or defined(windows):
             " --parent-handle=1 --carrier=999999"
         )
         check c2 == 2
+
+    test "[IMPL-DECISION G1111] H-23 an open fd 4 or 6 that is not a listening local stream socket, or an open fd 5 that is not a regular file: exit 2 at start; in the C form, `--sandbox` reaches the program, and a program that never calls the sandbox entry under it ends with 70":
+      when defined(posix):
+        var sv: array[2, cint]
+        check socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0
+        let file = posix.open("/dev/null", O_RDONLY)
+        check file >= 0
+        for (listener, lock, system) in [
+          (sv[0], InvalidHostLock, cint(-1)),
+          (file, InvalidHostLock, cint(-1)),
+          (cint(-1), HostLock(sv[0]), cint(-1)),
+          (cint(-1), InvalidHostLock, sv[0]),
+        ]:
+          var r = startHost(host, listener = listener, lock = lock, system = system)
+          defer:
+            r.stop()
+          check r.waitExit() and r.exitedWith == ExitNotStartedByLoader
+        for fd in [sv[0], sv[1], file]:
+          discard posix.close(fd)
+        if hostFormC():
+          # [G1111] `lcn_host_start` reports `--sandbox` to the program.
+          for (args, want) in [(@["--sandbox"], 1), (newSeq[string](), 0)]:
+            let rec = work / ("record-start-" & $want)
+            var r = startHost(
+              host,
+              args = Opt.some(
+                @["--parent=" & $getCurrentProcessId(), "--record=" & rec] & args
+              ),
+            )
+            defer:
+              r.stop()
+            let until =
+              getMonoTime() + initDuration(milliseconds = DefaultWaitMs * Slow)
+            while lines(work, rec.extractFilename).len == 0 and getMonoTime() < until:
+              sleep(5)
+            check lines(work, rec.extractFilename) == @["start sandbox=" & $want]
+          # [G1111] Under `--sandbox` no member runs unsandboxed: a program that
+          # never calls the sandbox entry ends with 70 at `lcn_member_run`.
+          var r = startHost(
+            host,
+            args = Opt.some(
+              @["--parent=" & $getCurrentProcessId(), "--sandbox", "--skip-sandbox"]
+            ),
+          )
+          defer:
+            r.stop()
+          check r.waitExit() and r.exitedWith == ExitCarrierLost
 
     test "[IMPL-DECISION G264] H-16 started with a carrier but no valid --parent=<pid>: exit 2":
       for args in [
@@ -404,14 +454,14 @@ when defined(posix) or defined(windows):
         )
         check ended.isSome
 
-    test "[TRN-0186] [TRN-0359] [LDR-0089] H-6 a provider's init with no listener on fd 4, or a socket that is not listening: init_failed realization-failed, the module destroyed, and no other listener bound in its place":
+    test "[TRN-0186] [TRN-0359] [LDR-0089] [IMPL-DECISION G1111] H-6 a provider's init with no listener on fd 4: init_failed realization-failed, the module destroyed, and no other listener bound in its place; a socket that is not listening on fd 4 ends the host at start with 2":
       let ep = newEndpoint()
       let pair = makePair(ep)
       # A host that bound a listener of its own could: the endpoint's name is free.
       check fdClose(ep.listener) == 0
       removeSocket(ep.path)
-      for listener in [cint(-1), pair[0]]:
-        var r = startHost(host, listener = listener)
+      block:
+        var r = startHost(host, listener = cint(-1))
         defer:
           r.stop()
         let f = r.initFailure(providerInit(ep.path))
@@ -422,18 +472,34 @@ when defined(posix) or defined(windows):
         r.closeCarrier()
         check r.waitExit()
         check toSeq(walkDir(ep.dir.path)).len == 0
+      when defined(posix):
+        # [G1111] The process duties check an open fd 4's kind before anything
+        # else: the placement fails as TRN-0186 asks, before `init`.
+        var r = startHost(host, listener = pair[0])
+        defer:
+          r.stop()
+        check r.waitExit() and r.exitedWith == ExitNotStartedByLoader
+        check toSeq(walkDir(ep.dir.path)).len == 0
+      elif defined(windows):
+        var r = startHost(host, listener = pair[0])
+        defer:
+          r.stop()
+        let f = r.initFailure(providerInit(ep.path))
+        check f.code.kind == LcnCarrierInitFailedCodeChoiceKind.Realization_failed
+        check "listener" in f.message
+        r.closeCarrier()
+        check r.waitExit()
+        check toSeq(walkDir(ep.dir.path)).len == 0
       discard fdClose(pair[0])
       discard fdClose(pair[1])
       removeDir(ep.dir.base)
 
-    test "[TRN-0186] [IMPL-DECISION G492] H-6b the marked provider's init naming a system-service endpoint, with no listener on fd 6, or a socket there that is not listening: init_failed realization-failed, the module destroyed":
+    test "[TRN-0186] [IMPL-DECISION G492] [IMPL-DECISION G1111] H-6b the marked provider's init naming a system-service endpoint, with no listener on fd 6: init_failed realization-failed, the module destroyed; a socket there that is not listening ends the host at start with 2":
       let ep = newEndpoint()
       let pair = makePair(ep)
-      for system in [cint(-1), pair[0]]:
+      block:
         # fd 4 is the endpoint's own listener: only fd 6 is wrong.
-        checkpoint "fd 6: " &
-          (if system < 0: "none" else: "a socket that does not listen")
-        var r = startHost(host, listener = ep.listener, system = system)
+        var r = startHost(host, listener = ep.listener)
         defer:
           r.stop()
         let f =
@@ -443,10 +509,269 @@ when defined(posix) or defined(windows):
         check "system-service listener" in f.message
         r.closeCarrier()
         check r.waitExit()
+      when defined(posix):
+        # [G1111] The process duties check an open fd 6's kind first.
+        var r = startHost(host, listener = ep.listener, system = pair[0])
+        defer:
+          r.stop()
+        check r.waitExit() and r.exitedWith == ExitNotStartedByLoader
+      elif defined(windows):
+        # The Windows host takes its handles by argument and checks them when
+        # it serves: the placement fails at `init`.
+        var r = startHost(host, listener = ep.listener, system = pair[0])
+        defer:
+          r.stop()
+        let f =
+          r.initFailure(providerInit(ep.path, system = Opt.some(ep.path & ".sys")))
+        check f.code.kind == LcnCarrierInitFailedCodeChoiceKind.Realization_failed
+        check "system-service listener" in f.message
+        r.closeCarrier()
+        check r.waitExit()
       discard fdClose(pair[0])
       discard fdClose(pair[1])
       discard fdClose(ep.listener)
       removeDir(ep.dir.base)
+
+  suite "host.module: a host program's members and hooks (docs/HOST-PROGRAM.md §5, §6)":
+    type K = LcnCarrierMessageKind
+    var records = 0
+
+    proc recordPath(): string =
+      inc records
+      work / ("record-" & $records)
+
+    proc hookLines(path: string): seq[string] =
+      ## What the C test host's hooks and members noted (`--record`), without
+      ## its start line.
+      lines(path.parentDir, path.extractFilename).filterIt(not it.startsWith("start "))
+
+    proc nextKind(r: var HostRun): string =
+      ## The kind of the host's next message (`kindOf` reads its argument twice).
+      let m = r.next()
+      m.kindOf
+
+    proc hostArgs(extra: varargs[string]): Opt[seq[string]] =
+      Opt.some(@["--parent=" & $getCurrentProcessId()] & @extra)
+
+    test "[IMPL-DECISION G1113] [IMPL-DECISION G1115] H-24 before_load is given the module, the hash suite, the accepted digest and the staged path; its refusal is init_failed realization-failed in the bind phase with the reason, and the library is never mapped":
+      if not hostFormC():
+        skip()
+      else:
+        when defined(posix):
+          let marker = buildKitLibrary("load_marker.nim", "mhmarker")
+          var digest = newSeq[byte](32)
+          for i in 0 ..< digest.len:
+            digest[i] = byte(i * 7 + 1)
+          var hexd = ""
+          for b in digest:
+            hexd.add(toHex(int(b), 2).toLowerAscii)
+          let markerInit = toMessage(
+            LcnCarrierInit(
+              id: 1,
+              module: "probe_module",
+              artifact_path: marker,
+              artifact_hash: digest,
+              max_payload_depth: 1024,
+            )
+          )
+          block allowed:
+            # The control: allowed, the library is mapped (its load-time code
+            # leaves the mark), then fails the bind for want of a module.
+            let rec = recordPath()
+            let mark = work / ("mark-" & $records)
+            var r = startHost(
+              host,
+              env = @["LCN_LOAD_MARKER=" & mark],
+              args = hostArgs("--record=" & rec),
+            )
+            defer:
+              r.stop()
+            let f = r.initFailure(markerInit)
+            check f.phase.kind == LcnCarrierInitFailedPhaseChoiceKind.Bind
+            check fileExists(mark)
+            check hookLines(rec) ==
+              @[
+                "before_load probe_module logos.hash-suite.blake3-256 " & hexd & " " &
+                  marker
+              ]
+            r.closeCarrier()
+            check r.waitExit() and r.exitedWith == 0
+          for (reason, whole) in [
+            ("not on this host", true),
+            # Not UTF-8 and longer than init_failed's message may be.
+            ("\xff\xfe" & repeat('x', 600), false),
+          ]:
+            let rec = recordPath()
+            let mark = work / ("mark-" & $records)
+            var r = startHost(
+              host,
+              env = @["LCN_LOAD_MARKER=" & mark],
+              args = hostArgs("--record=" & rec, "--refuse-load=" & reason),
+            )
+            defer:
+              r.stop()
+            let f = r.initFailure(markerInit)
+            check f.code.kind == LcnCarrierInitFailedCodeChoiceKind.Realization_failed
+            check f.phase.kind == LcnCarrierInitFailedPhaseChoiceKind.Bind
+            check f.message.startsWith(
+              "the host program refused to load probe_module: "
+            )
+            check f.message.len <= 512
+            check validateUtf8(f.message) == -1
+            if whole:
+              check f.message.endsWith(": " & reason)
+            else:
+              check "\uFFFD\uFFFDxxx" in f.message
+            check not fileExists(mark)
+            check hookLines(rec).len == 1
+            r.closeCarrier()
+            check r.waitExit() and r.exitedWith == 0
+
+    test "[IMPL-DECISION G1116] H-25 run_on_main: _MODULE_init, the apply and _MODULE_destroy run on the host program's main thread, marked as the host's (a Runtime Control call from init says runtime_thread); the destroy after an invalid init result goes through it too":
+      if not hostFormC():
+        skip()
+      else:
+        when defined(posix):
+          block lifecycle:
+            let rec = recordPath()
+            let dir = stateDir("rc lcn.test.on_main")
+            var r = startHost(host, args = hostArgs("--record=" & rec, "--main-loop"))
+            defer:
+              r.stop()
+            check r.send(initMsg(dir, live = true))
+            let call = r.next()
+            check call.kindOf == $K.lcn_Carrier_rc_call
+            if call.isSome and call.get.kind == K.lcn_Carrier_rc_call:
+              let c = call.get.arm_lcn_Carrier_rc_call
+              check c.runtime_thread
+              check r.send(
+                toMessage(
+                  LcnCarrierRcReply(
+                    id: c.id,
+                    failure: Opt.some(
+                      LcnCarrierFailure(
+                        code: uint8(ord(ecMethodNotFound)),
+                        message: Opt.some("no such method"),
+                      )
+                    ),
+                  )
+                )
+              )
+            check r.nextKind() == $K.lcn_Carrier_initialized
+            check lines(dir, "rc") == @["1 no such method"]
+            check r.send(
+              toMessage(LcnCarrierApply(id: 2, configuration: @[byte('o'), byte('k')]))
+            )
+            check r.nextKind() == $K.lcn_Carrier_applied
+            check r.released()
+            check lines(dir, "destroyed") == @["destroyed"]
+            check hookLines(rec).filterIt(not it.startsWith("before_load ")) ==
+              @["on_main 1", "on_main 1", "on_main 1", "status 0 0"]
+          block invalid:
+            let rec = recordPath()
+            let dir = stateDir("ok-message")
+            var r = startHost(host, args = hostArgs("--record=" & rec, "--main-loop"))
+            defer:
+              r.stop()
+            let f = r.initFailure(initMsg(dir))
+            check f.phase.kind == LcnCarrierInitFailedPhaseChoiceKind.Init
+            check lines(dir, "destroyed") == @["destroyed"]
+            r.closeCarrier()
+            check r.waitExit() and r.exitedWith == 0
+            check hookLines(rec).filterIt(not it.startsWith("before_load ")) ==
+              @["on_main 1", "on_main 1", "status 0 0"]
+
+    test "[IMPL-DECISION G1110] [IMPL-DECISION G1112] H-26 two members in one host program, each on its own carrier: a Runtime Control call reaches its own member's carrier only; the first released with LCN_MEMBER_RETURN while the second keeps serving its endpoint; a thread of the first module calling its binding after its member ended is refused with NOT_READY; both statuses 0":
+      if not hostFormC():
+        skip()
+      else:
+        when defined(posix):
+          let rec = recordPath()
+          let base = shortBase / ("tm" & $records)
+          doAssert posix.mkdir(cstring(base), 0o700) == 0
+          defer:
+            removeDir(base)
+          let carrierPath = base / "c.sock"
+          let servePath = base / "m.sock"
+          # The second carrier: the host program connects to the case's socket.
+          let lsock = unixSocket()
+          doAssert lsock >= 0
+          defer:
+            discard fdClose(lsock)
+          doAssert sockBind(lsock, cstring(carrierPath)) == 0
+          doAssert sockListen(lsock, 4) == 0
+          let dir = stateDir("rc lcn.test.first", "late-rc lcn.test.late")
+          var first = startHost(
+            host,
+            args = hostArgs(
+              "--record=" & rec, "--two-members=" & carrierPath & "," & servePath
+            ),
+          )
+          defer:
+            first.stop()
+          var p = TPollfd(fd: lsock, events: POLLIN)
+          check posix.poll(addr p, 1, cint(DefaultWaitMs * Slow)) == 1
+          let c2 = sockAccept(lsock)
+          check c2 >= 0
+          var second = attachCarrier(c2)
+          defer:
+            second.stop()
+          # The first member: its Runtime Control call comes on its own carrier.
+          check first.send(initMsg(dir))
+          let call = first.next()
+          check call.kindOf == $K.lcn_Carrier_rc_call
+          if call.isSome and call.get.kind == K.lcn_Carrier_rc_call:
+            check first.send(
+              toMessage(
+                LcnCarrierRcReply(
+                  id: call.get.arm_lcn_Carrier_rc_call.id,
+                  failure:
+                    Opt.some(LcnCarrierFailure(code: uint8(ord(ecMethodNotFound)))),
+                )
+              )
+            )
+          check first.nextKind() == $K.lcn_Carrier_initialized
+          check second.next(300).isNone
+          # The second member: a provider on the endpoint the program bound.
+          check second.send(providerInit(servePath))
+          check second.nextKind() == $K.lcn_Carrier_initialized
+          let o = newOwner()
+          defer:
+            o.stop()
+          o.connect(1, servePath, o.issue(), module = "meter_module")
+          check second.nextKind() == $K.lcn_Carrier_io_hello
+          # The first is released; the program goes on.
+          check first.send(toMessage(LcnCarrierRelease(id: 9)))
+          check first.nextKind() == $K.lcn_Carrier_released
+          check first.next().isNone # its carrier closed
+          check not first.waitExit(300)
+          check lines(dir, "destroyed") == @["destroyed"]
+          # Its module's thread calls the binding of the ended member.
+          writeFile(dir / "go-late", "")
+          let until = getMonoTime() + initDuration(milliseconds = DefaultWaitMs * Slow)
+          while lines(dir, "late").len == 0 and getMonoTime() < until:
+            sleep(5)
+          check lines(dir, "late") ==
+            @[$ord(ecNotReady) & " the module instance is released"]
+          # The second still serves.
+          o.connect(2, servePath, o.issue(), module = "meter_module")
+          check second.nextKind() == $K.lcn_Carrier_io_hello
+          check second.send(toMessage(LcnCarrierRelease(id: 9)))
+          check K.lcn_Carrier_released in second.kinds(K.lcn_Carrier_released)
+          check first.waitExit() and first.exitedWith == 0
+          check hookLines(rec).filterIt(it.startsWith("status ")).sorted ==
+            @["status 0 0", "status 1 0"]
+
+    test "[IMPL-DECISION G1110] H-27 host code on a thread with no member ends the process with 70 (a test seam)":
+      if hostFormC():
+        skip() # the seam is the plain host's, built with test hooks
+      else:
+        var r = startHost(
+          moduleHostProgramWithHooks(), env = @["LCN_TEST_NO_MEMBER_THREAD=1"]
+        )
+        defer:
+          r.stop()
+        check r.waitExit() and r.exitedWith == ExitCarrierLost
 
   suite "host.module: release and the carrier's end (LOADER §9; RUNTIME l.911)":
     test "[LDR-0117] [LDR-0119] [LDR-0138] H-7 release: destroy exactly once, released, exit 0; a release before init breaks the protocol":

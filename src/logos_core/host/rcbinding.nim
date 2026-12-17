@@ -473,14 +473,16 @@ proc submitOp(call: ptr LogosAsyncCall) {.cdecl.} =
   bindingEnter()
   let c = callOf(call)
   if c != nil:
-    memberScope(c.member)
+    enterLive(c.member):
+      return
     send(toMessage(LcnCarrierRcAsyncSubmit(call: c.local)))
 
 proc cancelOp(call: ptr LogosAsyncCall) {.cdecl.} =
   bindingEnter()
   let c = callOf(call)
   if c != nil:
-    memberScope(c.member)
+    enterLive(c.member):
+      return
     send(toMessage(LcnCarrierRcAsyncCancel(call: c.local)))
 
 proc releaseOp(call: ptr LogosAsyncCall) {.cdecl.} =
@@ -491,7 +493,8 @@ proc releaseOp(call: ptr LogosAsyncCall) {.cdecl.} =
   let c = callOf(call)
   if c == nil:
     return
-  memberScope(c.member)
+  enterLive(c.member):
+    return
   let id = nextId()
   discard request(toMessage(LcnCarrierRcAsyncRelease(id: id, call: c.local)), id)
   let me = getThreadId()
@@ -685,7 +688,8 @@ proc remoteCallOp(
   let rb = remoteOf(binding)
   if rb == nil:
     return status(ecNotReady, "the remote binding is released")
-  memberScope(rb.member)
+  enterLive(rb.member):
+    return status(ecNotReady, "the remote binding is released")
   let id = nextId()
   let a = request(
     toMessage(
@@ -718,7 +722,8 @@ proc remoteSubscribeOp(
   let rb = remoteOf(binding)
   if rb == nil:
     return status(ecNotReady, "the remote binding is released")
-  memberScope(rb.member)
+  enterLive(rb.member):
+    return status(ecNotReady, "the remote binding is released")
   let s = createShared(LocalSub)
   s.local = nextLocal.fetchAdd(1) + 1
   s.handler = handler
@@ -757,7 +762,8 @@ proc remoteUnsubscribeOp(
   let rb = remoteOf(binding)
   if rb == nil:
     return status(ecNotReady, "the remote binding is released")
-  memberScope(rb.member)
+  enterLive(rb.member):
+    return status(ecNotReady, "the remote binding is released")
   let rid = nextId()
   var u = LcnCarrierRcUnsubscribe(id: rid, sub: uint64(id), remote: Opt.some(rb.handle))
   if currentDelivery != 0:
@@ -793,7 +799,11 @@ proc remoteMaterializeOp(
       outRoute.vtable = nil
       outRoute.state = nil
     return status(ecNotReady, "the remote binding is released")
-  memberScope(rb.member)
+  enterLive(rb.member):
+    if outRoute != nil:
+      outRoute.vtable = nil
+      outRoute.state = nil
+    return status(ecNotReady, "the remote binding is released")
   consumer.materialize(
     routeId,
     expectedRoot,
@@ -825,7 +835,8 @@ proc remoteReleaseOp(binding: ptr LogosRuntimeControlBinding) {.cdecl.} =
   let rb = remoteOf(binding)
   if rb == nil:
     return
-  memberScope(rb.member)
+  enterLive(rb.member):
+    return
   rb.subEnd.suppress()
   let rid = nextId()
   discard request(toMessage(LcnCarrierRcReleaseRemote(id: rid, remote: rb.handle)), rid)
@@ -864,7 +875,8 @@ proc remotePrepareCallOp(
   let rb = remoteOf(binding)
   if rb == nil:
     return status(ecNotReady, "the remote binding is released")
-  memberScope(rb.member)
+  enterLive(rb.member):
+    return status(ecNotReady, "the remote binding is released")
   let c = createShared(HostCall)
   c.member = currentMember()
   c.local = nextCall.fetchAdd(1) + 1
@@ -908,7 +920,8 @@ proc remoteObserveSubscriptionEndOp(
   let rb = remoteOf(binding)
   if rb == nil:
     return status(ecNotReady, "the remote binding is released")
-  memberScope(rb.member)
+  enterLive(rb.member):
+    return status(ecNotReady, "the remote binding is released")
   rb.subEnd.register(handler, userData)
 
 remoteRcVtable = LogosRuntimeControlVtable(

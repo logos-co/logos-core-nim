@@ -1422,7 +1422,8 @@ proc submitOp(call: ptr LogosAsyncCall) {.cdecl.} =
   let c = callOf(call)
   if c == nil:
     return
-  memberScope(c.member)
+  enterLive(c.member):
+    return
   var post = false
   var decided = false
   withLock cl:
@@ -1466,7 +1467,8 @@ proc cancelOp(call: ptr LogosAsyncCall) {.cdecl.} =
   let c = callOf(call)
   if c == nil:
     return
-  memberScope(c.member)
+  enterLive(c.member):
+    return
   var won = false
   withLock cl:
     case c.phase
@@ -1488,7 +1490,8 @@ proc releaseOp(call: ptr LogosAsyncCall) {.cdecl.} =
   let c = callOf(call)
   if c == nil:
     return
-  memberScope(c.member)
+  enterLive(c.member):
+    return
   let me = getThreadId()
   var won = false
   withLock cl:
@@ -2403,6 +2406,29 @@ proc wipeConsumer*() =
         zeroOutcome(w.o)
         w = w.next
       l = l.next
+
+proc stopConsumer*() =
+  ## [G1112] The kit's return mode, after the release: the consumer's loop
+  ## stops, then its workers end and are joined, and its timer.
+  stopConsumerTimer()
+  var lp: Loop
+  withLock cl:
+    lp = cloop
+    cloop = nil
+  if lp != nil:
+    lp.stopTransport()
+  if workers == nil:
+    return
+  var n: int
+  withLock workers.lock:
+    n = workers.count
+  for _ in 0 ..< n:
+    try:
+      workers.ch.send(Job(kind: jkQuit))
+    except Exception:
+      discard
+  for i in 0 ..< n:
+    joinThread(workers.threads[i])
 
 proc awaitConsumer*() =
   ## Lifecycle thread, at the release, before `_MODULE_destroy`: every handler,

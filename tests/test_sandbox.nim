@@ -69,7 +69,7 @@ when defined(posix) or defined(windows):
 
   let
     repo = repoRoot(1)
-    work0 = scratchBase(repo / "build") / "sandbox" / kitVariant
+    work0 = scratchBase(repo / "build") / hostFormDir("sandbox") / kitVariant
   removeDir(work0)
   createDir(work0)
   let work = realpathCanonical(work0).tryGet

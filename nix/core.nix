@@ -20,6 +20,63 @@ let
   inherit (sdk.lib) forAllSystems versionOf;
 
   coreVersion = versionOf (tree.root + "/${tree.nimble}");
+
+  # [DECISIONS G1124] `liblcn_member`, the host kit's C library (docs/HOST-PROGRAM.md §8), built
+  # from core's source with the nixpkgs the caller gives (C1 plan §2.2, Q1's request): common's
+  # Nim overlay applied to it, core's locked dependencies, as `liblogos_runtime` is built. Linux
+  # and macOS. Whether Nim and the dependencies build on another nixpkgs is the caller's check.
+  mkLcnMember =
+    { pkgs }:
+    let
+      p = pkgs.extend common.overlays.default;
+      requirement = common.lib.nimRequirementOf (tree.root + "/${tree.nimble}");
+      nim =
+        assert lib.assertMsg (common.lib.meets requirement p.nim-2_2.version)
+          "${tree.nimble} requires Nim ${requirement}, but this nixpkgs with common's overlay gives ${p.nim-2_2.version}";
+        p.nim-2_2;
+      deps = sdk.lib.mkDeps {
+        pkgs = p;
+        inherit overrides;
+        lockFile = tree.root + "/nimble.lock";
+        hashesFile = tree.root + "/nix/nimble-deps.json";
+      };
+      nimDerivation = p.callPackage "${common}/nix/nim-derivation.nix" { inherit nim deps; };
+      libExt = p.stdenv.hostPlatform.extensions.sharedLibrary;
+      libName = "liblcn_member${libExt}";
+      installName = lib.optionalString p.stdenv.hostPlatform.isDarwin " --passL:-Wl,-install_name,@rpath/${libName}";
+    in
+    assert lib.assertMsg (
+      p.stdenv.hostPlatform.isLinux || p.stdenv.hostPlatform.isDarwin
+    ) "liblcn_member is built for Linux and macOS (docs/HOST-PROGRAM.md §8)";
+    nimDerivation {
+      pname = "lcn-member";
+      version = coreVersion;
+      src = tree.nimSources;
+      buildPhase = ''
+        runHook preBuild
+        mkdir -p build/lib
+        nim c --mm:orc --app:lib --nimMainPrefix:liblcn_member -d:noSignalHandler -d:release${installName} -o:build/lib/${libName} ${tree.src}/liblcn_member.nim
+        runHook postBuild
+      '';
+      installPhase = ''
+        runHook preInstall
+        install -Dm755 build/lib/${libName} $out/lib/${libName}
+        install -Dm644 include/lcn/member.h $out/include/lcn/member.h
+        mkdir -p $out/lib/pkgconfig
+        cat > $out/lib/pkgconfig/lcn-member.pc <<EOF
+      prefix=$out
+      libdir=\''${prefix}/lib
+      includedir=\''${prefix}/include
+
+      Name: lcn-member
+      Description: Logos Core host kit: run module instances in a host program
+      Version: ${coreVersion}
+      Libs: -L\''${libdir} -llcn_member
+      Cflags: -I\''${includedir}
+      EOF
+        runHook postInstall
+      '';
+    };
   testFiles = sdk.lib.testFilesIn tree.root tree.tests;
   # [DECISIONS G670] What spectrace reads of core (nix/sdk.nix's `specTreeOf`): its conformance tree
   # (ledgers, claims, inspection, the owners' pending list), its suites, its sources (its two
@@ -137,6 +194,80 @@ let
           '';
         };
 
+      lcnMember = mkLcnMember { inherit pkgs; };
+
+      # [DECISIONS G1124] The host kit's header in C and C++ against the built library: it links,
+      # `lcn_member_protocol` and `lcn_member_new`'s refusal answer, loading it changes no signal
+      # disposition, and it exports the `lcn_` functions and nothing but what `libvisibility`
+      # lets through (its own NimMain and NimDestroyGlobals, BLAKE3's functions).
+      lcnMemberLink =
+        pkgs.runCommandCC "lcn-member-link"
+          {
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ lcnMember ];
+          }
+          ''
+            cat > link.c <<'EOF'
+            #define _POSIX_C_SOURCE 200809L
+            #include <lcn/member.h>
+            #include <signal.h>
+            #include <stdio.h>
+            #include <string.h>
+            /* No handler of the library's: what the process had (G340). */
+            static int dfl(int sig) {
+              struct sigaction sa;
+              return sigaction(sig, NULL, &sa) == 0 && !(sa.sa_flags & SA_SIGINFO) &&
+                     (sa.sa_handler == SIG_DFL || sa.sa_handler == SIG_IGN);
+            }
+            int main(void) {
+              _Static_assert(LCN_MEMBER_API_VERSION == 1, "the header's version");
+              const char *p = lcn_member_protocol();
+              char err[256] = "";
+              lcn_member_fds_t fds;
+              memset(&fds, 0, sizeof fds);
+              fds.size = 4; /* smaller than version 1's */
+              lcn_member_t *m = lcn_member_new(&fds, NULL, err, sizeof err);
+              int ok = strncmp(p, "lcn.carrier/", 12) == 0 && strlen(p) == 12 + 64 && m == NULL &&
+                       strstr(err, "version 1") != NULL && dfl(SIGINT) && dfl(SIGSEGV) &&
+                       dfl(SIGPIPE) && dfl(SIGBUS);
+              printf("protocol=%s err=%s ok=%d\n", p, err, ok);
+              return ok ? 0 : 1;
+            }
+          EOF
+            cat > link.cpp <<'EOF'
+            #include <lcn/member.h>
+            #include <cstring>
+            int main() {
+              static_assert(LCN_MEMBER_RETURN == 1u, "the return flag");
+              lcn_member_hooks_t h;
+              std::memset(&h, 0, sizeof h);
+              h.size = sizeof h;
+              h.flags = LCN_MEMBER_RETURN;
+              char err[256];
+              return lcn_member_new(nullptr, &h, err, sizeof err) == nullptr ? 0 : 1;
+            }
+          EOF
+            libdir=$(pkg-config --variable=libdir lcn-member)
+            $CC -std=c11 -Wall -Wextra -Werror -o link-c link.c $(pkg-config --cflags --libs lcn-member) -Wl,-rpath,$libdir
+            $CXX -std=c++17 -Wall -Wextra -Werror -o link-cpp link.cpp $(pkg-config --cflags --libs lcn-member) -Wl,-rpath,$libdir
+            ./link-c
+            ./link-cpp
+            lib=$(echo $libdir/liblcn_member.*)
+            ${
+              if pkgs.stdenv.hostPlatform.isDarwin then
+                ''syms=$($NM -gU "$lib" | awk '{print $3}' | sed 's/^_//')''
+              else
+                ''syms=$($NM -D --defined-only "$lib" | awk '{print $3}')''
+            }
+            echo "$syms" | grep -qx lcn_member_run
+            other=$(echo "$syms" | grep -v -e '^lcn_' -e '^liblcn_memberNim' -e '^_\?blake3_' -e '^$' || true)
+            if [ -n "$other" ]; then
+              echo "lcn-member-link: exported beyond the kit's own: $other" >&2
+              exit 1
+            fi
+            touch $out
+          '';
+
       # [DECISIONS G1060, G1064] Core's view-host confinement entry for Basecamp's QML view host
       # (src/logos_core/host/view_host_sandbox.{c,h}): a static C archive with the backends'
       # sandbox_linux.c, the one public header, and a pkg-config file. No Nim and no OpenSSL. Linux
@@ -222,6 +353,7 @@ let
       packages = {
         lcn-pkg = lcnPkg;
         liblogos-runtime = liblogosRuntime;
+        lcn-member = lcnMember;
         logos-module-host = logosModuleHost;
         logos-remote = logosRemote;
         inherit (sdk.packages.${system}) lcn-common lcn-gen;
@@ -404,6 +536,9 @@ let
           # [DECISIONS G675] The re-pin's list, core's record: what core and the SDK hold. The
           # daemon's run judges the entries that rest on its tree.
           spec-pending = t.specCheck specTree "spec-pending" "spectrace pending --self-test && ${coreSpec "pending"}";
+        }
+        // {
+          lcn-member-link = lcnMemberLink;
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
           kitChecks t nimDerivation
@@ -632,6 +767,9 @@ in
     specSrcDir
     ;
   version = coreVersion;
+  lib = {
+    inherit mkLcnMember;
+  };
   packages = forAllSystems (system: bySystem.${system}.packages);
   apps = forAllSystems (system: bySystem.${system}.apps);
   checks = forAllSystems (system: bySystem.${system}.checks);
