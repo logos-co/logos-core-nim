@@ -11683,8 +11683,7 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Decision (`docs/CONSENT-PROMPT.md` §2, §3):**
   - The dialog's own words from `purpose`; the caller named from the authenticated invocation context; `message` as
     plain text, apart and marked as the caller's (BCP l.386's rule). The dialog keeps every key typed into it (Qt:
-    a Widgets dialog of the provider's own, window-modal, never in a view's window, under the combined shortcut
-    matcher; G1178).
+    a Widgets dialog of the provider's own, window-modal, never in a view's window, that claims its keys; G1178).
   - `message` refused (`invalid-request`) with C0/C1 controls but LF, U+2028/U+2029, bidi embedding, override and
     isolate controls, U+200E/U+200F/U+061C, or more than 8 lines.
   - An input control whose buffer the provider can erase (l.361, l.368); Qt's `QLineEdit` cannot (undo history).
@@ -11799,20 +11798,24 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 
 ### G1178 — What a view may show
 - **Kind:** IMPL, on the design note §4, O13, O15, `fable-checks/covering-windows.md`, `native-menus-review.md` and
-  Fable's shortcut tests (`k1-p1-plan-review.md` §2, `basecamp-stack-review.md` §1, §6).
+  Fable's shortcut tests (`k1-p1-plan-review.md` §2, `basecamp-stack-review.md` §1, §6, §7).
 - **Decision:** a view shows only its own surface. The show-time window guard; both `Qt::AA_DontUseNativeMenuWindows`
   and `Qt::AA_DontUseNativeMenuBar`, the embedder's own bar native (a view's `MenuBar` is then drawn inside it and
   works); menus, popups and dialogs inside the view
   (`Popup.Item`); the build-time checker's refusals as an early message; the Qt host's process settings; the QML
   sandbox and the resource checks before the engine; no file dialog of its own. An embedder's trusted dialogs are
-  its own (Widgets, window-modal, a sheet on macOS), never in a view's window; every Qt host loads QtQuick.Templates
-  itself and, before it loads a view, installs the combined shortcut matcher: a `Shortcut` of either context matches
-  only if Qt Quick's and QtQuick.Templates' matchers both match it as `Qt::WindowShortcut`, so a view's application
-  shortcut works only while the view's window has the focus (either matcher alone, or both asked about the
-  shortcut's own context, lets some context take the dialog's keys in some kind of view window); a startup check
-  refuses a view without it; a test in form B shows that a view's shortcuts of both contexts, and plain letters with
-  the focus on a dialog button, reach nothing while a trusted dialog is open. This replaces accepting every
-  `QEvent::ShortcutOverride`, which cost the menu keys and mnemonics.
+  its own (Widgets, window-modal, a sheet on macOS), never in a view's window. It claims every
+  `QEvent::ShortcutOverride` except, on macOS, one with no text and Cmd or Ctrl held (the menu bar's question) and,
+  elsewhere, its own buttons' mnemonics; and it ends a half-typed shortcut when it becomes active. A matcher alone is
+  not enough: a Controls `Action` and a `Button`'s `&` letter register with QtQuick.Templates' matcher directly, and
+  while a sequence is half typed Qt does not ask the dialog. No view in the dialog's process has a window that can
+  take the focus (form B: `QQuickWidget`s and the guard; form A: the compositor gives a view no keyboard focus while
+  a trusted dialog is open, not yet tested). Every Qt host also loads QtQuick.Templates itself and, before it loads a
+  view, installs the combined shortcut matcher (a `Shortcut` of either context matches only if Qt Quick's and
+  QtQuick.Templates' matchers both match it as `Qt::WindowShortcut`), with a startup check; it no longer protects the
+  dialogs. A test in form B covers `Shortcut`s of both contexts, `Action`s including a half-typed two-key sequence,
+  and plain letters. Accepting every `ShortcutOverride` with no exception cost the menu keys and mnemonics. Limit:
+  off macOS a view's `Action` on a dialog button's mnemonic letter runs, though it types nothing.
 - **Status:** documented; Q1 (library), Q2, Q4, Q5, B1.
 
 ### G1179 — Basecamp's presentation profile documentation
