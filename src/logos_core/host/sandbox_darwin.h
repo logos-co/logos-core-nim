@@ -13,6 +13,11 @@ typedef struct {
   int fs_read_len;
   char *const *fs_write;
   int fs_write_len;
+  /* [G1117] The host program's own read-only paths (the sandbox entry's
+     extra): read only, never executable, whatever process_spawn says;
+     each canonical, as a grant is. NULL/0: none. */
+  char *const *extra_read;
+  int extra_read_len;
   int net_outbound_tcp;
   int net_outbound_udp;
   int net_outbound_scope; /* 0=none, 1=loopback, 2=any */

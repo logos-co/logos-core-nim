@@ -56,7 +56,9 @@ from ../runtime/hostsup import SandboxFlag
 when defined(lcnWipeAudit):
   import logos_sdk_common/base/wipeaudit
 import ../transport/io/sock
-import ./[consumer, endpoint, rcbinding, selected, state, steptrace]
+import ./[consumer, endpoint, entrysandbox, rcbinding, selected, state, steptrace]
+
+export SandboxExtra
 
 when defined(linux):
   proc prctl(
@@ -827,11 +829,41 @@ proc checkHello(
     discard
   exitnow(ExitProtocolRefused)
 
+var processSandboxed: Atomic[bool]
+  ## [G1118] A sandbox entry applied in this process: no member is made after it.
+
+proc sandboxedProcess*(): bool =
+  ## [G1118] True once a sandbox entry applied the sandbox in this process.
+  processSandboxed.load
+
+proc entryApply(
+    sb: LcnCarrierSandbox, receivedFds: seq[cint], extra: SandboxExtra
+): Result[void, string] =
+  ## [G1117-G1119; docs/HOST-PROGRAM.md §9] The checks, which change nothing;
+  ## then every descriptor closed but 0 to 2, the member's own (the carrier,
+  ## fds 4 to 6, any it received) and the program's kept ones; then the
+  ## platform's sandbox with the program's read-only paths.
+  if membersMade() > 1:
+    return err(
+      "the process holds another member: a sandboxed host program runs one " &
+        "(the sandbox confines the whole process)"
+    )
+  var own = @[hs.fd]
+  when defined(posix):
+    let life = lifeState
+    own.add([ListenerFd, LockFd, SystemFd, life.listenerFd, life.lockFd, life.systemFd])
+  for fd in receivedFds:
+    own.add(fd)
+  ?checkEntry(extra, own)
+  ?closeOthers(own & extra.keepFds)
+  applySandbox(sb.artifact_path, sb.state_dir, policyFromMsg(sb), extra.readOnly)
+
 proc applyInitialSandbox(
     reader: var FrameReader,
     pending: var seq[seq[byte]],
     receivedFds: var seq[cint],
     ctruncCount: var int,
+    extra: SandboxExtra,
 ): Result[void, string] =
   ## [Track B; B-C2] Runs on the single-threaded main thread immediately after
   ## `checkHello`, BEFORE `initBinding()`, `initConsumer()`, `lifeThread`,
@@ -839,6 +871,9 @@ proc applyInitialSandbox(
   ## frame, installs OS sandbox controls, and sends `lcn.carrier_sandbox_ack`.
   ## Any failure fails closed with `exit(70)` before any module code loads.
   ## `pending` keeps the frames read beyond it, for the carrier loop.
+  ## [G1117-G1119] `extra`: the host program's read-only paths and kept
+  ## descriptors (`entryApply`); a refusal of them is acknowledged as the
+  ## platform's is.
   let first = nextInitialFrame(
     reader, pending, receivedFds, ctruncCount, "carrier closed before sandbox policy"
   )
@@ -847,8 +882,7 @@ proc applyInitialSandbox(
   if m.kind != LcnCarrierMessageKind.lcn_Carrier_sandbox:
     carrierLost("expected initial sandbox message, got " & $m.kind)
   let sb = m.arm_lcn_Carrier_sandbox
-  let pol = policyFromMsg(sb)
-  let applied = applySandbox(sb.artifact_path, sb.state_dir, pol)
+  let applied = entryApply(sb, receivedFds, extra)
   if applied.isErr:
     # [G1111] Reported to the Runtime; the run then ends with 70.
     hs.stopping.store(true)
@@ -859,6 +893,7 @@ proc applyInitialSandbox(
     )
     return err(applied.error)
   sandboxActive = true
+  processSandboxed.store(true)
   sandboxArtifactPath = sharedCopy(sb.artifact_path)
   if sb.state_dir.isSome:
     sandboxStateDir = sharedCopy(sb.state_dir.get)
@@ -1102,13 +1137,13 @@ proc keepCarry(
     life.carryFdsLen = fds.len
   life.ctrunc = ctrunc
 
-proc memberSandbox*(m: Member): Result[void, string] =
-  ## [G1111; docs/HOST-PROGRAM.md §9] For a program started with
-  ## `--sandbox`, on its main thread before anything starts a thread: reads
-  ## `hello` (§4), then the `sandbox` message, applies it and acknowledges. An
-  ## error was reported to the Runtime, and `memberRun` then ends the process
-  ## with 70. (The extra read-only paths and kept descriptors come
-  ## with the sandbox entry's own part, M2.)
+proc memberSandbox*(m: Member, extra = SandboxExtra()): Result[void, string] =
+  ## [G1111, G1117-G1119; docs/HOST-PROGRAM.md §9] For a program started with
+  ## `--sandbox`, on its main thread while the process has one thread: reads
+  ## `hello` (§4), then the `sandbox` message; checks `extra`, closes every
+  ## other descriptor, applies the policy with `extra`'s read-only paths and
+  ## acknowledges. An error was reported to the Runtime, and `memberRun` then
+  ## ends the process with 70.
   memberScope(m)
   let life = lifeState
   if not life.sandboxWanted:
@@ -1123,7 +1158,7 @@ proc memberSandbox*(m: Member): Result[void, string] =
   if not life.helloChecked:
     checkHello(reader, pending, fds, ctrunc)
     life.helloChecked = true
-  let applied = applyInitialSandbox(reader, pending, fds, ctrunc)
+  let applied = applyInitialSandbox(reader, pending, fds, ctrunc, extra)
   keepCarry(reader, pending, fds, ctrunc)
   if applied.isErr:
     life.sandboxStep = sbRefused

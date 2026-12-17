@@ -47,6 +47,8 @@ when defined(linux) and not defined(android) and not DirectStaticOnly:
     fs_read_len: cint
     fs_write: cstringArray
     fs_write_len: cint
+    extra_read: cstringArray
+    extra_read_len: cint
     net_outbound_tcp: cint
     net_outbound_udp: cint
     net_outbound_scope: cint
@@ -108,6 +110,8 @@ elif defined(macosx) and not defined(ios) and not DirectStaticOnly:
     fs_read_len: cint
     fs_write: cstringArray
     fs_write_len: cint
+    extra_read: cstringArray
+    extra_read_len: cint
     net_outbound_tcp: cint
     net_outbound_udp: cint
     net_outbound_scope: cint
@@ -641,10 +645,15 @@ proc sandboxSnapshotDigest*(settings: openArray[PermissionSetting]): string =
     result.add(toHex(int(b), 2).toLowerAscii)
 
 proc applySandbox*(
-    artifactPath: string, stateDir: Opt[string], pol: SandboxPolicy
+    artifactPath: string,
+    stateDir: Opt[string],
+    pol: SandboxPolicy,
+    extraRead: openArray[string] = [],
 ): Result[void, string] =
   ## [B-C2] Installs OS sandbox controls on the current (single-threaded)
   ## Module Host process BEFORE spawning any threads or calling `dlopen()`.
+  ## [G1117] `extraRead`: the host program's own read-only paths (the sandbox
+  ## entry's), read only, never executable, whatever `pol` grants.
   when DirectStaticOnly:
     err("sandboxing is not supported in direct-static-only builds")
   elif defined(linux) and not defined(android):
@@ -654,6 +663,9 @@ proc applySandbox*(
     var writeArr = newSeq[cstring](pol.fsWrite.len)
     for i in 0 ..< pol.fsWrite.len:
       writeArr[i] = cstring(pol.fsWrite[i]) # into `pol.fsWrite`, not a loop copy (ORC)
+    var extraArr = newSeq[cstring](extraRead.len)
+    for i in 0 ..< extraRead.len:
+      extraArr[i] = cstring(extraRead[i]) # into `extraRead`, not a loop copy (ORC)
     var outPorts = pol.netOutbound.tcpPorts
     var inPorts = pol.netListen.tcpPorts
     let sd = stateDir.get("")
@@ -666,6 +678,9 @@ proc applySandbox*(
       fs_write: (if writeArr.len > 0: cast[cstringArray](addr writeArr[0])
       else: nil),
       fs_write_len: cint(writeArr.len),
+      extra_read: (if extraArr.len > 0: cast[cstringArray](addr extraArr[0])
+      else: nil),
+      extra_read_len: cint(extraArr.len),
       net_outbound_tcp: cint(if pol.netOutbound.tcp: 1 else: 0),
       net_outbound_udp: cint(if pol.netOutbound.udp: 1 else: 0),
       net_outbound_scope: cint(ord(pol.netOutbound.scope)),
@@ -695,6 +710,9 @@ proc applySandbox*(
     var writeArr = newSeq[cstring](pol.fsWrite.len)
     for i in 0 ..< pol.fsWrite.len:
       writeArr[i] = cstring(pol.fsWrite[i]) # into `pol.fsWrite`, not a loop copy (ORC)
+    var extraArr = newSeq[cstring](extraRead.len)
+    for i in 0 ..< extraRead.len:
+      extraArr[i] = cstring(extraRead[i]) # into `extraRead`, not a loop copy (ORC)
     var outPorts = pol.netOutbound.tcpPorts
     var inPorts = pol.netListen.tcpPorts
     let sd = stateDir.get("")
@@ -707,6 +725,9 @@ proc applySandbox*(
       fs_write: (if writeArr.len > 0: cast[cstringArray](addr writeArr[0])
       else: nil),
       fs_write_len: cint(writeArr.len),
+      extra_read: (if extraArr.len > 0: cast[cstringArray](addr extraArr[0])
+      else: nil),
+      extra_read_len: cint(extraArr.len),
       net_outbound_tcp: cint(if pol.netOutbound.tcp: 1 else: 0),
       net_outbound_udp: cint(if pol.netOutbound.udp: 1 else: 0),
       net_outbound_scope: cint(ord(pol.netOutbound.scope)),

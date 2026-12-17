@@ -61,7 +61,7 @@ when defined(posix) or defined(windows):
   import logos_sdk_common/pins
   import
     ./support/fakeca,
-    ../src/logos_core/testing/[modulehostbuild, shortdir],
+    ../src/logos_core/testing/[childbuild, modulehostbuild, shortdir],
     logos_sdk_common/testing/kitruntime,
     logos_sdk/testing/kitbuild
   import logos_sdk/testing/fixtures/meter_impl
@@ -77,6 +77,9 @@ when defined(posix) or defined(windows):
     ## and `/tmp` are links
 
   include ./support/routefixture
+  when defined(posix):
+    import ./support/hostowner
+    from ../src/logos_core/host/state import ExitCarrierLost, ExitProtocolRefused
 
   let shortBase = makeShortBase("lcnsb", "/e999/12345678/logos_meter_module.sock")
 
@@ -1790,3 +1793,183 @@ when defined(posix) or defined(windows):
           check not fileExists(stateDir / "sandbox.out")
           e.finish()
           check noHostLeft()
+
+    suite "sandbox.entry: a host program's read-only paths and kept descriptors (C1, G1117-G1119)":
+      # [DECISIONS G1117-G1119; docs/HOST-PROGRAM.md §9] The C test host
+      # (`cmember_host.c`) passes them to `lcn_member_sandbox`; the test owner
+      # (`support/hostowner`) speaks lane 0 and sends the `sandbox` message
+      # itself: no grant, no network, no process creation. The plain host
+      # takes none, so the suite runs in the C form only.
+      let
+        ework = work / "entry"
+        ro = ework / "ro"
+        outside = ework / "out"
+        art = ework / "art" / "mod.so"
+        libName = when defined(macosx): "libsbxprobe.dylib" else: "libsbxprobe.so"
+
+      proc entrySetup() =
+        removeDir(ework)
+        for d in [ro, outside, art.parentDir]:
+          createDir(d)
+        writeFile(ro / "in.txt", "in")
+        writeFile(outside / "out.txt", "out")
+        writeFile(outside / "open.txt", "open")
+        writeFile(art, "")
+        let lib = buildChild(
+          "tests/support/sbxprobelib.nim",
+          libName,
+          "sbxprobe",
+          extra = @["--app:lib", "--noMain"],
+        )
+        copyFile(lib, ro / libName)
+
+      proc entryMsg(id: uint64): LcnCarrierMessage =
+        toMessage(
+          LcnCarrierSandbox(
+            id: id,
+            artifact_path: art,
+            net_outbound_scope: 0'u8,
+            net_listen_scope: 0'u8,
+          )
+        )
+
+      proc listenAt(path: string): cint =
+        removeFile(path)
+        var a: Sockaddr_un
+        a.sun_family = TSa_Family(posix.AF_UNIX)
+        doAssert path.len < a.sun_path.len
+        for i, c in path:
+          a.sun_path[i] = c
+        let h = posix.socket(posix.AF_UNIX, posix.SOCK_STREAM, 0)
+        doAssert cint(h) >= 0
+        doAssert bindSocket(h, cast[ptr SockAddr](addr a), SockLen(sizeof(a))) == 0
+        doAssert posix.listen(h, 4) == 0
+        result = cint(h)
+
+      proc readReport(listener: cint): seq[string] =
+        ## The C host's report on its kept socket, up to "end".
+        var p = TPollfd(fd: listener, events: POLLIN)
+        if posix.poll(addr p, 1, cint(DefaultWaitMs * Slow)) != 1:
+          return
+        let c = cint(posix.accept(SocketHandle(listener), nil, nil))
+        if c < 0:
+          return
+        defer:
+          discard posix.close(c)
+        var got = ""
+        let until = getMonoTime() + initDuration(milliseconds = DefaultWaitMs * Slow)
+        while "end\n" notin got and getMonoTime() < until:
+          var q = TPollfd(fd: c, events: POLLIN)
+          if posix.poll(addr q, 1, 100) != 1:
+            continue
+          var buf: array[512, char]
+          let n = posix.read(c, addr buf[0], buf.len)
+          if n <= 0:
+            break
+          for i in 0 ..< n:
+            got.add(buf[i])
+        got.strip.splitLines
+
+      template kindOf(m: Opt[LcnCarrierMessage]): untyped =
+        (if m.isSome: $m.get.kind else: "none")
+
+      proc ackOf(r: var HostRun): Opt[LcnCarrierSandboxAck] =
+        let m = r.next()
+        check m.kindOf == $LcnCarrierMessageKind.lcn_Carrier_sandbox_ack
+        if m.isSome and m.get.kind == LcnCarrierMessageKind.lcn_Carrier_sandbox_ack:
+          result = Opt.some(m.get.arm_lcn_Carrier_sandbox_ack)
+
+      proc entryArgs(extra: varargs[string]): Opt[seq[string]] =
+        Opt.some(@["--parent=" & $getCurrentProcessId(), "--sandbox"] & @extra)
+
+      test "[IMPL-DECISION G1117] [IMPL-DECISION G1118] the program's read-only path is readable after the sandbox and a library loads from it, a path outside is not; its kept socket works; a descriptor it did not keep is closed; no member is made after it":
+        if not hostFormC():
+          skip()
+        else:
+          requireLive()
+          entrySetup()
+          let keepSock = shortBase / "k.sock"
+          let listener = listenAt(keepSock)
+          defer:
+            discard posix.close(listener)
+          var r = startHost(
+            hostProgram,
+            args = entryArgs(
+              "--sandbox-read=" & ro,
+              "--sandbox-keep=" & keepSock,
+              "--sandbox-open=" & outside / "open.txt",
+              "--sandbox-probe=" & ro / "in.txt",
+              "--sandbox-probe=" & outside / "out.txt",
+              "--sandbox-dlopen=" & ro / libName,
+              "--sandbox-new-member",
+            ),
+          )
+          defer:
+            r.stop()
+          check r.send(entryMsg(1))
+          let ack = r.ackOf()
+          check ack.isSome and ack.get.id == 1 and ack.get.error.isNone
+          if ack.isSome and ack.get.error.isSome:
+            checkpoint("refused: " & ack.get.error.get)
+          check readReport(listener) == @[
+            "closed 1",
+            "read " & ro / "in.txt" & " 1",
+            "read " & outside / "out.txt" & " 0",
+            "dlopen 1 42",
+            "new_member 0 the process is sandboxed for another member: no member is made after it",
+            "end",
+          ]
+
+      test "[IMPL-DECISION G1117] [IMPL-DECISION G1118] [IMPL-DECISION G1119] refused before anything changes, acknowledged with the reason, and the run ends with 70: a second thread; a read-only path that is /, relative, has a link on it or is absent; a kept file, listening socket, datagram socket, 0 to 2 or the member's own; another member made first":
+        if not hostFormC():
+          skip()
+        else:
+          requireLive()
+          entrySetup()
+          let link = ework / "link"
+          createSymlink(ro, link)
+          let secondSock = shortBase / "s.sock"
+          let second = listenAt(secondSock)
+          defer:
+            discard posix.close(second)
+          for (args, why) in [
+            (@["--sandbox-thread"], "threads; call the sandbox entry before any thread starts"),
+            (@["--sandbox-read=/"], "a read-only path is /"),
+            (@["--sandbox-read=relative/ro"], "a read-only path is not absolute"),
+            (@["--sandbox-read=" & link], "is not canonical"),
+            (@["--sandbox-read=" & ework / "absent"], "cannot be resolved"),
+            (@["--sandbox-keep-file=" & ro / "in.txt"], "is not a socket"),
+            (@["--sandbox-keep-listen=" & shortBase / "l.sock"], "is a listening socket"),
+            (@["--sandbox-keep-dgram"], "is not a stream or sequenced-packet socket"),
+            (@["--sandbox-keep-fd=5"], "is the member's own"),
+            (@["--sandbox-keep-fd=2"], "is 0, 1 or 2"),
+            (@["--two-members=" & secondSock & ",", "--second-first"], "the process holds another member"),
+          ]:
+            checkpoint($args)
+            removeFile(shortBase / "l.sock")
+            var r = startHost(hostProgram, args = entryArgs(args))
+            defer:
+              r.stop()
+            check r.send(entryMsg(2))
+            let ack = r.ackOf()
+            check ack.isSome and ack.get.error.isSome and why in ack.get.error.get
+            if ack.isSome and ack.get.error.isSome:
+              checkpoint(ack.get.error.get)
+            check r.waitExit() and r.exitedWith == ExitCarrierLost
+
+      test "[IMPL-DECISION G1114] [IMPL-DECISION G1117] under --sandbox a hello naming another protocol is refused before the sandbox message is read":
+        if not hostFormC():
+          skip()
+        else:
+          requireLive()
+          entrySetup()
+          var r = startHost(
+            hostProgram, args = entryArgs("--sandbox-read=" & ro), hello = false
+          )
+          defer:
+            r.stop()
+          check r.send(toMessage(LcnCarrierHello(protocol: "lcn.carrier/" & repeat('0', 64))))
+          discard r.send(entryMsg(3)) # it may have ended already
+          let m = r.next()
+          check m.kindOf == $LcnCarrierMessageKind.lcn_Carrier_hello_refused
+          check r.waitExit() and r.exitedWith == ExitProtocolRefused

@@ -2,7 +2,7 @@
  *
  * logos-core-nim docs/HOST-PROGRAM.md is the contract: §3 the process duties
  * (lcn_host_start), §5 running a member, §6 the hooks, §8 this library, §9 the
- * sandbox entry. DECISIONS G1110-G1116, G1124.
+ * sandbox entry. DECISIONS G1110-G1119, G1124.
  *
  * Linux and macOS. Build the host program and the Runtime from one core
  * revision: a host refuses a Runtime with another protocol (§4). */
@@ -54,7 +54,13 @@ typedef struct {
  * process ends with 2 (not started by a Loader) or 70. */
 void lcn_host_start(int argc, char **argv, lcn_member_fds_t *out);
 
-/* §9. Main thread, one thread in the process, before lcn_member_run. */
+/* §9. What the program adds to the policy (G1117), at most 64 of each.
+ * read_only: its own install files it reads after the sandbox (libraries,
+ * plugins, data), each absolute, canonical, present and not "/"; read only,
+ * never executed as a program. keep_fds: descriptors it opened before and
+ * keeps, each above 2, none of the member's (the carrier, fds 4 to 6), and a
+ * connected AF_UNIX stream or sequenced-packet socket that is not listening. Network, process creation and limits are the
+ * permission settings' alone. */
 typedef struct {
   uint32_t size; /* sizeof(lcn_sandbox_extra_t) */
   const char *const *read_only;
@@ -63,7 +69,12 @@ typedef struct {
   size_t keep_fds_len;
 } lcn_sandbox_extra_t;
 
-/* 0, or -1 with a NUL-terminated message in err (at most err_cap bytes). */
+/* §9. Main thread, one thread in the process, before lcn_member_run; extra
+ * may be NULL (none). Reads hello and the sandbox message, checks extra,
+ * closes every descriptor but 0-2, the member's and keep_fds, applies the
+ * sandbox and acknowledges (G1117-G1119). The process's only member: after
+ * it, lcn_member_new refuses. 0, or -1 with a NUL-terminated message in err
+ * (at most err_cap bytes); lcn_member_run then ends the process with 70. */
 int lcn_member_sandbox(lcn_member_t *m, const lcn_sandbox_extra_t *extra,
                        char *err, size_t err_cap);
 

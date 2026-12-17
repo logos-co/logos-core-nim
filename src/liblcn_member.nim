@@ -26,7 +26,7 @@ import logos_sdk_common/abi/cstatus
 import logos_sdk_common/base/utf8clip
 from std/os import parentDir
 import results
-import ./logos_core/host/[main, state]
+import ./logos_core/host/[entrysandbox, main, state]
 import ./logos_core/runtime/carrierid
 
 {.passc: "-I" & currentSourcePath().parentDir.} # `lcn/member.h`, beside it
@@ -103,6 +103,10 @@ proc lcnMemberNew(
     fdsIn: ptr ConstFds, hooksIn: ptr ConstHooks, err: cstring, errCap: csize_t
 ): ptr CMember {.exportc: "lcn_member_new", dynlib, cdecl.} =
   bindingEnter()
+  if sandboxedProcess():
+    # [G1118] The sandbox confines the whole process to one member's policy.
+    putErr(err, errCap, "the process is sandboxed for another member: no member is made after it")
+    return nil
   let fds = cast[ptr CFds](fdsIn)
   if fds.isNil or fds.size < uint32(sizeof(CFds)):
     putErr(err, errCap, "no lcn_member_fds_t, or one smaller than version 1's")
@@ -162,6 +166,7 @@ proc lcnMemberSandbox(
     putErr(err, errCap, "no member")
     return -1
   let extra = cast[ptr CExtra](extraIn)
+  var sx: SandboxExtra
   if not extra.isNil:
     if extra.size < uint32(sizeof(CExtra)):
       putErr(err, errCap, "lcn_sandbox_extra_t is smaller than version 1's")
@@ -169,13 +174,30 @@ proc lcnMemberSandbox(
     if extra.size > uint32(sizeof(CExtra)):
       putErr(err, errCap, newerHeader("lcn_sandbox_extra_t"))
       return -1
-    if extra.read_only_len > 0 or extra.keep_fds_len > 0:
-      # [G1117] They come with the sandbox entry's own part (I221).
+    if extra.read_only_len > MaxExtra.csize_t or extra.keep_fds_len > MaxExtra.csize_t:
       putErr(
-        err, errCap, "this revision takes no extra read-only paths or kept descriptors"
+        err,
+        errCap,
+        "lcn_sandbox_extra_t names more than " & $MaxExtra &
+          " read-only paths or kept descriptors",
       )
       return -1
-  let r = memberSandbox(cast[Member](m))
+    if (extra.read_only_len > 0 and extra.read_only.isNil) or
+        (extra.keep_fds_len > 0 and extra.keep_fds.isNil):
+      putErr(err, errCap, "lcn_sandbox_extra_t has a length without its array")
+      return -1
+    # [G1117] Copied before anything is read from the carrier: the checks and
+    # the refusal are the entry's (`main.entryApply`).
+    let paths = cast[ptr UncheckedArray[cstring]](extra.read_only)
+    for i in 0 ..< int(extra.read_only_len):
+      if paths[i].isNil:
+        putErr(err, errCap, "lcn_sandbox_extra_t names a read-only path that is NULL")
+        return -1
+      sx.readOnly.add($paths[i])
+    let kept = cast[ptr UncheckedArray[cint]](extra.keep_fds)
+    for i in 0 ..< int(extra.keep_fds_len):
+      sx.keepFds.add(kept[i])
+  let r = memberSandbox(cast[Member](m), sx)
   if r.isErr:
     putErr(err, errCap, r.error)
     return -1

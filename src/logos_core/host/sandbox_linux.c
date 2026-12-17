@@ -1106,6 +1106,16 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
     }
   }
 
+  /* [G1117] The host program's own read-only paths: read, never EXECUTE (a
+     library maps from them: Landlock checks execute only at execve, G1061),
+     held to a grant's canonical form. */
+  for (int i = 0; i < cfg->extra_read_len; i++) {
+    if (add_ll_path(rs, cfg->extra_read[i], acc_ro, handled_fs, 1, 1, errbuf, errcap) != 0) {
+      close(rs);
+      return -1;
+    }
+  }
+
   /* Landlock ABI v4+ TCP port rules. */
   if (abi >= 4) {
     if (cfg->net_outbound_tcp && cfg->net_outbound_tcp_ports_len > 0) {

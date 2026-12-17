@@ -322,6 +322,21 @@ int lcn_sandbox_darwin_apply(const lcn_sandbox_darwin_cfg_t *cfg,
     }
   }
 
+  /* [G1117] The host program's own read-only paths: file-read* alone, which
+     lets a library load under this default-deny profile (checked on macOS
+     27.2: dlopen from a path granted file-read* only). Not the
+     file-map-executable the fs-read rule above adds under process_spawn for
+     programs run from there: these paths are the host program's, not the
+     module's. */
+  for (int i = 0; i < cfg->extra_read_len; i++) {
+    char p[PATH_MAX];
+    if (resolve_grant(cfg->extra_read[i], p, errbuf, errcap) != 0) {
+      free(sb.data);
+      return -1;
+    }
+    sb_append_subpath_and_literal(&sb, "(allow file-read* ", p, ")\n");
+  }
+
   /* Resolve and allow explicit fs-write paths (realpath-canonicalized, B-C5). */
   char **write_reals = NULL;
   if (cfg->fs_write_len > 0) {
