@@ -22,7 +22,7 @@ name: CI
 # there.
 # macOS builds orc-spec as three shards and refc and orc-release as two, without heads: on b823baa
 # refc and orc-release, each whole, reached the 90-minute limit with 87 and 76 suites done, and
-# orc-spec's two shards took 88 and 83 minutes. Its seven jobs and the nimble job's four share the
+# orc-spec's two shards took 88 and 83 minutes. Its seven jobs and the nimble job's six share the
 # five macOS runners a public repository has at once, so some wait for one; a job's timeout-minutes
 # count from when it starts.
 # The sanitizer jobs (asan, tsan, msan) have 150 minutes and every other job 90 (the nix job's
@@ -213,30 +213,41 @@ jobs:
   # One job per OS, Nimble test task and shard of the suites (`LCN_SHARD`, logos_core.nimble). Both
   # tasks in one Linux job passed 60 minutes on 2026-11-13 (orc 27 min, then refc); one job per task
   # took 49 and 51 minutes on 18b7867, almost all of it compiling suites one after another. Linux
-  # runs three shards: on dc2e7ef (2026-11-16) its test_refc shards of two took 66 and 69 minutes.
-  # macOS runs two (its test_refc shards took 44 and 46).
+  # ran three shards from dc2e7ef (2026-11-16), where its test_refc shards of two took 66 and 69
+  # minutes, and macOS two (44 and 46). On c4f5993c (2026-12-17, run 50006629768) Linux test_refc
+  # 1/3 was cancelled at 90 minutes with 31 of its 35 suites done, and macOS test_refc 1/2 took 86:
+  # the task's suites took 191 minutes in all on ca0fd4d0 (135 on dc2e7ef), and one shard 39
+  # minutes on one run and 74 on the next. Linux now runs five shards and macOS three, which on
+  # those two runs' suite times come to at least 54 (the cut run lacks three suites) and 53 to 59
+  # minutes of suites; more shards, not a longer limit, since the suites keep growing.
   nimble:
     if: ${{ !inputs.windows_only }}
-    name: nimble (${{ matrix.os }}, ${{ matrix.task }}, ${{ matrix.shard }}/${{ matrix.os == 'macos-latest' && 2 || 3 }})
+    name: nimble (${{ matrix.os }}, ${{ matrix.task }}, ${{ matrix.shard }}/${{ matrix.os == 'macos-latest' && 3 || 5 }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         task: [test, test_refc]
-        shard: [1, 2]
+        shard: [1, 2, 3]
         include:
           - os: ubuntu-latest
             task: test
-            shard: 3
+            shard: 4
           - os: ubuntu-latest
             task: test_refc
-            shard: 3
+            shard: 4
+          - os: ubuntu-latest
+            task: test
+            shard: 5
+          - os: ubuntu-latest
+            task: test_refc
+            shard: 5
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
       TASK: ${{ matrix.task }}
-      # The shard count: macOS has `shard` 1 and 2, Linux also the 3 in `include`.
-      LCN_SHARD: ${{ matrix.shard }}/${{ matrix.os == 'macos-latest' && 2 || 3 }}
+      # The shard count: macOS has `shard` 1 to 3, Linux also the 4 and 5 in `include`.
+      LCN_SHARD: ${{ matrix.shard }}/${{ matrix.os == 'macos-latest' && 3 || 5 }}
     steps:
       - uses: actions/checkout@v4
 
