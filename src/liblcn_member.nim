@@ -105,7 +105,10 @@ proc lcnMemberNew(
   bindingEnter()
   if sandboxedProcess():
     # [G1118] The sandbox confines the whole process to one member's policy.
-    putErr(err, errCap, "the process is sandboxed for another member: no member is made after it")
+    putErr(
+      err, errCap,
+      "the process is sandboxed for another member: no member is made after it",
+    )
     return nil
   let fds = cast[ptr CFds](fdsIn)
   if fds.isNil or fds.size < uint32(sizeof(CFds)):

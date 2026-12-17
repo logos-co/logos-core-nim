@@ -1149,6 +1149,7 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
       c.runtime.host_programs = Opt.some(@[prog("alpha", paths[1])])
       check parse(c).rejects("host_programs needs module_host")
       c.runtime.module_host = Opt.some(paths[0])
+      # [G442] sanitizer-env: parsed only
       c.runtime.module_host_env = Opt.some(@["LCN_HP_DEFAULT"])
       c.runtime.host_programs = Opt.some(
         @[

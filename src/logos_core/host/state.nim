@@ -139,6 +139,7 @@ proc membersMade*(): uint64 =
   ## [G1118] How many members this process has made: a sandboxed host
   ## program runs one (the sandbox confines the whole process).
   memberIds.load
+
 var hostOwned {.threadvar.}: bool
 
 proc noMember*() {.noreturn.} =
