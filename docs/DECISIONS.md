@@ -11683,7 +11683,8 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Decision (`docs/CONSENT-PROMPT.md` §2, §3):**
   - The dialog's own words from `purpose`; the caller named from the authenticated invocation context; `message` as
     plain text, apart and marked as the caller's (BCP l.386's rule). The dialog keeps every key typed into it (Qt:
-    accepts every `QEvent::ShortcutOverride`; G1178).
+    a Widgets dialog of the provider's own, window-modal, never in a view's window, under the combined shortcut
+    matcher; G1178).
   - `message` refused (`invalid-request`) with C0/C1 controls but LF, U+2028/U+2029, bidi embedding, override and
     isolate controls, U+200E/U+200F/U+061C, or more than 8 lines.
   - An input control whose buffer the provider can erase (l.361, l.368); Qt's `QLineEdit` cannot (undo history).
@@ -11797,14 +11798,18 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Status:** documented; B1 (embedder side), Q2/Q3 (view side).
 
 ### G1178 — What a view may show
-- **Kind:** IMPL, on the design note §4, O13, `fable-checks/covering-windows.md`, `native-menus-review.md` and
-  Fable's shortcut test (`k1-p1-plan-review.md` §2).
+- **Kind:** IMPL, on the design note §4, O13, O15, `fable-checks/covering-windows.md`, `native-menus-review.md` and
+  Fable's shortcut tests (`k1-p1-plan-review.md` §2, `basecamp-stack-review.md` §1).
 - **Decision:** a view shows only its own surface. The show-time window guard; both `Qt::AA_DontUseNativeMenuWindows`
   and `Qt::AA_DontUseNativeMenuBar`, the embedder's own bar native (a view's `MenuBar` is then drawn inside it and
   works); menus, popups and dialogs inside the view
   (`Popup.Item`); the build-time checker's refusals as an early message; the Qt host's process settings; the QML
-  sandbox and the resource checks before the engine; no file dialog of its own. An embedder's trusted dialogs, and
-  their input controls, accept every `QEvent::ShortcutOverride`.
+  sandbox and the resource checks before the engine; no file dialog of its own. An embedder's trusted dialogs are
+  its own (Widgets, window-modal, a sheet on macOS), never in a view's window; every Qt host installs the combined
+  shortcut matcher before it loads a view (a `Shortcut` matches only if Qt Quick's and QtQuick.Templates' matchers
+  both agree; either alone lets one context take the dialog's keys), with a startup check; a test in form B shows
+  that a view's shortcuts of both contexts, and plain letters, reach nothing while a trusted dialog is open. This
+  replaces accepting every `QEvent::ShortcutOverride`, which cost the menu keys and mnemonics.
 - **Status:** documented; Q1 (library), Q2, Q4, Q5, B1.
 
 ### G1179 — Basecamp's presentation profile documentation
