@@ -550,10 +550,13 @@ when defined(posix) or defined(windows):
   ): Chain3 =
     ## `hideFrom`: a second consumer of A, denied `hidden` at B.
     chainClientCount = 0
-    # [IMPL; G797] as the pair: a refresh's calls wait at most 5 s times
-    # `Slow`, which counts three at most
-    setRefreshCapForTests(5_000 * min(Slow, 3))
-    setOpenTimeoutForTests(15_000 * min(Slow, 3))
+    # [IMPL; G797, G1200] as the pair: a refresh's calls wait at most 5 s, an
+    # open 15 s and a handshake 10 s, each times `Slow`, which counts three at
+    # most
+    let chainRefreshCapMs = 5_000 * min(Slow, 3)
+    let chainOpenTimeoutMs = 15_000 * min(Slow, 3)
+    var chainTls = defaultTlsConfig()
+    chainTls.handshakeTimeoutMs = 10_000 * min(Slow, 3)
     let rExe = remoteProgram()
     let (mRoot, mSchema) = meterContract()
     let rcRoot = rcContractRoot()
@@ -584,6 +587,7 @@ when defined(posix) or defined(windows):
         note: chainNoteHook,
       ),
       endpointDir = s / "rtc",
+      tls = chainTls,
     )
     let factsC = newSharedFacts(partyC.id)
     wireAuthority(
@@ -667,6 +671,7 @@ when defined(posix) or defined(windows):
         note: chainNoteHook,
       ),
       endpointDir = s / "rtb",
+      tls = chainTls,
     )
     let factsB = newSharedFacts(partyB.id)
     wireAuthority(
@@ -714,7 +719,14 @@ when defined(posix) or defined(windows):
       )
     )
     let rtB = newEngine(cfgB)
-    let rsrcB = newRemoteSrc(rtB, supB, partyB.id, @[partyA.id, partyC.id])
+    let rsrcB = newRemoteSrc(
+      rtB,
+      supB,
+      partyB.id,
+      @[partyA.id, partyC.id],
+      refreshCapMs = chainRefreshCapMs,
+      openTimeoutMs = chainOpenTimeoutMs,
+    )
     rtB.remoteSrc = rsrcB
     rtB.remoteSrcHooks = makeRemoteSrcHooks()
     let rrcB = newRemoteRc(rtB, supB, snapB)
@@ -725,7 +737,8 @@ when defined(posix) or defined(windows):
         let runRes = supB.startFacadeProc(fc.provider, fc.target.runtimeInstanceId)
         let startMs = (getMonoTime() - t0).inMilliseconds
         if startMs >= 1_000:
-          # how near the target's start came to its 10 s bound (remotesup's ListenDeadline)
+          # how near the target's start came to its bound (G1200's process
+          # start timeout, 10 s by default)
           echo "  facade ", fc.provider, " started after ", startMs, " ms"
         doAssert runRes.isOk, fc.provider & " did not start: " & runRes.error.message
         let act = rtB.activateConfiguredFacade(fc.provider, runRes.get)
@@ -766,6 +779,7 @@ when defined(posix) or defined(windows):
         note: chainNoteHook,
       ),
       endpointDir = s / "rta",
+      tls = chainTls,
     )
     let aFac = mkFacadeCfg(
       "fac-via-b", partyB.id, portB, mRoot, Opt.some("fac-to-c"), started = true
@@ -782,7 +796,14 @@ when defined(posix) or defined(windows):
       cfgA.moduleHostEnv = @SanitizerEnv
     cfgA.remote = Opt.some(RemoteSetup(driver: supA.driver, facades: @[aFac]))
     let rtA = newEngine(cfgA)
-    let rsrcA = newRemoteSrc(rtA, supA, partyA.id, @[partyB.id, partyC.id])
+    let rsrcA = newRemoteSrc(
+      rtA,
+      supA,
+      partyA.id,
+      @[partyB.id, partyC.id],
+      refreshCapMs = chainRefreshCapMs,
+      openTimeoutMs = chainOpenTimeoutMs,
+    )
     rtA.remoteSrc = rsrcA
     rtA.remoteSrcHooks = makeRemoteSrcHooks()
     let aT0 = getMonoTime()

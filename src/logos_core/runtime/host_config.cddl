@@ -178,6 +178,15 @@ lcn.app_transport = {
 ; lcn.rt_x is logos.runtime.x, generated from the mirrored contract), each
 ; address at most once and each export naming a listener here, validated as
 ; Runtime Control validates them.
+; The four timeouts (DECISIONS G1200, [IMPL]; an absent field keeps its
+; default; docs/HOST-CONFIG.md): facade_refresh_timeout_ms caps each call of
+; a facade's refresh (5 s; 500 to 600000; G797); handshake_timeout_ms is each
+; remote handshake's deadline, a dial's connect, handshake and Hello reply
+; being three, on both the dialing and the listening side (10 s; 1000 to
+; 120000); open_timeout_ms bounds a target's open_rc or open_session, a dial
+; included (15 s; 1000 to 600000); process_start_timeout_ms bounds a remote
+; listener or target process's start (10 s; 1000 to 600000; no effect with
+; in_process).
 lcn.app_remote = {
   ? snapshot: bstr .size (1..16842752),
   ? snapshot_file: lcn.app_path,
@@ -187,6 +196,10 @@ lcn.app_remote = {
   ? facades: [* lcn.app_remote_facade],
   ? facade_freshness_ms: uint32,
   ? max_continuation_hops: uint8,
+  ? facade_refresh_timeout_ms: uint32,
+  ? handshake_timeout_ms: uint32,
+  ? open_timeout_ms: uint32,
+  ? process_start_timeout_ms: uint32,
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.

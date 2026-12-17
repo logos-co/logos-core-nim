@@ -49,6 +49,7 @@ when InProcessRemote:
     ProcessSigning, SignCount, newProcessSigning, signWith, monoNs
   from ../transport/tls/x509 import readCertificate
 from ./remoterecords import addressKey, addressText, isQuic, tlsTcp
+from ../transport/tls/params import defaultTlsConfig
 from ../crypto/cose import MaxCoseKidBytes
 from ../authority/facts import SharedFacts, newSharedFacts, freeSharedFacts
 from ../authority/provider import
@@ -783,6 +784,10 @@ proc launch(h: ptr HostRuntime): LogosResult =
     # listener can be enabled (G298), so an enabled one in the configuration
     # fails the start.
     let rc = c.remote.get
+    # [G1200] The remote handshake deadline, for the listeners and targets of
+    # either supervisor.
+    var remoteTls = defaultTlsConfig()
+    remoteTls.handshakeTimeoutMs = int(rc.handshakeTimeoutMs)
     effectiveSnapshot = rc.snapshot
     effectiveEnrolled = rc.enrolled
     effectiveListeners = rc.listeners
@@ -820,7 +825,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
           persist: expSink.persist,
           persistData: expSink,
         )
-        sup = newInProcessRemoteSupervisor(effectiveSnapshot, hooks)
+        sup = newInProcessRemoteSupervisor(effectiveSnapshot, hooks, remoteTls)
         if sup == nil:
           closeInProcExposureSink(expSink)
           `=destroy`(sb[])
@@ -837,6 +842,8 @@ proc launch(h: ptr HostRuntime): LogosResult =
         h.remoteHooks,
         endpointDir = c.endpointDir,
         allowCoreDumps = c.allowCoreDumps,
+        tls = remoteTls,
+        startTimeoutMs = int(rc.processStartTimeoutMs),
       )
       if sup == nil:
         return answer(ecModule, "the remote supervision cannot start")
@@ -944,7 +951,15 @@ proc launch(h: ptr HostRuntime): LogosResult =
     let rrc = newRemoteRc(e, sup, effectiveSnapshot)
     if rrc == nil:
       return answer(ecModule, "the remote Runtime Control cannot start")
-    let rsrc = newRemoteSrc(e, sup, runtimeId, effectiveEnrolled)
+    # `sup` exists only with a `remote` configuration.
+    let rsrc = newRemoteSrc(
+      e,
+      sup,
+      runtimeId,
+      effectiveEnrolled,
+      refreshCapMs = int(c.remote.get.facadeRefreshTimeoutMs),
+      openTimeoutMs = int(c.remote.get.openTimeoutMs),
+    )
     e.remoteSrc = rsrc
     e.remoteSrcHooks = makeRemoteSrcHooks()
     withLock h.lock:

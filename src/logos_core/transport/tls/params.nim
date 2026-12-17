@@ -89,9 +89,15 @@ func stepOk*(f: HandshakeFailure): bool =
   of fcTimeout, fcTls, fcLocal, fcOverBound:
     f.step.isNone
 
+const DefaultHandshakeTimeoutMs* = 10_000
+  ## [IMPL; G61, G1200] Each remote handshake's default deadline, connect
+  ## included: a dial's connect, its handshake and the Hello reply are three
+  ## such waits one after the other, and a listener's handshake one. A host
+  ## sets it with `remote.handshake_timeout_ms` (`runtime/host_config`).
+
 func defaultTlsConfig*(): TlsConfig =
   TlsConfig(
-    handshakeTimeoutMs: 10_000,
+    handshakeTimeoutMs: DefaultHandshakeTimeoutMs,
     maxHandshakes: 64,
     maxConnections: 1024,
     readBound: 64 * 1024,

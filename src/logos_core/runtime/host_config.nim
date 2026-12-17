@@ -23,6 +23,7 @@ import logos_sdk_common/abi/host
 import ./[artifact, configcheck, plumbing]
 import ./host_config_types
 import ../transport/io/api
+from ../transport/tls/params import DefaultHandshakeTimeoutMs
 from ../transport/io/sock import unixStreamSupported
 from ../transport/framing import MinFrameLimit
 from ../authority/policy import
@@ -173,6 +174,14 @@ type
     facades*: seq[RemoteFacadeConfig]
     facadeFreshnessMs*: uint32
     maxContinuationHops*: uint8
+    facadeRefreshTimeoutMs*: uint32
+      ## [IMPL; G797, G1200] the most each call of a facade's refresh waits
+    handshakeTimeoutMs*: uint32
+      ## [IMPL; G61, G1200] each remote handshake's deadline, both sides
+    openTimeoutMs*: uint32
+      ## [IMPL; G1200] a target's `open_rc` or `open_session`, a dial included
+    processStartTimeoutMs*: uint32
+      ## [IMPL; G1200] a remote listener or target process's start
 
   ProtectedInput* = object
     ## [IMPL-DECISION G400] One instance's protected realization input: the
@@ -1008,6 +1017,10 @@ proc checkRemote(
     snapshot: snapBytes,
     facadeFreshnessMs: DefaultFacadeFreshnessMs,
     maxContinuationHops: DefaultMaxContinuationHops,
+    facadeRefreshTimeoutMs: DefaultFacadeRefreshTimeoutMs,
+    handshakeTimeoutMs: uint32(DefaultHandshakeTimeoutMs),
+    openTimeoutMs: DefaultOpenTimeoutMs,
+    processStartTimeoutMs: DefaultProcessStartTimeoutMs,
   )
   if x.in_process.isSome:
     if not InProcessRemote:
@@ -1075,6 +1088,34 @@ proc checkRemote(
         )
       )
     rc.maxContinuationHops = hops
+  # [IMPL; G1200] The four remote timeouts: an absent field keeps its default.
+  template remoteTimeout(field: untyped, name: string, lo, hi: uint32, dest: untyped) =
+    if x.field.isSome:
+      let ms = x.field.get
+      if ms < lo or ms > hi:
+        return err(
+          configError(
+            "remote." & name & " must be " & $lo & " to " & $hi & " milliseconds"
+          )
+        )
+      dest = ms
+
+  remoteTimeout(
+    facade_refresh_timeout_ms, "facade_refresh_timeout_ms", MinFacadeRefreshTimeoutMs,
+    MaxFacadeRefreshTimeoutMs, rc.facadeRefreshTimeoutMs,
+  )
+  remoteTimeout(
+    handshake_timeout_ms, "handshake_timeout_ms", MinHandshakeTimeoutMs,
+    MaxHandshakeTimeoutMs, rc.handshakeTimeoutMs,
+  )
+  remoteTimeout(
+    open_timeout_ms, "open_timeout_ms", MinOpenTimeoutMs, MaxOpenTimeoutMs,
+    rc.openTimeoutMs,
+  )
+  remoteTimeout(
+    process_start_timeout_ms, "process_start_timeout_ms", MinProcessStartTimeoutMs,
+    MaxProcessStartTimeoutMs, rc.processStartTimeoutMs,
+  )
   for id in t.runtimes:
     let e = t.record(id)
     if e.isSome and e.get.status == rsActive:

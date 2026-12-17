@@ -26,12 +26,16 @@ when defined(posix):
   import ../src/logos_core/testing/slowdown
   from ../src/logos_core/runtime/bindings import
     bindingLegClosesForTests, resetBindingLegClosesForTests
-  from ../src/logos_core/runtime/remotesrc import
-    setOpenTimeoutForTests, setRefreshCapForTests
   import ../src/logos_core/testing/kit/vault_impl
   import ../src/logos_core/testing/generated/[vault_module_calls, vault_module_types]
   from ../src/logos_core/transport/tls/p256 import toPkcs8
   import ./support/[requirelog, roomytransport]
+  from logos_sdk_common/testing/hosttools import deviceTarget, skipWithout
+  when not deviceTarget:
+    # [G1200] the refresh cap's case only: the scripted target is built for the
+    # host, never for a phone
+    from ./support/scriptedtarget import
+      ScriptConfig, ScriptMode, startScriptedTarget, stopScriptedTarget
 
   static:
     doAssert DirectStaticOnly and InProcessRemote,
@@ -134,6 +138,24 @@ when defined(posix):
     var ln = SockLen(sizeof(sa))
     doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr ln) == 0
     posix.ntohs(sa.sin_port)
+
+  proc silentListener(): tuple[fd: SocketHandle, port: uint16] =
+    ## [G1200] A loopback TCP listener nobody accepts on: the kernel completes
+    ## each connection's TCP handshake, and nothing is ever sent on it. Close
+    ## `fd` when done.
+    let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
+    doAssert fd.cint >= 0
+    var one: cint = 1
+    discard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, addr one, SockLen(sizeof(one)))
+    var sa: Sockaddr_in
+    sa.sin_family = TSa_Family(posix.AF_INET)
+    sa.sin_port = posix.htons(0'u16)
+    sa.sin_addr.s_addr = posix.htonl(0x7f000001'u32)
+    doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+    doAssert posix.listen(fd, 16) == 0
+    var ln = SockLen(sizeof(sa))
+    doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr ln) == 0
+    (fd, posix.ntohs(sa.sin_port))
 
   proc writeFileMode(path: string, data: openArray[byte], mode: Mode) =
     createDir(path.parentDir)
@@ -389,7 +411,11 @@ when defined(posix):
       useSnapshotFile = false,
       useCertFile = false,
       maxHops = Opt.none(uint8),
+      facadeBounds = false,
   ): LcnAppConfig =
+    ## `facadeBounds`: [G797, G1200] a facade refresh's calls wait 5 s at most,
+    ## and the open of a connection 15 s; a sanitized build on a slow host gets
+    ## those times `Slow`, never more than three and four times.
     createDir(dir)
     var ca = staticModule(CaId, CaModule, CaModule)
     ca.state_assignment = Opt.some("ca-state")
@@ -422,6 +448,9 @@ when defined(posix):
         else: Opt.none(seq[LcnAppRemoteFacade])),
       max_continuation_hops: maxHops,
     )
+    if facadeBounds:
+      rem.facade_refresh_timeout_ms = Opt.some(uint32(5_000 * min(Slow, 3)))
+      rem.open_timeout_ms = Opt.some(uint32(15_000 * min(Slow, 4)))
     if useSnapshotFile:
       let sp = dir / "snapshot.cbor"
       writeFileMode(sp, snapshot, Mode(0o600))
@@ -1287,14 +1316,8 @@ when defined(posix):
   suite "run.remote_inproc.facades: remote facades and 3-Runtime continuations":
     test "[G125 (b)] [G355] [G356] configured started remote facade and 3-Runtime A -> B -> C continuation":
       resetClients()
-      # [IMPL; G797] as the remote pair: a facade refresh's calls wait 5 s at most,
-      # and the open of a connection 15 s; a sanitized build on a slow host gets
-      # those times `Slow`, never more than three and four times
-      setRefreshCapForTests(5_000 * min(Slow, 3))
-      setOpenTimeoutForTests(15_000 * min(Slow, 4))
-      defer:
-        setRefreshCapForTests(0)
-        setOpenTimeoutForTests(0)
+      # [IMPL; G797, G1200] as the remote pair: each Runtime's configuration
+      # sets the refresh cap and the open timeout (`facadeBounds`)
       let dir = caseDir("facades-cont")
       let portB = freePort()
       let portC = freePort()
@@ -1319,6 +1342,7 @@ when defined(posix):
         polC,
         listeners = @[cfgListener(portC)],
         withMeter = true,
+        facadeBounds = true,
       )
       let (rtC, rcC) = startInProcRuntime(cfgC, withMeter = true)
       defer:
@@ -1350,6 +1374,7 @@ when defined(posix):
         exports = @[cfgExport(portB, "fac-meter-c")],
         facades = @[facToC],
         maxHops = Opt.some(4'u8),
+        facadeBounds = true,
       )
 
       # A: also has a local configured facade `fac-via-b` pointing to B's exported `fac-meter-c`
@@ -1372,6 +1397,7 @@ when defined(posix):
         polA,
         facades = @[facViaB],
         maxHops = Opt.some(4'u8),
+        facadeBounds = true,
       )
 
       let (rtB, rcB) = startInProcRuntime(cfgB)
@@ -1417,6 +1443,127 @@ when defined(posix):
         require r.code == ecOk
         check MeterReadResponse.decode(r.bytes).tryGet.reading.label ==
           Opt.some(partyA.id)
+
+  # ========================================================================================
+  # Suite 3b: The remote timeouts an in-process Runtime's configuration sets (G1200)
+  # ========================================================================================
+
+  proc withTimeouts(
+      c: LcnAppConfig,
+      refreshMs = Opt.none(uint32),
+      handshakeMs = Opt.none(uint32),
+      openMs = Opt.none(uint32),
+  ): LcnAppConfig =
+    ## `c` with the given `remote` timeouts set; the others stay absent.
+    result = c
+    var rem = result.remote.get
+    rem.facade_refresh_timeout_ms = refreshMs
+    rem.handshake_timeout_ms = handshakeMs
+    rem.open_timeout_ms = openMs
+    result.remote = Opt.some(rem)
+
+  suite "run.remote_inproc.bounds: the remote timeouts of an in-process Runtime's configuration (G1200)":
+    test "[IMPL-DECISION G1200] remote.handshake_timeout_ms reaches the in-process dial: a peer that never answers the TLS handshake ends connect_remote at the configured 1000 ms, and the answer names it":
+      resetClients()
+      let dir = caseDir("g1200-handshake")
+      let silent = silentListener()
+      defer:
+        discard posix.close(silent.fd)
+      let keyA = writeKeyFile(dir / "a", partyA)
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let cfgA = makeRuntimeConfig(
+          dir / "a", partyA, buildSnapshot([partyB]), keyA, polA
+        )
+        .withTimeouts(handshakeMs = Opt.some(1_000'u32))
+      let (rtA, rcA) = startInProcRuntime(cfgA)
+      defer:
+        stopAndDestroy(rtA)
+      var remRc: LogosRuntimeControlBinding
+      let t0 = getMonoTime()
+      let conn = connectRem(rcA, partyB.id, silent.port, remRc)
+      let ms = (getMonoTime() - t0).inMilliseconds
+      checkpoint(
+        "connect_remote to a silent peer: " & $conn.code & " " & conn.msg & " after " &
+          $ms & " ms"
+      )
+      echo "  connect_remote to a silent peer answered after ", ms, " ms"
+      check conn.code == ecTransport
+      # the configured value, not the 10 s default
+      check "1000 ms" in conn.msg
+
+    test "[IMPL-DECISION G1200] remote.open_timeout_ms reaches the Runtime's source: with the handshake at its 10 s default, an open whose peer never answers ends at the configured 1000 ms as the open's own timeout":
+      resetClients()
+      let dir = caseDir("g1200-open")
+      let silent = silentListener()
+      defer:
+        discard posix.close(silent.fd)
+      let keyA = writeKeyFile(dir / "a", partyA)
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let cfgA = makeRuntimeConfig(
+          dir / "a", partyA, buildSnapshot([partyB]), keyA, polA
+        )
+        .withTimeouts(openMs = Opt.some(1_000'u32))
+      let (rtA, rcA) = startInProcRuntime(cfgA)
+      defer:
+        stopAndDestroy(rtA)
+      var remRc: LogosRuntimeControlBinding
+      let t0 = getMonoTime()
+      let conn = connectRem(rcA, partyB.id, silent.port, remRc)
+      let ms = (getMonoTime() - t0).inMilliseconds
+      checkpoint(
+        "connect_remote to a silent peer: " & $conn.code & " " & conn.msg & " after " &
+          $ms & " ms"
+      )
+      echo "  connect_remote's open answered after ", ms, " ms"
+      check conn.code == ecTransport
+      # the open's deadline (remotesrc's `tickDeadlines`), not the handshake's
+      check conn.msg == "timed out opening remote connection"
+
+    test "[IMPL-DECISION G797] [IMPL-DECISION G1200] remote.facade_refresh_timeout_ms reaches a facade's refresh: at the default 30 s freshness, a call its Runtime Control peer takes and never answers ends at the configured 500 ms, well before the 5 s default":
+      when deviceTarget:
+        skipWithout "the scripted Runtime Control target, which is built for the host only"
+      else:
+        resetClients()
+        let dir = caseDir("g1200-refresh")
+        let st = startScriptedTarget(
+          ScriptConfig(
+            server: partyB, client: partyA, mode: ScriptMode.smUnresponsiveRc
+          )
+        )
+        defer:
+          stopScriptedTarget(st)
+        let keyA = writeKeyFile(dir / "a", partyA)
+        let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+        let fac = LcnAppRemoteFacade(
+          provider: "fac-unresp",
+          module: MeterModule,
+          primary_contract: SchemaCommitment(schema_root: @meterRoot),
+          target: LcnAppRemoteFacadeTarget(
+            runtime_instance_id: partyB.id,
+            address: cfgTlsAddr(st.port),
+            provider: Opt.some("p-unresp"),
+          ),
+          started: Opt.some(true),
+        )
+        let cfgA = makeRuntimeConfig(
+            dir / "a", partyA, buildSnapshot([partyB]), keyA, polA, facades = @[fac]
+          )
+          .withTimeouts(refreshMs = Opt.some(500'u32))
+        let (rtA, rcA) = startInProcRuntime(cfgA)
+        defer:
+          stopAndDestroy(rtA)
+        let t0 = getMonoTime()
+        let est = establishOn(rcA, "k-unresp", meterRoot, Opt.some("fac-unresp"))
+        let ms = (getMonoTime() - t0).inMilliseconds
+        checkpoint(
+          "establish through the unanswered facade: " & $est.code & " " & est.msg &
+            " after " & $ms & " ms"
+        )
+        echo "  the facade's refresh answered after ", ms, " ms"
+        check est.code == ecNotReady
+        # the connect and the Hello, then 500 ms: under the 5 s default the
+        # unanswered call alone would take 5 s
+        check ms < 5_000
 
   # ========================================================================================
   # Suite 4: Durable trust-mark continuity & exposure persistence (A-C1, G408, G412 Q4)

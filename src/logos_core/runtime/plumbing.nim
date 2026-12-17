@@ -651,13 +651,39 @@ const
     ## [5-7b; RUN-1061, RUN-1062, RUN-1190] Default freshness window for
     ## reflected remote facade state; older observations report
     ## `remote-state-unknown`.
-  MinFacadeFreshnessMs* = 1'u32
+  MinFacadeFreshnessMs* = 100'u32
+    ## [G1200] 100 ms as the 5-7b row and docs/HOST-CONFIG.md record it (it
+    ## was 1 here, and logosd refused under 100)
   MaxFacadeFreshnessMs* = 3_600_000'u32
   DefaultMaxContinuationHops* = 4'u8
     ## [5-7b; RUN-0562] Default maximum continuation hops followed for a local
     ## consumer during `establish_route`.
   MinContinuationHops* = 1'u8
   MaxContinuationHops* = 16'u8
+  DefaultFacadeRefreshTimeoutMs* = 5_000'u32
+    ## [IMPL; G797, G1200] The most each call of a facade's refresh waits:
+    ## each call's bound is `min(max(facade_freshness_ms, 500), this)`.
+    ## `remote.facade_refresh_timeout_ms` sets it.
+  MinFacadeRefreshTimeoutMs* = 500'u32
+  MaxFacadeRefreshTimeoutMs* = 600_000'u32
+  MinHandshakeTimeoutMs* = 1_000'u32
+    ## [IMPL; G1200] `remote.handshake_timeout_ms`'s range; its default is
+    ## `transport/tls/params.DefaultHandshakeTimeoutMs` (10 s). The top stays
+    ## low: anyone who reaches a listener can hold one of its handshake slots
+    ## this long without credentials.
+  MaxHandshakeTimeoutMs* = 120_000'u32
+  DefaultOpenTimeoutMs* = 15_000'u32
+    ## [IMPL; G1200] The bound waiting for a target's `open_rc` or
+    ## `open_session`; a dial and its handshake waits are inside it.
+    ## `remote.open_timeout_ms` sets it.
+  MinOpenTimeoutMs* = 1_000'u32
+  MaxOpenTimeoutMs* = 600_000'u32
+  DefaultProcessStartTimeoutMs* = 10_000'u32
+    ## [IMPL; G1200] From a remote listener or target process's spawn to its
+    ## `listening` or `target_ready`. `remote.process_start_timeout_ms` sets
+    ## it; an in-process remote starts no process.
+  MinProcessStartTimeoutMs* = 1_000'u32
+  MaxProcessStartTimeoutMs* = 600_000'u32
 
 type
   RemoteFacadeTarget* = object

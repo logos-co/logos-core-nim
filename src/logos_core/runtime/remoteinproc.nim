@@ -940,8 +940,10 @@ proc newInProcSupervisor*(
     signDropFn: InProcSignDropFn,
     noteFn: InProcNoteFn,
     noteData: pointer,
+    tls = defaultTlsConfig(),
 ): InProcSupervisor =
   ## Starts `inprocThread` (1 chronos loop) and `signThread` (1 signing worker).
+  ## `tls`: the listeners' and targets' limits (G1200).
   let sig = ThreadSignalPtr.new().valueOr:
     return nil
   let s = createShared(InProcSupervisorObj)
@@ -954,7 +956,7 @@ proc newInProcSupervisor*(
   s.signal = sig
   (s.snapshotPtr, s.snapshotLen) = copySharedBytes(snapshot)
   (s.certPtr, s.certLen) = copySharedBytes(certificate)
-  s.tls = defaultTlsConfig()
+  s.tls = tls
   s.signFn = signFn
   s.signData = signData
   s.signEndFn = signEndFn

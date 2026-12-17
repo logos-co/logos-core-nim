@@ -17,7 +17,9 @@
 ##   the lock, then sends the snapshot, the test key (process-copy only) and
 ##   `listen`. The start succeeds once the process answers `listening`
 ##   (RUNTIME l.3291-3292), or fails TRANSPORT_ERROR: a bind failure, a lock
-##   held, a spawn failure, an exit or 10 s without `listening` [IMPL]. The
+##   held, a spawn failure, an exit, or no `listening` within the start
+##   timeout (`remote.process_start_timeout_ms`, 10 s by default; [IMPL;
+##   G1200]). The
 ##   bound socket stays with the supervisor while the record is enabled, so a
 ##   restart rebinds nothing.
 ## - **Restarts.** A listener process that ends while its record is enabled is
@@ -85,8 +87,6 @@ const
     ## [DECISIONS G416; plan §3.1] reserved system name for the target
     ## process's unix-stream local-leg endpoint (`createEndpoint`)
   TickMs = 50 ## [IMPL] the supervision loop's longest wait
-  ListenDeadline = times.initDuration(seconds = 10)
-    ## [IMPL] from the spawn to `listening` or `target_ready`
   StopGrace = times.initDuration(seconds = 2)
     ## [IMPL; plan §3.1 item 5] from `stop` or the channel's close to SIGKILL
   TargetIdleGrace* = times.initDuration(seconds = 2)
@@ -298,6 +298,7 @@ type
     endpointDir: string
     snapshot: seq[byte] ## one encoded `lcn.rch_snapshot`
     tls: TlsConfig
+    startTimeoutMs: int ## [IMPL; G1200] from the spawn to `listening` or `target_ready`
     hooks: RemoteHooks
     inbound: RemoteInbound
     outbound: RemoteOutbound
@@ -641,7 +642,7 @@ when defined(posix) or defined(windows):
     p.reader = newRchReader()
     p.outq.setLen(0)
     p.state = psStarting
-    p.deadline = getMonoTime() + ListenDeadline
+    p.deadline = getMonoTime() + times.initDuration(milliseconds = s.startTimeoutMs)
     let snap = LcnRchMessage.decode(s.snapshot)
     if snap.isOk:
       p.outq.add(frameOf(snap.get).get(newSeq[byte]()))
@@ -989,7 +990,7 @@ when defined(posix) or defined(windows):
     p.reader = newRchReader()
     p.outq.setLen(0)
     p.state = psStarting
-    p.deadline = getMonoTime() + ListenDeadline
+    p.deadline = getMonoTime() + times.initDuration(milliseconds = s.startTimeoutMs)
     let snap = LcnRchMessage.decode(s.snapshot)
     if snap.isOk:
       p.outq.add(frameOf(snap.get).get(newSeq[byte]()))
@@ -1419,7 +1420,10 @@ when defined(posix) or defined(windows):
               s.killGroup(p, "what it left in its group") # [R3]
               s.ended(p, status)
             elif p.state == psStarting and now >= p.deadline:
-              s.note("the listener at " & p.name & " did not listen within 10 s")
+              s.note(
+                "the listener at " & p.name & " did not listen within " &
+                  $s.startTimeoutMs & " ms"
+              )
               p.reply(ecTransport, "the listener process did not listen in time")
               s.killGroup(p, "it did not listen in time")
               p.closeCtl()
@@ -1442,7 +1446,10 @@ when defined(posix) or defined(windows):
                 p.winRunning = false
                 s.ended(p, cint(code))
             elif p.state == psStarting and now >= p.deadline:
-              s.note("the listener at " & p.name & " did not listen within 10 s")
+              s.note(
+                "the listener at " & p.name & " did not listen within " &
+                  $s.startTimeoutMs & " ms"
+              )
               p.reply(ecTransport, "the listener process did not listen in time")
               s.killGroup(p, "it did not listen in time")
               p.closeCtl()
@@ -1481,7 +1488,8 @@ when defined(posix) or defined(windows):
               s.endedTarget(t, status)
             elif t.state == psStarting and now >= t.deadline:
               s.note(
-                "the target process for " & rt & " did not become ready within 10 s"
+                "the target process for " & rt & " did not become ready within " &
+                  $s.startTimeoutMs & " ms"
               )
               t.replyTargets(
                 ecTransport, "the target process did not become ready in time"
@@ -1509,7 +1517,8 @@ when defined(posix) or defined(windows):
                 s.endedTarget(t, cint(code))
             elif t.state == psStarting and now >= t.deadline:
               s.note(
-                "the target process for " & rt & " did not become ready within 10 s"
+                "the target process for " & rt & " did not become ready within " &
+                  $s.startTimeoutMs & " ms"
               )
               t.replyTargets(
                 ecTransport, "the target process did not become ready in time"
@@ -1542,10 +1551,14 @@ proc newRemoteSupervisor*(
     endpointDir = "",
     allowCoreDumps = false,
     tls = defaultTlsConfig(),
+    startTimeoutMs = int(DefaultProcessStartTimeoutMs),
 ): RemoteSupervisor =
   ## Starts the supervision thread, which spawns every remote process. Nil on
   ## unqualified Windows builds, with `lcnDirectStaticOnly` (G900), or when the
-  ## threads cannot start.
+  ## threads cannot start. `tls`: the limits each listener and target process
+  ## gets (G1200: its handshake deadline is `remote.handshake_timeout_ms`);
+  ## `startTimeoutMs`: from a process's spawn to its `listening` or
+  ## `target_ready` (G1200).
   if DirectStaticOnly:
     return nil
   when defined(posix) or defined(windows):
@@ -1584,6 +1597,7 @@ proc newRemoteSupervisor*(
         workDir / "ep"
     s.snapshot = snapshot
     s.tls = tls
+    s.startTimeoutMs = startTimeoutMs
     s.hooks = hooks
     try:
       createThread(s.thread, superviseMain, s)
@@ -1596,13 +1610,16 @@ proc newRemoteSupervisor*(
 
 when InProcessRemote:
   proc newInProcessRemoteSupervisor*(
-      snapshot: seq[byte], hooks: RemoteHooks
+      snapshot: seq[byte], hooks: RemoteHooks, tls = defaultTlsConfig()
   ): RemoteSupervisor =
     ## [G125 (b)] Starts an in-process remote supervisor (1 chronos loop thread
     ## + 1 signing thread, zero spawned processes, anonymous `socketpair` legs).
+    ## `tls`: its listeners' and targets' limits (G1200: the handshake deadline
+    ## is `remote.handshake_timeout_ms`). No process starts, so no start
+    ## timeout applies.
     let ip = newInProcSupervisor(
       snapshot, hooks.certificate, hooks.sign, hooks.signData, hooks.signEnd,
-      hooks.signDrop, hooks.note, hooks.noteData,
+      hooks.signDrop, hooks.note, hooks.noteData, tls,
     )
     if ip == nil:
       return nil

@@ -46,7 +46,6 @@ type RcOutcome = outcome.Outcome
 
 const
   NotEnrolled = "enrollment" ## in a `RefusalKey`: no Runtime is in that key
-  OpenTimeoutMs = 15_000 ## [IMPL] bound waiting for target open_rc / open_session
   StopPollMs = 5 ## [IMPL] poll interval while deadlines are active
   LaneStopMs = 2_000 ## [IMPL] for running callbacks when the Runtime closes
   LastCallMs = 2_000
@@ -58,35 +57,6 @@ when defined(lcnTestHooks):
   import logos_sdk_common/base/testhooks
 
   testHooksMarker("remotesrc")
-
-  var
-    refreshCapForTests: Atomic[int]
-    openTimeoutForTests: Atomic[int]
-
-  proc setRefreshCapForTests*(ms: int) =
-    ## [IMPL; D27, G797] A test build's most for each call of a facade's
-    ## refresh, in place of 5 s, for a sanitized build on a slow host; 0 gives
-    ## 5 s back. A release build has no such setting.
-    refreshCapForTests.store(ms)
-
-  proc refreshCap(): int =
-    let ms = refreshCapForTests.load
-    if ms > 0: ms else: 5_000
-
-  proc setOpenTimeoutForTests*(ms: int) =
-    ## [IMPL; D27, G797] A test build's bound waiting for target
-    ## `open_rc` / `open_session`, in place of `OpenTimeoutMs` (15 s), for a
-    ## sanitized build on a slow host; 0 gives `OpenTimeoutMs` back. A release
-    ## build has no such setting.
-    openTimeoutForTests.store(ms)
-
-  proc openTimeoutMs(): int =
-    let ms = openTimeoutForTests.load
-    if ms > 0: ms else: OpenTimeoutMs
-
-else:
-  template openTimeoutMs(): int =
-    OpenTimeoutMs
 
 type
   BindingPhase = enum
@@ -390,6 +360,10 @@ type
     closeJobs: Channel[EngineJob] ## closes, which no evaluation holds up
     stopped: ptr CbLane ## stopped lanes not reaped; the actor thread's
     eventBound: int ## [G710] events waiting for one subscription's handler
+    refreshCapMs: int
+      ## [IMPL; G797, G1200] the most each call of a facade's refresh waits
+    openTimeoutMs: int
+      ## [IMPL; G1200] bound waiting for a target's `open_rc` / `open_session`
     slotLock: Lock
     freeSlots: ptr SrcReplySlot
     allSlots: ptr SrcReplySlot
@@ -1801,7 +1775,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       return true
     inc st.nextConnId
     let connId = st.nextConnId
-    let deadline = getMonoTime() + times.initDuration(milliseconds = openTimeoutMs())
+    let deadline = getMonoTime() + times.initDuration(milliseconds = r.openTimeoutMs)
     st.openWaiters[(run, connId)] = OpenWaiter(
       consumer: m.textB,
       attempt: m.textC,
@@ -1856,7 +1830,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       consumer: m.textC,
       attempt: m.textD,
       cause: flTimedOut,
-      deadline: getMonoTime() + times.initDuration(milliseconds = openTimeoutMs()),
+      deadline: getMonoTime() + times.initDuration(milliseconds = r.openTimeoutMs),
       reply: m.reply,
     )
     m.reply = nil
@@ -3401,13 +3375,10 @@ proc resolveOneFacade(
   ## [5-7b; B6, B7; RUN-0554, RUN-0562, RUN-0600, RUN-0607..0611, RUN-0868,
   ## RUN-0937, RUN-1045..1049, RUN-1054, RUN-1058, RUN-1059, RUN-1167,
   ## RUN-1174..1176; TXT-0182..0187]
-  # [IMPL; G797] Each call of the refresh waits at most 5 s, whatever the facade
-  # freshness; a test build may raise that (`setRefreshCapForTests`, D27).
-  let refreshTimeoutMs =
-    when defined(lcnTestHooks):
-      min(max(int(work.freshnessMs), 500), refreshCap())
-    else:
-      min(max(int(work.freshnessMs), 500), 5_000)
+  # [IMPL; G797, G1200] Each call of the refresh waits at most the cap
+  # (`remote.facade_refresh_timeout_ms`, 5 s by default), whatever the facade
+  # freshness.
+  let refreshTimeoutMs = min(max(int(work.freshnessMs), 500), r.refreshCapMs)
   let rcRoot = srcRcBoundary().selected
   let enr = r.ask(SrcMsg(kind: smCheckEnroll, textA: t.targetRuntime))
   let localRuntimeId = enr.textA
@@ -3814,14 +3785,21 @@ proc newRemoteSrc*(
     localRuntimeId: string,
     enrolled: seq[string],
     eventBound = 256,
+    refreshCapMs = int(DefaultFacadeRefreshTimeoutMs),
+    openTimeoutMs = int(DefaultOpenTimeoutMs),
 ): RemoteSrc =
-  ## `eventBound`: [G710] as `EngineLimits.rcQueue` (G178).
+  ## `eventBound`: [G710] as `EngineLimits.rcQueue` (G178). `refreshCapMs`:
+  ## the most each call of a facade's refresh waits; `openTimeoutMs`: the
+  ## bound waiting for a target's `open_rc` / `open_session` (both G1200, from
+  ## the host configuration's `remote`).
   if sup == nil:
     return nil
   let r = createShared(RemoteSrcObj)
   r.engine = e
   r.sup = sup
   r.eventBound = max(eventBound, 2)
+  r.refreshCapMs = refreshCapMs
+  r.openTimeoutMs = openTimeoutMs
   initLock(r.slotLock)
   r.inbox.open()
   r.engineJobs.open()

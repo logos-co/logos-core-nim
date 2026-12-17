@@ -40,6 +40,18 @@ import
   ./support/[permfixture, withoutloader],
   ../src/logos_core/testing/[shortdir, slowdown]
 import logos_sdk/testing/fixtures/meter_impl
+when not DirectStaticOnly and defined(posix):
+  # [G1200] the remote timeouts' cases: a Runtime with `remote_program`
+  from logos_sdk_common/iface/accept import AcceptOptions, acceptContractSet
+  from ../src/logos_core/testing/remotebuild import remoteProgram
+  from ../src/logos_core/testing/tls_fixtures import Party, newParty, enrolled, IdA, IdB
+  from ../src/logos_core/remote/carrier import snapshotMessage
+  from ../src/logos_core/remote/carrier_types import LcnRchMessage, encode
+  from ../src/logos_core/runtime/remotesup import RemoteHooks
+  from ../src/logos_core/transport/tls/signing import
+    TlsRole, SignResult, signed, refused, unavailable, checkSignInput
+  from ../src/logos_core/transport/tls/p256 import P256Key, signP256
+  from std/posix import SockAddr, Sockaddr_in, SockLen, SocketHandle, TSa_Family
 
 let work = scratchBase(repoRoot(1) / "build") / "host" / kitVariant
 removeDir(work)
@@ -1827,6 +1839,108 @@ proc finish(rt: ptr LogosRuntimeHandle) =
 proc state(rt: ptr LogosRuntimeHandle, instance: string): ModuleState =
   engineOf(rt).view(instance).tryGet.state
 
+when not DirectStaticOnly and defined(posix):
+  # [G1200] A Runtime made from an `lcn.app_config` with `remote_program`, as
+  # logosd makes one: its own TLS identity signs through the remote hooks, and
+  # its trust snapshot enrolls one peer, which a case listens for or not.
+  let
+    remoteSelf = newParty(IdA)
+    remotePeer = newParty(IdB)
+
+  proc remoteSign(
+      data: pointer, process: uint64, role: TlsRole, alg: uint16, input: seq[byte]
+  ): SignResult {.nimcall, gcsafe, raises: [].} =
+    ## Signs as `remoteSelf`, as logosd's key holder would.
+    if checkSignInput(role, alg, input).isErr:
+      return refused()
+    let key {.cursor.} = cast[P256Key](data)
+    let sig = signP256(key, input)
+    if sig.isErr:
+      unavailable()
+    else:
+      signed(sig.get)
+
+  proc remoteDeployment(
+      program: string,
+      handshakeMs = Opt.none(uint32),
+      openMs = Opt.none(uint32),
+      startMs = Opt.none(uint32),
+  ): LcnAppConfig =
+    ## `deployment()` with `remote_program` and the given `remote` timeouts.
+    result = deployment()
+    result.runtime.runtime_instance_id = Opt.some(remoteSelf.id)
+    result.runtime.remote_program = Opt.some(program)
+    result.remote = Opt.some(
+      LcnAppRemote(
+        snapshot: Opt.some(snapshotMessage(enrolled([remotePeer])).encode.get),
+        handshake_timeout_ms: handshakeMs,
+        open_timeout_ms: openMs,
+        process_start_timeout_ms: startMs,
+      )
+    )
+
+  proc remoteStarted(c: LcnAppConfig): ptr LogosRuntimeHandle =
+    ## `c` registered, given the remote hooks, and started.
+    result = registered(c)
+    check runtimeSetRemoteHooks(
+      result,
+      RemoteHooks(
+        certificate: remoteSelf.cert,
+        sign: remoteSign,
+        signData: cast[pointer](remoteSelf.key),
+      ),
+    ).ec == ecOk
+    check runtimeStart(result).ec == ecOk
+
+  proc silentPort(): tuple[fd: SocketHandle, port: uint16] =
+    ## A loopback TCP listener nobody accepts on: each connection's TCP
+    ## handshake completes, and nothing is ever sent on it. Close `fd`.
+    let fd = posix.socket(posix.AF_INET, posix.SOCK_STREAM, 0)
+    doAssert fd.cint >= 0
+    var sa: Sockaddr_in
+    sa.sin_family = TSa_Family(posix.AF_INET)
+    sa.sin_port = posix.htons(0'u16)
+    sa.sin_addr.s_addr = posix.htonl(0x7f000001'u32)
+    doAssert posix.bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+    doAssert posix.listen(fd, 16) == 0
+    var ln = SockLen(sizeof(sa))
+    doAssert posix.getsockname(fd, cast[ptr SockAddr](addr sa), addr ln) == 0
+    (fd, posix.ntohs(sa.sin_port))
+
+  proc connectPeer(port: uint16): tuple[code: ErrorCode, msg: string, ms: int64] =
+    ## `connect_remote` from the orchestrator to `remotePeer` at `port`, timed.
+    let rc = cast[ptr LogosRuntimeControlBinding](orchRc.load)
+    doAssert rc != nil and rc.vtable != nil and rc.vtable.connectRemote != nil
+    let docs = rcDocuments()
+    var root = ContractRoot(
+      acceptContractSet(docs[0], docs[1], docs[2], AcceptOptions(system: true)).tryGet.primary.root
+    )
+    let ep = encode(
+      LogosNSRuntimeControlRuntimeEndpoint(
+        runtime_instance_id: Opt.some(remotePeer.id),
+        address: LogosNSRuntimeControlRuntimeAddress(
+          kind:
+            LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
+          arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
+            LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+        ),
+      )
+    ).tryGet
+    var outB: LogosRuntimeControlBinding
+    let t0 = getMonoTime()
+    let r = rc.vtable.connectRemote(
+      rc,
+      cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
+      csize_t(ep.len),
+      addr root,
+      addr outB,
+    )
+    result.ms = (getMonoTime() - t0).inMilliseconds
+    result.code = ErrorCode(r.code)
+    result.msg = (if r.message == nil: "" else: $r.message)
+    if outB.vtable != nil:
+      outB.vtable.release(addr outB)
+
 proc failureOf(rt: ptr LogosRuntimeHandle, instance: string): string =
   let v = engineOf(rt).view(instance).tryGet
   if v.failure.isSome: v.failure.get.classification else: ""
@@ -2854,6 +2968,70 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
     )
     check ErrorCode(rDenied.code) == ecNotAuthorised
     check outBinding.vtable == nil
+
+  test "[IMPL-DECISION G1200] remote.handshake_timeout_ms reaches the remote_program target process: a peer that never answers the TLS handshake ends connect_remote at the configured 1000 ms, and the answer names it":
+    when DirectStaticOnly:
+      skipWithout "logos_remote, which the host's nim builds (a direct-static build refuses remote_program, G900)"
+    elif not defined(posix):
+      skipWithout "a POSIX host for the silent listener"
+    else:
+      let silent = silentPort()
+      defer:
+        discard posix.close(silent.fd)
+      let rt = remoteStarted(
+        remoteDeployment(remoteProgram(), handshakeMs = Opt.some(1_000'u32))
+      )
+      defer:
+        rt.finish()
+      let r = connectPeer(silent.port)
+      checkpoint("connect_remote: " & $r.code & " " & r.msg & " after " & $r.ms & " ms")
+      echo "  connect_remote to a silent peer answered after ", r.ms, " ms"
+      check r.code == ecTransport
+      # the configured value, not the 10 s default
+      check "1000 ms" in r.msg
+
+  test "[IMPL-DECISION G1200] remote.open_timeout_ms reaches the Runtime's source with remote_program: with the handshake at its 10 s default, an open whose peer never answers ends at the configured 1000 ms as the open's own timeout":
+    when DirectStaticOnly:
+      skipWithout "logos_remote, which the host's nim builds (a direct-static build refuses remote_program, G900)"
+    elif not defined(posix):
+      skipWithout "a POSIX host for the silent listener"
+    else:
+      let silent = silentPort()
+      defer:
+        discard posix.close(silent.fd)
+      let rt =
+        remoteStarted(remoteDeployment(remoteProgram(), openMs = Opt.some(1_000'u32)))
+      defer:
+        rt.finish()
+      let r = connectPeer(silent.port)
+      checkpoint("connect_remote: " & $r.code & " " & r.msg & " after " & $r.ms & " ms")
+      echo "  connect_remote's open answered after ", r.ms, " ms"
+      check r.code == ecTransport
+      check r.msg == "timed out opening remote connection"
+
+  test "[IMPL-DECISION G1200] remote.process_start_timeout_ms reaches the remote supervisor: a remote program that never reports ready fails connect_remote at the configured 1000 ms, not at the 10 s default":
+    when DirectStaticOnly:
+      skipWithout "a remote program the host starts (a direct-static build refuses remote_program, G900)"
+    elif not defined(posix):
+      skipWithout "a POSIX host for the stand-in program, a shell script"
+    else:
+      let silent = silentPort()
+      defer:
+        discard posix.close(silent.fd)
+      # spawned with the supervisor's descriptors, it never answers on fd 3
+      let neverReady = work / "g1200-never-ready"
+      writeFile(neverReady, "#!/bin/sh\nexec sleep 60\n")
+      setFilePermissions(neverReady, {fpUserRead, fpUserWrite, fpUserExec})
+      let rt =
+        remoteStarted(remoteDeployment(neverReady, startMs = Opt.some(1_000'u32)))
+      defer:
+        rt.finish()
+      let r = connectPeer(silent.port)
+      checkpoint("connect_remote: " & $r.code & " " & r.msg & " after " & $r.ms & " ms")
+      echo "  connect_remote answered after ", r.ms, " ms"
+      check r.code == ecTransport
+      check "did not become ready" in r.msg
+      check r.ms < 10_000
 
   test "[5-8] host_config validates package-backed modules, declarations, default_package_permissions, and runtimeSetOnRetire":
     when DirectStaticOnly:

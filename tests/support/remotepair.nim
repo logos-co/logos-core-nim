@@ -473,12 +473,12 @@ when defined(posix) or defined(windows):
       opts = PairOpts(dstAllowVault: true),
   ): RemotePair =
     resetClientSlots()
-    # [IMPL; G797] a facade refresh's calls wait 5 s at most: a sanitized build
-    # on a slow host gets that times `Slow`, never more than three times (D27's
-    # test hook; with TSan's 10 an unanswered call would wait 30 s at the
-    # default freshness)
-    setRefreshCapForTests(5_000 * min(Slow, 3))
-    setOpenTimeoutForTests(15_000 * min(Slow, 4))
+    # [IMPL; G797, G1200] a facade refresh's calls wait 5 s at most, an open
+    # 15 s and a handshake 10 s: a sanitized build on a slow host gets those
+    # times `Slow`, never more than three times (four for the open; with
+    # TSan's 10 an unanswered call would wait 30 s at the default freshness)
+    let pairRefreshCapMs = 5_000 * min(Slow, 3)
+    let pairOpenTimeoutMs = 15_000 * min(Slow, 4)
     var pairTls = defaultTlsConfig()
     pairTls.handshakeTimeoutMs = 10_000 * min(Slow, 3)
     let rExe = remoteProgram()
@@ -710,10 +710,23 @@ when defined(posix) or defined(windows):
     let src = newEngine(srcCfg)
     let srcRsrc =
       if opts.srcEventBound == 0:
-        newRemoteSrc(src, srcSup, srcParty.id, srcEnrolledIds)
+        newRemoteSrc(
+          src,
+          srcSup,
+          srcParty.id,
+          srcEnrolledIds,
+          refreshCapMs = pairRefreshCapMs,
+          openTimeoutMs = pairOpenTimeoutMs,
+        )
       else:
         newRemoteSrc(
-          src, srcSup, srcParty.id, srcEnrolledIds, eventBound = opts.srcEventBound
+          src,
+          srcSup,
+          srcParty.id,
+          srcEnrolledIds,
+          eventBound = opts.srcEventBound,
+          refreshCapMs = pairRefreshCapMs,
+          openTimeoutMs = pairOpenTimeoutMs,
         )
     src.remoteSrc = srcRsrc
     src.remoteSrcHooks = makeRemoteSrcHooks()
@@ -725,7 +738,8 @@ when defined(posix) or defined(windows):
         let runRes = srcSup.startFacadeProc(fc.provider, fc.target.runtimeInstanceId)
         let startMs = (getMonoTime() - t0).inMilliseconds
         if startMs >= 1_000:
-          # how near the target's start came to its 10 s bound (remotesup's ListenDeadline)
+          # how near the target's start came to its bound (G1200's process
+          # start timeout, 10 s by default)
           echo "  facade ", fc.provider, " started after ", startMs, " ms"
         doAssert runRes.isOk, fc.provider & " did not start: " & runRes.error.message
         let act = src.activateConfiguredFacade(fc.provider, runRes.get)

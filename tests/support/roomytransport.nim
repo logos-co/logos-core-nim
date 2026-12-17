@@ -15,12 +15,13 @@
 ## or timed out", most likely at that deadline, and run 49964227192 (x86_64
 ## msan) a hosted case of `test_remote_routes`.
 ##
-## Not covered: the bounds inside a remote target process, which
-## `EngineConfig.transport` does not set (the TLS handshake and the remote
-## Hello, `handshakeTimeoutMs`; the local leg's connect and first frame,
-## `LegConnectMs`; the process's start, `ListenDeadline`), and the admission
-## deadline of a Runtime made from an `lcn.app_config`, which has no field for
-## it (`RoomyHelloMs` is for its `hello_timeout_ms`).
+## Not covered: the bounds of the remote side, which `EngineConfig.transport`
+## does not set: the TLS handshake and the remote Hello (`handshakeTimeoutMs`)
+## and a remote process's start, which an `lcn.app_config` sets in `remote`
+## (G1200) and a test that builds its own supervisor passes to it; the local
+## leg's connect and first frame (`LegConnectMs`), which nothing sets; and the
+## admission deadline of a Runtime made from an `lcn.app_config`, which has no
+## field for it (`RoomyHelloMs` is for its `hello_timeout_ms`).
 
 import ../../src/logos_core/transport/io/api, ../../src/logos_core/testing/slowdown
 

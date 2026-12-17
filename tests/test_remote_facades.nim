@@ -23,6 +23,7 @@ when defined(posix) or defined(windows):
     ../src/logos_core/runtime/
       [authz, engine, host_config, host_config_types, plumbing, remotesup]
   from ../src/logos_core/runtime/bindings import attemptOf
+  from ../src/logos_core/transport/tls/params import DefaultHandshakeTimeoutMs
   from ../src/logos_core/runtime/callside import AttemptServices
   import ../src/logos_core/testing/[remotebuild, shortdir, slowdown, tls_fixtures]
   import ./support/[fakeca, remotepair, roomytransport, scriptedtarget]
@@ -452,7 +453,9 @@ when defined(posix) or defined(windows):
       module = MeterModule,
       policy = LcnAppPolicy(),
       packageManager = Opt.none(string),
+      timeout: tuple[name: string, ms: uint32] = ("", 0'u32),
   ): seq[byte] =
+    ## `timeout`: one of `remote`'s G1200 timeouts, by its field name.
     var fac = LcnAppRemoteFacade(
       provider: provider,
       module: module,
@@ -495,6 +498,22 @@ when defined(posix) or defined(windows):
           facades: Opt.some(@[fac]),
           facade_freshness_ms: freshness,
           max_continuation_hops: maxHops,
+          facade_refresh_timeout_ms: (
+            if timeout.name == "facade_refresh_timeout_ms": Opt.some(timeout.ms)
+            else: Opt.none(uint32)
+          ),
+          handshake_timeout_ms: (
+            if timeout.name == "handshake_timeout_ms": Opt.some(timeout.ms)
+            else: Opt.none(uint32)
+          ),
+          open_timeout_ms: (
+            if timeout.name == "open_timeout_ms": Opt.some(timeout.ms)
+            else: Opt.none(uint32)
+          ),
+          process_start_timeout_ms: (
+            if timeout.name == "process_start_timeout_ms": Opt.some(timeout.ms)
+            else: Opt.none(uint32)
+          ),
         )
       ),
     )
@@ -556,12 +575,59 @@ when defined(posix) or defined(windows):
       check parseHostConfig(
         AppConfigFormat, toCborFacadeApp(root, freshness = Opt.some(0'u32))
       ).isErr
+      # [G1200] 100 ms at least, as the 5-7b row records
+      check parseHostConfig(
+        AppConfigFormat, toCborFacadeApp(root, freshness = Opt.some(99'u32))
+      ).isErr
+      check parseHostConfig(
+        AppConfigFormat, toCborFacadeApp(root, freshness = Opt.some(100'u32))
+      ).isOk
       check parseHostConfig(
         AppConfigFormat, toCborFacadeApp(root, maxHops = Opt.some(0'u8))
       ).isErr
       check parseHostConfig(
         AppConfigFormat, toCborFacadeApp(root, maxHops = Opt.some(17'u8))
       ).isErr
+
+    test "[IMPL-DECISION G797] [IMPL-DECISION G1200] the four remote timeouts: an absent field keeps its default, each end of its range is taken, and a value outside is refused with the range":
+      let root = meterContractRoot()
+      let d = parseHostConfig(AppConfigFormat, toCborFacadeApp(root))
+      require d.isOk
+      check d.get.remote.get.facadeRefreshTimeoutMs == DefaultFacadeRefreshTimeoutMs
+      check d.get.remote.get.handshakeTimeoutMs == uint32(DefaultHandshakeTimeoutMs)
+      check d.get.remote.get.openTimeoutMs == DefaultOpenTimeoutMs
+      check d.get.remote.get.processStartTimeoutMs == DefaultProcessStartTimeoutMs
+      proc taken(r: Result[HostConfig, ConfigError], name: string): uint32 =
+        let rc = r.get.remote.get
+        case name
+        of "facade_refresh_timeout_ms": rc.facadeRefreshTimeoutMs
+        of "handshake_timeout_ms": rc.handshakeTimeoutMs
+        of "open_timeout_ms": rc.openTimeoutMs
+        else: rc.processStartTimeoutMs
+
+      for (name, lo, hi) in [
+        (
+          "facade_refresh_timeout_ms", MinFacadeRefreshTimeoutMs,
+          MaxFacadeRefreshTimeoutMs,
+        ),
+        ("handshake_timeout_ms", MinHandshakeTimeoutMs, MaxHandshakeTimeoutMs),
+        ("open_timeout_ms", MinOpenTimeoutMs, MaxOpenTimeoutMs),
+        ("process_start_timeout_ms", MinProcessStartTimeoutMs, MaxProcessStartTimeoutMs),
+      ]:
+        checkpoint(name)
+        for ms in [lo, hi]:
+          let r = parseHostConfig(
+            AppConfigFormat, toCborFacadeApp(root, timeout = (name, ms))
+          )
+          require r.isOk
+          check r.taken(name) == ms
+        let want = "remote." & name & " must be " & $lo & " to " & $hi & " milliseconds"
+        for ms in [lo - 1, hi + 1]:
+          let r = parseHostConfig(
+            AppConfigFormat, toCborFacadeApp(root, timeout = (name, ms))
+          )
+          require r.isErr
+          check want in r.error.message
 
     test "[RUN-0019] no configuration binds a facade as a system service: the Capability Authority's and the Package Manager's marks name instances only, and a facade takes neither a system module's name nor the Module Loader's":
       let root = meterContractRoot()
