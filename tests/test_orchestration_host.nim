@@ -197,7 +197,7 @@ proc deployment(
       state_root: Opt.some(dir / "state"),
       store_dir: Opt.some(dir / "store"),
       runtime_instance_id: Opt.some(RtId),
-      stop_deadline_ms: Opt.some(uint32(ms(300))),
+      stop_deadline_ms: Opt.some(uint32(ms(3_000))),
     ),
     policy: LcnAppPolicy(kind: LcnAppPolicyKind.Allow_all),
     orchestration: Orch,

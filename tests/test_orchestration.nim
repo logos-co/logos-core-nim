@@ -706,6 +706,7 @@ suite "orch: the reference orchestration module (RUNTIME §10.1) [IMPL-DECISION 
     sleep(int(ms(150)))
     check recovers(flakyInstance(1)) == before # nothing while it is down (l.3668)
     check e.cleaned(Orch)
+    check e.cleaned(flakyInstance(1))
     # The third recovery is the restarted module's, so the episode it charges is
     # the one the restart carried.
     check recovers(flakyInstance(0)) == 2
@@ -905,6 +906,7 @@ suite "orch: the reference orchestration module (RUNTIME §10.1) [IMPL-DECISION 
     check recovers(flakyInstance(0)) == 0
     check e.state(flakyInstance(0)) == msError
     check e.cleaned(Orch)
+    check e.cleaned(flakyInstance(0))
     check e.recover(Orch, e.view(Orch).tryGet.execution.revision).tryGet.state == msReady
     check waitUntil(e.isReady(flakyInstance(0)))
     check recovers(flakyInstance(0)) == 1

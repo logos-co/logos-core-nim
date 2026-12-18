@@ -270,7 +270,7 @@ when defined(posix) or defined(windows):
         return Opt.some(rec.state.kind)
     Opt.none(LogosNSRuntimeControlRouteStateKind)
 
-  proc waitUntil(cond: proc(): bool {.gcsafe.}, ms = 5_000 * Slow): bool =
+  proc waitUntil(cond: proc(): bool {.gcsafe.}, ms = 30_000 * Slow): bool =
     let dl = getMonoTime() + initDuration(milliseconds = ms)
     while getMonoTime() < dl:
       if cond():

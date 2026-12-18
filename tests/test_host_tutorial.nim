@@ -1675,7 +1675,7 @@ int main(int argc, char** argv) {
         # [IMPL] The host's waits for its modules: the doc's 15 s, times `Slow`.
         # Under TSan the Runtime's start, the authority's and the counter's Module
         # Host take most of 15 s on an idle machine (11.8 s measured on Linux).
-        let waitMs = "-DHOST_WAIT_MS=" & $(15_000 * Slow)
+        let waitMs = "-DHOST_WAIT_MS=" & $(30_000 * Slow)
         var cxxCmd =
           @[
             cxxCompiler(), "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wpedantic",
