@@ -713,8 +713,10 @@ else:
       let pmStatePath = cfg.stateRoot.get / pmStateRel
       let validRid = "0123456789abcdef0123456789abcdef"
       let validSubdir = pmStatePath / "install" / "r" / validRid / "a" / "ui"
+      # Distinct hex prefix from validRid so case-insensitive APFS creates a
+      # separate directory preserving uppercase letters in realpath.
       let badRidSubdir =
-        pmStatePath / "install" / "r" / "0123456789ABCDEF0123456789ABCDEF" / "a" / "ui"
+        pmStatePath / "install" / "r" / "fedcba9876543210FEDCBA9876543210" / "a" / "ui"
       let otherStateSubdir =
         cfg.stateRoot.get / "other" / "install" / "r" / validRid / "a" / "ui"
       createDir(validSubdir)
