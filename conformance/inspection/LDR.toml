@@ -26,7 +26,7 @@ reason = "Where constraints come from (LOADER l.425). Requests reach the Loader 
 
 [[item]]
 ids = ["LDR-0118"]
-reason = "A MAY about forced termination of the execution envelope (LOADER l.568; amended by shared-module-host). With C3, hosted Module Hosts advertise `force_release: true` and `release(force: true)` forcibly ends a solo hosted process or, for a host group, follows the pending-force and shared-fate rules (`tests/test_host_groups.nim` HG-07, HG-03). Direct execution has no separate execution envelope beyond the host process, so `force_release` on direct realizations refuses with `unsupported-strategy` (`tests/test_loader.nim`)."
+reason = "A MAY about forced termination of the execution envelope (LOADER l.568; amended by shared-module-host). With C3, hosted Module Hosts advertise `force_release: true` and `release(force: true)` forcibly ends a solo hosted process or, for a host group, follows the pending-force and shared-fate rules (`tests/test_host_groups.nim` HG-07, HG-03). Direct execution has no separate execution envelope beyond the host process: when `force_release` is unadvertised `release(force: true)` returns `invalid-request` (`tests/test_loader.nim`), and when `force_release` is advertised a direct realization with live context retains `{ status: \"failed\", realization }` (`realization-failed`; `tests/test_host_groups.nim` HG-07b)."
 
 [[item]]
 ids = ["LDR-0152"]

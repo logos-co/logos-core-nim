@@ -1260,3 +1260,53 @@ suite "orch.host: the preparation service (W3-S) [IMPL-DECISION G562] [IMPL-DECI
       check e.stop(stopperInstance(0)).isOk
       check e.noRoutes()
       rt.finish()
+
+  test "[IMPL-DECISION G1248] P8 setExternalRecoveryPredicate (D2-C4): intercepts stepRecover across 4f/4g/4h while leaving stepStart (intentUninitialized) and non-matching instances intact":
+    let dir = work / "ext-recovery-p8"
+    let s = value(
+      defaults = starts(0, 1),
+      restart = Opt.some(restart(initial = 15, maxMs = 60, attempts = 5)),
+    )
+    proc extPred(
+        runtimeId, module, instance: string
+    ): bool {.nimcall, gcsafe, raises: [].} =
+      runtimeId == RtId and instance == flakyInstance(0)
+
+    setExternalRecoveryPredicate(RtId, extPred)
+    defer:
+      setExternalRecoveryPredicate(RtId, nil)
+
+    # Phase 1: intentUninitialized -> stepStart MUST still run for BOTH flaky-0
+    # (matching predicate) and flaky-1 (non-matching)!
+    resetFlaky()
+    clearDiag()
+    let (rt1, e1) = boot(deployment(dir, Opt.some(s), @[0, 1]))
+    check waitUntil(e1.isReady(flakyInstance(0)))
+    check waitUntil(e1.isReady(flakyInstance(1)))
+
+    # Phase 2 (branch 4h live error): reportFailure on BOTH flaky-0 and flaky-1 ->
+    # flaky-1 MUST be auto-recovered by lcn_orchestrator, while flaky-0 MUST stay
+    # in error (stepRecover intercepted by P8, 0 recover attempts!).
+    e1.reportFailure(flakyInstance(0))
+    e1.reportFailure(flakyInstance(1))
+    check waitUntil(
+      proc(): bool =
+        recovers(flakyInstance(1)) >= 1 and e1.isReady(flakyInstance(1))()
+    )
+    sleep(ms(180))
+    check recovers(flakyInstance(0)) == 0
+    check e1.view(flakyInstance(0)).tryGet.state == msError
+    rt1.finish()
+
+    # Phase 3 (branch 4f firstPass & 4g not live after clean restart): both
+    # flaky-0 (persisted error/requested) and flaky-1 (persisted unloaded/requested
+    # after shutdown) restart. flaky-1 recovers on firstPass; flaky-0 MUST NOT be
+    # recovered by lcn_orchestrator!
+    resetFlaky()
+    clearDiag()
+    let (rt2, e2) = boot(deployment(dir, Opt.some(s), @[0, 1]))
+    check waitUntil(e2.isReady(flakyInstance(1)))
+    sleep(ms(180))
+    check recovers(flakyInstance(0)) == 0
+    check e2.view(flakyInstance(0)).tryGet.state != msReady
+    rt2.finish()

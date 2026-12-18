@@ -230,6 +230,10 @@ type
     memberAlone*: bool
       ## [AMEND RUNTIME §4.2.1] true when ONLY this member's carrier failed
       ## while its group Module Host continued running (failure kind `other`)
+    groupName*: string ## [IMPL-DECISION G1248] host-group name (empty for solo)
+    groupGen*: uint64 ## [IMPL-DECISION G1248] GroupHost generation (0 for solo)
+    operatorStopped*: bool
+      ## [IMPL-DECISION G1248; D2-C2] true when ended by `runtimeForceStopHostGroup`
     carrierLost*: string ## why the carrier failed; empty: it did not
 
   ProxySubObj = object
@@ -354,6 +358,7 @@ type
     memberSeq: uint64 ## monotonic member sequence number within `group`
     memberModule, memberInstance: cstring ## shared copies for `group_add_member` (C3-C6)
     endedBecauseOfPeer: bool ## [C3-C4]
+    operatorStopped: bool ## [G1248; D2-C2]
     memberAlone: bool ## [AMEND RUNTIME §4.2.1]
     memberEndedOnCtl: bool ## set when `group_member_ended` arrived on fd 3
     groupNext: ptr HostObj ## linked list inside `GroupHostObj.members`
@@ -390,7 +395,8 @@ type
     daemonCtlFd, hostCtlFd: cint
     ctlWriter: CarrierWriter
     lockFd: HostLock ## fd 5 until spawn
-    spawned, reaped, groupKilled, confirmed, ending, detached, shut, ctlDown: bool
+    spawned, reaped, groupKilled, confirmed, ending, detached, shut, ctlDown,
+      operatorStopped: bool
     waitStatus: cint
     terminating: bool
     termReason: FixedText
@@ -1609,7 +1615,11 @@ when defined(posix) or defined(windows):
     ok()
 
   proc terminateGroup*(
-    g: GroupHost, reason: string, offender: Host = nil, byRuntime = false
+    g: GroupHost,
+    reason: string,
+    offender: Host = nil,
+    byRuntime = false,
+    operatorGroupStop = false,
   )
 
   proc terminate*(h: Host, reason: string, byRuntime = false): bool {.discardable.} =
@@ -1683,7 +1693,14 @@ when defined(posix) or defined(windows):
     result.orderly = h.orderly
     result.byRuntime = h.byRuntime
     result.endedBecauseOfPeer = h.endedBecauseOfPeer
+    result.operatorStopped = h.operatorStopped
     result.memberAlone = h.memberAlone
+    if h.group != nil:
+      if h.group.name != nil:
+        result.groupName = $h.group.name
+      result.groupGen = h.group.generation
+      if h.group.operatorStopped:
+        result.operatorStopped = true
     result.carrierLost = $h.lostReason
 
   proc awaitEnd*(h: Host): HostEnd =
@@ -1766,11 +1783,19 @@ when defined(posix) or defined(windows):
         wait(g.cond, g.lock)
 
   proc terminateGroup*(
-      g: GroupHost, reason: string, offender: Host = nil, byRuntime = false
+      g: GroupHost,
+      reason: string,
+      offender: Host = nil,
+      byRuntime = false,
+      operatorGroupStop = false,
   ) =
-    ## [AMEND LOADER §9, RUNTIME §9.3.19; C3-C4] Terminates the group Module
-    ## Host process group; marks `offender` with `byRuntime` and all other live
-    ## members with `endedBecauseOfPeer = true` (`byRuntime = false`).
+    ## [AMEND LOADER §9, RUNTIME §9.3.19; C3-C4; G1248 D2-C2] Terminates the
+    ## group Module Host process group; when `operatorGroupStop` is true, marks
+    ## ALL live members `byRuntime = true, endedBecauseOfPeer = false,
+    ## operatorStopped = true` so operator-requested `stop-group --force` ends
+    ## every member cleanly in `msUnloaded` (never `msError`). Otherwise marks
+    ## `offender` with `byRuntime` and all peer bystanders with
+    ## `endedBecauseOfPeer = true` (`byRuntime = false`).
     if g == nil:
       return
     let s = g.sup
@@ -1781,6 +1806,8 @@ when defined(posix) or defined(windows):
           return
         g.ending = true
         g.detached = true
+        if operatorGroupStop:
+          g.operatorStopped = true
         if offender != nil and g.offender == nil:
           g.offender = offender
         var m = g.members
@@ -1789,7 +1816,11 @@ when defined(posix) or defined(windows):
             if not m.confirmed:
               m.terminating = true
               m.termReason = clipText(reason)
-              if byRuntime:
+              if operatorGroupStop:
+                m.byRuntime = true
+                m.endedBecauseOfPeer = false
+                m.operatorStopped = true
+              elif byRuntime:
                 if offender != nil and m == offender:
                   m.byRuntime = true
                 else:
@@ -4725,7 +4756,11 @@ else:
     discard
 
   proc terminateGroup*(
-      g: GroupHost, reason: string, offender: Host = nil, byRuntime = false
+      g: GroupHost,
+      reason: string,
+      offender: Host = nil,
+      byRuntime = false,
+      operatorGroupStop = false,
   ) =
     discard
 

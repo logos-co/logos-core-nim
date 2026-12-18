@@ -104,6 +104,8 @@ default = "claimed"
 "BCP-0091" = "out-of-scope:daemon"
 "BCP-0101" = "out-of-scope:daemon"
 "BCP-0102" = "out-of-scope:daemon"
+# [D32, D2-C6] Approval presentation host-group exclusion (§5.4) is claimed by logosd-nim.
+"BCP-A001" = "out-of-scope:daemon"
 
 # stepW2-X-plan §4.2, X0.4 (G461): one claimant, the SDK, in sdk/conformance/claims/BCP.toml. Core's own
 # case (tests/test_logos_names_core.nim) is checked by core's gate.

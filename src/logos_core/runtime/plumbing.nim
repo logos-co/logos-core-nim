@@ -432,6 +432,45 @@ type
     ## into the Runtime or Capability Authority synchronously (queue work to a
     ## background thread instead).
 
+  HostGroupEventKind* = enum
+    ## [IMPL-DECISION G1248] In-process host-group lifecycle notices for
+    ## deployment coordinators (never exposed over public Runtime Control).
+    hgeHostEnded ## a shared GroupHost OS process ended (once per generation)
+    hgeMemberFailed ## a member of a host group entered `msError`
+
+  HostGroupEventHook* = proc(
+    userData: pointer,
+    kind: HostGroupEventKind,
+    groupName: string,
+    generation: uint64,
+    unexpected: bool,
+  ) {.nimcall, gcsafe, raises: [].}
+    ## [IMPL-DECISION G1248] Non-blocking notice fired on the Runtime thread;
+    ## must return at once and never call back into the Runtime.
+
+  HostGroupMemberStatus* = object
+    ## [IMPL-DECISION G1248] Live status of one member currently bound to a group.
+    instance*: string
+    module*: string
+    state*: ModuleState
+    realizationLive*: bool
+    pendingForce*: bool
+
+  HostGroupLiveStatus* = object
+    ## [IMPL-DECISION G1248; D2-C4] Authoritative host-group status for trusted
+    ## in-process hosts (`runtimeHostGroupStatus`). `managedInstances` holds the
+    ## exact per-instance set owned by this group (active, last-group-hosted, or
+    ## persisted group-hosted across restart), disambiguating solo-fallback and
+    ## distinct-signer instances of the same module.
+    name*: string
+    definitionRevision*: uint64
+    hostAlive*: bool
+    hostGeneration*: uint64
+    hostCreationRevision*: uint64
+    hostPid*: int
+    members*: seq[HostGroupMemberStatus]
+    managedInstances*: seq[string]
+
   InstanceHandoffInfo* = object
     ## [5-8; logosd Option 2] Verified package-backed handoff facts of a live
     ## instance, returned by `runtimeInstanceHandoff`.
@@ -886,6 +925,11 @@ type
       ## [5-8] an in-process host's (logosd's) notice that an instance was
       ## retired; nil: none
     retireData*: pointer ## passed to `onRetire`
+    onHostGroupEvent*: HostGroupEventHook
+      ## [IMPL-DECISION G1248] an in-process host's non-blocking notice of
+      ## host-group process exits (`hgeHostEnded`) and member failures
+      ## (`hgeMemberFailed`); nil: none
+    hostGroupEventData*: pointer ## passed to `onHostGroupEvent`
     routing*: seq[RoutingRule]
       ## [IMPL-DECISION G254; I90] the routing-selection input; empty:
       ## every route is direct (`routing.nim`)
@@ -1105,6 +1149,17 @@ type
     rqRemoveHostGroup
       ## [AMEND RUNTIME §5.3; D32] protected in-process host call: remove a
       ## host-group definition, invalidate cached decisions, and stop its members
+    rqHostGroupStatus
+      ## [IMPL-DECISION G1248] protected in-process host call: read authoritative
+      ## live status & managed instances of a host group
+    rqForceStopHostGroup
+      ## [IMPL-DECISION G1248; D2-C2] protected in-process host call: mark all
+      ## live/starting group members `inStopped` (`keepIntent = false`) and
+      ## terminate the GroupHost with `operatorGroupStop = true` so members finish
+      ## cleanly in `msUnloaded` (never `msError`)
+    rqSetHostGroupHook
+      ## [IMPL-DECISION G1248] protected in-process host call: set or clear
+      ## `onHostGroupEvent` at run time
     rqReplaceProtected
       ## [G965] protected in-process host call: atomically replace `instance`'s
       ## protected realization input (`payload`) while `unloaded` with no transition
@@ -1362,6 +1417,12 @@ type
       ## [5-7b] rqRc (`establish_route`): off-Runtime-thread facade/continuation work
     groupRev*: uint64
       ## [AMEND RUNTIME §5.3] rqUpdateHostGroup / rqRemoveHostGroup: new registry revision
+    groupStatus*: HostGroupLiveStatus
+      ## [IMPL-DECISION G1248] rqHostGroupStatus: authoritative live group status
+    groupStopped*: bool
+      ## [IMPL-DECISION G1248; D2-C2] rqForceStopHostGroup: true if a live GroupHost was terminated
+    groupHostPtr*: pointer
+      ## [IMPL-DECISION G1248; D2-C2] rqForceStopHostGroup: retained GroupHost to await outside Runtime thread
 
   PublishTarget* = object
     ## [I90; plan §2.7] One transported subscriber connection of an ordinary
@@ -1445,7 +1506,10 @@ type
     channelName*: string ## [G1132] rqRemoveHostChannel: channel name
     resourceFolder*: Opt[string] ## [G1133] rqSetResourceFolder: canonical dir or none
     hostGroupDef*: HostGroupDef ## [AMEND RUNTIME §5.3] rqUpdateHostGroup
-    hostGroupName*: string ## [AMEND RUNTIME §5.3] rqRemoveHostGroup
+    hostGroupName*: string
+      ## [AMEND RUNTIME §5.3; G1248] rqRemoveHostGroup, rqHostGroupStatus, rqForceStopHostGroup
+    hostGroupEventHook*: HostGroupEventHook ## [G1248] rqSetHostGroupHook
+    hostGroupEventData*: pointer ## [G1248] rqSetHostGroupHook
     facadeRun*: uint64 ## [5-7b] facade target process run id
     facadeStops*: uint64 ## `RemoteWork.facadeStops`
     facadeRefresh*: FacadeRefreshCommit ## [5-7b] rqFacadeRefreshCommit
@@ -1635,6 +1699,10 @@ type
     lost*: string ## why its carrier failed; empty: it did not
     how*: string ## its exit status or signal, for diagnostics
     clean*: bool ## [IMPL-DECISION G567] it exited, with status 0
+    groupName*: string ## [IMPL-DECISION G1248] host-group name (empty for solo hosts)
+    groupGen*: uint64 ## [IMPL-DECISION G1248] GroupHost generation (0 for solo hosts)
+    operatorStopped*: bool
+      ## [IMPL-DECISION G1248; D2-C2] true when ended by `runtimeForceStopHostGroup`
 
   HandoffFailureKind* = enum
     hfNotReady ## PM binding unavailable, transport loss, timeout, or cancelled

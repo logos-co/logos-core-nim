@@ -343,7 +343,7 @@ const char *lcn_member_protocol(void);   /* §4's identifier */
   (`lcn_sandbox_extra_t` version 1; `lcn_member_hooks_t` version 2; `lcn_member_fds_t` and `lcn_group_hooks_t`
   version 3) is refused, and so is a
   larger one, which comes from a newer header than the library (§4: build both from one core revision).
-- **Host groups (`--group`, `lcn_group_run`, `LCN_MEMBER_API_VERSION 3`; [G1140–G1142]).** When the Runtime starts a
+- **Host groups (`--group`, `lcn_group_run`, `LCN_MEMBER_API_VERSION 3`; [G1300–G1302]).** When the Runtime starts a
   shared group host (`host_groups`, `placement: "process"` on POSIX), it passes `--group` (setting
   `lcn_member_fds_t.group = 1`; never combined with `--sandbox`). The host program calls `lcn_group_run`, which
   accepts member additions over the group control carrier (`group_add_member` carrying the Runtime-authenticated

@@ -7,20 +7,74 @@ import std/os
 import unittest2
 import ../src/logos_core/directstatic
 
-when defined(windows) or defined(ios) or defined(android) or DirectStaticOnly:
+when defined(ios) or defined(android) or DirectStaticOnly:
   suite "host.groups: shared Module Hosts (Phase 3 C3, D32)":
-    test "[LDR-A004] host groups are for POSIX hosted builds (Windows deferred to Phase 6)":
+    test "[LDR-A004] host groups are for POSIX hosted builds":
       skip()
+elif defined(windows):
+  import std/sets
+  import ../src/logos_core/permissions
+  import ../src/logos_core/runtime/[engine, hostgroups, realizer]
+  import logos_sdk_common/abi/types
+  import logos_sdk_common/pins
+
+  suite "host.groups: Windows Phase 6 deferral (C3-R6)":
+    test "[LDR-A004] [IMPL-DECISION G1300] Windows refuses host_groups in validateHostGroupDef, openEngine, and Realizer(hostGroups=false)":
+      var dig: array[32, byte]
+      dig[0] = 0x11'u8
+      let g = HostGroupDef(
+        name: "ui",
+        placement: "process",
+        members:
+          @[HostGroupMember(module: "probe_module", bootstrapDigest: Opt.some(@dig))],
+      )
+      check validateHostGroupDef(
+        g, NoProfile, true, initHashSet[string](), initHashSet[string]()
+      ).isErr
+      var cfg = config()
+      cfg.workDir = getTempDir() / "lcn_win_hg_test"
+      cfg.hostGroups = @[g]
+      check openEngine(cfg).isErr
+      var r = newRealizer(cfg.workDir, Opt.none(string))
+      check r.registerDriver(
+        StrategyDriver(
+          strategy: stHostedDynamic,
+          placements: @["process"],
+          hostGroups: false,
+          forceRelease: true,
+        )
+      ).isOk
+      var req = RealizeRequest(
+        moduleInstance: "w1",
+        descriptor:
+          ModuleRecord(
+            module: "probe_module",
+            strategy: stHostedDynamic,
+            placement: "process",
+            artifact: ArtifactRecord(
+              id: "w1",
+              localPath: "C:\\nonexistent.dll",
+              hash: dig,
+              hashSuite: HashSuiteId,
+            ),
+          ).descriptor,
+        hostGroup: Opt.some("ui"),
+      )
+      let res = r.begin(req)
+      check res.isErr
+      check res.error.code == lecUnsupportedStrategy
 else:
   import
-    std/[algorithm, monotimes, sequtils, sets, strutils, tables, times, typedthreads]
+    std/[
+      algorithm, locks, monotimes, sequtils, sets, strutils, tables, times, typedthreads
+    ]
   import std/posix except Time
   import logos_sdk_common/testing/repopaths
   import ../src/logos_core/testing/sanitizerenv
   import
     ../src/logos_core/runtime/[
-      authscopes, authz, engine, host_config, hostgroups, hostlock, hostsup, realizer,
-      sidetable, store,
+      authscopes, authz, engine, host_config, hostgroups, hostlock, hostsup, plumbing,
+      realizer, sidetable, store,
     ]
   from ../src/logos_core/authority/core as caCore import nil
   from ../src/logos_core/authority/provider as caProvider import nil
@@ -804,6 +858,68 @@ else:
         let stRec = r.getStatus("d1", Opt.none(string)).tryGet
         check stRec.status == rsFailed
 
+      # Part C (C3-R1 regression): force_release of p2 (and graceful release of
+      # p3) MUST NOT SIGKILL the shared GroupHost while peer p1 is executing
+      # graceful `_MODULE_destroy` (`x.releasing == true, not x.pendingForce`).
+      block:
+        let dir = freshDir("hg07c")
+        let cfg = baseCfg(dir, groups = @[groupDef("ui")], stopMs = 5000)
+        let e = openEngine(cfg).tryGet
+        defer:
+          e.shutdown()
+          discard e.close()
+          check noHostLeft()
+
+        let p1Dir = cfg.prepareAt("p1", "block-destroy")
+        discard cfg.prepareAt("p2")
+        discard cfg.prepareAt("p3")
+        check e.create(probeRec("p1"), "p1").isOk
+        check e.create(probeRec("p2"), "p2").isOk
+        check e.create(probeRec("p3"), "p3").isOk
+        let (_, rcCtl) = startClient(e, "ctl")
+        check e.start("p1").isOk
+        check e.start("p2").isOk
+        check e.start("p3").isOk
+        let pid = e.groupPidForTests("p1")
+        check pid == e.groupPidForTests("p2")
+        check pid == e.groupPidForTests("p3")
+
+        # Begin graceful stop on p1 via RC (returns `stopping` immediately while
+        # p1 blocks inside `_MODULE_destroy` waiting on `p1Dir / "go"`).
+        let stopP1 = stopViaRc(rcCtl, "probe_module", "p1")
+        check stopP1.code == ecOk
+        check waitUntil(
+          proc(): bool =
+            e.view("p1").get.state == msStopping
+        )
+        sleep(100)
+
+        # Force release p2 while p1 is gracefully destroying and p3 is ready ->
+        # p2 becomes pendingForce, GroupHost stays alive.
+        check e.forceReleaseForTests("p2").isOk
+        sleep(80)
+        check posix.kill(Pid(parseInt(pid)), 0) == 0
+
+        # Stop p3 gracefully -> now ONLY p1 (releasing=true, pendingForce=false)
+        # and p2 (pendingForce=true) remain on GroupHost. GroupHost MUST NOT be
+        # SIGKILLed while p1 is still in graceful `_MODULE_destroy`!
+        check e.stop("p3").isOk
+        check e.view("p3").get.state == msUnloaded
+        sleep(120)
+        check posix.kill(Pid(parseInt(pid)), 0) == 0
+        check e.view("p1").get.state == msStopping
+
+        # Unblock p1's graceful `_MODULE_destroy` -> p1 completes cleanly as
+        # msUnloaded (NOT msError), then GroupHost terminates and p2's pending
+        # force release completes!
+        writeFile(p1Dir / "go", "")
+        check waitUntil(
+          proc(): bool =
+            e.view("p1").get.state == msUnloaded and not e.cleanupPending("p2") and
+              noHostLeft()
+        )
+        check e.view("p1").get.failure.isNone
+
     test "[RUN-A006] [RUN-A011] HG-08: member stopped with authority-revoked when its group no longer admits it; peer keeps running":
       let dir = freshDir("hg08")
       let cfg = baseCfg(dir, groups = @[groupDef("ui")])
@@ -847,7 +963,7 @@ else:
       check vp.execution.intent == inRequested
       check noHostLeft()
 
-    test "[LDR-A006] [RUN-A003] [RUN-A005] [BCP-A001] HG-09: signer/digest XOR check, wrong digest refused admission, forbidden system/orchestration modules rejected":
+    test "[LDR-A006] [RUN-A003] [RUN-A005] HG-09: signer/digest XOR check, wrong digest refused admission, forbidden system/orchestration modules rejected (C3-R3)":
       let dir = freshDir("hg09")
       var wrongDigest: array[32, byte]
       wrongDigest[0] = 0xFF'u8
@@ -903,6 +1019,26 @@ else:
           groupDef("g2", members = @[probeMember()]),
         ]
       ).isErr
+
+      # [C3-R3] Custom authority / packageManager / orchestration modules are
+      # forbidden in openEngine+create and updateHostGroup.
+      block:
+        let dirC3 = freshDir("hg09_c3r3")
+        var cfgC3 =
+          baseCfg(dirC3, groups = @[groupDef("ui", members = @[probeMember()])])
+        cfgC3.packageManager = Opt.some("pm_custom")
+        let eC3 = openEngine(cfgC3).tryGet
+        defer:
+          eC3.shutdown()
+          discard eC3.close()
+        # Creating a custom packageManager instance whose module is already in host_groups fails closed
+        check eC3.create(probeRec("pm_custom"), "pm_custom").isErr
+        # Creating a distinct custom packageManager instance, then trying to add its module via updateHostGroup fails closed
+        check eC3.create(meterRec("pm_custom"), "pm_custom").isOk
+        let badUpdate =
+          eC3.updateHostGroup(groupDef("ui", members = @[probeMember(), meterMember()]))
+        check badUpdate.isErr
+        check badUpdate.error.code == ecInvalidParams
 
     test "[LDR-A003] [CAP-A002] HG-10: refusal of every placement other than process (config, CA scope, Loader realize)":
       for badPlace in ["sandbox", "container", ""]:
@@ -1242,3 +1378,262 @@ else:
         check opened.isErr
         check "contract" in opened.error.toLowerAscii or
           "root" in opened.error.toLowerAscii
+
+      # Part C (C3-R3): omitted `controls` under a selected profile defaults to
+      # `prof.minimumFor("process")` via `openEngine` (normalized `validatedGroups`
+      # retained on EngineConfig, never discarded as `@[]`).
+      block:
+        let dir = freshDir("hg13c")
+        let grpDefaultControls =
+          groupDef("ui", members = @[probeMember()], controls = @[])
+        let cfg = baseCfg(
+          dir,
+          groups = @[grpDefaultControls],
+          profile = ProfileSource(testProfile),
+          initial = @[
+            InitialSettings(
+              module: "probe_module", instance: "p1", permissions: @[ambientSetting()]
+            )
+          ],
+        )
+        let e = openEngine(cfg).tryGet
+        defer:
+          e.shutdown()
+          discard e.close()
+          check noHostLeft()
+        let p1Dir = cfg.prepareAt("p1", "rc get_execution_permissions a0")
+        check e.create(probeRec("p1"), "p1").isOk
+        check e.start("p1").isOk
+        let rcLines = readLinesSafe(p1Dir / "rc")
+        check rcLines.len > 0
+        let parts = rcLines[0].splitWhitespace
+        check parts.len >= 2 and parts[0] == "0"
+        let respBytes = parseHexStr(parts[1]).mapIt(byte(it))
+        let permResp =
+          LogosNSRuntimeControlGetExecutionPermissionsResponse.decode(respBytes).tryGet
+        check permResp.kind ==
+          LogosNSRuntimeControlGetExecutionPermissionsResponseKind.Available
+        check permResp.arm_Available.permissions.len == 1
+        check permResp.arm_Available.permissions[0].permission == HostAmbient
+
+    test "[IMPL-DECISION G1301] [IMPL-DECISION G1248] HG-14: C3-R4 multi-cycle thread reaping churn + G1248 hostGroupStatus/managedInstances/setHostGroupHook/forceStopHostGroup (D2-C2, D2-C4)":
+      # Part A (C3-R4): 10 open/close member churn cycles inside one long-lived GroupHost
+      block:
+        let dir = freshDir("hg14a")
+        let cfg = baseCfg(dir, groups = @[groupDef("ui")])
+        let e = openEngine(cfg).tryGet
+        defer:
+          e.shutdown()
+          discard e.close()
+          check noHostLeft()
+        discard cfg.prepareAt("p_anchor")
+        discard cfg.prepareAt("p_churn")
+        check e.create(probeRec("p_anchor"), "p_anchor").isOk
+        check e.create(probeRec("p_churn"), "p_churn").isOk
+        check e.start("p_anchor").isOk
+        let anchorPid = e.groupPidForTests("p_anchor")
+        check anchorPid.len > 0
+        for _ in 0 ..< 10:
+          check e.start("p_churn").isOk
+          check e.groupPidForTests("p_churn") == anchorPid
+          check e.stop("p_churn").isOk
+          check e.view("p_churn").get.state == msUnloaded
+        check e.view("p_anchor").get.state == msReady
+        check e.groupPidForTests("p_anchor") == anchorPid
+        check e.stop("p_anchor").isOk
+        check noHostLeft()
+
+      # Part B (G1248 + D2-C2 + D2-C4): hostGroupStatus, managedInstances
+      # disambiguating solo-fallback, setHostGroupHook, and forceStopHostGroup
+      # ending every live/stopping member cleanly in msUnloaded (NEVER msError).
+      block:
+        type HookLog = object
+          lock: Lock
+          hostEndedCount: int
+          lastUnexpected: bool
+          lastGroup: array[64, char]
+          lastGroupLen: int
+          memberFailedCount: int
+
+        let hlog = createShared(HookLog)
+        initLock(hlog.lock)
+        defer:
+          deinitLock(hlog.lock)
+          freeShared(hlog)
+
+        proc onGrpEvt(
+            userData: pointer,
+            kind: HostGroupEventKind,
+            groupName: string,
+            generation: uint64,
+            unexpected: bool,
+        ) {.nimcall, gcsafe, raises: [].} =
+          let l = cast[ptr HookLog](userData)
+          withLock l.lock:
+            case kind
+            of hgeHostEnded:
+              inc l.hostEndedCount
+              l.lastUnexpected = unexpected
+              l.lastGroupLen = min(groupName.len, l.lastGroup.len)
+              for i in 0 ..< l.lastGroupLen:
+                l.lastGroup[i] = groupName[i]
+            of hgeMemberFailed:
+              inc l.memberFailedCount
+
+        let pBytes = policyBytes(
+          @[
+            allowAllRcRule("ctl_grp"),
+            allowAllRcRule("ctl_solo"),
+            execRule(
+              "allow",
+              "ctl_grp",
+              "probe_module",
+              @["start", "stop"],
+              hostGroups = Opt.some(@["ui"]),
+            ),
+            execRule("allow", "ctl_solo", "probe_module", @["start", "stop"]),
+          ]
+        )
+        let dir = freshDir("hg14b")
+        var cfg = baseCfg(
+          dir,
+          groups =
+            @[groupDef("ui", members = @[probeMember()], allowSoloFallback = true)],
+          extraStatics = @[caProvider.caStaticRegistration()],
+          stopMs = 5000,
+        )
+        let caStateDir = cfg.stateRoot.get / "ca_s"
+        createDir(caStateDir)
+        setFilePermissions(caStateDir, {fpUserRead, fpUserWrite, fpUserExec})
+        cfg.authority = Opt.some(AuthorityPolicy(instance: "ca"))
+        let caFacts = newSharedFacts(cfg.runtimeInstanceId)
+        cfg.facts = caFacts
+        check caProvider.wireAuthority(
+          caStateDir,
+          caProvider.AuthorityWiring(
+            runtimeId: cfg.runtimeInstanceId, policy: pBytes, facts: caFacts
+          ),
+        ).isOk
+        defer:
+          caProvider.unwireAuthority(caStateDir)
+          freeSharedFacts(caFacts)
+
+        let e = openEngine(cfg).tryGet
+        defer:
+          e.shutdown()
+          discard e.close()
+          check noHostLeft()
+        check e.setHostGroupHook(onGrpEvt, hlog).isOk
+
+        discard cfg.prepareAt("p_grp1")
+        discard cfg.prepareAt("p_grp2", "block-destroy")
+        discard cfg.prepareAt("p_solo")
+        let caModRec = ModuleRecord(
+          module: AuthorityModule,
+          strategy: stDirectStatic,
+          binding: AuthorityModule,
+          primaryContract: Opt.some(toDigest(caRoots().contract).get),
+          stateAssignment: Opt.some("ca_s"),
+        )
+        check e.create(caModRec, "ca").isOk
+        check e.start("ca").isOk
+        check waitUntil(
+          proc(): bool =
+            e.authorityBound()[0]
+        )
+        check e.create(probeRec("p_grp1"), "p_grp1").isOk
+        check e.create(probeRec("p_grp2"), "p_grp2").isOk
+        check e.create(probeRec("p_solo"), "p_solo").isOk
+        let (_, rcGrp) = startClient(e, "ctl_grp")
+        let (_, rcSolo) = startClient(e, "ctl_solo")
+
+        # Start p_grp1 and p_grp2 in group "ui"; start p_solo via allow_solo_fallback
+        check startViaRc(rcGrp, "probe_module", "p_grp1").code == ecOk
+        check waitUntil(
+          proc(): bool =
+            e.view("p_grp1").get.state == msReady
+        )
+        check startViaRc(rcGrp, "probe_module", "p_grp2").code == ecOk
+        check waitUntil(
+          proc(): bool =
+            e.view("p_grp2").get.state == msReady
+        )
+        check startViaRc(rcSolo, "probe_module", "p_solo").code == ecOk
+        check waitUntil(
+          proc(): bool =
+            e.view("p_solo").get.state == msReady
+        )
+        check e.groupPidForTests("p_grp1").len > 0
+        check e.groupPidForTests("p_grp1") == e.groupPidForTests("p_grp2")
+        check e.groupPidForTests("p_solo").len == 0
+
+        # G1248 + D2-C4: hostGroupStatus reports live members AND exact managedInstances
+        # (including p_grp1 & p_grp2, EXCLUDING solo-fallback p_solo of the same module!)
+        let st1 = e.hostGroupStatus("ui").tryGet
+        check st1.hostAlive
+        check st1.hostPid > 0
+        check st1.hostGeneration > 0
+        check st1.members.len == 2
+        check st1.managedInstances == @["p_grp1", "p_grp2"]
+        check "p_solo" notin st1.managedInstances
+
+        # Begin graceful stop on p_grp2 (hangs in block-destroy), while p_grp1 stays running;
+        # then invoke forceStopHostGroup("ui") (D2-C2): BOTH p_grp1 AND p_grp2 MUST finish
+        # cleanly in msUnloaded with inStopped and NO failure (NEVER msError!), and
+        # hgeHostEnded fires once with unexpected == false.
+        check stopViaRc(rcGrp, "probe_module", "p_grp2").code == ecOk
+        check waitUntil(
+          proc(): bool =
+            e.view("p_grp2").get.state == msStopping
+        )
+        sleep(80)
+        let forced = e.forceStopHostGroup("ui").tryGet
+        check forced
+        check e.view("p_grp1").get.state == msUnloaded
+        check e.view("p_grp1").get.execution.intent == inStopped
+        check e.view("p_grp1").get.failure.isNone
+        check e.view("p_grp2").get.state == msUnloaded
+        check e.view("p_grp2").get.execution.intent == inStopped
+        check e.view("p_grp2").get.failure.isNone
+        # Solo peer was untouched
+        check e.view("p_solo").get.state == msReady
+        check e.hostGroupStatus("ui").tryGet.hostAlive == false
+        # Calling forceStopHostGroup again when already ended returns ok(false)
+        check e.forceStopHostGroup("ui").tryGet == false
+        var ends1 = 0
+        var unexp1 = true
+        withLock hlog.lock:
+          ends1 = hlog.hostEndedCount
+          unexp1 = hlog.lastUnexpected
+        check ends1 == 1
+        check not unexp1
+
+        # Start p_grp1 again and SIGKILL the GroupHost -> hgeHostEnded(unexpected = true)
+        # + hgeMemberFailed fire!
+        check startViaRc(rcGrp, "probe_module", "p_grp1").code == ecOk
+        check waitUntil(
+          proc(): bool =
+            e.view("p_grp1").get.state == msReady
+        )
+        let killPid = Pid(parseInt(e.groupPidForTests("p_grp1")))
+        check posix.kill(killPid, SIGKILL) == 0
+        check waitUntil(
+          proc(): bool =
+            e.view("p_grp1").get.state == msError
+        )
+        var ends2 = 0
+        var unexp2 = false
+        var failed2 = 0
+        withLock hlog.lock:
+          ends2 = hlog.hostEndedCount
+          unexp2 = hlog.lastUnexpected
+          failed2 = hlog.memberFailedCount
+        check ends2 == 2
+        check unexp2
+        check failed2 >= 1
+        # Even after crash in msError, managedInstances STILL contains p_grp1 (D2-C4)
+        let stAfterCrash = e.hostGroupStatus("ui").tryGet
+        check not stAfterCrash.hostAlive
+        check "p_grp1" in stAfterCrash.managedInstances
+        check "p_solo" notin stAfterCrash.managedInstances
+        check e.stop("p_solo").isOk

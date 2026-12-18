@@ -956,31 +956,34 @@ proc realize*(r: Realizer, req: RealizeRequest): Result[Realization, LoaderError
 proc groupHostAllPending*(
     r: Realizer, groupHost: pointer, hasLiveAttemptInGroup = false
 ): bool =
-  ## [AMEND LOADER §9] True when `groupHost` still has >= 1 live realization
-  ## and EVERY live realization sharing `groupHost` has `pendingForce == true`
-  ## (and no in-progress attempt is establishing in that group).
+  ## [AMEND LOADER §2, §9; C3-R1] True when `groupHost` still has >= 1 live
+  ## realization with `pendingForce == true` (not already releasing) and NO
+  ## retained realization on `groupHost` has `pendingForce == false` (including
+  ## peers currently executing graceful `_MODULE_destroy` with `releasing == true`),
+  ## and no in-progress attempt is establishing in that group.
   if groupHost == nil or hasLiveAttemptInGroup:
     return false
-  var count = 0
+  var pendingCount = 0
   for x in r.live.values:
-    if x.groupHost == groupHost and not x.releasing:
-      inc count
+    if x.groupHost == groupHost:
       if not x.pendingForce:
         return false
-  count > 0
+      if not x.releasing:
+        inc pendingCount
+  pendingCount > 0
 
 proc hasOtherNonPendingMember*(
     r: Realizer, target: Realization, hasLiveAttemptInGroup = false
 ): bool =
-  ## [AMEND LOADER §9] True when another live member (or establishing attempt)
-  ## of `target.groupHost` does not have `pendingForce == true`.
+  ## [AMEND LOADER §2, §9; C3-R1] True when another retained live member
+  ## (including one currently executing graceful `_MODULE_destroy`) or
+  ## establishing attempt of `target.groupHost` does not have `pendingForce == true`.
   if hasLiveAttemptInGroup:
     return true
   if target.groupHost == nil:
     return false
   for x in r.live.values:
-    if x.id != target.id and x.groupHost == target.groupHost and not x.releasing and
-        not x.pendingForce:
+    if x.id != target.id and x.groupHost == target.groupHost and not x.pendingForce:
       return true
   false
 

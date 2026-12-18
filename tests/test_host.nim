@@ -1421,6 +1421,122 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
           Opt.some(@[LcnAppResourceFolder(module: "view_a", path: badPmRes)])
         check parse(cPm).rejects("must not overlap state_root")
 
+  test "[AMEND LOADER §6.1] [AMEND RUNTIME §5.3] [IMPL-DECISION G1300] C3-R6: host_groups CBOR decodeHostConfig validation (POSIX valid + negative, Windows/DirectStaticOnly refusal)":
+    let dir = work / "host-groups-cbor"
+    createDir(dir)
+    var c = baseConfig()
+    let fakeProg = dir / "fake_grp_host"
+    writeFile(fakeProg, "#!/bin/sh\nexit 0\n")
+    when defined(posix):
+      doAssert chmod(cstring(fakeProg), Mode(0o755)) == 0
+    elif defined(windows):
+      var errBuf: array[256, char]
+      check winProtectPath(cstring(fakeProg), 0'i32, addr errBuf[0], cint(errBuf.len)) ==
+        0
+    c.runtime.module_host = Opt.some(fakeProg)
+    c.runtime.host_programs =
+      Opt.some(@[LcnAppHostProgram(name: "ui_prog", path: fakeProg)])
+    var dig = newSeq[byte](32)
+    dig[0] = 0x11'u8
+    var sig = newSeq[byte](48)
+    sig[0] = 0x22'u8
+    func grp(
+        name: string,
+        members: seq[LcnAppHostGroupMember],
+        placement = "process",
+        prog = Opt.none(string),
+        fallback = Opt.none(bool),
+    ): LcnAppHostGroup =
+      LcnAppHostGroup(
+        name: name,
+        placement: placement,
+        program: prog,
+        members: members,
+        allow_solo_fallback: fallback,
+      )
+
+    let mDig = LcnAppHostGroupMember(module: "view_a", bootstrap_digest: Opt.some(dig))
+    let mSig = LcnAppHostGroupMember(module: "view_b", signer: Opt.some(sig))
+
+    when DirectStaticOnly:
+      c.host_groups = Opt.some(@[grp("ui", @[mDig])])
+      check parse(c).rejects("host_groups is refused")
+    elif not defined(posix):
+      c.host_groups = Opt.some(@[grp("ui", @[mDig])])
+      check parse(c).rejects("host_groups is only supported on POSIX")
+    else:
+      # Valid host_groups with bootstrap_digest, signer, program, and allow_solo_fallback
+      c.host_groups = Opt.some(
+        @[
+          grp(
+            "ui", @[mDig, mSig], prog = Opt.some("ui_prog"), fallback = Opt.some(true)
+          )
+        ]
+      )
+      let okRes = parse(c)
+      check okRes.isOk
+      check okRes.get.hostGroups.len == 1
+      check okRes.get.hostGroups[0].name == "ui"
+      check okRes.get.hostGroups[0].program == Opt.some("ui_prog")
+      check okRes.get.hostGroups[0].allowSoloFallback
+      check okRes.get.hostGroups[0].members.len == 2
+
+      # Empty host_groups refused
+      c.host_groups = Opt.some(newSeq[LcnAppHostGroup]())
+      check parse(c).rejects("host_groups is present but empty")
+
+      # Empty members refused
+      c.host_groups = Opt.some(@[grp("ui", @[])])
+      check parse(c).rejects("members must be non-empty")
+
+      # Signer/bootstrap_digest XOR: neither or both refused
+      c.host_groups = Opt.some(@[grp("ui", @[LcnAppHostGroupMember(module: "view_a")])])
+      check parse(c).rejects("must specify exactly one of signer or bootstrap_digest")
+      c.host_groups = Opt.some(
+        @[
+          grp(
+            "ui",
+            @[
+              LcnAppHostGroupMember(
+                module: "view_a", signer: Opt.some(sig), bootstrap_digest: Opt.some(dig)
+              )
+            ],
+          )
+        ]
+      )
+      check parse(c).rejects("must specify exactly one of signer or bootstrap_digest")
+
+      # Duplicate group name refused
+      c.host_groups = Opt.some(@[grp("ui", @[mDig]), grp("ui", @[mSig])])
+      check parse(c).rejects("names \"ui\" twice")
+
+      # Cross-group duplicate identity refused
+      c.host_groups = Opt.some(@[grp("g1", @[mDig]), grp("g2", @[mDig])])
+      check parse(c).rejects("both admit module")
+
+      # Unknown program refused
+      c.host_groups = Opt.some(@[grp("ui", @[mDig], prog = Opt.some("no_such_prog"))])
+      check parse(c).rejects("is not defined in runtime.host_programs")
+
+      # Forbidden modules: Loader, CA, orchestration, package_manager
+      for badMod in [LoaderModuleName, AuthorityModule, c.modules[0].module]:
+        c.host_groups = Opt.some(
+          @[
+            grp(
+              "ui",
+              @[LcnAppHostGroupMember(module: badMod, bootstrap_digest: Opt.some(dig))],
+            )
+          ]
+        )
+        check parse(c).isErr
+
+      # Missing module_host refused
+      var cNoMh = c
+      cNoMh.runtime.module_host = Opt.none(string)
+      cNoMh.runtime.host_programs = Opt.none(seq[LcnAppHostProgram])
+      cNoMh.host_groups = Opt.some(@[grp("ui", @[mDig])])
+      check parse(cNoMh).rejects("host_groups needs module_host")
+
   test "[PKG-0003] [PKG-0007] [PKG-0008] [IMPL-DECISION G490] package_manager marks a listed hosted_dynamic logos_package_manager instance; a mark naming no instance, another module, a direct instance, the orchestration or the authority instance is refused":
     when DirectStaticOnly:
       skipWithout "a build that realizes strategies other than direct_static, which a direct-static build refuses (G900)"

@@ -1297,6 +1297,9 @@ suite "orch: resumption when permissions become available (RUNTIME l.3663-3666) 
       ("engine.nim", "checkBootstrap"), # reads: the orchestration start refused
       ("engine.nim", "completeStop"),
         # C4: a reconciliation stop whose settings settled failed at its overrun
+      ("engine.nim", "decideExec"),
+        # AMEND RUNTIME §5.3 (C3): pre-admission refusal when saved settings do
+        # not cover a host group's controls
       ("engine.nim", "executeDecided"),
         # G168: a denied execution decision; M14: a start or recovery of a
         # mismatched instance

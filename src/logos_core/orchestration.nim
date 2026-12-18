@@ -31,7 +31,8 @@ import ./orchestration/[module, needs, prepare, settings, worker]
 export results, settings, needs
 export
   setOrchestratorDiagnostics, setOrchestratorDiagnosticsIfNone,
-  standardErrorDiagnostics, DiagnosticsSink, OrchestratorInstance
+  standardErrorDiagnostics, DiagnosticsSink, OrchestratorInstance,
+  ExternalRecoveryPredicate, setExternalRecoveryPredicate
 export
   Preparation, PreparationUndo, PreparationOutcomeKind, PreparationOutcome,
   PreparationReport, validatePreparations, validatePrepareGrace, entryFor,

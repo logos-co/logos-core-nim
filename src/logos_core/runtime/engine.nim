@@ -381,6 +381,11 @@ type
     activeHostGroup: Opt[string]
       ## [AMEND RUNTIME §5.3; C3-C2] host group of the current attempt or live
       ## realization; none when solo/unloaded
+    lastHostGroup: Opt[string]
+      ## [IMPL-DECISION G1248; D2-C4] host group that most recently owned this
+      ## instance (set on group admission, cleared on solo admission or group
+      ## eviction/removal; preserved across failure/stop so `managedInstances`
+      ## disambiguates group members from `allow_solo_fallback` solo instances)
     activeGroupDefRev: uint64
       ## [AMEND RUNTIME §5.3] revision of `activeHostGroup` when admitted
     forcedForPeer: bool
@@ -811,6 +816,12 @@ type
     liveGroupCreationDefs: Table[uint, HostGroupDef]
       ## [AMEND RUNTIME §5.3] keyed by `cast[uint](GroupHost)`: the exact
       ## `HostGroupDef` active when each live GroupHost was created (Rule 6)
+    hostGroupEventHook: HostGroupEventHook
+      ## [IMPL-DECISION G1248] non-blocking in-process host-group lifecycle hook
+    hostGroupEventData: pointer
+    notifiedGroupEnds: HashSet[uint64]
+      ## [IMPL-DECISION G1248] `GroupHost` generations already delivered to
+      ## `hostGroupEventHook` as `hgeHostEnded` (at most once per generation)
     policyRevision: uint64 ## of the last `policy_changed` processed
     invalidations: uint64 ## processed invalidations, in order
     revokedGrants: seq[(uint64, string)]
@@ -3161,23 +3172,31 @@ func signerKeyOf(x: Inst): seq[byte] =
 func forbiddenGroupModules(st: State): HashSet[string] =
   result.incl(LoaderModuleName)
   result.incl(AuthorityModule)
+  result.incl("logos_package_manager")
   if st.orchestrator != nil:
     result.incl(st.orchestrator.record.module)
+  if st.cfg.authority.isSome:
+    let ca = st.instances.getOrDefault(st.cfg.authority.get.instance)
+    if ca != nil:
+      result.incl(ca.record.module)
   if st.cfg.packageManager.isSome:
     let pm = st.instances.getOrDefault(st.cfg.packageManager.get)
     if pm != nil:
       result.incl(pm.record.module)
 
 proc resolveTargetGroup(st: State, x: Inst): Opt[HostGroupDef] =
-  ## [AMEND LOADER §6.1, RUNTIME §5.3; Rules 9, 10] Resolves the admitting host
-  ## group for `x`, if any. Only `hosted_dynamic` with `placement == "process"`
-  ## non-system, non-orchestration instances may join a host group.
+  ## [AMEND LOADER §6.1, RUNTIME §5.3; Rules 9, 10; C3-R2, C3-R3] Resolves the
+  ## admitting host group for `x`, if any. Only `hosted_dynamic` with
+  ## `placement == "process"` non-system, non-orchestration instances may join
+  ## a host group.
   if st.groupRegistry.isNil or st.shared.hosts == nil:
     return Opt.none(HostGroupDef)
   if x.record.strategy != stHostedDynamic or x.record.placement != "process":
     return Opt.none(HostGroupDef)
   if st.isLoader(x) or x.orchestration or x.record.module == AuthorityModule or
-      st.cfg.packageManager == Opt.some(x.id):
+      (st.cfg.authority.isSome and st.cfg.authority.get.instance == x.id) or
+      (st.cfg.packageManager.isSome and st.cfg.packageManager.get == x.id) or
+      x.record.module in st.forbiddenGroupModules():
     return Opt.none(HostGroupDef)
   let snap = st.groupRegistry.snapshot()
   if snap.groups.len == 0:
@@ -3190,8 +3209,8 @@ proc resolveTargetGroup(st: State, x: Inst): Opt[HostGroupDef] =
 proc liveGroupFor(st: State, groupName: string): GroupHost =
   ## Returns the live, unconfirmed GroupHost currently serving `groupName`, or nil.
   for y in st.instances.values:
-    if y.realization != nil and y.realization.hostGroup == Opt.some(groupName) and
-        y.realization.groupHost != nil:
+    if y.realization != nil and y.realization.hostGroup.isSome and
+        y.realization.hostGroup.get == groupName and y.realization.groupHost != nil:
       let g = cast[GroupHost](y.realization.groupHost)
       if not isGroupConfirmed(g):
         return g
@@ -3330,7 +3349,8 @@ proc retryPendingForceReleases(st: State, groupName: string) =
   var toRetry: seq[Inst]
   for z in st.instances.values:
     if z.realization != nil and z.realization.pendingForceRelease and
-        z.realization.hostGroup == Opt.some(groupName) and z.teardown == 0:
+        z.realization.hostGroup.isSome and z.realization.hostGroup.get == groupName and
+        z.teardown == 0:
       toRetry.add(z)
   for z in toRetry:
     st.releaseRealization(z, force = true)
@@ -5245,9 +5265,11 @@ proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
     return
   if useGroup:
     x.activeHostGroup = Opt.some(pe.hostGroup)
+    x.lastHostGroup = Opt.some(pe.hostGroup)
     x.activeGroupDefRev = pe.groupDefRev
   else:
     x.activeHostGroup = Opt.none(string)
+    x.lastHostGroup = Opt.none(string)
     x.activeGroupDefRev = 0
   # [SPEC CA §8 l.854-892; plan §2.9] The authorization the attempt runs
   # under, with its validity end and renewal time.
@@ -6071,7 +6093,7 @@ proc realizeThroughLoader(st: State, a: Attempt) =
       sandboxDigestLen = min(sd.len, sandboxDigest.len)
       for i in 0 ..< sandboxDigestLen:
         sandboxDigest[i] = sd[i]
-    if st.cfg.packageManager == Opt.some(x.id):
+    if st.cfg.packageManager.isSome and st.cfg.packageManager.get == x.id:
       # [G490] The marked Package Manager's host accepts its reserved name.
       h.setSystem()
     # [plan §2.8; part 4b-3.3] Every host's own loop connects its consumer's
@@ -6094,7 +6116,7 @@ proc realizeThroughLoader(st: State, a: Attempt) =
       h.setEndpoint(e.ep.listener, e.ep.path, st.runtimeId, st.shared.tport.config).isOkOr:
         st.diagnose("the endpoint of " & x.id & " cannot be handed over: " & error)
         fail("the provider's endpoint cannot be handed over")
-      if st.cfg.packageManager == Opt.some(x.id):
+      if st.cfg.packageManager.isSome and st.cfg.packageManager.get == x.id:
         # [G492; TRANSPORT l.1063, l.1098; TRN-0182..0186] The marked Package
         # Manager's system-service endpoint: made, validated and listening
         # before the spawn, the host's fd 6, which it serves beside fd 4.
@@ -6549,6 +6571,23 @@ proc createInst(
     # [IMPL-DECISION G246] The reserved module and binding are the Loader's.
     return
       err(engineError(ecInvalidParams, "the record names the reserved Module Loader"))
+  if not st.groupRegistry.isNil and (
+    (st.cfg.authority.isSome and st.cfg.authority.get.instance == instance) or
+    (st.cfg.packageManager.isSome and st.cfg.packageManager.get == instance)
+  ):
+    # [AMEND RUNTIME §5.3; C3-R3] A system service provider MUST NOT be a member
+    # of any host group.
+    let snap = st.groupRegistry.snapshot()
+    for g in snap.groups:
+      for gm in g.members:
+        if gm.module == record.module:
+          return err(
+            engineError(
+              ecInvalidParams,
+              "host_groups " & g.name & ": system service provider module " &
+                record.module & " cannot be a group member",
+            )
+          )
   if record.configuration.isSome != configuration.isSome or
       (configuration.isSome and configuration.get.digest != record.configuration.get):
     # [SPEC RUNTIME §8 l.1308-1309 (RUN-0259)] Only an accepted declaration
@@ -11310,6 +11349,17 @@ proc bootstrap(st: State, q: Request) =
         )
     x.configured = true
     if b.instance == q.instance:
+      if not st.groupRegistry.isNil:
+        let snap = st.groupRegistry.snapshot()
+        for g in snap.groups:
+          for gm in g.members:
+            if gm.module == x.record.module:
+              q.reply.answerError(
+                ecInvalidParams,
+                "host_groups " & g.name & ": orchestration module " & x.record.module &
+                  " cannot be a group member",
+              )
+              return
       x.orchestration = true
       st.orchestrator = x
   for y in st.instances.values:
@@ -14297,15 +14347,22 @@ proc handle(st: State, q: Request) {.gcsafe.} =
               inc st.invalidations
               var toStop: seq[Inst]
               for x in st.instances.values:
-                if x.activeHostGroup == Opt.some(def.name) and
-                    x.state in {msLoaded, msReady}:
-                  if not def.admitsMember(
+                let inGrp =
+                  (x.activeHostGroup.isSome and x.activeHostGroup.get == def.name) or
+                  (x.lastHostGroup.isSome and x.lastHostGroup.get == def.name)
+                if inGrp:
+                  let stillAdmitted = def.admitsMember(
                     x.record.module,
                     x.packagePin.isSome,
                     signerKeyOf(x),
                     @(x.record.artifact.hash),
-                  ):
-                    toStop.add(x)
+                  )
+                  if not stillAdmitted:
+                    if x.lastHostGroup.isSome and x.lastHostGroup.get == def.name:
+                      x.lastHostGroup = Opt.none(string)
+                    if x.activeHostGroup.isSome and x.activeHostGroup.get == def.name and
+                        x.state in {msLoaded, msReady}:
+                      toStop.add(x)
               for x in toStop:
                 st.stopForAuthority(x, fkAuthorityRevoked)
               q.reply.answer(Reply(groupRev: revRes.get))
@@ -14326,12 +14383,126 @@ proc handle(st: State, q: Request) {.gcsafe.} =
         inc st.invalidations
         var toStop: seq[Inst]
         for x in st.instances.values:
-          if x.activeHostGroup == Opt.some(q.hostGroupName) and
+          if x.lastHostGroup.isSome and x.lastHostGroup.get == q.hostGroupName:
+            x.lastHostGroup = Opt.none(string)
+          if x.activeHostGroup.isSome and x.activeHostGroup.get == q.hostGroupName and
               x.state in {msLoaded, msReady}:
             toStop.add(x)
         for x in toStop:
           st.stopForAuthority(x, fkAuthorityRevoked)
         q.reply.answer(Reply(groupRev: revRes.get))
+  of rqHostGroupStatus:
+    # [IMPL-DECISION G1248; D2-C4] Authoritative host-group live status &
+    # per-instance `managedInstances` for trusted in-process hosts.
+    if q.hostGroupName.len == 0 or q.hostGroupName.len > MaxHostGroupNameBytes:
+      q.reply.answerError(ecInvalidParams, "invalid host group name")
+    elif st.groupRegistry.isNil:
+      q.reply.answerError(ecInvalidParams, "unknown host group: " & q.hostGroupName)
+    else:
+      let snap = st.groupRegistry.snapshot()
+      let defOpt = snap.findGroup(q.hostGroupName)
+      let liveG = st.liveGroupFor(q.hostGroupName)
+      var status = HostGroupLiveStatus(name: q.hostGroupName)
+      if defOpt.isSome:
+        status.definitionRevision = defOpt.get.revision
+      if liveG != nil:
+        status.hostAlive = true
+        status.hostGeneration = groupGeneration(liveG)
+        status.hostPid = int(groupPid(liveG))
+        let gKey = cast[uint](liveG)
+        if gKey in st.liveGroupCreationDefs:
+          status.hostCreationRevision =
+            st.liveGroupCreationDefs.getOrDefault(gKey).revision
+      var memberList: seq[HostGroupMemberStatus]
+      var managedSet = initHashSet[string]()
+      for x in st.instances.values:
+        let isActive =
+          (x.activeHostGroup.isSome and x.activeHostGroup.get == q.hostGroupName) or (
+            x.realization != nil and x.realization.hostGroup.isSome and
+            x.realization.hostGroup.get == q.hostGroupName
+          )
+        if isActive:
+          memberList.add(
+            HostGroupMemberStatus(
+              instance: x.id,
+              module: x.record.module,
+              state: x.state,
+              realizationLive: x.realization != nil,
+              pendingForce: x.realization != nil and x.realization.pendingForceRelease,
+            )
+          )
+          managedSet.incl(x.id)
+        elif x.lastHostGroup.isSome and x.lastHostGroup.get == q.hostGroupName:
+          managedSet.incl(x.id)
+        elif x.lastHostGroup.isNone and x.activeHostGroup.isNone and x.groupHosted:
+          # [D2-C4] After a daemon restart before `x` has run in this epoch:
+          # disambiguate persisted group-hosted instances from solo-fallback ones.
+          let targetOpt = st.resolveTargetGroup(x)
+          if targetOpt.isSome and targetOpt.get.name == q.hostGroupName:
+            managedSet.incl(x.id)
+      if defOpt.isNone and not status.hostAlive and memberList.len == 0 and
+          managedSet.len == 0:
+        q.reply.answerError(ecInvalidParams, "unknown host group: " & q.hostGroupName)
+      else:
+        memberList.sort(
+          proc(a, b: HostGroupMemberStatus): int =
+            cmp(a.instance, b.instance)
+        )
+        var managedList: seq[string]
+        for id in managedSet:
+          managedList.add(id)
+        managedList.sort()
+        status.members = memberList
+        status.managedInstances = managedList
+        q.reply.answer(Reply(groupStatus: status))
+  of rqForceStopHostGroup:
+    # [IMPL-DECISION G1248; D2-C2] Operator-requested force stop of a host group:
+    # mark every live/starting member `inStopped` (`keepIntent = false`), clear
+    # peer-fault flags, ensure Loader release is active, and terminate the shared
+    # GroupHost with `operatorGroupStop = true` so every member ends cleanly in
+    # `msUnloaded` (never `msError`). Caller awaits confirmed OS reap off-thread.
+    if q.hostGroupName.len == 0 or q.hostGroupName.len > MaxHostGroupNameBytes:
+      q.reply.answerError(ecInvalidParams, "invalid host group name")
+    elif st.shuttingDown:
+      q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    else:
+      let liveG = st.liveGroupFor(q.hostGroupName)
+      var affected: seq[Inst]
+      for x in st.instances.values:
+        let inLiveG =
+          (
+            liveG != nil and x.realization != nil and
+            x.realization.groupHost == cast[pointer](liveG)
+          ) or (x.activeHostGroup.isSome and x.activeHostGroup.get == q.hostGroupName) or
+          (
+            x.realization != nil and x.realization.hostGroup.isSome and
+            x.realization.hostGroup.get == q.hostGroupName
+          )
+        if inLiveG:
+          affected.add(x)
+      for x in affected:
+        x.forcedForPeer = false
+        x.enforced = Opt.none(Failure)
+        st.stopInstance(x, nil, keepIntent = false)
+        if x.state == msStopping and x.realization != nil and x.teardown == 0:
+          st.releaseRealization(x, force = true)
+      if liveG != nil:
+        retainGroup(liveG)
+        terminateGroup(
+          liveG,
+          "operator force-stopped host group " & q.hostGroupName,
+          offender = nil,
+          byRuntime = true,
+          operatorGroupStop = true,
+        )
+        q.reply.answer(Reply(groupStopped: true, groupHostPtr: cast[pointer](liveG)))
+      else:
+        q.reply.answer(Reply(groupStopped: false))
+  of rqSetHostGroupHook:
+    # [IMPL-DECISION G1248] Sets or clears the in-process host-group lifecycle hook.
+    st.hostGroupEventHook = q.hostGroupEventHook
+    st.hostGroupEventData = q.hostGroupEventData
+    q.reply.answer(Reply())
   of rqInstanceHandoff:
     let x = st.instances.getOrDefault(q.instance)
     if x.isNil:
@@ -14699,6 +14870,10 @@ proc hostFailed(st: State, x: Inst, f: Failure) =
       run.reply.answerError(
         ecModule, "the configuration application failed: the Module Host ended"
       )
+  let failedGrp = x.activeHostGroup
+  var failedGen = 0'u64
+  if x.realization != nil and x.realization.groupHost != nil:
+    failedGen = groupGeneration(cast[GroupHost](x.realization.groupHost))
   if x.realization != nil:
     x.realization.failed = true
   x.state = msError
@@ -14706,6 +14881,10 @@ proc hostFailed(st: State, x: Inst, f: Failure) =
   x.enforced = Opt.none(Failure)
   x.exec = Opt.none(ExecAuth)
   inc x.execSerial
+  if failedGrp.isSome and st.hostGroupEventHook != nil:
+    st.hostGroupEventHook(
+      st.hostGroupEventData, hgeMemberFailed, failedGrp.get, failedGen, true
+    )
   x.provider = false
   st.commit(x)
   st.releaseRealization(x)
@@ -14790,6 +14969,16 @@ proc hostEnded(st: State, h: Host, e: HostEndNote) =
       (if x.isNil: "a Module Host" else: "the Module Host of " & x.id) &
         " ended after its last message with " & e.how
     )
+  if e.groupGen > 0 and not e.memberAlone and e.groupGen notin st.notifiedGroupEnds:
+    # [IMPL-DECISION G1248] Deliver `hgeHostEnded` at most once per GroupHost
+    # generation on the Runtime thread (`unexpected == true` unless orderly or
+    # operator `runtimeForceStopHostGroup`).
+    st.notifiedGroupEnds.incl(e.groupGen)
+    if st.hostGroupEventHook != nil:
+      let groupUnexpected = not e.orderly and not e.operatorStopped
+      st.hostGroupEventHook(
+        st.hostGroupEventData, hgeHostEnded, e.groupName, e.groupGen, groupUnexpected
+      )
   if x.isNil:
     var prunedAny = false
     for y in st.instances.values:
@@ -16977,6 +17166,9 @@ proc hostEndSink(ctx: pointer, h: Host, e: HostEnd) {.nimcall, gcsafe, raises: [
         lost: e.carrierLost,
         how: (if e.exited: "exit status " else: "signal ") & $e.status,
         clean: e.exited and e.status == 0,
+        groupName: e.groupName,
+        groupGen: e.groupGen,
+        operatorStopped: e.operatorStopped,
       ),
     )
   )
@@ -17052,6 +17244,8 @@ proc runtimeLoop(s: ptr Shared) =
     snapshots: initSnapshots(cfg.limits.effective),
     sv: newServed(s.tport, endpointBase(cfg)),
     groupRegistry: newSharedGroupRegistry(cfg.hostGroups),
+    hostGroupEventHook: cfg.onHostGroupEvent,
+    hostGroupEventData: cfg.hostGroupEventData,
   )
   defer:
     if not st.groupRegistry.isNil:
@@ -17321,32 +17515,35 @@ proc openEngine*(cfg: EngineConfig): Result[Engine, EngineError] =
   # [IMPL-DECISION G254; I90] Rules built in code get the decode checks.
   checkRules(cfg.routing, unixStreamSupported()).isOkOr:
     return err(engineError(ecInvalidParams, "routing: " & error))
-  if cfg.hostGroups.len > 0:
+  var cfgNorm = cfg
+  if cfgNorm.hostGroups.len > 0:
     when not defined(posix):
       return err(
         engineError(ecInvalidParams, "host_groups is only supported on POSIX hosts")
       )
     else:
-      if cfg.moduleHost.isNone:
+      if cfgNorm.moduleHost.isNone:
         return err(engineError(ecInvalidParams, "host_groups requires module_host"))
       var progNames = initHashSet[string]()
-      for p in cfg.hostPrograms:
+      for p in cfgNorm.hostPrograms:
         progNames.incl(p.name)
       var forbidden = initHashSet[string]()
       forbidden.incl(LoaderModuleName)
       forbidden.incl(AuthorityModule)
+      forbidden.incl("logos_package_manager")
       let prof =
-        if cfg.permissions != nil:
-          cfg.permissions()
+        if cfgNorm.permissions != nil:
+          cfgNorm.permissions()
         else:
           NoProfile
       var validatedGroups: seq[HostGroupDef]
-      for g in cfg.hostGroups:
+      for g in cfgNorm.hostGroups:
         let vg = validateHostGroupDef(g, prof, true, progNames, forbidden).valueOr:
           return err(engineError(ecInvalidParams, "host_groups: " & error))
         validatedGroups.add(vg)
       checkCrossGroupUniqueness(validatedGroups).isOkOr:
         return err(engineError(ecInvalidParams, "host_groups: " & error))
+      cfgNorm.hostGroups = validatedGroups
   var tcfg = cfg.transport.get(defaultTransportConfig())
   tcfg.maxPayloadDepth = depth # [G241] one payload depth for every decoder
   tcfg.terminationDrain = 0
@@ -17406,7 +17603,7 @@ proc openEngine*(cfg: EngineConfig): Result[Engine, EngineError] =
     createThread(e.runtime, runtimeMain, e)
   except ResourceExhaustedError:
     doAssert false, "cannot start the Runtime thread"
-  let r = e.call(Request(kind: rqConfigure, config: cfg))
+  let r = e.call(Request(kind: rqConfigure, config: cfgNorm))
   if r.error.isSome:
     e.joinAll()
     e.freeEngine()
@@ -18053,6 +18250,55 @@ proc removeHostGroup*(e: Engine, name: string): Result[uint64, EngineError] =
     err(r.error.get)
   else:
     ok(r.groupRev)
+
+proc hostGroupStatus*(
+    e: Engine, name: string
+): Result[HostGroupLiveStatus, EngineError] =
+  ## [IMPL-DECISION G1248; D2-C4] Actor-serialized in-process host call: returns
+  ## authoritative live status and `managedInstances` for host group `name`.
+  let r = e.call(Request(kind: rqHostGroupStatus, hostGroupName: name))
+  if r.error.isSome:
+    err(r.error.get)
+  else:
+    ok(r.groupStatus)
+
+proc forceStopHostGroup*(e: Engine, name: string): Result[bool, EngineError] =
+  ## [IMPL-DECISION G1248; D2-C2] Actor-serialized in-process host call: marks
+  ## all live/starting members of `name` `inStopped` (`keepIntent = false`),
+  ## terminates the shared GroupHost with `operatorGroupStop = true` so members
+  ## finish cleanly in `msUnloaded` (never `msError`), and awaits confirmed OS
+  ## process reap before returning.
+  let r = e.call(Request(kind: rqForceStopHostGroup, hostGroupName: name))
+  if r.error.isSome:
+    return err(r.error.get)
+  if r.groupHostPtr != nil:
+    let g = cast[GroupHost](r.groupHostPtr)
+    awaitEndGroup(g)
+    dropGroup(g)
+    # Wait briefly for in-flight Loader releases to commit `teardownDone` -> `msUnloaded`.
+    for _ in 0 ..< 1000:
+      let stRes = e.hostGroupStatus(name)
+      if stRes.isErr:
+        break
+      let st = stRes.get
+      if not st.hostAlive and st.members.len == 0:
+        break
+      os.sleep(5)
+  ok(r.groupStopped)
+
+proc setHostGroupHook*(
+    e: Engine, hook: HostGroupEventHook, userData: pointer
+): Result[void, EngineError] =
+  ## [IMPL-DECISION G1248] Sets or clears the in-process host-group lifecycle hook.
+  let r = e.call(
+    Request(
+      kind: rqSetHostGroupHook, hostGroupEventHook: hook, hostGroupEventData: userData
+    )
+  )
+  if r.error.isSome:
+    err(r.error.get)
+  else:
+    ok()
 
 proc clearPackagePin*(e: Engine, module: string): Result[void, EngineError] =
   ## [5-8 D1(b); RUNTIME l.3490] Protected in-process host call: clears the

@@ -64,8 +64,10 @@ import logos_sdk_common/base/testhooks
 
 export
   host, outcome.ErrorCode, plumbing.EngineError, plumbing.TerminationHook,
-  plumbing.RetireHook, plumbing.InstanceHandoffInfo, CallRecordSink, Diagnostic,
-  PackagePin, RetainedPackageSelection, HostGroupDef, HostGroupMember
+  plumbing.RetireHook, plumbing.HostGroupEventKind, plumbing.HostGroupEventHook,
+  plumbing.HostGroupMemberStatus, plumbing.HostGroupLiveStatus,
+  plumbing.InstanceHandoffInfo, CallRecordSink, Diagnostic, PackagePin,
+  RetainedPackageSelection, HostGroupDef, HostGroupMember
 export
   remotesup.RemoteHooks, RemoteSign, RemoteNote, remoteLockDir, lockFileName,
   plumbing.RemotePersist, plumbing.ExposureField
@@ -157,6 +159,9 @@ type
     retireHook: RetireHook
       ## [5-8] the in-process host's notice when an instance is retired; nil: none
     retireData: pointer
+    hostGroupEventHook: HostGroupEventHook
+      ## [G1248] the in-process host's notice of host-group exits & member failures
+    hostGroupEventData: pointer
     remoteHooks: RemoteHooks
       ## [G410, G411] the in-process host's TLS certificate and signer
     remoteHooked: bool
@@ -773,6 +778,8 @@ proc launch(h: ptr HostRuntime): LogosResult =
     callRecordSinkData: h.recordSinkData,
     onRetire: h.retireHook,
     retireData: h.retireData,
+    onHostGroupEvent: h.hostGroupEventHook,
+    hostGroupEventData: h.hostGroupEventData,
   )
   var sup: RemoteSupervisor = nil
   var effectiveSnapshot: seq[byte]
@@ -1369,6 +1376,53 @@ proc runtimeRemoveHostGroup*(
   if e == nil:
     return err(engineError(ecNotReady, "the Runtime has not started"))
   e.removeHostGroup(name)
+
+proc runtimeHostGroupStatus*(
+    rt: ptr LogosRuntimeHandle, name: string
+): Result[HostGroupLiveStatus, EngineError] =
+  ## [IMPL-DECISION G1248; D2-C4] In-process hosts only (not exported in
+  ## `liblogos_runtime`): returns authoritative live status and exact
+  ## per-instance `managedInstances` for host group `name`.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.hostGroupStatus(name)
+
+proc runtimeForceStopHostGroup*(
+    rt: ptr LogosRuntimeHandle, name: string
+): Result[bool, EngineError] =
+  ## [IMPL-DECISION G1248; D2-C2] In-process hosts only (not exported in
+  ## `liblogos_runtime`): marks every live/starting member of `name`
+  ## `inStopped` (`keepIntent = false`), terminates the shared GroupHost with
+  ## `operatorGroupStop = true` so members finish cleanly in `msUnloaded`
+  ## (never `msError`), and awaits confirmed OS process reap before returning.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.forceStopHostGroup(name)
+
+proc runtimeSetHostGroupHook*(
+    rt: ptr LogosRuntimeHandle, hook: HostGroupEventHook, userData: pointer
+): Result[void, EngineError] =
+  ## [IMPL-DECISION G1248] In-process hosts only (not exported in
+  ## `liblogos_runtime`): sets or clears the non-blocking host-group lifecycle
+  ## event hook (`hgeHostEnded`, `hgeMemberFailed`). Safe to call before or
+  ## after `runtimeStart`.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let h = hostOf(rt)
+  var e: Engine = nil
+  withLock h.lock:
+    h.hostGroupEventHook = hook
+    h.hostGroupEventData = userData
+    e = h.engine
+  if e != nil:
+    return e.setHostGroupHook(hook, userData)
+  ok()
 
 proc runtimeReplaceProtectedInput*(
     rt: ptr LogosRuntimeHandle, instance: string, data: openArray[byte]

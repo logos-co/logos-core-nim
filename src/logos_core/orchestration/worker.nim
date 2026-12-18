@@ -91,6 +91,14 @@ type
   DiagnosticsSink* = proc(line: string) {.nimcall, gcsafe, raises: [].}
     ## [I94] P6: receives the module's diagnostic lines, on its worker thread
 
+  ExternalRecoveryPredicate* =
+    proc(runtimeId, module, instance: string): bool {.nimcall, gcsafe, raises: [].}
+    ## [IMPL-DECISION G1248; D2-C4] P8: returns true when an external recovery
+    ## coordinator (e.g. host-group recovery in logosd) owns `stepRecover` for
+    ## `(runtimeId, module, instance)` across all three `stepRecover` branches
+    ## (`4f` firstPass, `4g` not live, `4h` live) while leaving `stepStart`
+    ## (`intentUninitialized`) to `lcn_orchestrator`.
+
   HintKind = enum
     hintModuleState
     hintExecutionState
@@ -391,13 +399,19 @@ proc freeShared*(sh: ptr Shared) =
 
 # The registry (P7) ----------------------------------------------------------------------
 
-type Registered = object
-  id: SharedBytes ## the Runtime's `runtime_instance_id`
-  sh: ptr Shared
+type
+  Registered = object
+    id: SharedBytes ## the Runtime's `runtime_instance_id`
+    sh: ptr Shared
+
+  ExtRecoveryEntry = object
+    id: SharedBytes
+    pred: ExternalRecoveryPredicate
 
 var
   regLock: Lock ## the registry and every block's `users`; before a block's `lock`
   registry: array[MaxRegistered, Registered]
+  extRecovery: array[MaxRegistered, ExtRecoveryEntry]
   onWorker {.threadvar.}: bool
 
 initLock(regLock)
@@ -409,6 +423,39 @@ proc sameText(b: SharedBytes, s: string): bool =
     if char(b.data[i]) != s[i]:
       return false
   true
+
+proc setExternalRecoveryPredicate*(runtimeId: string, pred: ExternalRecoveryPredicate) =
+  ## [IMPL-DECISION G1248; D2-C4] P8: registers or clears (when `pred == nil`)
+  ## an external recovery predicate for `runtimeId`. Safe to call before or
+  ## after the orchestrator becomes operational.
+  withLock regLock:
+    for i in 0 ..< MaxRegistered:
+      if extRecovery[i].pred != nil and sameText(extRecovery[i].id, runtimeId):
+        if pred.isNil:
+          free(extRecovery[i].id)
+          extRecovery[i] = ExtRecoveryEntry()
+        else:
+          extRecovery[i].pred = pred
+        return
+    if pred.isNil:
+      return
+    for i in 0 ..< MaxRegistered:
+      if extRecovery[i].pred == nil:
+        extRecovery[i] = ExtRecoveryEntry(
+          id: sharedCopy(runtimeId.toOpenArrayByte(0, runtimeId.high)), pred: pred
+        )
+        return
+
+proc isExternallyRecovered(runtimeId, module, instance: string): bool =
+  var pred: ExternalRecoveryPredicate = nil
+  withLock regLock:
+    for i in 0 ..< MaxRegistered:
+      if extRecovery[i].pred != nil and sameText(extRecovery[i].id, runtimeId):
+        pred = extRecovery[i].pred
+        break
+  if pred != nil:
+    return pred(runtimeId, module, instance)
+  false
 
 proc register(sh: ptr Shared, runtimeId: string): bool =
   ## [IMPL-DECISION G565] Once operational: P7 finds the block by its Runtime.
@@ -711,6 +758,14 @@ proc decideOne(w: var Worker, view: View) =
     monoMs(),
     firstPass,
   )
+  if d.step == stepRecover and isExternallyRecovered(w.runtimeId, v.module, v.instance):
+    # [IMPL-DECISION G1248; D2-C4] External recovery coordinator owns `stepRecover`
+    # across all three branches (4f firstPass, 4g not live, 4h live); leave
+    # `stepStart` (`intentUninitialized`) untouched and do not charge or persist
+    # `lcn_orchestrator`'s own retry budget.
+    w.firstPassOpen.excl(v.instance)
+    w.memos[v.instance] = memo
+    return
   if entry.isSome:
     w.acc.entries[v.instance] = entry.get
   else:

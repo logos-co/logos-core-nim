@@ -1545,6 +1545,10 @@ proc memberFree*(m: Member) =
 
 when defined(posix):
   type
+    GroupReapNode = object
+      thr: ptr Thread[ptr GroupMemberArg]
+      next: ptr GroupReapNode
+
     GroupRunState = object
       ctlWriter: CarrierWriter
       groupHooks: GroupHooks
@@ -1553,20 +1557,39 @@ when defined(posix):
       activeCount: int
       shuttingDown: bool
       anyWipeAudit: bool
+      reapHead: ptr GroupReapNode
 
     GroupMemberArg = object
       gs: ptr GroupRunState
       member: Member
       memberSeq: uint64
       hostData: pointer
+      thr: ptr Thread[ptr GroupMemberArg]
+
+  proc reapExitedMembers(gs: ptr GroupRunState) =
+    ## [C3-R4] Incrementally joins and frees exited member threads so long-lived
+    ## shared group hosts do not accumulate unjoined OS thread stacks.
+    var head: ptr GroupReapNode = nil
+    withLock gs.lock:
+      head = gs.reapHead
+      gs.reapHead = nil
+    var cur = head
+    while cur != nil:
+      let next = cur.next
+      if cur.thr != nil:
+        joinThread(cur.thr[])
+        freeShared(cur.thr)
+      freeShared(cur)
+      cur = next
 
   proc groupMemberMain(arg: ptr GroupMemberArg) {.thread.} =
-    ## [AMEND LOADER §6.1; C3-C6] Dedicated thread for one member inside a
+    ## [AMEND LOADER §6.1; C3-C6, C3-R4] Dedicated thread for one member inside a
     ## `--group` Module Host process.
     let gs = arg.gs
     let m = arg.member
     let seqNo = arg.memberSeq
     let hData = arg.hostData
+    let thr = arg.thr
     freeShared(arg)
     let rc = memberRun(m)
     memberFree(m)
@@ -1579,9 +1602,13 @@ when defined(posix):
         )
       )
     )
+    let node = createShared(GroupReapNode)
+    node.thr = thr
     withLock gs.lock:
       if rc == ExitWipeAudit:
         gs.anyWipeAudit = true
+      node.next = gs.reapHead
+      gs.reapHead = node
       dec gs.activeCount
       if gs.activeCount == 0:
         signal(gs.doneCond)
@@ -1624,7 +1651,6 @@ when defined(posix):
     gs.groupHooks = groupHooks
     initLock(gs.lock)
     initCond(gs.doneCond)
-    var threads: seq[ptr Thread[ptr GroupMemberArg]]
     var reader = newCarrierReader()
     var pending: seq[seq[byte]]
     var receivedFds: seq[cint]
@@ -1656,7 +1682,9 @@ when defined(posix):
     # 2. Dispatch group_add_member until group_shutdown.
     var orderly = false
     while true:
+      reapExitedMembers(gs)
       let fOpt = groupNextFrame(fds.carrier, reader, pending, receivedFds, ctrunc)
+      reapExitedMembers(gs)
       if fOpt.isNone:
         break
       let msg = decodeMessage(fOpt.get).valueOr:
@@ -1722,12 +1750,13 @@ when defined(posix):
           group: false,
         )
         let m = memberNew(mFds, mHooks)
+        let thr = createShared(Thread[ptr GroupMemberArg])
         let arg = createShared(GroupMemberArg)
         arg.gs = gs
         arg.member = m
         arg.memberSeq = add.member_seq
         arg.hostData = mHooks.hostData
-        let thr = createShared(Thread[ptr GroupMemberArg])
+        arg.thr = thr
         withLock gs.lock:
           inc gs.activeCount
         try:
@@ -1741,7 +1770,6 @@ when defined(posix):
           if memberListener >= 0:
             discard posix.close(memberListener)
           carrierLost("could not start host-group member thread")
-        threads.add(thr)
         discard gs.ctlWriter.send(
           toMessage(LcnCarrierGroupMemberAck(member_seq: add.member_seq))
         )
@@ -1757,9 +1785,7 @@ when defined(posix):
       gs.shuttingDown = true
       while gs.activeCount > 0:
         wait(gs.doneCond, gs.lock)
-    for thr in threads:
-      joinThread(thr[])
-      freeShared(thr)
+    reapExitedMembers(gs)
     for x in receivedFds:
       discard posix.close(x)
     let auditHit = gs.anyWipeAudit
