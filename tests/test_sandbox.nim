@@ -2022,3 +2022,362 @@ when defined(posix) or defined(windows):
           let m = r.next()
           check m.kindOf == $LcnCarrierMessageKind.lcn_Carrier_hello_refused
           check r.waitExit() and r.exitedWith == ExitProtocolRefused
+
+    suite "sandbox.c2: resource_dir & logos-core-nim.display (C2, G1133-G1136)":
+      let
+        c2work = work / "c2"
+        resDir = c2work / "res"
+        outside = c2work / "out"
+        stDir = c2work / "state"
+        wrDir = c2work / "wr"
+        exDir = c2work / "extra"
+        art = c2work / "art" / "mod.so"
+        libName = when defined(macosx): "libsbxprobe.dylib" else: "libsbxprobe.so"
+
+      proc c2Setup() =
+        removeDir(c2work)
+        for d in [resDir, outside, stDir, wrDir, exDir, art.parentDir]:
+          createDir(d)
+        writeFile(resDir / "asset.txt", "qml-asset")
+        writeFile(outside / "out.txt", "secret")
+        writeFile(art, "")
+        let lib = buildChild(
+          "tests/support/sbxprobelib.nim",
+          libName,
+          "sbxprobe",
+          extra = @["--app:lib", "--noMain"],
+        )
+        copyFile(lib, resDir / libName)
+        copyFile(hostProgram, resDir / "prog")
+        doAssert chmod(cstring(resDir / "prog"), Mode(0o755)) == 0
+
+      proc listenAtC2(path: string): cint =
+        removeFile(path)
+        var a: Sockaddr_un
+        a.sun_family = TSa_Family(posix.AF_UNIX)
+        doAssert path.len < a.sun_path.len
+        for i, c in path:
+          a.sun_path[i] = c
+        let h = posix.socket(posix.AF_UNIX, posix.SOCK_STREAM, 0)
+        doAssert cint(h) >= 0
+        doAssert bindSocket(h, cast[ptr SockAddr](addr a), SockLen(sizeof(a))) == 0
+        doAssert posix.listen(h, 4) == 0
+        result = cint(h)
+
+      proc c2Args(extra: varargs[string]): Opt[seq[string]] =
+        Opt.some(@["--parent=" & $getCurrentProcessId(), "--sandbox"] & @extra)
+
+      proc c2AckOf(r: var HostRun): Opt[LcnCarrierSandboxAck] =
+        let m = r.next()
+        check m.isSome and m.get.kind == LcnCarrierMessageKind.lcn_Carrier_sandbox_ack
+        if m.isSome and m.get.kind == LcnCarrierMessageKind.lcn_Carrier_sandbox_ack:
+          result = Opt.some(m.get.arm_lcn_Carrier_sandbox_ack)
+
+      proc readReportC2(listener: cint): seq[string] =
+        var p = TPollfd(fd: listener, events: POLLIN)
+        doAssert posix.poll(addr p, 1, 5000) == 1
+        let conn = cint(posix.accept(SocketHandle(listener), nil, nil))
+        doAssert conn >= 0
+        defer:
+          discard posix.close(conn)
+        var text = ""
+        var buf: array[512, char]
+        while true:
+          let n = posix.read(conn, addr buf[0], buf.len)
+          if n <= 0:
+            break
+          let at = text.len
+          text.setLen(at + n)
+          copyMem(addr text[at], addr buf[0], n)
+          if text.endsWith("end\n"):
+            break
+        for line in text.splitLines:
+          if line.len > 0:
+            result.add(line)
+
+      test "[IMPL-DECISION G1133] compileSandboxPolicy validates resource_dir canonicality, S_ISDIR, overlap with state_root/store/work/endpoint/state/fs-write, and binds sandboxSnapshotDigest":
+        c2Setup()
+        let baseDirs =
+          @[c2work / "work", c2work / "ep", c2work / "store", c2work / "stroot"]
+        for d in baseDirs:
+          createDir(d)
+        let okCaps = SandboxCapabilities(
+          supported: true,
+          backend: "linux-landlock-seccomp",
+          landlockAbi: 3,
+          supportsDisplay: true,
+        )
+        let canonRes = realpathCanonical(resDir).tryGet
+        let pol = compileSandboxPolicy(
+          @[], baseDirs, caps = okCaps, stateDir = "", resourceDir = canonRes
+        )
+        check pol.isOk and pol.get.resourceDir == canonRes
+        # Digest binds resource_dir (C2-C3)
+        check sandboxSnapshotDigest(@[], canonRes) != sandboxSnapshotDigest(@[], "")
+        # Reject "/" and relative
+        check compileSandboxPolicy(@[], baseDirs, caps = okCaps, resourceDir = "/").isErr
+        check compileSandboxPolicy(
+          @[], baseDirs, caps = okCaps, resourceDir = "rel/res"
+        ).isErr
+        # Reject symlink
+        let sym = c2work / "res_link"
+        createSymlink(canonRes, sym)
+        check compileSandboxPolicy(@[], baseDirs, caps = okCaps, resourceDir = sym).isErr
+        # Reject regular file (not S_ISDIR)
+        check compileSandboxPolicy(
+          @[], baseDirs, caps = okCaps, resourceDir = canonRes / "asset.txt"
+        ).isErr
+        # Reject overlap with state_root even when stateless (stateDir == "") (C2-C3)
+        let subState = realpathCanonical(c2work / "stroot").tryGet / "other_mod"
+        createDir(subState)
+        check compileSandboxPolicy(
+          @[], baseDirs, caps = okCaps, stateDir = "", resourceDir = subState
+        ).isErr
+        # Reject overlap with work_dir / store_dir / fs_write
+        let subWork = realpathCanonical(c2work / "work").tryGet / "sub"
+        createDir(subWork)
+        check compileSandboxPolicy(@[], baseDirs, caps = okCaps, resourceDir = subWork).isErr
+        let canonWr = realpathCanonical(wrDir).tryGet
+        check compileSandboxPolicy(
+          @[fsWriteSetting([canonWr])], baseDirs, caps = okCaps, resourceDir = canonWr
+        ).isErr
+
+      test "[IMPL-DECISION G1133] resource_dir grants read-only no-exec access (even with process_spawn) on Linux & macOS and refuses invalid/overlapping paths at host lockdown":
+        if not hostFormC():
+          skip()
+        else:
+          requireLive()
+          c2Setup()
+          let canonRes = realpathCanonical(resDir).tryGet
+          let canonOut = realpathCanonical(outside).tryGet
+          let canonArt = realpathCanonical(art).tryGet
+          let canonState = realpathCanonical(stDir).tryGet
+          let canonWr = realpathCanonical(wrDir).tryGet
+          let canonEx = realpathCanonical(exDir).tryGet
+          let keepSock = shortBase / "c2res.sock"
+          let listener = listenAtC2(keepSock)
+          defer:
+            discard posix.close(listener)
+          var r = startHost(
+            hostProgram,
+            args = c2Args(
+              "--sandbox-keep=" & keepSock,
+              "--sandbox-probe=" & (canonRes / "asset.txt"),
+              "--sandbox-probe=" & (canonOut / "out.txt"),
+              "--sandbox-write-probe=" & (canonRes / "new.txt"),
+              "--sandbox-exec=" & (canonRes / "prog"),
+              "--sandbox-dlopen=" & (canonRes / libName),
+            ),
+          )
+          defer:
+            r.stop()
+          check r.send(
+            toMessage(
+              LcnCarrierSandbox(
+                id: 10,
+                artifact_path: canonArt,
+                resource_dir: Opt.some(canonRes),
+                net_outbound_scope: 0'u8,
+                net_listen_scope: 0'u8,
+                process_spawn: true,
+              )
+            )
+          )
+          let ack = r.c2AckOf()
+          check ack.isSome and ack.get.error.isNone
+          let rep = readReportC2(listener)
+          checkpoint("report: " & $rep)
+          check ("read " & (canonRes / "asset.txt") & " 1") in rep
+          check ("read " & (canonOut / "out.txt") & " 0") in rep
+          check ("write " & (canonRes / "new.txt") & " 0") in rep
+          check "exec 0" in rep
+            # PM l.1189: NEVER execute in resource_dir on Linux OR macOS!
+          when defined(macosx):
+            # [C2-C3] macOS Seatbelt trailing (deny file-map-executable (subpath resource_dir))
+            check "dlopen 0 -1" in rep
+
+          # Negative lockdown rejections at host (C2-C3)
+          let sym = c2work / "res_sym"
+          createSymlink(canonRes, sym)
+          let hostDir = realpathCanonical(hostProgram.parentDir).tryGet
+          for (sbMsg, extraArg, wantSub) in [
+            (
+              LcnCarrierSandbox(
+                id: 11,
+                artifact_path: canonArt,
+                resource_dir: Opt.some("/"),
+                net_outbound_scope: 0'u8,
+                net_listen_scope: 0'u8,
+              ),
+              "",
+              "resource folder",
+            ),
+            (
+              LcnCarrierSandbox(
+                id: 12,
+                artifact_path: canonArt,
+                resource_dir: Opt.some(sym),
+                net_outbound_scope: 0'u8,
+                net_listen_scope: 0'u8,
+              ),
+              "",
+              "resource folder",
+            ),
+            (
+              LcnCarrierSandbox(
+                id: 13,
+                artifact_path: canonArt,
+                resource_dir: Opt.some(canonRes / "asset.txt"),
+                net_outbound_scope: 0'u8,
+                net_listen_scope: 0'u8,
+              ),
+              "",
+              "not a directory",
+            ),
+            (
+              LcnCarrierSandbox(
+                id: 14,
+                artifact_path: canonArt,
+                state_dir: Opt.some(canonState),
+                resource_dir: Opt.some(canonState),
+                net_outbound_scope: 0'u8,
+                net_listen_scope: 0'u8,
+              ),
+              "",
+              "state directory",
+            ),
+            (
+              LcnCarrierSandbox(
+                id: 15,
+                artifact_path: canonArt,
+                resource_dir: Opt.some(canonArt.parentDir),
+                net_outbound_scope: 0'u8,
+                net_listen_scope: 0'u8,
+              ),
+              "",
+              "staged artifact directory",
+            ),
+            (
+              LcnCarrierSandbox(
+                id: 16,
+                artifact_path: canonArt,
+                resource_dir: Opt.some(hostDir),
+                net_outbound_scope: 0'u8,
+                net_listen_scope: 0'u8,
+              ),
+              "",
+              "host executable directory",
+            ),
+            (
+              LcnCarrierSandbox(
+                id: 17,
+                artifact_path: canonArt,
+                fs_write: Opt.some(@[canonWr]),
+                resource_dir: Opt.some(canonWr),
+                net_outbound_scope: 0'u8,
+                net_listen_scope: 0'u8,
+              ),
+              "",
+              "writable grant",
+            ),
+            (
+              LcnCarrierSandbox(
+                id: 18,
+                artifact_path: canonArt,
+                resource_dir: Opt.some(canonEx),
+                net_outbound_scope: 0'u8,
+                net_listen_scope: 0'u8,
+              ),
+              "--sandbox-read=" & canonEx,
+              "host read-only path",
+            ),
+          ]:
+            var extraArgs: seq[string]
+            if extraArg.len > 0:
+              extraArgs.add(extraArg)
+            var h = startHost(hostProgram, args = c2Args(extraArgs))
+            defer:
+              h.stop()
+            check h.send(toMessage(sbMsg))
+            let a = h.c2AckOf()
+            check a.isSome and a.get.error.isSome and wantSub in a.get.error.get
+            if a.isSome and a.get.error.isSome:
+              checkpoint("rejected: " & a.get.error.get)
+              check c2work notin a.get.error.get
+            check h.waitExit() and h.exitedWith == ExitCarrierLost
+
+      when defined(linux) and not defined(android):
+        test "[IMPL-DECISION G1135] [IMPL-DECISION G1136] Linux display sandbox grants font/timezone paths and blocks descriptor metadata writes (fchmod/futimens/fsetxattr/FS_IOC_SETFLAGS/FS_IOC32_SETFLAGS) while allowing wl_shm memfd":
+          if not hostFormC():
+            skip()
+          else:
+            requireLive()
+            c2Setup()
+            let canonRes = realpathCanonical(resDir).tryGet
+            let canonArt = realpathCanonical(art).tryGet
+            # Pick a system font or timezone file present on this Linux host
+            var sysProbe = ""
+            for cand in [
+              "/etc/fonts/fonts.conf", "/usr/share/zoneinfo/UTC", "/etc/localtime"
+            ]:
+              if fileExists(cand):
+                sysProbe = cand
+                break
+            let keepSock = shortBase / "c2disp.sock"
+            let listener = listenAtC2(keepSock)
+            defer:
+              discard posix.close(listener)
+            var a1 = @[
+              "--sandbox-keep=" & keepSock,
+              "--sandbox-meta-probe=" & (canonRes / "asset.txt"),
+            ]
+            if sysProbe.len > 0:
+              a1.add("--sandbox-probe=" & sysProbe)
+            var r1 = startHost(hostProgram, args = c2Args(a1))
+            defer:
+              r1.stop()
+            check r1.send(
+              toMessage(
+                LcnCarrierSandbox(
+                  id: 20,
+                  artifact_path: canonArt,
+                  resource_dir: Opt.some(canonRes),
+                  display: Opt.some(true),
+                  net_outbound_scope: 0'u8,
+                  net_listen_scope: 0'u8,
+                )
+              )
+            )
+            let ack1 = r1.c2AckOf()
+            check ack1.isSome and ack1.get.error.isNone
+            let rep1 = readReportC2(listener)
+            checkpoint("with display: " & $rep1)
+            if sysProbe.len > 0:
+              check ("read " & sysProbe & " 1") in rep1
+            # EPERM == 1 on Linux; wl_shm memfd_create+ftruncate+mmap == 1
+            check "meta fchmod=1 futimens=1 fsetxattr=1 ioc=1 ioc32=1 shm=1" in rep1
+
+            # Without display: system font/tz path is denied
+            if sysProbe.len > 0:
+              var r2 = startHost(
+                hostProgram,
+                args =
+                  c2Args("--sandbox-keep=" & keepSock, "--sandbox-probe=" & sysProbe),
+              )
+              defer:
+                r2.stop()
+              check r2.send(
+                toMessage(
+                  LcnCarrierSandbox(
+                    id: 21,
+                    artifact_path: canonArt,
+                    net_outbound_scope: 0'u8,
+                    net_listen_scope: 0'u8,
+                  )
+                )
+              )
+              let ack2 = r2.c2AckOf()
+              check ack2.isSome and ack2.get.error.isNone
+              let rep2 = readReportC2(listener)
+              checkpoint("without display: " & $rep2)
+              check ("read " & sysProbe & " 0") in rep2

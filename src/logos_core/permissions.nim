@@ -49,6 +49,7 @@ type
     fcDevice
     fcResources
     fcPlacement
+    fcUiIntegration ## [SPEC CA l.398; G1134] display & UI integration access
 
   EnforcementPoint* = enum
     ## [SPEC CA l.404, l.411-414] The component that enforces a definition.
@@ -116,7 +117,9 @@ type
 
 const
   ProfileV1* = "logos-core-nim.permission-profile.v1" ## [G279] frozen
-  ProfileV2* = "logos-core-nim.permission-profile.v2" ## desktop sandboxing
+  ProfileV2* = "logos-core-nim.permission-profile.v2" ## desktop sandboxing (frozen)
+  ProfileV3* = "logos-core-nim.permission-profile.v3" ## [G1134] adds display
+  Display* = "logos-core-nim.display" ## [G1134]
   HostAmbient* = "logos-core-nim.host-ambient" ## [D25, G110]
   FsRead* = "logos-core-nim.fs-read"
   FsWrite* = "logos-core-nim.fs-write"
@@ -128,6 +131,9 @@ const
   HostAmbientConstraints* = @[0xa0'u8] ## the empty map, its only value
   HostAmbientDocument* = staticRead("permissions/host_ambient.cddl")
   HostAmbientRoot* = "lcn_permissions.host_ambient"
+
+  DisplayDocument* = staticRead("permissions/display.cddl")
+  DisplayRoot* = "lcn_permissions.display"
 
   FsReadDocument* = staticRead("permissions/fs_read.cddl")
   FsReadRoot* = "lcn_permissions.fs_read"
@@ -588,12 +594,74 @@ proc resourcesContain(
         return false
   true
 
-# The shipped profiles (G279; Track B v2) --------------------------------------------
+proc checkDisplay(v: CborValue): bool {.nimcall, gcsafe, raises: [].} =
+  ## [G1134; C2-C4] Optional `features` is a non-empty strict deterministic-CBOR
+  ## set of known UI integration feature names. Unknown map keys are rejected.
+  if v.kind != ckMap:
+    return false
+  for (k, _) in v.entries:
+    if k.kind != ckText or k.text != "features":
+      return false
+  let feats = v.lookup("features")
+  if feats.isSome:
+    if feats.get.kind != ckArray or not isStrictDetCborSet(feats.get.items):
+      return false
+    for item in feats.get.items:
+      if item.kind != ckText or
+          item.text notin ["clipboard", "input-method", "notifications"]:
+        return false
+  true
+
+proc displayContain(
+    narrow, broad: openArray[byte]
+): bool {.nimcall, gcsafe, raises: [].} =
+  ## [G1134; C2-C4] Additive polarity: absent `features` = `{}` (narrowest).
+  ## `narrow` is contained in `broad` iff `narrow.features ⊆ broad.features`.
+  let nv = decodeCbor(narrow).valueOr:
+    return false
+  let bv = decodeCbor(broad).valueOr:
+    return false
+  let nf = nv.lookup("features")
+  if nf.isNone:
+    return true
+  let bf = bv.lookup("features")
+  if bf.isNone:
+    return false
+  for nItem in nf.get.items:
+    if nItem.kind != ckText:
+      return false
+    var found = false
+    for bItem in bf.get.items:
+      if bItem.kind == ckText and bItem.text == nItem.text:
+        found = true
+        break
+    if not found:
+      return false
+  true
+
+# The shipped profiles (G279; Track B v2; C2 v3) -------------------------------------
 
 proc sameValue(narrow, broad: openArray[byte]): bool {.nimcall, gcsafe, raises: [].} =
   ## [CAP-0021] Equality of the decoded value: deterministic encodings are
   ## equal exactly when the values are.
   @narrow == @broad
+
+proc displayDef*(): PermissionDefinition =
+  ## [SPEC CA l.398, l.401-405; G1134] `logos-core-nim.display`: OS-enforced
+  ## display access (Linux Landlock+seccomp; fails closed elsewhere and for any
+  ## non-empty `features`).
+  PermissionDefinition(
+    name: Display,
+    schema: DisplayDocument,
+    root: DisplayRoot,
+    contains: displayContain,
+    extraCheck: checkDisplay,
+    enforcement: epOperatingSystem,
+    unenforceable: ueFailOperation,
+    revoked: rvStopExecution,
+    facilities: {fcUiIntegration},
+    containment: true,
+  )
 
 proc hostAmbient*(): PermissionDefinition =
   ## [SPEC CA l.393-405; D25, G110, G283] `logos-core-nim.host-ambient`: every
@@ -723,12 +791,33 @@ proc profileV2*(): PermissionProfile {.nimcall, gcsafe, raises: [].} =
       @[PermissionSetting(permission: HostAmbient, constraints: HostAmbientConstraints)],
   )
 
+proc profileV3*(): PermissionProfile {.nimcall, gcsafe, raises: [].} =
+  ## [G1134] `logos-core-nim.permission-profile.v3`: adds `logos-core-nim.display`
+  ## beside `v2`'s seven definitions. Definitions are strictly ascending by UTF-8 name.
+  PermissionProfile(
+    name: ProfileV3,
+    definitions: @[
+      displayDef(),
+      fsReadDef(),
+      fsWriteDef(),
+      hostAmbient(),
+      netListenDef(),
+      netOutboundDef(),
+      processSpawnDef(),
+      resourcesDef(),
+    ],
+    minimum:
+      @[PermissionSetting(permission: HostAmbient, constraints: HostAmbientConstraints)],
+  )
+
 func builtinProfile*(name: string): Opt[ProfileSource] =
   ## The built-in profile a host configuration may name.
   if name == ProfileV1:
     Opt.some(ProfileSource(profileV1))
   elif name == ProfileV2:
     Opt.some(ProfileSource(profileV2))
+  elif name == ProfileV3:
+    Opt.some(ProfileSource(profileV3))
   else:
     Opt.none(ProfileSource)
 

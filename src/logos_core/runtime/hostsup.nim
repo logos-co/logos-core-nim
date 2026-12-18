@@ -899,6 +899,10 @@ when defined(posix) or defined(windows):
       msg.fs_read = Opt.some(pol.fsRead)
     if pol.fsWrite.len > 0:
       msg.fs_write = Opt.some(pol.fsWrite)
+    if pol.resourceDir.len > 0:
+      msg.resource_dir = Opt.some(pol.resourceDir)
+    if pol.display:
+      msg.display = Opt.some(true)
     if pol.netOutbound.tcpPorts.len > 0:
       msg.net_outbound_tcp_ports = Opt.some(pol.netOutbound.tcpPorts)
     if pol.netListen.tcpPorts.len > 0:
@@ -1138,6 +1142,47 @@ when defined(posix) or defined(windows):
       when defined(lcnTestHooks):
         trace(f)
       h.writer.sendFrameWithFd(f, passFd, alive, h)
+
+    proc openHostChannel*(
+        initiator, target: Host,
+        channel, initModule, initInstance, targetModule, targetInstance: string,
+    ): Result[void, string] =
+      ## [G1129, G1130; C2-C2] Creates one AF_UNIX SOCK_STREAM O_CLOEXEC pair
+      ## and delivers one end to each running Module Host over its carrier via
+      ## SCM_RIGHTS (under CarrierWriter.lock). Both parent descriptors are
+      ## closed unconditionally, including on partial send failure.
+      if initiator == nil or target == nil or initiator == target:
+        return err("invalid host channel endpoints")
+      var sv: array[2, cint] = [-1'i32, -1'i32]
+      if socketPair(addr sv) != 0:
+        return err("host channel socketpair failed")
+      let toTarget = toMessage(
+        LcnCarrierChannelOpen(
+          channel: channel, peer_module: initModule, peer_instance: initInstance
+        )
+      )
+      let r1 = target.sendMsgWithFd(toTarget, sv[0])
+      discard fdClose(sv[0])
+      if r1.isErr:
+        discard fdClose(sv[1])
+        return err("deliver channel to target failed: " & r1.error)
+      let toInitiator = toMessage(
+        LcnCarrierChannelOpen(
+          channel: channel, peer_module: targetModule, peer_instance: targetInstance
+        )
+      )
+      let r2 = initiator.sendMsgWithFd(toInitiator, sv[1])
+      discard fdClose(sv[1])
+      if r2.isErr:
+        return err("deliver channel to initiator failed: " & r2.error)
+      ok()
+
+  else:
+    proc openHostChannel*(
+        initiator, target: Host,
+        channel, initModule, initInstance, targetModule, targetInstance: string,
+    ): Result[void, string] =
+      err("host channels are only supported on POSIX")
 
   # Test hooks ------------------------------------------------------------------------------
 
@@ -3591,6 +3636,12 @@ else:
     discard
 
   proc setSandbox*(h: Host, pol: SandboxPolicy): Result[void, string] =
+    err(Unsupported)
+
+  proc openHostChannel*(
+      initiator, target: Host,
+      channel, initModule, initInstance, targetModule, targetInstance: string,
+  ): Result[void, string] =
     err(Unsupported)
 
   func isSandboxed*(h: Host): bool =

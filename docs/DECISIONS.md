@@ -4601,6 +4601,116 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   refusal before its policy).
 - **Status:** built 2026-12-16 (I220, C1 part A).
 
+### G1129 — Generic host channels (`lcn.carrier_channel_open` & `on_channel`)
+- **Kind:** IMPL · **Specs:** none (host-program channel primitive; no Qt or UI-framework names in core).
+  **Plan:** C2 (`tier5-plans/c2-core-channels-plan.md`, reviewed `fable-checks/c2-core-channels-plan-review.md` C2-C2).
+- **Decision:** `lcn.carrier_channel_open = { channel, peer_module, peer_instance }` carried over a Module Host's
+  carrier with one `SCM_RIGHTS` file descriptor (`AF_UNIX` `SOCK_STREAM`, `O_CLOEXEC`, `O_NONBLOCK`, `SO_NOSIGPIPE` on
+  Darwin). On the host side, `lcn_member_hooks_t.on_channel(host_data, channel, peer_module, peer_instance, fd)` runs on
+  a dedicated per-member kit delivery thread fed from a bounded 64-slot queue (overflow closes and drops the fd rather
+  than stalling the carrier; `MSG_CTRUNC` drops cleanly without invoking `on_channel(-1)`). At `release`,
+  `closeChannels()` closes the queue, closes undelivered fds, and joins the delivery thread **before** `_MODULE_destroy`
+  runs in both default and `LCN_MEMBER_RETURN` modes. A `NULL` `on_channel` closes received fds immediately. Ownership
+  of `fd` transfers to the host program; strings are borrowed for the callback duration. POSIX hosted builds only.
+- **Tests:** `test_carrier`, `test_host_channels` (bytes + `SCM_RIGHTS` fd transfer across sandboxed & process hosts,
+  `NULL` hook close/EOF, shutdown barrier drain ordering before `_MODULE_destroy`).
+- **Status:** built 2026-12-18 (C2).
+
+### G1130 — `host_channels` configuration and symmetric `(Ready I, Ready T)` pairing
+- **Kind:** IMPL · **Specs:** RUNTIME §3.4 (readiness boundary). **Plan:** C2 §2.5, C2-C2.1, C2-C5.3.
+- **Decision:** `lcn.app_config` gains `? host_channels: [* lcn.app_host_channel]` with `{ name, module,
+  target_module, ? require_display: true }`. Names match `[a-z0-9._-]` (1..64 bytes), `(name, module)` is unique,
+  `module != target_module`, and neither may name `logos_module_loader`. Whenever an instance `I` of `module` reaches
+  `Ready` while `T` of `target_module` is `Ready` — or `T` reaches `Ready` while `I` is `Ready` — and both are hosted
+  POSIX processes (direct realizations never pair; multi-instance modules pair each Ready instance independently; a
+  failed `before_load` or failed startup never pairs), the Runtime creates one `socketpair`, sends one end to each host
+  with Runtime-authenticated `peer_module`/`peer_instance`, and closes both parent ends unconditionally (including on
+  partial send failure).
+- **Tests:** `test_host`, `test_host_channels` (symmetric startup order, failed `before_load`, multi-instance &
+  non-hosted exclusion, peer stop EOF).
+- **Status:** built 2026-12-18 (C2).
+
+### G1131 — `require_display` channel gating checks the admitted permission snapshot
+- **Kind:** IMPL · **Specs:** RUNTIME l.2512-2525 (`get_execution_permissions` is the realization's active snapshot).
+  **Plan:** C2 §2.5, C2-C5.
+- **Decision:** When a `host_channels` rule has `require_display: true`, `openHostChannelsForReady` opens the channel
+  only if the initiating instance's **installed** (admitted) permission snapshot (`x.installed`) contains
+  `logos-core-nim.display` — never merely its saved settings. Revoking `logos-core-nim.display` stops the running
+  instance (`rvStopExecution`, G1134), and restarting it without `display` withholds the channel.
+- **Tests:** `test_host_channels` (sandboxed instance without `display` receives no channel while sibling with `display`
+  does; live revocation via `update_permission_settings` stops the host and withholds the channel on restart).
+- **Status:** built 2026-12-18 (C2).
+
+### G1132 — Run-time host channel updates: `runtimeSetHostChannel` and `runtimeRemoveHostChannel`
+- **Kind:** IMPL · **Specs:** none (in-process embedding host API, parallel to `runtimeSetHostProgram`, G1126).
+  **Plan:** C2 §2.5, C2-C2.1.
+- **Decision:** `runtimeSetHostChannel(rt, rule)` and `runtimeRemoveHostChannel(rt, name, module)` in `runtime/host.nim`
+  (not exported from `liblogos_runtime`) serialize on the Runtime thread (`rqSetHostChannel`, `rqRemoveHostChannel`)
+  with the same validation as `host_channels` in config. Updates apply to subsequent `Ready` transitions only: they do
+  not retroactively push channels to pairs already `Ready` nor tear down already-delivered descriptors.
+- **Tests:** `test_host_channels` (no retroactive push while Ready; opens on next Ready; removed rule does not open).
+- **Status:** built 2026-12-18 (C2).
+
+### G1133 — Read-only non-executable `resource_folders`, `runtimeSetResourceFolder`, and `resource_dir`
+- **Kind:** IMPL · **Specs:** PM §9.3 l.1189 (resource assets read-only, never executable). **Plan:** C2 §2.3, C2-C3.
+- **Decision:** `lcn.app_config` gains `? resource_folders: [* lcn.app_resource_folder]` (`{ module, path }`, unique by
+  `module`, never `logos_module_loader`), plus in-process `runtimeSetResourceFolder(rt, module, path: Opt[string])`
+  (serialized on the Runtime thread, applied to subsequent starts). Carried on `lcn.carrier_sandbox.resource_dir` and
+  bound into `sandboxSnapshotDigest`. Both `compileSandboxPolicy` and host lockdown (`sandbox_linux.c`,
+  `sandbox_darwin.c`) independently verify that `resource_dir` is a canonical absolute directory (`O_NOFOLLOW` /
+  `F_GETPATH` or `/proc/self/fd`, `S_ISDIR`, not `/`) and does not overlap (equal, ancestor, or descendant) `work_dir`,
+  `store_dir`, `endpoint_dir`, `state_root`, any `state_dir`, any `fs-write` grant, the staged artifact directory, the
+  host executable directory, or any host read-only path. On Linux Landlock it grants read-only access without execute; on
+  macOS Seatbelt it grants `(allow file-read* ...)` followed by trailing `(deny file-map-executable ...)` and
+  `(deny process-exec ...)` even when `process-spawn` is granted.
+- **Tests:** `test_host`, `test_sandbox_c` (read OK, write/exec/dlopen denied even with `process_spawn`, all 8 host
+  lockdown rejections, digest binding), `test_host_channels` (`setResourceFolder` overlap rejection + live sandbox read).
+- **Status:** built 2026-12-18 (C2).
+
+### G1134 — Permission Profile v3 (`logos-core-nim.permission-profile.v3`) and `logos-core-nim.display`
+- **Kind:** IMPL · **Specs:** RUNTIME §9.4 (permission profiles, revocation); PERMISSIONS. **Plan:** C2 §2.1, C2-C4.
+- **Decision:** Ships `logos-core-nim.permission-profile.v3` adding `logos-core-nim.display` (constraints `{}` empty
+  map, facility `fcUiIntegration`, revocation `rvStopExecution`, additive containment polarity `displayContain` so
+  granting `display` is strictly wider than omitting it). Profile v1 and v2 remain accepted unchanged.
+- **Tests:** `test_permissions` (v3 profile, `display` validation & containment polarity), `test_host_channels` (live
+  revocation stops sandboxed host).
+- **Status:** built 2026-12-18 (C2).
+
+### G1135 — Platform enforcement of `logos-core-nim.display`
+- **Kind:** IMPL · **Specs:** CAP-0084, LDR-0067 (fail-closed when enforcement unavailable). **Plan:** C2 §2.2, C2-C4.
+- **Decision:** `SandboxCapabilities.supportsDisplay` is true only on Linux with Landlock ABI >= 3. When granted on a
+  sandboxed Linux host, `sandbox_linux.c` grants read-only access to the G1069 system font and timezone paths and
+  permits Wayland `wl_shm` (`memfd_create`/`ftruncate`/`mmap`). On platforms without display sandbox enforcement (macOS,
+  Windows, Linux ABI < 3), `checkPolicyEnforceable` refuses `logos-core-nim.display` fail-closed.
+- **Tests:** `test_sandbox_c` (Linux font/tz readable with `display`, denied without; `wl_shm` succeeds).
+- **Status:** built 2026-12-18 (C2).
+
+### G1136 — Linux stateless display seccomp metadata-write guard
+- **Kind:** IMPL · **Specs:** SECURITY (least privilege on transferred file descriptors). **Plan:** C2 §2.2, C2-C1.
+- **Decision:** When a Linux sandboxed host runs in stateless display mode (`display && fs_write_len == 0 && state_dir == NULL`),
+  `sandbox_linux.c` blocks descriptor-level metadata mutation on fds received over host channels (`fchmod`, `fchown`,
+  `fsetxattr`, `fremovexattr`, all `utimensat` variants) and merges `FS_IOC_SETFLAGS`, `FS_IOC32_SETFLAGS`, and
+  `FS_IOC_FSSETXATTR` into the single `__NR_ioctl` seccomp filter alongside `TIOCSTI`/`TIOCLINUX`/`TIOCGPGRP`/`TIOCSPGRP`
+  (returning `EPERM`), with `#else #error` architecture guards, while keeping `wl_shm` `memfd_create`/`ftruncate`/`mmap`
+  working.
+- **Tests:** `test_sandbox_c` (`meta fchmod=1 futimens=1 fsetxattr=1 ioc=1 ioc32=1 shm=1`).
+- **Status:** built 2026-12-18 (C2).
+
+### G1137 — `host/view_host_sandbox.c` retained until Phase 6
+- **Kind:** IMPL · **Specs:** none. **Plan:** `basecamp-refactor-plan.md` §1.4, C2 §2.2.
+- **Decision:** The legacy `src/logos_core/host/view_host_sandbox.c` and its `view-host-sandbox-link` check are kept
+  untouched through Phase 2 so existing callers do not break before Phase 6 cleanup; all new generic display and
+  `resource_dir` enforcement lives in `sandbox_linux.c` and `sandbox_darwin.c` with zero Basecamp or Qt naming.
+- **Status:** recorded 2026-12-18 (C2).
+
+### G1138 — `LCN_MEMBER_API_VERSION` bumped to 2 for `on_channel`
+- **Kind:** IMPL · **Specs:** none (host-program C ABI, `src/lcn/member.h`). **Plan:** C2 §2.4.
+- **Decision:** `lcn_member_hooks_t` adds `lcn_member_channel_fn on_channel`, bumping `LCN_MEMBER_API_VERSION` from 1
+  to 2. `lcn_member_new` rejects v1 callers (or mismatched struct sizes) with a clear diagnostic, verified by
+  `nix/core.nix`'s `lcn-member-link` check.
+- **Tests:** `lcn-member-link` (v2 link + v1 rejection), `test_host_channels`.
+- **Status:** built 2026-12-18 (C2).
+
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
 - **Description:** a host shares an address space with module code, so what authority it may hold

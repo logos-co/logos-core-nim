@@ -11,6 +11,7 @@
 #include "sandbox_darwin.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <sandbox.h>
@@ -20,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* Private-but-stable libSystem symbol used to detect nested Seatbelt (e.g. Nix). */
@@ -150,6 +152,70 @@ static int resolve_grant(const char *in, char *out, char *errbuf, int errcap) {
   return 0;
 }
 
+static int path_is_subpath(const char *child, const char *parent) {
+  if (!child || !parent || !child[0] || !parent[0]) return 0;
+  if (strcmp(parent, "/") == 0) return child[0] == '/';
+  size_t plen = strlen(parent);
+  if (strncmp(child, parent, plen) != 0) return 0;
+  return child[plen] == '\0' || child[plen] == '/';
+}
+
+static int paths_overlap(const char *a, const char *b) {
+  return path_is_subpath(a, b) || path_is_subpath(b, a);
+}
+
+/* [G1133; C2-C3; PM l.1181-1190] Verify resource_dir is canonical, non-root,
+   opened O_NOFOLLOW, F_GETPATH-verified, and strictly a directory (S_ISDIR). */
+static int resolve_resource_dir(const char *in, char *out, char *errbuf, int errcap) {
+  if (!in || in[0] != '/' || strcmp(in, "/") == 0) {
+    set_err(errbuf, errcap, "the resource folder is invalid");
+    return -1;
+  }
+  if (!realpath(in, out)) {
+    set_err_errno(errbuf, errcap, "the resource folder cannot be resolved", errno);
+    return -1;
+  }
+  if (strcmp(in, out) != 0) {
+    set_err(errbuf, errcap,
+            "the resource folder is not canonical (a symbolic link is on it)");
+    return -1;
+  }
+  if (!path_safe_for_sbpl(out)) {
+    set_err(errbuf, errcap, "the resource folder contains characters disallowed in SBPL");
+    return -1;
+  }
+  int fd = open(out, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    set_err_errno(errbuf, errcap, "the resource folder cannot be opened", errno);
+    return -1;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    int e = errno;
+    close(fd);
+    set_err_errno(errbuf, errcap, "the resource folder cannot be stat'd", e);
+    return -1;
+  }
+  char actual[PATH_MAX];
+  if (fcntl(fd, F_GETPATH, actual) != 0) {
+    int e = errno;
+    close(fd);
+    set_err_errno(errbuf, errcap, "the resource folder cannot be verified", e);
+    return -1;
+  }
+  close(fd);
+  if (S_ISLNK(st.st_mode) || strcmp(actual, in) != 0) {
+    set_err(errbuf, errcap,
+            "the resource folder is not canonical (a symbolic link is on it)");
+    return -1;
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    set_err(errbuf, errcap, "the resource folder is not a directory");
+    return -1;
+  }
+  return 0;
+}
+
 static int parent_dir_of(const char *in, char *out, char *errbuf, int errcap) {
   char resolved[PATH_MAX];
   if (resolve_path(in, resolved, errbuf, errcap) != 0) return -1;
@@ -250,10 +316,42 @@ int lcn_sandbox_darwin_apply(const lcn_sandbox_darwin_cfg_t *cfg,
 
   char exe_raw[PATH_MAX];
   char exe_real[PATH_MAX];
+  char host_dir[PATH_MAX];
   exe_real[0] = '\0';
+  host_dir[0] = '\0';
   uint32_t exe_sz = (uint32_t)sizeof(exe_raw);
   if (_NSGetExecutablePath(exe_raw, &exe_sz) == 0) {
-    if (!realpath(exe_raw, exe_real)) exe_real[0] = '\0';
+    if (!realpath(exe_raw, exe_real)) {
+      exe_real[0] = '\0';
+    } else if (parent_dir_of(exe_real, host_dir, errbuf, errcap) != 0) {
+      host_dir[0] = '\0';
+    }
+  }
+
+  /* [G1133; C2-C3] Validate packaged resource_dir (canonical, non-root,
+     S_ISDIR, disjoint from art_dir, host_dir, state_dir). Disjointness against
+     fs_write and extra_read is checked as those arrays are resolved below. */
+  char resource_real[PATH_MAX];
+  resource_real[0] = '\0';
+  if (cfg->resource_dir && cfg->resource_dir[0]) {
+    if (resolve_resource_dir(cfg->resource_dir, resource_real, errbuf, errcap) != 0) {
+      return -1;
+    }
+    if (paths_overlap(resource_real, art_dir)) {
+      set_err(errbuf, errcap,
+              "the resource folder overlaps the staged artifact directory");
+      return -1;
+    }
+    if (host_dir[0] && paths_overlap(resource_real, host_dir)) {
+      set_err(errbuf, errcap,
+              "the resource folder overlaps the host executable directory");
+      return -1;
+    }
+    if (state_real[0] && paths_overlap(resource_real, state_real)) {
+      set_err(errbuf, errcap,
+              "the resource folder overlaps the state directory");
+      return -1;
+    }
   }
 
   /* 3. Build SBPL profile. */
@@ -336,7 +434,18 @@ int lcn_sandbox_darwin_apply(const lcn_sandbox_darwin_cfg_t *cfg,
       free(sb.data);
       return -1;
     }
+    if (resource_real[0] && paths_overlap(resource_real, p)) {
+      free(sb.data);
+      set_err(errbuf, errcap, "the resource folder overlaps a host read-only path");
+      return -1;
+    }
     sb_append_subpath_and_literal(&sb, "(allow file-read* ", p, ")\n");
+  }
+
+  /* [G1133; C2-C3; PM l.1181-1190] Packaged resource folder: read-only, with
+     trailing file-map-executable and process-exec denies below. */
+  if (resource_real[0]) {
+    sb_append_subpath_and_literal(&sb, "(allow file-read* ", resource_real, ")\n");
   }
 
   /* Resolve and allow explicit fs-write paths (realpath-canonicalized, B-C5). */
@@ -354,6 +463,13 @@ int lcn_sandbox_darwin_apply(const lcn_sandbox_darwin_cfg_t *cfg,
         for (int j = 0; j < i; j++) free(write_reals[j]);
         free(write_reals);
         free(sb.data);
+        return -1;
+      }
+      if (resource_real[0] && paths_overlap(resource_real, p)) {
+        for (int j = 0; j < i; j++) free(write_reals[j]);
+        free(write_reals);
+        free(sb.data);
+        set_err(errbuf, errcap, "the resource folder overlaps a writable grant");
         return -1;
       }
       write_reals[i] = strdup(p);
@@ -426,6 +542,11 @@ int lcn_sandbox_darwin_apply(const lcn_sandbox_darwin_cfg_t *cfg,
   if (state_real[0]) {
     sb_append_subpath_and_literal(&sb, "(deny file-map-executable ", state_real, ")\n");
     sb_append_subpath_and_literal(&sb, "(deny process-exec ", state_real, ")\n");
+  }
+  if (resource_real[0]) {
+    /* [G1133; C2-C3; PM l.1189] Neither kind authorizes execution. */
+    sb_append_subpath_and_literal(&sb, "(deny file-map-executable ", resource_real, ")\n");
+    sb_append_subpath_and_literal(&sb, "(deny process-exec ", resource_real, ")\n");
   }
   for (int i = 0; i < cfg->fs_write_len; i++) {
     sb_append_subpath_and_literal(&sb, "(deny file-map-executable ", write_reals[i], ")\n");

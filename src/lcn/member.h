@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define LCN_MEMBER_API_VERSION 1
+#define LCN_MEMBER_API_VERSION 2
 
 typedef struct lcn_member lcn_member_t;
 
@@ -39,6 +39,18 @@ typedef int (*lcn_member_before_load_fn)(void *host_data, const char *module,
 typedef void (*lcn_member_run_on_main_fn)(void *host_data, void (*fn)(void *),
                                           void *arg);
 
+/* §6.3 [G1129]. Runtime delivered one end of a configured host channel.
+ * Ownership of `fd` (a connected, close-on-exec AF_UNIX SOCK_STREAM socket)
+ * transfers to the host program; the host program MUST close it when done.
+ * `channel`, `peer_module`, and `peer_instance` are borrowed NUL-terminated
+ * UTF-8 strings valid only for the duration of the callback.
+ * Invoked on a kit delivery thread (never on the carrier reader thread), and
+ * drained/joined before `_MODULE_destroy` runs on `release`. MUST return
+ * promptly and MUST NOT call back into the kit. */
+typedef void (*lcn_member_channel_fn)(void *host_data, const char *channel,
+                                      const char *peer_module,
+                                      const char *peer_instance, int fd);
+
 /* lcn_member_run returns at release instead of ending the process (G1112). */
 #define LCN_MEMBER_RETURN 1u
 
@@ -48,6 +60,7 @@ typedef struct {
   void *host_data;
   lcn_member_before_load_fn before_load; /* NULL: every load is allowed */
   lcn_member_run_on_main_fn run_on_main; /* NULL: the lifecycle thread */
+  lcn_member_channel_fn on_channel;      /* NULL: close received fd */
 } lcn_member_hooks_t;
 
 /* §3. The process duties, first in main. Never returns on a failure: the

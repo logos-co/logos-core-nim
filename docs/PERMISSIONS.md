@@ -10,16 +10,16 @@ sandbox placement (Track B, with the fixes of Fable's review of 2026-12-09).
 
 ## The profiles
 
-This repository ships two built-in permission profiles, selected by `app-config.v1` `permissions.profile` (`docs/HOST-CONFIG.md`, `permissions`):
+This repository ships three built-in permission profiles, selected by `app-config.v1` `permissions.profile` (`docs/HOST-CONFIG.md`, `permissions`):
 
-| | `logos-core-nim.permission-profile.v1` (frozen, G279) | `logos-core-nim.permission-profile.v2` |
-|---|---|---|
-| Definitions | one: `logos-core-nim.host-ambient` | seven: `fs-read`, `fs-write`, `host-ambient`, `net-listen`, `net-outbound`, `process-spawn`, `resources` (all prefixed `logos-core-nim.`) |
-| Minimum (`direct_*`, `hosted_dynamic(process)`) | `logos-core-nim.host-ambient` | `logos-core-nim.host-ambient` |
-| Minimum (`hosted_dynamic(sandbox)`) | N/A (`v1` defines no sandbox permissions) | `[]` (empty — default-deny OS sandbox) |
-| Placement enforcement | Runtime admission only | Runtime admission (`host-ambient` on `direct_*` / `process`); OS sandbox backend (six `epOperatingSystem` permissions on `sandbox` only — CAP-0084) |
+| | `logos-core-nim.permission-profile.v1` (frozen, G279) | `logos-core-nim.permission-profile.v2` (frozen) | `logos-core-nim.permission-profile.v3` (G1134) |
+|---|---|---|---|
+| Definitions | one: `logos-core-nim.host-ambient` | seven: `fs-read`, `fs-write`, `host-ambient`, `net-listen`, `net-outbound`, `process-spawn`, `resources` (all prefixed `logos-core-nim.`) | eight: `v2` plus `logos-core-nim.display` |
+| Minimum (`direct_*`, `hosted_dynamic(process)`) | `logos-core-nim.host-ambient` | `logos-core-nim.host-ambient` | `logos-core-nim.host-ambient` |
+| Minimum (`hosted_dynamic(sandbox)`) | N/A (`v1` defines no sandbox permissions) | `[]` (empty — default-deny OS sandbox) | `[]` (empty — default-deny OS sandbox) |
+| Placement enforcement | Runtime admission only | Runtime admission (`host-ambient` on `direct_*` / `process`); OS sandbox backend (six `epOperatingSystem` permissions on `sandbox` only — CAP-0084) | Same as `v2`, plus `logos-core-nim.display` (`epOperatingSystem`, Linux `linux-landlock-seccomp` ABI >= 3 only; fails closed elsewhere and for any non-empty `features`) |
 
-`logos-core-nim.permission-profile.v1` is frozen and unchanged.
+`logos-core-nim.permission-profile.v1` and `logos-core-nim.permission-profile.v2` are frozen and unchanged.
 
 With no profile selected, no permission is defined: the Capability Authority answers every
 permission scope `unknown-permission`, and the Runtime keeps the constant form of permission settings
@@ -55,12 +55,16 @@ All six OS-enforced definitions have `enforcement = epOperatingSystem`, `contain
 on `direct_*` and `hosted_dynamic(process)` placements (`CAP-0084`), and `logos-core-nim.host-ambient`
 is **refused** on `hosted_dynamic(sandbox)`.
 
-All set arrays (`paths`, `protocols`, `tcp_ports`) must be non-empty, duplicate-free, and strictly
-ascending in Logos deterministic-CBOR order. Every absent optional field in a broader constraint is
-unconstrained for containment.
+All set arrays (`paths`, `protocols`, `tcp_ports`, `features`) must be non-empty, duplicate-free, and strictly
+ascending in Logos deterministic-CBOR order. For the `v2` upper-bound and filter constraints (`net-outbound`,
+`net-listen`, `process-spawn`, `resources`), every absent optional field in a broader constraint is unconstrained
+for containment. **`logos-core-nim.display` (`v3`, G1134) has additive polarity:** an absent `features` field
+means `{}` (the narrowest set, zero optional UI integration features), never unconstrained, so containment is
+set inclusion (`narrow.features ⊆ broad.features`).
 
 | Name | Supporting schema | Constraints & Containment |
 |---|---|---|
+| `logos-core-nim.display` (`v3`, G1134) | `permissions/display.cddl` | `{ ? features: [* ("clipboard" / "input-method" / "notifications")] }` — additive polarity (absent `features` = `{}`). Empty `{}` grants Linux read-only system font and time-zone paths (`/etc/fonts`, `/usr/share/fontconfig`, `/usr/share/fonts`, `/usr/local/share/fonts`, `/var/cache/fontconfig`, `/etc/localtime`, `/usr/share/zoneinfo`, resolved and skipped when absent) and satisfies `require_display: true` on `host_channels`. When combined with no `fs-write` and no `state_dir`, the Linux seccomp filter also refuses descriptor-form metadata writes (`fchmod`, `fchown`, `fsetxattr`, `fremovexattr`, `utimensat`, `ioctl(FS_IOC_SETFLAGS / FS_IOC32_SETFLAGS / FS_IOC_FSSETXATTR)`, G1136). Fails closed on non-Linux backends and whenever `features` is non-empty (`CAP-0084`). |
 | `logos-core-nim.fs-read` | `permissions/fs_read.cddl` | `{ paths: [* tstr] }` — normalized absolute paths (no `..`, no trailing `/`). At each start every path must be its own canonical form (`realpath`): a path with a symbolic link on it is refused, by the Runtime and again by the Module Host at lockdown (G997). On macOS write `/private/var/...`, not `/var/...`. Containment: every narrow path equals or is a subpath of a broad path, compared as text, which the canonical rule makes a comparison of what is reached. |
 | `logos-core-nim.fs-write` | `permissions/fs_write.cddl` | `{ paths: [* tstr] }` — same form, canonical rule & containment as `fs-read`, with no-execute enforcement. Fails closed if any path overlaps or encloses Runtime `store_dir`, `work_dir`, or `endpoint_dir`. |
 | `logos-core-nim.net-outbound` | `permissions/net_outbound.cddl` | `{ ? protocols: [* ("tcp" / "udp")], ? scope: "loopback" / "any", ? tcp_ports: [* uint16] }`. Containment: `loopback <= any`, protocol/port subset, absent broad field unconstrained. |
@@ -114,13 +118,19 @@ Listed so that no document claims more (Fable's review, findings 2, 4, 6, 7, 10 
   times, and when they change.
 - **Metadata through a descriptor.** `fchmod`, `fchown`, `fsetxattr`, `fremovexattr` and `futimens`
   need a descriptor, not write access, and a read-only one will do. So do the attribute `ioctl`s
-  `FS_IOC_SETFLAGS` and `FS_IOC_FSSETXATTR` (`<linux/fs.h>`), which need ownership of the file: the
+  `FS_IOC_SETFLAGS`, `FS_IOC32_SETFLAGS` and `FS_IOC_FSSETXATTR` (`<linux/fs.h>`), which need ownership of the file: the
   descriptor form of what `file_setattr` does by path (Fable's recheck, point 2). Under `fs-read` a
   module can change the mode, times, attributes and inode flags (no access time, no dump; not
   immutable or append-only, which need a privilege) of the user's files in the grant; Landlock still
   refuses to open them for writing. With no permission at all it can do the same to the other modules'
   staged libraries, to the host program through `/proc/self/exe` when the user owns it (not in a Nix
   store), and to the file behind the inherited output.
+  **Exception for stateless display sandboxes (G1136):** when `logos-core-nim.display` is granted with
+  no `fs-write` and no `state_dir`, the Linux seccomp filter additionally refuses `fchmod`, `fchown`,
+  `fsetxattr`, `fremovexattr`, all `utimensat`, and `ioctl` with `FS_IOC_SETFLAGS`, `FS_IOC32_SETFLAGS`,
+  or `FS_IOC_FSSETXATTR` with `EPERM`, so a stateless display module cannot mutate inode metadata on
+  read-only descriptors (including files passed over a host channel). When a display module also holds
+  `state_dir` or `fs-write`, the descriptor forms stay open as for general backends.
 - **Metadata by path, the module's own files included.** The path forms are refused everywhere, the
   state directory too: `chmod` or `utimes` on the module's own files fails with `EPERM` on Linux, and
   works on macOS. Nim's `setFilePermissions` and `setLastModificationTime` use the path forms; use the

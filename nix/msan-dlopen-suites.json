@@ -4,6 +4,7 @@
   "test_boundary_invariance",
   "test_engine",
   "test_host",
+  "test_host_channels",
   "test_host_dylib",
   "test_host_orchestrator",
   "test_host_tutorial",

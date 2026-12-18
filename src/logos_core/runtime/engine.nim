@@ -151,7 +151,8 @@ from ./tport import
   closing, submit, submitOwner, newConnId, started, setHosted, expectedPeer
 from ../permissions import
   PermissionProfile, PermissionSetting, build, selected, checkProfile, checkSettings,
-  checkOrder, checkDefined, activeIn, activeInFor, missing, missingFor
+  checkOrder, checkDefined, activeIn, activeInFor, missing, missingFor, Display,
+  HostAmbient, ProfileV3, isNormalizedAbsPath, pathSubpath
 import ../sandbox
 import
   ./[
@@ -3512,6 +3513,8 @@ proc initialized(st: State, a: Attempt, res: LogosResult, ctx: ptr LogosModuleCo
     return
   st.adoptRealization(a, viewOf(made.get))
 
+proc openHostChannelsForReady(st: State, x: Inst) {.gcsafe.}
+
 proc promote(st: State, a: Attempt) {.gcsafe.} =
   ## [SPEC RUNTIME §3.4, l.3369; IMPL] `ready`, written before it is exposed.
   ## While the write fails the instance stays `loaded`, its realization made,
@@ -3540,6 +3543,9 @@ proc promote(st: State, a: Attempt) {.gcsafe.} =
     return
   x.services = a.services
   a.services = nil
+  # [G1129-G1131; C2-C2] Both endpoints must be post-`initialized` (`Ready`)
+  # before any `lcn.carrier_channel_open` frame is sent.
+  st.openHostChannelsForReady(x)
   # [SPEC RUNTIME l.1595-1596] A Capability Authority is bound before its
   # start is answered.
   st.checkBinding()
@@ -5383,6 +5389,115 @@ proc start(st: State, q: Request) =
 
 proc transferredMissing(st: State, x: Inst): Opt[string] {.gcsafe.}
 
+func resourceFolderOf(st: State, x: Inst): Opt[string] =
+  ## [IMPL-DECISION G1133] The packaged resource folder `x`'s sandbox gets
+  ## read-only (no execute): the entry naming the instance (with its module),
+  ## else its module's (set at run time too via `runtimeSetResourceFolder`),
+  ## else none.
+  let m = x.record.module
+  let (module, path) = st.cfg.resourceFolders.byInstance.getOrDefault(x.id)
+  if path.len > 0 and module == m:
+    return Opt.some(path)
+  let modular = st.cfg.resourceFolders.byModule.getOrDefault(m)
+  if modular.len > 0:
+    return Opt.some(modular)
+  Opt.none(string)
+
+func initiatorHasDisplay(x: Inst): bool =
+  ## [G1131; C2-C5] Checks `x`'s installed realization permission snapshot
+  ## (`x.installed`, never mutable `x.settings`): `sandbox` requires
+  ## `logos-core-nim.display`, `process` requires `logos-core-nim.host-ambient`.
+  if x.installed.isNone:
+    return false
+  let need =
+    if x.record.placement == "sandbox":
+      Display
+    elif x.record.placement == "process":
+      HostAmbient
+    else:
+      return false
+  for s in x.installed.get:
+    if s.permission == need:
+      return true
+  false
+
+proc openHostChannelsForReady(st: State, x: Inst) {.gcsafe.} =
+  ## [G1129-G1131; C2-C2, C2-C5] Symmetric pairing on `(Ready I, Ready T)`:
+  ## only hosted realizations (`stHostedDynamic` with a live `Host`) that have
+  ## completed `initialized` (`msReady`) participate; direct realizations never
+  ## match. Deduplicates per `(channel, initiatorId, targetId)` in deterministic
+  ## order, taking the stricter `requireDisplay` if multiple rules match.
+  if st.cfg.hostChannels.len == 0 or st.shared.hosts == nil:
+    return
+  if x.isNil or x.state != msReady or x.record.strategy != stHostedDynamic or
+      x.services == nil or x.services.host == nil:
+    return
+  var peerIds: seq[string]
+  for id, y in st.instances:
+    if y != nil and y != x and y.state == msReady and
+        y.record.strategy == stHostedDynamic and y.services != nil and
+        y.services.host != nil:
+      peerIds.add(id)
+  if peerIds.len == 0:
+    return
+  peerIds.sort()
+  type ChanPair = tuple[name, initId, targetId: string]
+  var pairs = initTable[ChanPair, bool]() # key -> requireDisplay (ORed)
+  var pairOrder: seq[ChanPair]
+  template addPair(name: string, initInst, targetInst: Inst, reqDisp: bool) =
+    let key: ChanPair = (name, initInst.id, targetInst.id)
+    if key in pairs:
+      if reqDisp:
+        pairs[key] = true
+    else:
+      pairs[key] = reqDisp
+      pairOrder.add(key)
+
+  for rule in st.cfg.hostChannels:
+    let xIsInit =
+      rule.module == x.record.module and
+      (rule.instance.isNone or rule.instance.get == x.id)
+    let xIsTarget =
+      rule.targetModule == x.record.module and
+      (rule.targetInstance.isNone or rule.targetInstance.get == x.id)
+    if xIsInit:
+      for pid in peerIds:
+        let y = st.instances.getOrDefault(pid)
+        if y != nil and rule.targetModule == y.record.module and
+            (rule.targetInstance.isNone or rule.targetInstance.get == y.id):
+          addPair(rule.name, x, y, rule.requireDisplay)
+    if xIsTarget:
+      for pid in peerIds:
+        let y = st.instances.getOrDefault(pid)
+        if y != nil and rule.module == y.record.module and
+            (rule.instance.isNone or rule.instance.get == y.id):
+          addPair(rule.name, y, x, rule.requireDisplay)
+
+  for key in pairOrder:
+    let reqDisp = pairs.getOrDefault(key)
+    let initInst = st.instances.getOrDefault(key.initId)
+    let targetInst = st.instances.getOrDefault(key.targetId)
+    if initInst.isNil or targetInst.isNil or initInst.services == nil or
+        targetInst.services == nil or initInst.services.host == nil or
+        targetInst.services.host == nil:
+      continue
+    if reqDisp and not initiatorHasDisplay(initInst):
+      continue
+    let r = openHostChannel(
+      cast[Host](initInst.services.host),
+      cast[Host](targetInst.services.host),
+      key.name,
+      initInst.record.module,
+      initInst.id,
+      targetInst.record.module,
+      targetInst.id,
+    )
+    if r.isErr:
+      st.diagnose(
+        "host channel " & key.name & " (" & initInst.id & " -> " & targetInst.id & "): " &
+          r.error
+      )
+
 func hostProgramOf(st: State, x: Inst): Opt[string] =
   ## [IMPL-DECISION G1122] The host program `x`'s Module Host runs: the
   ## assignment naming the instance (with its module), else its module's (set
@@ -5501,18 +5616,25 @@ proc realizeThroughLoader(st: State, a: Attempt) =
       var excluded = @[st.cfg.workDir, st.cfg.endpointDir]
       if st.cfg.storeDir.isSome:
         excluded.add(st.cfg.storeDir.get)
+      if st.cfg.stateRoot.isSome:
+        # [C2-C3] Exclude `state_root` so a stateless module's `resource_dir`
+        # (or `fs-write`) can never overlap another instance's state directory.
+        excluded.add(st.cfg.stateRoot.get)
       let instStateDir =
         if x.record.stateAssignment.isSome and st.cfg.stateRoot.isSome:
           st.cfg.stateRoot.get / x.record.stateAssignment.get
         else:
           ""
-      let pol = compileSandboxPolicy(installed, excluded, stateDir = instStateDir).valueOr:
+      let resDir = st.resourceFolderOf(x).get("")
+      let pol = compileSandboxPolicy(
+        installed, excluded, stateDir = instStateDir, resourceDir = resDir
+      ).valueOr:
         st.diagnose("the sandbox policy of " & x.id & " cannot be enforced: " & error)
         fail("the OS sandbox policy cannot be enforced")
       h.setSandbox(pol).isOkOr:
         st.diagnose("the sandbox handoff of " & x.id & " cannot be set: " & error)
         fail("the OS sandbox handoff cannot be set")
-      let sd = sandboxSnapshotDigest(installed)
+      let sd = sandboxSnapshotDigest(installed, pol.resourceDir)
       sandboxDigestLen = min(sd.len, sandboxDigest.len)
       for i in 0 ..< sandboxDigestLen:
         sandboxDigest[i] = sd[i]
@@ -13511,6 +13633,112 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     else:
       st.cfg.hostAssignments.byModule[q.module] = q.hostProgram.get
       q.reply.answer(Reply())
+  of rqSetHostChannel:
+    # [G1132; C2-C5] Serialized on the Engine actor thread; module-wide only,
+    # takes effect on subsequent Ready transitions (does not retroactively push
+    # to already-running pairs).
+    let r = q.channelRule
+    let initOk = checkModuleName(r.module, system = false)
+    let tgtOk = checkModuleName(r.targetModule, system = false)
+    when not defined(posix):
+      q.reply.answerError(ecInvalidParams, "host_channels is only supported on POSIX")
+    else:
+      if st.shuttingDown:
+        q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+      elif st.shared.hosts == nil:
+        q.reply.answerError(ecInvalidParams, "host_channels needs module_host")
+      elif r.name.len == 0 or r.name.len > 64:
+        q.reply.answerError(ecInvalidParams, "invalid host channel name")
+      elif initOk.isErr:
+        q.reply.answerError(ecInvalidParams, initOk.error)
+      elif tgtOk.isErr:
+        q.reply.answerError(ecInvalidParams, tgtOk.error)
+      elif r.module == LoaderModuleName or r.targetModule == LoaderModuleName or
+          r.targetInstance == Opt.some(LoaderInstanceId):
+        q.reply.answerError(
+          ecInvalidParams, "host_channels cannot name the Module Loader"
+        )
+      elif r.module == r.targetModule and r.targetInstance.isNone:
+        q.reply.answerError(
+          ecInvalidParams, "host_channels cannot connect a module to itself"
+        )
+      elif r.requireDisplay and st.profile.name != ProfileV3:
+        q.reply.answerError(
+          ecInvalidParams, "require_display requires permissions.profile " & ProfileV3
+        )
+      else:
+        let clean = HostChannelRule(
+          name: r.name,
+          module: r.module,
+          instance: Opt.none(string),
+          targetModule: r.targetModule,
+          targetInstance: r.targetInstance,
+          requireDisplay: r.requireDisplay,
+        )
+        var replaced = false
+        for i in 0 ..< st.cfg.hostChannels.len:
+          let ex = st.cfg.hostChannels[i]
+          if ex.instance.isNone and ex.name == clean.name and ex.module == clean.module and
+              ex.targetModule == clean.targetModule and
+              ex.targetInstance == clean.targetInstance:
+            st.cfg.hostChannels[i] = clean
+            replaced = true
+            break
+        if not replaced:
+          st.cfg.hostChannels.add(clean)
+        q.reply.answer(Reply())
+  of rqRemoveHostChannel:
+    # [G1132; C2-C5] Removes module-wide channel rules matching `(name, module)`
+    # without touching configured instance-specific rules.
+    if st.shuttingDown:
+      q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    elif q.channelName.len == 0 or q.module.len == 0:
+      q.reply.answerError(ecInvalidParams, "channel name and module are required")
+    else:
+      var kept: seq[HostChannelRule]
+      for ex in st.cfg.hostChannels:
+        if ex.instance.isNone and ex.name == q.channelName and ex.module == q.module:
+          continue
+        kept.add(ex)
+      st.cfg.hostChannels = kept
+      q.reply.answer(Reply())
+  of rqSetResourceFolder:
+    # [G1133; C2-C3, C2-C5] Module-wide read-only resource folder for future
+    # sandboxed starts; instance-specific config entries stay untouched.
+    let modOk = checkModuleName(q.module, system = false)
+    if st.shuttingDown:
+      q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    elif modOk.isErr:
+      q.reply.answerError(ecInvalidParams, modOk.error)
+    elif q.module == LoaderModuleName:
+      q.reply.answerError(ecInvalidParams, "the Module Loader has no resource folder")
+    elif q.resourceFolder.isNone:
+      st.cfg.resourceFolders.byModule.del(q.module)
+      q.reply.answer(Reply())
+    else:
+      let p = q.resourceFolder.get
+      if not isNormalizedAbsPath(p) or p == "/":
+        q.reply.answerError(
+          ecInvalidParams, "resource folder must be a normalized absolute non-root path"
+        )
+      else:
+        var protectedDirs = @[st.cfg.workDir, st.cfg.endpointDir]
+        if st.cfg.storeDir.isSome:
+          protectedDirs.add(st.cfg.storeDir.get)
+        if st.cfg.stateRoot.isSome:
+          protectedDirs.add(st.cfg.stateRoot.get)
+        var bad = false
+        for d in protectedDirs:
+          if pathSubpath(p, d) or pathSubpath(d, p):
+            bad = true
+            break
+        if bad:
+          q.reply.answerError(
+            ecInvalidParams, "resource folder overlaps a protected Runtime directory"
+          )
+        else:
+          st.cfg.resourceFolders.byModule[q.module] = p
+          q.reply.answer(Reply())
   of rqInstanceHandoff:
     let x = st.instances.getOrDefault(q.instance)
     if x.isNil:
@@ -16962,6 +17190,36 @@ proc setHostProgram*(
   ## the configured assignment is removed, so `module_host`). Module-wide only;
   ## a running host keeps its program; the configuration is not written.
   let r = e.call(Request(kind: rqSetHostProgram, module: module, hostProgram: program))
+  if r.error.isSome:
+    err(r.error.get)
+  else:
+    ok()
+
+proc setHostChannel*(e: Engine, rule: HostChannelRule): Result[void, EngineError] =
+  ## [IMPL-DECISION G1132; C2-C5] Actor-serialized in-process host call: upserts
+  ## a module-wide host channel rule for subsequent `Ready` transitions.
+  let r = e.call(Request(kind: rqSetHostChannel, channelRule: rule))
+  if r.error.isSome:
+    err(r.error.get)
+  else:
+    ok()
+
+proc removeHostChannel*(e: Engine, name, module: string): Result[void, EngineError] =
+  ## [IMPL-DECISION G1132; C2-C5] Actor-serialized in-process host call: removes
+  ## module-wide host channel rules matching `(name, module)`.
+  let r = e.call(Request(kind: rqRemoveHostChannel, channelName: name, module: module))
+  if r.error.isSome:
+    err(r.error.get)
+  else:
+    ok()
+
+proc setResourceFolder*(
+    e: Engine, module: string, path: Opt[string]
+): Result[void, EngineError] =
+  ## [IMPL-DECISION G1133; C2-C5] Actor-serialized in-process host call: sets or
+  ## clears `module`'s read-only packaged resource folder for future sandboxed starts.
+  let r =
+    e.call(Request(kind: rqSetResourceFolder, module: module, resourceFolder: path))
   if r.error.isSome:
     err(r.error.get)
   else:

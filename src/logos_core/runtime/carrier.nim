@@ -97,6 +97,7 @@ arm(
 arm(LcnCarrierInit, lcn_Carrier_init, arm_lcn_Carrier_init)
 arm(LcnCarrierApply, lcn_Carrier_apply, arm_lcn_Carrier_apply)
 arm(LcnCarrierRelease, lcn_Carrier_release, arm_lcn_Carrier_release)
+arm(LcnCarrierChannelOpen, lcn_Carrier_channel_open, arm_lcn_Carrier_channel_open)
 arm(LcnCarrierInitialized, lcn_Carrier_initialized, arm_lcn_Carrier_initialized)
 arm(LcnCarrierInitFailed, lcn_Carrier_init_failed, arm_lcn_Carrier_init_failed)
 arm(LcnCarrierApplied, lcn_Carrier_applied, arm_lcn_Carrier_applied)

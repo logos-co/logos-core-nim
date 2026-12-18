@@ -1266,6 +1266,119 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
         "host_program_assignments names program gamma, which host_programs does not define"
       )
 
+  test "[IMPL-DECISION G1130] [IMPL-DECISION G1131] [IMPL-DECISION G1133] host_channels and resource_folders validation in app-config.v1":
+    when DirectStaticOnly:
+      skipWithout "a build that realizes strategies other than direct_static (G900)"
+    else:
+      let dir = work / "c2-host-cfg"
+      createDir(dir)
+      let mh = dir / "mh"
+      writeFile(mh, "#!/bin/sh\n")
+      when defined(posix):
+        doAssert chmod(cstring(mh), Mode(0o755)) == 0
+      var c = baseConfig()
+      c.runtime.module_host = Opt.some(mh)
+      c.permissions = Opt.some(
+        LcnAppPermissions(
+          profile: LcnAppPermissionsProfileChoice(
+            kind: LcnAppPermissionsProfileChoiceKind.Case2 # ProfileV3
+          ),
+          initial: Opt.some(
+            @[
+              LcnAppInitialSettings(
+                module: "test_orchestrator",
+                permissions: @[
+                  LcnAppPermissionSetting(
+                    permission: HostAmbient, constraints: HostAmbientConstraints
+                  )
+                ],
+              )
+            ]
+          ),
+        )
+      )
+      proc ch(
+          name, m, tm: string,
+          inst = Opt.none(string),
+          tinst = Opt.none(string),
+          reqDisp = Opt.none(bool),
+      ): LcnAppHostChannel =
+        LcnAppHostChannel(
+          name: name,
+          module: m,
+          instance: inst,
+          target_module: tm,
+          target_instance: tinst,
+          require_display: reqDisp,
+        )
+
+      when defined(posix):
+        c.host_channels =
+          Opt.some(@[ch("surface", "view_a", "embedder", reqDisp = Opt.some(true))])
+        let okRes = parse(c)
+        check okRes.isOk
+        if okRes.isOk:
+          check okRes.get.hostChannels.len == 1
+          check okRes.get.hostChannels[0].requireDisplay
+        # Empty host_channels refused
+        c.host_channels = Opt.some(newSeq[LcnAppHostChannel]())
+        check parse(c).rejects("host_channels is present but empty")
+        # Duplicate refused
+        c.host_channels = Opt.some(@[ch("s", "a", "b"), ch("s", "a", "b")])
+        check parse(c).rejects("host_channels repeats entry s")
+        # Self-channel refused
+        c.host_channels = Opt.some(@[ch("s", "a", "a")])
+        check parse(c).rejects("cannot connect a module to itself")
+        # Loader refused
+        c.host_channels = Opt.some(@[ch("s", LoaderModuleName, "b")])
+        check parse(c).rejects("host_channels names the reserved Module Loader")
+        # require_display requires ProfileV3
+        var cV2 = c
+        cV2.permissions.get.profile = LcnAppPermissionsProfileChoice(
+          kind: LcnAppPermissionsProfileChoiceKind.Case1 # ProfileV2
+        )
+        cV2.host_channels = Opt.some(@[ch("s", "a", "b", reqDisp = Opt.some(true))])
+        check parse(cV2).rejects("requires permissions.profile " & ProfileV3)
+        # host_channels needs module_host
+        var cNoMh = c
+        cNoMh.runtime.module_host = Opt.none(string)
+        cNoMh.host_channels = Opt.some(@[ch("s", "a", "b")])
+        check parse(cNoMh).rejects("host_channels needs module_host")
+      else:
+        c.host_channels = Opt.some(@[ch("s", "a", "b")])
+        check parse(c).rejects("host_channels is only supported on POSIX")
+
+      # resource_folders validation
+      c.host_channels = Opt.none(seq[LcnAppHostChannel])
+      c.runtime.state_root = Opt.some(dir / "stroot")
+      c.runtime.store_dir = Opt.some(dir / "store")
+      let rfOk = dir / "res_ok"
+      c.resource_folders =
+        Opt.some(@[LcnAppResourceFolder(module: "view_a", path: rfOk)])
+      check parse(c).isOk
+      c.resource_folders = Opt.some(newSeq[LcnAppResourceFolder]())
+      check parse(c).rejects("resource_folders is present but empty")
+      c.resource_folders =
+        Opt.some(@[LcnAppResourceFolder(module: "view_a", path: "/")])
+      check parse(c).rejects("normalized absolute non-root path")
+      c.resource_folders =
+        Opt.some(@[LcnAppResourceFolder(module: "view_a", path: "relative/path")])
+      check parse(c).rejects("normalized absolute non-root path")
+      c.resource_folders = Opt.some(
+        @[LcnAppResourceFolder(module: "view_a", path: dir / "stroot" / "sub")]
+      )
+      check parse(c).rejects("must not overlap state_root")
+      c.resource_folders =
+        Opt.some(@[LcnAppResourceFolder(module: "view_a", path: dir / "store" / "sub")])
+      check parse(c).rejects("must not overlap store_dir")
+      c.resource_folders = Opt.some(
+        @[LcnAppResourceFolder(module: "view_a", path: c.runtime.work_dir / "sub")]
+      )
+      check parse(c).rejects("must not overlap work_dir")
+      c.resource_folders =
+        Opt.some(@[LcnAppResourceFolder(module: LoaderModuleName, path: rfOk)])
+      check parse(c).rejects("resource_folders names the reserved Module Loader")
+
   test "[PKG-0003] [PKG-0007] [PKG-0008] [IMPL-DECISION G490] package_manager marks a listed hosted_dynamic logos_package_manager instance; a mark naming no instance, another module, a direct instance, the orchestration or the authority instance is refused":
     when DirectStaticOnly:
       skipWithout "a build that realizes strategies other than direct_static, which a direct-static build refuses (G900)"

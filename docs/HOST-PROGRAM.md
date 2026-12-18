@@ -212,6 +212,24 @@ A host program passes `lcn_member_hooks_t` to `lcn_member_new`. Each hook may be
   a direct realization, calls it elsewhere. An adapter that needs a toolkit's thread moves its work there itself;
   the hook only saves it a hop.
 
+### 6.3 Host channels: `on_channel`
+
+`on_channel(host_data, channel, peer_module, peer_instance, fd)` [G1129, G1130]
+
+- **What it delivers:** one end of a Runtime-created `AF_UNIX` `SOCK_STREAM` socket pair (`O_CLOEXEC`, `O_NONBLOCK`,
+  and `SO_NOSIGPIPE` on Darwin) between two running Module Hosts configured via `host_channels` (or
+  `runtimeSetHostChannel`, G1132). Both endpoints must have completed `initialized` (`Ready`) before the Runtime sends
+  `lcn.carrier_channel_open`; direct realizations never match. `peer_module` and `peer_instance` are the Runtime's
+  authenticated records, never supplied by the peer.
+- **Ownership & lifetime:** ownership of `fd` transfers to the host program, which MUST close it when done. The three
+  strings are borrowed NUL-terminated UTF-8 strings valid only for the duration of the callback. When `on_channel` is
+  `NULL`, the kit closes the received descriptor immediately.
+- **Thread & teardown:** invoked on a dedicated per-member kit delivery thread (never on the carrier reader thread),
+  fed from a bounded queue (capacity 64; overflow closes and drops the descriptor rather than stalling the carrier).
+  At `release`, **before** `_MODULE_destroy` runs (in both default and `LCN_MEMBER_RETURN` modes), the kit closes the
+  queue, closes any undelivered descriptors, and joins the delivery thread so no `on_channel` callback can race with
+  or run after `_MODULE_destroy`. The callback must return promptly and must not call back into the kit.
+
 ## 7. Choosing the host program
 
 [G1121, G1122, G1123]
@@ -257,7 +275,7 @@ The Nix output `lcn-member` holds `lib/liblcn_member.so` (Linux) or `lib/liblcn_
 `@rpath/liblcn_member.dylib`), `include/lcn/member.h` and `lib/pkgconfig/lcn-member.pc`. C and C++. [G1124]
 
 ```c
-#define LCN_MEMBER_API_VERSION 1
+#define LCN_MEMBER_API_VERSION 2
 
 typedef struct lcn_member lcn_member_t;
 
@@ -271,6 +289,8 @@ typedef int (*lcn_member_before_load_fn)(void *host_data, const char *module,
     const char *hash_suite, const uint8_t *digest, size_t digest_len,
     const char *path, char *reason, size_t reason_cap);
 typedef void (*lcn_member_run_on_main_fn)(void *host_data, void (*fn)(void *), void *arg);
+typedef void (*lcn_member_channel_fn)(void *host_data, const char *channel,
+    const char *peer_module, const char *peer_instance, int fd);
 
 #define LCN_MEMBER_RETURN 1u  /* lcn_member_run returns at release instead of ending the process */
 
@@ -280,6 +300,7 @@ typedef struct {
   void *host_data;
   lcn_member_before_load_fn before_load;   /* NULL: every load is allowed */
   lcn_member_run_on_main_fn run_on_main;   /* NULL: the lifecycle thread */
+  lcn_member_channel_fn on_channel;        /* NULL: close received fd */
 } lcn_member_hooks_t;
 
 /* §3. Never returns on a failure. */
@@ -300,9 +321,9 @@ void lcn_member_free(lcn_member_t *m);   /* after lcn_member_run returned */
 const char *lcn_member_protocol(void);   /* §4's identifier */
 ```
 
-- **A struct's `size`** is the caller's `sizeof`, and must be this library's: a size smaller than version 1's
-  is refused, and so is a larger one, which comes from a newer header than the library (§4: build both from one
-  core revision).
+- **A struct's `size`** is the caller's `sizeof`, and must be this library's: a size smaller than this version's
+  (`lcn_member_fds_t` and `lcn_sandbox_extra_t` version 1; `lcn_member_hooks_t` version 2) is refused, and so is a
+  larger one, which comes from a newer header than the library (§4: build both from one core revision).
 - **`lcn_member_new` refuses fd 0, 1 or 2** as `listener`, `lock` or `system`: none is -1, and only a struct left
   at zero names them.
 - **The library holds its own Nim runtime,** started when it is loaded, and installs no signal handler (built

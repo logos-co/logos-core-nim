@@ -224,8 +224,11 @@ let
               return sigaction(sig, NULL, &sa) == 0 &&
                      (sa.sa_handler == SIG_DFL || sa.sa_handler == SIG_IGN);
             }
+            static void noop_channel(void *ud, const char *ch, const char *pm, const char *pi, int fd) {
+              (void)ud; (void)ch; (void)pm; (void)pi; (void)fd;
+            }
             int main(void) {
-              _Static_assert(LCN_MEMBER_API_VERSION == 1, "the header's version");
+              _Static_assert(LCN_MEMBER_API_VERSION == 2, "the header's version");
               const char *p = lcn_member_protocol();
               char err[256] = "";
               lcn_member_fds_t fds;
@@ -233,7 +236,7 @@ let
               fds.size = 4; /* smaller than version 1's */
               lcn_member_t *m = lcn_member_new(&fds, NULL, err, sizeof err);
               /* [G1124] A newer header's larger struct, and fd 0 named. */
-              char e2[256] = "", e3[256] = "", e4[256] = "";
+              char e2[256] = "", e3[256] = "", e4[256] = "", e5[256] = "";
               fds.size = sizeof fds + 4;
               int larger = lcn_member_new(&fds, NULL, e2, sizeof e2) == NULL &&
                            strstr(e2, "newer header") != NULL;
@@ -250,13 +253,17 @@ let
               lcn_member_hooks_t h;
               memset(&h, 0, sizeof h);
               h.size = sizeof h + 8;
+              h.on_channel = noop_channel;
               int hooks = pair && lcn_member_new(&fds, &h, e4, sizeof e4) == NULL &&
                           strstr(e4, "newer header") != NULL;
+              h.size = sizeof h - sizeof(void *); /* version 1 size rejected by version 2 */
+              int hooks_old = pair && lcn_member_new(&fds, &h, e5, sizeof e5) == NULL &&
+                              strstr(e5, "version 2") != NULL;
               int ok = strncmp(p, "lcn.carrier/", 12) == 0 && strlen(p) == 12 + 64 && m == NULL &&
-                       strstr(err, "version 1") != NULL && larger && low && hooks &&
+                       strstr(err, "version 1") != NULL && larger && low && hooks && hooks_old &&
                        dfl(SIGINT) && dfl(SIGSEGV) && dfl(SIGPIPE) && dfl(SIGBUS);
-              printf("protocol=%s err=%s larger=%d low=%d hooks=%d ok=%d\n", p, err, larger, low,
-                     hooks, ok);
+              printf("protocol=%s err=%s larger=%d low=%d hooks=%d hooks_old=%d ok=%d\n", p, err, larger, low,
+                     hooks, hooks_old, ok);
               return ok ? 0 : 1;
             }
           EOF

@@ -1,0 +1,16 @@
+; The constraints of logos-core-nim.display (logos-core-nim.permission-profile.v3;
+; CAP-0021, CAP-0083, CAP-0084; CA l.398, l.401-405; DECISIONS G1134;
+; docs/PERMISSIONS.md).
+; - Empty map `{}`: display-provider channel plus read-only system font and
+;   time-zone paths for software rendering (no GPU /dev/dri, no D-Bus,
+;   no user home fonts).
+; - Optional `features`: non-empty deterministic-CBOR set of additional UI
+;   integration capabilities ("clipboard", "input-method", "notifications").
+;   Additive polarity: an absent `features` field means the empty set `{}`
+;   (narrowest), never unconstrained. Containment: `narrow.features` is a
+;   subset of `broad.features`. Core fails closed if any listed feature cannot
+;   be enforced by the active OS sandbox backend.
+
+lcn_permissions.display = {
+  ? features: [* ("clipboard" / "input-method" / "notifications")],
+}

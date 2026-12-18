@@ -56,14 +56,25 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/xattr.h>
+#ifndef FS_IOC32_SETFLAGS
+#define FS_IOC32_SETFLAGS _IOW('f', 2, int)
+#endif
+#endif
 
 #include "lcn/member.h"
 
@@ -74,24 +85,187 @@ extern void NimMain(void);
 
 static const char *record_path;
 static const char *refuse_reason;
+static const char *channel_role;
+static const char *channel_send_file;
+static const char *channel_barrier;
+static int channel_report_fd = -1;
+static int main_seq = 0;
 static pthread_mutex_t record_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t main_thread;
 
 static void record(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 static void record(const char *fmt, ...) {
-  if (!record_path) return;
+  if (!record_path && channel_report_fd < 0) return;
   pthread_mutex_lock(&record_lock);
-  FILE *f = fopen(record_path, "a");
-  if (f) {
+  if (record_path) {
+    FILE *f = fopen(record_path, "a");
+    if (f) {
+      va_list ap;
+      va_start(ap, fmt);
+      vfprintf(f, fmt, ap);
+      va_end(ap);
+      fputc('\n', f);
+      fclose(f);
+    }
+  }
+  if (channel_report_fd >= 0) {
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
+    vdprintf(channel_report_fd, fmt, ap);
     va_end(ap);
-    fputc('\n', f);
-    fclose(f);
+    dprintf(channel_report_fd, "\n");
   }
   pthread_mutex_unlock(&record_lock);
+}
+
+static int wait_fd_ready(int fd, short ev, int timeout_ms) {
+  struct pollfd p;
+  p.fd = fd;
+  p.events = ev;
+  p.revents = 0;
+  for (;;) {
+    int r = poll(&p, 1, timeout_ms);
+    if (r < 0 && errno == EINTR) continue;
+    return r;
+  }
+}
+
+static int send_msg_with_opt_fd(int sock, const char *msg, size_t len, int pass_fd) {
+  struct iovec iov;
+  iov.iov_base = (void *)msg;
+  iov.iov_len = len;
+  struct msghdr m;
+  memset(&m, 0, sizeof m);
+  m.msg_iov = &iov;
+  m.msg_iovlen = 1;
+  union {
+    char buf[CMSG_SPACE(sizeof(int))];
+    struct cmsghdr align;
+  } u;
+  if (pass_fd >= 0) {
+    memset(&u, 0, sizeof u);
+    m.msg_control = u.buf;
+    m.msg_controllen = sizeof u.buf;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &pass_fd, sizeof(int));
+  }
+  if (wait_fd_ready(sock, POLLOUT, 3000) <= 0) return -1;
+  ssize_t n;
+  do {
+    n = sendmsg(sock, &m, 0);
+  } while (n < 0 && errno == EINTR);
+  return n == (ssize_t)len ? 0 : -1;
+}
+
+static ssize_t recv_msg_with_opt_fd(int sock, char *buf, size_t cap, int *out_fd) {
+  *out_fd = -1;
+  if (wait_fd_ready(sock, POLLIN, 3000) <= 0) return -1;
+  struct iovec iov;
+  iov.iov_base = buf;
+  iov.iov_len = cap;
+  struct msghdr m;
+  memset(&m, 0, sizeof m);
+  m.msg_iov = &iov;
+  m.msg_iovlen = 1;
+  union {
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    struct cmsghdr align;
+  } u;
+  memset(&u, 0, sizeof u);
+  m.msg_control = u.cbuf;
+  m.msg_controllen = sizeof u.cbuf;
+  ssize_t n;
+  do {
+    n = recvmsg(sock, &m, 0);
+  } while (n < 0 && errno == EINTR);
+  if (n > 0) {
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c != NULL; c = CMSG_NXTHDR(&m, c)) {
+      if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+          c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+        int fd = -1;
+        memcpy(&fd, CMSG_DATA(c), sizeof(int));
+        *out_fd = fd;
+        break;
+      }
+    }
+  }
+  return n;
+}
+
+static void on_channel(void *host_data, const char *channel,
+                       const char *peer_module, const char *peer_instance,
+                       int fd) {
+  (void)host_data;
+  record("channel %s %s %s fd=%d", channel, peer_module, peer_instance, fd);
+  if (channel_barrier) {
+    FILE *bf = fopen(channel_barrier, "w");
+    if (bf) fclose(bf);
+    char go_path[512];
+    snprintf(go_path, sizeof go_path, "%s.go", channel_barrier);
+    while (access(go_path, F_OK) != 0) {
+      usleep(5000);
+    }
+    record("channel_barrier_done %s", channel);
+    close(fd);
+    return;
+  }
+  if (channel_role && strcmp(channel_role, "send") == 0) {
+    int pass_fd = -1;
+    if (channel_send_file) pass_fd = open(channel_send_file, O_RDONLY | O_CLOEXEC);
+    int s_ok = (send_msg_with_opt_fd(fd, "ping", 4, pass_fd) == 0);
+    if (pass_fd >= 0) close(pass_fd);
+    char reply[96] = "";
+    int rfd = -1;
+    ssize_t rn = recv_msg_with_opt_fd(fd, reply, sizeof reply - 1, &rfd);
+    if (rfd >= 0) close(rfd);
+    if (rn > 0) reply[rn] = '\0';
+    record("channel_io %s %s ok=%d reply=%s", channel, peer_instance,
+           s_ok && rn >= 4 && strncmp(reply, "pong", 4) == 0, rn > 0 ? reply : "-");
+    close(fd);
+    return;
+  }
+  if (channel_role && strcmp(channel_role, "recv") == 0) {
+    char buf[32] = "";
+    int rfd = -1;
+    ssize_t n = recv_msg_with_opt_fd(fd, buf, sizeof buf - 1, &rfd);
+    if (n > 0) buf[n] = '\0';
+    char fbuf[64] = "-";
+    char out[96];
+    if (rfd >= 0) {
+      ssize_t fn = read(rfd, fbuf, sizeof fbuf - 1);
+      if (fn >= 0) fbuf[fn] = '\0';
+      close(rfd);
+      snprintf(out, sizeof out, "pong:%s", fbuf);
+    } else {
+      snprintf(out, sizeof out, "pong");
+    }
+    int w_ok = (n > 0 && send_msg_with_opt_fd(fd, out, strlen(out), -1) == 0);
+    record("channel_io %s %s got=%s fd=%s ok=%d", channel, peer_instance,
+           n > 0 ? buf : "-", fbuf, w_ok);
+    close(fd);
+    return;
+  }
+  if (channel_role && strcmp(channel_role, "hold") == 0) {
+    /* Keep fd open for the host's lifetime so the peer sees EOF only when this host exits. */
+    return;
+  }
+  if (channel_role && strcmp(channel_role, "eof") == 0) {
+    char buf[16];
+    ssize_t n = -1;
+    if (wait_fd_ready(fd, POLLIN, 5000) > 0) {
+      do {
+        n = read(fd, buf, sizeof buf);
+      } while (n < 0 && errno == EINTR);
+    }
+    record("channel_eof %s %s n=%zd", channel, peer_instance, n);
+    close(fd);
+    return;
+  }
+  close(fd);
 }
 
 static int before_load(void *host_data, const char *module, const char *suite,
@@ -138,6 +312,7 @@ static void main_loop(void) {
     main_call_t *c = pending;
     pthread_mutex_unlock(&loop_lock);
     record("on_main %d", pthread_equal(pthread_self(), main_thread) ? 1 : 0);
+    if (channel_barrier) record("on_main_seq %d", ++main_seq);
     c->fn(c->arg);
     pthread_mutex_lock(&loop_lock);
     c->done = 1;
@@ -241,11 +416,13 @@ int main(int argc, char **argv) {
   int main_loop_wanted = 0;
   int skip_sandbox = 0;
   int second_first = 0;
+  int on_channel_wanted = 0;
   const char *second = NULL;
   const char *sb_read[8], *sb_probe[8];
   size_t n_read = 0, n_probe = 0;
   const char *sb_keep = NULL, *sb_keep_file = NULL, *sb_keep_listen = NULL;
   const char *sb_open = NULL, *sb_dlopen = NULL, *sb_exec = NULL;
+  const char *sb_write_probe = NULL, *sb_meta_probe = NULL;
   int sb_keep_dgram = 0, sb_keep_fd = -1, sb_thread = 0, sb_new_member = 0;
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
@@ -253,10 +430,21 @@ int main(int argc, char **argv) {
     else if (strncmp(a, "--refuse-load=", 14) == 0) refuse_reason = a + 14;
     else if (strcmp(a, "--main-loop") == 0) main_loop_wanted = 1;
     else if (strcmp(a, "--skip-sandbox") == 0) skip_sandbox = 1;
-    else if (strncmp(a, "--two-members=", 14) == 0) second = a + 14;
+    else if (strcmp(a, "--on-channel") == 0) on_channel_wanted = 1;
+    else if (strncmp(a, "--channel-role=", 15) == 0) {
+      on_channel_wanted = 1;
+      channel_role = a + 15;
+    } else if (strncmp(a, "--channel-send-file=", 20) == 0) {
+      channel_send_file = a + 20;
+    } else if (strncmp(a, "--channel-barrier=", 18) == 0) {
+      on_channel_wanted = 1;
+      channel_barrier = a + 18;
+    } else if (strncmp(a, "--two-members=", 14) == 0) second = a + 14;
     else if (strcmp(a, "--second-first") == 0) second_first = 1;
     else if (strncmp(a, "--sandbox-read=", 15) == 0 && n_read < 8) sb_read[n_read++] = a + 15;
     else if (strncmp(a, "--sandbox-probe=", 16) == 0 && n_probe < 8) sb_probe[n_probe++] = a + 16;
+    else if (strncmp(a, "--sandbox-write-probe=", 22) == 0) sb_write_probe = a + 22;
+    else if (strncmp(a, "--sandbox-meta-probe=", 21) == 0) sb_meta_probe = a + 21;
     else if (strncmp(a, "--sandbox-keep=", 15) == 0) sb_keep = a + 15;
     else if (strncmp(a, "--sandbox-keep-file=", 20) == 0) sb_keep_file = a + 20;
     else if (strncmp(a, "--sandbox-keep-listen=", 22) == 0) sb_keep_listen = a + 22;
@@ -277,6 +465,7 @@ int main(int argc, char **argv) {
   hooks.flags = LCN_MEMBER_RETURN;
   hooks.before_load = before_load;
   if (main_loop_wanted) hooks.run_on_main = run_on_main;
+  if (on_channel_wanted) hooks.on_channel = on_channel;
 
   char err[512];
   member_run_t runs[2];
@@ -346,6 +535,55 @@ int main(int argc, char **argv) {
       if (f >= 0) close(f);
       dprintf(report, "read %s %d\n", sb_probe[i], ok);
     }
+    if (sb_write_probe) {
+      int f = open(sb_write_probe, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+      int ok = f >= 0;
+      if (f >= 0) close(f);
+      dprintf(report, "write %s %d\n", sb_write_probe, ok);
+    }
+#ifdef __linux__
+    if (sb_meta_probe) {
+      int f = open(sb_meta_probe, O_RDONLY | O_CLOEXEC);
+      if (f < 0) {
+        dprintf(report, "meta open_err %d\n", errno);
+      } else {
+        errno = 0;
+        int rc_chmod = fchmod(f, 0600);
+        int e_chmod = rc_chmod == 0 ? 0 : errno;
+        struct timespec ts[2] = {{0, UTIME_NOW}, {0, UTIME_NOW}};
+        errno = 0;
+        int rc_utime = futimens(f, ts);
+        int e_utime = rc_utime == 0 ? 0 : errno;
+        errno = 0;
+        int rc_xattr = fsetxattr(f, "user.lcn_test", "1", 1, 0);
+        int e_xattr = rc_xattr == 0 ? 0 : errno;
+        long fl = 0;
+        errno = 0;
+        int rc_ioc = ioctl(f, FS_IOC_SETFLAGS, &fl);
+        int e_ioc = rc_ioc == 0 ? 0 : errno;
+        int fl32 = 0;
+        errno = 0;
+        int rc_ioc32 = ioctl(f, FS_IOC32_SETFLAGS, &fl32);
+        int e_ioc32 = rc_ioc32 == 0 ? 0 : errno;
+        close(f);
+        int mfd = memfd_create("lcn_wl_shm", MFD_CLOEXEC);
+        int shm_ok = 0;
+        if (mfd >= 0) {
+          if (ftruncate(mfd, 4096) == 0) {
+            void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+            if (p != MAP_FAILED) {
+              ((char *)p)[0] = 42;
+              munmap(p, 4096);
+              shm_ok = 1;
+            }
+          }
+          close(mfd);
+        }
+        dprintf(report, "meta fchmod=%d futimens=%d fsetxattr=%d ioc=%d ioc32=%d shm=%d\n",
+                e_chmod, e_utime, e_xattr, e_ioc, e_ioc32, shm_ok);
+      }
+    }
+#endif
     if (sb_dlopen) {
       void *h = dlopen(sb_dlopen, RTLD_NOW | RTLD_LOCAL);
       int (*value)(void) = h ? (int (*)(void))dlsym(h, "lcn_probe_value") : NULL;
@@ -377,6 +615,9 @@ int main(int argc, char **argv) {
       dprintf(report, "new_member %d %s\n", x != NULL, why);
     }
     dprintf(report, "end\n");
+    if (on_channel_wanted) {
+      channel_report_fd = report;
+    }
   }
 
   if (second && !second_first) {

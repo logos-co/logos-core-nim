@@ -758,6 +758,8 @@ proc launch(h: ptr HostRuntime): LogosResult =
     hostPrograms: c.hostPrograms,
     hostAssignments: c.hostAssignments,
     requireHostAssignment: c.requireHostAssignment,
+    hostChannels: c.hostChannels,
+    resourceFolders: c.resourceFolders,
     permissions: c.permissions,
     initialSettings: c.initialSettings,
     defaultPackagePermissions: c.defaultPackagePermissions,
@@ -1285,6 +1287,56 @@ proc runtimeSetHostProgram*(
   if e == nil:
     return err(engineError(ecNotReady, "the Runtime has not started"))
   e.setHostProgram(module, program)
+
+proc runtimeSetHostChannel*(
+    rt: ptr LogosRuntimeHandle,
+    name, module, targetModule: string,
+    targetInstance: Opt[string] = Opt.none(string),
+    requireDisplay = false,
+): Result[void, EngineError] =
+  ## [IMPL-DECISION G1132; C2-C5] In-process hosts only (not exported in
+  ## `liblogos_runtime`): upserts a module-wide host channel rule for subsequent
+  ## `Ready` transitions (does not retroactively push to already-running pairs).
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.setHostChannel(
+    HostChannelRule(
+      name: name,
+      module: module,
+      targetModule: targetModule,
+      targetInstance: targetInstance,
+      requireDisplay: requireDisplay,
+    )
+  )
+
+proc runtimeRemoveHostChannel*(
+    rt: ptr LogosRuntimeHandle, name, module: string
+): Result[void, EngineError] =
+  ## [IMPL-DECISION G1132; C2-C5] In-process hosts only (not exported in
+  ## `liblogos_runtime`): removes module-wide host channel rules matching
+  ## `(name, module)`.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.removeHostChannel(name, module)
+
+proc runtimeSetResourceFolder*(
+    rt: ptr LogosRuntimeHandle, module: string, path: Opt[string]
+): Result[void, EngineError] =
+  ## [IMPL-DECISION G1133; C2-C5] In-process hosts only (not exported in
+  ## `liblogos_runtime`): sets or clears `module`'s read-only packaged resource
+  ## folder for future sandboxed starts.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.setResourceFolder(module, path)
 
 proc runtimeReplaceProtectedInput*(
     rt: ptr LogosRuntimeHandle, instance: string, data: openArray[byte]

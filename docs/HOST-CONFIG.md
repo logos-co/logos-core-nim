@@ -86,12 +86,33 @@ lcn.app_config = {
   ; instance's entry once (a listed instance under its own module), each
   ; program one runtime.host_programs defines, never the Module Loader.
   ? host_program_assignments: [* lcn.app_host_program_assignment],
+  ; [G1130, G1131] Protected named AF_UNIX SOCK_STREAM channels between two
+  ; modules' running Module Hosts (POSIX only; refused elsewhere).
+  ? host_channels: [* lcn.app_host_channel],
+  ; [G1133; PM l.1181-1190] Protected read-only packaged resource folders for
+  ; sandboxed modules (canonical absolute directories, no execute).
+  ? resource_folders: [* lcn.app_resource_folder],
 }
 
 lcn.app_host_program_assignment = {
   module: tstr .size (1..64),
   ? instance: lcn.app_instance_id,
   program: tstr .size (1..64),
+}
+
+lcn.app_host_channel = {
+  name: tstr .size (1..64),
+  module: tstr .size (1..64),
+  ? instance: lcn.app_instance_id,
+  target_module: tstr .size (1..64),
+  ? target_instance: lcn.app_instance_id,
+  ? require_display: bool,
+}
+
+lcn.app_resource_folder = {
+  module: tstr .size (1..64),
+  ? instance: lcn.app_instance_id,
+  path: lcn.app_path,
 }
 
 lcn.app_runtime = {
@@ -285,7 +306,7 @@ lcn.app_remote_facade_target = {
 ; is ascending by permission name and names only defined permissions the
 ; Runtime enforces; it may be empty.
 lcn.app_permissions = {
-  profile: "logos-core-nim.permission-profile.v1" / "logos-core-nim.permission-profile.v2",
+  profile: "logos-core-nim.permission-profile.v1" / "logos-core-nim.permission-profile.v2" / "logos-core-nim.permission-profile.v3",
   ? initial: [* lcn.app_initial_settings],
   ; [5-8] Protected fallback initial settings for package-backed instances that
   ; have no instance or module entry in `initial` (R l.2468-2470; Batch D4/D1).
@@ -498,7 +519,7 @@ G229). Present:
 
 | Field | Meaning |
 |---|---|
-| `profile` | The profile this library ships, `logos-core-nim.permission-profile.v1`: one permission, `logos-core-nim.host-ambient`, which every realization must hold. Under `capability-authority` the authority gets the same profile, so a policy can name permissions (`docs/AUTHORITY-POLICY.md`). |
+| `profile` | A profile this library ships: `logos-core-nim.permission-profile.v1` (`host-ambient` only), `logos-core-nim.permission-profile.v2` (adds the desktop sandbox permissions `fs-read`, `fs-write`, `net-outbound`, `net-listen`, `process-spawn`, `resources`), or `logos-core-nim.permission-profile.v3` (adds `logos-core-nim.display`, DECISIONS G1134-G1136). Under `capability-authority` the authority gets the same profile, so a policy can name permissions (`docs/AUTHORITY-POLICY.md`, `docs/PERMISSIONS.md`). |
 | `initial` | The settings a new instance is created with (RUNTIME l.2470): the entry naming its `instance`, else the entry for its `module` without `instance`, else `default_package_permissions` (for a package-backed instance when set), else revision 1 with no permission (l.2468). Never its `requested_permissions` or a declaration (RUNTIME l.2470). Each entry's `permissions` is ascending by permission name, names only permissions the profile defines and the Runtime enforces, with constraints the definition admits, and may be empty, so an instance entry can withdraw what its module's entry gives. |
 | `default_package_permissions` | Optional protected fallback initial settings applied to any package-backed instance that has neither an instance entry nor a module entry in `initial` (Batch D4/D1; DECISIONS G694). Checked with the same ordering, definition and constraint rules as `initial[*].permissions`. |
 
@@ -944,6 +965,28 @@ built-in modules is selected in its own way:
   module that allows one instance per process lifetime (storage, delivery, rln) gets an override of kind
   `"disabled"` in the provisioned value. Its failure is then a diagnostic line, "*instance*: the
   restart policy is disabled: no recovery", and no `recover_module` follows.
+
+### `host_channels`
+
+[IMPL; DECISIONS G1129-G1132] Optional array of named local socketpair rules (`lcn.app_host_channel`) that the Runtime opens between two hosted Module Host processes and delivers over their carriers (`lcn.carrier_channel_open` with `SCM_RIGHTS` on POSIX; not supported on Windows or direct-static builds).
+
+| Field | Meaning |
+|---|---|
+| `name` | Channel identifier (`[a-z0-9._-]`, 1..64 bytes). Unique per `(name, module)` across the array. |
+| `module` | Initiating hosted module name (INTERFACE §1.5, never `logos_module_loader`). |
+| `target_module` | Target hosted module name (INTERFACE §1.5, never `logos_module_loader`, distinct from `module`). |
+| `require_display` | Optional `true`: when set, the Runtime opens the channel only if the `module` instance holds `logos-core-nim.display` in its admitted permission snapshot (`get_execution_permissions`). Requires a `v3` permission profile or absent when false. |
+
+- **Symmetric pairing on Ready.** Whenever an instance `I` of `module` reaches `Ready` while an instance `T` of `target_module` is `Ready` — or `T` reaches `Ready` while `I` is `Ready` — and both are hosted processes on POSIX (direct instances are never paired), the Runtime creates one `AF_UNIX` `SOCK_STREAM` socketpair, sends one end to `I`'s host (`peer_module = target_module`, `peer_instance = T.id`) and the other end to `T`'s host (`peer_module = module`, `peer_instance = I.id`), and closes both parent ends unconditionally. Each host invokes its `lcn_member_hooks_t.on_channel` callback (`docs/HOST-PROGRAM.md` §6.3) on a dedicated delivery thread; the Runtime never inspects bytes on the pair.
+- **Run-time updates.** An in-process embedding host may call `runtimeSetHostChannel` / `runtimeRemoveHostChannel` (`runtime/host.nim`, not exported from `liblogos_runtime`). Changes are serialized on the Runtime thread and apply to subsequent `Ready` transitions; they do not open channels retroactively for pairs already `Ready` nor close channels already delivered.
+
+### `resource_folders`
+
+[IMPL; DECISIONS G1133] Optional array of read-only, non-executable resource directories (`lcn.app_resource_folder`) assigned per module (`{ module, path }`, unique by `module`, never `logos_module_loader`).
+
+- **Validation and overlap exclusion.** `path` must be a canonical absolute directory (no symlink components, not `/`, `S_ISDIR`), and must not overlap (equal, ancestor, or descendant) `work_dir`, `store_dir`, `endpoint_dir`, `state_root`, any `state_dir`, any `fs-write` grant, the staged artifact directory, the host executable directory, or any host read-only path. Both the Runtime (`compileSandboxPolicy`) and the host lockdown (`sandbox_linux.c`, `sandbox_darwin.c`) verify these invariants independently.
+- **Sandbox enforcement.** On Linux Landlock and macOS Seatbelt, the sandbox grants read-only directory access (`fs_read` without execute; on macOS with explicit trailing `(deny file-map-executable ...)` and `(deny process-exec ...)`) even when `process-spawn` is granted (PM §9.3 l.1189). `sandboxSnapshotDigest` binds `resource_dir`.
+- **Run-time updates.** An in-process embedding host may call `runtimeSetResourceFolder(rt, module, path)` (`runtime/host.nim`, not exported from `liblogos_runtime`). Changes are serialized on the Runtime thread and apply to subsequent starts.
 
 ## Module configuration
 

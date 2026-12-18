@@ -33,7 +33,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[atomics, strutils]
+import std/[atomics, locks, strutils]
 from std/unicode import validateUtf8
 when defined(posix):
   import std/posix
@@ -73,6 +73,7 @@ const
   LockFd* = cint(5)
   SystemFd* = cint(6) ## [G492] the system-service listener
   FirstHighFd = cint(64)
+  MaxQueuedChannels = 64 ## [G1129] bounded per-member channel delivery queue
 
 when defined(windows):
   var parentWatchThread: Thread[uint64] ## the process's, not a member's
@@ -113,12 +114,19 @@ type
     ## [G1116; docs/HOST-PROGRAM.md §6.2] Runs `fn(arg)` on the program's main
     ## thread and returns after it.
 
+  ChannelFn* = proc(
+    hostData: pointer, channel, peerModule, peerInstance: cstring, fd: cint
+  ) {.cdecl, gcsafe, raises: [].}
+    ## [G1129; docs/HOST-PROGRAM.md §6.3] Runtime delivered one end of a
+    ## configured host channel. Ownership of `fd` transfers to the host program.
+
   MemberHooks* = object
     ## [G1111] What a host program gives a member; the plain host gives none.
     flags*: uint32 ## `MemberReturn`
     hostData*: pointer
     beforeLoad*: BeforeLoadFn ## nil: every load is allowed
     runOnMain*: RunOnMainFn ## nil: the lifecycle thread runs the entries
+    onChannel*: ChannelFn ## [G1129] nil: close received channel fd
 
   MemberFds* = object
     ## [G1111; docs/HOST-PROGRAM.md §3] What the process duties found.
@@ -146,9 +154,23 @@ type
     res: LogosResult
     ran: bool ## the entry ran (`runMainCall`), which `onMain` checks
 
+  QueuedChannel = object
+    channel: cstring
+    peerModule: cstring
+    peerInstance: cstring
+    fd: cint
+
   LifeState = object ## [G1110] One member's lifecycle and descriptors.
     lifeCh: ptr Channel[seq[byte]]
     lifeThread: Thread[Member]
+    chanLock: Lock
+    chanCond: Cond
+    chanBuf: array[MaxQueuedChannels, QueuedChannel]
+    chanHead, chanCount: int
+    chanClosed: bool
+    chanThreadStarted: bool
+    chanThreadJoined: bool
+    chanThread: Thread[Member]
     maxPayloadDepth: int ## [plan §2.7] what `init` carried, for the endpoint's checks
     sandboxActive: bool ## [Track B; B-C2] set on main thread before spawning threads
     sandboxArtifactPath: cstring ## shared immutable copy set before spawning threads
@@ -511,9 +533,16 @@ proc wakeCarrierLoop() =
     var b = 1'u8
     discard posix.write(lifeState.wakeWrite, addr b, 1)
 
+proc closeChannels() {.gcsafe.}
+proc enqueueChannel(ch: LcnCarrierChannelOpen, fd: cint) {.gcsafe.}
+
 proc release(life: var Lifecycle, m: LcnCarrierRelease) =
   ## [SPEC LOADER §9 (LDR-0119)] `_MODULE_destroy` exactly once, then
   ## `released` and a clean exit.
+  # [G1129; C2-C2] Drain/join `on_channel` delivery BEFORE `_MODULE_destroy`
+  # in both default and `LCN_MEMBER_RETURN` modes so no channel callback races
+  # with member teardown.
+  closeChannels()
   if life.phase == phActive:
     # [IMPL-DECISION G267] The host itself waits before `_MODULE_destroy`,
     # whatever the Runtime already waited for: the dispatched calls
@@ -635,6 +664,25 @@ proc route(f: var seq[byte], receivedFds: var seq[cint], ctruncCount: var int) =
       lifeCh[].send(f)
     except Exception:
       carrierLost("the lifecycle queue failed")
+  of K.lcn_Carrier_channel_open:
+    let ch = m.arm_lcn_Carrier_channel_open
+    when defined(posix):
+      var fd: cint = -1
+      if receivedFds.len > 0:
+        fd = receivedFds[0]
+        receivedFds.delete(0)
+      elif ctruncCount > 0:
+        # [G1129; C2-C2] Ancillary SCM_RIGHTS fd truncated (e.g. RLIMIT_NOFILE):
+        # drop this channel_open cleanly without invoking on_channel(-1) or
+        # crashing the host.
+        dec ctruncCount
+        fd = -1
+      else:
+        carrierLost("channel_open missing SCM_RIGHTS fd")
+      if fd >= 0:
+        enqueueChannel(ch, fd)
+    else:
+      carrierLost("channel_open is only supported on POSIX")
   of K.lcn_Carrier_rc_reply:
     let r = m.arm_lcn_Carrier_rc_reply
     answered(r.id, answerOf(r))
@@ -731,7 +779,102 @@ proc sharedCopy(s: string): cstring =
     copyMem(p, unsafeAddr s[0], s.len)
   p
 
+proc freeChannelItem(item: var QueuedChannel) =
+  if item.channel != nil:
+    deallocShared(item.channel)
+    item.channel = nil
+  if item.peerModule != nil:
+    deallocShared(item.peerModule)
+    item.peerModule = nil
+  if item.peerInstance != nil:
+    deallocShared(item.peerInstance)
+    item.peerInstance = nil
+
+proc channelDeliveryMain(m: Member) {.thread.} =
+  ## [G1129; C2-C2] Dedicated per-member channel delivery thread (never the
+  ## carrier reader thread). Drained and joined before `_MODULE_destroy`.
+  enterMember(m)
+  defer:
+    releasePerThread()
+  let life = lifeState
+  while true:
+    var item: QueuedChannel
+    var haveItem = false
+    withLock life.chanLock:
+      while life.chanCount == 0 and not life.chanClosed:
+        wait(life.chanCond, life.chanLock)
+      if life.chanClosed:
+        break
+      item = life.chanBuf[life.chanHead]
+      life.chanBuf[life.chanHead] = QueuedChannel(fd: -1)
+      life.chanHead = (life.chanHead + 1) mod MaxQueuedChannels
+      dec life.chanCount
+      haveItem = true
+    if haveItem:
+      let h = life.hooks
+      if not h.onChannel.isNil:
+        h.onChannel(
+          h.hostData, item.channel, item.peerModule, item.peerInstance, item.fd
+        )
+      elif item.fd >= 0:
+        discard fdClose(item.fd)
+      freeChannelItem(item)
+
+proc enqueueChannel(ch: LcnCarrierChannelOpen, fd: cint) =
+  ## [G1129; C2-C2] Carrier reader thread: enqueue received channel fd for
+  ## delivery on `chanThread`, or close immediately if no hook, closed, or full.
+  if fd < 0:
+    return
+  let life = lifeState
+  if life.hooks.onChannel.isNil:
+    discard fdClose(fd)
+    return
+  var dropped = false
+  withLock life.chanLock:
+    if life.chanClosed or not life.chanThreadStarted or
+        life.chanCount >= MaxQueuedChannels:
+      dropped = true
+    else:
+      let idx = (life.chanHead + life.chanCount) mod MaxQueuedChannels
+      life.chanBuf[idx] = QueuedChannel(
+        channel: sharedCopy(ch.channel),
+        peerModule: sharedCopy(ch.peer_module),
+        peerInstance: sharedCopy(ch.peer_instance),
+        fd: fd,
+      )
+      inc life.chanCount
+      signal(life.chanCond)
+  if dropped:
+    discard fdClose(fd)
+
+proc closeChannels() {.gcsafe.} =
+  ## [G1129; C2-C2] Idempotent: closes the channel queue, closes any undelivered
+  ## fds, and joins the delivery thread so any in-flight `on_channel` finishes
+  ## before `_MODULE_destroy` (or `memberFree`).
+  let life = lifeState
+  var needJoin = false
+  var leftover: seq[QueuedChannel]
+  withLock life.chanLock:
+    life.chanClosed = true
+    while life.chanCount > 0:
+      leftover.add(life.chanBuf[life.chanHead])
+      life.chanBuf[life.chanHead] = QueuedChannel(fd: -1)
+      life.chanHead = (life.chanHead + 1) mod MaxQueuedChannels
+      dec life.chanCount
+    if life.chanThreadStarted and not life.chanThreadJoined:
+      life.chanThreadJoined = true
+      needJoin = true
+    signal(life.chanCond)
+  for i in 0 ..< leftover.len:
+    if leftover[i].fd >= 0:
+      discard fdClose(leftover[i].fd)
+    freeChannelItem(leftover[i])
+  if needJoin:
+    joinThread(life.chanThread)
+
 proc policyFromMsg(sb: LcnCarrierSandbox): SandboxPolicy =
+  result.resourceDir = sb.resource_dir.get("")
+  result.display = sb.display.get(false)
   result.fsRead = sb.fs_read.get(@[])
   result.fsWrite = sb.fs_write.get(@[])
   result.netOutbound = NetRule(
@@ -1085,6 +1228,10 @@ proc memberNew*(fds: MemberFds, hooks: MemberHooks): Member =
   life.sandboxWanted = fds.sandbox
   life.wakeRead = -1
   life.wakeWrite = -1
+  initLock(life.chanLock)
+  initCond(life.chanCond)
+  for i in 0 ..< MaxQueuedChannels:
+    life.chanBuf[i].fd = -1
   result.parts[mpLife] = life
 
 proc takeCarry(
@@ -1259,6 +1406,15 @@ proc memberRun*(m: Member): cint =
       carrierLost("the return mode is for Linux and macOS")
   lifeCh = createShared(Channel[seq[byte]])
   lifeCh[].open()
+  if not life.hooks.onChannel.isNil:
+    try:
+      withLock life.chanLock:
+        life.chanThreadStarted = true
+      createThread(life.chanThread, channelDeliveryMain, m)
+    except Exception:
+      withLock life.chanLock:
+        life.chanThreadStarted = false
+      carrierLost("the channel delivery thread cannot start")
   try:
     createThread(lifeThread, lifecycleMain, m)
   except Exception:
@@ -1273,7 +1429,9 @@ proc memberRun*(m: Member): cint =
     discard
   joinThread(lifeThread)
   # An `_MODULE_init` that failed without a context never reached
-  # `destroyOnMain`: its callouts close here, before the threads stop.
+  # `destroyOnMain`: its callouts and channel delivery close here, before the
+  # threads stop.
+  closeChannels()
   closeAllCallouts()
   stopServing()
   stopEndpointPools()
@@ -1290,6 +1448,7 @@ proc memberFree*(m: Member) =
   if m == nil:
     return
   memberScope(m)
+  closeChannels()
   let life = lifeState
   if life.carry != nil:
     freeWiped(life.carry, life.carryLen)

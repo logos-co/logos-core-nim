@@ -614,7 +614,7 @@ proc loadPermissionsFile(
     return err(path & ": not Logos deterministic CBOR: " & $error)
   if v.kind != ckArray:
     return err(path & ": expected a CBOR array of requested_permission maps")
-  let v2 = profileV2()
+  let v3 = profileV3()
   for i, item in v.items:
     if item.kind != ckMap:
       return err(path & ": entry " & $i & " is not a CBOR map")
@@ -645,11 +645,11 @@ proc loadPermissionsFile(
         path & ": entry " & $i & " (" & permName &
           ") constraints are not Logos deterministic CBOR: " & $error
       )
-    if v2.defines(permName):
-      v2.validate(permName, cBytes).isOkOr:
+    if v3.defines(permName):
+      v3.validate(permName, cBytes).isOkOr:
         return err(
           path & ": entry " & $i & " (" & permName &
-            ") constraints do not conform to permission-profile.v2: " & $error
+            ") constraints do not conform to permission-profile.v3: " & $error
         )
     var pe =
       @[(cbor("permission"), cbor(permName)), (cbor("constraints"), cbor(cBytes))]

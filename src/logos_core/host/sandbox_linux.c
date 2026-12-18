@@ -24,6 +24,7 @@
 #include <limits.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
+#include <linux/fs.h>
 #include <linux/seccomp.h>
 #include <sched.h>
 #include <sys/ioctl.h>
@@ -88,6 +89,15 @@
 #endif
 #ifndef SIOCSPGRP
 #define SIOCSPGRP 0x8902
+#endif
+#ifndef FS_IOC_SETFLAGS
+#define FS_IOC_SETFLAGS _IOW('f', 2, long)
+#endif
+#ifndef FS_IOC32_SETFLAGS
+#define FS_IOC32_SETFLAGS _IOW('f', 2, int)
+#endif
+#ifndef FS_IOC_FSSETXATTR
+#define FS_IOC_FSSETXATTR _IOW('X', 32, struct fsxattr)
 #endif
 
 #define LCN_LL_CREATE_RULESET_VERSION (1U << 0)
@@ -284,6 +294,76 @@ static int add_ll_path(int ruleset_fd, const char *path, uint64_t access,
   if (r != 0) {
     if (!required) return 0;
     set_err_errno(errbuf, errcap, "landlock_add_rule(path)", e);
+    return -1;
+  }
+  return 0;
+}
+
+/* [G1133; C2-C3; PM l.1181-1190] Packaged resource folder: canonical, non-root,
+   opened O_NOFOLLOW, verified via /proc/self/fd, and strictly a directory
+   (S_ISDIR). Error messages never echo host paths (LOADER l.633-635). */
+static int add_ll_resource_dir(int ruleset_fd, const char *path, uint64_t access,
+                               uint64_t handled_fs, char *errbuf, int errcap) {
+  if (!path || path[0] != '/' || strcmp(path, "/") == 0) {
+    set_err(errbuf, errcap, "the resource folder is invalid");
+    return -1;
+  }
+  char resolved[PATH_MAX];
+  if (!realpath(path, resolved)) {
+    set_err_errno(errbuf, errcap, "the resource folder cannot be resolved", errno);
+    return -1;
+  }
+  if (strcmp(resolved, path) != 0) {
+    set_err(errbuf, errcap,
+            "the resource folder is not canonical (a symbolic link is on it)");
+    return -1;
+  }
+  int fd = open(resolved, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    set_err_errno(errbuf, errcap, "the resource folder cannot be opened", errno);
+    return -1;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    int e = errno;
+    close(fd);
+    set_err_errno(errbuf, errcap, "the resource folder cannot be stat'd", e);
+    return -1;
+  }
+  char fdpath[64];
+  char actual[PATH_MAX];
+  snprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(fdpath, actual, sizeof actual - 1);
+  if (n < 0) {
+    int e = errno;
+    close(fd);
+    set_err_errno(errbuf, errcap,
+                  "the resource folder cannot be shown canonical: /proc/self/fd unreadable",
+                  e);
+    return -1;
+  }
+  actual[n] = '\0';
+  if (S_ISLNK(st.st_mode) || strcmp(actual, path) != 0) {
+    close(fd);
+    set_err(errbuf, errcap,
+            "the resource folder is not canonical (a symbolic link is on it)");
+    return -1;
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    close(fd);
+    set_err(errbuf, errcap, "the resource folder is not a directory");
+    return -1;
+  }
+  uint64_t eff = access & handled_fs;
+  struct lcn_ll_path_beneath_attr attr;
+  attr.allowed_access = eff;
+  attr.parent_fd = fd;
+  long r = syscall(LCN_SYS_landlock_add_rule, ruleset_fd,
+                   LCN_LL_RULE_PATH_BENEATH, &attr, (uint32_t)0);
+  int e = errno;
+  close(fd);
+  if (r != 0) {
+    set_err_errno(errbuf, errcap, "landlock_add_rule(resource_dir)", e);
     return -1;
   }
   return 0;
@@ -627,17 +707,29 @@ static int install_seccomp(const lcn_sandbox_linux_cfg_t *cfg, int abi,
   }
 #endif
 
-  /* [Fable finding 6] Terminal input injection through the inherited output:
-     the host stays in the Runtime's session, and Landlock's device-ioctl right
-     does not cover a descriptor opened before lockdown. TIOCSTI and TIOCLINUX
-     are refused on every descriptor; so are FIOSETOWN and SIOCSPGRP, the ioctl
-     forms of F_SETOWN above. */
+  /* [Fable finding 6; G1136; C2-C1] Terminal input injection through the
+     inherited output: TIOCSTI and TIOCLINUX are refused on every descriptor;
+     so are FIOSETOWN and SIOCSPGRP, the ioctl forms of F_SETOWN above.
+     When `stateless_display` is active (display granted, no fs-write, no
+     state_dir), also refuse FS_IOC_SETFLAGS, FS_IOC32_SETFLAGS (64-bit compat
+     ioctl accepted by Linux filesystems), and FS_IOC_FSSETXATTR in the SINGLE
+     __NR_ioctl rule (bpf_nr_arg_deny emits SECCOMP_RET_ALLOW on mismatch). */
+  const int stateless_display =
+      (cfg->display != 0 && cfg->fs_write_len == 0 &&
+       (cfg->state_dir == NULL || cfg->state_dir[0] == '\0'));
 #ifdef __NR_ioctl
   {
-    const uint32_t bad_ioctls[] = {(uint32_t)TIOCSTI, (uint32_t)TIOCLINUX,
-                                   (uint32_t)FIOSETOWN, (uint32_t)SIOCSPGRP};
-    bpf_nr_arg_deny(&b, __NR_ioctl, 1, bad_ioctls, 4, ret_eperm);
+    const uint32_t bad_ioctls[] = {
+        (uint32_t)TIOCSTI, (uint32_t)TIOCLINUX,
+        (uint32_t)FIOSETOWN, (uint32_t)SIOCSPGRP,
+        (uint32_t)FS_IOC_SETFLAGS, (uint32_t)FS_IOC32_SETFLAGS,
+        (uint32_t)FS_IOC_FSSETXATTR,
+    };
+    const int n_bad_ioctls = stateless_display ? 7 : 4;
+    bpf_nr_arg_deny(&b, __NR_ioctl, 1, bad_ioctls, n_bad_ioctls, ret_eperm);
   }
+#else
+#error "no __NR_ioctl: the ioctl seccomp rule would be dropped (C2-C1)"
 #endif
 
   /* [Fable finding 4] Landlock has no right for a file's mode, owner,
@@ -688,17 +780,41 @@ static int install_seccomp(const lcn_sandbox_linux_cfg_t *cfg, int abi,
 #ifdef __NR_futimesat
   bpf_deny_nr(&b, __NR_futimesat, ret_eperm);
 #endif
-#ifdef __NR_utimensat
-  /* utimensat(fd, NULL, ...) is futimens(): allowed. Any path is refused. */
-  bpf_emit(&b, (struct sock_filter)BPF_JUMP(
-      BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)__NR_utimensat, 0, 6));
-  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, LCN_ARG_LO(1)));
-  bpf_emit(&b, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3));
-  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, LCN_ARG_HI(1)));
-  bpf_emit(&b, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1));
-  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-  bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_eperm));
+#ifndef __NR_fchmod
+#error "no __NR_fchmod: the G1136 stateless-display rule would be dropped (C2-C1)"
 #endif
+#ifndef __NR_fchown
+#error "no __NR_fchown: the G1136 stateless-display rule would be dropped (C2-C1)"
+#endif
+#ifndef __NR_fsetxattr
+#error "no __NR_fsetxattr: the G1136 stateless-display rule would be dropped (C2-C1)"
+#endif
+#ifndef __NR_fremovexattr
+#error "no __NR_fremovexattr: the G1136 stateless-display rule would be dropped (C2-C1)"
+#endif
+#ifndef __NR_utimensat
+#error "no __NR_utimensat: the G1136 stateless-display rule would be dropped (C2-C1)"
+#endif
+  if (stateless_display) {
+    /* [G1136; C2-C1] Stateless display sandbox (no fs-write, no state_dir):
+       refuse descriptor-form inode metadata writes on read-only descriptors
+       (including picked files passed over a host channel). */
+    bpf_deny_nr(&b, __NR_fchmod, ret_eperm);
+    bpf_deny_nr(&b, __NR_fchown, ret_eperm);
+    bpf_deny_nr(&b, __NR_fsetxattr, ret_eperm);
+    bpf_deny_nr(&b, __NR_fremovexattr, ret_eperm);
+    bpf_deny_nr(&b, __NR_utimensat, ret_eperm);
+  } else {
+    /* utimensat(fd, NULL, ...) is futimens(): allowed. Any path is refused. */
+    bpf_emit(&b, (struct sock_filter)BPF_JUMP(
+        BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)__NR_utimensat, 0, 6));
+    bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, LCN_ARG_LO(1)));
+    bpf_emit(&b, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3));
+    bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, LCN_ARG_HI(1)));
+    bpf_emit(&b, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1));
+    bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    bpf_emit(&b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_eperm));
+  }
   /* Always-blocked dangerous syscalls. */
 #ifdef __NR_ptrace
   bpf_deny_nr(&b, __NR_ptrace, ret_eperm);
@@ -841,6 +957,10 @@ static int path_is_subpath(const char *child, const char *parent) {
   size_t plen = strlen(parent);
   if (strncmp(child, parent, plen) != 0) return 0;
   return child[plen] == '\0' || child[plen] == '/';
+}
+
+static int paths_overlap(const char *a, const char *b) {
+  return path_is_subpath(a, b) || path_is_subpath(b, a);
 }
 
 int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
@@ -1113,6 +1233,103 @@ int lcn_sandbox_linux_apply(const lcn_sandbox_linux_cfg_t *cfg,
     if (add_ll_path(rs, cfg->extra_read[i], acc_ro, handled_fs, 1, 1, errbuf, errcap) != 0) {
       close(rs);
       return -1;
+    }
+  }
+
+  /* [G1133; C2-C3; PM l.1181-1190] Packaged resource folder: read-only,
+     NEVER execute (even when process_spawn is enabled), disjoint from art_dir,
+     host_dir, state_dir, fs_write, and extra_read. */
+  if (cfg->resource_dir && cfg->resource_dir[0]) {
+    char res_real[PATH_MAX];
+    if (cfg->resource_dir[0] != '/' || strcmp(cfg->resource_dir, "/") == 0 ||
+        !realpath(cfg->resource_dir, res_real) ||
+        strcmp(res_real, cfg->resource_dir) != 0) {
+      close(rs);
+      set_err(errbuf, errcap,
+              "the resource folder is invalid or not canonical");
+      return -1;
+    }
+    if (paths_overlap(res_real, art_dir)) {
+      close(rs);
+      set_err(errbuf, errcap,
+              "the resource folder overlaps the staged artifact directory");
+      return -1;
+    }
+    char host_dir[PATH_MAX];
+    host_dir[0] = '\0';
+    if (self_exe[0] && parent_dir_of(self_exe, host_dir, sizeof host_dir) == 0) {
+      if (paths_overlap(res_real, host_dir)) {
+        close(rs);
+        set_err(errbuf, errcap,
+                "the resource folder overlaps the host executable directory");
+        return -1;
+      }
+    }
+    if (cfg->state_dir && cfg->state_dir[0]) {
+      char sd_real[PATH_MAX];
+      if (!realpath(cfg->state_dir, sd_real)) {
+        close(rs);
+        set_err_errno(errbuf, errcap, "realpath(state_dir)", errno);
+        return -1;
+      }
+      if (paths_overlap(res_real, sd_real)) {
+        close(rs);
+        set_err(errbuf, errcap,
+                "the resource folder overlaps the state directory");
+        return -1;
+      }
+    }
+    for (int i = 0; i < cfg->fs_write_len; i++) {
+      char w_real[PATH_MAX];
+      if (!cfg->fs_write[i] || !realpath(cfg->fs_write[i], w_real)) {
+        close(rs);
+        set_err_errno(errbuf, errcap, "realpath(fs_write)", errno);
+        return -1;
+      }
+      if (paths_overlap(res_real, w_real)) {
+        close(rs);
+        set_err(errbuf, errcap,
+                "the resource folder overlaps a writable grant");
+        return -1;
+      }
+    }
+    for (int i = 0; i < cfg->extra_read_len; i++) {
+      char e_real[PATH_MAX];
+      if (!cfg->extra_read[i] || !realpath(cfg->extra_read[i], e_real)) {
+        close(rs);
+        set_err_errno(errbuf, errcap, "realpath(extra_read)", errno);
+        return -1;
+      }
+      if (paths_overlap(res_real, e_real)) {
+        close(rs);
+        set_err(errbuf, errcap,
+                "the resource folder overlaps a host read-only path");
+        return -1;
+      }
+    }
+    if (add_ll_resource_dir(rs, cfg->resource_dir, acc_ro, handled_fs, errbuf, errcap) != 0) {
+      close(rs);
+      return -1;
+    }
+  }
+
+  /* [G1135; G1069] Display permission: read-only system font and time-zone
+     paths for software rendering (resolved and skipped when absent). */
+  if (cfg->display) {
+    const char *display_ro[] = {
+        "/etc/fonts",
+        "/usr/share/fontconfig",
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        "/var/cache/fontconfig",
+        "/etc/localtime",
+        "/usr/share/zoneinfo",
+    };
+    for (size_t i = 0; i < sizeof(display_ro) / sizeof(display_ro[0]); i++) {
+      if (add_ll_path(rs, display_ro[i], acc_ro, handled_fs, 0, 0, errbuf, errcap) != 0) {
+        close(rs);
+        return -1;
+      }
     }
   }
 

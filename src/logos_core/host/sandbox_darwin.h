@@ -8,7 +8,8 @@
 
 typedef struct {
   const char *artifact_path;
-  const char *state_dir; /* NULL if none */
+  const char *state_dir;    /* NULL if none */
+  const char *resource_dir; /* [G1133] NULL if none; canonical dir, RO noexec */
   char *const *fs_read;
   int fs_read_len;
   char *const *fs_write;

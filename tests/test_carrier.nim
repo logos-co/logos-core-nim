@@ -68,6 +68,11 @@ proc samples(): seq[LcnCarrierMessage] =
     ),
     toMessage(LcnCarrierApply(id: 3, configuration: @[0xA0'u8])),
     toMessage(LcnCarrierRelease(id: 4)),
+    toMessage(
+      LcnCarrierChannelOpen(
+        channel: "surface", peer_module: "view_a", peer_instance: "view_a_1"
+      )
+    ),
     toMessage(LcnCarrierInitialized(id: 5)),
     toMessage(LcnCarrierInitialized(id: 6, call_surface: Opt.some(@[1'u8, 2, 3]))),
     toMessage(

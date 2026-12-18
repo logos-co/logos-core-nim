@@ -43,6 +43,8 @@ when defined(linux) and not defined(android) and not DirectStaticOnly:
   .} = object
     artifact_path: cstring
     state_dir: cstring
+    resource_dir: cstring
+    display: cint
     fs_read: cstringArray
     fs_read_len: cint
     fs_write: cstringArray
@@ -106,6 +108,7 @@ elif defined(macosx) and not defined(ios) and not DirectStaticOnly:
   .} = object
     artifact_path: cstring
     state_dir: cstring
+    resource_dir: cstring
     fs_read: cstringArray
     fs_read_len: cint
     fs_write: cstringArray
@@ -154,6 +157,7 @@ type
     supportsOpenFilesLimit*: bool
     supportsFileSizeLimit*: bool
     supportsCpuLimit*: bool
+    supportsDisplay*: bool ## [G1134] Linux Landlock+seccomp (ABI >= 3) only
 
   NetScope* = enum
     nsNone = 0
@@ -167,6 +171,10 @@ type
     tcpPorts*: seq[uint16] ## empty = unconstrained
 
   SandboxPolicy* = object
+    resourceDir*: string
+      ## [G1133] canonical packaged resource directory (read-only, noexec)
+    display*: bool ## [G1134] `logos-core-nim.display` granted
+    displayFeatures*: seq[string] ## [G1134] requested optional UI features
     fsRead*: seq[string]
     fsWrite*: seq[string]
     netOutbound*: NetRule
@@ -261,6 +269,7 @@ proc sandboxCapabilities*(): SandboxCapabilities =
         supportsOpenFilesLimit: true,
         supportsFileSizeLimit: true,
         supportsCpuLimit: true,
+        supportsDisplay: true,
       )
     else:
       SandboxCapabilities(supported: false, backend: "none", landlockAbi: abi)
@@ -276,6 +285,7 @@ proc sandboxCapabilities*(): SandboxCapabilities =
         supportsOpenFilesLimit: true,
         supportsFileSizeLimit: true,
         supportsCpuLimit: true,
+        supportsDisplay: true,
       )
     else:
       SandboxCapabilities(supported: false, backend: "none")
@@ -406,6 +416,24 @@ proc parseSandboxPolicy*(
     let v = decodeCbor(s.constraints).valueOr:
       return err("cannot decode constraints of " & s.permission)
     case s.permission
+    of Display:
+      # [G1134; C2-C4] Strict key/value parsing; absent `features` = {}.
+      if v.kind != ckMap:
+        return err("display constraints must be a map")
+      for (k, _) in v.entries:
+        if k.kind != ckText or k.text != "features":
+          return err("display contains unknown constraint field")
+      pol.display = true
+      let feats = v.lookup("features")
+      if feats.isSome:
+        if feats.get.kind != ckArray or feats.get.items.len == 0:
+          return err("display features must be a non-empty array")
+        for item in feats.get.items:
+          if item.kind != ckText or
+              item.text notin ["clipboard", "input-method", "notifications"]:
+            return err("display contains unknown feature")
+          if item.text notin pol.displayFeatures:
+            pol.displayFeatures.add(item.text)
     of FsRead:
       let arr = v.lookup("paths")
       if arr.isNone or arr.get.kind != ckArray or arr.get.items.len == 0:
@@ -492,6 +520,16 @@ proc checkPolicyEnforceable*(
     return err("resources max_file_size_bytes is not enforceable on " & caps.backend)
   if pol.maxCpuSeconds > 0 and not caps.supportsCpuLimit:
     return err("resources max_cpu_seconds is not enforceable on " & caps.backend)
+  if pol.display:
+    # [G1134; C2-C4; CAP-0084] Fail closed when OS backend cannot enforce
+    # display or any listed UI integration feature.
+    if not caps.supportsDisplay or caps.backend != "linux-landlock-seccomp":
+      return err("logos-core-nim.display is not enforceable on " & caps.backend)
+    if pol.displayFeatures.len > 0:
+      return err(
+        "display feature '" & pol.displayFeatures[0] & "' is not enforceable on " &
+          caps.backend
+      )
 
   # [CAP-0084; Fix 5] Fail closed on unenforceable Linux & Windows UDP /
   # asymmetric-protocol combinations.
@@ -554,14 +592,16 @@ proc compileSandboxPolicy*(
     excludedWriteDirs: openArray[string],
     caps = sandboxCapabilities(),
     stateDir = "",
+    resourceDir = "",
 ): Result[SandboxPolicy, string] =
-  ## [B-C5, B-C6] Parses settings, checks platform enforceability, refuses a
-  ## granted path that is not its own `realpath` (`canonicalGrant`), rejects
-  ## any `fs-write` grant that aliases
-  ## or encloses Runtime `store_dir`, `work_dir`, or `endpoint_dir`, and on
-  ## additive-exec platforms (Linux Landlock, Windows NTFS) rejects
-  ## `process-spawn` combined with an `fs-read` path enclosing `state_dir` or
-  ## any `fs-write` path (W^X).
+  ## [B-C5, B-C6, G1133; C2-C3] Parses settings, checks platform enforceability,
+  ## refuses a granted path or `resourceDir` that is not its own `realpath`
+  ## (`canonicalGrant`), rejects any `fs-write` grant that aliases or encloses
+  ## Runtime `store_dir`, `work_dir`, or `endpoint_dir` (and rejects any
+  ## `resourceDir` overlapping `state_root`, `store_dir`, `work_dir`,
+  ## `endpoint_dir`, `state_dir`, or `fs-write`), and on additive-exec platforms
+  ## (Linux Landlock, Windows NTFS) rejects `process-spawn` combined with an
+  ## `fs-read` path enclosing `state_dir` or any `fs-write` path (W^X).
   var pol = ?parseSandboxPolicy(settings)
   ?checkPolicyEnforceable(pol, caps)
 
@@ -594,19 +634,43 @@ proc compileSandboxPolicy*(
   canonWrite.sort()
   pol.fsWrite = canonWrite
 
+  var canonState = ""
+  if stateDir.len > 0:
+    let sr = realpathCanonical(stateDir)
+    canonState =
+      if sr.isOk:
+        sr.get
+      else:
+        normalizedPath(stateDir)
+
+  if resourceDir.len > 0:
+    # [G1133; C2-C3; PM l.1181-1190] Protected read-only packaged resource folder:
+    # normalized absolute, non-root, canonical directory, disjoint from protected
+    # Runtime dirs (including `state_root`), `state_dir`, and `fs-write`.
+    if not isNormalizedAbsPath(resourceDir) or resourceDir == "/":
+      return err("the resource folder is invalid")
+    let rc = canonicalGrant(resourceDir).valueOr:
+      return err("the resource folder is not canonical")
+    try:
+      if getFileInfo(rc, followSymlink = false).kind != pcDir:
+        return err("the resource folder is not a directory")
+    except OSError:
+      return err("the resource folder cannot be inspected")
+    for ex in canonExcluded:
+      if pathsOverlap(rc, ex):
+        return err("the resource folder overlaps a protected Runtime directory")
+    if canonState.len > 0 and pathsOverlap(rc, canonState):
+      return err("the resource folder overlaps the state directory")
+    for wp in pol.fsWrite:
+      if pathsOverlap(rc, wp):
+        return err("the resource folder overlaps a writable grant")
+    pol.resourceDir = rc
+
   # [CAP-0084; Fix 2] Additive-exec platforms (Linux Landlock, Windows NTFS):
   # granting RX on fs-read when process-spawn is enabled must fail closed if
   # any fs-read path equals or encloses state_dir or any fs-write path.
   if pol.processSpawn and pol.fsRead.len > 0 and
       caps.backend in ["linux-landlock-seccomp", "windows-appcontainer"]:
-    var canonState = ""
-    if stateDir.len > 0:
-      let sr = realpathCanonical(stateDir)
-      canonState =
-        if sr.isOk:
-          sr.get
-        else:
-          normalizedPath(stateDir)
     for rp in pol.fsRead:
       if canonState.len > 0 and pathSubpath(canonState, rp):
         return err(
@@ -622,9 +686,12 @@ proc compileSandboxPolicy*(
 
   ok(pol)
 
-proc canonicalSnapshotBytes*(settings: openArray[PermissionSetting]): seq[byte] =
-  ## [B-C3] Canonical deterministic-CBOR encoding of an ordered permission
-  ## snapshot, used as part of private-handoff equality in the Loader.
+proc canonicalSnapshotBytes*(
+    settings: openArray[PermissionSetting], resourceDir = ""
+): seq[byte] =
+  ## [B-C3; C2-C3] Canonical deterministic-CBOR encoding of an ordered permission
+  ## snapshot (plus optional `resourceDir` when set), used as part of
+  ## private-handoff equality in the Loader.
   var items: seq[CborValue]
   for s in settings:
     items.add(
@@ -633,12 +700,21 @@ proc canonicalSnapshotBytes*(settings: openArray[PermissionSetting]): seq[byte] 
         (cbor("permission"), cbor(s.permission)),
       )
     )
+  if resourceDir.len > 0:
+    return encodeCbor(
+      cborMap(
+        (cbor("permissions"), CborValue(kind: ckArray, items: items)),
+        (cbor("resource_dir"), cbor(resourceDir)),
+      )
+    )
   encodeCbor(CborValue(kind: ckArray, items: items))
 
-proc sandboxSnapshotDigest*(settings: openArray[PermissionSetting]): string =
-  ## [B-C3] Hex BLAKE3-256 of the canonical permission snapshot for a sandboxed
-  ## attempt, prefixed so an empty sandbox snapshot differs from non-sandbox.
-  let bytes = canonicalSnapshotBytes(settings)
+proc sandboxSnapshotDigest*(
+    settings: openArray[PermissionSetting], resourceDir = ""
+): string =
+  ## [B-C3; C2-C3] Hex BLAKE3-256 of the canonical permission snapshot (and
+  ## `resource_dir` when set) for a sandboxed attempt.
+  let bytes = canonicalSnapshotBytes(settings, resourceDir)
   let d = blake3(bytes)
   result = newStringOfCap(64)
   for b in d:
@@ -671,9 +747,12 @@ proc applySandbox*(
     var outPorts = pol.netOutbound.tcpPorts
     var inPorts = pol.netListen.tcpPorts
     let sd = stateDir.get("")
+    let rd = pol.resourceDir
     var cfg = SandboxLinuxCfg(
       artifact_path: cstring(artifactPath),
       state_dir: (if stateDir.isSome: cstring(sd) else: nil),
+      resource_dir: (if rd.len > 0: cstring(rd) else: nil),
+      display: cint(if pol.display: 1 else: 0),
       fs_read: (if readArr.len > 0: cast[cstringArray](addr readArr[0])
       else: nil),
       fs_read_len: cint(readArr.len),
@@ -718,9 +797,11 @@ proc applySandbox*(
     var outPorts = pol.netOutbound.tcpPorts
     var inPorts = pol.netListen.tcpPorts
     let sd = stateDir.get("")
+    let rd = pol.resourceDir
     var cfg = SandboxDarwinCfg(
       artifact_path: cstring(artifactPath),
       state_dir: (if stateDir.isSome: cstring(sd) else: nil),
+      resource_dir: (if rd.len > 0: cstring(rd) else: nil),
       fs_read: (if readArr.len > 0: cast[cstringArray](addr readArr[0])
       else: nil),
       fs_read_len: cint(readArr.len),

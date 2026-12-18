@@ -49,12 +49,33 @@ lcn.app_config = {
   ; instance's entry once (a listed instance under its own module), each
   ; program one runtime.host_programs defines, never the Module Loader.
   ? host_program_assignments: [* lcn.app_host_program_assignment],
+  ; [G1130, G1131] Protected named AF_UNIX SOCK_STREAM channels between two
+  ; modules' running Module Hosts (POSIX only; refused elsewhere).
+  ? host_channels: [* lcn.app_host_channel],
+  ; [G1133; PM l.1181-1190] Protected read-only packaged resource folders for
+  ; sandboxed modules (canonical absolute directories, no execute).
+  ? resource_folders: [* lcn.app_resource_folder],
 }
 
 lcn.app_host_program_assignment = {
   module: tstr .size (1..64),
   ? instance: lcn.app_instance_id,
   program: tstr .size (1..64),
+}
+
+lcn.app_host_channel = {
+  name: tstr .size (1..64),
+  module: tstr .size (1..64),
+  ? instance: lcn.app_instance_id,
+  target_module: tstr .size (1..64),
+  ? target_instance: lcn.app_instance_id,
+  ? require_display: bool,
+}
+
+lcn.app_resource_folder = {
+  module: tstr .size (1..64),
+  ? instance: lcn.app_instance_id,
+  path: lcn.app_path,
 }
 
 lcn.app_runtime = {
@@ -248,7 +269,7 @@ lcn.app_remote_facade_target = {
 ; is ascending by permission name and names only defined permissions the
 ; Runtime enforces; it may be empty.
 lcn.app_permissions = {
-  profile: "logos-core-nim.permission-profile.v1" / "logos-core-nim.permission-profile.v2",
+  profile: "logos-core-nim.permission-profile.v1" / "logos-core-nim.permission-profile.v2" / "logos-core-nim.permission-profile.v3",
   ? initial: [* lcn.app_initial_settings],
   ; [5-8] Protected fallback initial settings for package-backed instances that
   ; have no instance or module entry in `initial` (R l.2468-2470; Batch D4/D1).

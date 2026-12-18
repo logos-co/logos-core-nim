@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.carrier.v1: the private carrier between the Runtime and one\x0A; Module Host (DECISIONS G266; 4b-3 plan \xC2\xA72.4, K3). Never in a public record,\x0A; a store or a configuration file.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; lcn.carrier_message (runtime/carrier.nim). Its `kind` fixes its lane:\x0A;   lane 0, the Loader:       hello, sandbox, init, apply, release /\x0A;                             hello_refused, sandbox_ack, initialized,\x0A;                             init_failed, applied, released, fatal\x0A;   lane 1, Runtime Control:  rc_reply, rc_event, async_done, route_ended,\x0A;                             rc_subscription_ended /\x0A;                             rc_call, rc_subscribe, rc_unsubscribe,\x0A;                             rc_delivered, rc_connect_remote,\x0A;                             rc_release_remote, rc_publish,\x0A;                             rc_deliver, rc_prepare, rc_async_submit,\x0A;                             rc_async_cancel, rc_async_release,\x0A;                             rc_materialize, rc_link_result, rc_link_admit,\x0A;                             rc_link_closed, rc_link_released\x0A;   lane 2, the boundary:     io_admit_*, io_respond, io_close, io_terminate,\x0A;                             io_work_ended, io_subscription_result,\x0A;                             io_end_subscription, io_stop_serving, admit_verdict, call_cancel,\x0A;                             scoped_result / io_hello, io_established, io_dispatch, io_stop,\x0A;                             io_closed, io_subscribe, io_unsubscribe,\x0A;                             io_publish_failed, io_publish_result,\x0A;                             io_local_failure, call_ended, scoped_check,\x0A;                             scoped_admit, scoped_done\x0A; A frame that does not decode to one message is terminal carrier loss\x0A; (RUNTIME RUN-0812). No message carries a consumer, instance or ticket: the\x0A; Runtime takes them from the carrier it made for the attempt (RUN-0171,\x0A; RUN-0172). Each side numbers its own requests (`id`); a reply names the\x0A; request it answers.\x0A\x0Alcn.carrier_message =\x0A  lcn.carrier_hello /\x0A  lcn.carrier_hello_refused /\x0A  lcn.carrier_sandbox /\x0A  lcn.carrier_sandbox_ack /\x0A  lcn.carrier_init /\x0A  lcn.carrier_apply /\x0A  lcn.carrier_release /\x0A  lcn.carrier_initialized /\x0A  lcn.carrier_init_failed /\x0A  lcn.carrier_applied /\x0A  lcn.carrier_released /\x0A  lcn.carrier_fatal /\x0A  lcn.carrier_connect_route /\x0A  lcn.carrier_connect_route_reply /\x0A  lcn.carrier_rc_call /\x0A  lcn.carrier_rc_subscribe /\x0A  lcn.carrier_rc_unsubscribe /\x0A  lcn.carrier_rc_delivered /\x0A  lcn.carrier_rc_connect_remote /\x0A  lcn.carrier_rc_release_remote /\x0A  lcn.carrier_rc_publish /\x0A  lcn.carrier_rc_deliver /\x0A  lcn.carrier_rc_prepare /\x0A  lcn.carrier_rc_async_submit /\x0A  lcn.carrier_rc_async_cancel /\x0A  lcn.carrier_rc_async_release /\x0A  lcn.carrier_rc_materialize /\x0A  lcn.carrier_rc_link_result /\x0A  lcn.carrier_rc_link_admit /\x0A  lcn.carrier_rc_link_closed /\x0A  lcn.carrier_rc_link_released /\x0A  lcn.carrier_rc_reply /\x0A  lcn.carrier_rc_delivery /\x0A  lcn.carrier_async_done /\x0A  lcn.carrier_route_ended /\x0A  lcn.carrier_rc_subscription_ended /\x0A  lcn.carrier_io_hello /\x0A  lcn.carrier_io_established /\x0A  lcn.carrier_io_dispatch /\x0A  lcn.carrier_io_stop /\x0A  lcn.carrier_io_closed /\x0A  lcn.carrier_io_subscribe /\x0A  lcn.carrier_io_unsubscribe /\x0A  lcn.carrier_io_publish_failed /\x0A  lcn.carrier_io_publish_result /\x0A  lcn.carrier_io_local_failure /\x0A  lcn.carrier_call_ended /\x0A  lcn.carrier_scoped_check /\x0A  lcn.carrier_scoped_admit /\x0A  lcn.carrier_scoped_done /\x0A  lcn.carrier_io_admit_established /\x0A  lcn.carrier_io_admit_failed /\x0A  lcn.carrier_io_admit_unavailable /\x0A  lcn.carrier_io_respond /\x0A  lcn.carrier_io_close /\x0A  lcn.carrier_io_terminate /\x0A  lcn.carrier_io_work_ended /\x0A  lcn.carrier_io_subscription_result /\x0A  lcn.carrier_io_end_subscription /\x0A  lcn.carrier_io_stop_serving /\x0A  lcn.carrier_admit_verdict /\x0A  lcn.carrier_call_cancel /\x0A  lcn.carrier_scoped_result\x0A\x0A; A failure status as the side that read it holds it (abi/checks AbiFailure):\x0A; `reason` is set when the status itself broke the ABI (never forwarded).\x0Alcn.carrier_failure = {\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A  ? reason: tstr .size (0..512),\x0A}\x0A\x0A; Lane 0, the Loader -> the host ---------------------------------------------------\x0A\x0A; [DECISIONS G1114; docs/HOST-PROGRAM.md \xC2\xA74] The first frame on every carrier:\x0A; the exact protocol the Runtime speaks, `lcn.carrier/` and the lowercase hex\x0A; BLAKE3-256 of this file\'s bytes, the transport limits\' field names in\x0A; `init.transport`\'s order and the fixed text on the program\'s arguments and\x0A; descriptors (runtime/carrierid.nim). A host speaking another protocol, or\x0A; given another first frame, answers `hello_refused` and exits 3. FROZEN: the\x0A; shapes of `hello` and `hello_refused` never change, so every revision reads\x0A; them; test_carrier decodes fixed bytes of each.\x0Alcn.carrier_hello = {\x0A  kind: \"hello\",\x0A  protocol: tstr .size (1..128),\x0A}\x0A\x0A; [Track B; B-C2] Sent before `init` on a `placement: \"sandbox\"` host so OS\x0A; sandbox controls are installed on the single-threaded main thread before\x0A; spawning threads or calling dlopen().\x0Alcn.carrier_sandbox = {\x0A  kind: \"sandbox\",\x0A  id: uint64,\x0A  artifact_path: tstr .size (1..4096),\x0A  ? state_dir: tstr .size (1..4096),\x0A  ? fs_read: [* tstr .size (1..4096)],\x0A  ? fs_write: [* tstr .size (1..4096)],\x0A  net_outbound_tcp: bool,\x0A  net_outbound_udp: bool,\x0A  net_outbound_scope: uint8, ; 0=none, 1=loopback, 2=any\x0A  ? net_outbound_tcp_ports: [* uint16],\x0A  net_listen_tcp: bool,\x0A  net_listen_udp: bool,\x0A  net_listen_scope: uint8, ; 0=none, 1=loopback, 2=any\x0A  ? net_listen_tcp_ports: [* uint16],\x0A  process_spawn: bool,\x0A  max_processes: uint16,\x0A  max_memory_bytes: uint64,\x0A  max_open_files: uint32,\x0A  max_file_size_bytes: uint64,\x0A  max_cpu_seconds: uint64,\x0A}\x0A\x0Alcn.carrier_sandbox_ack = {\x0A  kind: \"sandbox_ack\",\x0A  id: uint64,\x0A  ? error: tstr .size (0..512),\x0A}\x0A\x0A; [Track B; B-C1; LOADER \xC2\xA75.4] Carrier-brokered local-transport connection for\x0A; a sandboxed consumer host. The host passes only the authorized `link` id\x0A; returned by `rc_materialize`; the Runtime connects to the provider endpoint\x0A; and transfers the connected socket fd over SCM_RIGHTS (POSIX) or\x0A; WSADuplicateSocketW (`proto_info` on Windows).\x0Alcn.carrier_connect_route = {\x0A  kind: \"connect_route\",\x0A  id: uint64,\x0A  link: uint64,\x0A}\x0A\x0Alcn.carrier_connect_route_reply = {\x0A  kind: \"connect_route_reply\",\x0A  id: uint64,\x0A  ? passed_fd: bool,\x0A  ? proto_info: bstr .size (1..2048),\x0A  ? failure: lcn.carrier_failure,\x0A}\x0A\x0A; [SPEC LOADER \xC2\xA76] The one initialization: the staged artifact, the state\x0A; directory and the configuration input (LOADER \xC2\xA75.2), never in a record.\x0A; [LOADER \xC2\xA75.3; part 4b-3.2] A provider\'s `endpoint` is the path of the\x0A; listener on fd 4, which the host serves once `_MODULE_init` succeeded, with\x0A; the Runtime\'s `transport` limits (runtime/hostio.nim gives their order) and\x0A; its `runtime_id` for the invocation context\'s caller view. [part 4b-3.3]\x0A; Every host gets `transport`: a consumer\'s own connections use it.\x0A; [DECISIONS G1115] `artifact_hash` and `hash_suite`: the accepted artifact\x0A; record\'s digest (LOADER l.207-209), which `stage` checked the staged copy at\x0A; `artifact_path` against. The host hands them to a host program\'s\x0A; before-load hook (docs/HOST-PROGRAM.md \xC2\xA76.1) and does nothing else with\x0A; them.\x0A; [DECISIONS I92] `wipe_audit`, in test builds only: the patterns an audit\x0A; build of the host searches every released block for (base/wipeaudit.nim).\x0A; Only a test-hook Runtime writes it, after a test\'s `setWipeAuditForTests`.\x0A; A host that is no audit build takes its presence, even an empty list, as\x0A; carrier loss; an audit build takes the first 8, and is not armed by an\x0A; empty list. The carrier trace exempts exactly this field.\x0A; [DECISIONS G490] `system`: the instance is the one the host configuration\'s\x0A; `package_manager` marks, so the host accepts its reserved `logos_` name and\x0A; the `logos.` rules of its contracts. No other host gets it.\x0A; [DECISIONS G492; TRANSPORT l.1063, l.1098] `system_endpoint`, only with\x0A; `system` and `endpoint`: the exact path of the system-service endpoint\'s\x0A; listener on fd 6, which the host serves beside fd 4. Every session it\x0A; accepts there is a system-service session (`io_hello`\'s `system`).\x0Alcn.carrier_init = {\x0A  kind: \"init\",\x0A  id: uint64,\x0A  module: tstr .size (1..64),\x0A  artifact_path: tstr .size (1..4096),\x0A  artifact_hash: bstr .size 32,\x0A  hash_suite: \"logos.hash-suite.blake3-256\",\x0A  ? state_dir: tstr .size (1..4096),\x0A  ? configuration: bstr,\x0A  live: bool,\x0A  max_payload_depth: uint64,\x0A  ? endpoint: tstr .size (1..4096),\x0A  ? transport: [* uint64],\x0A  ? runtime_id: tstr .size (1..256),\x0A  ? wipe_audit: [* bstr .size (16..64)],\x0A  ? system: true,\x0A  ? system_endpoint: tstr .size (1..4096),\x0A}\x0A\x0Alcn.carrier_apply = {\x0A  kind: \"apply\",\x0A  id: uint64,\x0A  configuration: bstr,\x0A}\x0A\x0Alcn.carrier_release = {\x0A  kind: \"release\",\x0A  id: uint64,\x0A}\x0A\x0A; Lane 0, the host -> the Loader ---------------------------------------------------\x0A\x0A; [DECISIONS G1114] The host\'s answer to a `hello` naming another protocol, or\x0A; to a first frame that is not `hello`: its own identifier (`host`) and the\x0A; Runtime\'s (`runtime`; \"(none: <kind>)\" when the first frame was no\x0A; `hello`). An orderly end, as `init_failed` is (G1128). FROZEN, as `hello`.\x0Alcn.carrier_hello_refused = {\x0A  kind: \"hello_refused\",\x0A  host: tstr .size (1..128),\x0A  runtime: tstr .size (1..128),\x0A}\x0A\x0Alcn.carrier_initialized = {\x0A  kind: \"initialized\",\x0A  id: uint64,\x0A  ? call_surface: bstr, ; a provider\'s exact `_MODULE_call_surface()` bytes\x0A}\x0A\x0A; [SPEC LOADER \xC2\xA710] The Loader error the host\'s ABI caller produced, with the\x0A; module\'s own status for diagnostics only (`cause`); `phase` \"init\" when it\x0A; came from `_MODULE_init` itself (G250).\x0Alcn.carrier_init_failed = {\x0A  kind: \"init_failed\",\x0A  id: uint64,\x0A  code: \"abi-invalid\" / \"artifact-unavailable\" / \"realization-failed\",\x0A  message: tstr .size (0..512),\x0A  phase: \"bind\" / \"init\",\x0A  ? cause: lcn.carrier_failure,\x0A}\x0A\x0A; The hook\'s status as `readStatus` read it; none: LOGOS_OK.\x0Alcn.carrier_applied = {\x0A  kind: \"applied\",\x0A  id: uint64,\x0A  ? failure: lcn.carrier_failure,\x0A}\x0A\x0Alcn.carrier_released = {\x0A  kind: \"released\",\x0A  id: uint64,\x0A}\x0A\x0A; The host cannot go on (never from module code): the Loader ends it.\x0Alcn.carrier_fatal = {\x0A  kind: \"fatal\",\x0A  message: tstr .size (0..512),\x0A}\x0A\x0A; Lane 1, the host -> the Runtime --------------------------------------------------\x0A\x0A; [SPEC INTERFACE \xC2\xA75.2; RUNTIME \xC2\xA79] One Runtime Control call. `runtime_thread`:\x0A; the calling thread is one the host runs module code on (RUNTIME l.3950).\x0A; [G573] `remote`: when present, names an acquired remote binding handle.\x0Alcn.carrier_rc_call = {\x0A  kind: \"rc_call\",\x0A  id: uint64,\x0A  method: bstr, ; the module\'s bytes, checked by the Runtime as given\x0A  params: bstr,\x0A  runtime_thread: bool,\x0A  ? remote: uint64,\x0A}\x0A\x0A; `local`: the host\'s own token for the handler, named by each rc_event.\x0Alcn.carrier_rc_subscribe = {\x0A  kind: \"rc_subscribe\",\x0A  id: uint64,\x0A  event: bstr, ; the module\'s bytes, checked by the Runtime as given\x0A  local: uint64,\x0A  ? remote: uint64,\x0A}\x0A\x0A; `in_handler`: made by the handler of `local`\'s delivery in progress, which\x0A; the Runtime runs it beside, so it does not wait for its own frame (G178).\x0Alcn.carrier_rc_unsubscribe = {\x0A  kind: \"rc_unsubscribe\",\x0A  id: uint64,\x0A  sub: uint64,\x0A  ? in_handler: uint64,\x0A  ? remote: uint64,\x0A}\x0A\x0Alcn.carrier_rc_delivered = {\x0A  kind: \"rc_delivered\",\x0A  local: uint64,\x0A  seq: uint64,\x0A}\x0A\x0Alcn.carrier_rc_connect_remote = {\x0A  kind: \"rc_connect_remote\",\x0A  id: uint64,\x0A  endpoint: bstr,\x0A  expected_root: bstr .size 32,\x0A}\x0A\x0A; [G573; IFC-0508] Release one acquired remote binding handle held by the\x0A; host; the Runtime also releases every open handle if the host exits or dies.\x0Alcn.carrier_rc_release_remote = {\x0A  kind: \"rc_release_remote\",\x0A  id: uint64,\x0A  remote: uint64,\x0A}\x0A\x0A; [SPEC RUNTIME \xC2\xA77.3; part 4b-3.2, plan \xC2\xA72.7] An ordinary publication\'s\x0A; subscriber sessions, which the reply names (`targets`). The payload stays in\x0A; the host: it checks it under each target\'s selected contract and asks for\x0A; the deliveries with `rc_deliver`.\x0Alcn.carrier_rc_publish = {\x0A  kind: \"rc_publish\",\x0A  id: uint64,\x0A  event: bstr, ; the module\'s bytes, checked by the Runtime as given\x0A}\x0A\x0A; The sessions whose selected contract took the payload (`conns`), and the\x0A; ones that did not (`dropped`, with the check\'s code and nothing else), which\x0A; the Runtime records as a diagnostic (RUNTIME l.1148-1149). The reply names\x0A; the sessions each delivery was admitted to (`admitted`); the host\'s loop\x0A; writes those Events.\x0Alcn.carrier_rc_deliver = {\x0A  kind: \"rc_deliver\",\x0A  id: uint64,\x0A  event: tstr .size (1..128),\x0A  conns: [* uint64],\x0A  dropped: [* lcn.carrier_dropped],\x0A}\x0A\x0Alcn.carrier_dropped = {\x0A  conn: uint64,\x0A  code: uint8,\x0A}\x0A\x0A; One subscriber session of the host\'s endpoint and its selected contract.\x0Alcn.carrier_target = {\x0A  conn: uint64,\x0A  contract: bstr .size 32,\x0A}\x0A\x0A; [SPEC INTERFACE \xC2\xA72.9.1] A prepared Runtime Control call, numbered `call` by\x0A; the host.\x0Alcn.carrier_rc_prepare = {\x0A  kind: \"rc_prepare\",\x0A  id: uint64,\x0A  call: uint64,\x0A  method: bstr,\x0A  params: bstr,\x0A  ? timeout_ms: uint64, ; the options the host checked as the Runtime does\x0A  ? remote: uint64,\x0A}\x0A\x0Alcn.carrier_rc_async_submit = {\x0A  kind: \"rc_async_submit\",\x0A  call: uint64,\x0A}\x0A\x0Alcn.carrier_rc_async_cancel = {\x0A  kind: \"rc_async_cancel\",\x0A  call: uint64,\x0A}\x0A\x0Alcn.carrier_rc_async_release = {\x0A  kind: \"rc_async_release\",\x0A  id: uint64,\x0A  call: uint64,\x0A}\x0A\x0A; [SPEC INTERFACE \xC2\xA75.2 l.3901-3924; RUNTIME \xC2\xA74.1, \xC2\xA74.2.1; part 4b-3.3, plan\x0A; \xC2\xA72.8] A hosted consumer\'s `materialize_route`, after the direct binding\'s\x0A; local checks: the exact route id, expected root and construction input\x0A; (`schema`, the module\'s bytes; RUN-0177), and whether the host holds unused\x0A; invocation material for the route (`material`, RUN-0174). The Runtime\x0A; rebuilds the contract from `schema` itself and makes its \xC2\xA74.1 checks\x0A; against its current state; the reply names the handle\'s link (`link`) and\x0A; the provider\'s expected peer identity and module (`uid`, `module`,\x0A; TRN-0187), with which the host connects itself.\x0Alcn.carrier_rc_materialize = {\x0A  kind: \"rc_materialize\",\x0A  id: uint64,\x0A  route: tstr .size (1..128),\x0A  expected_root: bstr .size 32,\x0A  schema: bstr,\x0A  material: bool,\x0A  ? remote: uint64,\x0A}\x0A\x0A; The outcome of the host\'s connection for `link`: none, the Hello completed;\x0A; otherwise its ConnectFailure (`cause`, its ordinal in transport/io/api.nim)\x0A; and code. The reply is the materialization\'s: success, or the code the\x0A; Runtime gives (the route\'s own when it ended meanwhile).\x0Alcn.carrier_rc_link_result = {\x0A  kind: \"rc_link_result\",\x0A  id: uint64,\x0A  link: uint64,\x0A  ? cause: uint8,\x0A  ? code: uint8,\x0A}\x0A\x0A; One operation through the handle `link`, admitted before anything is sent\x0A; on its connection: `op` 0 a call (`name`, the method), 1 a subscribe\x0A; (`name`, the event), 2 an unsubscribe, 3 an `observe_end` installation,\x0A; 4 an `observe_subscription_end` registration (refused only on a terminal\x0A; handle; the host keeps the registration).\x0A; `closed`: the host\'s connection ended with that code and the Runtime has\x0A; not been told yet (`rc_link_closed`).\x0Alcn.carrier_rc_link_admit = {\x0A  kind: \"rc_link_admit\",\x0A  id: uint64,\x0A  link: uint64,\x0A  op: uint8, ; 0 to 4; any other value is refused as MODULE_ERROR\x0A  ? name: bstr, ; the module\'s bytes, checked by the Runtime as given\x0A  ? closed: uint8,\x0A}\x0A\x0A; The connection of `link` ended with `code` (TF-15, G256). The reply\'s\x0A; `code` is the handle\'s first terminal cause (INTERFACE l.1454-1458).\x0Alcn.carrier_rc_link_closed = {\x0A  kind: \"rc_link_closed\",\x0A  id: uint64,\x0A  link: uint64,\x0A  code: uint8,\x0A}\x0A\x0A; The handle `link` was released: its pin and its observer go.\x0Alcn.carrier_rc_link_released = {\x0A  kind: \"rc_link_released\",\x0A  id: uint64,\x0A  link: uint64,\x0A}\x0A\x0A; Lane 1, the Runtime -> the host --------------------------------------------------\x0A\x0A; The outcome of the request `id` names: `failure`, or a success with the\x0A; response bytes (`value`), a subscription id (`sub`), an `rc_publish`\'s\x0A; `targets`, an `rc_deliver`\'s `admitted` sessions, an `rc_materialize`\'s\x0A; `link`, `uid` and `module` (plus `path` and `ticket` for a remote route\'s\x0A; local leg, G573), an `rc_connect_remote`\'s `remote` handle, or an\x0A; `rc_link_closed`\'s `code`.\x0Alcn.carrier_rc_reply = {\x0A  kind: \"rc_reply\",\x0A  id: uint64,\x0A  ? value: bstr,\x0A  ? sub: uint64,\x0A  ? targets: [* lcn.carrier_target],\x0A  ? admitted: [* uint64],\x0A  ? link: uint64,\x0A  ? uid: uint32,\x0A  ? module: tstr .size (1..64),\x0A  ? path: tstr .size (1..1024),\x0A  ? ticket: bstr .size 32,\x0A  ? remote: uint64,\x0A  ? code: uint8,\x0A  ? failure: lcn.carrier_failure,\x0A}\x0A\x0Alcn.carrier_rc_delivery = {\x0A  kind: \"rc_event\",\x0A  local: uint64,\x0A  seq: uint64,\x0A  name: tstr .size (1..128),\x0A  data: bstr,\x0A}\x0A\x0Alcn.carrier_async_done = {\x0A  kind: \"async_done\",\x0A  call: uint64,\x0A  ? value: bstr,\x0A  ? failure: lcn.carrier_failure,\x0A}\x0A\x0A; [plan \xC2\xA72.8 steps 1-2; K13] A route the host\'s consumer holds ended with\x0A; `code`, which every new operation on its handles reports from now on;\x0A; `revoked`: it was revoked or expired, which ends the calls still running\x0A; through them: a sent one TRANSPORT_ERROR (RUNTIME l.1271), one not yet sent\x0A; `code`. The host wipes the route\'s retained ticket. `links`: each handle of\x0A; the route and its first terminal cause (INTERFACE l.1454-1458).\x0Alcn.carrier_route_ended = {\x0A  kind: \"route_ended\",\x0A  route: tstr .size (1..128),\x0A  code: uint8,\x0A  revoked: bool,\x0A  links: [* lcn.carrier_link_first],\x0A}\x0A\x0Alcn.carrier_link_first = {\x0A  link: uint64,\x0A  first: uint8,\x0A}\x0A\x0A; [SPEC INTERFACE l.1472-1481; DECISIONS G225] The Runtime ended the host\'s\x0A; Runtime Control subscription `sub` with `code`, NOT_AUTHORISED (4) or\x0A; MODULE_ERROR (3); any other value breaks the carrier. Sent whatever the\x0A; module registered: the host reports it when its binding has a registration\x0A; installed as it reads this (P3 reading against l.1481).\x0Alcn.carrier_rc_subscription_ended = {\x0A  kind: \"rc_subscription_ended\",\x0A  sub: uint64,\x0A  code: uint8,\x0A  ? remote: uint64,\x0A}\x0A\x0A; Lane 2, the boundary (part 4b-3.2; G267, plan \xC2\xA72.7) ------------------------------\x0A;\x0A; A hosted provider\'s endpoint is served by the host\'s own I/O loop on the\x0A; listener the Runtime made (fd 4). Payloads stay in the host: it checks each\x0A; request, response and event payload with the module\'s own call surface, and\x0A; its loop writes every Response and Event. The Runtime decides: it judges\x0A; every Hello, admits every call (`admit_verdict`), subscription and\x0A; delivery, keeps the sessions and writes the call records from what the host\x0A; reports (`call_ended`), and orders the loop\'s session ends, exactly as for\x0A; an endpoint it serves itself (G257). A `conn` is the host\'s own number for\x0A; one accepted connection; a `call` is the Runtime\'s number for one admitted\x0A; call.\x0A\x0A; The host -> the Runtime: the loop\'s events ------------------------------------------\x0A;\x0A; Not the serve outcome: the host keeps it, and reports a listener it cannot\x0A; serve as `init_failed` (lane 0).\x0A\x0A; The first frame of a connection, for the Runtime\'s `acceptHello`.\x0A; [DECISIONS G492; TRN-0330, TRN-0331] `system`: the loop accepted the\x0A; connection on the system-service listener (fd 6). The kind is the\x0A; listener\'s, never the Hello\'s: the Runtime judges it against the system\x0A; ticket store alone.\x0Alcn.carrier_io_hello = {\x0A  kind: \"io_hello\",\x0A  conn: uint64,\x0A  frame: bstr,\x0A  ? system: true,\x0A}\x0A\x0Alcn.carrier_io_established = {\x0A  kind: \"io_established\",\x0A  conn: uint64,\x0A}\x0A\x0A; A Request the loop resolved under the session\'s contract and access; its\x0A; params stay in the host.\x0Alcn.carrier_io_dispatch = {\x0A  kind: \"io_dispatch\",\x0A  conn: uint64,\x0A  request: uint64,\x0A  method: tstr,\x0A  introspection: bool,\x0A}\x0A\x0Alcn.carrier_io_stop = {\x0A  kind: \"io_stop\",\x0A  conn: uint64,\x0A  request: uint64,\x0A}\x0A\x0Alcn.carrier_io_closed = {\x0A  kind: \"io_closed\",\x0A  conn: uint64,\x0A}\x0A\x0Alcn.carrier_io_subscribe = {\x0A  kind: \"io_subscribe\",\x0A  conn: uint64,\x0A  sub: uint64,\x0A  event: tstr,\x0A}\x0A\x0Alcn.carrier_io_unsubscribe = {\x0A  kind: \"io_unsubscribe\",\x0A  conn: uint64,\x0A  sub: uint64,\x0A}\x0A\x0Alcn.carrier_io_publish_failed = {\x0A  kind: \"io_publish_failed\",\x0A  conn: uint64,\x0A  event: tstr,\x0A  message: tstr .size (0..512),\x0A}\x0A\x0A; `error`: the transport\'s `PublishErrorKind`, by its position.\x0Alcn.carrier_publish_failure = {\x0A  error: uint8,\x0A  code: uint8,\x0A  message: tstr .size (0..512),\x0A}\x0A\x0Alcn.carrier_io_publish_result = {\x0A  kind: \"io_publish_result\",\x0A  conn: uint64,\x0A  tag: uint64,\x0A  request: uint64,\x0A  ? failure: lcn.carrier_publish_failure,\x0A}\x0A\x0Alcn.carrier_io_local_failure = {\x0A  kind: \"io_local_failure\",\x0A  conn: uint64,\x0A  code: uint8,\x0A  message: tstr .size (0..512),\x0A}\x0A\x0A; [SPEC RUNTIME \xC2\xA74.1; CA l.1215-1220; plan \xC2\xA72.7 step 5] Call `call` has ended\x0A; in the host: whether the Response its loop committed was a success, and the\x0A; request and response commitments the admission asked to retain\x0A; (`admit_verdict`), as the host\'s boundary computed them (G274).\x0Alcn.carrier_call_ended = {\x0A  kind: \"call_ended\",\x0A  call: uint64,\x0A  succeeded: bool,\x0A  ? request: lcn.carrier_commitment,\x0A  ? response: lcn.carrier_commitment,\x0A}\x0A\x0Alcn.carrier_commitment = {\x0A  subtree_root: bstr .size 32,\x0A  value_root: bstr .size 32,\x0A}\x0A\x0A; [SPEC INTERFACE \xC2\xA72.9.3 l.2148-2161; RUNTIME \xC2\xA77.3.1] A running call\'s\x0A; invocation-scoped publication of `event`, in three steps that each wait for\x0A; a `scoped_result`: its destination (`ready`) before the host checks the\x0A; payload, then the delivery\'s admission (`tag`), then, once the host\'s loop\x0A; took the Event, its verdict. No step carries the payload.\x0Alcn.carrier_scoped_check = {\x0A  kind: \"scoped_check\",\x0A  id: uint64,\x0A  call: uint64,\x0A  event: bstr, ; the module\'s bytes, checked as given\x0A}\x0A\x0Alcn.carrier_scoped_admit = {\x0A  kind: \"scoped_admit\",\x0A  id: uint64,\x0A  call: uint64,\x0A  event: tstr .size (1..128),\x0A}\x0A\x0A; `abandon`: the loop did not take the Event (it is stopping).\x0Alcn.carrier_scoped_done = {\x0A  kind: \"scoped_done\",\x0A  id: uint64,\x0A  call: uint64,\x0A  tag: uint64,\x0A  abandon: bool,\x0A}\x0A\x0A; The Runtime -> the host: the loop\'s orders ------------------------------------------\x0A\x0A; [SPEC TRANSPORT \xC2\xA73.1, \xC2\xA78.1] The Hello passed and its ticket was redeemed:\x0A; the session\'s selected contract and route access (declaration subtree\x0A; roots; absent: the whole list), and when its authorization ends, in\x0A; nanoseconds from now (TRN-0317): the host\'s loop ends it then as a\x0A; backstop to the Runtime\'s own end. Nothing else of the route reaches the\x0A; host.\x0Alcn.carrier_io_admit_established = {\x0A  kind: \"io_admit_established\",\x0A  conn: uint64,\x0A  response: bstr,\x0A  contract: bstr .size 32,\x0A  ? methods: [* bstr .size 32],\x0A  ? publish_events: [* bstr .size 32],\x0A  ? subscribe_events: [* bstr .size 32],\x0A  ? ends_in: uint64,\x0A}\x0A\x0Alcn.carrier_io_admit_failed = {\x0A  kind: \"io_admit_failed\",\x0A  conn: uint64,\x0A  code: uint8,\x0A  peer: bool,\x0A}\x0A\x0Alcn.carrier_io_admit_unavailable = {\x0A  kind: \"io_admit_unavailable\",\x0A  conn: uint64,\x0A}\x0A\x0A; A Request\'s terminal failure the Runtime answers (an end, a revocation, a\x0A; refused queue): the host commits it unless its loop already committed a\x0A; Response to that Request (K38 interim).\x0Alcn.carrier_io_respond = {\x0A  kind: \"io_respond\",\x0A  conn: uint64,\x0A  request: uint64,\x0A  failure: lcn.carrier_failure,\x0A  work_ended: bool,\x0A}\x0A\x0Alcn.carrier_io_close = {\x0A  kind: \"io_close\",\x0A  conn: uint64,\x0A}\x0A\x0A; [SPEC TRANSPORT \xC2\xA78.1] `code` is NOT_AUTHORISED (4) or NOT_READY (8, l.977);\x0A; `phase` the loop\'s `TermPhase` by its position: 0 the whole termination, 1\x0A; stop admission only, 2 the ProtocolError and close. Any other value breaks\x0A; the carrier.\x0Alcn.carrier_io_terminate = {\x0A  kind: \"io_terminate\",\x0A  conn: uint64,\x0A  code: uint8,\x0A  phase: uint8,\x0A}\x0A\x0Alcn.carrier_io_work_ended = {\x0A  kind: \"io_work_ended\",\x0A  conn: uint64,\x0A  request: uint64,\x0A}\x0A\x0Alcn.carrier_io_subscription_result = {\x0A  kind: \"io_subscription_result\",\x0A  conn: uint64,\x0A  sub: uint64,\x0A  ? failure: lcn.carrier_failure,\x0A}\x0A\x0A; [SPEC TRANSPORT \xC2\xA75.1 l.752-756] End active subscription `sub` of `conn` with\x0A; a SubscriptionEnd NOT_AUTHORISED while the session continues.\x0Alcn.carrier_io_end_subscription = {\x0A  kind: \"io_end_subscription\",\x0A  conn: uint64,\x0A  sub: uint64,\x0A}\x0A\x0Alcn.carrier_io_stop_serving = {\x0A  kind: \"io_stop_serving\",\x0A}\x0A\x0A; [SPEC RUNTIME \xC2\xA74.1, \xC2\xA76.4, \xC2\xA77.5; plan \xC2\xA72.7 steps 2-4] The Runtime\'s decision on\x0A; the dispatched Request `request` of `conn`, under the session\'s selected\x0A; `contract`:\x0A; - `failure`: refused. The host commits it, or INVALID_PARAMS when it is\x0A;   NOT_READY and the params do not validate (RUNTIME l.1828, l.1832).\x0A; - otherwise admitted as `call`: the host validates the params, runs the\x0A;   provider with an invocation context whose caller is `consumer` (or\x0A;   answers `logos.schema` itself) and ends with `call_ended`, which carries\x0A;   a commitment only where `retain_request` or `retain_response` asks.\x0A; - [DECISIONS G492; RUNTIME l.835; TRANSPORT l.1084] `system`: admitted on a\x0A;   system-service session, with no `consumer`: the caller view is\x0A;   LOGOS_CALLER_SYSTEM_SERVICE. An admission has `consumer` or `system`,\x0A;   never both.\x0A; - [DECISIONS G414] `consumer_runtime`: the consumer is a forwarded one, of\x0A;   that Runtime (a remote route\'s local leg): the caller view names it\x0A;   instead of the host\'s `runtime_id`. Only with `consumer`.\x0Alcn.carrier_admit_verdict = {\x0A  kind: \"admit_verdict\",\x0A  conn: uint64,\x0A  request: uint64,\x0A  contract: bstr .size 32,\x0A  ? failure: lcn.carrier_failure,\x0A  ? call: uint64,\x0A  ? consumer: tstr .size (1..256),\x0A  ? consumer_runtime: tstr .size (1..128),\x0A  ? system: true,\x0A  retain_request: bool,\x0A  retain_response: bool,\x0A}\x0A\x0A; [SPEC INTERFACE l.2060] Call `call` was cancelled: `is_cancelled` reads true.\x0Alcn.carrier_call_cancel = {\x0A  kind: \"call_cancel\",\x0A  call: uint64,\x0A}\x0A\x0A; The answer to a scoped step: `failure` stops the publication; `ready` (the\x0A; destination is open) answers `scoped_check`; `tag` (the delivery was\x0A; admitted; none: the subscriber\'s own decisions skipped it) answers\x0A; `scoped_admit`.\x0Alcn.carrier_scoped_result = {\x0A  kind: \"scoped_result\",\x0A  id: uint64,\x0A  ? failure: lcn.carrier_failure,\x0A  ? ready: bool,\x0A  ? tag: uint64,\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.carrier.v1: the private carrier between the Runtime and one\x0A; Module Host (DECISIONS G266; 4b-3 plan \xC2\xA72.4, K3). Never in a public record,\x0A; a store or a configuration file.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; lcn.carrier_message (runtime/carrier.nim). Its `kind` fixes its lane:\x0A;   lane 0, the Loader:       hello, sandbox, init, apply, release,\x0A;                             channel_open /\x0A;                             hello_refused, sandbox_ack, initialized,\x0A;                             init_failed, applied, released, fatal\x0A;   lane 1, Runtime Control:  rc_reply, rc_event, async_done, route_ended,\x0A;                             rc_subscription_ended /\x0A;                             rc_call, rc_subscribe, rc_unsubscribe,\x0A;                             rc_delivered, rc_connect_remote,\x0A;                             rc_release_remote, rc_publish,\x0A;                             rc_deliver, rc_prepare, rc_async_submit,\x0A;                             rc_async_cancel, rc_async_release,\x0A;                             rc_materialize, rc_link_result, rc_link_admit,\x0A;                             rc_link_closed, rc_link_released\x0A;   lane 2, the boundary:     io_admit_*, io_respond, io_close, io_terminate,\x0A;                             io_work_ended, io_subscription_result,\x0A;                             io_end_subscription, io_stop_serving, admit_verdict, call_cancel,\x0A;                             scoped_result / io_hello, io_established, io_dispatch, io_stop,\x0A;                             io_closed, io_subscribe, io_unsubscribe,\x0A;                             io_publish_failed, io_publish_result,\x0A;                             io_local_failure, call_ended, scoped_check,\x0A;                             scoped_admit, scoped_done\x0A; A frame that does not decode to one message is terminal carrier loss\x0A; (RUNTIME RUN-0812). No message carries a consumer, instance or ticket: the\x0A; Runtime takes them from the carrier it made for the attempt (RUN-0171,\x0A; RUN-0172). Each side numbers its own requests (`id`); a reply names the\x0A; request it answers.\x0A\x0Alcn.carrier_message =\x0A  lcn.carrier_hello /\x0A  lcn.carrier_hello_refused /\x0A  lcn.carrier_sandbox /\x0A  lcn.carrier_sandbox_ack /\x0A  lcn.carrier_init /\x0A  lcn.carrier_apply /\x0A  lcn.carrier_release /\x0A  lcn.carrier_channel_open /\x0A  lcn.carrier_initialized /\x0A  lcn.carrier_init_failed /\x0A  lcn.carrier_applied /\x0A  lcn.carrier_released /\x0A  lcn.carrier_fatal /\x0A  lcn.carrier_connect_route /\x0A  lcn.carrier_connect_route_reply /\x0A  lcn.carrier_rc_call /\x0A  lcn.carrier_rc_subscribe /\x0A  lcn.carrier_rc_unsubscribe /\x0A  lcn.carrier_rc_delivered /\x0A  lcn.carrier_rc_connect_remote /\x0A  lcn.carrier_rc_release_remote /\x0A  lcn.carrier_rc_publish /\x0A  lcn.carrier_rc_deliver /\x0A  lcn.carrier_rc_prepare /\x0A  lcn.carrier_rc_async_submit /\x0A  lcn.carrier_rc_async_cancel /\x0A  lcn.carrier_rc_async_release /\x0A  lcn.carrier_rc_materialize /\x0A  lcn.carrier_rc_link_result /\x0A  lcn.carrier_rc_link_admit /\x0A  lcn.carrier_rc_link_closed /\x0A  lcn.carrier_rc_link_released /\x0A  lcn.carrier_rc_reply /\x0A  lcn.carrier_rc_delivery /\x0A  lcn.carrier_async_done /\x0A  lcn.carrier_route_ended /\x0A  lcn.carrier_rc_subscription_ended /\x0A  lcn.carrier_io_hello /\x0A  lcn.carrier_io_established /\x0A  lcn.carrier_io_dispatch /\x0A  lcn.carrier_io_stop /\x0A  lcn.carrier_io_closed /\x0A  lcn.carrier_io_subscribe /\x0A  lcn.carrier_io_unsubscribe /\x0A  lcn.carrier_io_publish_failed /\x0A  lcn.carrier_io_publish_result /\x0A  lcn.carrier_io_local_failure /\x0A  lcn.carrier_call_ended /\x0A  lcn.carrier_scoped_check /\x0A  lcn.carrier_scoped_admit /\x0A  lcn.carrier_scoped_done /\x0A  lcn.carrier_io_admit_established /\x0A  lcn.carrier_io_admit_failed /\x0A  lcn.carrier_io_admit_unavailable /\x0A  lcn.carrier_io_respond /\x0A  lcn.carrier_io_close /\x0A  lcn.carrier_io_terminate /\x0A  lcn.carrier_io_work_ended /\x0A  lcn.carrier_io_subscription_result /\x0A  lcn.carrier_io_end_subscription /\x0A  lcn.carrier_io_stop_serving /\x0A  lcn.carrier_admit_verdict /\x0A  lcn.carrier_call_cancel /\x0A  lcn.carrier_scoped_result\x0A\x0A; A failure status as the side that read it holds it (abi/checks AbiFailure):\x0A; `reason` is set when the status itself broke the ABI (never forwarded).\x0Alcn.carrier_failure = {\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A  ? reason: tstr .size (0..512),\x0A}\x0A\x0A; Lane 0, the Loader -> the host ---------------------------------------------------\x0A\x0A; [DECISIONS G1114; docs/HOST-PROGRAM.md \xC2\xA74] The first frame on every carrier:\x0A; the exact protocol the Runtime speaks, `lcn.carrier/` and the lowercase hex\x0A; BLAKE3-256 of this file\'s bytes, the transport limits\' field names in\x0A; `init.transport`\'s order and the fixed text on the program\'s arguments and\x0A; descriptors (runtime/carrierid.nim). A host speaking another protocol, or\x0A; given another first frame, answers `hello_refused` and exits 3. FROZEN: the\x0A; shapes of `hello` and `hello_refused` never change, so every revision reads\x0A; them; test_carrier decodes fixed bytes of each.\x0Alcn.carrier_hello = {\x0A  kind: \"hello\",\x0A  protocol: tstr .size (1..128),\x0A}\x0A\x0A; [Track B; B-C2] Sent before `init` on a `placement: \"sandbox\"` host so OS\x0A; sandbox controls are installed on the single-threaded main thread before\x0A; spawning threads or calling dlopen().\x0Alcn.carrier_sandbox = {\x0A  kind: \"sandbox\",\x0A  id: uint64,\x0A  artifact_path: tstr .size (1..4096),\x0A  ? state_dir: tstr .size (1..4096),\x0A  ? fs_read: [* tstr .size (1..4096)],\x0A  ? fs_write: [* tstr .size (1..4096)],\x0A  net_outbound_tcp: bool,\x0A  net_outbound_udp: bool,\x0A  net_outbound_scope: uint8, ; 0=none, 1=loopback, 2=any\x0A  ? net_outbound_tcp_ports: [* uint16],\x0A  net_listen_tcp: bool,\x0A  net_listen_udp: bool,\x0A  net_listen_scope: uint8, ; 0=none, 1=loopback, 2=any\x0A  ? net_listen_tcp_ports: [* uint16],\x0A  process_spawn: bool,\x0A  max_processes: uint16,\x0A  max_memory_bytes: uint64,\x0A  max_open_files: uint32,\x0A  max_file_size_bytes: uint64,\x0A  max_cpu_seconds: uint64,\x0A  ? resource_dir: tstr .size (1..4096),  ; [G1133; PM l.1181-1190] read-only, noexec\x0A  ? display: bool,                       ; [G1135] Linux fonts/timezone + display rules\x0A}\x0A\x0Alcn.carrier_sandbox_ack = {\x0A  kind: \"sandbox_ack\",\x0A  id: uint64,\x0A  ? error: tstr .size (0..512),\x0A}\x0A\x0A; [Track B; B-C1; LOADER \xC2\xA75.4] Carrier-brokered local-transport connection for\x0A; a sandboxed consumer host. The host passes only the authorized `link` id\x0A; returned by `rc_materialize`; the Runtime connects to the provider endpoint\x0A; and transfers the connected socket fd over SCM_RIGHTS (POSIX) or\x0A; WSADuplicateSocketW (`proto_info` on Windows).\x0Alcn.carrier_connect_route = {\x0A  kind: \"connect_route\",\x0A  id: uint64,\x0A  link: uint64,\x0A}\x0A\x0Alcn.carrier_connect_route_reply = {\x0A  kind: \"connect_route_reply\",\x0A  id: uint64,\x0A  ? passed_fd: bool,\x0A  ? proto_info: bstr .size (1..2048),\x0A  ? failure: lcn.carrier_failure,\x0A}\x0A\x0A; [SPEC LOADER \xC2\xA76] The one initialization: the staged artifact, the state\x0A; directory and the configuration input (LOADER \xC2\xA75.2), never in a record.\x0A; [LOADER \xC2\xA75.3; part 4b-3.2] A provider\'s `endpoint` is the path of the\x0A; listener on fd 4, which the host serves once `_MODULE_init` succeeded, with\x0A; the Runtime\'s `transport` limits (runtime/hostio.nim gives their order) and\x0A; its `runtime_id` for the invocation context\'s caller view. [part 4b-3.3]\x0A; Every host gets `transport`: a consumer\'s own connections use it.\x0A; [DECISIONS G1115] `artifact_hash` and `hash_suite`: the accepted artifact\x0A; record\'s digest (LOADER l.207-209), which `stage` checked the staged copy at\x0A; `artifact_path` against. The host hands them to a host program\'s\x0A; before-load hook (docs/HOST-PROGRAM.md \xC2\xA76.1) and does nothing else with\x0A; them.\x0A; [DECISIONS I92] `wipe_audit`, in test builds only: the patterns an audit\x0A; build of the host searches every released block for (base/wipeaudit.nim).\x0A; Only a test-hook Runtime writes it, after a test\'s `setWipeAuditForTests`.\x0A; A host that is no audit build takes its presence, even an empty list, as\x0A; carrier loss; an audit build takes the first 8, and is not armed by an\x0A; empty list. The carrier trace exempts exactly this field.\x0A; [DECISIONS G490] `system`: the instance is the one the host configuration\'s\x0A; `package_manager` marks, so the host accepts its reserved `logos_` name and\x0A; the `logos.` rules of its contracts. No other host gets it.\x0A; [DECISIONS G492; TRANSPORT l.1063, l.1098] `system_endpoint`, only with\x0A; `system` and `endpoint`: the exact path of the system-service endpoint\'s\x0A; listener on fd 6, which the host serves beside fd 4. Every session it\x0A; accepts there is a system-service session (`io_hello`\'s `system`).\x0Alcn.carrier_init = {\x0A  kind: \"init\",\x0A  id: uint64,\x0A  module: tstr .size (1..64),\x0A  artifact_path: tstr .size (1..4096),\x0A  artifact_hash: bstr .size 32,\x0A  hash_suite: \"logos.hash-suite.blake3-256\",\x0A  ? state_dir: tstr .size (1..4096),\x0A  ? configuration: bstr,\x0A  live: bool,\x0A  max_payload_depth: uint64,\x0A  ? endpoint: tstr .size (1..4096),\x0A  ? transport: [* uint64],\x0A  ? runtime_id: tstr .size (1..256),\x0A  ? wipe_audit: [* bstr .size (16..64)],\x0A  ? system: true,\x0A  ? system_endpoint: tstr .size (1..4096),\x0A}\x0A\x0Alcn.carrier_apply = {\x0A  kind: \"apply\",\x0A  id: uint64,\x0A  configuration: bstr,\x0A}\x0A\x0Alcn.carrier_release = {\x0A  kind: \"release\",\x0A  id: uint64,\x0A}\x0A\x0A; [G1129, G1130] One end of a Runtime-created AF_UNIX SOCK_STREAM channel\x0A; between two running Module Hosts, configured in protected configuration.\x0A; Always accompanied by one SCM_RIGHTS fd in FIFO order (POSIX only).\x0A; Identity (`peer_module`, `peer_instance`) is the Runtime\'s authenticated\x0A; record, never supplied by the peer.\x0Alcn.carrier_channel_open = {\x0A  kind: \"channel_open\",\x0A  channel: tstr .size (1..64),\x0A  peer_module: tstr .size (1..64),\x0A  peer_instance: tstr .size (1..128),\x0A}\x0A\x0A; Lane 0, the host -> the Loader ---------------------------------------------------\x0A\x0A; [DECISIONS G1114] The host\'s answer to a `hello` naming another protocol, or\x0A; to a first frame that is not `hello`: its own identifier (`host`) and the\x0A; Runtime\'s (`runtime`; \"(none: <kind>)\" when the first frame was no\x0A; `hello`). An orderly end, as `init_failed` is (G1128). FROZEN, as `hello`.\x0Alcn.carrier_hello_refused = {\x0A  kind: \"hello_refused\",\x0A  host: tstr .size (1..128),\x0A  runtime: tstr .size (1..128),\x0A}\x0A\x0Alcn.carrier_initialized = {\x0A  kind: \"initialized\",\x0A  id: uint64,\x0A  ? call_surface: bstr, ; a provider\'s exact `_MODULE_call_surface()` bytes\x0A}\x0A\x0A; [SPEC LOADER \xC2\xA710] The Loader error the host\'s ABI caller produced, with the\x0A; module\'s own status for diagnostics only (`cause`); `phase` \"init\" when it\x0A; came from `_MODULE_init` itself (G250).\x0Alcn.carrier_init_failed = {\x0A  kind: \"init_failed\",\x0A  id: uint64,\x0A  code: \"abi-invalid\" / \"artifact-unavailable\" / \"realization-failed\",\x0A  message: tstr .size (0..512),\x0A  phase: \"bind\" / \"init\",\x0A  ? cause: lcn.carrier_failure,\x0A}\x0A\x0A; The hook\'s status as `readStatus` read it; none: LOGOS_OK.\x0Alcn.carrier_applied = {\x0A  kind: \"applied\",\x0A  id: uint64,\x0A  ? failure: lcn.carrier_failure,\x0A}\x0A\x0Alcn.carrier_released = {\x0A  kind: \"released\",\x0A  id: uint64,\x0A}\x0A\x0A; The host cannot go on (never from module code): the Loader ends it.\x0Alcn.carrier_fatal = {\x0A  kind: \"fatal\",\x0A  message: tstr .size (0..512),\x0A}\x0A\x0A; Lane 1, the host -> the Runtime --------------------------------------------------\x0A\x0A; [SPEC INTERFACE \xC2\xA75.2; RUNTIME \xC2\xA79] One Runtime Control call. `runtime_thread`:\x0A; the calling thread is one the host runs module code on (RUNTIME l.3950).\x0A; [G573] `remote`: when present, names an acquired remote binding handle.\x0Alcn.carrier_rc_call = {\x0A  kind: \"rc_call\",\x0A  id: uint64,\x0A  method: bstr, ; the module\'s bytes, checked by the Runtime as given\x0A  params: bstr,\x0A  runtime_thread: bool,\x0A  ? remote: uint64,\x0A}\x0A\x0A; `local`: the host\'s own token for the handler, named by each rc_event.\x0Alcn.carrier_rc_subscribe = {\x0A  kind: \"rc_subscribe\",\x0A  id: uint64,\x0A  event: bstr, ; the module\'s bytes, checked by the Runtime as given\x0A  local: uint64,\x0A  ? remote: uint64,\x0A}\x0A\x0A; `in_handler`: made by the handler of `local`\'s delivery in progress, which\x0A; the Runtime runs it beside, so it does not wait for its own frame (G178).\x0Alcn.carrier_rc_unsubscribe = {\x0A  kind: \"rc_unsubscribe\",\x0A  id: uint64,\x0A  sub: uint64,\x0A  ? in_handler: uint64,\x0A  ? remote: uint64,\x0A}\x0A\x0Alcn.carrier_rc_delivered = {\x0A  kind: \"rc_delivered\",\x0A  local: uint64,\x0A  seq: uint64,\x0A}\x0A\x0Alcn.carrier_rc_connect_remote = {\x0A  kind: \"rc_connect_remote\",\x0A  id: uint64,\x0A  endpoint: bstr,\x0A  expected_root: bstr .size 32,\x0A}\x0A\x0A; [G573; IFC-0508] Release one acquired remote binding handle held by the\x0A; host; the Runtime also releases every open handle if the host exits or dies.\x0Alcn.carrier_rc_release_remote = {\x0A  kind: \"rc_release_remote\",\x0A  id: uint64,\x0A  remote: uint64,\x0A}\x0A\x0A; [SPEC RUNTIME \xC2\xA77.3; part 4b-3.2, plan \xC2\xA72.7] An ordinary publication\'s\x0A; subscriber sessions, which the reply names (`targets`). The payload stays in\x0A; the host: it checks it under each target\'s selected contract and asks for\x0A; the deliveries with `rc_deliver`.\x0Alcn.carrier_rc_publish = {\x0A  kind: \"rc_publish\",\x0A  id: uint64,\x0A  event: bstr, ; the module\'s bytes, checked by the Runtime as given\x0A}\x0A\x0A; The sessions whose selected contract took the payload (`conns`), and the\x0A; ones that did not (`dropped`, with the check\'s code and nothing else), which\x0A; the Runtime records as a diagnostic (RUNTIME l.1148-1149). The reply names\x0A; the sessions each delivery was admitted to (`admitted`); the host\'s loop\x0A; writes those Events.\x0Alcn.carrier_rc_deliver = {\x0A  kind: \"rc_deliver\",\x0A  id: uint64,\x0A  event: tstr .size (1..128),\x0A  conns: [* uint64],\x0A  dropped: [* lcn.carrier_dropped],\x0A}\x0A\x0Alcn.carrier_dropped = {\x0A  conn: uint64,\x0A  code: uint8,\x0A}\x0A\x0A; One subscriber session of the host\'s endpoint and its selected contract.\x0Alcn.carrier_target = {\x0A  conn: uint64,\x0A  contract: bstr .size 32,\x0A}\x0A\x0A; [SPEC INTERFACE \xC2\xA72.9.1] A prepared Runtime Control call, numbered `call` by\x0A; the host.\x0Alcn.carrier_rc_prepare = {\x0A  kind: \"rc_prepare\",\x0A  id: uint64,\x0A  call: uint64,\x0A  method: bstr,\x0A  params: bstr,\x0A  ? timeout_ms: uint64, ; the options the host checked as the Runtime does\x0A  ? remote: uint64,\x0A}\x0A\x0Alcn.carrier_rc_async_submit = {\x0A  kind: \"rc_async_submit\",\x0A  call: uint64,\x0A}\x0A\x0Alcn.carrier_rc_async_cancel = {\x0A  kind: \"rc_async_cancel\",\x0A  call: uint64,\x0A}\x0A\x0Alcn.carrier_rc_async_release = {\x0A  kind: \"rc_async_release\",\x0A  id: uint64,\x0A  call: uint64,\x0A}\x0A\x0A; [SPEC INTERFACE \xC2\xA75.2 l.3901-3924; RUNTIME \xC2\xA74.1, \xC2\xA74.2.1; part 4b-3.3, plan\x0A; \xC2\xA72.8] A hosted consumer\'s `materialize_route`, after the direct binding\'s\x0A; local checks: the exact route id, expected root and construction input\x0A; (`schema`, the module\'s bytes; RUN-0177), and whether the host holds unused\x0A; invocation material for the route (`material`, RUN-0174). The Runtime\x0A; rebuilds the contract from `schema` itself and makes its \xC2\xA74.1 checks\x0A; against its current state; the reply names the handle\'s link (`link`) and\x0A; the provider\'s expected peer identity and module (`uid`, `module`,\x0A; TRN-0187), with which the host connects itself.\x0Alcn.carrier_rc_materialize = {\x0A  kind: \"rc_materialize\",\x0A  id: uint64,\x0A  route: tstr .size (1..128),\x0A  expected_root: bstr .size 32,\x0A  schema: bstr,\x0A  material: bool,\x0A  ? remote: uint64,\x0A}\x0A\x0A; The outcome of the host\'s connection for `link`: none, the Hello completed;\x0A; otherwise its ConnectFailure (`cause`, its ordinal in transport/io/api.nim)\x0A; and code. The reply is the materialization\'s: success, or the code the\x0A; Runtime gives (the route\'s own when it ended meanwhile).\x0Alcn.carrier_rc_link_result = {\x0A  kind: \"rc_link_result\",\x0A  id: uint64,\x0A  link: uint64,\x0A  ? cause: uint8,\x0A  ? code: uint8,\x0A}\x0A\x0A; One operation through the handle `link`, admitted before anything is sent\x0A; on its connection: `op` 0 a call (`name`, the method), 1 a subscribe\x0A; (`name`, the event), 2 an unsubscribe, 3 an `observe_end` installation,\x0A; 4 an `observe_subscription_end` registration (refused only on a terminal\x0A; handle; the host keeps the registration).\x0A; `closed`: the host\'s connection ended with that code and the Runtime has\x0A; not been told yet (`rc_link_closed`).\x0Alcn.carrier_rc_link_admit = {\x0A  kind: \"rc_link_admit\",\x0A  id: uint64,\x0A  link: uint64,\x0A  op: uint8, ; 0 to 4; any other value is refused as MODULE_ERROR\x0A  ? name: bstr, ; the module\'s bytes, checked by the Runtime as given\x0A  ? closed: uint8,\x0A}\x0A\x0A; The connection of `link` ended with `code` (TF-15, G256). The reply\'s\x0A; `code` is the handle\'s first terminal cause (INTERFACE l.1454-1458).\x0Alcn.carrier_rc_link_closed = {\x0A  kind: \"rc_link_closed\",\x0A  id: uint64,\x0A  link: uint64,\x0A  code: uint8,\x0A}\x0A\x0A; The handle `link` was released: its pin and its observer go.\x0Alcn.carrier_rc_link_released = {\x0A  kind: \"rc_link_released\",\x0A  id: uint64,\x0A  link: uint64,\x0A}\x0A\x0A; Lane 1, the Runtime -> the host --------------------------------------------------\x0A\x0A; The outcome of the request `id` names: `failure`, or a success with the\x0A; response bytes (`value`), a subscription id (`sub`), an `rc_publish`\'s\x0A; `targets`, an `rc_deliver`\'s `admitted` sessions, an `rc_materialize`\'s\x0A; `link`, `uid` and `module` (plus `path` and `ticket` for a remote route\'s\x0A; local leg, G573), an `rc_connect_remote`\'s `remote` handle, or an\x0A; `rc_link_closed`\'s `code`.\x0Alcn.carrier_rc_reply = {\x0A  kind: \"rc_reply\",\x0A  id: uint64,\x0A  ? value: bstr,\x0A  ? sub: uint64,\x0A  ? targets: [* lcn.carrier_target],\x0A  ? admitted: [* uint64],\x0A  ? link: uint64,\x0A  ? uid: uint32,\x0A  ? module: tstr .size (1..64),\x0A  ? path: tstr .size (1..1024),\x0A  ? ticket: bstr .size 32,\x0A  ? remote: uint64,\x0A  ? code: uint8,\x0A  ? failure: lcn.carrier_failure,\x0A}\x0A\x0Alcn.carrier_rc_delivery = {\x0A  kind: \"rc_event\",\x0A  local: uint64,\x0A  seq: uint64,\x0A  name: tstr .size (1..128),\x0A  data: bstr,\x0A}\x0A\x0Alcn.carrier_async_done = {\x0A  kind: \"async_done\",\x0A  call: uint64,\x0A  ? value: bstr,\x0A  ? failure: lcn.carrier_failure,\x0A}\x0A\x0A; [plan \xC2\xA72.8 steps 1-2; K13] A route the host\'s consumer holds ended with\x0A; `code`, which every new operation on its handles reports from now on;\x0A; `revoked`: it was revoked or expired, which ends the calls still running\x0A; through them: a sent one TRANSPORT_ERROR (RUNTIME l.1271), one not yet sent\x0A; `code`. The host wipes the route\'s retained ticket. `links`: each handle of\x0A; the route and its first terminal cause (INTERFACE l.1454-1458).\x0Alcn.carrier_route_ended = {\x0A  kind: \"route_ended\",\x0A  route: tstr .size (1..128),\x0A  code: uint8,\x0A  revoked: bool,\x0A  links: [* lcn.carrier_link_first],\x0A}\x0A\x0Alcn.carrier_link_first = {\x0A  link: uint64,\x0A  first: uint8,\x0A}\x0A\x0A; [SPEC INTERFACE l.1472-1481; DECISIONS G225] The Runtime ended the host\'s\x0A; Runtime Control subscription `sub` with `code`, NOT_AUTHORISED (4) or\x0A; MODULE_ERROR (3); any other value breaks the carrier. Sent whatever the\x0A; module registered: the host reports it when its binding has a registration\x0A; installed as it reads this (P3 reading against l.1481).\x0Alcn.carrier_rc_subscription_ended = {\x0A  kind: \"rc_subscription_ended\",\x0A  sub: uint64,\x0A  code: uint8,\x0A  ? remote: uint64,\x0A}\x0A\x0A; Lane 2, the boundary (part 4b-3.2; G267, plan \xC2\xA72.7) ------------------------------\x0A;\x0A; A hosted provider\'s endpoint is served by the host\'s own I/O loop on the\x0A; listener the Runtime made (fd 4). Payloads stay in the host: it checks each\x0A; request, response and event payload with the module\'s own call surface, and\x0A; its loop writes every Response and Event. The Runtime decides: it judges\x0A; every Hello, admits every call (`admit_verdict`), subscription and\x0A; delivery, keeps the sessions and writes the call records from what the host\x0A; reports (`call_ended`), and orders the loop\'s session ends, exactly as for\x0A; an endpoint it serves itself (G257). A `conn` is the host\'s own number for\x0A; one accepted connection; a `call` is the Runtime\'s number for one admitted\x0A; call.\x0A\x0A; The host -> the Runtime: the loop\'s events ------------------------------------------\x0A;\x0A; Not the serve outcome: the host keeps it, and reports a listener it cannot\x0A; serve as `init_failed` (lane 0).\x0A\x0A; The first frame of a connection, for the Runtime\'s `acceptHello`.\x0A; [DECISIONS G492; TRN-0330, TRN-0331] `system`: the loop accepted the\x0A; connection on the system-service listener (fd 6). The kind is the\x0A; listener\'s, never the Hello\'s: the Runtime judges it against the system\x0A; ticket store alone.\x0Alcn.carrier_io_hello = {\x0A  kind: \"io_hello\",\x0A  conn: uint64,\x0A  frame: bstr,\x0A  ? system: true,\x0A}\x0A\x0Alcn.carrier_io_established = {\x0A  kind: \"io_established\",\x0A  conn: uint64,\x0A}\x0A\x0A; A Request the loop resolved under the session\'s contract and access; its\x0A; params stay in the host.\x0Alcn.carrier_io_dispatch = {\x0A  kind: \"io_dispatch\",\x0A  conn: uint64,\x0A  request: uint64,\x0A  method: tstr,\x0A  introspection: bool,\x0A}\x0A\x0Alcn.carrier_io_stop = {\x0A  kind: \"io_stop\",\x0A  conn: uint64,\x0A  request: uint64,\x0A}\x0A\x0Alcn.carrier_io_closed = {\x0A  kind: \"io_closed\",\x0A  conn: uint64,\x0A}\x0A\x0Alcn.carrier_io_subscribe = {\x0A  kind: \"io_subscribe\",\x0A  conn: uint64,\x0A  sub: uint64,\x0A  event: tstr,\x0A}\x0A\x0Alcn.carrier_io_unsubscribe = {\x0A  kind: \"io_unsubscribe\",\x0A  conn: uint64,\x0A  sub: uint64,\x0A}\x0A\x0Alcn.carrier_io_publish_failed = {\x0A  kind: \"io_publish_failed\",\x0A  conn: uint64,\x0A  event: tstr,\x0A  message: tstr .size (0..512),\x0A}\x0A\x0A; `error`: the transport\'s `PublishErrorKind`, by its position.\x0Alcn.carrier_publish_failure = {\x0A  error: uint8,\x0A  code: uint8,\x0A  message: tstr .size (0..512),\x0A}\x0A\x0Alcn.carrier_io_publish_result = {\x0A  kind: \"io_publish_result\",\x0A  conn: uint64,\x0A  tag: uint64,\x0A  request: uint64,\x0A  ? failure: lcn.carrier_publish_failure,\x0A}\x0A\x0Alcn.carrier_io_local_failure = {\x0A  kind: \"io_local_failure\",\x0A  conn: uint64,\x0A  code: uint8,\x0A  message: tstr .size (0..512),\x0A}\x0A\x0A; [SPEC RUNTIME \xC2\xA74.1; CA l.1215-1220; plan \xC2\xA72.7 step 5] Call `call` has ended\x0A; in the host: whether the Response its loop committed was a success, and the\x0A; request and response commitments the admission asked to retain\x0A; (`admit_verdict`), as the host\'s boundary computed them (G274).\x0Alcn.carrier_call_ended = {\x0A  kind: \"call_ended\",\x0A  call: uint64,\x0A  succeeded: bool,\x0A  ? request: lcn.carrier_commitment,\x0A  ? response: lcn.carrier_commitment,\x0A}\x0A\x0Alcn.carrier_commitment = {\x0A  subtree_root: bstr .size 32,\x0A  value_root: bstr .size 32,\x0A}\x0A\x0A; [SPEC INTERFACE \xC2\xA72.9.3 l.2148-2161; RUNTIME \xC2\xA77.3.1] A running call\'s\x0A; invocation-scoped publication of `event`, in three steps that each wait for\x0A; a `scoped_result`: its destination (`ready`) before the host checks the\x0A; payload, then the delivery\'s admission (`tag`), then, once the host\'s loop\x0A; took the Event, its verdict. No step carries the payload.\x0Alcn.carrier_scoped_check = {\x0A  kind: \"scoped_check\",\x0A  id: uint64,\x0A  call: uint64,\x0A  event: bstr, ; the module\'s bytes, checked as given\x0A}\x0A\x0Alcn.carrier_scoped_admit = {\x0A  kind: \"scoped_admit\",\x0A  id: uint64,\x0A  call: uint64,\x0A  event: tstr .size (1..128),\x0A}\x0A\x0A; `abandon`: the loop did not take the Event (it is stopping).\x0Alcn.carrier_scoped_done = {\x0A  kind: \"scoped_done\",\x0A  id: uint64,\x0A  call: uint64,\x0A  tag: uint64,\x0A  abandon: bool,\x0A}\x0A\x0A; The Runtime -> the host: the loop\'s orders ------------------------------------------\x0A\x0A; [SPEC TRANSPORT \xC2\xA73.1, \xC2\xA78.1] The Hello passed and its ticket was redeemed:\x0A; the session\'s selected contract and route access (declaration subtree\x0A; roots; absent: the whole list), and when its authorization ends, in\x0A; nanoseconds from now (TRN-0317): the host\'s loop ends it then as a\x0A; backstop to the Runtime\'s own end. Nothing else of the route reaches the\x0A; host.\x0Alcn.carrier_io_admit_established = {\x0A  kind: \"io_admit_established\",\x0A  conn: uint64,\x0A  response: bstr,\x0A  contract: bstr .size 32,\x0A  ? methods: [* bstr .size 32],\x0A  ? publish_events: [* bstr .size 32],\x0A  ? subscribe_events: [* bstr .size 32],\x0A  ? ends_in: uint64,\x0A}\x0A\x0Alcn.carrier_io_admit_failed = {\x0A  kind: \"io_admit_failed\",\x0A  conn: uint64,\x0A  code: uint8,\x0A  peer: bool,\x0A}\x0A\x0Alcn.carrier_io_admit_unavailable = {\x0A  kind: \"io_admit_unavailable\",\x0A  conn: uint64,\x0A}\x0A\x0A; A Request\'s terminal failure the Runtime answers (an end, a revocation, a\x0A; refused queue): the host commits it unless its loop already committed a\x0A; Response to that Request (K38 interim).\x0Alcn.carrier_io_respond = {\x0A  kind: \"io_respond\",\x0A  conn: uint64,\x0A  request: uint64,\x0A  failure: lcn.carrier_failure,\x0A  work_ended: bool,\x0A}\x0A\x0Alcn.carrier_io_close = {\x0A  kind: \"io_close\",\x0A  conn: uint64,\x0A}\x0A\x0A; [SPEC TRANSPORT \xC2\xA78.1] `code` is NOT_AUTHORISED (4) or NOT_READY (8, l.977);\x0A; `phase` the loop\'s `TermPhase` by its position: 0 the whole termination, 1\x0A; stop admission only, 2 the ProtocolError and close. Any other value breaks\x0A; the carrier.\x0Alcn.carrier_io_terminate = {\x0A  kind: \"io_terminate\",\x0A  conn: uint64,\x0A  code: uint8,\x0A  phase: uint8,\x0A}\x0A\x0Alcn.carrier_io_work_ended = {\x0A  kind: \"io_work_ended\",\x0A  conn: uint64,\x0A  request: uint64,\x0A}\x0A\x0Alcn.carrier_io_subscription_result = {\x0A  kind: \"io_subscription_result\",\x0A  conn: uint64,\x0A  sub: uint64,\x0A  ? failure: lcn.carrier_failure,\x0A}\x0A\x0A; [SPEC TRANSPORT \xC2\xA75.1 l.752-756] End active subscription `sub` of `conn` with\x0A; a SubscriptionEnd NOT_AUTHORISED while the session continues.\x0Alcn.carrier_io_end_subscription = {\x0A  kind: \"io_end_subscription\",\x0A  conn: uint64,\x0A  sub: uint64,\x0A}\x0A\x0Alcn.carrier_io_stop_serving = {\x0A  kind: \"io_stop_serving\",\x0A}\x0A\x0A; [SPEC RUNTIME \xC2\xA74.1, \xC2\xA76.4, \xC2\xA77.5; plan \xC2\xA72.7 steps 2-4] The Runtime\'s decision on\x0A; the dispatched Request `request` of `conn`, under the session\'s selected\x0A; `contract`:\x0A; - `failure`: refused. The host commits it, or INVALID_PARAMS when it is\x0A;   NOT_READY and the params do not validate (RUNTIME l.1828, l.1832).\x0A; - otherwise admitted as `call`: the host validates the params, runs the\x0A;   provider with an invocation context whose caller is `consumer` (or\x0A;   answers `logos.schema` itself) and ends with `call_ended`, which carries\x0A;   a commitment only where `retain_request` or `retain_response` asks.\x0A; - [DECISIONS G492; RUNTIME l.835; TRANSPORT l.1084] `system`: admitted on a\x0A;   system-service session, with no `consumer`: the caller view is\x0A;   LOGOS_CALLER_SYSTEM_SERVICE. An admission has `consumer` or `system`,\x0A;   never both.\x0A; - [DECISIONS G414] `consumer_runtime`: the consumer is a forwarded one, of\x0A;   that Runtime (a remote route\'s local leg): the caller view names it\x0A;   instead of the host\'s `runtime_id`. Only with `consumer`.\x0Alcn.carrier_admit_verdict = {\x0A  kind: \"admit_verdict\",\x0A  conn: uint64,\x0A  request: uint64,\x0A  contract: bstr .size 32,\x0A  ? failure: lcn.carrier_failure,\x0A  ? call: uint64,\x0A  ? consumer: tstr .size (1..256),\x0A  ? consumer_runtime: tstr .size (1..128),\x0A  ? system: true,\x0A  retain_request: bool,\x0A  retain_response: bool,\x0A}\x0A\x0A; [SPEC INTERFACE l.2060] Call `call` was cancelled: `is_cancelled` reads true.\x0Alcn.carrier_call_cancel = {\x0A  kind: \"call_cancel\",\x0A  call: uint64,\x0A}\x0A\x0A; The answer to a scoped step: `failure` stops the publication; `ready` (the\x0A; destination is open) answers `scoped_check`; `tag` (the delivery was\x0A; admitted; none: the subscriber\'s own decisions skipped it) answers\x0A; `scoped_admit`.\x0Alcn.carrier_scoped_result = {\x0A  kind: \"scoped_result\",\x0A  id: uint64,\x0A  ? failure: lcn.carrier_failure,\x0A  ? ready: bool,\x0A  ? tag: uint64,\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -65,6 +65,12 @@ type
     request*: Opt[LcnCarrierCommitment]
     response*: Opt[LcnCarrierCommitment]
     succeeded*: bool
+
+  LcnCarrierChannelOpen* = object
+    channel*: string
+    kind*: string = "channel_open"
+    peer_instance*: string
+    peer_module*: string
 
   LcnCarrierCommitment* = object
     subtree_root*: seq[byte]
@@ -284,6 +290,7 @@ type
     lcn_Carrier_async_done
     lcn_Carrier_call_cancel
     lcn_Carrier_call_ended
+    lcn_Carrier_channel_open
     lcn_Carrier_connect_route
     lcn_Carrier_connect_route_reply
     lcn_Carrier_fatal
@@ -356,6 +363,8 @@ type
       arm_lcn_Carrier_call_cancel*: LcnCarrierCallCancel
     of LcnCarrierMessageKind.lcn_Carrier_call_ended:
       arm_lcn_Carrier_call_ended*: LcnCarrierCallEnded
+    of LcnCarrierMessageKind.lcn_Carrier_channel_open:
+      arm_lcn_Carrier_channel_open*: LcnCarrierChannelOpen
     of LcnCarrierMessageKind.lcn_Carrier_connect_route:
       arm_lcn_Carrier_connect_route*: LcnCarrierConnectRoute
     of LcnCarrierMessageKind.lcn_Carrier_connect_route_reply:
@@ -629,6 +638,7 @@ type
 
   LcnCarrierSandbox* = object
     artifact_path*: string
+    display*: Opt[bool]
     fs_read*: Opt[seq[string]]
     fs_write*: Opt[seq[string]]
     id*: uint64
@@ -647,6 +657,7 @@ type
     net_outbound_tcp_ports*: Opt[seq[uint16]]
     net_outbound_udp*: bool
     process_spawn*: bool
+    resource_dir*: Opt[string]
     state_dir*: Opt[string]
 
   LcnCarrierSandboxAck* = object
@@ -708,6 +719,10 @@ proc toCbor*(x: LcnCarrierCallEnded): CborValue
 proc fromChecked*(T: type LcnCarrierCallEnded, v: CborValue): LcnCarrierCallEnded
 proc stepEncLcnCarrierCallEnded*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCarrierCallEnded*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCarrierChannelOpen): CborValue
+proc fromChecked*(T: type LcnCarrierChannelOpen, v: CborValue): LcnCarrierChannelOpen
+proc stepEncLcnCarrierChannelOpen*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCarrierChannelOpen*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnCarrierCommitment): CborValue
 proc fromChecked*(T: type LcnCarrierCommitment, v: CborValue): LcnCarrierCommitment
 proc stepEncLcnCarrierCommitment*(w: var EncWork, src: pointer, dst: ptr CborValue)
@@ -1244,6 +1259,39 @@ proc toCbor*(x: LcnCarrierCallEnded): CborValue =
 proc fromChecked*(T: type LcnCarrierCallEnded, v: CborValue): LcnCarrierCallEnded =
   var r: LcnCarrierCallEnded
   runDec(stepDecLcnCarrierCallEnded, v, addr r)
+  r
+
+proc stepEncLcnCarrierChannelOpen*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCarrierChannelOpen](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](4))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("channel")
+  node.entries[k].value = cbor(x.channel)
+  inc k
+  node.entries[k].key = cbor("kind")
+  node.entries[k].value = cbor("channel_open")
+  inc k
+  node.entries[k].key = cbor("peer_instance")
+  node.entries[k].value = cbor(x.peer_instance)
+  inc k
+  node.entries[k].key = cbor("peer_module")
+  node.entries[k].value = cbor(x.peer_module)
+  inc k
+
+proc stepDecLcnCarrierChannelOpen*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCarrierChannelOpen](dst)
+  r[] = LcnCarrierChannelOpen()
+  r.channel = v.lookup("channel").get.text
+  r.peer_instance = v.lookup("peer_instance").get.text
+  r.peer_module = v.lookup("peer_module").get.text
+
+proc toCbor*(x: LcnCarrierChannelOpen): CborValue =
+  runEnc(stepEncLcnCarrierChannelOpen, addr x)
+
+proc fromChecked*(T: type LcnCarrierChannelOpen, v: CborValue): LcnCarrierChannelOpen =
+  var r: LcnCarrierChannelOpen
+  runDec(stepDecLcnCarrierChannelOpen, v, addr r)
   r
 
 proc stepEncLcnCarrierCommitment*(w: var EncWork, src: pointer, dst: ptr CborValue) =
@@ -2513,6 +2561,8 @@ proc stepEncLcnCarrierMessage*(w: var EncWork, src: pointer, dst: ptr CborValue)
     w.later(stepEncLcnCarrierCallCancel, addr x.arm_lcn_Carrier_call_cancel, addr dst[])
   of LcnCarrierMessageKind.lcn_Carrier_call_ended:
     w.later(stepEncLcnCarrierCallEnded, addr x.arm_lcn_Carrier_call_ended, addr dst[])
+  of LcnCarrierMessageKind.lcn_Carrier_channel_open:
+    w.later(stepEncLcnCarrierChannelOpen, addr x.arm_lcn_Carrier_channel_open, addr dst[])
   of LcnCarrierMessageKind.lcn_Carrier_connect_route:
     w.later(stepEncLcnCarrierConnectRoute, addr x.arm_lcn_Carrier_connect_route, addr dst[])
   of LcnCarrierMessageKind.lcn_Carrier_connect_route_reply:
@@ -2716,108 +2766,111 @@ proc stepDecLcnCarrierMessage*(w: var DecWork, v: CborValue, dst: pointer) =
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_scoped_done)
     w.later(stepDecLcnCarrierScopedDone, v, addr r.arm_lcn_Carrier_scoped_done)
   of 28:
+    r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_channel_open)
+    w.later(stepDecLcnCarrierChannelOpen, v, addr r.arm_lcn_Carrier_channel_open)
+  of 29:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_subscribe)
     w.later(stepDecLcnCarrierIoSubscribe, v, addr r.arm_lcn_Carrier_io_subscribe)
-  of 29:
+  of 30:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_terminate)
     w.later(stepDecLcnCarrierIoTerminate, v, addr r.arm_lcn_Carrier_io_terminate)
-  of 30:
+  of 31:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_delivered)
     w.later(stepDecLcnCarrierRcDelivered, v, addr r.arm_lcn_Carrier_rc_delivered)
-  of 31:
+  of 32:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_subscribe)
     w.later(stepDecLcnCarrierRcSubscribe, v, addr r.arm_lcn_Carrier_rc_subscribe)
-  of 32:
+  of 33:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_scoped_admit)
     w.later(stepDecLcnCarrierScopedAdmit, v, addr r.arm_lcn_Carrier_scoped_admit)
-  of 33:
+  of 34:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_scoped_check)
     w.later(stepDecLcnCarrierScopedCheck, v, addr r.arm_lcn_Carrier_scoped_check)
-  of 34:
+  of 35:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_admit_verdict)
     w.later(stepDecLcnCarrierAdmitVerdict, v, addr r.arm_lcn_Carrier_admit_verdict)
-  of 35:
+  of 36:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_connect_route)
     w.later(stepDecLcnCarrierConnectRoute, v, addr r.arm_lcn_Carrier_connect_route)
-  of 36:
+  of 37:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_hello_refused)
     w.later(stepDecLcnCarrierHelloRefused, v, addr r.arm_lcn_Carrier_hello_refused)
-  of 37:
+  of 38:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_work_ended)
     w.later(stepDecLcnCarrierIoWorkEnded, v, addr r.arm_lcn_Carrier_io_work_ended)
-  of 38:
+  of 39:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_link_admit)
     w.later(stepDecLcnCarrierRcLinkAdmit, v, addr r.arm_lcn_Carrier_rc_link_admit)
-  of 39:
+  of 40:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_scoped_result)
     w.later(stepDecLcnCarrierScopedResult, v, addr r.arm_lcn_Carrier_scoped_result)
-  of 40:
+  of 41:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_established)
     w.later(stepDecLcnCarrierIoEstablished, v, addr r.arm_lcn_Carrier_io_established)
-  of 41:
+  of 42:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_unsubscribe)
     w.later(stepDecLcnCarrierIoUnsubscribe, v, addr r.arm_lcn_Carrier_io_unsubscribe)
-  of 42:
+  of 43:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_link_closed)
     w.later(stepDecLcnCarrierRcLinkClosed, v, addr r.arm_lcn_Carrier_rc_link_closed)
-  of 43:
+  of 44:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_link_result)
     w.later(stepDecLcnCarrierRcLinkResult, v, addr r.arm_lcn_Carrier_rc_link_result)
-  of 44:
+  of 45:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_materialize)
     w.later(stepDecLcnCarrierRcMaterialize, v, addr r.arm_lcn_Carrier_rc_materialize)
-  of 45:
+  of 46:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_unsubscribe)
     w.later(stepDecLcnCarrierRcUnsubscribe, v, addr r.arm_lcn_Carrier_rc_unsubscribe)
-  of 46:
+  of 47:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_admit_failed)
     w.later(stepDecLcnCarrierIoAdmitFailed, v, addr r.arm_lcn_Carrier_io_admit_failed)
-  of 47:
+  of 48:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_stop_serving)
     w.later(stepDecLcnCarrierIoStopServing, v, addr r.arm_lcn_Carrier_io_stop_serving)
-  of 48:
+  of 49:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_async_cancel)
     w.later(stepDecLcnCarrierRcAsyncCancel, v, addr r.arm_lcn_Carrier_rc_async_cancel)
-  of 49:
+  of 50:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_async_submit)
     w.later(stepDecLcnCarrierRcAsyncSubmit, v, addr r.arm_lcn_Carrier_rc_async_submit)
-  of 50:
+  of 51:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_local_failure)
     w.later(stepDecLcnCarrierIoLocalFailure, v, addr r.arm_lcn_Carrier_io_local_failure)
-  of 51:
+  of 52:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_async_release)
     w.later(stepDecLcnCarrierRcAsyncRelease, v, addr r.arm_lcn_Carrier_rc_async_release)
-  of 52:
+  of 53:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_link_released)
     w.later(stepDecLcnCarrierRcLinkReleased, v, addr r.arm_lcn_Carrier_rc_link_released)
-  of 53:
+  of 54:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_publish_failed)
     w.later(stepDecLcnCarrierIoPublishFailed, v, addr r.arm_lcn_Carrier_io_publish_failed)
-  of 54:
+  of 55:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_publish_result)
     w.later(stepDecLcnCarrierIoPublishResult, v, addr r.arm_lcn_Carrier_io_publish_result)
-  of 55:
+  of 56:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_connect_remote)
     w.later(stepDecLcnCarrierRcConnectRemote, v, addr r.arm_lcn_Carrier_rc_connect_remote)
-  of 56:
+  of 57:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_release_remote)
     w.later(stepDecLcnCarrierRcReleaseRemote, v, addr r.arm_lcn_Carrier_rc_release_remote)
-  of 57:
+  of 58:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_connect_route_reply)
     w.later(stepDecLcnCarrierConnectRouteReply, v, addr r.arm_lcn_Carrier_connect_route_reply)
-  of 58:
+  of 59:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_end_subscription)
     w.later(stepDecLcnCarrierIoEndSubscription, v, addr r.arm_lcn_Carrier_io_end_subscription)
-  of 59:
+  of 60:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_admit_established)
     w.later(stepDecLcnCarrierIoAdmitEstablished, v, addr r.arm_lcn_Carrier_io_admit_established)
-  of 60:
+  of 61:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_admit_unavailable)
     w.later(stepDecLcnCarrierIoAdmitUnavailable, v, addr r.arm_lcn_Carrier_io_admit_unavailable)
-  of 61:
+  of 62:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_rc_subscription_ended)
     w.later(stepDecLcnCarrierRcSubscriptionEnded, v, addr r.arm_lcn_Carrier_rc_subscription_ended)
-  of 62:
+  of 63:
     r[] = LcnCarrierMessage(kind: LcnCarrierMessageKind.lcn_Carrier_io_subscription_result)
     w.later(stepDecLcnCarrierIoSubscriptionResult, v, addr r.arm_lcn_Carrier_io_subscription_result)
   else:
@@ -3835,6 +3888,8 @@ proc fromChecked*(T: type LcnCarrierRouteEnded, v: CborValue): LcnCarrierRouteEn
 proc stepEncLcnCarrierSandbox*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnCarrierSandbox](src)
   var n = 15
+  if x.display.isSome:
+    inc n
   if x.fs_read.isSome:
     inc n
   if x.fs_write.isSome:
@@ -3842,6 +3897,8 @@ proc stepEncLcnCarrierSandbox*(w: var EncWork, src: pointer, dst: ptr CborValue)
   if x.net_listen_tcp_ports.isSome:
     inc n
   if x.net_outbound_tcp_ports.isSome:
+    inc n
+  if x.resource_dir.isSome:
     inc n
   if x.state_dir.isSome:
     inc n
@@ -3851,19 +3908,23 @@ proc stepEncLcnCarrierSandbox*(w: var EncWork, src: pointer, dst: ptr CborValue)
   node.entries[k].key = cbor("artifact_path")
   node.entries[k].value = cbor(x.artifact_path)
   inc k
+  if x.display.isSome:
+    node.entries[k].key = cbor("display")
+    node.entries[k].value = cbor(x.display.get)
+    inc k
   if x.fs_read.isSome:
     node.entries[k].key = cbor("fs_read")
-    let a94 = newCborArray(x.fs_read.get.len)
-    node.entries[k].value = a94
-    for i95 in 0 ..< x.fs_read.get.len:
-      a94.items[i95] = cbor(x.fs_read.get[i95])
+    let a95 = newCborArray(x.fs_read.get.len)
+    node.entries[k].value = a95
+    for i96 in 0 ..< x.fs_read.get.len:
+      a95.items[i96] = cbor(x.fs_read.get[i96])
     inc k
   if x.fs_write.isSome:
     node.entries[k].key = cbor("fs_write")
-    let a98 = newCborArray(x.fs_write.get.len)
-    node.entries[k].value = a98
-    for i99 in 0 ..< x.fs_write.get.len:
-      a98.items[i99] = cbor(x.fs_write.get[i99])
+    let a99 = newCborArray(x.fs_write.get.len)
+    node.entries[k].value = a99
+    for i100 in 0 ..< x.fs_write.get.len:
+      a99.items[i100] = cbor(x.fs_write.get[i100])
     inc k
   node.entries[k].key = cbor("id")
   node.entries[k].value = cbor(uint64(x.id))
@@ -3894,10 +3955,10 @@ proc stepEncLcnCarrierSandbox*(w: var EncWork, src: pointer, dst: ptr CborValue)
   inc k
   if x.net_listen_tcp_ports.isSome:
     node.entries[k].key = cbor("net_listen_tcp_ports")
-    let a102 = newCborArray(x.net_listen_tcp_ports.get.len)
-    node.entries[k].value = a102
-    for i103 in 0 ..< x.net_listen_tcp_ports.get.len:
-      a102.items[i103] = cbor(uint64(x.net_listen_tcp_ports.get[i103]))
+    let a103 = newCborArray(x.net_listen_tcp_ports.get.len)
+    node.entries[k].value = a103
+    for i104 in 0 ..< x.net_listen_tcp_ports.get.len:
+      a103.items[i104] = cbor(uint64(x.net_listen_tcp_ports.get[i104]))
     inc k
   node.entries[k].key = cbor("net_listen_udp")
   node.entries[k].value = cbor(x.net_listen_udp)
@@ -3910,10 +3971,10 @@ proc stepEncLcnCarrierSandbox*(w: var EncWork, src: pointer, dst: ptr CborValue)
   inc k
   if x.net_outbound_tcp_ports.isSome:
     node.entries[k].key = cbor("net_outbound_tcp_ports")
-    let a106 = newCborArray(x.net_outbound_tcp_ports.get.len)
-    node.entries[k].value = a106
-    for i107 in 0 ..< x.net_outbound_tcp_ports.get.len:
-      a106.items[i107] = cbor(uint64(x.net_outbound_tcp_ports.get[i107]))
+    let a107 = newCborArray(x.net_outbound_tcp_ports.get.len)
+    node.entries[k].value = a107
+    for i108 in 0 ..< x.net_outbound_tcp_ports.get.len:
+      a107.items[i108] = cbor(uint64(x.net_outbound_tcp_ports.get[i108]))
     inc k
   node.entries[k].key = cbor("net_outbound_udp")
   node.entries[k].value = cbor(x.net_outbound_udp)
@@ -3921,6 +3982,10 @@ proc stepEncLcnCarrierSandbox*(w: var EncWork, src: pointer, dst: ptr CborValue)
   node.entries[k].key = cbor("process_spawn")
   node.entries[k].value = cbor(x.process_spawn)
   inc k
+  if x.resource_dir.isSome:
+    node.entries[k].key = cbor("resource_dir")
+    node.entries[k].value = cbor(x.resource_dir.get)
+    inc k
   if x.state_dir.isSome:
     node.entries[k].key = cbor("state_dir")
     node.entries[k].value = cbor(x.state_dir.get)
@@ -3930,18 +3995,21 @@ proc stepDecLcnCarrierSandbox*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCarrierSandbox](dst)
   r[] = LcnCarrierSandbox()
   r.artifact_path = v.lookup("artifact_path").get.text
-  let f96 = v.lookup("fs_read")
-  if f96.isSome:
+  let f94 = v.lookup("display")
+  if f94.isSome:
+    r.display = Opt.some(asBool(f94.get))
+  let f97 = v.lookup("fs_read")
+  if f97.isSome:
     r.fs_read = Opt.some(default(seq[string]))
-    r.fs_read.get.setLen(f96.get.items.len)
-    for i97 in 0 ..< f96.get.items.len:
-      r.fs_read.get[i97] = f96.get.items[i97].text
-  let f100 = v.lookup("fs_write")
-  if f100.isSome:
+    r.fs_read.get.setLen(f97.get.items.len)
+    for i98 in 0 ..< f97.get.items.len:
+      r.fs_read.get[i98] = f97.get.items[i98].text
+  let f101 = v.lookup("fs_write")
+  if f101.isSome:
     r.fs_write = Opt.some(default(seq[string]))
-    r.fs_write.get.setLen(f100.get.items.len)
-    for i101 in 0 ..< f100.get.items.len:
-      r.fs_write.get[i101] = f100.get.items[i101].text
+    r.fs_write.get.setLen(f101.get.items.len)
+    for i102 in 0 ..< f101.get.items.len:
+      r.fs_write.get[i102] = f101.get.items[i102].text
   r.id = uint64(v.lookup("id").get.uint)
   r.max_cpu_seconds = uint64(v.lookup("max_cpu_seconds").get.uint)
   r.max_file_size_bytes = uint64(v.lookup("max_file_size_bytes").get.uint)
@@ -3950,26 +4018,29 @@ proc stepDecLcnCarrierSandbox*(w: var DecWork, v: CborValue, dst: pointer) =
   r.max_processes = uint16(v.lookup("max_processes").get.uint)
   r.net_listen_scope = uint8(v.lookup("net_listen_scope").get.uint)
   r.net_listen_tcp = asBool(v.lookup("net_listen_tcp").get)
-  let f104 = v.lookup("net_listen_tcp_ports")
-  if f104.isSome:
+  let f105 = v.lookup("net_listen_tcp_ports")
+  if f105.isSome:
     r.net_listen_tcp_ports = Opt.some(default(seq[uint16]))
-    r.net_listen_tcp_ports.get.setLen(f104.get.items.len)
-    for i105 in 0 ..< f104.get.items.len:
-      r.net_listen_tcp_ports.get[i105] = uint16(f104.get.items[i105].uint)
+    r.net_listen_tcp_ports.get.setLen(f105.get.items.len)
+    for i106 in 0 ..< f105.get.items.len:
+      r.net_listen_tcp_ports.get[i106] = uint16(f105.get.items[i106].uint)
   r.net_listen_udp = asBool(v.lookup("net_listen_udp").get)
   r.net_outbound_scope = uint8(v.lookup("net_outbound_scope").get.uint)
   r.net_outbound_tcp = asBool(v.lookup("net_outbound_tcp").get)
-  let f108 = v.lookup("net_outbound_tcp_ports")
-  if f108.isSome:
+  let f109 = v.lookup("net_outbound_tcp_ports")
+  if f109.isSome:
     r.net_outbound_tcp_ports = Opt.some(default(seq[uint16]))
-    r.net_outbound_tcp_ports.get.setLen(f108.get.items.len)
-    for i109 in 0 ..< f108.get.items.len:
-      r.net_outbound_tcp_ports.get[i109] = uint16(f108.get.items[i109].uint)
+    r.net_outbound_tcp_ports.get.setLen(f109.get.items.len)
+    for i110 in 0 ..< f109.get.items.len:
+      r.net_outbound_tcp_ports.get[i110] = uint16(f109.get.items[i110].uint)
   r.net_outbound_udp = asBool(v.lookup("net_outbound_udp").get)
   r.process_spawn = asBool(v.lookup("process_spawn").get)
-  let f110 = v.lookup("state_dir")
-  if f110.isSome:
-    r.state_dir = Opt.some(f110.get.text)
+  let f111 = v.lookup("resource_dir")
+  if f111.isSome:
+    r.resource_dir = Opt.some(f111.get.text)
+  let f112 = v.lookup("state_dir")
+  if f112.isSome:
+    r.state_dir = Opt.some(f112.get.text)
 
 proc toCbor*(x: LcnCarrierSandbox): CborValue =
   runEnc(stepEncLcnCarrierSandbox, addr x)
@@ -4001,9 +4072,9 @@ proc stepEncLcnCarrierSandboxAck*(w: var EncWork, src: pointer, dst: ptr CborVal
 proc stepDecLcnCarrierSandboxAck*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCarrierSandboxAck](dst)
   r[] = LcnCarrierSandboxAck()
-  let f111 = v.lookup("error")
-  if f111.isSome:
-    r.error = Opt.some(f111.get.text)
+  let f113 = v.lookup("error")
+  if f113.isSome:
+    r.error = Opt.some(f113.get.text)
   r.id = uint64(v.lookup("id").get.uint)
 
 proc toCbor*(x: LcnCarrierSandboxAck): CborValue =
@@ -4151,17 +4222,17 @@ proc stepEncLcnCarrierScopedResult*(w: var EncWork, src: pointer, dst: ptr CborV
 proc stepDecLcnCarrierScopedResult*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCarrierScopedResult](dst)
   r[] = LcnCarrierScopedResult()
-  let f112 = v.lookup("failure")
-  if f112.isSome:
-    r.failure = Opt.some(default(LcnCarrierFailure))
-    w.later(stepDecLcnCarrierFailure, f112.get, addr r.failure.get)
-  r.id = uint64(v.lookup("id").get.uint)
-  let f113 = v.lookup("ready")
-  if f113.isSome:
-    r.ready = Opt.some(asBool(f113.get))
-  let f114 = v.lookup("tag")
+  let f114 = v.lookup("failure")
   if f114.isSome:
-    r.tag = Opt.some(uint64(f114.get.uint))
+    r.failure = Opt.some(default(LcnCarrierFailure))
+    w.later(stepDecLcnCarrierFailure, f114.get, addr r.failure.get)
+  r.id = uint64(v.lookup("id").get.uint)
+  let f115 = v.lookup("ready")
+  if f115.isSome:
+    r.ready = Opt.some(asBool(f115.get))
+  let f116 = v.lookup("tag")
+  if f116.isSome:
+    r.tag = Opt.some(uint64(f116.get.uint))
 
 proc toCbor*(x: LcnCarrierScopedResult): CborValue =
   runEnc(stepEncLcnCarrierScopedResult, addr x)
@@ -4279,6 +4350,20 @@ proc encode*(x: LcnCarrierCallEnded): Result[seq[byte], string] =
 proc decode*(T: type LcnCarrierCallEnded, data: openArray[byte]): Result[LcnCarrierCallEnded, string] =
   ## One deterministic-CBOR `lcn.carrier_call_ended` value.
   let v = ?generatedSchema().decodeChecked("lcn.carrier_call_ended", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCarrierChannelOpen, v: CborValue): Result[LcnCarrierChannelOpen, string] =
+  ## A value checked against `lcn.carrier_channel_open`.
+  ?generatedSchema().check("lcn.carrier_channel_open", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCarrierChannelOpen): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.carrier_channel_open`.
+  generatedSchema().encodeChecked("lcn.carrier_channel_open", toCbor(x))
+
+proc decode*(T: type LcnCarrierChannelOpen, data: openArray[byte]): Result[LcnCarrierChannelOpen, string] =
+  ## One deterministic-CBOR `lcn.carrier_channel_open` value.
+  let v = ?generatedSchema().decodeChecked("lcn.carrier_channel_open", data)
   ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnCarrierCommitment, v: CborValue): Result[LcnCarrierCommitment, string] =

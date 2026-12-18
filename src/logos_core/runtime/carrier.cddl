@@ -4,7 +4,8 @@
 ;
 ; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR
 ; lcn.carrier_message (runtime/carrier.nim). Its `kind` fixes its lane:
-;   lane 0, the Loader:       hello, sandbox, init, apply, release /
+;   lane 0, the Loader:       hello, sandbox, init, apply, release,
+;                             channel_open /
 ;                             hello_refused, sandbox_ack, initialized,
 ;                             init_failed, applied, released, fatal
 ;   lane 1, Runtime Control:  rc_reply, rc_event, async_done, route_ended,
@@ -38,6 +39,7 @@ lcn.carrier_message =
   lcn.carrier_init /
   lcn.carrier_apply /
   lcn.carrier_release /
+  lcn.carrier_channel_open /
   lcn.carrier_initialized /
   lcn.carrier_init_failed /
   lcn.carrier_applied /
@@ -143,6 +145,8 @@ lcn.carrier_sandbox = {
   max_open_files: uint32,
   max_file_size_bytes: uint64,
   max_cpu_seconds: uint64,
+  ? resource_dir: tstr .size (1..4096),  ; [G1133; PM l.1181-1190] read-only, noexec
+  ? display: bool,                       ; [G1135] Linux fonts/timezone + display rules
 }
 
 lcn.carrier_sandbox_ack = {
@@ -223,6 +227,18 @@ lcn.carrier_apply = {
 lcn.carrier_release = {
   kind: "release",
   id: uint64,
+}
+
+; [G1129, G1130] One end of a Runtime-created AF_UNIX SOCK_STREAM channel
+; between two running Module Hosts, configured in protected configuration.
+; Always accompanied by one SCM_RIGHTS fd in FIFO order (POSIX only).
+; Identity (`peer_module`, `peer_instance`) is the Runtime's authenticated
+; record, never supplied by the peer.
+lcn.carrier_channel_open = {
+  kind: "channel_open",
+  channel: tstr .size (1..64),
+  peer_module: tstr .size (1..64),
+  peer_instance: tstr .size (1..128),
 }
 
 ; Lane 0, the host -> the Loader ---------------------------------------------------

@@ -111,6 +111,10 @@ type
       ## [IMPL-DECISION G1122] `host_program_assignments`, checked
     requireHostAssignment*: bool
       ## [IMPL-DECISION G1127] `runtime.require_host_assignment`
+    hostChannels*: seq[HostChannelRule]
+      ## [IMPL-DECISION G1130, G1131] `host_channels`, checked
+    resourceFolders*: ResourceFolders
+      ## [IMPL-DECISION G1133] `resource_folders`, checked
     permissions*: ProfileSource
       ## [I93; G279] `permissions.profile`, resolved to a profile this
       ## library ships; nil: none (G229)
@@ -622,6 +626,7 @@ proc checkPermissions(
     case p.get.profile.kind
     of LcnAppPermissionsProfileChoiceKind.Case0: ProfileV1
     of LcnAppPermissionsProfileChoiceKind.Case1: ProfileV2
+    of LcnAppPermissionsProfileChoiceKind.Case2: ProfileV3
   let source = builtinProfile(profileName).valueOr:
     return err(configError("permissions.profile names no profile this library ships"))
   profile = build(source)
@@ -1443,6 +1448,131 @@ proc checkHostAssignments(
       c.hostAssignments.byModule[e.module] = e.program
   ok()
 
+func checkHostChannels(
+    c: var HostConfig, entries: Opt[seq[LcnAppHostChannel]], profile: PermissionProfile
+): Result[void, ConfigError] =
+  ## [IMPL-DECISION G1130, G1131; C2-C5] `host_channels`: POSIX only, needs
+  ## `module_host`, never the Module Loader, no self-channel on the same
+  ## `(module, instance)`, no duplicates, `require_display: true` requires
+  ## `logos-core-nim.permission-profile.v3`.
+  if entries.isNone:
+    return ok()
+  if entries.get.len == 0:
+    return err(configError("host_channels is present but empty"))
+  when not defined(posix):
+    return err(configError("host_channels is only supported on POSIX platforms"))
+  if c.moduleHost.isNone:
+    return err(configError("host_channels needs module_host"))
+  var seen = initHashSet[string]()
+  for e in entries.get:
+    if e.module == LoaderModuleName or e.target_module == LoaderModuleName:
+      return err(configError("host_channels names the reserved Module Loader"))
+    if e.instance == Opt.some(LoaderInstanceId) or
+        e.target_instance == Opt.some(LoaderInstanceId):
+      return err(configError("host_channels names the reserved Module Loader"))
+    if e.module == e.target_module and e.instance == e.target_instance:
+      return err(
+        configError(
+          "host_channels entry " & e.name & " cannot connect a module to itself"
+        )
+      )
+    if e.instance.isSome:
+      let inst = e.instance.get
+      for m in c.modules:
+        if m.instance == inst and m.record.module != e.module:
+          return err(
+            configError(
+              "host_channels names instance " & inst & " under module " & e.module &
+                ", but modules lists it with module " & m.record.module
+            )
+          )
+    if e.target_instance.isSome:
+      let inst = e.target_instance.get
+      for m in c.modules:
+        if m.instance == inst and m.record.module != e.target_module:
+          return err(
+            configError(
+              "host_channels names target_instance " & inst & " under target_module " &
+                e.target_module & ", but modules lists it with module " & m.record.module
+            )
+          )
+    let reqDisp = e.require_display.get(false)
+    if reqDisp and profile.name != ProfileV3:
+      return err(
+        configError(
+          "host_channels entry " & e.name & " sets require_display, which requires " &
+            "permissions.profile " & ProfileV3
+        )
+      )
+    let key =
+      e.name & "\0" & e.module & "\0" & e.instance.get("") & "\0" & e.target_module &
+      "\0" & e.target_instance.get("")
+    if key in seen:
+      return err(configError("host_channels repeats entry " & e.name))
+    seen.incl(key)
+    c.hostChannels.add(
+      HostChannelRule(
+        name: e.name,
+        module: e.module,
+        instance: e.instance,
+        targetModule: e.target_module,
+        targetInstance: e.target_instance,
+        requireDisplay: reqDisp,
+      )
+    )
+  ok()
+
+func checkResourceFolders(
+    c: var HostConfig, entries: Opt[seq[LcnAppResourceFolder]]
+): Result[void, ConfigError] =
+  ## [IMPL-DECISION G1133; C2-C3] `resource_folders`: normalized absolute,
+  ## non-root paths disjoint from `work_dir`, `endpoint_dir`, `store_dir`, and
+  ## `state_root`; never the Module Loader; each instance/module once.
+  if entries.isNone:
+    return ok()
+  if entries.get.len == 0:
+    return err(configError("resource_folders is present but empty"))
+  for e in entries.get:
+    if e.module == LoaderModuleName:
+      return err(configError("resource_folders names the reserved Module Loader"))
+    if not isNormalizedAbsPath(e.path) or e.path == "/":
+      return err(
+        configError(
+          "resource_folders for " & e.module &
+            ": path must be a normalized absolute non-root path"
+        )
+      )
+    if within(e.path, c.workDir) or within(c.workDir, e.path):
+      return err(configError("resource_folders path must not overlap work_dir"))
+    if within(e.path, c.endpointDir) or within(c.endpointDir, e.path):
+      return err(configError("resource_folders path must not overlap endpoint_dir"))
+    if c.storeDir.isSome and
+        (within(e.path, c.storeDir.get) or within(c.storeDir.get, e.path)):
+      return err(configError("resource_folders path must not overlap store_dir"))
+    if c.stateRoot.isSome and
+        (within(e.path, c.stateRoot.get) or within(c.stateRoot.get, e.path)):
+      return err(configError("resource_folders path must not overlap state_root"))
+    if e.instance.isSome:
+      let i = e.instance.get
+      if i == LoaderInstanceId:
+        return err(configError("resource_folders names the reserved Module Loader"))
+      if i in c.resourceFolders.byInstance:
+        return err(configError("resource_folders names instance " & i & " twice"))
+      for m in c.modules:
+        if m.instance == i and m.record.module != e.module:
+          return err(
+            configError(
+              "resource_folders names instance " & i & " under module " & e.module &
+                ", but modules lists it with module " & m.record.module
+            )
+          )
+      c.resourceFolders.byInstance[i] = (e.module, e.path)
+    else:
+      if e.module in c.resourceFolders.byModule:
+        return err(configError("resource_folders names module " & e.module & " twice"))
+      c.resourceFolders.byModule[e.module] = e.path
+  ok()
+
 func checkStopDeadlines(
     c: var HostConfig, entries: Opt[seq[LcnAppStopDeadline]]
 ): Result[void, ConfigError] =
@@ -1695,6 +1825,8 @@ proc decodeHostConfig*(
   ?checkModuleHost(c, cfg.runtime)
   ?checkHostPrograms(c, cfg.runtime)
   ?checkHostAssignments(c, cfg.host_program_assignments)
+  ?checkHostChannels(c, cfg.host_channels, profile)
+  ?checkResourceFolders(c, cfg.resource_folders)
   ?checkTransfers(c, cfg.state_transfers)
   ?checkProtectedInputs(c, cfg.protected_inputs)
   ?checkRemote(c, cfg.remote, cfg.runtime)

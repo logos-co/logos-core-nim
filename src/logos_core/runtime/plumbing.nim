@@ -779,6 +779,22 @@ type
     byInstance*: Table[string, (string, string)] ## instance -> (module, program)
     byModule*: Table[string, string] ## module -> program
 
+  HostChannelRule* = object
+    ## [IMPL-DECISION G1130, G1131] Protected host channel between two hosted
+    ## modules' Module Hosts (POSIX only).
+    name*: string
+    module*: string
+    instance*: Opt[string]
+    targetModule*: string
+    targetInstance*: Opt[string]
+    requireDisplay*: bool
+
+  ResourceFolders* = object
+    ## [IMPL-DECISION G1133] `resource_folders`: canonical read-only packaged
+    ## resource directory per instance (with its module) or module.
+    byInstance*: Table[string, (string, string)] ## instance -> (module, path)
+    byModule*: Table[string, string] ## module -> path
+
   EngineConfig* = object
     runtimeInstanceId*: string
       ## [SPEC RUNTIME §9.2 l.2586-2594] this Runtime's identity, assigned by
@@ -894,6 +910,13 @@ type
     requireHostAssignment*: bool
       ## [IMPL-DECISION G1127] a package-backed `process` instance with no
       ## assignment is refused at its start
+    hostChannels*: seq[HostChannelRule]
+      ## [IMPL-DECISION G1130, G1131] protected host channels between running
+      ## Module Hosts (POSIX only); module-wide rules may change via
+      ## `runtimeSetHostChannel`/`runtimeRemoveHostChannel` (G1132)
+    resourceFolders*: ResourceFolders
+      ## [IMPL-DECISION G1133] protected read-only resource folders; module-wide
+      ## entries may change via `runtimeSetResourceFolder`
     permissions*: ProfileSource
       ## [I93; G279] the selected permission profile, as the constructor each
       ## thread that needs it builds its own value from (the Runtime thread,
@@ -1056,6 +1079,15 @@ type
       ## [IMPL-DECISION G1126] protected in-process host call: `module`'s
       ## host program for hosts started afterwards (`hostProgram`; none:
       ## `module_host`)
+    rqSetHostChannel
+      ## [IMPL-DECISION G1132; C2-C5] protected in-process host call: upsert a
+      ## module-wide host channel rule for future Ready transitions
+    rqRemoveHostChannel
+      ## [IMPL-DECISION G1132; C2-C5] protected in-process host call: remove
+      ## module-wide host channel rules matching (`channelName`, `module`)
+    rqSetResourceFolder
+      ## [IMPL-DECISION G1133; C2-C5] protected in-process host call: set or
+      ## clear `module`'s read-only resource folder for future sandboxed starts
     rqReplaceProtected
       ## [G965] protected in-process host call: atomically replace `instance`'s
       ## protected realization input (`payload`) while `unloaded` with no transition
@@ -1389,6 +1421,9 @@ type
     packagePin*: PackagePin ## [5-8 D1(b)] rqSetPackagePin: exact package pin
     persistentState*: bool ## [5-8 D1(b)] rqSetPackagePin: fresh state assignment
     hostProgram*: Opt[string] ## [G1126] rqSetHostProgram: the program, or none
+    channelRule*: HostChannelRule ## [G1132] rqSetHostChannel: module-wide rule
+    channelName*: string ## [G1132] rqRemoveHostChannel: channel name
+    resourceFolder*: Opt[string] ## [G1133] rqSetResourceFolder: canonical dir or none
     facadeRun*: uint64 ## [5-7b] facade target process run id
     facadeStops*: uint64 ## `RemoteWork.facadeStops`
     facadeRefresh*: FacadeRefreshCommit ## [5-7b] rqFacadeRefreshCommit

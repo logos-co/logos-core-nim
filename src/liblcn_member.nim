@@ -47,6 +47,7 @@ type
     host_data: pointer
     before_load: pointer ## a `lcn_member_before_load_fn`, cast where it is read
     run_on_main: pointer ## a `lcn_member_run_on_main_fn`
+    on_channel: pointer ## [G1129] a `lcn_member_channel_fn`
 
   CExtra {.importc: "lcn_sandbox_extra_t", header: "lcn/member.h", bycopy.} = object
     size: uint32
@@ -135,7 +136,7 @@ proc lcnMemberNew(
   let h = cast[ptr CHooks](hooksIn)
   if not h.isNil:
     if h.size < uint32(sizeof(CHooks)):
-      putErr(err, errCap, "lcn_member_hooks_t is smaller than version 1's")
+      putErr(err, errCap, "lcn_member_hooks_t is smaller than version 2's")
       return nil
     if h.size > uint32(sizeof(CHooks)):
       putErr(err, errCap, newerHeader("lcn_member_hooks_t"))
@@ -148,6 +149,7 @@ proc lcnMemberNew(
       hostData: h.host_data,
       beforeLoad: cast[BeforeLoadFn](h.before_load),
       runOnMain: cast[RunOnMainFn](h.run_on_main),
+      onChannel: cast[ChannelFn](h.on_channel),
     )
   let m = memberNew(
     MemberFds(

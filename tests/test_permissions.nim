@@ -16,6 +16,7 @@ import std/[algorithm, atomics, monotimes, os, sequtils, strutils, times, typedt
 import unittest2
 import logos_sdk_common/testing/repopaths
 import ../src/logos_core/runtime/engine
+import ../src/logos_core/sandbox
 import ../src/logos_core/runtime/[settings, store]
 from ../src/logos_core/runtime/authscopes import AuthorityModule, evaluateRequest
 from ../src/logos_core/authority/logos_capability_authority_types import toCbor
@@ -57,15 +58,114 @@ when not declared(caParity):
       check d.root == HostAmbientRoot and d.schema == HostAmbientDocument
       check p.minimum == @[ambient()]
       check builtinProfile(ProfileV1).isSome
+      check builtinProfile(ProfileV2).isSome
+      check builtinProfile(ProfileV3).isSome
       check builtinProfile(TestProfileName).isNone
       check builtinProfile("").isNone
+
+    test "[IMPL-DECISION G1134] permission-profile.v3 adds logos-core-nim.display with additive containment and fail-closed enforceability":
+      let v1 = profileV1()
+      let v2 = profileV2()
+      let v3 = profileV3()
+      check checkProfile(v1).isOk and v1.definitions.len == 1
+      check checkProfile(v2).isOk and v2.definitions.len == 7
+      check checkProfile(v3).isOk and v3.definitions.len == 8
+      check not v1.defines(Display) and not v2.defines(Display) and v3.defines(Display)
+      let d = v3.definitions[v3.index(Display)]
+      check d.enforcement == epOperatingSystem
+      check d.unenforceable == ueFailOperation
+      check d.revoked == rvStopExecution
+      check d.containment
+      check d.facilities == {fcUiIntegration}
+      check d.activeFor("sandbox")
+      check not d.activeFor("process")
+      check not d.activeFor("")
+      check v3.minimumFor("sandbox").len == 0
+      check v3.minimumFor("process") == @[ambient()]
+      let empty = encodeCbor(cborMap())
+      let clip = encodeCbor(
+        cborMap(
+          (cbor("features"), CborValue(kind: ckArray, items: @[cbor("clipboard")]))
+        )
+      )
+      let both = encodeCbor(
+        cborMap(
+          (
+            cbor("features"),
+            CborValue(kind: ckArray, items: @[cbor("clipboard"), cbor("notifications")]),
+          )
+        )
+      )
+      check v3.validate(Display, empty).isOk
+      check v3.validate(Display, clip).isOk
+      check v3.validate(Display, both).isOk
+      # Reject invalid features (empty array, unsorted, duplicate, unknown, unknown map key)
+      check v3.validate(
+        Display,
+        encodeCbor(cborMap((cbor("features"), CborValue(kind: ckArray, items: @[])))),
+      ).error == peInvalid
+      check v3.validate(
+        Display,
+        encodeCbor(
+          cborMap(
+            (
+              cbor("features"),
+              CborValue(
+                kind: ckArray, items: @[cbor("notifications"), cbor("clipboard")]
+              ),
+            )
+          )
+        ),
+      ).error == peInvalid
+      check v3.validate(
+        Display,
+        encodeCbor(
+          cborMap(
+            (
+              cbor("features"),
+              CborValue(kind: ckArray, items: @[cbor("clipboard"), cbor("clipboard")]),
+            )
+          )
+        ),
+      ).error == peInvalid
+      check v3.validate(
+        Display,
+        encodeCbor(
+          cborMap((cbor("features"), CborValue(kind: ckArray, items: @[cbor("gpu")])))
+        ),
+      ).error == peInvalid
+      check v3.validate(Display, encodeCbor(cborMap((cbor("unknown"), cbor(1))))).error ==
+        peInvalid
+      # Additive containment: absent `features` == {} (narrowest)
+      check v3.contained(Display, empty, empty)
+      check v3.contained(Display, empty, clip)
+      check v3.contained(Display, clip, both)
+      check not v3.contained(Display, clip, empty)
+      check not v3.contained(Display, both, clip)
+      # Fail-closed enforceability across backends
+      let linuxCaps = SandboxCapabilities(
+        supported: true,
+        backend: "linux-landlock-seccomp",
+        landlockAbi: 3,
+        supportsDisplay: true,
+      )
+      let darwinCaps = SandboxCapabilities(
+        supported: true, backend: "darwin-seatbelt", supportsDisplay: false
+      )
+      let winCaps = SandboxCapabilities(
+        supported: true, backend: "windows-appcontainer", supportsDisplay: false
+      )
+      check checkSandboxEnforceable(@[setting(Display, empty)], linuxCaps).isOk
+      check checkSandboxEnforceable(@[setting(Display, clip)], linuxCaps).isErr
+      check checkSandboxEnforceable(@[setting(Display, empty)], darwinCaps).isErr
+      check checkSandboxEnforceable(@[setting(Display, empty)], winCaps).isErr
 
     test "[IMPL-DECISION G283] host-ambient stands for every facility class, claims no containment, and its only constraints value is the empty map":
       let p = profileV1()
       let d = p.definitions[0]
       check d.facilities == {
         fcNetwork, fcFilesystem, fcPersistentState, fcProcess, fcDevice, fcResources,
-        fcPlacement,
+        fcPlacement, fcUiIntegration,
       }
       check not d.containment
       check HostAmbientConstraints == encodeCbor(cborMap())
