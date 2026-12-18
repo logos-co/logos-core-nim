@@ -436,6 +436,8 @@ type
     providerId*: string
     package*: string
     version*: string
+    placement*: string
+      ## [G1139; D1-C1] Hosted placement recorded on the instance (`"process"` or `"sandbox"`).
     manifestCommitment*: ManifestCommitment
     signerProfile*: string
     signerPublicKey*: seq[byte]
@@ -1420,6 +1422,7 @@ type
     expiresAt*: Opt[uint64] ## [G416] rqMaterializeRemote: remote route expiry
     packagePin*: PackagePin ## [5-8 D1(b)] rqSetPackagePin: exact package pin
     persistentState*: bool ## [5-8 D1(b)] rqSetPackagePin: fresh state assignment
+    pinPlacement*: string ## [G1139; D1-C1] rqSetPackagePin: `"process"` or `"sandbox"`
     hostProgram*: Opt[string] ## [G1126] rqSetHostProgram: the program, or none
     channelRule*: HostChannelRule ## [G1132] rqSetHostChannel: module-wide rule
     channelName*: string ## [G1132] rqRemoveHostChannel: channel name

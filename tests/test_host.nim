@@ -1385,6 +1385,39 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
         Opt.some(@[LcnAppResourceFolder(module: LoaderModuleName, path: rfOk)])
       check parse(c).rejects("resource_folders names the reserved Module Loader")
 
+      # [G1139; D1-C1] PM installed resource subdir carve-out under state_root
+      let pmArt =
+        LcnAppArtifact(id: "pm", local_path: dir / "libpm.so", hash: newSeq[byte](32))
+      var cPm = c
+      cPm.modules.add(
+        LcnAppModule(
+          instance: "pm",
+          module: "logos_package_manager",
+          state_assignment: Opt.some("pm"),
+          implementation: LcnAppImplementation(
+            kind: LcnAppImplementationKind.Process_hosted_dynamic,
+            arm_Process_hosted_dynamic: LcnAppImplementationARProcessHostedDynamicMap(
+              strategy: "hosted_dynamic", placement: "process", artifact: pmArt
+            ),
+          ),
+        )
+      )
+      cPm.package_manager = Opt.some("pm")
+      let rid = "0123456789abcdef0123456789abcdef"
+      let pmResOk = dir / "stroot" / "pm" / "install" / "r" / rid / "a" / "ui"
+      cPm.resource_folders =
+        Opt.some(@[LcnAppResourceFolder(module: "view_a", path: pmResOk)])
+      check parse(cPm).isOk
+      for badPmRes in [
+        dir / "stroot" / "pm",
+        dir / "stroot" / "pm" / "install" / "r" / rid,
+        dir / "stroot" / "pm" / "install" / "r" / rid / "a",
+        dir / "stroot" / "other" / "install" / "r" / rid / "a" / "ui",
+      ]:
+        cPm.resource_folders =
+          Opt.some(@[LcnAppResourceFolder(module: "view_a", path: badPmRes)])
+        check parse(cPm).rejects("must not overlap state_root")
+
   test "[PKG-0003] [PKG-0007] [PKG-0008] [IMPL-DECISION G490] package_manager marks a listed hosted_dynamic logos_package_manager instance; a mark naming no instance, another module, a direct instance, the orchestration or the authority instance is refused":
     when DirectStaticOnly:
       skipWithout "a build that realizes strategies other than direct_static, which a direct-static build refuses (G900)"

@@ -587,12 +587,71 @@ func pathsOverlap(a, b: string): bool =
   ## granting write on `a` would grant write on `b`).
   pathSubpath(a, b) or pathSubpath(b, a)
 
+func isLowerHex32(s: string): bool =
+  if s.len != 32:
+    return false
+  for c in s:
+    if c notin {'0' .. '9', 'a' .. 'f'}:
+      return false
+  true
+
+func isAllowedPmResourceDir*(resourceDir, pmStateDir: string): bool =
+  ## [G1133, G1139; D1-C1] True iff `resourceDir` is a strict subdirectory of
+  ## `<pmStateDir>/install/r/<32-lowercase-hex-rid>/a/<non-empty-subdir>`
+  ## (matching `pm/store.nim` G444 layout: `InstallDir="install"`, `RecordsDir="r"`,
+  ## `ArtifactsDir="a"`). Never allows `<pmStateDir>`, `install/`, `r/`,
+  ## `r/<rid>/`, `r/<rid>/a/` itself, or any sibling state directory under
+  ## `state_root`.
+  if pmStateDir.len == 0 or resourceDir.len == 0:
+    return false
+  let base = normalizedPath(pmStateDir / "install" / "r")
+  let norm = normalizedPath(resourceDir)
+  if not pathSubpath(norm, base) or norm.len <= base.len:
+    return false
+  var rel = norm[base.len .. ^1]
+  while rel.len > 0 and rel[0] in {'/', '\\'}:
+    rel = rel[1 .. ^1]
+  if rel.len == 0:
+    return false
+  var parts: seq[string]
+  var cur = ""
+  for c in rel:
+    if c in {'/', '\\'}:
+      if cur.len > 0:
+        parts.add(cur)
+        cur.setLen(0)
+    else:
+      cur.add(c)
+  if cur.len > 0:
+    parts.add(cur)
+  # Must be `[<32-hex-rid>, "a", <subdir-part>, ...]`.
+  if parts.len < 3:
+    return false
+  if not isLowerHex32(parts[0]) or parts[1] != "a":
+    return false
+  for i in 2 ..< parts.len:
+    if parts[i].len == 0 or parts[i] == "." or parts[i] == "..":
+      return false
+  true
+
+proc canonicalBestEffort(p: string): string =
+  let r = realpathCanonical(p)
+  if r.isOk:
+    r.get
+  else:
+    normalizedPath(p)
+
 proc validateResourceFolder*(
-    resourceDir: string, excludedDirs: openArray[string]
+    resourceDir: string,
+    excludedDirs: openArray[string],
+    stateRoot = "",
+    allowedPmStateDir = "",
 ): Result[string, string] =
-  ## [G1133; C2-C3, C2-R3; PM l.1181-1190] Verifies a protected read-only
-  ## resource folder is a normalized absolute non-root canonical directory
-  ## (`O_NOFOLLOW` / `S_ISDIR`) disjoint from `excludedDirs` (canonicalized).
+  ## [G1133, G1139; C2-C3, C2-R3, D1-C1; PM l.1181-1190] Verifies a protected
+  ## read-only resource folder is a normalized absolute non-root canonical
+  ## directory (`O_NOFOLLOW` / `S_ISDIR`) disjoint from `excludedDirs`
+  ## (canonicalized) and from `stateRoot` except for the strict read-only
+  ## Package Manager carve-out `<allowedPmStateDir>/install/r/<32-hex>/a/<subdir>`.
   if not isNormalizedAbsPath(resourceDir) or resourceDir == "/":
     return err("the resource folder is invalid")
   let rc = canonicalGrant(resourceDir).valueOr:
@@ -605,14 +664,22 @@ proc validateResourceFolder*(
   for ex in excludedDirs:
     if ex.len == 0:
       continue
-    let canonEx = block:
-      let r = realpathCanonical(ex)
-      if r.isOk:
-        r.get
-      else:
-        normalizedPath(ex)
+    let canonEx = canonicalBestEffort(ex)
     if pathsOverlap(rc, canonEx):
       return err("the resource folder overlaps a protected Runtime directory")
+  if stateRoot.len > 0:
+    let canonStateRoot = canonicalBestEffort(stateRoot)
+    if pathsOverlap(rc, canonStateRoot):
+      let canonPm =
+        if allowedPmStateDir.len > 0:
+          canonicalBestEffort(allowedPmStateDir)
+        else:
+          ""
+      if not (
+        pathSubpath(rc, canonStateRoot) and rc != canonStateRoot and
+        isAllowedPmResourceDir(rc, canonPm)
+      ):
+        return err("the resource folder overlaps a protected Runtime directory")
   ok(rc)
 
 proc compileSandboxPolicy*(
@@ -621,15 +688,19 @@ proc compileSandboxPolicy*(
     caps = sandboxCapabilities(),
     stateDir = "",
     resourceDir = "",
+    stateRoot = "",
+    allowedPmStateDir = "",
 ): Result[SandboxPolicy, string] =
-  ## [B-C5, B-C6, G1133; C2-C3] Parses settings, checks platform enforceability,
-  ## refuses a granted path or `resourceDir` that is not its own `realpath`
-  ## (`canonicalGrant`), rejects any `fs-write` grant that aliases or encloses
-  ## Runtime `store_dir`, `work_dir`, or `endpoint_dir` (and rejects any
-  ## `resourceDir` overlapping `state_root`, `store_dir`, `work_dir`,
-  ## `endpoint_dir`, `state_dir`, or `fs-write`), and on additive-exec platforms
-  ## (Linux Landlock, Windows NTFS) rejects `process-spawn` combined with an
-  ## `fs-read` path enclosing `state_dir` or any `fs-write` path (W^X).
+  ## [B-C5, B-C6, G1133, G1139; C2-C3, D1-C1] Parses settings, checks platform
+  ## enforceability, refuses a granted path or `resourceDir` that is not its own
+  ## `realpath` (`canonicalGrant`), rejects any `fs-write` grant that aliases or
+  ## encloses Runtime `store_dir`, `work_dir`, `endpoint_dir`, or `state_root`
+  ## (unconditionally), rejects any `resourceDir` overlapping `store_dir`,
+  ## `work_dir`, `endpoint_dir`, `state_dir`, `fs-write`, or `state_root`
+  ## (except `<allowedPmStateDir>/install/r/<32-hex>/a/<subdir>`), and on
+  ## additive-exec platforms (Linux Landlock, Windows NTFS) rejects
+  ## `process-spawn` combined with an `fs-read` path enclosing `state_dir` or
+  ## any `fs-write` path (W^X).
   var pol = ?parseSandboxPolicy(settings)
   ?checkPolicyEnforceable(pol, caps)
 
@@ -637,11 +708,12 @@ proc compileSandboxPolicy*(
   for d in excludedWriteDirs:
     if d.len == 0:
       continue
-    let r = realpathCanonical(d)
-    if r.isOk:
-      canonExcluded.add(r.get)
-    else:
-      canonExcluded.add(normalizedPath(d))
+    canonExcluded.add(canonicalBestEffort(d))
+
+  # `state_root` is ALWAYS excluded from `fs-write` (never carved out for writes).
+  var canonWriteExcluded = canonExcluded
+  if stateRoot.len > 0:
+    canonWriteExcluded.add(canonicalBestEffort(stateRoot))
 
   var canonRead: seq[string]
   for p in pol.fsRead:
@@ -654,7 +726,7 @@ proc compileSandboxPolicy*(
   var canonWrite: seq[string]
   for p in pol.fsWrite:
     let c = ?canonicalGrant(p)
-    for ex in canonExcluded:
+    for ex in canonWriteExcluded:
       if pathsOverlap(c, ex):
         return err("fs-write path " & p & " overlaps protected Runtime directory")
     if c notin canonWrite:
@@ -664,18 +736,19 @@ proc compileSandboxPolicy*(
 
   var canonState = ""
   if stateDir.len > 0:
-    let sr = realpathCanonical(stateDir)
-    canonState =
-      if sr.isOk:
-        sr.get
-      else:
-        normalizedPath(stateDir)
+    canonState = canonicalBestEffort(stateDir)
 
   if resourceDir.len > 0:
-    # [G1133; C2-C3; PM l.1181-1190] Protected read-only packaged resource folder:
-    # normalized absolute, non-root, canonical directory, disjoint from protected
-    # Runtime dirs (including `state_root`), `state_dir`, and `fs-write`.
-    let rc = ?validateResourceFolder(resourceDir, canonExcluded)
+    # [G1133, G1139; C2-C3, D1-C1; PM l.1181-1190] Protected read-only packaged
+    # resource folder: normalized absolute, non-root, canonical directory,
+    # disjoint from protected Runtime dirs, `state_dir`, `fs-write`, and
+    # `state_root` (except `<allowedPmStateDir>/install/r/<32-hex>/a/<subdir>`).
+    let rc = ?validateResourceFolder(
+      resourceDir,
+      canonExcluded,
+      stateRoot = stateRoot,
+      allowedPmStateDir = allowedPmStateDir,
+    )
     if canonState.len > 0 and pathsOverlap(rc, canonState):
       return err("the resource folder overlaps the state directory")
     for wp in pol.fsWrite:

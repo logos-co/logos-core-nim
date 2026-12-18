@@ -4718,6 +4718,22 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `lcn-member-link` (v2 link + v1 rejection), `test_host_channels`.
 - **Status:** built 2026-12-18 (C2).
 
+### G1139 — PM installed resource-folder carve-out and runtime package pin placement
+- **Kind:** IMPL · **Specs:** RUNTIME §8, CAPABILITIES §5.2 (`CAP-0084`), PACKAGE_MANAGER §7 (`G444`). **Plan:** D1-C1 (`d1-logosd-installs-plan-review.md`).
+- **Decision:** Two prerequisites for daemon-managed runtime package installs (`logosd-installs`):
+  1. `validateResourceFolder`, `compileSandboxPolicy`, and `host_config.checkResourceFolders` permit a read-only
+     `resource_folder` under `state_root` *only* when `package_manager` has a configured `state_assignment` and the
+     path matches `<pmStateDir>/install/r/<32-lowercase-hex-rid>/a/<non-empty-subdir>` (`isAllowedPmResourceDir`).
+     Parent directories, malformed record IDs, sibling module state directories, and all `fs-write` grants inside
+     `state_root` remain unconditionally refused.
+  2. `setPackagePin` / `runtimeSetPackagePin` require an explicit `placement: string` (`"process"` or `"sandbox"`,
+     refusing `"sandbox"` when `not sandboxSupported()`) instead of hardcoding `"process"` on `HandoffJob`;
+     `InstanceHandoffInfo` carries `placement: string`; and `initialFor` omits `defaultPackagePermissions` when
+     `placement == "sandbox"` so sandboxed package-backed instances start with empty `applied` permissions rather
+     than failing enforcement on `host-ambient`.
+- **Tests:** `test_host_channels`, `test_host`, `test_package_selection`.
+- **Status:** built 2026-12-18 (D1-C1).
+
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
 - **Description:** a host shares an address space with module code, so what authority it may hold
@@ -21197,6 +21213,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1136 | Linux stateless display seccomp metadata-write guard (`FS_IOC*`, `fchmod`/`fchown`/`fsetxattr`/`utimensat`) | IMPL | 6 |
 | G1137 | `host/view_host_sandbox.c` retained until Phase 6 | IMPL | 6 |
 | G1138 | `LCN_MEMBER_API_VERSION` bumped to 2 for `on_channel` | IMPL | 6 |
+| G1139 | PM installed resource-folder carve-out and runtime package pin placement | IMPL | 6 |
 | G1170 | `consent_prompt` lives in a Qt-free contract repository of its own, its root computed by `lcn-common` | IMPL | 10 |
 | G1171 | `consent_prompt` version 1: one method, `prompt_secret`, its response marked | IMPL | 10 |
 | G1172 | rules for every provider and caller of `consent_prompt` | IMPL | 10 |

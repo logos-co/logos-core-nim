@@ -704,3 +704,80 @@ else:
           check readLinesSafe(embRec).filterIt(it.startsWith("channel ")).len ==
             beforeCount
           e.finish()
+
+    test "[IMPL-DECISION G1139] [D1-C1] PM installed resource dir carve-out allows read-only <pmState>/install/r/<32-hex>/a/<subdir> while rejecting parent/sibling dirs and fs-write":
+      let dir = freshDir("pm_res_carveout")
+      var cfg = baseCfg(dir, viewPerms = @[])
+      cfg.packageManager = Opt.some("pm")
+      let pmStateRel = "pm"
+      let pmStatePath = cfg.stateRoot.get / pmStateRel
+      let validRid = "0123456789abcdef0123456789abcdef"
+      let validSubdir = pmStatePath / "install" / "r" / validRid / "a" / "ui"
+      let badRidSubdir =
+        pmStatePath / "install" / "r" / "0123456789ABCDEF0123456789ABCDEF" / "a" / "ui"
+      let otherStateSubdir =
+        cfg.stateRoot.get / "other" / "install" / "r" / validRid / "a" / "ui"
+      createDir(validSubdir)
+      createDir(badRidSubdir)
+      createDir(otherStateSubdir)
+      let canonValid = realpathCanonical(validSubdir).tryGet
+      let canonPmState = realpathCanonical(pmStatePath).tryGet
+      let canonStateRoot = realpathCanonical(cfg.stateRoot.get).tryGet
+      writeFile(canonValid / "asset.txt", "pkg-resource")
+      let pmRec = ModuleRecord(
+        module: "logos_package_manager",
+        strategy: stHostedDynamic,
+        placement: "process",
+        stateAssignment: Opt.some(pmStateRel),
+        artifact: ArtifactRecord(
+          id: "pm-fake",
+          localPath: probeLib,
+          hash: digestOf(probeLib),
+          hashSuite: HashSuiteId,
+        ),
+      )
+
+      let e = fixtureEngine(cfg)
+      discard e.create(pmRec, "pm").tryGet
+      # Valid PM installed artifact subdir is accepted!
+      check e.setResourceFolder("sandbox_probe_module", Opt.some(canonValid)).isOk
+
+      # Parent directories, malformed rid, and sibling module state dirs are ALL rejected!
+      for badPath in [
+        canonStateRoot,
+        canonPmState,
+        canonPmState / "install",
+        canonPmState / "install" / "r",
+        canonPmState / "install" / "r" / validRid,
+        canonPmState / "install" / "r" / validRid / "a",
+        realpathCanonical(badRidSubdir).tryGet,
+        realpathCanonical(otherStateSubdir).tryGet,
+      ]:
+        check e.setResourceFolder("sandbox_probe_module", Opt.some(badPath)).isErr
+
+      # fs-write on the EXACT same valid PM resource dir is STILL refused unconditionally!
+      let fsWriteSetting = PermissionSetting(
+        permission: FsWrite,
+        constraints:
+          encodeCbor(cborMap((cbor("paths"), cborArray(@[cbor(canonValid)])))),
+      )
+      check compileSandboxPolicy(
+        @[fsWriteSetting],
+        @[cfg.workDir, cfg.endpointDir],
+        stateRoot = canonStateRoot,
+        allowedPmStateDir = canonPmState,
+      ).isErr
+
+      # Live sandboxed read from the PM resource dir succeeds with zero permissions!
+      if sandboxSupported():
+        let stPath = cfg.stateRoot.get / "sb_pm_res"
+        createDir(stPath)
+        writeFile(stPath / "sandbox.cmd", "read " & (canonValid / "asset.txt") & "\n")
+        discard e.create(
+          viewRecord(placement = "sandbox", state = "sb_pm_res"), "v_pm_res"
+        ).tryGet
+        check e.start("v_pm_res").tryGet.state == msReady
+        let outLines = readLinesSafe(stPath / "sandbox.out")
+        checkpoint("sandbox.out: " & $outLines)
+        check outLines.anyIt(it.startsWith("read ok"))
+      e.finish()

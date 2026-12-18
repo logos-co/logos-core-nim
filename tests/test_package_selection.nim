@@ -1426,7 +1426,7 @@ when defined(posix):
 
       # Pin to 2.0.0 -> creates 2.0.0 instance; clearPackagePin leaves existing instance intact (R l.3490).
       check e2.setPackagePin(
-        MeterModule, "logos.meter", "2.0.0", persistentState = true
+        MeterModule, "logos.meter", "2.0.0", "process", persistentState = true
       ).isOk
       let createdB = createViaRc(rc2, MeterModule, "k-b1")
       check createdB.kind ==
@@ -1996,7 +1996,7 @@ when defined(posix):
       check e.create(
         pkgRecord(MeterModule, "logos.meter", "1.0.0", Opt.some("m1")), "m1"
       ).isOk
-      check e.setPackagePin(MeterModule, "logos.meter", "1.0.0").isOk
+      check e.setPackagePin(MeterModule, "logos.meter", "1.0.0", "process").isOk
 
       var jobs: array[4, SideCall]
       for j in jobs.mitems:
@@ -2099,7 +2099,7 @@ when defined(posix):
       ).isOk
       waitPmReady(e, pm, "logos.meter", "1.0.0")
       installPkg(pm, "logos.meter", "1.0.0")
-      check e.setPackagePin(MeterModule, "logos.meter", "1.0.0").isOk
+      check e.setPackagePin(MeterModule, "logos.meter", "1.0.0", "process").isOk
 
       var job: SideCall
       job.e = e
@@ -2138,7 +2138,7 @@ when defined(posix):
       check e.started(fakeca.fakeCaRecord(), "ca").state == msReady
       check e.authorityBound()[0]
       check e.started(client(), "c").state == msReady
-      check e.setPackagePin(MeterModule, "logos.meter", "1.0.0").isOk
+      check e.setPackagePin(MeterModule, "logos.meter", "1.0.0", "process").isOk
       # No Package Manager is bound, so the handoff fails inside the request. The
       # first decision allows; with no `valid_until` it is not kept, and the second
       # one is being evaluated when shutdown begins.
@@ -2679,7 +2679,7 @@ when defined(posix):
 
       # Set runtime pin via host hook & create_module!
       check ErrorCode(
-        runtimeSetPackagePin(rt, MeterModule, "logos.meter", "1.0.0").code
+        runtimeSetPackagePin(rt, MeterModule, "logos.meter", "1.0.0", "process").code
       ) == ecOk
       let created = createViaRc(rc, MeterModule, "ca-k1")
       check created.kind ==
@@ -2689,6 +2689,7 @@ when defined(posix):
       # Verify runtimeInstanceHandoff returns verified facts (for logosd Option 2).
       let hInfo = runtimeInstanceHandoff(rt, instId).tryGet
       check hInfo.resolved
+      check hInfo.placement == "process"
       check hInfo.package == "logos.meter"
       check hInfo.version == "1.0.0"
       check hInfo.signerPublicKey == @orgPub1
@@ -2825,7 +2826,7 @@ when defined(posix):
       # [G970] A package that requests nothing: its handoff's list is empty.
       installPkg(pm, "logos.other", "9.0.0")
       check ErrorCode(
-        runtimeSetPackagePin(rt, MeterModule, "logos.other", "9.0.0").code
+        runtimeSetPackagePin(rt, MeterModule, "logos.other", "9.0.0", "process").code
       ) == ecOk
       let bare = createViaRc(rc, MeterModule, "ca-k9")
       check bare.kind ==
@@ -3109,7 +3110,7 @@ when defined(posix):
 
       # 2. Form (b) create_module instance: handoff resolves signer at creation;
       # targets: { signers: [orgPub1] } admits start_module.
-      check e.setPackagePin(MeterModule, "logos.meter", "1.0.0").isOk
+      check e.setPackagePin(MeterModule, "logos.meter", "1.0.0", "process").isOk
       let crB = createViaRc(rc, MeterModule, "signer-b1")
       check crB.kind == LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module
       let instB = crB.arm_Map_instance_module.instance
@@ -3703,6 +3704,263 @@ when defined(posix):
         check srcLost.code == ecNotAuthorised
         let ans = e.answers()
         check ans.len > 0 and ans.anyIt(it.outcome == azEvaluationFailed)
+
+    test "[IMPL-DECISION G1139] [D1-C1] runtimeSetPackagePin carries required placement, reports InstanceHandoffInfo.placement, and gives sandboxed package instances empty initial permissions":
+      let baseDir = work / "pkg-pin-placement"
+      let storeDir = baseDir / "store"
+      let stateDir = baseDir / "state"
+      let caDir = stateDir / "ca-st"
+      let rtId = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+      createDir(baseDir)
+      writeStorageObjects(stateDir, "f", catMain, [("meter-1.0.0", pkgMeter100)])
+
+      proc caRecord(): ModuleRecord =
+        ModuleRecord(
+          module: "logos_capability_authority",
+          strategy: stDirectStatic,
+          binding: "logos_capability_authority",
+          primaryContract: Opt.some(caRoot),
+          stateAssignment: Opt.some("ca-st"),
+        )
+
+      let ambient =
+        PermissionSetting(permission: HostAmbient, constraints: encodeCbor(cborMap()))
+      let pol = policyBytes(
+        @[
+          allowRule(
+            subject(modules = @["client_module"]),
+            sorted(
+              @[
+                rcPattern(),
+                mePattern(
+                  subject(modules = @["fetch_fake_module"]),
+                  @[
+                    LcnApModuleExecutionActionsLIChoiceKind.Start,
+                    LcnApModuleExecutionActionsLIChoiceKind.Stop,
+                  ],
+                ),
+                mePattern(
+                  subject(modules = @[PmModule]),
+                  @[
+                    LcnApModuleExecutionActionsLIChoiceKind.Start,
+                    LcnApModuleExecutionActionsLIChoiceKind.Stop,
+                  ],
+                ),
+                mePattern(
+                  subject(modules = @[MeterModule]),
+                  @[
+                    LcnApModuleExecutionActionsLIChoiceKind.Start,
+                    LcnApModuleExecutionActionsLIChoiceKind.Stop,
+                  ],
+                ),
+                paPattern(
+                  @[
+                    LcnApActionKind.Discover, LcnApActionKind.Establish_route,
+                    LcnApActionKind.Renew_route, LcnApActionKind.Call,
+                  ],
+                  exact = SchemaCommitment(schema_root: @fakeRoot),
+                ),
+                paPattern(
+                  @[
+                    LcnApActionKind.Discover, LcnApActionKind.Establish_route,
+                    LcnApActionKind.Renew_route, LcnApActionKind.Call,
+                  ],
+                  exact = SchemaCommitment(schema_root: @pmRoot),
+                ),
+                paPattern(
+                  @[
+                    LcnApActionKind.Discover, LcnApActionKind.Establish_route,
+                    LcnApActionKind.Renew_route, LcnApActionKind.Call,
+                  ],
+                  exact = SchemaCommitment(schema_root: @meterRoot),
+                ),
+                permPattern(HostAmbient),
+              ]
+            ),
+          ),
+          allowRule(
+            subject(modules = @[PmModule]),
+            sorted(
+              @[
+                rcPattern(),
+                paPattern(
+                  @[
+                    LcnApActionKind.Discover, LcnApActionKind.Establish_route,
+                    LcnApActionKind.Renew_route, LcnApActionKind.Call,
+                    LcnApActionKind.Subscribe_event,
+                  ],
+                  exact = SchemaCommitment(schema_root: @LcnStorageFetchRoot),
+                ),
+                permPattern(HostAmbient),
+              ]
+            ),
+          ),
+          allowRule(
+            subject(modules = @["fetch_fake_module"]),
+            sorted(
+              @[
+                paPattern(
+                  @[LcnApActionKind.Publish_event],
+                  exact = SchemaCommitment(schema_root: @LcnStorageFetchRoot),
+                ),
+                permPattern(HostAmbient),
+              ]
+            ),
+          ),
+        ]
+      )
+
+      let facts = newSharedFacts(rtId)
+      let clk = systemClock()
+      defer:
+        unwireAuthority(caDir)
+        freeSharedFacts(facts)
+      check wireAuthority(
+        caDir,
+        AuthorityWiring(
+          policy: pol, runtimeId: rtId, facts: facts, clock: clk, profile: profileV3
+        ),
+      ).isOk
+
+      var cfg = hostedConfig(
+        trustOnlyKey1,
+        catMain,
+        storeDir = Opt.some(storeDir),
+        stateRoot = Opt.some(stateDir),
+        runtimeId = rtId,
+      )
+      cfg.statics.add(caStaticRegistration())
+      cfg.facts = facts
+      cfg.clock = clk
+      cfg.permissions = profileV3
+      cfg.initialSettings = @[
+        InitialSettings(module: "client_module", permissions: @[ambient]),
+        InitialSettings(module: "logos_capability_authority", permissions: @[ambient]),
+        InitialSettings(module: "fetch_fake_module", permissions: @[ambient]),
+        InitialSettings(module: PmModule, permissions: @[ambient]),
+      ]
+      cfg.defaultPackagePermissions = Opt.some(@[ambient])
+      cfg.authority = Opt.some(
+        AuthorityPolicy(
+          instance: "ca", evaluationDeadline: initDuration(milliseconds = 60_000)
+        )
+      )
+
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        check e.close()
+
+      check e.bootstrap(
+        @[
+          BootstrapInstance(instance: "c", record: client()),
+          BootstrapInstance(instance: "ca", record: caRecord()),
+          BootstrapInstance(instance: "hf", record: fakeRecord()),
+          BootstrapInstance(instance: "pm", record: pmRecord()),
+        ],
+        "c",
+      ).isOk
+      let rc = latestClientRc()
+
+      for (m, inst) in [
+        ("logos_capability_authority", "ca"),
+        ("fetch_fake_module", "hf"),
+        (PmModule, "pm"),
+      ]:
+        check rc.rcCall(
+          "start_module",
+          encode(
+            LogosNSRuntimeControlStartModuleRequest(module: m, instance: Opt.some(inst))
+          ).tryGet,
+        ).code == ecOk
+
+      var driver = openRoute(rc, fakeRoot, fakeSchema)
+      var pm = openRoute(rc, pmRoot, pmSchema)
+      defer:
+        driver.release()
+        pm.release()
+      check invoke(
+        addr driver,
+        FetchFakeSetReadinessRequest(
+          readiness: FetchFakeSetReadinessRequestReadinessChoice(
+            kind: FetchFakeSetReadinessRequestReadinessChoiceKind.Ready
+          )
+        ),
+      ).isOk
+      waitPmReady(e, pm, "logos.meter", "1.0.0")
+      installPkg(pm, "logos.meter", "1.0.0")
+
+      # Invalid placement values are refused at setPackagePin.
+      for badPlacement in ["", "direct", "hosted", "SANDBOX"]:
+        let badR = e.setPackagePin(MeterModule, "logos.meter", "1.0.0", badPlacement)
+        check badR.isErr and badR.error.code == ecInvalidParams
+
+      # Process pin records placement == "process" and gets defaultPackagePermissions.
+      check e.setPackagePin(MeterModule, "logos.meter", "1.0.0", "process").isOk
+      let crProc = createViaRc(rc, MeterModule, "pin-proc-1")
+      check crProc.kind ==
+        LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module
+      let procId = crProc.arm_Map_instance_module.instance
+      let procInfo = e.instanceHandoff(procId).tryGet
+      check procInfo.resolved and procInfo.placement == "process"
+      let procPermsR = rc.rcCall(
+        "get_permission_settings",
+        encode(
+          LogosNSRuntimeControlGetPermissionSettingsRequest(
+            target: LogosNSRuntimeModuleInstanceAddress(
+              runtime_instance_id: rtId, module_instance_id: procId
+            )
+          )
+        ).tryGet,
+      )
+      check procPermsR.code == ecOk
+      let procPerms = LogosNSRuntimeControlGetPermissionSettingsResponse.decode(
+        procPermsR.response
+      ).tryGet.state
+      check procPerms.permissions.len == 1
+      check procPerms.permissions[0].permission == HostAmbient
+
+      # Sandbox pin records placement == "sandbox", starts with empty applied
+      # permissions even when defaultPackagePermissions carries host-ambient,
+      # and can start cleanly in sandbox!
+      if sandboxSupported():
+        check e.setPackagePin(MeterModule, "logos.meter", "1.0.0", "sandbox").isOk
+        let crSb = createViaRc(rc, MeterModule, "pin-sb-1")
+        check crSb.kind ==
+          LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module
+        let sbId = crSb.arm_Map_instance_module.instance
+        let sbInfo = e.instanceHandoff(sbId).tryGet
+        check sbInfo.resolved and sbInfo.placement == "sandbox"
+        let sbPermsR = rc.rcCall(
+          "get_permission_settings",
+          encode(
+            LogosNSRuntimeControlGetPermissionSettingsRequest(
+              target: LogosNSRuntimeModuleInstanceAddress(
+                runtime_instance_id: rtId, module_instance_id: sbId
+              )
+            )
+          ).tryGet,
+        )
+        check sbPermsR.code == ecOk
+        let sbPerms = LogosNSRuntimeControlGetPermissionSettingsResponse.decode(
+          sbPermsR.response
+        ).tryGet.state
+        check sbPerms.permissions.len == 0
+        check ($sbPerms.application.kind).toLowerAscii == "applied"
+        let startSb = rc.rcCall(
+          "start_module",
+          encode(
+            LogosNSRuntimeControlStartModuleRequest(
+              module: MeterModule, instance: Opt.some(sbId)
+            )
+          ).tryGet,
+        )
+        checkpoint startSb.message
+        check startSb.code == ecOk
+        check e.view(sbId).tryGet.state == msReady
+      else:
+        let badSb = e.setPackagePin(MeterModule, "logos.meter", "1.0.0", "sandbox")
+        check badSb.isErr and badSb.error.code == ecInvalidParams
 else:
   suite "run.pkg-selection: POSIX only":
     test "hosted package-backed selection requires POSIX local transport":

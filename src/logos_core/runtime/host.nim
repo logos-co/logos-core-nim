@@ -1230,17 +1230,21 @@ proc exportCallEvidence*(
 # Package-backed selection & protected grants (in-process hosts) -------------------------
 
 proc runtimeSetPackagePin*(
-    rt: ptr LogosRuntimeHandle, module, package, version: string, persistentState = true
+    rt: ptr LogosRuntimeHandle,
+    module, package, version: string,
+    placement: string,
+    persistentState = true,
 ): LogosResult =
-  ## [5-8 D1(b); RUNTIME l.3490] In-process hosts only: pins `module` to exact
-  ## `package@version` for subsequent `create_module` calls.
+  ## [5-8 D1(b); G1139; D1-C1; RUNTIME l.3490] In-process hosts only: pins
+  ## `module` to exact `package@version` and `placement` (`"process"` or
+  ## `"sandbox"`) for subsequent `create_module` calls.
   entry()
   if rt == nil:
     return answer(ecInvalidParams, "runtime is null")
   let e = engineOf(rt)
   if e == nil:
     return answer(ecNotReady, "the Runtime has not started")
-  e.setPackagePin(module, package, version, persistentState).isOkOr:
+  e.setPackagePin(module, package, version, placement, persistentState).isOkOr:
     return answer(error.code, error.message)
   answer(ecOk)
 

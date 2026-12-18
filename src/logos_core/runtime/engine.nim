@@ -517,6 +517,7 @@ type
     requestKey: string
     pin: PackagePin
     persistentState: bool
+    placement: string
     cancelled: bool
 
   LoaderCallKind = enum
@@ -706,9 +707,10 @@ type
     sysNote: string ## the realization whose binding refusal was diagnosed
     sysRoot: Opt[Digest] ## the pinned Package Manager contract's root, once built
     sysConns: HashSet[ConnId] ## the engine's client connections to it
-    runtimePins: Table[string, tuple[pin: PackagePin, persistentState: bool]]
-      ## [5-8 D1(b)] protected runtime pins set by in-process host (`rqSetPackagePin`);
-      ## affects only subsequent `create_module` calls (RUNTIME l.3490)
+    runtimePins:
+      Table[string, tuple[pin: PackagePin, persistentState: bool, placement: string]]
+      ## [5-8 D1(b); G1139; D1-C1] protected runtime pins set by in-process host
+      ## (`rqSetPackagePin`); affects only subsequent `create_module` calls (RUNTIME l.3490)
     verifying: Table[int, HandoffVerified]
       ## [G730] by job: handoffs the handoff worker is verifying
     pendingCreates: Table[uint64, PendingCreate]
@@ -2715,13 +2717,15 @@ proc settingsRefusal(st: State, x: Inst): Opt[EngineError] =
   Opt.some(engineError(ecNotAuthorised, "execution is not authorised"))
 
 proc initialFor(
-    st: State, module, id: string, packageBacked = false
+    st: State, module, id: string, packageBacked = false, placement = ""
 ): seq[PermissionSetting] =
-  ## [SPEC RUNTIME l.2468-2470; G110, G253; 5-8 D4] A new instance's protected
-  ## initial settings: the Loader's construction gives the profile's minimum;
-  ## else the entry naming the instance, else its module's entry, else for a
-  ## package-backed instance `defaultPackagePermissions` when configured, else
-  ## none.
+  ## [SPEC RUNTIME l.2468-2470; G110, G253, G1139; 5-8 D4; D1-C1] A new
+  ## instance's protected initial settings: the Loader's construction gives the
+  ## profile's minimum; else the entry naming the instance, else its module's
+  ## entry, else for a non-sandbox package-backed instance
+  ## `defaultPackagePermissions` when configured, else none. Sandboxed
+  ## package-backed instances start with empty default-deny settings even when
+  ## `defaultPackagePermissions` carries `host-ambient`.
   if id == LoaderInstanceId:
     return st.profile.minimum
   var byModule = Opt.none(seq[PermissionSetting])
@@ -2734,7 +2738,7 @@ proc initialFor(
       byModule = Opt.some(e.permissions)
   if byModule.isSome:
     return byModule.get
-  if packageBacked and st.cfg.defaultPackagePermissions.isSome:
+  if packageBacked and placement != "sandbox" and st.cfg.defaultPackagePermissions.isSome:
     return st.cfg.defaultPackagePermissions.get
   newSeq[PermissionSetting]()
 
@@ -5616,10 +5620,12 @@ proc realizeThroughLoader(st: State, a: Attempt) =
       var excluded = @[st.cfg.workDir, st.cfg.endpointDir]
       if st.cfg.storeDir.isSome:
         excluded.add(st.cfg.storeDir.get)
-      if st.cfg.stateRoot.isSome:
-        # [C2-C3] Exclude `state_root` so a stateless module's `resource_dir`
-        # (or `fs-write`) can never overlap another instance's state directory.
-        excluded.add(st.cfg.stateRoot.get)
+      let stateRootPath = st.cfg.stateRoot.get("")
+      var pmStateDir = ""
+      if st.cfg.packageManager.isSome and stateRootPath.len > 0:
+        let pmInst = st.instances.getOrDefault(st.cfg.packageManager.get)
+        if not pmInst.isNil and pmInst.record.stateAssignment.isSome:
+          pmStateDir = stateRootPath / pmInst.record.stateAssignment.get
       let instStateDir =
         if x.record.stateAssignment.isSome and st.cfg.stateRoot.isSome:
           st.cfg.stateRoot.get / x.record.stateAssignment.get
@@ -5627,7 +5633,12 @@ proc realizeThroughLoader(st: State, a: Attempt) =
           ""
       let resDir = st.resourceFolderOf(x).get("")
       let pol = compileSandboxPolicy(
-        installed, excluded, stateDir = instStateDir, resourceDir = resDir
+        installed,
+        excluded,
+        stateDir = instStateDir,
+        resourceDir = resDir,
+        stateRoot = stateRootPath,
+        allowedPmStateDir = pmStateDir,
       ).valueOr:
         st.diagnose("the sandbox policy of " & x.id & " cannot be enforced: " & error)
         fail("the OS sandbox policy cannot be enforced")
@@ -6067,7 +6078,9 @@ proc undoRetire(st: State, u: RetireUndo) =
 
 proc initPermSettings(st: State, x: Inst, id: string, pkg: bool) =
   x.settings = initialSettings(
-    st.initialFor(x.record.module, id, packageBacked = pkg),
+    st.initialFor(
+      x.record.module, id, packageBacked = pkg, placement = x.record.placement
+    ),
     st.profile,
     x.record.placement,
   )
@@ -7206,15 +7219,18 @@ proc createModule(st: State, q: Request, x: Inst) =
   var pinFound = false
   var pin: PackagePin
   var pinPersistent = false
+  var pinPlacement = "process"
   if found and d.record.pendingPackage.isSome:
     pinFound = true
     pin = d.record.pendingPackage.get
     pinPersistent = d.persistentState
+    pinPlacement = d.record.placement
   elif not found and req.module in st.runtimePins:
     let rp = st.runtimePins.getOrDefault(req.module)
     pinFound = true
     pin = rp.pin
     pinPersistent = rp.persistentState
+    pinPlacement = rp.placement
   if not found and not pinFound:
     # [SPEC RUNTIME l.1822, l.3487; G195 replaced] No selectable declaration:
     # `declaration-unavailable`, to a caller authorized to create `module`
@@ -7227,7 +7243,7 @@ proc createModule(st: State, q: Request, x: Inst) =
     q.reply.answerError(ecModule, "the Runtime holds as many instances as it can")
     return
   if pinFound:
-    # [5-8 D1(a2), D1(b), D7] Request authenticated PM handoff before creating
+    # [5-8 D1(a2), D1(b), D7; G1139] Request authenticated PM handoff before creating
     # the instance.
     if pinPersistent and st.cfg.stateRoot.isNone:
       q.reply.answerError(ecModule, "persistent_state needs state_root")
@@ -7239,6 +7255,7 @@ proc createModule(st: State, q: Request, x: Inst) =
       requestKey: req.request_key,
       pin: pin,
       persistentState: pinPersistent,
+      placement: pinPlacement,
     )
     var resumedSync = false
     let hid = st.requestHandoff(
@@ -7252,11 +7269,8 @@ proc createModule(st: State, q: Request, x: Inst) =
         if pc.cancelled:
           return
         st.verifyDetached(
-          # [G992] A created instance runs in `process`: a run-time pin
-          # carries no placement yet (basecamp-fixes' runtime-pin-placement
-          # plan).
           HandoffJob(
-            outcome: outcome, pin: pc.pin, module: pc.module, placement: "process"
+            outcome: outcome, pin: pc.pin, module: pc.module, placement: pc.placement
           ),
           proc(verdict: HandoffVerdict) =
             st.createVerified(pc, verdict),
@@ -13604,11 +13618,22 @@ proc handle(st: State, q: Request) {.gcsafe.} =
         let pinOk = checkPackagePin(q.packagePin)
         if pinOk.isErr:
           q.reply.answerError(ecInvalidParams, pinOk.error)
+        elif q.pinPlacement notin ["process", "sandbox"]:
+          q.reply.answerError(
+            ecInvalidParams, "placement must be \"process\" or \"sandbox\""
+          )
+        elif q.pinPlacement == "sandbox" and not sandboxSupported():
+          q.reply.answerError(
+            ecInvalidParams, "sandbox placement is not supported on this platform"
+          )
         elif q.persistentState and st.cfg.stateRoot.isNone:
           q.reply.answerError(ecInvalidParams, "persistent_state needs state_root")
         else:
-          st.runtimePins[q.module] =
-            (pin: q.packagePin, persistentState: q.persistentState)
+          st.runtimePins[q.module] = (
+            pin: q.packagePin,
+            persistentState: q.persistentState,
+            placement: q.pinPlacement,
+          )
           q.reply.answer(Reply())
   of rqClearPackagePin:
     st.runtimePins.del(q.module)
@@ -13722,9 +13747,15 @@ proc handle(st: State, q: Request) {.gcsafe.} =
       var protectedDirs = @[st.cfg.workDir, st.cfg.endpointDir]
       if st.cfg.storeDir.isSome:
         protectedDirs.add(st.cfg.storeDir.get)
-      if st.cfg.stateRoot.isSome:
-        protectedDirs.add(st.cfg.stateRoot.get)
-      let vr = validateResourceFolder(p, protectedDirs)
+      let stateRootPath = st.cfg.stateRoot.get("")
+      var pmStateDir = ""
+      if st.cfg.packageManager.isSome and stateRootPath.len > 0:
+        let pmInst = st.instances.getOrDefault(st.cfg.packageManager.get)
+        if not pmInst.isNil and pmInst.record.stateAssignment.isSome:
+          pmStateDir = stateRootPath / pmInst.record.stateAssignment.get
+      let vr = validateResourceFolder(
+        p, protectedDirs, stateRoot = stateRootPath, allowedPmStateDir = pmStateDir
+      )
       if vr.isErr:
         q.reply.answerError(ecInvalidParams, vr.error)
       else:
@@ -13744,6 +13775,7 @@ proc handle(st: State, q: Request) {.gcsafe.} =
         providerId: x.providerId,
         package: pin.package,
         version: pin.version,
+        placement: x.record.placement,
       )
       if x.packageSelection.isSome:
         let sel = x.packageSelection.get
@@ -17156,16 +17188,21 @@ proc authorityBound*(e: Engine): (bool, uint64) =
   (r.bound, r.generation)
 
 proc setPackagePin*(
-    e: Engine, module, package, version: string, persistentState = true
+    e: Engine,
+    module, package, version: string,
+    placement: string,
+    persistentState = true,
 ): Result[void, EngineError] =
-  ## [5-8 D1(b); RUNTIME l.3490] Protected in-process host call: sets the exact
-  ## package pin for `module`, affecting only subsequent `create_module` calls.
+  ## [5-8 D1(b); G1139; D1-C1; RUNTIME l.3490] Protected in-process host call:
+  ## sets the exact package pin and placement (`"process"` or `"sandbox"`) for
+  ## `module`, affecting only subsequent `create_module` calls.
   let r = e.call(
     Request(
       kind: rqSetPackagePin,
       module: module,
       packagePin: PackagePin(package: package, version: version),
       persistentState: persistentState,
+      pinPlacement: placement,
     )
   )
   if r.error.isSome:

@@ -39,6 +39,7 @@ from ./rcaddress import mismatching
 from ./remoterecords import addressKey, isQuic
 from ./remotepersist import MaxRemoteTrustBytes, readPrivateFile
 from ../directstatic import DirectStaticOnly, DirectStaticRule, InProcessRemote
+from ../sandbox import isAllowedPmResourceDir
 
 export results
 
@@ -1536,6 +1537,12 @@ func checkResourceFolders(
     return ok()
   if entries.get.len == 0:
     return err(configError("resource_folders is present but empty"))
+  var pmStateDir = ""
+  if c.packageManager.isSome and c.stateRoot.isSome:
+    for m in c.modules:
+      if m.instance == c.packageManager.get and m.record.stateAssignment.isSome:
+        pmStateDir = c.stateRoot.get / m.record.stateAssignment.get
+        break
   for e in entries.get:
     if e.module == LoaderModuleName:
       return err(configError("resource_folders names the reserved Module Loader"))
@@ -1555,7 +1562,14 @@ func checkResourceFolders(
       return err(configError("resource_folders path must not overlap store_dir"))
     if c.stateRoot.isSome and
         (within(e.path, c.stateRoot.get) or within(c.stateRoot.get, e.path)):
-      return err(configError("resource_folders path must not overlap state_root"))
+      # [G1139; D1-C1] Allow read-only packaged resource folders strictly below
+      # `<state_root>/<pmState>/install/r/<32-hex>/a/<subdir>` when package_manager
+      # is configured with `state_assignment`.
+      if not (
+        within(e.path, c.stateRoot.get) and e.path != c.stateRoot.get and
+        isAllowedPmResourceDir(e.path, pmStateDir)
+      ):
+        return err(configError("resource_folders path must not overlap state_root"))
     if e.instance.isSome:
       let i = e.instance.get
       if i == LoaderInstanceId:
