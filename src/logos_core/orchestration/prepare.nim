@@ -521,7 +521,8 @@ proc openPreparation*(
     LogosNSRuntimeControlListModulesResponse,
   ).valueOr:
     return err(rcRefusal("list_modules", error))
-  if listed.modules.len == 0 or listed.modules[0].instance != Opt.some(instance):
+  if listed.modules.len == 0 or listed.modules[0].instance.isNone or
+      listed.modules[0].instance.get != instance:
     return err(refusal(poNotReady, ecNotReady, "the instance is not listed"))
   let rd = listed.modules[0]
   if rd.state.kind != LogosNSRuntimeControlStateKind.Ready:

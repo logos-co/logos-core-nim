@@ -727,7 +727,7 @@ proc checkPermissions(
           resolved = Opt.some(e.permissions)
           break
     if resolved.isNone and m.record.pendingPackage.isSome and
-        c.defaultPackagePermissions.isSome:
+        m.record.placement != "sandbox" and c.defaultPackagePermissions.isSome:
       resolved = Opt.some(c.defaultPackagePermissions.get)
     if resolved.isSome:
       for s in resolved.get:
@@ -1472,8 +1472,8 @@ func checkHostChannels(
       )
     if e.module == LoaderModuleName or e.target_module == LoaderModuleName:
       return err(configError("host_channels names the reserved Module Loader"))
-    if e.instance == Opt.some(LoaderInstanceId) or
-        e.target_instance == Opt.some(LoaderInstanceId):
+    if (e.instance.isSome and e.instance.get == LoaderInstanceId) or
+        (e.target_instance.isSome and e.target_instance.get == LoaderInstanceId):
       return err(configError("host_channels names the reserved Module Loader"))
     if e.module == e.target_module and e.instance == e.target_instance:
       return err(
@@ -1515,16 +1515,16 @@ func checkHostChannels(
     if key in seen:
       return err(configError("host_channels repeats entry " & e.name))
     seen.incl(key)
-    c.hostChannels.add(
-      HostChannelRule(
-        name: e.name,
-        module: e.module,
-        instance: e.instance,
-        targetModule: e.target_module,
-        targetInstance: e.target_instance,
-        requireDisplay: reqDisp,
-      )
-    )
+    var rule: HostChannelRule
+    rule.name = e.name
+    rule.module = e.module
+    if e.instance.isSome:
+      rule.instance = Opt.some(e.instance.get)
+    rule.targetModule = e.target_module
+    if e.target_instance.isSome:
+      rule.targetInstance = Opt.some(e.target_instance.get)
+    rule.requireDisplay = reqDisp
+    c.hostChannels.add(rule)
   ok()
 
 func checkResourceFolders(

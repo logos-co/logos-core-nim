@@ -252,7 +252,8 @@ func sourceOf(v: CborValue): PackageSource =
 
 func checkSource*(s: PackageSource): Result[void, string] =
   ## [SPEC PM §6] A provenance locator differs from the archive locator.
-  if s.kind == skLgx and s.provenanceLocator == Opt.some(s.objectLocator):
+  if s.kind == skLgx and s.provenanceLocator.isSome and
+      s.provenanceLocator.get == s.objectLocator:
     return err("provenance_object equals object")
   ok()
 

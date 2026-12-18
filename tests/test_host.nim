@@ -3278,7 +3278,9 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
         ),
       )
       proc pkgMod(
-          inst, module, pkg, ver: string, extra: seq[(CborValue, CborValue)] = @[]
+          inst, module, pkg, ver: string,
+          extra: seq[(CborValue, CborValue)] = @[],
+          placement = "process",
       ): CborValue =
         var entries = @[
           (cbor("instance"), cbor(inst)),
@@ -3287,7 +3289,7 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
             cbor("implementation"),
             cborMap(
               (cbor("strategy"), cbor("package")),
-              (cbor("placement"), cbor("process")),
+              (cbor("placement"), cbor(placement)),
               (
                 cbor("package"),
                 cborMap((cbor("package"), cbor(pkg)), (cbor("version"), cbor(ver))),
@@ -3461,6 +3463,98 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
           check okPerms.get.defaultPackagePermissions.get.len == 1
           check okPerms.get.defaultPackagePermissions.get[0].permission ==
             "logos-core-nim.host-ambient"
+
+        # [G1139; D1C1-R1] sandbox_package omits default_package_permissions
+        # (host-ambient), while an explicit initial entry giving host-ambient to
+        # a sandbox_package instance is still refused.
+        let okSandboxPkgDefault = buildCfg(
+          @[
+            orchMod,
+            pmMod,
+            pkgMod("sb1", "alpha_mod", "logos.alpha", "1.0.0", placement = "sandbox"),
+          ],
+          extra = @[
+            (
+              cbor("permissions"),
+              cborMap(
+                (cbor("profile"), cbor("logos-core-nim.permission-profile.v2")),
+                (
+                  cbor("initial"),
+                  cborArray(
+                    cborMap(
+                      (cbor("module"), cbor("orch_mod")),
+                      (
+                        cbor("permissions"),
+                        cborArray(
+                          cborMap(
+                            (cbor("permission"), cbor("logos-core-nim.host-ambient")),
+                            (cbor("constraints"), cbor(encodeCbor(cborMap()))),
+                          )
+                        ),
+                      ),
+                    )
+                  ),
+                ),
+                (
+                  cbor("default_package_permissions"),
+                  cborArray(
+                    cborMap(
+                      (cbor("permission"), cbor("logos-core-nim.host-ambient")),
+                      (cbor("constraints"), cbor(encodeCbor(cborMap()))),
+                    )
+                  ),
+                ),
+              ),
+            )
+          ],
+        )
+        check okSandboxPkgDefault.isOk
+        let badSandboxPkgExplicit = buildCfg(
+          @[
+            orchMod,
+            pmMod,
+            pkgMod("sb1", "alpha_mod", "logos.alpha", "1.0.0", placement = "sandbox"),
+          ],
+          extra = @[
+            (
+              cbor("permissions"),
+              cborMap(
+                (cbor("profile"), cbor("logos-core-nim.permission-profile.v2")),
+                (
+                  cbor("initial"),
+                  cborArray(
+                    cborMap(
+                      (cbor("module"), cbor("orch_mod")),
+                      (
+                        cbor("permissions"),
+                        cborArray(
+                          cborMap(
+                            (cbor("permission"), cbor("logos-core-nim.host-ambient")),
+                            (cbor("constraints"), cbor(encodeCbor(cborMap()))),
+                          )
+                        ),
+                      ),
+                    ),
+                    cborMap(
+                      (cbor("module"), cbor("alpha_mod")),
+                      (
+                        cbor("permissions"),
+                        cborArray(
+                          cborMap(
+                            (cbor("permission"), cbor("logos-core-nim.host-ambient")),
+                            (cbor("constraints"), cbor(encodeCbor(cborMap()))),
+                          )
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          ],
+        )
+        check badSandboxPkgExplicit.isErr and
+          "not enforced for placement sandbox" in badSandboxPkgExplicit.error.message
 
       # runtimeSetOnRetire validation: nil handle/hook refused; setting after start refused.
       check runtimeSetOnRetire(nil, nil, nil).ec == ecInvalidParams

@@ -46,10 +46,12 @@ proc decodeTrust*(bytes: openArray[byte]): Result[LcnPackageTrust, string] =
   let v = decodeCbor(bytes).valueOr:
     return err("not deterministic CBOR: " & $error)
   let format = v.lookup("format")
-  if format.isSome and format.get.getText == Opt.some(TrustFormatV1):
-    let f = LcnTrustFile.fromCbor(v).valueOr:
-      return err("does not match lcn.trust_file: " & error)
-    return ok(LcnPackageTrust(revision: f.revision, development: f.development))
+  if format.isSome:
+    let ft = format.get.getText
+    if ft.isSome and ft.get == TrustFormatV1:
+      let f = LcnTrustFile.fromCbor(v).valueOr:
+        return err("does not match lcn.trust_file: " & error)
+      return ok(LcnPackageTrust(revision: f.revision, development: f.development))
   let t = LcnPackageTrust.fromCbor(v).valueOr:
     return err("does not match lcn.package_trust: " & error)
   ok(t)

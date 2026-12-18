@@ -1264,9 +1264,9 @@ proc runtimeClearPackagePin*(rt: ptr LogosRuntimeHandle, module: string): LogosR
 proc runtimeInstanceHandoff*(
     rt: ptr LogosRuntimeHandle, instance: string
 ): Result[InstanceHandoffInfo, EngineError] =
-  ## [5-8; logosd Option 2] In-process hosts only: returns verified
-  ## package-backed handoff facts (package, version, signer, manifest
-  ## commitment, contracts, providerId) for `instance`.
+  ## [5-8; logosd Option 2; G1139] In-process hosts only: returns verified
+  ## package-backed handoff facts (package, version, placement, signer,
+  ## manifest commitment, contracts, providerId) for `instance`.
   if rt == nil:
     return err(engineError(ecInvalidParams, "runtime is null"))
   let e = engineOf(rt)
@@ -1306,15 +1306,14 @@ proc runtimeSetHostChannel*(
   let e = engineOf(rt)
   if e == nil:
     return err(engineError(ecNotReady, "the Runtime has not started"))
-  e.setHostChannel(
-    HostChannelRule(
-      name: name,
-      module: module,
-      targetModule: targetModule,
-      targetInstance: targetInstance,
-      requireDisplay: requireDisplay,
-    )
-  )
+  var rule: HostChannelRule
+  rule.name = name
+  rule.module = module
+  rule.targetModule = targetModule
+  if targetInstance.isSome:
+    rule.targetInstance = Opt.some(targetInstance.get)
+  rule.requireDisplay = requireDisplay
+  e.setHostChannel(rule)
 
 proc runtimeRemoveHostChannel*(
     rt: ptr LogosRuntimeHandle, name, module: string

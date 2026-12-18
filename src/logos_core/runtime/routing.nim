@@ -87,7 +87,7 @@ func checkHostedRules*(
     if r.mode != rmDirect:
       continue
     for m in hosted:
-      if r.callee == m or r.caller == Opt.some(m):
+      if r.callee == m or (r.caller.isSome and r.caller.get == m):
         return err(
           "the direct routing rule " & r.caller.get("any") & " -> " & r.callee &
             " names " & m & ", which is hosted_dynamic"
@@ -122,7 +122,8 @@ func checkRules*(
   for i, r in rules:
     if r.callee.len == 0 or (r.caller.isSome and r.caller.get.len == 0):
       return err("a routing rule names an empty module")
-    if r.callee == LoaderModuleName or r.caller == Opt.some(LoaderModuleName):
+    if r.callee == LoaderModuleName or
+        (r.caller.isSome and r.caller.get == LoaderModuleName):
       return err("a routing rule names the reserved Module Loader")
     if r.callee == RuntimeControlModule:
       return err("a routing rule names " & RuntimeControlModule & " as a callee")

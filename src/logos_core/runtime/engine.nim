@@ -3006,7 +3006,8 @@ func systemBinding(st: State, id: string, rec: ModuleRecord): bool =
     for reg in st.cfg.statics:
       if reg.binding == rec.binding:
         return reg.system
-  if rec.strategy == stHostedDynamic and st.cfg.packageManager == Opt.some(id):
+  if rec.strategy == stHostedDynamic and st.cfg.packageManager.isSome and
+      st.cfg.packageManager.get == id:
     return true
   false
 
@@ -6028,7 +6029,8 @@ proc assignmentInUse(st: State, assignment: string, skip = ""): Opt[string] =
   ## [SPEC RUNTIME §8 l.1383, §9.3 l.3452] The instance, live or retired, that
   ## holds `assignment`.
   for y in st.instances.values:
-    if y.id != skip and y.record.stateAssignment == Opt.some(assignment):
+    if y.id != skip and y.record.stateAssignment.isSome and
+        y.record.stateAssignment.get == assignment:
       return Opt.some(y.id)
   for id, a in st.tombstones:
     if a == Opt.some(assignment):
@@ -13681,7 +13683,7 @@ proc handle(st: State, q: Request) {.gcsafe.} =
       elif tgtOk.isErr:
         q.reply.answerError(ecInvalidParams, tgtOk.error)
       elif r.module == LoaderModuleName or r.targetModule == LoaderModuleName or
-          r.targetInstance == Opt.some(LoaderInstanceId):
+          (r.targetInstance.isSome and r.targetInstance.get == LoaderInstanceId):
         q.reply.answerError(
           ecInvalidParams, "host_channels cannot name the Module Loader"
         )
@@ -13694,14 +13696,13 @@ proc handle(st: State, q: Request) {.gcsafe.} =
           ecInvalidParams, "require_display requires permissions.profile " & ProfileV3
         )
       else:
-        let clean = HostChannelRule(
-          name: r.name,
-          module: r.module,
-          instance: Opt.none(string),
-          targetModule: r.targetModule,
-          targetInstance: r.targetInstance,
-          requireDisplay: r.requireDisplay,
-        )
+        var clean: HostChannelRule
+        clean.name = r.name
+        clean.module = r.module
+        clean.targetModule = r.targetModule
+        if r.targetInstance.isSome:
+          clean.targetInstance = Opt.some(r.targetInstance.get)
+        clean.requireDisplay = r.requireDisplay
         var replaced = false
         for i in 0 ..< st.cfg.hostChannels.len:
           let ex = st.cfg.hostChannels[i]
