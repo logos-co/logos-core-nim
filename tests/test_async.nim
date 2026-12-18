@@ -346,12 +346,12 @@ suite "run.async: route calls (INTERFACE §2.9.1)":
     check done[0].thread.load != getThreadId()
     call.release()
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     var slow = h.started(req(19), addr done[1])
     check done[1].count.load == 0
     check waitUntil(
       proc(): bool =
-        held.load == before + 1
+        meter_impl.held.load == before + 1
     )
     check done[1].count.load == 0
     gate.store(false)
@@ -463,24 +463,24 @@ suite "run.async: route calls (INTERFACE §2.9.1)":
     let (_, rc) = e.startClient()
     var h = rc.handle(rc.routeId("k"))
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     var zero = h.started(req(19), addr done[0], timeoutMs = 0)
     check done[0].finished
     check done[0].codeOf == ecTimeout
     sleep(30)
-    check held.load == before
+    check meter_impl.held.load == before
     zero.release()
     var late = h.started(req(19), addr done[1], timeoutMs = 300 * Slow)
     check waitUntil(
       proc(): bool =
-        held.load == before + 1
+        meter_impl.held.load == before + 1
     )
     check done[1].finished
     check done[1].codeOf == ecTimeout
     gate.store(false)
     check waitUntil(
       proc(): bool =
-        held.load == before
+        meter_impl.held.load == before
     )
     sleep(30)
     check done[1].count.load == 1
@@ -496,14 +496,14 @@ suite "run.async: route calls (INTERFACE §2.9.1)":
     var h = rc.handle(rc.routeId("k"))
     # Cancelled before submission: CANCELLED at submit, nothing dispatched.
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     var (code, early) = h.prepare(req(19), addr done[0])
     check code == ecOk
     early.cancel()
     early.submit()
     check done[0].finished
     check done[0].codeOf == ecCancelled
-    check held.load == before
+    check meter_impl.held.load == before
     early.release()
     gate.store(false)
     # Cancelled after its result: nothing changes.
@@ -526,7 +526,7 @@ suite "run.async: route calls (INTERFACE §2.9.1)":
     var running = h.started(req(19), addr done[3])
     check waitUntil(
       proc(): bool =
-        held.load == before + 1
+        meter_impl.held.load == before + 1
     )
     var job = Job(call: addr running)
     var t: Thread[ptr Job]
@@ -541,11 +541,11 @@ suite "run.async: route calls (INTERFACE §2.9.1)":
     joinThread(t)
     check done[3].count.load == 1
     check done[3].codeOf == ecCancelled
-    check held.load == before + 1 # the provider is still inside
+    check meter_impl.held.load == before + 1 # the provider is still inside
     gate.store(false)
     check waitUntil(
       proc(): bool =
-        held.load == before
+        meter_impl.held.load == before
     )
     h.release()
     e.finish()
@@ -589,11 +589,11 @@ suite "run.async: route calls (INTERFACE §2.9.1)":
     check e.stop(m.instance).tryGet.state == msUnloaded
     check e.start(m.instance).tryGet.state == msReady
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     after.submit()
     check done[1].finished
     check done[1].codeOf == ecNotReady
-    check held.load == before
+    check meter_impl.held.load == before
     after.release()
     # A closed route: its code, nothing dispatched.
     let closing = rc.routeId("k2")
@@ -604,7 +604,7 @@ suite "run.async: route calls (INTERFACE §2.9.1)":
     late.submit()
     check done[2].finished
     check done[2].codeOf == ecNotReady
-    check held.load == before
+    check meter_impl.held.load == before
     late.release()
     h2.release()
     gate.store(false)
@@ -701,12 +701,12 @@ suite "run.async: route calls (INTERFACE §2.9.1)":
     var h1 = rc.handle(closing)
     var h2 = rc.handle(revoking)
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     var a = h1.started(req(19), addr done[0])
     var b = h2.started(req(19), addr done[1])
     check waitUntil(
       proc(): bool =
-        held.load == before + 2
+        meter_impl.held.load == before + 2
     )
     check rc.close(closing).code == ecOk
     check rc.renew("r", revoking).code == ecNotAuthorised
@@ -720,7 +720,7 @@ suite "run.async: route calls (INTERFACE §2.9.1)":
     check r.reading.value == 1 # the provider saw the cancellation
     check waitUntil(
       proc(): bool =
-        held.load == before
+        meter_impl.held.load == before
     )
     sleep(20)
     check done[1].count.load == 1
@@ -811,11 +811,11 @@ suite "run.async: Runtime Control calls (INTERFACE §2.9; RUNTIME §7.5)":
     let (c, rc) = e.startClient()
     var h = rc.handle(rc.routeId("k"))
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     var call = h.started(req(19), addr done[0])
     check waitUntil(
       proc(): bool =
-        held.load == before + 1
+        meter_impl.held.load == before + 1
     )
     h.release() # the module's own duty; the call outlives it (IFC-0720)
     discard e.stop(c.instance)
@@ -828,7 +828,7 @@ suite "run.async: Runtime Control calls (INTERFACE §2.9; RUNTIME §7.5)":
     gate.store(false)
     check waitUntil(
       proc(): bool =
-        held.load == before
+        meter_impl.held.load == before
     )
     sleep(50)
     check done[0].count.load == 0
@@ -1342,7 +1342,7 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
     let (_, rc) = e.startClient()
     var h = rc.handle(rc.routeId("k"))
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     var j = Submitter(route: addr h, first: 0, n: Chain)
     j.calls = newSeq[LogosAsyncCall](Chain)
     var t: Thread[ptr Submitter]
@@ -1353,7 +1353,7 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
     # calls waits for the next link.
     check waitUntil(
       proc(): bool =
-        held.load == before + Chain
+        meter_impl.held.load == before + Chain
     )
     gate.store(false)
     for i in 0 ..< Chain:
@@ -1371,14 +1371,14 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
     let (_, rc) = e.startClient()
     var h = rc.handle(rc.routeId("k"))
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     const N = MaxCallWorkers + MaxNestedCallWorkers + 2
     var calls: seq[LogosAsyncCall]
     for i in 0 ..< N:
       calls.add(h.started(req(19), addr many[i]))
     check waitUntil(
       proc(): bool =
-        held.load == before + MaxCallWorkers + MaxNestedCallWorkers,
+        meter_impl.held.load == before + MaxCallWorkers + MaxNestedCallWorkers,
       Holds,
     )
     # [IMPL] Each completion comes: a refused call's `refuseDelay` after the
@@ -1403,7 +1403,7 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
       check many[i].codeOf == ecModule
       check many[i].messageOf == "no call worker is available"
     # The other 128 hold every call worker.
-    check held.load == before + MaxCallWorkers + MaxNestedCallWorkers
+    check meter_impl.held.load == before + MaxCallWorkers + MaxNestedCallWorkers
     check e.diagnostics().anyIt("every call worker is busy" in it)
     gate.store(false)
     for i in 0 ..< N:
@@ -1429,14 +1429,14 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
     let (_, rc) = e.startClient()
     var h = rc.handle(rc.routeId("k"))
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     const N = MaxCallWorkers + MaxNestedCallWorkers + 2
     var calls: seq[LogosAsyncCall]
     for i in 0 ..< N:
       calls.add(h.started(req(19), addr many[i]))
     check waitUntil(
       proc(): bool =
-        held.load == before + MaxCallWorkers + MaxNestedCallWorkers,
+        meter_impl.held.load == before + MaxCallWorkers + MaxNestedCallWorkers,
       Holds,
     )
     const Completes = 60 * Slow ## seconds, as in the case above
@@ -1450,7 +1450,7 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
     for i in refused:
       check many[i].codeOf == ecModule
       check many[i].messageOf == "no call worker is available"
-    check held.load == before + MaxCallWorkers + MaxNestedCallWorkers
+    check meter_impl.held.load == before + MaxCallWorkers + MaxNestedCallWorkers
     gate.store(false)
     for i in 0 ..< N:
       if i notin refused:
@@ -1471,7 +1471,7 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
     let (_, rc) = e.startClient()
     var h = rc.handle(rc.routeId("k"))
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     const N = MaxCallWorkers + MaxNestedCallWorkers + 2
     var calls: seq[LogosAsyncCall]
     for i in 0 ..< N:
@@ -1518,7 +1518,7 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
     # other workers may still be building the contract.
     check waitUntil(
       proc(): bool =
-        held.load == before + MaxCallWorkers + MaxNestedCallWorkers,
+        meter_impl.held.load == before + MaxCallWorkers + MaxNestedCallWorkers,
       Holds,
     )
     sleep(3 * 100 * Slow)
@@ -1549,7 +1549,7 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
     var hr = rc.handle(revoking)
     var ho = rc.handle(rc.routeId("k2"))
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     const Workers = MaxCallWorkers + MaxNestedCallWorkers
     var calls: seq[LogosAsyncCall]
     calls.add(hr.started(req(19), addr many[0]))
@@ -1560,7 +1560,7 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
     createThread(t, background, addr hr) # synchronous, on its own thread
     check waitUntil(
       proc(): bool =
-        held.load == before + Workers + 1,
+        meter_impl.held.load == before + Workers + 1,
       Holds,
     )
     # Every call worker is busy: this one waits, not admitted.
@@ -1572,7 +1572,8 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
     check many[0].codeOf == ecTransport
     check many[Workers].finished
     check many[Workers].codeOf == ecNotAuthorised
-    check held.load == before + Workers + 1 # their providers still run them (l.1272)
+    check meter_impl.held.load == before + Workers + 1
+      # their providers still run them (l.1272)
     check not bgDone.load
     gate.store(false)
     joinThread(t)
@@ -1582,7 +1583,7 @@ suite "run.async: starvation (DECISIONS I88, deviation 5)":
       check many[i].codeOf == ecOk
     check waitUntil(
       proc(): bool =
-        held.load == before
+        meter_impl.held.load == before
     )
     sleep(20)
     check many[0].count.load == 1

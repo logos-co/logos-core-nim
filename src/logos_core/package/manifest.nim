@@ -12,6 +12,7 @@ import logos_sdk_common/base/[hex, perthread]
 import logos_sdk_common/cbor
 import logos_sdk_common/commitment
 import logos_sdk_common/hash
+import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/accept
 import ../pins
 import ./[errors, semver]

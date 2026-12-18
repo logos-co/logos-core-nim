@@ -13,9 +13,9 @@ when defined(ios) or defined(android) or DirectStaticOnly:
       skip()
 elif defined(windows):
   import std/sets
+  import std/strutils
   import ../src/logos_core/permissions
   import ../src/logos_core/runtime/[engine, hostgroups, realizer]
-  import logos_sdk_common/abi/types
   import logos_sdk_common/pins
 
   suite "host.groups: Windows Phase 6 deferral (C3-R6)":
@@ -28,17 +28,21 @@ elif defined(windows):
         members:
           @[HostGroupMember(module: "probe_module", bootstrapDigest: Opt.some(@dig))],
       )
-      check validateHostGroupDef(
+      let vRes = validateHostGroupDef(
         g, NoProfile, true, initHashSet[string](), initHashSet[string]()
-      ).isErr
-      var cfg = config()
-      cfg.workDir = getTempDir() / "lcn_win_hg_test"
+      )
+      check vRes.isErr
+      check "POSIX" in vRes.error
+      var cfg = defaultConfig(getTempDir() / "lcn_win_hg_test")
       cfg.hostGroups = @[g]
-      check openEngine(cfg).isErr
+      let oRes = openEngine(cfg)
+      check oRes.isErr
+      check "POSIX" in oRes.error.message
       var r = newRealizer(cfg.workDir, Opt.none(string))
       check r.registerDriver(
         StrategyDriver(
           strategy: stHostedDynamic,
+          kind: dkHosted,
           placements: @["process"],
           hostGroups: false,
           forceRelease: true,

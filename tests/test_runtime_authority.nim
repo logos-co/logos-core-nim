@@ -1080,7 +1080,7 @@ suite "run.authority: route validity (RUNTIME l.3060-3095; TL-03 interim)":
     gate.store(true)
     defer:
       gate.store(false)
-    let before = held.load
+    let before = meter_impl.held.load
     # [SPEC INTERFACE l.2025 (TXT-0091)] The caller's own deadline on an
     # admitted invocation: TIMEOUT, though the provider still holds it.
     var timed: Completion
@@ -1098,7 +1098,7 @@ suite "run.authority: route validity (RUNTIME l.3060-3095; TL-03 interim)":
     createThread(t, background, addr h)
     check waitUntil(
       proc(): bool =
-        held.load == before + 3
+        meter_impl.held.load == before + 3
     )
     check running.count.load == 0
     # [RUNTIME l.1261, l.1271-1272] The route's end is no deadline of the
@@ -1549,7 +1549,7 @@ suite "run.authority: route re-authorization (CA l.895-944; S8b-2 interim)":
     createThread(t, background, addr h)
     check waitUntil(
       proc(): bool =
-        held.load == 1
+        meter_impl.held.load == 1
     )
     check publish(PolicyChangedName, policyChanged(0, 1))
     # Kept: the next call waits for the re-authorization, then runs.
@@ -1562,7 +1562,7 @@ suite "run.authority: route re-authorization (CA l.895-944; S8b-2 interim)":
     createThread(t, background, addr h)
     check waitUntil(
       proc(): bool =
-        held.load == 1
+        meter_impl.held.load == 1
     )
     setScript(rule(vDeny, "renew-route"))
     check publish(PolicyChangedName, policyChanged(1, 2))

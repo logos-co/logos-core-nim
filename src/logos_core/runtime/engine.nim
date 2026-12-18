@@ -150,9 +150,9 @@ from ./tport import
   newTransportPorts, freeTransportPorts, ensureStarted, closeTransport, releaseOwner,
   closing, submit, submitOwner, newConnId, started, setHosted, expectedPeer
 from ../permissions import
-  PermissionProfile, PermissionSetting, build, selected, checkProfile, checkSettings,
-  checkOrder, checkDefined, activeIn, activeInFor, missing, missingFor, contained,
-  Display, HostAmbient, ProfileV3, isNormalizedAbsPath, pathSubpath
+  PermissionProfile, PermissionSetting, NoProfile, build, selected, checkProfile,
+  checkSettings, checkOrder, checkDefined, activeIn, activeInFor, missing, missingFor,
+  contained, Display, HostAmbient, ProfileV3, isNormalizedAbsPath, pathSubpath
 import ../sandbox
 import
   ./[

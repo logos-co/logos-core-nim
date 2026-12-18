@@ -14,7 +14,7 @@ import logos_sdk_common/cbor
 import logos_sdk_common/iface/names
 import ../permissions
 
-export results, permissions
+export results, PermissionSetting
 
 const
   MaxHostGroupNameBytes* = 128 ## [AMEND LOADER §6] `tstr .size (1..128)`

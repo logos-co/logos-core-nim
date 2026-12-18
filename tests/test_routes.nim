@@ -1617,7 +1617,7 @@ suite "run.routes: routes follow their provider and consumer (RUNTIME §3.4, §9
     createThread(t, background, addr h)
     check waitUntil(
       proc(): bool =
-        held.load == 1
+        meter_impl.held.load == 1
     )
     # The stop deadline passes with the call still inside the provider: still
     # `stopping`, `cleanup-timeout` reported, the provider not released
@@ -1856,7 +1856,7 @@ suite "run.routes: lifecycle through Runtime Control (RUNTIME §9.3 l.3509-3558)
     createThread(t, background, addr h)
     check waitUntil(
       proc(): bool =
-        held.load == 1
+        meter_impl.held.load == 1
     )
     let begun = getMonoTime()
     let r = rc.lifecycle("stop_module", "meter_module", Opt.some(m.instance))
@@ -1864,7 +1864,7 @@ suite "run.routes: lifecycle through Runtime Control (RUNTIME §9.3 l.3509-3558)
     check r.code == ecOk
     check r.accepted(LogosNSRuntimeControlStopModuleResponse).state.kind ==
       LogosNSRuntimeControlStateKind.Stopping
-    check held.load == 1
+    check meter_impl.held.load == 1
     gate.store(false)
     joinThread(t)
     check bgCode.load == 0

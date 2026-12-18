@@ -235,7 +235,7 @@ proc closedOf(o: Owner, conn: ConnId, timeoutMs = Wait): Opt[IoEvent] =
 proc heldAt(n: int): bool =
   waitUntil(
     proc(): bool =
-      held.load == n
+      meter_impl.held.load == n
   )
 
 proc parked(
@@ -372,7 +372,7 @@ suite "run.transported: tickets and the Runtime-served endpoint (I90 part 4b-2a)
     check who.reading.value == 0
     # A held call does not hold the session: a later one answers first.
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     let slowTag = o.send(conn, 19)
     check heldAt(before + 1)
     let fast = o.outcome(conn, o.send(conn, 5))
@@ -451,7 +451,7 @@ suite "run.transported: tickets and the Runtime-served endpoint (I90 part 4b-2a)
       o.stop()
     let conn = o.session(inv)
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     let tag = o.send(conn, 19)
     check heldAt(before + 1)
     o.cancel(conn, tag)
@@ -477,7 +477,7 @@ suite "run.transported: tickets and the Runtime-served endpoint (I90 part 4b-2a)
       o.stop()
     let conn = o.session(rec.invocationOf.get)
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     let tag = o.send(conn, 19)
     check heldAt(before + 1)
     check rc.renew("r", rec.route).code == ecNotAuthorised
@@ -508,7 +508,7 @@ suite "run.transported: tickets and the Runtime-served endpoint (I90 part 4b-2a)
       o.stop()
     let conn = o.session(rec.invocationOf.get)
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     let tag = o.send(conn, 19)
     check heldAt(before + 1)
     check rc.close(rec.route).code == ecOk
@@ -535,7 +535,7 @@ suite "run.transported: tickets and the Runtime-served endpoint (I90 part 4b-2a)
       o.stop()
     let conn = o.session(rc.establish("k").recordOf.invocationOf.get)
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     let gone = destroyed.load
     let tag = o.send(conn, 19)
     check heldAt(before + 1)
@@ -629,7 +629,7 @@ suite "run.transported: tickets and the Runtime-served endpoint (I90 part 4b-2a)
     let (v, rc) = e.startClient()
     let conn = o.session(rc.establish("k").recordOf.invocationOf.get)
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     let tag = o.send(conn, 19)
     check heldAt(before + 1)
     check e.reportFailure(v.instance, e.view(v.instance).tryGet.attempt, "broken").isOk
@@ -659,7 +659,7 @@ suite "run.transported: tickets and the Runtime-served endpoint (I90 part 4b-2a)
     let conn = o.session(rec.invocationOf.get)
     let fresh = rc.renew("r", rec.route).renewed.invocationOf.get
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     let tag = o.send(conn, 19)
     check heldAt(before + 1)
     caClock.advance(1500)
@@ -1125,7 +1125,7 @@ suite "run.transported: the caller-side handle (I90 part 4b-2b)":
       let route = rc.establish("k").recordOf.route
       var h = rc.handle(route)
       gate.store(true)
-      let before = held.load
+      let before = meter_impl.held.load
       bgDone.store(false)
       var t: Thread[ptr LogosRouteHandle]
       createThread(t, background, addr h) # channel 19, synchronous
@@ -1150,7 +1150,7 @@ suite "run.transported: the caller-side handle (I90 part 4b-2b)":
       let route = rc.establish("k").recordOf.route
       var h = rc.handle(route)
       gate.store(true)
-      let before = held.load
+      let before = meter_impl.held.load
       bgDone.store(false)
       var t: Thread[ptr LogosRouteHandle]
       createThread(t, background, addr h)
@@ -1177,7 +1177,7 @@ suite "run.transported: the caller-side handle (I90 part 4b-2b)":
       let route = rc.establish("k").recordOf.route
       var h = rc.handle(route)
       gate.store(true)
-      let before = held.load
+      let before = meter_impl.held.load
       bgDone.store(false)
       var t: Thread[ptr LogosRouteHandle]
       createThread(t, background, addr h)
@@ -1302,11 +1302,11 @@ suite "run.transported: the caller-side handle (I90 part 4b-2b)":
     check e.closeSessionsForTests(route).isOk
     check ended(addr seen)
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     c.vtable.submit(addr c)
     check done[0].finished
     check done[0].codeOf == ecTransport
-    check held.load == before
+    check meter_impl.held.load == before
     c.vtable.release(addr c)
     h.release()
     e.finish()
@@ -1320,7 +1320,7 @@ suite "run.transported: the caller-side handle (I90 part 4b-2b)":
     var seen: EndSeen
     check h.observe(addr seen) == ecOk
     gate.store(true)
-    let before = held.load
+    let before = meter_impl.held.load
     var c = h.submitted(readReq(19), addr done[0])
     check heldAt(before + 1)
     h.release()
@@ -1876,7 +1876,7 @@ suite "run.transported: events (I90 part 4b-2c)":
     let gone = destroyed.load
     gate.store(true)
     bgDone.store(false)
-    let before = held.load
+    let before = meter_impl.held.load
     var t: Thread[ptr LogosRouteHandle]
     createThread(t, background, addr h)
     check heldAt(before + 1)

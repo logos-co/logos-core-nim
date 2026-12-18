@@ -407,7 +407,7 @@ suite "run.audit: route call records (CA §4, §9 l.1215-1260; RUNTIME l.1665-16
     createThread(t, background, addr h)
     check waitUntil(
       proc(): bool =
-        held.load == 1
+        meter_impl.held.load == 1
     )
     let applied = e.lastCall.decisionId
     # The route renewed while the call runs.
@@ -425,7 +425,7 @@ suite "run.audit: route call records (CA §4, §9 l.1215-1260; RUNTIME l.1665-16
     createThread(t, background, addr h)
     check waitUntil(
       proc(): bool =
-        held.load == 1
+        meter_impl.held.load == 1
     )
     let second = e.lastCall.decisionId
     setScript(rule(vDeny, "renew-route"))

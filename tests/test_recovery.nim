@@ -699,7 +699,7 @@ suite "run.rc: retire_module (RUNTIME §9.3 l.3421-3460)":
     createThread(b, background, addr h)
     check waitUntil(
       proc(): bool =
-        held.load == 1
+        meter_impl.held.load == 1
     )
     f.failed("m", cleaned = false)
     check f.stop("m").tryGet.execution.intent == inStopped
