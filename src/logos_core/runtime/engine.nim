@@ -13647,8 +13647,10 @@ proc handle(st: State, q: Request) {.gcsafe.} =
         q.reply.answerError(ecNotReady, "the Runtime is shutting down")
       elif st.shared.hosts == nil:
         q.reply.answerError(ecInvalidParams, "host_channels needs module_host")
-      elif r.name.len == 0 or r.name.len > 64:
-        q.reply.answerError(ecInvalidParams, "invalid host channel name")
+      elif not isValidHostChannelName(r.name):
+        q.reply.answerError(
+          ecInvalidParams, "host channel name must be 1..64 bytes matching [a-z0-9._-]"
+        )
       elif initOk.isErr:
         q.reply.answerError(ecInvalidParams, initOk.error)
       elif tgtOk.isErr:
@@ -13692,8 +13694,8 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     # without touching configured instance-specific rules.
     if st.shuttingDown:
       q.reply.answerError(ecNotReady, "the Runtime is shutting down")
-    elif q.channelName.len == 0 or q.module.len == 0:
-      q.reply.answerError(ecInvalidParams, "channel name and module are required")
+    elif not isValidHostChannelName(q.channelName) or q.module.len == 0:
+      q.reply.answerError(ecInvalidParams, "valid channel name and module are required")
     else:
       var kept: seq[HostChannelRule]
       for ex in st.cfg.hostChannels:
@@ -13717,28 +13719,17 @@ proc handle(st: State, q: Request) {.gcsafe.} =
       q.reply.answer(Reply())
     else:
       let p = q.resourceFolder.get
-      if not isNormalizedAbsPath(p) or p == "/":
-        q.reply.answerError(
-          ecInvalidParams, "resource folder must be a normalized absolute non-root path"
-        )
+      var protectedDirs = @[st.cfg.workDir, st.cfg.endpointDir]
+      if st.cfg.storeDir.isSome:
+        protectedDirs.add(st.cfg.storeDir.get)
+      if st.cfg.stateRoot.isSome:
+        protectedDirs.add(st.cfg.stateRoot.get)
+      let vr = validateResourceFolder(p, protectedDirs)
+      if vr.isErr:
+        q.reply.answerError(ecInvalidParams, vr.error)
       else:
-        var protectedDirs = @[st.cfg.workDir, st.cfg.endpointDir]
-        if st.cfg.storeDir.isSome:
-          protectedDirs.add(st.cfg.storeDir.get)
-        if st.cfg.stateRoot.isSome:
-          protectedDirs.add(st.cfg.stateRoot.get)
-        var bad = false
-        for d in protectedDirs:
-          if pathSubpath(p, d) or pathSubpath(d, p):
-            bad = true
-            break
-        if bad:
-          q.reply.answerError(
-            ecInvalidParams, "resource folder overlaps a protected Runtime directory"
-          )
-        else:
-          st.cfg.resourceFolders.byModule[q.module] = p
-          q.reply.answer(Reply())
+        st.cfg.resourceFolders.byModule[q.module] = vr.get
+        q.reply.answer(Reply())
   of rqInstanceHandoff:
     let x = st.instances.getOrDefault(q.instance)
     if x.isNil:

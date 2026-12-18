@@ -158,6 +158,9 @@ when not declared(caParity):
       check checkSandboxEnforceable(@[setting(Display, empty)], linuxCaps).isOk
       check checkSandboxEnforceable(@[setting(Display, clip)], linuxCaps).isErr
       check checkSandboxEnforceable(@[setting(Display, empty)], darwinCaps).isErr
+      when defined(macosx) and not defined(ios):
+        # [C2-R2; G1135] macOS does not enforce logos-core-nim.display
+        check not sandboxCapabilities().supportsDisplay
       check checkSandboxEnforceable(@[setting(Display, empty)], winCaps).isErr
 
     test "[IMPL-DECISION G283] host-ambient stands for every facility class, claims no containment, and its only constraints value is the empty map":

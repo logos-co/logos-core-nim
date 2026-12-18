@@ -285,7 +285,7 @@ proc sandboxCapabilities*(): SandboxCapabilities =
         supportsOpenFilesLimit: true,
         supportsFileSizeLimit: true,
         supportsCpuLimit: true,
-        supportsDisplay: true,
+        supportsDisplay: false,
       )
     else:
       SandboxCapabilities(supported: false, backend: "none")
@@ -587,6 +587,34 @@ func pathsOverlap(a, b: string): bool =
   ## granting write on `a` would grant write on `b`).
   pathSubpath(a, b) or pathSubpath(b, a)
 
+proc validateResourceFolder*(
+    resourceDir: string, excludedDirs: openArray[string]
+): Result[string, string] =
+  ## [G1133; C2-C3, C2-R3; PM l.1181-1190] Verifies a protected read-only
+  ## resource folder is a normalized absolute non-root canonical directory
+  ## (`O_NOFOLLOW` / `S_ISDIR`) disjoint from `excludedDirs` (canonicalized).
+  if not isNormalizedAbsPath(resourceDir) or resourceDir == "/":
+    return err("the resource folder is invalid")
+  let rc = canonicalGrant(resourceDir).valueOr:
+    return err("the resource folder is not canonical")
+  try:
+    if getFileInfo(rc, followSymlink = false).kind != pcDir:
+      return err("the resource folder is not a directory")
+  except OSError:
+    return err("the resource folder cannot be inspected")
+  for ex in excludedDirs:
+    if ex.len == 0:
+      continue
+    let canonEx = block:
+      let r = realpathCanonical(ex)
+      if r.isOk:
+        r.get
+      else:
+        normalizedPath(ex)
+    if pathsOverlap(rc, canonEx):
+      return err("the resource folder overlaps a protected Runtime directory")
+  ok(rc)
+
 proc compileSandboxPolicy*(
     settings: openArray[PermissionSetting],
     excludedWriteDirs: openArray[string],
@@ -647,18 +675,7 @@ proc compileSandboxPolicy*(
     # [G1133; C2-C3; PM l.1181-1190] Protected read-only packaged resource folder:
     # normalized absolute, non-root, canonical directory, disjoint from protected
     # Runtime dirs (including `state_root`), `state_dir`, and `fs-write`.
-    if not isNormalizedAbsPath(resourceDir) or resourceDir == "/":
-      return err("the resource folder is invalid")
-    let rc = canonicalGrant(resourceDir).valueOr:
-      return err("the resource folder is not canonical")
-    try:
-      if getFileInfo(rc, followSymlink = false).kind != pcDir:
-        return err("the resource folder is not a directory")
-    except OSError:
-      return err("the resource folder cannot be inspected")
-    for ex in canonExcluded:
-      if pathsOverlap(rc, ex):
-        return err("the resource folder overlaps a protected Runtime directory")
+    let rc = ?validateResourceFolder(resourceDir, canonExcluded)
     if canonState.len > 0 and pathsOverlap(rc, canonState):
       return err("the resource folder overlaps the state directory")
     for wp in pol.fsWrite:

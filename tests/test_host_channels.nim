@@ -541,7 +541,15 @@ else:
       sleep(80)
       check readLinesSafe(viewRec).filterIt(it.startsWith("channel ")).len == countBefore
 
-      # setResourceFolder rejects overlap with state_root/work_dir and accepts clean canonical dir
+      # [C2-R1] setHostChannel rejects invalid channel names (NUL, uppercase, slash, space)
+      for badName in ["bad\0name", "Surface", "a/b", "a b"]:
+        check e.setHostChannel(
+          HostChannelRule(
+            name: badName, module: "sandbox_probe_module", targetModule: "probe_module"
+          )
+        ).isErr
+
+      # setResourceFolder rejects overlap with state_root/work_dir, symlinks, non-dirs, and accepts clean canonical dir
       check e.setResourceFolder(
         "sandbox_probe_module", Opt.some(cfg.stateRoot.get / "sub")
       ).isErr
@@ -551,6 +559,13 @@ else:
       createDir(resDir)
       let canonRes = realpathCanonical(resDir).tryGet
       writeFile(canonRes / "hello.txt", "pkg-resource-ok")
+      # [C2-R3] Reject regular file and symlink
+      check e.setResourceFolder(
+        "sandbox_probe_module", Opt.some(canonRes / "hello.txt")
+      ).isErr
+      let symRes = dir / "pkg_res_link"
+      createSymlink(canonRes, symRes)
+      check e.setResourceFolder("sandbox_probe_module", Opt.some(symRes)).isErr
       check e.setResourceFolder("sandbox_probe_module", Opt.some(canonRes)).isOk
 
       if sandboxSupported():

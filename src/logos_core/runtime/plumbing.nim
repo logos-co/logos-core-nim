@@ -2048,3 +2048,14 @@ proc closeSlots*(e: Engine) =
     slot = next
   e.allSlots = nil
   e.freeSlots = nil
+
+func isValidHostChannelName*(name: string): bool =
+  ## [G1130; C2-R1] Channel identifiers match `[a-z0-9._-]` (1..64 bytes),
+  ## forbidding NUL bytes and arbitrary characters so `cstring` handoff and
+  ## deduplication keys never collide or truncate.
+  if name.len == 0 or name.len > 64:
+    return false
+  for c in name:
+    if c notin {'a' .. 'z', '0' .. '9', '.', '_', '-'}:
+      return false
+  true

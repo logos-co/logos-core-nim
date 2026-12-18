@@ -1465,6 +1465,10 @@ func checkHostChannels(
     return err(configError("host_channels needs module_host"))
   var seen = initHashSet[string]()
   for e in entries.get:
+    if not isValidHostChannelName(e.name):
+      return err(
+        configError("host_channels entry name must be 1..64 bytes matching [a-z0-9._-]")
+      )
     if e.module == LoaderModuleName or e.target_module == LoaderModuleName:
       return err(configError("host_channels names the reserved Module Loader"))
     if e.instance == Opt.some(LoaderInstanceId) or

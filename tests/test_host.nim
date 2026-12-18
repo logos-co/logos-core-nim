@@ -1332,6 +1332,12 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
         # Loader refused
         c.host_channels = Opt.some(@[ch("s", LoaderModuleName, "b")])
         check parse(c).rejects("host_channels names the reserved Module Loader")
+        # [C2-R1] Invalid channel names: NUL rejected at schema, bad chars by checkHostChannels
+        c.host_channels = Opt.some(@[ch("bad\0name", "a", "b")])
+        check parse(c).rejects("not a lcn.app_config value")
+        for badName in ["Surface", "a/b", "a b", "bad:name"]:
+          c.host_channels = Opt.some(@[ch(badName, "a", "b")])
+          check parse(c).rejects("matching [a-z0-9._-]")
         # require_display requires ProfileV3
         var cV2 = c
         cV2.permissions.get.profile = LcnAppPermissionsProfileChoice(

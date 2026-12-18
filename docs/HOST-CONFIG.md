@@ -972,21 +972,24 @@ built-in modules is selected in its own way:
 
 | Field | Meaning |
 |---|---|
-| `name` | Channel identifier (`[a-z0-9._-]`, 1..64 bytes). Unique per `(name, module)` across the array. |
+| `name` | Channel identifier (`[a-z0-9._-]`, 1..64 bytes). |
 | `module` | Initiating hosted module name (INTERFACE §1.5, never `logos_module_loader`). |
-| `target_module` | Target hosted module name (INTERFACE §1.5, never `logos_module_loader`, distinct from `module`). |
-| `require_display` | Optional `true`: when set, the Runtime opens the channel only if the `module` instance holds `logos-core-nim.display` in its admitted permission snapshot (`get_execution_permissions`). Requires a `v3` permission profile or absent when false. |
+| `instance` | Optional initiating `module_instance_id` (when set, scopes the rule to that instance of `module`; must match `modules` if listed). |
+| `target_module` | Target hosted module name (INTERFACE §1.5, never `logos_module_loader`). Cannot equal `(module, instance)`. |
+| `target_instance` | Optional target `module_instance_id` (when set, scopes the rule to that instance of `target_module`; must match `modules` if listed). |
+| `require_display` | Optional `true`: when set, requires `permissions.profile` `logos-core-nim.permission-profile.v3`, and the Runtime opens the channel only if the initiating instance's admitted permission snapshot (`get_execution_permissions`) holds `logos-core-nim.display` (in `placement: "sandbox"`) or `logos-core-nim.host-ambient` (in `placement: "process"`). |
 
-- **Symmetric pairing on Ready.** Whenever an instance `I` of `module` reaches `Ready` while an instance `T` of `target_module` is `Ready` — or `T` reaches `Ready` while `I` is `Ready` — and both are hosted processes on POSIX (direct instances are never paired), the Runtime creates one `AF_UNIX` `SOCK_STREAM` socketpair, sends one end to `I`'s host (`peer_module = target_module`, `peer_instance = T.id`) and the other end to `T`'s host (`peer_module = module`, `peer_instance = I.id`), and closes both parent ends unconditionally. Each host invokes its `lcn_member_hooks_t.on_channel` callback (`docs/HOST-PROGRAM.md` §6.3) on a dedicated delivery thread; the Runtime never inspects bytes on the pair.
-- **Run-time updates.** An in-process embedding host may call `runtimeSetHostChannel` / `runtimeRemoveHostChannel` (`runtime/host.nim`, not exported from `liblogos_runtime`). Changes are serialized on the Runtime thread and apply to subsequent `Ready` transitions; they do not open channels retroactively for pairs already `Ready` nor close channels already delivered.
+- **Uniqueness.** Entries are unique by the 5-tuple `(name, module, instance, target_module, target_instance)`.
+- **Symmetric pairing on Ready.** Whenever an instance `I` matching `(module, instance)` reaches `Ready` while an instance `T` matching `(target_module, target_instance)` is `Ready` — or `T` reaches `Ready` while `I` is `Ready` — and both are hosted processes on POSIX (direct instances are never paired), the Runtime creates one `AF_UNIX` `SOCK_STREAM` socketpair, sends one end to `I`'s host (`peer_module = target_module`, `peer_instance = T.id`) and the other end to `T`'s host (`peer_module = module`, `peer_instance = I.id`), and closes both parent ends unconditionally. Each host invokes its `lcn_member_hooks_t.on_channel` callback (`docs/HOST-PROGRAM.md` §6.3) on a dedicated delivery thread; the Runtime never inspects bytes on the pair.
+- **Run-time updates.** An in-process embedding host may call `runtimeSetHostChannel` / `runtimeRemoveHostChannel` (`runtime/host.nim`, not exported from `liblogos_runtime`). Changes are module-wide (leaving configured instance-specific rules untouched), serialized on the Runtime thread, and apply to subsequent `Ready` transitions; they do not open channels retroactively for pairs already `Ready` nor close channels already delivered.
 
 ### `resource_folders`
 
-[IMPL; DECISIONS G1133] Optional array of read-only, non-executable resource directories (`lcn.app_resource_folder`) assigned per module (`{ module, path }`, unique by `module`, never `logos_module_loader`).
+[IMPL; DECISIONS G1133] Optional array of read-only, non-executable resource directories (`lcn.app_resource_folder`) assigned per module or per instance (`{ module, ? instance, path }`, unique per module or per `(module, instance)`, never `logos_module_loader`). An instance-specific entry takes precedence over a module-wide entry.
 
-- **Validation and overlap exclusion.** `path` must be a canonical absolute directory (no symlink components, not `/`, `S_ISDIR`), and must not overlap (equal, ancestor, or descendant) `work_dir`, `store_dir`, `endpoint_dir`, `state_root`, any `state_dir`, any `fs-write` grant, the staged artifact directory, the host executable directory, or any host read-only path. Both the Runtime (`compileSandboxPolicy`) and the host lockdown (`sandbox_linux.c`, `sandbox_darwin.c`) verify these invariants independently.
+- **Validation and overlap exclusion.** `path` must be a canonical absolute directory (no symlink components, not `/`, `S_ISDIR`), and must not overlap (equal, ancestor, or descendant) `work_dir`, `store_dir`, `endpoint_dir`, `state_root`, any `state_dir`, any `fs-write` grant, the staged artifact directory, the host executable directory, or any host read-only path. Both the Runtime (`compileSandboxPolicy` / `validateResourceFolder`) and the host lockdown (`sandbox_linux.c`, `sandbox_darwin.c`) verify these invariants independently.
 - **Sandbox enforcement.** On Linux Landlock and macOS Seatbelt, the sandbox grants read-only directory access (`fs_read` without execute; on macOS with explicit trailing `(deny file-map-executable ...)` and `(deny process-exec ...)`) even when `process-spawn` is granted (PM §9.3 l.1189). `sandboxSnapshotDigest` binds `resource_dir`.
-- **Run-time updates.** An in-process embedding host may call `runtimeSetResourceFolder(rt, module, path)` (`runtime/host.nim`, not exported from `liblogos_runtime`). Changes are serialized on the Runtime thread and apply to subsequent starts.
+- **Run-time updates.** An in-process embedding host may call `runtimeSetResourceFolder(rt, module, path)` (`runtime/host.nim`, not exported from `liblogos_runtime`). Changes are module-wide (leaving configured instance-specific entries untouched), validated via `validateResourceFolder`, serialized on the Runtime thread, and apply to subsequent starts.
 
 ## Module configuration
 
