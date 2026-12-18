@@ -103,6 +103,13 @@ type
     slots: ptr SlotObj ## waiting requests, under `lock`
     free: ptr SlotObj ## slots no request uses, under `lock`
     stopping*: Atomic[bool] ## the release completed: the carrier's end is expected
+    shared*: bool
+      ## [AMEND RUNTIME §4.2.1] LCN_MEMBER_SHARED: per-member carrier loss ends
+      ## only this member (returning 70) without calling `_exit(70)`
+    carrierLost*: Atomic[bool]
+      ## set when a shared member's own carrier failed while the group host lives
+    sharedWakeWrite*: cint
+      ## POSIX wake pipe write fd (-1 if none) to wake carrierLoop on shared loss
     ended: bool
       ## [G1110, G1112] under `lock`: the member ended (the kit's return mode);
       ## a request gets NOT_READY at once
@@ -200,6 +207,7 @@ proc newMember*(fd: cint, parentHandle = 0'u64, selfSid = ""): Member =
   result.handle.member = result
   let h = addr result.shared
   h.fd = fd
+  h.sharedWakeWrite = -1
   when defined(windows):
     h.parentHandle = parentHandle
     let n = min(selfSid.len, h.selfSid.len - 1)
@@ -232,12 +240,34 @@ proc carrierLost*(why: string) {.noreturn.} =
 proc nextId*(): uint64 =
   hs.nextId.fetchAdd(1) + 1
 
+proc endMember*(m: Member)
+
+proc memberCarrierLost*(why: string) =
+  ## [AMEND RUNTIME §4.2.1] Per-member carrier loss in a shared host group:
+  ## marks ONLY this member as carrier-lost, unblocks waiting reply slots, and
+  ## wakes this member's carrier loop so `memberRun` tears down this member and
+  ## returns 70 while peer members keep running. In solo mode exits 70 at once.
+  if not hs.shared:
+    carrierLost(why)
+  try:
+    stderr.writeLine("logos-module-host (member): " & why)
+  except IOError:
+    discard
+  hs.carrierLost.store(true)
+  hs.stopping.store(true)
+  endMember(currentMember())
+  when defined(posix):
+    let wfd = hs.sharedWakeWrite
+    if wfd >= 0:
+      var b = 1'u8
+      discard posix.write(wfd, addr b, 1)
+
 proc send*(m: LcnCarrierMessage) =
   ## One message to the Runtime; a carrier that cannot take it is lost.
   hs.writer.send(m).isOkOr:
     if hs.stopping.load:
       return
-    carrierLost("the carrier failed: " & error)
+    memberCarrierLost("the carrier failed: " & error)
 
 proc released(): Answer =
   ## [G1110] The answer of a request to an ended member.
@@ -349,11 +379,12 @@ proc answered*(id: uint64, a: sink Answer) =
       ended = hs.ended
     if ended:
       return # [G1110] its request was answered NOT_READY when the member ended
-    carrierLost("a reply to no request (" & $id & ")")
+    memberCarrierLost("a reply to no request (" & $id & ")")
+    return
   try:
     s.ch.send(a)
   except Exception:
-    carrierLost("a reply slot failed")
+    memberCarrierLost("a reply slot failed")
 
 func answerOf*(r: LcnCarrierRcReply): Answer =
   result.passedFd = -1

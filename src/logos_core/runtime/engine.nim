@@ -151,8 +151,8 @@ from ./tport import
   closing, submit, submitOwner, newConnId, started, setHosted, expectedPeer
 from ../permissions import
   PermissionProfile, PermissionSetting, build, selected, checkProfile, checkSettings,
-  checkOrder, checkDefined, activeIn, activeInFor, missing, missingFor, Display,
-  HostAmbient, ProfileV3, isNormalizedAbsPath, pathSubpath
+  checkOrder, checkDefined, activeIn, activeInFor, missing, missingFor, contained,
+  Display, HostAmbient, ProfileV3, isNormalizedAbsPath, pathSubpath
 import ../sandbox
 import
   ./[
@@ -222,6 +222,20 @@ type
     systemEndpoint: EndpointId
       ## [G492] the marked Package Manager's system-service endpoint, made
       ## beside `hostedEndpoint`; 0: none
+    hostGroup: Opt[string]
+      ## [AMEND LOADER §6.1, RUNTIME §5.3; D32] the host group this attempt
+      ## targets; none for solo or direct realizations
+    groupDefRev: uint64
+      ## [AMEND RUNTIME §5.3; C3-C2] group registry revision this attempt was
+      ## authorized under; 0 when solo
+    groupDefSnapshot: HostGroupDef
+      ## [AMEND RUNTIME §5.3] creation-time snapshot recorded if this attempt
+      ## creates a new GroupHost
+    groupControls: seq[PermissionSetting]
+      ## [AMEND RUNTIME §9.3.10] fixed creation-time controls of the group
+    groupLockName: string
+      ## [AMEND RUNTIME §9.3; C3-C7] `grp-<uuid>.lock` basename persisted before
+      ## spawn/join
 
   Waiter = object
     reply: ReplyChannel
@@ -364,6 +378,24 @@ type
       ## [IMPL-DECISION G282] the permission scopes the current attempt's or
       ## realization's admission allowed, set at its accepting commit; none
       ## without a profile (`get_execution_permissions`)
+    activeHostGroup: Opt[string]
+      ## [AMEND RUNTIME §5.3; C3-C2] host group of the current attempt or live
+      ## realization; none when solo/unloaded
+    activeGroupDefRev: uint64
+      ## [AMEND RUNTIME §5.3] revision of `activeHostGroup` when admitted
+    forcedForPeer: bool
+      ## [AMEND RUNTIME §9.3.19; C3-C4] true if Runtime requested forced release
+      ## of this bystander solely to terminate its group host for another member
+    formerGroupHosts: seq[GroupHost]
+      ## [AMEND RUNTIME §9.3; C3-C7] retained GroupHost refs from this run;
+      ## pruned once `isGroupConfirmed(g)` is true
+    groupLocks: seq[string]
+      ## [AMEND RUNTIME §9.3; C3-C7] persisted `grp-<uuid>.lock` basenames;
+      ## pruned only on confirmed end or `lockExistsAndFree` on recovery
+    groupHosted: bool
+      ## [C3-C7] true once this instance has ever been realized in a host group
+    soloHosted: bool
+      ## [C3-C7] true once this instance has ever been realized in a solo host
 
   Saved = object ## What an accepting commit rolls back when its write fails.
     record: ModuleRecord
@@ -502,6 +534,20 @@ type
       ## meanwhile makes the answer stale
     handoffId: uint64
       ## [5-8 D2] active `requestHandoff` handle while waiting for fresh handoff; 0: none
+    hostGroup: string
+      ## [AMEND RUNTIME §5.3] target host group name if this pending start aims
+      ## at a host group; empty for solo/direct
+    groupDefRev: uint64
+      ## [AMEND RUNTIME §5.3; C3-C2] registry revision when `aaExecute` was built
+    groupDefSnapshot: HostGroupDef
+      ## [AMEND RUNTIME §5.3] definition snapshot from `decideExec`
+    allowSoloFallback: bool
+      ## [AMEND RUNTIME §5.3; C3-C3] copied from `groupDefSnapshot.allowSoloFallback`
+    soloFallbackTried: bool
+      ## [C3-C3] true once one solo `aaExecute` re-evaluation was issued after `azDeny`
+    reqBytes: seq[byte]
+      ## [C3-C3] encoded `evaluate_request` bytes of the group-hosted `aaExecute`
+      ## for exact `fitsSoloExecution` verification on narrowed `Allow`
 
   HandoffVerified = proc(verdict: HandoffVerdict) {.closure, gcsafe, raises: [].}
 
@@ -542,6 +588,7 @@ type
       ## [G360] lcRealize of a hosted attempt: the call's own reference to
       ## the attempt's Module Host, which the Loader spawns, given back at the
       ## reply, so a host resolved while the call is out stays valid for it
+    force: bool ## [AMEND LOADER §9; C3-C5] lcRelease: true when sent with `force: true`
 
   LoaderLink = object
     ## [SPEC RUNTIME l.1554-1583; plan §2.6, §2.10] The Module Loader instance
@@ -758,6 +805,12 @@ type
     everBound: bool ## a binding existed: the derived rules are recovery rules
     bindNote: string ## the realization whose binding refusal was diagnosed
     cache: DecisionCache
+    groupRegistry: SharedGroupRegistry
+      ## [AMEND LOADER §6.1, RUNTIME §5.3; D32] shared versioned host-group
+      ## definitions visible to both Runtime and Module Loader
+    liveGroupCreationDefs: Table[uint, HostGroupDef]
+      ## [AMEND RUNTIME §5.3] keyed by `cast[uint](GroupHost)`: the exact
+      ## `HostGroupDef` active when each live GroupHost was created (Rule 6)
     policyRevision: uint64 ## of the last `policy_changed` processed
     invalidations: uint64 ## processed invalidations, in order
     revokedGrants: seq[(uint64, string)]
@@ -842,12 +895,18 @@ func hostOf(x: Inst): Host =
     result = hostIn(x.attempt.services)
 
 proc endHost(x: Inst, reason: string) =
-  ## [SPEC RUNTIME l.633, l.3699; G269] The Runtime's protected supervision
-  ## ends `x`'s Module Host; the classification already recorded stays [R7
-  ## (d)]. Its cleanup resolves when the end is confirmed (`hostEnded`).
+  ## [SPEC RUNTIME l.633, l.3699; G269; AMEND RUNTIME §10.2; C3-C4] The
+  ## Runtime's protected supervision ends `x`'s Module Host; the classification
+  ## already recorded stays [R7 (d)]. For a host-group member, terminates the
+  ## shared GroupHost with `x`'s host as `offender` (`byRuntime = true` only for
+  ## `x`; peer bystanders receive `endedBecauseOfPeer = true`).
   let h = x.hostOf
   if h != nil:
-    h.terminate(reason, byRuntime = true)
+    let g = h.hostGroup
+    if g != nil:
+      g.terminateGroup(reason, offender = h, byRuntime = true)
+    else:
+      h.terminate(reason, byRuntime = true)
 
 const PrevHost = "a Module Host of the previous run may still be running"
 
@@ -2308,6 +2367,9 @@ proc snapshot(st: State): Snapshot =
       intent: x.intent,
       packagePin: x.packagePin,
       packageSelection: x.packageSelection,
+      groupLocks: x.groupLocks,
+      groupHosted: x.groupHosted,
+      soloHosted: x.soloHosted,
     )
     if x.intent == inRequested:
       s.intentRevision = x.intentRevision
@@ -2878,6 +2940,9 @@ proc finishAttempt(st: State, a: Attempt, reportLeaked = false) =
   a.waiters.setLen(0)
   if x.attempt == a:
     x.attempt = nil
+  if x.realization.isNil and x.attempt.isNil:
+    x.activeHostGroup = Opt.none(string)
+    x.activeGroupDefRev = 0
   if st.isLoader(x) and x.realization.isNil:
     st.unwire()
   if a.cancelled and x.state == msStopping:
@@ -3061,9 +3126,148 @@ proc loaderMissing(st: State, x: Inst): Opt[string] =
     return Opt.some("the Module Loader is not available")
   Opt.none(string)
 
-proc releaseRealization(st: State, x: Inst) =
-  ## [SPEC RUNTIME §10.2 step 4] Graceful release through the realizer: one
-  ## `_MODULE_destroy` on a worker, then the record is gone.
+proc controlsCovered(
+    profile: PermissionProfile,
+    saved: openArray[PermissionSetting],
+    controls: openArray[PermissionSetting],
+): bool =
+  ## [AMEND RUNTIME §5.3, §9.3.10] True iff every setting in `controls` is
+  ## present in `saved` and `controls[i]` is equal to or narrower than `saved`.
+  for c in controls:
+    var matched = false
+    for s in saved:
+      if s.permission == c.permission:
+        if profile.contained(c.permission, c.constraints, s.constraints):
+          matched = true
+        break
+    if not matched:
+      return false
+  true
+
+func sameControls(a, b: openArray[PermissionSetting]): bool =
+  if a.len != b.len:
+    return false
+  for i in 0 ..< a.len:
+    if a[i].permission != b[i].permission or a[i].constraints != b[i].constraints:
+      return false
+  true
+
+func signerKeyOf(x: Inst): seq[byte] =
+  if x.activeSigner.isSome:
+    x.activeSigner.get.public_key
+  else:
+    @[]
+
+func forbiddenGroupModules(st: State): HashSet[string] =
+  result.incl(LoaderModuleName)
+  result.incl(AuthorityModule)
+  if st.orchestrator != nil:
+    result.incl(st.orchestrator.record.module)
+  if st.cfg.packageManager.isSome:
+    let pm = st.instances.getOrDefault(st.cfg.packageManager.get)
+    if pm != nil:
+      result.incl(pm.record.module)
+
+proc resolveTargetGroup(st: State, x: Inst): Opt[HostGroupDef] =
+  ## [AMEND LOADER §6.1, RUNTIME §5.3; Rules 9, 10] Resolves the admitting host
+  ## group for `x`, if any. Only `hosted_dynamic` with `placement == "process"`
+  ## non-system, non-orchestration instances may join a host group.
+  if st.groupRegistry.isNil or st.shared.hosts == nil:
+    return Opt.none(HostGroupDef)
+  if x.record.strategy != stHostedDynamic or x.record.placement != "process":
+    return Opt.none(HostGroupDef)
+  if st.isLoader(x) or x.orchestration or x.record.module == AuthorityModule or
+      st.cfg.packageManager == Opt.some(x.id):
+    return Opt.none(HostGroupDef)
+  let snap = st.groupRegistry.snapshot()
+  if snap.groups.len == 0:
+    return Opt.none(HostGroupDef)
+  let packageBacked = x.packagePin.isSome
+  let signerKey = signerKeyOf(x)
+  let artifactHash = @(x.record.artifact.hash)
+  snap.findAdmittingGroup(x.record.module, packageBacked, signerKey, artifactHash)
+
+proc liveGroupFor(st: State, groupName: string): GroupHost =
+  ## Returns the live, unconfirmed GroupHost currently serving `groupName`, or nil.
+  for y in st.instances.values:
+    if y.realization != nil and y.realization.hostGroup == Opt.some(groupName) and
+        y.realization.groupHost != nil:
+      let g = cast[GroupHost](y.realization.groupHost)
+      if not isGroupConfirmed(g):
+        return g
+  nil
+
+proc groupCreationAllows(st: State, g: GroupHost, cur: HostGroupDef, x: Inst): bool =
+  ## [AMEND RUNTIME §5.3; Rule 6] Checks whether an already-running GroupHost `g`
+  ## was created under a definition compatible with `cur` and admitting `x`.
+  if g == nil:
+    return true
+  let key = cast[uint](g)
+  if key notin st.liveGroupCreationDefs:
+    return true
+  let created = st.liveGroupCreationDefs.getOrDefault(key)
+  if created.program != cur.program or not sameControls(created.controls, cur.controls):
+    return false
+  let packageBacked = x.packagePin.isSome
+  created.admitsMember(
+    x.record.module, packageBacked, signerKeyOf(x), @(x.record.artifact.hash)
+  )
+
+proc pruneGroupHosts(st: State, x: Inst): bool =
+  ## [C3-C7] Drops confirmed former GroupHosts and prunes their persisted
+  ## `grp-<uuid>.lock` basenames from `x.groupLocks`. Returns true if
+  ## `x.groupLocks` changed.
+  var kept: seq[GroupHost]
+  var confirmedLocks: HashSet[string]
+  var droppedKeys: seq[uint]
+  for g in x.formerGroupHosts:
+    if isGroupConfirmed(g):
+      let ln = groupLockName(g)
+      if ln.len > 0:
+        confirmedLocks.incl(ln)
+      droppedKeys.add(cast[uint](g))
+      dropGroup(g)
+    else:
+      kept.add(g)
+  x.formerGroupHosts = kept
+  for k in droppedKeys:
+    var stillHeld = false
+    for y in st.instances.values:
+      if y.realization != nil and cast[uint](y.realization.groupHost) == k:
+        stillHeld = true
+        break
+      for fg in y.formerGroupHosts:
+        if cast[uint](fg) == k:
+          stillHeld = true
+          break
+      if stillHeld:
+        break
+    if not stillHeld:
+      st.liveGroupCreationDefs.del(k)
+  if confirmedLocks.len == 0:
+    return false
+  var nextLocks: seq[string]
+  for lk in x.groupLocks:
+    if lk in confirmedLocks:
+      result = true
+    else:
+      nextLocks.add(lk)
+  if result:
+    x.groupLocks = nextLocks
+
+func hasUnconfirmedGroupHost(x: Inst): bool =
+  if x.realization != nil and x.realization.groupHost != nil and
+      not isGroupConfirmed(cast[GroupHost](x.realization.groupHost)):
+    return true
+  for g in x.formerGroupHosts:
+    if not isGroupConfirmed(g):
+      return true
+  false
+
+proc releaseRealization(st: State, x: Inst, force = false) =
+  ## [SPEC RUNTIME §10.2 step 4; AMEND RUNTIME §10.2] Graceful (or forced)
+  ## release through the realizer: one `_MODULE_destroy` on a worker, then the
+  ## record is gone.
   let r = x.realization
   if r.isNil or x.teardown != 0:
     return
@@ -3076,7 +3280,8 @@ proc releaseRealization(st: State, x: Inst) =
     # [M5; G225] So for the binding of the attempt that made the realization,
     # when it has not handed it over yet (`adoptRealization` failing).
     x.attempt.services.subEnd.suppress()
-  if x.inflight > 0 or x.rcHandlers > 0 or x.apply != nil:
+  let bypassWait = force and r.mechanism == mLoader and r.hostGroup.isSome
+  if not bypassWait and (x.inflight > 0 or x.rcHandlers > 0 or x.apply != nil):
     # [IMPL] Calls already inside the provider finish first (§3.4 l.588), and
     # so do its Runtime Control handlers [G178] (INTERFACE l.1434, l.1955)
     # and a live configuration application [I87] (LOADER §11 (LDR-0136);
@@ -3094,10 +3299,11 @@ proc releaseRealization(st: State, x: Inst) =
       r.unresolved = true
       st.diagnose("the realization of " & x.id & " cannot be released: " & refused.get)
       return
+    r.pendingForceRelease = false
     x.teardown = st.callLoader(
-      LoaderCall(kind: lcRelease, inst: x),
+      LoaderCall(kind: lcRelease, inst: x, force: force),
       lmRelease,
-      releaseBytes(x.id, r.id),
+      releaseBytes(x.id, r.id, force = force),
       instance = x.id,
       realization = Opt.some(r.id),
     )
@@ -3106,7 +3312,7 @@ proc releaseRealization(st: State, x: Inst) =
     x.realization = nil
     return
   if t.isNone:
-    st.realizer.finishRelease(x.id)
+    discard st.realizer.finishRelease(x.id)
     x.realization = nil
     return
   let id = st.nextJobId()
@@ -3115,6 +3321,19 @@ proc releaseRealization(st: State, x: Inst) =
   st.dispatch(
     Job(id: id, kind: jkDestroy, destroy: t.get.destroy, context: t.get.context)
   )
+
+proc retryPendingForceReleases(st: State, groupName: string) =
+  ## [AMEND RUNTIME §10.2; C3-C5] Repeats any pending forced release in
+  ## `groupName` once another member of that group finishes releasing.
+  if groupName.len == 0:
+    return
+  var toRetry: seq[Inst]
+  for z in st.instances.values:
+    if z.realization != nil and z.realization.pendingForceRelease and
+        z.realization.hostGroup == Opt.some(groupName) and z.teardown == 0:
+      toRetry.add(z)
+  for z in toRetry:
+    st.releaseRealization(z, force = true)
 
 # Loader loss and lost answers ------------------------------------------------------
 
@@ -3233,7 +3452,12 @@ proc loaderLost(st: State, f: Failure) =
     let h = x.hostOf
     if h.isNil:
       continue
-    if h.endHandled or h.terminate("its Module Loader failed", byRuntime = true):
+    let g = h.hostGroup
+    if g != nil:
+      g.terminateGroup("its Module Loader failed", offender = h, byRuntime = true)
+      if h.endHandled or isGroupConfirmed(g):
+        st.hostGone(x)
+    elif h.endHandled or h.terminate("its Module Loader failed", byRuntime = true):
       st.hostGone(x)
   if affected.len == 0:
     # [plan §2.11 step 2] After the calls in flight return, and once no
@@ -4858,8 +5082,8 @@ proc selectConfig(st: State, x: Inst, pe: PendingExec): Opt[Opt[ValueRecord]] =
 proc decideExec(st: State, x: Inst, pe: PendingExec) {.gcsafe.}
 
 proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
-  ## [SPEC RUNTIME §3.6, §9.3; C17] The execution decision for an accepted
-  ## start or recovery.
+  ## [SPEC RUNTIME §3.6, §9.3; C17; AMEND RUNTIME §5.3; C3-C2, C3-C3] The
+  ## execution decision for an accepted start or recovery.
   if pe.cancelled or x.pendingExec != pe:
     return
   x.pendingExec = nil
@@ -4869,27 +5093,106 @@ proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
     # for the same waiters and joined starts.
     st.decideExec(x, pe)
     return
-  if not a.allows:
-    # [G168 interim] NOT_AUTHORISED; the state stays, the failure records why
-    # and intent stays `requested` with its origin. [IMPL] A narrowed allow
-    # is `authority-denied`. Each start that joined is then taken again as a
-    # fresh acceptance, with its own origin (I85).
+  var effectiveAnswer = a
+  var useGroup = pe.hostGroup.len > 0
+  if useGroup and not effectiveAnswer.allows:
+    # [AMEND CA §3, RUNTIME §5.3; C3-C3] Solo fallback when allowed by the
+    # group's definition:
+    # 1. Narrowed `Allow` whose `allowed_scopes` exactly covers solo execution
+    #    (host_groups removed, all other fields and permissions intact).
+    # 2. `azDeny` (never `azEvaluationFailed`) -> one solo `aaExecute`
+    #    re-evaluation so built-in CA audits and checks module-wide denies.
+    if pe.allowSoloFallback and effectiveAnswer.outcome == azAllow and
+        effectiveAnswer.narrowed and pe.reqBytes.len > 0 and
+        fitsSoloExecution(effectiveAnswer, pe.reqBytes, st.runtimeId, st.profile):
+      useGroup = false
+      pe.hostGroup = ""
+      pe.groupDefRev = 0
+      effectiveAnswer.narrowed = false
+      effectiveAnswer.request.hostGroup = ""
+      effectiveAnswer.request.groupDefRev = 0
+    elif pe.allowSoloFallback and effectiveAnswer.outcome == azDeny and
+        not pe.soloFallbackTried:
+      pe.soloFallbackTried = true
+      pe.hostGroup = ""
+      pe.groupDefRev = 0
+      pe.allowSoloFallback = false
+      pe.reqBytes.setLen(0)
+      st.decideExec(x, pe)
+      return
+  if not effectiveAnswer.allows:
+    # [G168 interim; AMEND RUNTIME §5.3 Rule 4] NOT_AUTHORISED; the state stays,
+    # the failure records why (naming the host group when a group start was
+    # denied) and intent stays `requested` with its origin.
+    let denyMsg =
+      if pe.hostGroup.len > 0:
+        "execution in host group " & pe.hostGroup & " is not authorised"
+      else:
+        "execution is not authorised"
     x.failure = Opt.some(
       Failure(
         kind: (
-          if a.outcome == azEvaluationFailed: fkAuthorityEvaluationFailed
+          if effectiveAnswer.outcome == azEvaluationFailed: fkAuthorityEvaluationFailed
           else: fkAuthorityDenied
-        )
+        ),
+        reason: (if pe.hostGroup.len > 0: denyMsg else: ""),
       )
     )
     st.commit(x)
     for w in pe.waiters:
-      w.reply.answerError(ecNotAuthorised, "execution is not authorised")
+      w.reply.answerError(ecNotAuthorised, denyMsg)
     let joined = pe.joined
     pe.joined.setLen(0)
     for op in joined:
       st.rerun(op)
     return
+  if useGroup:
+    # [AMEND RUNTIME §5.3; C3-C2] Re-verify on the Runtime thread after async
+    # CA evaluation: group definition revision, membership, running GroupHost
+    # creationDef compatibility, and controls coverage must still hold.
+    let snap = st.groupRegistry.snapshot()
+    let curOpt = snap.findGroup(pe.hostGroup)
+    if curOpt.isNone or curOpt.get.revision != pe.groupDefRev:
+      pe.soloFallbackTried = false
+      st.decideExec(x, pe)
+      return
+    let cur = curOpt.get
+    if not cur.admitsMember(
+      x.record.module, x.packagePin.isSome, signerKeyOf(x), @(x.record.artifact.hash)
+    ):
+      pe.soloFallbackTried = false
+      st.decideExec(x, pe)
+      return
+    let liveG = st.liveGroupFor(cur.name)
+    if not st.groupCreationAllows(liveG, cur, x):
+      st.blockedBy(
+        x,
+        fkOther,
+        "running Module Host for host group " & cur.name &
+          " predates the group's current definition",
+      )
+      pe.answerExec(
+        ecNotReady,
+        "running Module Host for host group " & cur.name &
+          " predates the group's current definition",
+      )
+      return
+    if st.profiled:
+      if not controlsCovered(st.profile, x.settings.permissions, cur.controls) or
+          not controlsCovered(st.profile, effectiveAnswer.installedOf, cur.controls):
+        x.failure = Opt.some(
+          Failure(
+            kind: fkPermissionEnforcementFailed,
+            reason:
+              "permission settings do not cover host group " & cur.name & " controls",
+          )
+        )
+        st.commit(x)
+        pe.answerExec(
+          ecNotAuthorised,
+          "permission settings do not cover host group " & cur.name & " controls",
+        )
+        return
   if x.state notin {msUnloaded, msError} or x.attempt != nil or x.teardown != 0 or
       x.realization != nil or x.intent != inRequested:
     pe.answerExec(ecNotReady, "the module instance can no longer start")
@@ -4925,6 +5228,11 @@ proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
     waiters: waiters,
     selected: selected,
   )
+  if useGroup:
+    at.hostGroup = Opt.some(pe.hostGroup)
+    at.groupDefRev = pe.groupDefRev
+    at.groupDefSnapshot = pe.groupDefSnapshot
+    at.groupControls = pe.groupDefSnapshot.controls
   x.current = at.token
   x.state = msLoaded
   x.failure = Opt.none(Failure)
@@ -4935,14 +5243,26 @@ proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
     for w in waiters:
       w.reply.answerError(refused.get.code, refused.get.message)
     return
+  if useGroup:
+    x.activeHostGroup = Opt.some(pe.hostGroup)
+    x.activeGroupDefRev = pe.groupDefRev
+  else:
+    x.activeHostGroup = Opt.none(string)
+    x.activeGroupDefRev = 0
   # [SPEC CA §8 l.854-892; plan §2.9] The authorization the attempt runs
   # under, with its validity end and renewal time.
-  x.exec = Opt.some(authorization(a, st.gen, st.wallNow, st.monoNow))
+  x.exec = Opt.some(authorization(effectiveAnswer, st.gen, st.wallNow, st.monoNow))
   inc x.execSerial
-  # [IMPL-DECISION G282] What this realization's admission installed.
+  # [IMPL-DECISION G282; AMEND RUNTIME §9.3.10] What this realization's
+  # admission installed: for a host-group member under a profile, the group's
+  # fixed creation-time controls; for a solo or direct realization, the
+  # admission's installed scopes.
   x.installed =
     if st.profiled:
-      Opt.some(a.installedOf)
+      if useGroup:
+        Opt.some(at.groupControls)
+      else:
+        Opt.some(effectiveAnswer.installedOf)
     else:
       Opt.none(seq[PermissionSetting])
   st.beginAttempt(at)
@@ -5192,11 +5512,11 @@ proc execute(st: State, x: Inst, reply: ReplyChannel, origin: string) {.gcsafe.}
     st.decideExec(x, pe)
 
 proc decideExec(st: State, x: Inst, pe: PendingExec) =
-  ## [SPEC RUNTIME §3.6 step 3] Execution authorization, for the retained
-  ## origin, before any artifact code runs. [IMPL-DECISION G284] Under a
-  ## selected profile the saved settings are checked first; [TF-32 interim;
-  ## G217 amended] the request then carries one permission scope per saved
-  ## setting.
+  ## [SPEC RUNTIME §3.6 step 3; AMEND RUNTIME §5.3] Execution authorization, for
+  ## the retained origin, before any artifact code runs. [IMPL-DECISION G284]
+  ## Under a selected profile the saved settings are checked first; [TF-32
+  ## interim; G217 amended] the request then carries one permission scope per
+  ## saved setting.
   let refused = st.settingsRefusal(x)
   if refused.isSome:
     if x.pendingExec == pe:
@@ -5204,6 +5524,53 @@ proc decideExec(st: State, x: Inst, pe: PendingExec) =
     pe.answerExec(refused.get.code, refused.get.message)
     return
   pe.settingsRevision = x.settings.revision
+  pe.hostGroup = ""
+  pe.groupDefRev = 0
+  pe.allowSoloFallback = false
+  pe.reqBytes.setLen(0)
+  if not pe.soloFallbackTried:
+    let grpOpt = st.resolveTargetGroup(x)
+    if grpOpt.isSome:
+      let gdef = grpOpt.get
+      # [AMEND RUNTIME §5.3; Rule 6] An instance added by a definition change
+      # MUST NOT join a Module Host created before the change.
+      let liveG = st.liveGroupFor(gdef.name)
+      if not st.groupCreationAllows(liveG, gdef, x):
+        if x.pendingExec == pe:
+          x.pendingExec = nil
+        st.blockedBy(
+          x,
+          fkOther,
+          "running Module Host for host group " & gdef.name &
+            " predates the group's current definition",
+        )
+        pe.answerExec(
+          ecNotReady,
+          "running Module Host for host group " & gdef.name &
+            " predates the group's current definition",
+        )
+        return
+      if st.profiled and
+          not controlsCovered(st.profile, x.settings.permissions, gdef.controls):
+        if x.pendingExec == pe:
+          x.pendingExec = nil
+        x.failure = Opt.some(
+          Failure(
+            kind: fkPermissionEnforcementFailed,
+            reason:
+              "permission settings do not cover host group " & gdef.name & " controls",
+          )
+        )
+        st.commit(x)
+        pe.answerExec(
+          ecNotAuthorised,
+          "permission settings do not cover host group " & gdef.name & " controls",
+        )
+        return
+      pe.hostGroup = gdef.name
+      pe.groupDefRev = gdef.revision
+      pe.groupDefSnapshot = gdef
+      pe.allowSoloFallback = gdef.allowSoloFallback
   x.pendingExec = pe
   var q = AuthzRequest(
     action: aaExecute,
@@ -5214,6 +5581,8 @@ proc decideExec(st: State, x: Inst, pe: PendingExec) =
     module: x.record.module,
     hosted: x.hosted, # [plan §2.11; Track B] `local-transport` with exact placement
     placement: x.record.placement,
+    hostGroup: pe.hostGroup,
+    groupDefRev: pe.groupDefRev,
     permissions:
       if st.profiled:
         x.settings.permissions
@@ -5227,6 +5596,10 @@ proc decideExec(st: State, x: Inst, pe: PendingExec) =
     q.package = sel.package
     q.version = sel.version
     q.artifact = x.record.artifact.id
+  if pe.hostGroup.len > 0 and st.authorityMode and q.consumer.len > 0:
+    let enc = encodeRequest(q, st.runtimeId)
+    if enc.isOk:
+      pe.reqBytes = enc.get
   st.decideDetached(
     @[q],
     proc(got: seq[AuthzAnswer]) =
@@ -5290,6 +5663,7 @@ proc lookup(st: State, q: Request, operation: string): Result[Inst, EngineError]
         module: x.record.module,
         hosted: x.hosted,
         placement: x.record.placement,
+        hostGroup: x.activeHostGroup.get(""),
       )
       if x.packageSelection.isSome:
         let sel = x.packageSelection.get
@@ -5547,8 +5921,16 @@ proc realizeThroughLoader(st: State, a: Attempt) =
   var host: pointer = nil
   var sandboxDigest: array[64, char]
   var sandboxDigestLen = 0
+  var groupProgramIdx = -1
+  var groupLockBuf: array[128, char]
+  var groupLockLen = 0
   if x.record.strategy == stHostedDynamic and st.shared.hosts != nil:
-    let program = st.hostProgramOf(x)
+    let inGroup = a.hostGroup.isSome
+    let program =
+      if inGroup:
+        a.groupDefSnapshot.program
+      else:
+        st.hostProgramOf(x)
     if program.isNone and st.cfg.requireHostAssignment and x.packagePin.isSome and
         x.record.placement == "process":
       # [IMPL-DECISION G1127] A package-backed instance in a process of its own
@@ -5573,20 +5955,58 @@ proc realizeThroughLoader(st: State, a: Attempt) =
       let why = "host program " & program.get & " is not one host_programs defines"
       st.diagnose("the start of " & x.id & " is refused: " & why)
       fail(why)
-    # [plan §2.6 step 3; G265] The carrier of the attempt's Module Host, whose
-    # every lane-1 request is the attempt's own binding's. The attempt's
-    # services hold the reference and outlive the host's last request.
-    # [G275] The instance's restart lock goes to the host.
-    let (taken, lock) = takeHostLock(st.cfg.workDir, x.id)
-    case taken
-    of loTaken:
-      discard
-    of loHeld:
-      st.diagnose("the restart lock of " & x.id & " is held: " & PrevHost)
-      fail("a Module Host of an earlier realization may still be running")
-    of loFailed:
-      st.diagnose("the restart lock of " & x.id & " cannot be taken")
-      fail("the Module Host restart lock cannot be taken")
+    groupProgramIdx = programIndex
+    var lock = InvalidHostLock
+    if inGroup:
+      # [AMEND RUNTIME §9.3; C3-C7] Group members share `grp-<uuid>.lock` on fd 5;
+      # persist the lock filename BEFORE spawning/joining the GroupHost.
+      let gName = a.hostGroup.get
+      let existing = activeGroupLockName(cast[HostSupervisor](st.shared.hosts), gName)
+      let lockName =
+        if existing.isSome:
+          existing.get
+        else:
+          newGroupLockName()
+      a.groupLockName = lockName
+      let hadLock = lockName in x.groupLocks
+      let hadHosted = x.groupHosted
+      if not hadLock:
+        x.groupLocks.add(lockName)
+      x.groupHosted = true
+      let w = st.persist()
+      if w.isErr:
+        if not hadLock:
+          x.groupLocks.setLen(x.groupLocks.len - 1)
+        x.groupHosted = hadHosted
+        st.storeFailure(w.error)
+        fail(NotPersisted)
+      st.written(nil)
+      groupLockLen = min(lockName.len, groupLockBuf.len)
+      for i in 0 ..< groupLockLen:
+        groupLockBuf[i] = lockName[i]
+    else:
+      if not x.soloHosted:
+        x.soloHosted = true
+        let w = st.persist()
+        if w.isErr:
+          x.soloHosted = false
+          st.storeFailure(w.error)
+          fail(NotPersisted)
+        st.written(nil)
+      # [plan §2.6 step 3; G265] The carrier of the attempt's Module Host, whose
+      # every lane-1 request is the attempt's own binding's. The attempt's
+      # services hold the reference and outlive the host's last request.
+      # [G275] The instance's restart lock goes to the host.
+      let (taken, gotLock) = takeHostLock(st.cfg.workDir, x.id)
+      case taken
+      of loTaken:
+        lock = gotLock
+      of loHeld:
+        st.diagnose("the restart lock of " & x.id & " is held: " & PrevHost)
+        fail("a Module Host of an earlier realization may still be running")
+      of loFailed:
+        st.diagnose("the restart lock of " & x.id & " cannot be taken")
+        fail("the Module Host restart lock cannot be taken")
     let h = newHost(
       cast[HostSupervisor](st.shared.hosts),
       s.runtimeControl,
@@ -5595,13 +6015,14 @@ proc realizeThroughLoader(st: State, a: Attempt) =
       st.shared.payloadDepth,
       lock,
     ).valueOr:
-      closeLock(lock)
+      if isValid(lock):
+        closeLock(lock)
       st.diagnose("the Module Host carrier of " & x.id & " cannot be made: " & error)
       fail("the Module Host carrier cannot be made")
     a.services.adoptHost(h)
     h.forwardSubscriptionEnds()
     host = h
-    if programIndex >= 0:
+    if not inGroup and programIndex >= 0:
       h.setProgram(programIndex) # [G1121]
     if x.record.placement == "sandbox" and sandboxSupported() and
         not sandboxPolicyDroppedForTests():
@@ -5706,6 +6127,10 @@ proc realizeThroughLoader(st: State, a: Attempt) =
       protectedInputLen: protectedLen,
       sandboxDigest: sandboxDigest,
       sandboxDigestLen: sandboxDigestLen,
+      groupDefRev: a.groupDefRev,
+      groupProgramIdx: groupProgramIdx,
+      groupLockName: groupLockBuf,
+      groupLockNameLen: groupLockLen,
     ),
   ).isOkOr:
     st.diagnose("the private handoff of " & x.id & " cannot be placed: " & error)
@@ -5742,6 +6167,8 @@ proc beginAttempt(st: State, a: Attempt) {.gcsafe.} =
     descriptor: x.record.descriptor,
     state: x.record.stateAssignment,
     services: services,
+    hostGroup: a.hostGroup,
+    groupDefRev: a.groupDefRev,
   )
   if a.selected.isSome:
     # [SPEC CONFIG §6 l.223-227 (CFG-0063, CFG-0064); LOADER l.300-302] The
@@ -5775,6 +6202,7 @@ proc beginAttempt(st: State, a: Attempt) {.gcsafe.} =
       side: st.side,
       hosted: st.shared.hosts != nil,
       maxPayloadDepth: st.shared.payloadDepth,
+      groupRegistry: st.groupRegistry,
     ),
   ).isOkOr:
     st.failAttempt(
@@ -8630,14 +9058,17 @@ proc summary(st: State, q: Request, x: Inst) =
           of "sandbox": P.Sandbox
           of "container": P.Container
           else: P.Process
-        C(
-          kind: K.Hosted_dynamic,
-          arm_Hosted_dynamic: LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicMap(
-            placement: LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoice(
-              kind: placement
-            )
-          ),
+        let isSharedHost =
+          (y.realization != nil and y.realization.hostGroup.isSome) or
+          (y.attempt != nil and y.attempt.hostGroup.isSome)
+        var hd = LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicMap(
+          placement: LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoice(
+            kind: placement
+          )
         )
+        if isSharedHost:
+          hd.shared_host = Opt.some(true)
+        C(kind: K.Hosted_dynamic, arm_Hosted_dynamic: hd)
   var sel = LogosNSRuntimeControlExecutionSelection(implementation: implementation)
   if y.packageSelection.isSome:
     # [SPEC RUNTIME l.3384-3388; RUN-0637, RUN-0994, RUN-0995; 5-8 D2]
@@ -9351,7 +9782,16 @@ proc profiledSettings(st: State, q: Request, x: Inst) =
   if y.settings.repeats(xs):
     st.settingsAnswer(q, y, update)
     return
-  let next = y.settings.replaced(xs, st.remainsOf(y), st.profile, y.record.placement)
+  var next = y.settings.replaced(xs, st.remainsOf(y), st.profile, y.record.placement)
+  if y.activeHostGroup.isSome and y.installed.isSome and next.application == saPending:
+    # [AMEND RUNTIME §9.3.10; HG-13] For a running group member: widening (or
+    # keeping coverage of) the group's fixed creation-time controls does not
+    # widen the host and does not require stopping the member; narrowing below
+    # the group's controls reconciles by stopping only this member.
+    if controlsCovered(st.profile, xs, y.installed.get) and
+        not st.profile.inactive(xs, y.record.placement) and
+        st.profile.missingFor(xs, y.record.placement).len == 0:
+      next.application = saApplied
   let failed = st.persistSettings(y, next)
   if failed.isSome:
     q.reply.answerError(failed.get.code, failed.get.message)
@@ -10538,12 +10978,23 @@ proc checkTransfers(
         )
       )
     if y != nil:
+      discard st.pruneGroupHosts(y)
+      if y.hasUnconfirmedGroupHost:
+        # [AMEND RUNTIME §9.3; Rule 11; C3-C7] State transfer MUST NOT occur
+        # while the source's shared Module Host is still running.
+        return err(
+          transferError(
+            ecNotReady, t, "the transfer source's shared Module Host has not yet ended"
+          )
+        )
       when defined(posix) or defined(windows):
-        if y.record.strategy == stHostedDynamic and
+        let needsSoloLock = not y.groupHosted or y.soloHosted
+        if y.record.strategy == stHostedDynamic and needsSoloLock and
             not fileExists(lockPath(st.cfg.workDir, y.id)):
-          # 8a [owner's condition 1; G275] An absent restart lock is no
-          # evidence that no host of an earlier run holds the state (an
-          # edited work_dir, a cleaned hosts/).
+          # 8a [owner's condition 1; G275; C3-C7] An absent restart lock is no
+          # evidence that no solo host of an earlier run holds the state (an
+          # edited work_dir, a cleaned hosts/). Group-only instances use
+          # `y.groupLocks` below instead.
           return err(
             transferError(
               ecNotReady,
@@ -10552,6 +11003,25 @@ proc checkTransfers(
                 lockPath(st.cfg.workDir, y.id),
             )
           )
+        if y.groupLocks.len > 0:
+          # [AMEND RUNTIME §9.3; C3-C7] Unconfirmed `grp-<uuid>.lock` entries
+          # (e.g., across an unclean restart): prune ONLY when the file exists
+          # AND exclusive non-blocking flock succeeds (`lockExistsAndFree`).
+          var stillLocked: seq[string]
+          for lk in y.groupLocks:
+            let p = groupLockPath(st.cfg.workDir, lk)
+            if not lockExistsAndFree(p):
+              stillLocked.add(p)
+          if stillLocked.len > 0:
+            return err(
+              transferError(
+                ecNotReady,
+                t,
+                "a shared Module Host of an earlier run may still hold the transfer source's state (or its lock file is missing): " &
+                  stillLocked[0],
+              )
+            )
+          y.groupLocks.setLen(0)
       if y.prevHost:
         # 8 [G275; SPEC RUNTIME l.2568, l.912] The source's Module Host of an
         # earlier run may still run: its holder is found by the lock file.
@@ -13589,6 +14059,28 @@ proc handle(st: State, q: Request) {.gcsafe.} =
         # client can ask any more (its Loader is lost).
         let x = st.instances.getOrDefault(q.instance)
         q.reply.answer(Reply(id: (if x.isNil: "" else: $x.realizationStatus)))
+      elif q.reason == "force-release":
+        let x = st.instances.getOrDefault(q.instance)
+        if x.isNil or x.realization.isNil:
+          q.reply.answerError(ecNotReady, "no active realization to force release")
+        else:
+          st.releaseRealization(x, force = true)
+          q.reply.answer(Reply())
+      elif q.reason == "break-member-carrier":
+        let x = st.instances.getOrDefault(q.instance)
+        if x.isNil or x.hostOf.isNil:
+          q.reply.answerError(ecNotReady, "no active Module Host")
+        else:
+          breakMemberCarrierForTests(x.hostOf)
+          q.reply.answer(Reply())
+      elif q.reason == "group-pid":
+        let x = st.instances.getOrDefault(q.instance)
+        let g = (if x != nil and x.hostOf != nil: x.hostOf.hostGroup else: nil)
+        q.reply.answer(Reply(id: (if g != nil: $groupPid(g) else: "")))
+      elif q.reason == "group-lock":
+        let x = st.instances.getOrDefault(q.instance)
+        let g = (if x != nil and x.hostOf != nil: x.hostOf.hostGroup else: nil)
+        q.reply.answer(Reply(id: (if g != nil: groupLockName(g) else: "")))
       elif q.reason.startsWith("sys-"):
         st.sysTestHook(q)
       else:
@@ -13762,6 +14254,84 @@ proc handle(st: State, q: Request) {.gcsafe.} =
       else:
         st.cfg.resourceFolders.byModule[q.module] = vr.get
         q.reply.answer(Reply())
+  of rqUpdateHostGroup:
+    # [AMEND RUNTIME §5.3, §10.2; D32; Rules 6, 8, 9, 10] Validates and upserts
+    # a host-group definition, invalidates cached execution decisions for the
+    # group, and triggers an enforcement stop (`authority-revoked`, intent kept)
+    # on any live/starting member no longer admitted by the updated definition.
+    when not defined(posix):
+      q.reply.answerError(
+        ecInvalidParams, "host_groups is only supported on POSIX hosts"
+      )
+    else:
+      if st.shuttingDown:
+        q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+      elif st.shared.hosts == nil:
+        q.reply.answerError(ecInvalidParams, "host_groups requires module_host")
+      else:
+        var progNames = initHashSet[string]()
+        for p in st.cfg.hostPrograms:
+          progNames.incl(p.name)
+        let forbidden = st.forbiddenGroupModules()
+        var def = q.hostGroupDef
+        let vr = validateHostGroupDef(def, st.profile, true, progNames, forbidden)
+        if vr.isErr:
+          q.reply.answerError(ecInvalidParams, vr.error)
+        else:
+          def = vr.get
+          let snap = st.groupRegistry.snapshot()
+          var allDefs: seq[HostGroupDef]
+          for g in snap.groups:
+            if g.name != def.name:
+              allDefs.add(g)
+          allDefs.add(def)
+          let ur = checkCrossGroupUniqueness(allDefs)
+          if ur.isErr:
+            q.reply.answerError(ecInvalidParams, ur.error)
+          else:
+            let revRes = st.groupRegistry.upsertGroup(def)
+            if revRes.isErr:
+              q.reply.answerError(ecInvalidParams, revRes.error)
+            else:
+              st.cache.dropHostGroup(def.name)
+              inc st.invalidations
+              var toStop: seq[Inst]
+              for x in st.instances.values:
+                if x.activeHostGroup == Opt.some(def.name) and
+                    x.state in {msLoaded, msReady}:
+                  if not def.admitsMember(
+                    x.record.module,
+                    x.packagePin.isSome,
+                    signerKeyOf(x),
+                    @(x.record.artifact.hash),
+                  ):
+                    toStop.add(x)
+              for x in toStop:
+                st.stopForAuthority(x, fkAuthorityRevoked)
+              q.reply.answer(Reply(groupRev: revRes.get))
+  of rqRemoveHostGroup:
+    # [AMEND RUNTIME §5.3, §10.2; D32; Rule 8] Removes a host-group definition,
+    # invalidates cached decisions, and stops every live/starting member with
+    # `authority-revoked` (intent and origin kept).
+    if st.shuttingDown:
+      q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    elif q.hostGroupName.len == 0 or q.hostGroupName.len > MaxHostGroupNameBytes:
+      q.reply.answerError(ecInvalidParams, "invalid host group name")
+    else:
+      let revRes = st.groupRegistry.removeGroup(q.hostGroupName)
+      if revRes.isErr:
+        q.reply.answerError(ecInvalidParams, revRes.error)
+      else:
+        st.cache.dropHostGroup(q.hostGroupName)
+        inc st.invalidations
+        var toStop: seq[Inst]
+        for x in st.instances.values:
+          if x.activeHostGroup == Opt.some(q.hostGroupName) and
+              x.state in {msLoaded, msReady}:
+            toStop.add(x)
+        for x in toStop:
+          st.stopForAuthority(x, fkAuthorityRevoked)
+        q.reply.answer(Reply(groupRev: revRes.get))
   of rqInstanceHandoff:
     let x = st.instances.getOrDefault(q.instance)
     if x.isNil:
@@ -14013,9 +14583,20 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     q.reply.answer(r)
 
 proc teardownDone(st: State, x: Inst) =
-  ## [SPEC RUNTIME §10.2 step 4] The realization is gone, absence established.
+  ## [SPEC RUNTIME §10.2 step 4; AMEND RUNTIME §10.2; C3-C5] The realization is
+  ## gone, absence established.
+  let hg =
+    if x.realization != nil:
+      x.realization.hostGroup
+    else:
+      Opt.none(string)
   x.teardown = 0
   x.realization = nil
+  x.activeHostGroup = Opt.none(string)
+  x.activeGroupDefRev = 0
+  x.forcedForPeer = false
+  if st.pruneGroupHosts(x):
+    discard st.persist()
   if st.isLoader(x):
     st.unwire() # after the Loader's `_MODULE_destroy` returned
   st.endServices(x.services, x.id, reportLeaked = true)
@@ -14032,12 +14613,14 @@ proc teardownDone(st: State, x: Inst) =
     # [I93; R11] An `error` realization's release completed: its pending
     # settings may settle.
     st.releaseWaiters(x)
+  if hg.isSome:
+    st.retryPendingForceReleases(hg.get)
 
 proc destroyed(st: State, job: int) =
   if job in st.teardowns:
     var x: Inst
     discard st.teardowns.pop(job, x)
-    st.realizer.finishRelease(x.id)
+    discard st.realizer.finishRelease(x.id)
     st.teardownDone(x)
   elif job in st.attempts:
     var a: Attempt
@@ -14060,18 +14643,25 @@ proc cleanupFailed(st: State, x: Inst, reason: string) =
   if a != nil and a.phase == apCleanup:
     st.finishAttempt(a)
 
-proc releasedThroughLoader(st: State, x: Inst, reply: LoaderReply) =
-  ## [SPEC LOADER §9; plan §2.6] `release` returned. `succeeded` is absence;
-  ## a failed record is a cleanup failure; an invocation failure is resolved
-  ## by `get_status` (§2.9). A typed error or any other answer breaks the
-  ## contract for a pair the engine holds (idempotent success is `succeeded`,
-  ## LOADER l.588): [SPEC RUNTIME l.3687; G360] a failed operation of a
-  ## `ready` Loader, resolved by `get_status` like a failed invocation, whose
-  ## "not found" then ends the teardown.
+proc releasedThroughLoader(st: State, x: Inst, reply: LoaderReply, force = false) =
+  ## [SPEC LOADER §9; AMEND RUNTIME §10.2; C3-C5; plan §2.6] `release` returned.
+  ## `succeeded` is absence; for a forced host-group release (`force = true`),
+  ## `lrFailedRecord` means the Loader recorded the member as pending force
+  ## release until peers release (retain realization and retry when a peer
+  ## finishes); any other failed record is a cleanup failure.
   case reply.kind
   of lrSucceeded:
     st.teardownDone(x)
   of lrFailedRecord:
+    if force and x.realization != nil and x.realization.hostGroup.isSome:
+      x.teardown = 0
+      x.realization.failed = true
+      x.realization.pendingForceRelease = true
+      st.diagnose(
+        "forced release of " & x.id & " in host group " & x.realization.hostGroup.get &
+          " is pending peer releases"
+      )
+      return
     st.cleanupFailed(x, "the Module Loader could not establish absence")
   of lrFailed, lrError, lrInvalid, lrActive, lrCapabilities, lrNone:
     if reply.kind == lrFailed:
@@ -14130,8 +14720,18 @@ proc hostGone(st: State, x: Inst) =
   ## its cleanup failed or went unanswered): absent now. An `error` instance
   ## stays `error` (l.573); a `stopping` one completes its stop (l.576).
   ## P5c's `loaderLost` calls it for a host already gone.
+  let hg =
+    if x.realization != nil:
+      x.realization.hostGroup
+    else:
+      Opt.none(string)
   x.realization = nil
   x.teardown = 0
+  x.activeHostGroup = Opt.none(string)
+  x.activeGroupDefRev = 0
+  x.forcedForPeer = false
+  if st.pruneGroupHosts(x):
+    discard st.persist()
   st.endServices(x.services, x.id)
   freeAttemptServices(x.services)
   x.services = nil
@@ -14141,6 +14741,8 @@ proc hostGone(st: State, x: Inst) =
   let l = st.ldr.inst
   if st.ldr.lost and l != nil and not st.loaderOwns():
     st.releaseRealization(l)
+  if hg.isSome:
+    st.retryPendingForceReleases(hg.get)
 
 proc hostEnded(st: State, h: Host, e: HostEndNote) =
   ## [R27; plan §2.9; G268] Every end of a Module Host reaches the Runtime
@@ -14189,17 +14791,58 @@ proc hostEnded(st: State, h: Host, e: HostEndNote) =
         " ended after its last message with " & e.how
     )
   if x.isNil:
+    var prunedAny = false
+    for y in st.instances.values:
+      if st.pruneGroupHosts(y):
+        prunedAny = true
+    if prunedAny:
+      discard st.persist()
     return # nothing uses the host any more
-  let unexpected = not e.orderly and not e.byRuntime
+  block:
+    var prunedAny = false
+    for y in st.instances.values:
+      if st.pruneGroupHosts(y):
+        prunedAny = true
+    if prunedAny:
+      discard st.persist()
+  let a = x.attempt
+  if e.memberAlone:
+    # [AMEND RUNTIME §9.3.19, §10.2; Rule 5] This member's carrier ended while
+    # its shared Module Host continued running: classify as `other` (NOT
+    # `host-terminated`) and stop only this member; peers continue running.
+    let fAlone = Failure(
+      kind: fkOther,
+      reason: (
+        if e.lost.len > 0: e.lost
+        else: "member carrier lost while shared Module Host continued"
+      ),
+    )
+    st.diagnose("the member carrier of " & x.id & " ended alone: " & fAlone.reason)
+    if a != nil and a.phase == apRealize:
+      st.failAttempt(a, fAlone)
+      return
+    if a != nil and a.phase == apReadyPending:
+      st.failAttempt(a, fAlone)
+      st.abandon(a)
+      return
+    if x.state in {msLoaded, msReady}:
+      x.enforced = Opt.some(fAlone)
+      st.stopInstance(x, nil, keepIntent = true, enforcement = true)
+    return
+  let peerEnded = e.endedBecauseOfPeer or x.forcedForPeer
+  let unexpected = peerEnded or (not e.orderly and not e.byRuntime)
   let f = Failure(
     kind: fkHostTerminated,
-    reason: (if e.lost.len > 0: e.lost else: "the Module Host ended unexpectedly"),
+    reason: (
+      if e.lost.len > 0: e.lost
+      elif peerEnded: "the shared Module Host ended because of another member"
+      else: "the Module Host ended unexpectedly"
+    ),
   )
   if e.lost.len > 0:
     st.diagnose("the Module Host of " & x.id & " ended: " & e.lost & " (" & e.how & ")")
   elif unexpected:
     st.diagnose("the Module Host of " & x.id & " ended unexpectedly (" & e.how & ")")
-  let a = x.attempt
   if x.realization != nil and (x.realization.lost or x.realization.unresolved):
     st.hostGone(x)
     return
@@ -14208,6 +14851,12 @@ proc hostEnded(st: State, h: Host, e: HostEndNote) =
     # already failed, expired or stopped keeps its outcome.
     if unexpected:
       st.failAttempt(a, f)
+    return
+  if peerEnded and x.realization != nil:
+    # [AMEND RUNTIME §9.3.19; C3-C4] Bystander whose shared Module Host Runtime
+    # ended because of another member classifies as `host-terminated` and keeps
+    # its execution intent and origin even if release was already in flight.
+    st.hostFailed(x, f)
     return
   if not unexpected or x.teardown != 0:
     return
@@ -14281,7 +14930,26 @@ proc realized(st: State, a: Attempt, reply: LoaderReply) =
       free: h.free,
       asyncApi: h.asyncApi,
       context: h.context,
+      hostGroup: a.hostGroup,
+      groupHost: h.groupHost,
     )
+    if h.groupHost != nil:
+      let g = cast[GroupHost](h.groupHost)
+      var alreadyTracked = false
+      for fg in x.formerGroupHosts:
+        if fg == g:
+          alreadyTracked = true
+          break
+      if not alreadyTracked:
+        retainGroup(g)
+        x.formerGroupHosts.add(g)
+      let gKey = cast[uint](g)
+      if gKey notin st.liveGroupCreationDefs:
+        st.liveGroupCreationDefs[gKey] = a.groupDefSnapshot
+      let actualLock = groupLockName(g)
+      if actualLock.len > 0 and actualLock notin x.groupLocks:
+        x.groupLocks.add(actualLock)
+        discard st.persist()
     if a.request.configuration.isSome:
       let c = a.request.configuration.get
       v.live = c.live
@@ -14556,7 +15224,7 @@ proc loaderReplied(st: State, job: int, reply: sink LoaderReply) =
     of lcRealize:
       st.realized(call.attempt, reply)
     of lcRelease:
-      st.releasedThroughLoader(call.inst, reply)
+      st.releasedThroughLoader(call.inst, reply, call.force)
     of lcApply:
       st.appliedThroughLoader(job, reply)
     of lcStatus:
@@ -15834,13 +16502,32 @@ proc retryLocks(st: State, now: MonoTime) =
   st.nextLockTry = now + initDuration(seconds = 1)
   var freed: seq[Inst]
   for x in st.instances.values:
-    if x.prevHost and lockFree(st.cfg.workDir, x.id):
-      x.prevHost = false
-      if x.state == msStopping:
-        st.completeStop(x)
-      else:
-        st.commit(x)
-      freed.add(x)
+    var pruned = st.pruneGroupHosts(x)
+    if x.prevHost:
+      let soloFree =
+        (not x.groupHosted or x.soloHosted) and lockFree(st.cfg.workDir, x.id)
+      let soloOk = (not x.soloHosted and x.groupHosted) or soloFree
+      var allGroupLocksFree = true
+      var keptGroupLocks: seq[string]
+      for lk in x.groupLocks:
+        if lockExistsAndFree(groupLockPath(st.cfg.workDir, lk)):
+          pruned = true
+        else:
+          allGroupLocksFree = false
+          keptGroupLocks.add(lk)
+      if pruned:
+        x.groupLocks = keptGroupLocks
+      if soloOk and allGroupLocksFree and not x.hasUnconfirmedGroupHost:
+        x.prevHost = false
+        if x.state == msStopping:
+          st.completeStop(x)
+        else:
+          st.commit(x)
+        freed.add(x)
+      elif pruned:
+        discard st.persist()
+    elif pruned:
+      discard st.persist()
   for x in freed:
     st.settleSettings(x)
 
@@ -16021,13 +16708,34 @@ proc restore(st: State, snap: Snapshot) =
       intent: s.intent,
       packagePin: s.packagePin,
       packageSelection: s.packageSelection,
+      groupLocks: s.groupLocks,
+      groupHosted: s.groupHosted,
+      soloHosted: s.soloHosted,
         # [G726] `activeSigner` stays none until this run's first handoff
     )
     if s.intent == inRequested:
       x.intentRevision = s.intentRevision
       x.intentOrigin = s.origin
-    let held =
-      s.record.strategy == stHostedDynamic and not lockFree(st.cfg.workDir, x.id)
+    let soloHeld =
+      s.record.strategy == stHostedDynamic and (not s.groupHosted or s.soloHosted) and
+      not lockFree(st.cfg.workDir, x.id)
+    var keptGroupLocks: seq[string]
+    var groupHeld = false
+    for lk in s.groupLocks:
+      # [AMEND RUNTIME §9.3; C3-C7] Across an unclean restart, prune a group
+      # lock ONLY when the lock file exists AND flock succeeds. A missing or
+      # still-held `grp-<uuid>.lock` stays unpruned (fail closed).
+      if lockExistsAndFree(groupLockPath(st.cfg.workDir, lk)):
+        continue
+      keptGroupLocks.add(lk)
+      if not fileExists(groupLockPath(st.cfg.workDir, lk)):
+        # Missing file keeps `groupLocks` non-empty (blocking state transfers),
+        # without marking `prevHost` forever if the user merely starts fresh.
+        discard
+      else:
+        groupHeld = true
+    x.groupLocks = keptGroupLocks
+    let held = soloHeld or groupHeld
     if s.state in {msLoaded, msReady} or
         (s.state == msStopping and not snap.completedShutdown):
       # [SPEC RUNTIME l.3634 (RUN-1194, RUN-1195)] An unclean end: `error`
@@ -16264,6 +16972,8 @@ proc hostEndSink(ctx: pointer, h: Host, e: HostEnd) {.nimcall, gcsafe, raises: [
       hostEnd: HostEndNote(
         orderly: e.orderly,
         byRuntime: e.byRuntime,
+        endedBecauseOfPeer: e.endedBecauseOfPeer,
+        memberAlone: e.memberAlone,
         lost: e.carrierLost,
         how: (if e.exited: "exit status " else: "signal ") & $e.status,
         clean: e.exited and e.status == 0,
@@ -16341,7 +17051,12 @@ proc runtimeLoop(s: ptr Shared) =
     limits: cfg.limits.effective,
     snapshots: initSnapshots(cfg.limits.effective),
     sv: newServed(s.tport, endpointBase(cfg)),
+    groupRegistry: newSharedGroupRegistry(cfg.hostGroups),
   )
+  defer:
+    if not st.groupRegistry.isNil:
+      st.groupRegistry.destroy()
+      st.groupRegistry = nil
   for reg in cfg.statics:
     if reg.binding == LoaderBindingId or reg.module == LoaderModuleName:
       # [IMPL-DECISION G246] Only the bootstrap mechanism holds the Loader's
@@ -16486,7 +17201,15 @@ proc runtimeLoop(s: ptr Shared) =
     except Exception:
       discard
   st.releaseConfigs()
+  for x in st.instances.values:
+    for g in x.formerGroupHosts:
+      dropGroup(g)
+    x.formerGroupHosts.setLen(0)
+  st.liveGroupCreationDefs.clear()
   st.unwire()
+  if not st.groupRegistry.isNil:
+    st.groupRegistry.destroy()
+    st.groupRegistry = nil
   st.store.close()
   if st.bootOpen:
     while st.bootChan.tryRecv()[0]:
@@ -16598,6 +17321,32 @@ proc openEngine*(cfg: EngineConfig): Result[Engine, EngineError] =
   # [IMPL-DECISION G254; I90] Rules built in code get the decode checks.
   checkRules(cfg.routing, unixStreamSupported()).isOkOr:
     return err(engineError(ecInvalidParams, "routing: " & error))
+  if cfg.hostGroups.len > 0:
+    when not defined(posix):
+      return err(
+        engineError(ecInvalidParams, "host_groups is only supported on POSIX hosts")
+      )
+    else:
+      if cfg.moduleHost.isNone:
+        return err(engineError(ecInvalidParams, "host_groups requires module_host"))
+      var progNames = initHashSet[string]()
+      for p in cfg.hostPrograms:
+        progNames.incl(p.name)
+      var forbidden = initHashSet[string]()
+      forbidden.incl(LoaderModuleName)
+      forbidden.incl(AuthorityModule)
+      let prof =
+        if cfg.permissions != nil:
+          cfg.permissions()
+        else:
+          NoProfile
+      var validatedGroups: seq[HostGroupDef]
+      for g in cfg.hostGroups:
+        let vg = validateHostGroupDef(g, prof, true, progNames, forbidden).valueOr:
+          return err(engineError(ecInvalidParams, "host_groups: " & error))
+        validatedGroups.add(vg)
+      checkCrossGroupUniqueness(validatedGroups).isOkOr:
+        return err(engineError(ecInvalidParams, "host_groups: " & error))
   var tcfg = cfg.transport.get(defaultTransportConfig())
   tcfg.maxPayloadDepth = depth # [G241] one payload depth for every decoder
   tcfg.terminationDrain = 0
@@ -16665,6 +17414,37 @@ proc openEngine*(cfg: EngineConfig): Result[Engine, EngineError] =
   ok(e)
 
 when defined(lcnTestHooks):
+  proc forceReleaseForTests*(e: Engine, instance: string): Result[void, EngineError] =
+    ## [AMEND RUNTIME §10.2; C3-C5] Test hook: issues `lmRelease(force = true)`
+    ## for `instance`'s live realization so tests can verify pending-force retry
+    ## behavior end-to-end through the Runtime.
+    let r = e.call(
+      Request(kind: rqTransportHook, reason: "force-release", instance: instance)
+    )
+    if r.error.isSome:
+      return err(r.error.get)
+    ok()
+
+  proc breakMemberCarrierForTests*(
+      e: Engine, instance: string
+  ): Result[void, EngineError] =
+    ## [AMEND RUNTIME §9.3.19; Rule 5] Test hook: closes one group member's
+    ## carrier without killing the shared Module Host.
+    let r = e.call(
+      Request(kind: rqTransportHook, reason: "break-member-carrier", instance: instance)
+    )
+    if r.error.isSome:
+      return err(r.error.get)
+    ok()
+
+  proc groupPidForTests*(e: Engine, instance: string): string =
+    ## Test hook: returns the OS PID of `instance`'s GroupHost (empty if solo).
+    e.call(Request(kind: rqTransportHook, reason: "group-pid", instance: instance)).id
+
+  proc groupLockForTests*(e: Engine, instance: string): string =
+    ## Test hook: returns the `grp-<uuid>.lock` filename of `instance`'s GroupHost.
+    e.call(Request(kind: rqTransportHook, reason: "group-lock", instance: instance)).id
+
   proc closeSessionsForTests*(e: Engine, route: string): Result[void, EngineError] =
     ## A test hook (4b-2 plan §4.1): the provider side closes every session of
     ## `route` at once; the caller sees a lost connection (TF-15).
@@ -17253,6 +18033,26 @@ proc setResourceFolder*(
     err(r.error.get)
   else:
     ok()
+
+proc updateHostGroup*(e: Engine, def: HostGroupDef): Result[uint64, EngineError] =
+  ## [AMEND RUNTIME §5.3, §10.2; D32] Actor-serialized in-process host call:
+  ## validates and upserts a host-group definition, returning the new registry
+  ## revision.
+  let r = e.call(Request(kind: rqUpdateHostGroup, hostGroupDef: def))
+  if r.error.isSome:
+    err(r.error.get)
+  else:
+    ok(r.groupRev)
+
+proc removeHostGroup*(e: Engine, name: string): Result[uint64, EngineError] =
+  ## [AMEND RUNTIME §5.3, §10.2; D32] Actor-serialized in-process host call:
+  ## removes host-group `name`, stopping any live/starting members with
+  ## `authority-revoked`.
+  let r = e.call(Request(kind: rqRemoveHostGroup, hostGroupName: name))
+  if r.error.isSome:
+    err(r.error.get)
+  else:
+    ok(r.groupRev)
 
 proc clearPackagePin*(e: Engine, module: string): Result[void, EngineError] =
   ## [5-8 D1(b); RUNTIME l.3490] Protected in-process host call: clears the

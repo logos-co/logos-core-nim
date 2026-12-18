@@ -1,5 +1,10 @@
 # logos-core-nim
 
+> [!WARNING]
+> **Provisional Spec Overlay (`D32` — `shared-module-host`):** `master` builds on published specs at `6cac8335` plus `logos-sdk-common`'s `spec/overlay/shared-module-host.patch` (proposed amendment `logos-lips` `98328ef0`, awaiting spec-owner acceptance). Because the overlay extends the Module Loader, Capability Authority, and Runtime Control schemas, builds from `master` (`v0.7.0-rc`) do **not** conform to the published `6cac8335` contracts until the amendment is accepted. Conformant `6cac8335` releases live on `release/v0.6.x`.
+>
+> **Clean start across the Capability Authority contract-root change (`Q-E` Option 1):** Pre-overlay Capability Authority state stores fail closed cleanly when opened against the overlaid contract root; there is no automatic store migration. Start with a fresh Capability Authority state directory when moving from `release/v0.6.x` to `v0.7.0-rc`.
+
 The Logos Core Runtime engine, Module Loader, Capability Authority, reference orchestrator, Module Host (`logos-module-host`), remote transport (`logos_remote`), Package Manager (`lcn-pkg`, `liblogos_package_manager`), and Host Embedding API (`liblogos_runtime`) in Nim.
 
 Companion repositories:

@@ -55,6 +55,28 @@ lcn.app_config = {
   ; [G1133; PM l.1181-1190] Protected read-only packaged resource folders for
   ; sandboxed modules (canonical absolute directories, no execute).
   ? resource_folders: [* lcn.app_resource_folder],
+  ; [AMEND LOADER §6.1, RUNTIME §5.3] Protected host-group definitions: one
+  ; Module Host in `process` placement shared by admitted members (POSIX only
+  ; in Phase 3; refused on Windows until Phase 6).
+  ? host_groups: [* lcn.app_host_group],
+}
+
+lcn.app_host_group = {
+  name: tstr .size (1..128),
+  placement: "process",
+  ? program: tstr .size (1..64),
+  ? controls: [* lcn.app_permission_setting],
+  members: [* lcn.app_host_group_member],
+  ? allow_solo_fallback: bool,
+}
+
+; Exactly one of `signer` (package-backed modules: SLH-DSA-SHA2-192s 48-byte
+; public key) and `bootstrap_digest` (configured non-package modules: 32-byte
+; BLAKE3-256 artifact hash) MUST be present.
+lcn.app_host_group_member = {
+  module: tstr .size (1..64),
+  ? signer: bstr .size 48,
+  ? bootstrap_digest: bstr .size 32,
 }
 
 lcn.app_host_program_assignment = {

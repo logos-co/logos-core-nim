@@ -15,8 +15,9 @@ import logos_sdk_common/testing/schemasuite
 
 const Rules = [
   "logos.module_loader.realization_descriptor", "logos.module_loader.hosted_placement",
-  "logos.module_loader.artifact", "logos.module_loader.static_binding",
-  "logos.module_loader.capabilities", "logos.module_loader.list_capabilities_request",
+  "logos.module_loader.host_group", "logos.module_loader.artifact",
+  "logos.module_loader.static_binding", "logos.module_loader.capabilities",
+  "logos.module_loader.list_capabilities_request",
   "logos.module_loader.list_capabilities_response", "logos.module_loader.state_context",
   "logos.module_loader.configuration_handoff", "logos.module_loader.provider_endpoint",
   "logos.module_loader.realize_request", "logos.module_loader.realize_response",
@@ -174,6 +175,13 @@ suite "ldr.schema: the Module Loader contract (LOADER §3-§10)":
 
   test "[LDR-0128] logos.module_loader.error_code (§10 l.601)":
     holds "logos.module_loader.error_code"
+
+  test "[LDR-A003] [LDR-A022] logos.module_loader.host_group (AMEND §6.1, App A)":
+    holds "logos.module_loader.host_group"
+    check model.g.check("logos.module_loader.host_group", cbor("")).isErr
+    check model.g.check("logos.module_loader.host_group", cbor("ui")).isOk
+    check model.g.check("logos.module_loader.host_group", cbor("a".repeat(128))).isOk
+    check model.g.check("logos.module_loader.host_group", cbor("a".repeat(129))).isErr
 
   test "[LDR-0129] a response arm is chosen by its keys: success with an error, or a failure with both, is refused (§10 l.613-617)":
     let errorValue = cborMap([(cbor("code"), cbor("invalid-request"))])

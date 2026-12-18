@@ -17,7 +17,11 @@ import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/outcome
 import std/monotimes
 import ../authority/facts
-import ./[authz, bell, callaudit, configcheck, loaderbinding, records, realizer, routes]
+import
+  ./[
+    authz, bell, callaudit, configcheck, hostgroups, loaderbinding, records, realizer,
+    routes,
+  ]
 import ./routing
 from ../transport/io/api import CallOutcome, TransportConfig, IoEvent
 from ./tport import TransportPorts
@@ -26,9 +30,9 @@ from ../loader/contract import LoaderInstanceId, LoaderModuleName, LoaderBinding
 from ../permissions import ProfileSource, PermissionSetting
 
 export
-  authz, callaudit, clock, configcheck, facts, loaderbinding, records, realizer, routes,
-  routing, outcome.ErrorCode, hashinput.Digest, LoaderInstanceId, LoaderModuleName,
-  LoaderBindingId, ProfileSource, PermissionSetting
+  authz, callaudit, clock, configcheck, facts, hostgroups, loaderbinding, records,
+  realizer, routes, routing, outcome.ErrorCode, hashinput.Digest, LoaderInstanceId,
+  LoaderModuleName, LoaderBindingId, ProfileSource, PermissionSetting
 
 const
   DefaultStartupDeadline* = initDuration(seconds = 120)
@@ -919,6 +923,10 @@ type
     resourceFolders*: ResourceFolders
       ## [IMPL-DECISION G1133] protected read-only resource folders; module-wide
       ## entries may change via `runtimeSetResourceFolder`
+    hostGroups*: seq[HostGroupDef]
+      ## [AMEND LOADER §6.1, RUNTIME §5.3; D32] protected host-group definitions
+      ## (POSIX only); definitions may change at run time via
+      ## `runtimeUpdateHostGroup` / `runtimeRemoveHostGroup`
     permissions*: ProfileSource
       ## [I93; G279] the selected permission profile, as the constructor each
       ## thread that needs it builds its own value from (the Runtime thread,
@@ -1090,6 +1098,13 @@ type
     rqSetResourceFolder
       ## [IMPL-DECISION G1133; C2-C5] protected in-process host call: set or
       ## clear `module`'s read-only resource folder for future sandboxed starts
+    rqUpdateHostGroup
+      ## [AMEND RUNTIME §5.3; D32] protected in-process host call: upsert a
+      ## host-group definition, invalidate cached decisions, and stop any member
+      ## no longer admitted by the new definition
+    rqRemoveHostGroup
+      ## [AMEND RUNTIME §5.3; D32] protected in-process host call: remove a
+      ## host-group definition, invalidate cached decisions, and stop its members
     rqReplaceProtected
       ## [G965] protected in-process host call: atomically replace `instance`'s
       ## protected realization input (`payload`) while `unloaded` with no transition
@@ -1345,6 +1360,8 @@ type
       ## [5-8] rqInstanceHandoff: verified handoff info of a package-backed instance
     facadeEstablish*: FacadeEstablishWork
       ## [5-7b] rqRc (`establish_route`): off-Runtime-thread facade/continuation work
+    groupRev*: uint64
+      ## [AMEND RUNTIME §5.3] rqUpdateHostGroup / rqRemoveHostGroup: new registry revision
 
   PublishTarget* = object
     ## [I90; plan §2.7] One transported subscriber connection of an ordinary
@@ -1427,6 +1444,8 @@ type
     channelRule*: HostChannelRule ## [G1132] rqSetHostChannel: module-wide rule
     channelName*: string ## [G1132] rqRemoveHostChannel: channel name
     resourceFolder*: Opt[string] ## [G1133] rqSetResourceFolder: canonical dir or none
+    hostGroupDef*: HostGroupDef ## [AMEND RUNTIME §5.3] rqUpdateHostGroup
+    hostGroupName*: string ## [AMEND RUNTIME §5.3] rqRemoveHostGroup
     facadeRun*: uint64 ## [5-7b] facade target process run id
     facadeStops*: uint64 ## `RemoteWork.facadeStops`
     facadeRefresh*: FacadeRefreshCommit ## [5-7b] rqFacadeRefreshCommit
@@ -1607,6 +1626,12 @@ type
     ## [R7] How a Module Host ended, as plain values (`hostsup.HostEnd`).
     orderly*: bool ## a terminal lane-0 message came first
     byRuntime*: bool ## the Runtime ended it
+    endedBecauseOfPeer*: bool
+      ## [AMEND RUNTIME §9.3.19; C3-C4] shared host was ended because of a peer;
+      ## bystander classifies as `host-terminated` and keeps its intent
+    memberAlone*: bool
+      ## [AMEND RUNTIME §9.3.19] this member's carrier ended while the shared
+      ## Module Host continued running; classifies as `other`
     lost*: string ## why its carrier failed; empty: it did not
     how*: string ## its exit status or signal, for diagnostics
     clean*: bool ## [IMPL-DECISION G567] it exited, with status 0

@@ -85,13 +85,22 @@ extern void NimMain(void);
 
 static const char *record_path;
 static const char *refuse_reason;
+static const char *refuse_member_inst;
+static const char *refuse_load_inst;
 static const char *channel_role;
 static const char *channel_send_file;
 static const char *channel_barrier;
 static int channel_report_fd = -1;
 static int main_seq = 0;
+static int group_mode = 0;
 static pthread_mutex_t record_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t main_thread;
+
+typedef struct {
+  uint64_t seq;
+  char module[65];
+  char instance[129];
+} group_member_ctx_t;
 
 static void record(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -199,7 +208,12 @@ static ssize_t recv_msg_with_opt_fd(int sock, char *buf, size_t cap, int *out_fd
 static void on_channel(void *host_data, const char *channel,
                        const char *peer_module, const char *peer_instance,
                        int fd) {
-  (void)host_data;
+  if (group_mode && host_data != NULL) {
+    group_member_ctx_t *ctx = (group_member_ctx_t *)host_data;
+    void *cur = lcn_current_member_host_data();
+    record("group_on_channel %s %s %s match=%d", channel, ctx->module, ctx->instance,
+           cur == host_data ? 1 : 0);
+  }
   record("channel %s %s %s fd=%d", channel, peer_module, peer_instance, fd);
   if (channel_barrier) {
     FILE *bf = fopen(channel_barrier, "w");
@@ -271,11 +285,21 @@ static void on_channel(void *host_data, const char *channel,
 static int before_load(void *host_data, const char *module, const char *suite,
                        const uint8_t *digest, size_t digest_len, const char *path,
                        char *reason, size_t reason_cap) {
-  (void)host_data;
   char hex[2 * 64 + 1] = "";
   for (size_t i = 0; i < digest_len && i < 64; i++)
     snprintf(hex + 2 * i, 3, "%02x", digest[i]);
   record("before_load %s %s %s %s", module, suite, digest_len ? hex : "-", path);
+  if (group_mode && host_data != NULL) {
+    group_member_ctx_t *ctx = (group_member_ctx_t *)host_data;
+    void *cur = lcn_current_member_host_data();
+    record("group_before_load %s %s match=%d on_main=%d",
+           ctx->module, ctx->instance, cur == host_data ? 1 : 0,
+           pthread_equal(pthread_self(), main_thread) ? 1 : 0);
+    if (refuse_load_inst && strcmp(refuse_load_inst, ctx->instance) == 0) {
+      snprintf(reason, reason_cap, "refused instance %s in before_load", ctx->instance);
+      return 1;
+    }
+  }
   if (!refuse_reason) return 0;
   snprintf(reason, reason_cap, "%s", refuse_reason);
   return 1;
@@ -294,7 +318,12 @@ static main_call_t *pending;
 static int members_left;
 
 static void run_on_main(void *host_data, void (*fn)(void *), void *arg) {
-  (void)host_data;
+  if (group_mode && host_data != NULL) {
+    group_member_ctx_t *ctx = (group_member_ctx_t *)host_data;
+    void *cur = lcn_current_member_host_data();
+    record("group_run_on_main %s %s caller_match=%d",
+           ctx->module, ctx->instance, cur == host_data ? 1 : 0);
+  }
   main_call_t c = {fn, arg, 0};
   pthread_mutex_lock(&loop_lock);
   while (pending) pthread_cond_wait(&loop_cond, &loop_lock);
@@ -302,6 +331,62 @@ static void run_on_main(void *host_data, void (*fn)(void *), void *arg) {
   pthread_cond_broadcast(&loop_cond);
   while (!c.done) pthread_cond_wait(&loop_cond, &loop_lock);
   pthread_mutex_unlock(&loop_lock);
+}
+
+static int group_on_member_add(void *group_data, uint64_t member_seq,
+                               const char *module, const char *instance,
+                               lcn_member_hooks_t *out_hooks,
+                               char *reason, size_t reason_cap) {
+  (void)group_data;
+  if (refuse_member_inst && instance && strcmp(refuse_member_inst, instance) == 0) {
+    record("group_add_refused %llu %s %s", (unsigned long long)member_seq,
+           module ? module : "-", instance);
+    snprintf(reason, reason_cap, "refused member %s in on_member_add", instance);
+    return 1;
+  }
+  group_member_ctx_t *ctx = (group_member_ctx_t *)calloc(1, sizeof(group_member_ctx_t));
+  if (!ctx) {
+    snprintf(reason, reason_cap, "out of memory");
+    return 1;
+  }
+  ctx->seq = member_seq;
+  if (module) snprintf(ctx->module, sizeof ctx->module, "%s", module);
+  if (instance) snprintf(ctx->instance, sizeof ctx->instance, "%s", instance);
+  out_hooks->host_data = ctx;
+  record("group_add %llu %s %s", (unsigned long long)member_seq, ctx->module, ctx->instance);
+  return 0;
+}
+
+static void group_on_member_remove(void *group_data, uint64_t member_seq,
+                                   void *member_host_data, int exit_status) {
+  (void)group_data;
+  group_member_ctx_t *ctx = (group_member_ctx_t *)member_host_data;
+  if (ctx) {
+    record("group_remove %llu %s %s status=%d", (unsigned long long)member_seq,
+           ctx->module, ctx->instance, exit_status);
+    free(ctx);
+  } else {
+    record("group_remove %llu - - status=%d", (unsigned long long)member_seq, exit_status);
+  }
+}
+
+typedef struct {
+  const lcn_member_fds_t *fds;
+  const lcn_member_hooks_t *hooks;
+  const lcn_group_hooks_t *ghooks;
+  int status;
+} group_run_t;
+
+static void *group_thread_fn(void *p) {
+  group_run_t *g = (group_run_t *)p;
+  char err[512] = "";
+  g->status = lcn_group_run(g->fds, g->hooks, g->ghooks, err, sizeof err);
+  record("group_exit %d %s", g->status, err[0] ? err : "-");
+  pthread_mutex_lock(&loop_lock);
+  members_left--;
+  pthread_cond_broadcast(&loop_cond);
+  pthread_mutex_unlock(&loop_lock);
+  return NULL;
 }
 
 static void main_loop(void) {
@@ -313,7 +398,12 @@ static void main_loop(void) {
     pthread_mutex_unlock(&loop_lock);
     record("on_main %d", pthread_equal(pthread_self(), main_thread) ? 1 : 0);
     if (channel_barrier) record("on_main_seq %d", ++main_seq);
+    int before_null = group_mode ? (lcn_current_member_host_data() == NULL ? 1 : 0) : 1;
     c->fn(c->arg);
+    if (group_mode) {
+      int after_null = lcn_current_member_host_data() == NULL ? 1 : 0;
+      record("on_main_tls before_null=%d after_null=%d", before_null, after_null);
+    }
     pthread_mutex_lock(&loop_lock);
     c->done = 1;
     pending = NULL;
@@ -428,6 +518,8 @@ int main(int argc, char **argv) {
     const char *a = argv[i];
     if (strncmp(a, "--record=", 9) == 0) record_path = a + 9;
     else if (strncmp(a, "--refuse-load=", 14) == 0) refuse_reason = a + 14;
+    else if (strncmp(a, "--refuse-member=", 16) == 0) refuse_member_inst = a + 16;
+    else if (strncmp(a, "--refuse-load-instance=", 23) == 0) refuse_load_inst = a + 23;
     else if (strcmp(a, "--main-loop") == 0) main_loop_wanted = 1;
     else if (strcmp(a, "--skip-sandbox") == 0) skip_sandbox = 1;
     else if (strcmp(a, "--on-channel") == 0) on_channel_wanted = 1;
@@ -455,6 +547,41 @@ int main(int argc, char **argv) {
     else if (strncmp(a, "--sandbox-exec=", 15) == 0) sb_exec = a + 15;
     else if (strcmp(a, "--sandbox-thread") == 0) sb_thread = 1;
     else if (strcmp(a, "--sandbox-new-member") == 0) sb_new_member = 1;
+  }
+
+  if (fds.group) {
+    group_mode = 1;
+    record("start sandbox=%d group=%d", fds.sandbox, fds.group);
+    lcn_member_hooks_t hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.size = sizeof hooks;
+    hooks.flags = LCN_MEMBER_RETURN | LCN_MEMBER_SHARED;
+    hooks.before_load = before_load;
+    if (main_loop_wanted) hooks.run_on_main = run_on_main;
+    if (on_channel_wanted) hooks.on_channel = on_channel;
+
+    lcn_group_hooks_t ghooks;
+    memset(&ghooks, 0, sizeof ghooks);
+    ghooks.size = sizeof ghooks;
+    ghooks.on_member_add = group_on_member_add;
+    ghooks.on_member_remove = group_on_member_remove;
+
+    int status = 0;
+    if (!main_loop_wanted) {
+      char err[512] = "";
+      status = lcn_group_run(&fds, &hooks, &ghooks, err, sizeof err);
+      record("group_exit %d %s", status, err[0] ? err : "-");
+    } else {
+      group_run_t gr = {&fds, &hooks, &ghooks, 0};
+      pthread_t gt;
+      members_left = 1;
+      if (pthread_create(&gt, NULL, group_thread_fn, &gr) != 0)
+        fail("pthread_create", strerror(errno));
+      main_loop();
+      pthread_join(gt, NULL);
+      status = gr.status;
+    }
+    _exit(status);
   }
 
   record("start sandbox=%d", fds.sandbox);

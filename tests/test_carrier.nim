@@ -323,6 +323,23 @@ proc samples(): seq[LcnCarrierMessage] =
         id: 28, passed_fd: Opt.some(false), failure: Opt.some(failure())
       )
     ),
+    toMessage(LcnCarrierGroupHello(protocol: "lcn.carrier/00")),
+    toMessage(
+      LcnCarrierGroupHelloRefused(host: "lcn.carrier/01", runtime: "lcn.carrier/00")
+    ),
+    toMessage(
+      LcnCarrierGroupAddMember(
+        member_seq: 1'u64,
+        module: "meter_module",
+        module_instance: "m1",
+        with_listener: true,
+      )
+    ),
+    toMessage(LcnCarrierGroupMemberAck(member_seq: 1'u64)),
+    toMessage(
+      LcnCarrierGroupMemberEnded(member_seq: 1'u64, status: 0'i32, carrier_lost: false)
+    ),
+    toMessage(LcnCarrierGroupShutdown()),
   ]
 
 proc bodyOf(m: LcnCarrierMessage): seq[byte] =

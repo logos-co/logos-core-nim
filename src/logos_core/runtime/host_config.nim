@@ -20,7 +20,7 @@ import results
 import logos_sdk_common/cbor
 import logos_sdk_common/iface/outcome
 import logos_sdk_common/abi/host
-import ./[artifact, configcheck, plumbing]
+import ./[artifact, configcheck, hostgroups, plumbing]
 import ./host_config_types
 import ../transport/io/api
 from ../transport/tls/params import DefaultHandshakeTimeoutMs
@@ -41,7 +41,7 @@ from ./remotepersist import MaxRemoteTrustBytes, readPrivateFile
 from ../directstatic import DirectStaticOnly, DirectStaticRule, InProcessRemote
 from ../sandbox import isAllowedPmResourceDir
 
-export results
+export results, HostGroupDef, HostGroupMember
 
 const
   MinDeadlineMs* = 1'u32 ## [IMPL] the shortest deadline the format accepts
@@ -116,6 +116,8 @@ type
       ## [IMPL-DECISION G1130, G1131] `host_channels`, checked
     resourceFolders*: ResourceFolders
       ## [IMPL-DECISION G1133] `resource_folders`, checked
+    hostGroups*: seq[HostGroupDef]
+      ## [AMEND LOADER §6.1, RUNTIME §5.3] `host_groups`, validated & normalized
     permissions*: ProfileSource
       ## [I93; G279] `permissions.profile`, resolved to a profile this
       ## library ships; nil: none (G229)
@@ -1261,6 +1263,66 @@ proc checkRemote(
   c.remote = Opt.some(rc)
   ok()
 
+proc checkHostGroups(
+    c: var HostConfig,
+    entries: Opt[seq[LcnAppHostGroup]],
+    profile: PermissionProfile,
+    orchestrationModule: string,
+): Result[void, ConfigError] =
+  ## [AMEND LOADER §6.1, RUNTIME §5.3] `host_groups`: POSIX only (Phase 6 on
+  ## Windows), needs `module_host`, `"process"` placement only, valid controls,
+  ## non-empty members excluding system services and orchestration, exact XOR
+  ## of `signer` vs `bootstrap_digest`, and cross-group identity uniqueness.
+  if entries.isNone:
+    return ok()
+  if entries.get.len == 0:
+    return err(configError("host_groups is present but empty"))
+  if DirectStaticOnly:
+    return err(configError("host_groups is refused: " & DirectStaticRule))
+  var programNames = initHashSet[string]()
+  for p in c.hostPrograms:
+    programNames.incl(p.name)
+  var forbidden = initHashSet[string]()
+  if orchestrationModule.len > 0:
+    forbidden.incl(orchestrationModule)
+  if c.authority.isSome:
+    for m in c.modules:
+      if m.instance == c.authority.get.instance:
+        forbidden.incl(m.record.module)
+  if c.packageManager.isSome:
+    for m in c.modules:
+      if m.instance == c.packageManager.get:
+        forbidden.incl(m.record.module)
+  for e in entries.get:
+    var def: HostGroupDef
+    def.name = e.name
+    def.placement = e.placement
+    if e.program.isSome:
+      def.program = Opt.some(e.program.get)
+    if e.controls.isSome:
+      for s in e.controls.get:
+        def.controls.add(
+          PermissionSetting(permission: s.permission, constraints: s.constraints)
+        )
+    for m in e.members:
+      var gm: HostGroupMember
+      gm.module = m.module
+      if m.signer.isSome:
+        gm.signer = Opt.some(m.signer.get)
+      if m.bootstrap_digest.isSome:
+        gm.bootstrapDigest = Opt.some(m.bootstrap_digest.get)
+      def.members.add(gm)
+    def.allowSoloFallback = e.allow_solo_fallback.get(false)
+    let checked =
+      validateHostGroupDef(def, profile, c.moduleHost.isSome, programNames, forbidden)
+    if checked.isErr:
+      return err(configError(checked.error))
+    c.hostGroups.add(checked.get)
+  let uniq = checkCrossGroupUniqueness(c.hostGroups)
+  if uniq.isErr:
+    return err(configError(uniq.error))
+  ok()
+
 proc checkTransfers(
     c: var HostConfig, entries: Opt[seq[LcnAppStateTransfer]]
 ): Result[void, ConfigError] =
@@ -1845,6 +1907,7 @@ proc decodeHostConfig*(
   ?checkHostAssignments(c, cfg.host_program_assignments)
   ?checkHostChannels(c, cfg.host_channels, profile)
   ?checkResourceFolders(c, cfg.resource_folders)
+  ?checkHostGroups(c, cfg.host_groups, profile, orchestrationModule)
   ?checkTransfers(c, cfg.state_transfers)
   ?checkProtectedInputs(c, cfg.protected_inputs)
   ?checkRemote(c, cfg.remote, cfg.runtime)

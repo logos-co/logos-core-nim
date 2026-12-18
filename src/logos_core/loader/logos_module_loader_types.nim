@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "_module = \"logos_module_loader\"\x0A\x0Alogos.module_loader.realization_descriptor =\x0A  {\x0A    strategy: \"direct_static\",\x0A    module: logos.runtime.module_name,\x0A    static_binding: logos.module_loader.static_binding,\x0A  } /\x0A  {\x0A    strategy: \"direct_dynamic\",\x0A    module: logos.runtime.module_name,\x0A    artifact: logos.module_loader.artifact,\x0A  } /\x0A  {\x0A    strategy: \"hosted_dynamic\",\x0A    module: logos.runtime.module_name,\x0A    artifact: logos.module_loader.artifact,\x0A    placement: logos.module_loader.hosted_placement,\x0A  }\x0A\x0Alogos.module_loader.hosted_placement =\x0A  \"process\" /\x0A  \"sandbox\" /\x0A  \"container\"\x0A\x0Alogos.module_loader.artifact = {\x0A  id: tstr .size (1..128),\x0A  local_path: tstr .size (1..4096),\x0A  hash: bstr .size 32,\x0A  hash_suite: \"logos.hash-suite.blake3-256\",\x0A}\x0A\x0Alogos.module_loader.static_binding = {\x0A  binding: tstr .size (1..128),\x0A}\x0A\x0Alogos.module_loader.capabilities = {\x0A  ? direct_static: true,\x0A  ? direct_dynamic: true,\x0A  ? hosted_dynamic: {\x0A    ? process: true,\x0A    ? sandbox: true,\x0A    ? container: true,\x0A  },\x0A  ? force_release: true,\x0A}\x0A\x0Alogos.module_loader.list_capabilities_request = {}\x0A\x0Alogos.module_loader.list_capabilities_response = {\x0A  capabilities: logos.module_loader.capabilities,\x0A}\x0A\x0Alogos.module_loader.state_context = {\x0A  assignment: logos.runtime.module_state_assignment_id,\x0A}\x0A\x0Alogos.module_loader.configuration_handoff = {\x0A  input: logos.module_configuration.configuration_input,\x0A  ? live_reconfiguration: true,\x0A}\x0A\x0Alogos.module_loader.provider_endpoint = {\x0A  profile: \"logos.local.unix-stream\",\x0A  address: tstr .size (1..4096),\x0A}\x0A\x0Alogos.module_loader.realize_request = {\x0A  module_instance: logos.runtime.module_instance_id,\x0A  descriptor: logos.module_loader.realization_descriptor,\x0A  ? state: logos.module_loader.state_context,\x0A  ? configuration: logos.module_loader.configuration_handoff,\x0A}\x0A\x0Alogos.module_loader.realize_response =\x0A  {\x0A    status: \"succeeded\",\x0A    realization: logos.module_loader.active_realization,\x0A  } /\x0A  {\x0A    status: \"failed\",\x0A    error: logos.module_loader.error,\x0A  } /\x0A  {\x0A    status: \"failed\",\x0A    realization: logos.module_loader.failed_realization,\x0A  }\x0A\x0Alogos.module_loader.realization =\x0A  logos.module_loader.active_realization /\x0A  logos.module_loader.failed_realization\x0A\x0Alogos.module_loader.active_realization = {\x0A  realization: logos.module_loader.realization_id,\x0A  module_instance: logos.runtime.module_instance_id,\x0A  status: \"active\",\x0A  ? call_surface: bstr .size (1..8388608),\x0A  ? provider_endpoint: logos.module_loader.provider_endpoint,\x0A}\x0A\x0Alogos.module_loader.failed_realization = {\x0A  realization: logos.module_loader.realization_id,\x0A  module_instance: logos.runtime.module_instance_id,\x0A  status: \"failed\",\x0A  failure: logos.module_loader.error,\x0A}\x0A\x0Alogos.module_loader.realization_id = tstr .size (1..128)\x0A\x0Alogos.module_loader.get_status_request = {\x0A  ? realization: logos.module_loader.realization_id,\x0A  module_instance: logos.runtime.module_instance_id,\x0A}\x0A\x0Alogos.module_loader.get_status_response =\x0A  {\x0A    status: \"succeeded\",\x0A    realization: logos.module_loader.realization,\x0A  } /\x0A  {\x0A    status: \"failed\",\x0A    error: logos.module_loader.error,\x0A  }\x0A\x0Alogos.module_loader.apply_configuration_request = {\x0A  realization: logos.module_loader.realization_id,\x0A  module_instance: logos.runtime.module_instance_id,\x0A  configuration: logos.module_configuration.configuration_input,\x0A}\x0A\x0Alogos.module_loader.apply_configuration_response =\x0A  { status: \"succeeded\" } /\x0A  {\x0A    status: \"failed\",\x0A    error: logos.module_loader.error,\x0A  } /\x0A  {\x0A    status: \"failed\",\x0A    realization: logos.module_loader.failed_realization,\x0A  }\x0A\x0Alogos.module_loader.release_request = {\x0A  realization: logos.module_loader.realization_id,\x0A  module_instance: logos.runtime.module_instance_id,\x0A  ? force: true,\x0A}\x0A\x0Alogos.module_loader.release_response =\x0A  { status: \"succeeded\" } /\x0A  {\x0A    status: \"failed\",\x0A    error: logos.module_loader.error,\x0A  } /\x0A  {\x0A    status: \"failed\",\x0A    realization: logos.module_loader.failed_realization,\x0A  }\x0A\x0Alogos.module_loader.error = {\x0A  code: logos.module_loader.error_code,\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0Alogos.module_loader.error_code =\x0A  \"invalid-request\" /\x0A  \"unsupported-strategy\" /\x0A  \"artifact-unavailable\" /\x0A  \"artifact-integrity-failed\" /\x0A  \"abi-invalid\" /\x0A  \"realization-failed\" /\x0A  \"instance-conflict\" /\x0A  \"realization-not-found\" /\x0A  \"configuration-rejected\"\x0A"
+  primaryDocument = "_module = \"logos_module_loader\"\x0A\x0Alogos.module_loader.realization_descriptor =\x0A  {\x0A    strategy: \"direct_static\",\x0A    module: logos.runtime.module_name,\x0A    static_binding: logos.module_loader.static_binding,\x0A  } /\x0A  {\x0A    strategy: \"direct_dynamic\",\x0A    module: logos.runtime.module_name,\x0A    artifact: logos.module_loader.artifact,\x0A  } /\x0A  {\x0A    strategy: \"hosted_dynamic\",\x0A    module: logos.runtime.module_name,\x0A    artifact: logos.module_loader.artifact,\x0A    placement: logos.module_loader.hosted_placement,\x0A  }\x0A\x0Alogos.module_loader.hosted_placement =\x0A  \"process\" /\x0A  \"sandbox\" /\x0A  \"container\"\x0A\x0Alogos.module_loader.artifact = {\x0A  id: tstr .size (1..128),\x0A  local_path: tstr .size (1..4096),\x0A  hash: bstr .size 32,\x0A  hash_suite: \"logos.hash-suite.blake3-256\",\x0A}\x0A\x0Alogos.module_loader.static_binding = {\x0A  binding: tstr .size (1..128),\x0A}\x0A\x0Alogos.module_loader.capabilities = {\x0A  ? direct_static: true,\x0A  ? direct_dynamic: true,\x0A  ? hosted_dynamic: {\x0A    ? process: true,\x0A    ? sandbox: true,\x0A    ? container: true,\x0A    ? host_groups: true,\x0A  },\x0A  ? force_release: true,\x0A}\x0A\x0Alogos.module_loader.list_capabilities_request = {}\x0A\x0Alogos.module_loader.list_capabilities_response = {\x0A  capabilities: logos.module_loader.capabilities,\x0A}\x0A\x0Alogos.module_loader.state_context = {\x0A  assignment: logos.runtime.module_state_assignment_id,\x0A}\x0A\x0Alogos.module_loader.configuration_handoff = {\x0A  input: logos.module_configuration.configuration_input,\x0A  ? live_reconfiguration: true,\x0A}\x0A\x0Alogos.module_loader.provider_endpoint = {\x0A  profile: \"logos.local.unix-stream\",\x0A  address: tstr .size (1..4096),\x0A}\x0A\x0Alogos.module_loader.realize_request = {\x0A  module_instance: logos.runtime.module_instance_id,\x0A  descriptor: logos.module_loader.realization_descriptor,\x0A  ? state: logos.module_loader.state_context,\x0A  ? configuration: logos.module_loader.configuration_handoff,\x0A  ? host_group: logos.module_loader.host_group,\x0A}\x0A\x0Alogos.module_loader.host_group = tstr .size (1..128)\x0A\x0Alogos.module_loader.realize_response =\x0A  {\x0A    status: \"succeeded\",\x0A    realization: logos.module_loader.active_realization,\x0A  } /\x0A  {\x0A    status: \"failed\",\x0A    error: logos.module_loader.error,\x0A  } /\x0A  {\x0A    status: \"failed\",\x0A    realization: logos.module_loader.failed_realization,\x0A  }\x0A\x0Alogos.module_loader.realization =\x0A  logos.module_loader.active_realization /\x0A  logos.module_loader.failed_realization\x0A\x0Alogos.module_loader.active_realization = {\x0A  realization: logos.module_loader.realization_id,\x0A  module_instance: logos.runtime.module_instance_id,\x0A  status: \"active\",\x0A  ? call_surface: bstr .size (1..8388608),\x0A  ? provider_endpoint: logos.module_loader.provider_endpoint,\x0A}\x0A\x0Alogos.module_loader.failed_realization = {\x0A  realization: logos.module_loader.realization_id,\x0A  module_instance: logos.runtime.module_instance_id,\x0A  status: \"failed\",\x0A  failure: logos.module_loader.error,\x0A}\x0A\x0Alogos.module_loader.realization_id = tstr .size (1..128)\x0A\x0Alogos.module_loader.get_status_request = {\x0A  ? realization: logos.module_loader.realization_id,\x0A  module_instance: logos.runtime.module_instance_id,\x0A}\x0A\x0Alogos.module_loader.get_status_response =\x0A  {\x0A    status: \"succeeded\",\x0A    realization: logos.module_loader.realization,\x0A  } /\x0A  {\x0A    status: \"failed\",\x0A    error: logos.module_loader.error,\x0A  }\x0A\x0Alogos.module_loader.apply_configuration_request = {\x0A  realization: logos.module_loader.realization_id,\x0A  module_instance: logos.runtime.module_instance_id,\x0A  configuration: logos.module_configuration.configuration_input,\x0A}\x0A\x0Alogos.module_loader.apply_configuration_response =\x0A  { status: \"succeeded\" } /\x0A  {\x0A    status: \"failed\",\x0A    error: logos.module_loader.error,\x0A  } /\x0A  {\x0A    status: \"failed\",\x0A    realization: logos.module_loader.failed_realization,\x0A  }\x0A\x0Alogos.module_loader.release_request = {\x0A  realization: logos.module_loader.realization_id,\x0A  module_instance: logos.runtime.module_instance_id,\x0A  ? force: true,\x0A}\x0A\x0Alogos.module_loader.release_response =\x0A  { status: \"succeeded\" } /\x0A  {\x0A    status: \"failed\",\x0A    error: logos.module_loader.error,\x0A  } /\x0A  {\x0A    status: \"failed\",\x0A    realization: logos.module_loader.failed_realization,\x0A  }\x0A\x0Alogos.module_loader.error = {\x0A  code: logos.module_loader.error_code,\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0Alogos.module_loader.error_code =\x0A  \"invalid-request\" /\x0A  \"unsupported-strategy\" /\x0A  \"artifact-unavailable\" /\x0A  \"artifact-integrity-failed\" /\x0A  \"abi-invalid\" /\x0A  \"realization-failed\" /\x0A  \"instance-conflict\" /\x0A  \"realization-not-found\" /\x0A  \"configuration-rejected\"\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[2, string] = ["logos.module_configuration.schema_commitment = {\x0A  commitment_model: \"logos.commitment-model.2026-10\",\x0A  schema_root: bstr .size 32,\x0A  schema_subtree_root: bstr .size 32,\x0A  hash_profile: \"logos.hash-profile.2026-08.choice-index\",\x0A  hash_suite: \"logos.hash-suite.blake3-256\",\x0A}\x0A\x0Alogos.module_configuration.value_commitment = {\x0A  schema_subtree_root: bstr .size 32,\x0A  value_root: bstr .size 32,\x0A}\x0A\x0Alogos.module_configuration.configuration_value =\x0A  bstr .size (1..8388608)\x0A\x0Alogos.module_configuration.schema_binding = {\x0A  document: tstr .size (1..1048576),\x0A  root: tstr .size (1..255),\x0A  schema_commitment: logos.module_configuration.schema_commitment,\x0A  ? live_reconfiguration: true,\x0A}\x0A\x0Alogos.module_configuration.configuration_declaration = {\x0A  schema: logos.module_configuration.schema_binding,\x0A  ? default_value: logos.module_configuration.configuration_value,\x0A}\x0A\x0Alogos.module_configuration.provenance =\x0A  \"package-default\" /\x0A  \"protected-provisioning\" /\x0A  \"runtime-control-update\"\x0A\x0Alogos.module_configuration.value_record = {\x0A  value: logos.module_configuration.configuration_value,\x0A  schema_commitment: logos.module_configuration.schema_commitment,\x0A  value_commitment: logos.module_configuration.value_commitment,\x0A  value_revision: uint64,\x0A  provenance: logos.module_configuration.provenance,\x0A}\x0A\x0Alogos.module_configuration.value_record_metadata = {\x0A  schema_commitment: logos.module_configuration.schema_commitment,\x0A  value_commitment: logos.module_configuration.value_commitment,\x0A  value_revision: uint64,\x0A  provenance: logos.module_configuration.provenance,\x0A}\x0A\x0Alogos.module_configuration.configuration_state = {\x0A  state_revision: uint64,\x0A  schema_commitment: logos.module_configuration.schema_commitment,\x0A  ? current: logos.module_configuration.value_record,\x0A  ? staged: logos.module_configuration.value_record,\x0A}\x0A\x0Alogos.module_configuration.configuration_state_summary = {\x0A  state_revision: uint64,\x0A  ? schema_commitment: logos.module_configuration.schema_commitment,\x0A  ? current: logos.module_configuration.value_record_metadata,\x0A  ? staged: logos.module_configuration.value_record_metadata,\x0A}\x0A\x0Alogos.module_configuration.configuration_input = {\x0A  value: logos.module_configuration.configuration_value,\x0A  schema_commitment: logos.module_configuration.schema_commitment,\x0A  value_revision: uint64,\x0A}\x0A", "logos.runtime.module_name = tstr .size (1..64)\x0Alogos.runtime.runtime_instance_id = tstr .size (1..128)\x0Alogos.runtime.module_instance_id = tstr .size (1..128)\x0Alogos.runtime.module_provider_id = tstr .size (1..128)\x0Alogos.runtime.route_id = tstr .size (1..128)\x0Alogos.runtime.module_state_assignment_id = tstr .size (1..128)\x0A\x0Alogos.runtime.module_instance_address = {\x0A    runtime_instance_id: logos.runtime.runtime_instance_id,\x0A    module_instance_id: logos.runtime.module_instance_id,\x0A}\x0A\x0Alogos.runtime.module_provider_address = {\x0A    ? runtime_instance_id: logos.runtime.runtime_instance_id,\x0A    provider: logos.runtime.module_provider_id,\x0A}\x0A"]
 
@@ -76,6 +76,7 @@ type
 
   LogosNSModuleLoaderCapabilitiesHostedDynamicMap* = object
     container*: Opt[bool]
+    host_groups*: Opt[bool]
     process*: Opt[bool]
     sandbox*: Opt[bool]
 
@@ -154,6 +155,8 @@ type
     of LogosNSModuleLoaderGetStatusResponseKind.Succeeded:
       arm_Succeeded*: LogosNSModuleLoaderGetStatusResponseARSucceededMap
 
+  LogosNSModuleLoaderHostGroup* = string
+
   LogosNSModuleLoaderHostedPlacementKind* {.pure.} = enum
     Container
     Process
@@ -223,6 +226,7 @@ type
   LogosNSModuleLoaderRealizeRequest* = object
     configuration*: Opt[LogosNSModuleLoaderConfigurationHandoff]
     descriptor*: LogosNSModuleLoaderRealizationDescriptor
+    host_group*: Opt[LogosNSModuleLoaderHostGroup]
     module_instance*: LogosNSRuntimeModuleInstanceId
     state*: Opt[LogosNSModuleLoaderStateContext]
 
@@ -443,6 +447,8 @@ proc stepEncLogosNSModuleLoaderGetStatusResponseARSucceededMap*(w: var EncWork, 
 proc stepDecLogosNSModuleLoaderGetStatusResponseARSucceededMap*(w: var DecWork, v: CborValue, dst: pointer)
 proc stepEncLogosNSModuleLoaderGetStatusResponse*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLogosNSModuleLoaderGetStatusResponse*(w: var DecWork, v: CborValue, dst: pointer)
+proc encLogosNSModuleLoaderHostGroup*(x: LogosNSModuleLoaderHostGroup): CborValue
+proc decLogosNSModuleLoaderHostGroup*(v: CborValue): LogosNSModuleLoaderHostGroup
 proc toCbor*(x: LogosNSModuleLoaderHostedPlacement): CborValue
 proc fromChecked*(T: type LogosNSModuleLoaderHostedPlacement, v: CborValue): LogosNSModuleLoaderHostedPlacement
 proc stepEncLogosNSModuleLoaderHostedPlacement*(w: var EncWork, src: pointer, dst: ptr CborValue)
@@ -816,6 +822,8 @@ proc stepEncLogosNSModuleLoaderCapabilitiesHostedDynamicMap*(w: var EncWork, src
   var n = 0
   if x.container.isSome:
     inc n
+  if x.host_groups.isSome:
+    inc n
   if x.process.isSome:
     inc n
   if x.sandbox.isSome:
@@ -825,6 +833,10 @@ proc stepEncLogosNSModuleLoaderCapabilitiesHostedDynamicMap*(w: var EncWork, src
   var k = 0
   if x.container.isSome:
     node.entries[k].key = cbor("container")
+    node.entries[k].value = cbor(true)
+    inc k
+  if x.host_groups.isSome:
+    node.entries[k].key = cbor("host_groups")
     node.entries[k].value = cbor(true)
     inc k
   if x.process.isSome:
@@ -842,11 +854,14 @@ proc stepDecLogosNSModuleLoaderCapabilitiesHostedDynamicMap*(w: var DecWork, v: 
   let f9 = v.lookup("container")
   if f9.isSome:
     r.container = Opt.some(true)
-  let f10 = v.lookup("process")
+  let f10 = v.lookup("host_groups")
   if f10.isSome:
-    r.process = Opt.some(true)
-  let f11 = v.lookup("sandbox")
+    r.host_groups = Opt.some(true)
+  let f11 = v.lookup("process")
   if f11.isSome:
+    r.process = Opt.some(true)
+  let f12 = v.lookup("sandbox")
+  if f12.isSome:
     r.sandbox = Opt.some(true)
 
 proc toCbor*(x: LogosNSModuleLoaderCapabilitiesHostedDynamicMap): CborValue =
@@ -900,10 +915,10 @@ proc stepDecLogosNSModuleLoaderCapabilities*(w: var DecWork, v: CborValue, dst: 
   let f8 = v.lookup("force_release")
   if f8.isSome:
     r.force_release = Opt.some(true)
-  let f12 = v.lookup("hosted_dynamic")
-  if f12.isSome:
+  let f13 = v.lookup("hosted_dynamic")
+  if f13.isSome:
     r.hosted_dynamic = Opt.some(default(LogosNSModuleLoaderCapabilitiesHostedDynamicMap))
-    w.later(stepDecLogosNSModuleLoaderCapabilitiesHostedDynamicMap, f12.get, addr r.hosted_dynamic.get)
+    w.later(stepDecLogosNSModuleLoaderCapabilitiesHostedDynamicMap, f13.get, addr r.hosted_dynamic.get)
 
 proc toCbor*(x: LogosNSModuleLoaderCapabilities): CborValue =
   runEnc(stepEncLogosNSModuleLoaderCapabilities, addr x)
@@ -932,10 +947,10 @@ proc stepEncLogosNSModuleLoaderConfigurationHandoff*(w: var EncWork, src: pointe
 proc stepDecLogosNSModuleLoaderConfigurationHandoff*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderConfigurationHandoff](dst)
   r[] = LogosNSModuleLoaderConfigurationHandoff()
-  let f13 = v.lookup("input").get
-  w.later(stepDecLogosNSModuleConfigurationConfigurationInput, f13, addr r.input)
-  let f14 = v.lookup("live_reconfiguration")
-  if f14.isSome:
+  let f14 = v.lookup("input").get
+  w.later(stepDecLogosNSModuleConfigurationConfigurationInput, f14, addr r.input)
+  let f15 = v.lookup("live_reconfiguration")
+  if f15.isSome:
     r.live_reconfiguration = Opt.some(true)
 
 proc toCbor*(x: LogosNSModuleLoaderConfigurationHandoff): CborValue =
@@ -965,11 +980,11 @@ proc stepEncLogosNSModuleLoaderError*(w: var EncWork, src: pointer, dst: ptr Cbo
 proc stepDecLogosNSModuleLoaderError*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderError](dst)
   r[] = LogosNSModuleLoaderError()
-  let f15 = v.lookup("code").get
-  w.later(stepDecLogosNSModuleLoaderErrorCode, f15, addr r.code)
-  let f16 = v.lookup("message")
-  if f16.isSome:
-    r.message = Opt.some(f16.get.text)
+  let f16 = v.lookup("code").get
+  w.later(stepDecLogosNSModuleLoaderErrorCode, f16, addr r.code)
+  let f17 = v.lookup("message")
+  if f17.isSome:
+    r.message = Opt.some(f17.get.text)
 
 proc toCbor*(x: LogosNSModuleLoaderError): CborValue =
   runEnc(stepEncLogosNSModuleLoaderError, addr x)
@@ -1054,8 +1069,8 @@ proc stepEncLogosNSModuleLoaderFailedRealization*(w: var EncWork, src: pointer, 
 proc stepDecLogosNSModuleLoaderFailedRealization*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderFailedRealization](dst)
   r[] = LogosNSModuleLoaderFailedRealization()
-  let f17 = v.lookup("failure").get
-  w.later(stepDecLogosNSModuleLoaderError, f17, addr r.failure)
+  let f18 = v.lookup("failure").get
+  w.later(stepDecLogosNSModuleLoaderError, f18, addr r.failure)
   r.module_instance = decLogosNSRuntimeModuleInstanceId(v.lookup("module_instance").get)
   r.realization = decLogosNSModuleLoaderRealizationId(v.lookup("realization").get)
 
@@ -1087,9 +1102,9 @@ proc stepDecLogosNSModuleLoaderGetStatusRequest*(w: var DecWork, v: CborValue, d
   let r = cast[ptr LogosNSModuleLoaderGetStatusRequest](dst)
   r[] = LogosNSModuleLoaderGetStatusRequest()
   r.module_instance = decLogosNSRuntimeModuleInstanceId(v.lookup("module_instance").get)
-  let f18 = v.lookup("realization")
-  if f18.isSome:
-    r.realization = Opt.some(decLogosNSModuleLoaderRealizationId(f18.get))
+  let f19 = v.lookup("realization")
+  if f19.isSome:
+    r.realization = Opt.some(decLogosNSModuleLoaderRealizationId(f19.get))
 
 proc toCbor*(x: LogosNSModuleLoaderGetStatusRequest): CborValue =
   runEnc(stepEncLogosNSModuleLoaderGetStatusRequest, addr x)
@@ -1114,8 +1129,8 @@ proc stepEncLogosNSModuleLoaderGetStatusResponseARFailedMap*(w: var EncWork, src
 proc stepDecLogosNSModuleLoaderGetStatusResponseARFailedMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderGetStatusResponseARFailedMap](dst)
   r[] = LogosNSModuleLoaderGetStatusResponseARFailedMap()
-  let f19 = v.lookup("error").get
-  w.later(stepDecLogosNSModuleLoaderError, f19, addr r.error)
+  let f20 = v.lookup("error").get
+  w.later(stepDecLogosNSModuleLoaderError, f20, addr r.error)
 
 proc toCbor*(x: LogosNSModuleLoaderGetStatusResponseARFailedMap): CborValue =
   runEnc(stepEncLogosNSModuleLoaderGetStatusResponseARFailedMap, addr x)
@@ -1140,8 +1155,8 @@ proc stepEncLogosNSModuleLoaderGetStatusResponseARSucceededMap*(w: var EncWork, 
 proc stepDecLogosNSModuleLoaderGetStatusResponseARSucceededMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderGetStatusResponseARSucceededMap](dst)
   r[] = LogosNSModuleLoaderGetStatusResponseARSucceededMap()
-  let f20 = v.lookup("realization").get
-  w.later(stepDecLogosNSModuleLoaderRealization, f20, addr r.realization)
+  let f21 = v.lookup("realization").get
+  w.later(stepDecLogosNSModuleLoaderRealization, f21, addr r.realization)
 
 proc toCbor*(x: LogosNSModuleLoaderGetStatusResponseARSucceededMap): CborValue =
   runEnc(stepEncLogosNSModuleLoaderGetStatusResponseARSucceededMap, addr x)
@@ -1178,6 +1193,12 @@ proc fromChecked*(T: type LogosNSModuleLoaderGetStatusResponse, v: CborValue): L
   var r: LogosNSModuleLoaderGetStatusResponse
   runDec(stepDecLogosNSModuleLoaderGetStatusResponse, v, addr r)
   r
+
+proc encLogosNSModuleLoaderHostGroup*(x: LogosNSModuleLoaderHostGroup): CborValue =
+  cbor(x)
+
+proc decLogosNSModuleLoaderHostGroup*(v: CborValue): LogosNSModuleLoaderHostGroup =
+  v.text
 
 proc stepEncLogosNSModuleLoaderHostedPlacement*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LogosNSModuleLoaderHostedPlacement](src)
@@ -1238,8 +1259,8 @@ proc stepEncLogosNSModuleLoaderListCapabilitiesResponse*(w: var EncWork, src: po
 proc stepDecLogosNSModuleLoaderListCapabilitiesResponse*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderListCapabilitiesResponse](dst)
   r[] = LogosNSModuleLoaderListCapabilitiesResponse()
-  let f21 = v.lookup("capabilities").get
-  w.later(stepDecLogosNSModuleLoaderCapabilities, f21, addr r.capabilities)
+  let f22 = v.lookup("capabilities").get
+  w.later(stepDecLogosNSModuleLoaderCapabilities, f22, addr r.capabilities)
 
 proc toCbor*(x: LogosNSModuleLoaderListCapabilitiesResponse): CborValue =
   runEnc(stepEncLogosNSModuleLoaderListCapabilitiesResponse, addr x)
@@ -1320,8 +1341,8 @@ proc stepEncLogosNSModuleLoaderRealizationDescriptorARDirectDynamicMap*(w: var E
 proc stepDecLogosNSModuleLoaderRealizationDescriptorARDirectDynamicMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderRealizationDescriptorARDirectDynamicMap](dst)
   r[] = LogosNSModuleLoaderRealizationDescriptorARDirectDynamicMap()
-  let f22 = v.lookup("artifact").get
-  w.later(stepDecLogosNSModuleLoaderArtifact, f22, addr r.artifact)
+  let f23 = v.lookup("artifact").get
+  w.later(stepDecLogosNSModuleLoaderArtifact, f23, addr r.artifact)
   r.module = decLogosNSRuntimeModuleName(v.lookup("module").get)
 
 proc toCbor*(x: LogosNSModuleLoaderRealizationDescriptorARDirectDynamicMap): CborValue =
@@ -1351,8 +1372,8 @@ proc stepDecLogosNSModuleLoaderRealizationDescriptorARDirectStaticMap*(w: var De
   let r = cast[ptr LogosNSModuleLoaderRealizationDescriptorARDirectStaticMap](dst)
   r[] = LogosNSModuleLoaderRealizationDescriptorARDirectStaticMap()
   r.module = decLogosNSRuntimeModuleName(v.lookup("module").get)
-  let f23 = v.lookup("static_binding").get
-  w.later(stepDecLogosNSModuleLoaderStaticBinding, f23, addr r.static_binding)
+  let f24 = v.lookup("static_binding").get
+  w.later(stepDecLogosNSModuleLoaderStaticBinding, f24, addr r.static_binding)
 
 proc toCbor*(x: LogosNSModuleLoaderRealizationDescriptorARDirectStaticMap): CborValue =
   runEnc(stepEncLogosNSModuleLoaderRealizationDescriptorARDirectStaticMap, addr x)
@@ -1383,11 +1404,11 @@ proc stepEncLogosNSModuleLoaderRealizationDescriptorARHostedDynamicMap*(w: var E
 proc stepDecLogosNSModuleLoaderRealizationDescriptorARHostedDynamicMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderRealizationDescriptorARHostedDynamicMap](dst)
   r[] = LogosNSModuleLoaderRealizationDescriptorARHostedDynamicMap()
-  let f24 = v.lookup("artifact").get
-  w.later(stepDecLogosNSModuleLoaderArtifact, f24, addr r.artifact)
+  let f25 = v.lookup("artifact").get
+  w.later(stepDecLogosNSModuleLoaderArtifact, f25, addr r.artifact)
   r.module = decLogosNSRuntimeModuleName(v.lookup("module").get)
-  let f25 = v.lookup("placement").get
-  w.later(stepDecLogosNSModuleLoaderHostedPlacement, f25, addr r.placement)
+  let f26 = v.lookup("placement").get
+  w.later(stepDecLogosNSModuleLoaderHostedPlacement, f26, addr r.placement)
 
 proc toCbor*(x: LogosNSModuleLoaderRealizationDescriptorARHostedDynamicMap): CborValue =
   runEnc(stepEncLogosNSModuleLoaderRealizationDescriptorARHostedDynamicMap, addr x)
@@ -1441,6 +1462,8 @@ proc stepEncLogosNSModuleLoaderRealizeRequest*(w: var EncWork, src: pointer, dst
   var n = 2
   if x.configuration.isSome:
     inc n
+  if x.host_group.isSome:
+    inc n
   if x.state.isSome:
     inc n
   let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
@@ -1453,6 +1476,10 @@ proc stepEncLogosNSModuleLoaderRealizeRequest*(w: var EncWork, src: pointer, dst
   node.entries[k].key = cbor("descriptor")
   w.later(stepEncLogosNSModuleLoaderRealizationDescriptor, addr x.descriptor, addr node.entries[k].value)
   inc k
+  if x.host_group.isSome:
+    node.entries[k].key = cbor("host_group")
+    node.entries[k].value = encLogosNSModuleLoaderHostGroup(x.host_group.get)
+    inc k
   node.entries[k].key = cbor("module_instance")
   node.entries[k].value = encLogosNSRuntimeModuleInstanceId(x.module_instance)
   inc k
@@ -1464,17 +1491,20 @@ proc stepEncLogosNSModuleLoaderRealizeRequest*(w: var EncWork, src: pointer, dst
 proc stepDecLogosNSModuleLoaderRealizeRequest*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderRealizeRequest](dst)
   r[] = LogosNSModuleLoaderRealizeRequest()
-  let f26 = v.lookup("configuration")
-  if f26.isSome:
+  let f27 = v.lookup("configuration")
+  if f27.isSome:
     r.configuration = Opt.some(default(LogosNSModuleLoaderConfigurationHandoff))
-    w.later(stepDecLogosNSModuleLoaderConfigurationHandoff, f26.get, addr r.configuration.get)
-  let f27 = v.lookup("descriptor").get
-  w.later(stepDecLogosNSModuleLoaderRealizationDescriptor, f27, addr r.descriptor)
+    w.later(stepDecLogosNSModuleLoaderConfigurationHandoff, f27.get, addr r.configuration.get)
+  let f28 = v.lookup("descriptor").get
+  w.later(stepDecLogosNSModuleLoaderRealizationDescriptor, f28, addr r.descriptor)
+  let f29 = v.lookup("host_group")
+  if f29.isSome:
+    r.host_group = Opt.some(decLogosNSModuleLoaderHostGroup(f29.get))
   r.module_instance = decLogosNSRuntimeModuleInstanceId(v.lookup("module_instance").get)
-  let f28 = v.lookup("state")
-  if f28.isSome:
+  let f30 = v.lookup("state")
+  if f30.isSome:
     r.state = Opt.some(default(LogosNSModuleLoaderStateContext))
-    w.later(stepDecLogosNSModuleLoaderStateContext, f28.get, addr r.state.get)
+    w.later(stepDecLogosNSModuleLoaderStateContext, f30.get, addr r.state.get)
 
 proc toCbor*(x: LogosNSModuleLoaderRealizeRequest): CborValue =
   runEnc(stepEncLogosNSModuleLoaderRealizeRequest, addr x)
@@ -1499,8 +1529,8 @@ proc stepEncLogosNSModuleLoaderRealizeResponseAR0Map*(w: var EncWork, src: point
 proc stepDecLogosNSModuleLoaderRealizeResponseAR0Map*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderRealizeResponseAR0Map](dst)
   r[] = LogosNSModuleLoaderRealizeResponseAR0Map()
-  let f29 = v.lookup("error").get
-  w.later(stepDecLogosNSModuleLoaderError, f29, addr r.error)
+  let f31 = v.lookup("error").get
+  w.later(stepDecLogosNSModuleLoaderError, f31, addr r.error)
 
 proc toCbor*(x: LogosNSModuleLoaderRealizeResponseAR0Map): CborValue =
   runEnc(stepEncLogosNSModuleLoaderRealizeResponseAR0Map, addr x)
@@ -1525,8 +1555,8 @@ proc stepEncLogosNSModuleLoaderRealizeResponseAR1Map*(w: var EncWork, src: point
 proc stepDecLogosNSModuleLoaderRealizeResponseAR1Map*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderRealizeResponseAR1Map](dst)
   r[] = LogosNSModuleLoaderRealizeResponseAR1Map()
-  let f30 = v.lookup("realization").get
-  w.later(stepDecLogosNSModuleLoaderActiveRealization, f30, addr r.realization)
+  let f32 = v.lookup("realization").get
+  w.later(stepDecLogosNSModuleLoaderActiveRealization, f32, addr r.realization)
 
 proc toCbor*(x: LogosNSModuleLoaderRealizeResponseAR1Map): CborValue =
   runEnc(stepEncLogosNSModuleLoaderRealizeResponseAR1Map, addr x)
@@ -1551,8 +1581,8 @@ proc stepEncLogosNSModuleLoaderRealizeResponseAR2Map*(w: var EncWork, src: point
 proc stepDecLogosNSModuleLoaderRealizeResponseAR2Map*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderRealizeResponseAR2Map](dst)
   r[] = LogosNSModuleLoaderRealizeResponseAR2Map()
-  let f31 = v.lookup("realization").get
-  w.later(stepDecLogosNSModuleLoaderFailedRealization, f31, addr r.realization)
+  let f33 = v.lookup("realization").get
+  w.later(stepDecLogosNSModuleLoaderFailedRealization, f33, addr r.realization)
 
 proc toCbor*(x: LogosNSModuleLoaderRealizeResponseAR2Map): CborValue =
   runEnc(stepEncLogosNSModuleLoaderRealizeResponseAR2Map, addr x)
@@ -1617,8 +1647,8 @@ proc stepEncLogosNSModuleLoaderReleaseRequest*(w: var EncWork, src: pointer, dst
 proc stepDecLogosNSModuleLoaderReleaseRequest*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderReleaseRequest](dst)
   r[] = LogosNSModuleLoaderReleaseRequest()
-  let f32 = v.lookup("force")
-  if f32.isSome:
+  let f34 = v.lookup("force")
+  if f34.isSome:
     r.force = Opt.some(true)
   r.module_instance = decLogosNSRuntimeModuleInstanceId(v.lookup("module_instance").get)
   r.realization = decLogosNSModuleLoaderRealizationId(v.lookup("realization").get)
@@ -1667,8 +1697,8 @@ proc stepEncLogosNSModuleLoaderReleaseResponseAR1Map*(w: var EncWork, src: point
 proc stepDecLogosNSModuleLoaderReleaseResponseAR1Map*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderReleaseResponseAR1Map](dst)
   r[] = LogosNSModuleLoaderReleaseResponseAR1Map()
-  let f33 = v.lookup("error").get
-  w.later(stepDecLogosNSModuleLoaderError, f33, addr r.error)
+  let f35 = v.lookup("error").get
+  w.later(stepDecLogosNSModuleLoaderError, f35, addr r.error)
 
 proc toCbor*(x: LogosNSModuleLoaderReleaseResponseAR1Map): CborValue =
   runEnc(stepEncLogosNSModuleLoaderReleaseResponseAR1Map, addr x)
@@ -1693,8 +1723,8 @@ proc stepEncLogosNSModuleLoaderReleaseResponseAR2Map*(w: var EncWork, src: point
 proc stepDecLogosNSModuleLoaderReleaseResponseAR2Map*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleLoaderReleaseResponseAR2Map](dst)
   r[] = LogosNSModuleLoaderReleaseResponseAR2Map()
-  let f34 = v.lookup("realization").get
-  w.later(stepDecLogosNSModuleLoaderFailedRealization, f34, addr r.realization)
+  let f36 = v.lookup("realization").get
+  w.later(stepDecLogosNSModuleLoaderFailedRealization, f36, addr r.realization)
 
 proc toCbor*(x: LogosNSModuleLoaderReleaseResponseAR2Map): CborValue =
   runEnc(stepEncLogosNSModuleLoaderReleaseResponseAR2Map, addr x)
@@ -1800,11 +1830,11 @@ proc stepEncLogosNSModuleConfigurationConfigurationDeclaration*(w: var EncWork, 
 proc stepDecLogosNSModuleConfigurationConfigurationDeclaration*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleConfigurationConfigurationDeclaration](dst)
   r[] = LogosNSModuleConfigurationConfigurationDeclaration()
-  let f35 = v.lookup("default_value")
-  if f35.isSome:
-    r.default_value = Opt.some(decLogosNSModuleConfigurationConfigurationValue(f35.get))
-  let f36 = v.lookup("schema").get
-  w.later(stepDecLogosNSModuleConfigurationSchemaBinding, f36, addr r.schema)
+  let f37 = v.lookup("default_value")
+  if f37.isSome:
+    r.default_value = Opt.some(decLogosNSModuleConfigurationConfigurationValue(f37.get))
+  let f38 = v.lookup("schema").get
+  w.later(stepDecLogosNSModuleConfigurationSchemaBinding, f38, addr r.schema)
 
 proc toCbor*(x: LogosNSModuleConfigurationConfigurationDeclaration): CborValue =
   runEnc(stepEncLogosNSModuleConfigurationConfigurationDeclaration, addr x)
@@ -1832,8 +1862,8 @@ proc stepEncLogosNSModuleConfigurationConfigurationInput*(w: var EncWork, src: p
 proc stepDecLogosNSModuleConfigurationConfigurationInput*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleConfigurationConfigurationInput](dst)
   r[] = LogosNSModuleConfigurationConfigurationInput()
-  let f37 = v.lookup("schema_commitment").get
-  w.later(stepDecLogosNSModuleConfigurationSchemaCommitment, f37, addr r.schema_commitment)
+  let f39 = v.lookup("schema_commitment").get
+  w.later(stepDecLogosNSModuleConfigurationSchemaCommitment, f39, addr r.schema_commitment)
   r.value = decLogosNSModuleConfigurationConfigurationValue(v.lookup("value").get)
   r.value_revision = uint64(v.lookup("value_revision").get.uint)
 
@@ -1873,16 +1903,16 @@ proc stepEncLogosNSModuleConfigurationConfigurationState*(w: var EncWork, src: p
 proc stepDecLogosNSModuleConfigurationConfigurationState*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleConfigurationConfigurationState](dst)
   r[] = LogosNSModuleConfigurationConfigurationState()
-  let f38 = v.lookup("current")
-  if f38.isSome:
-    r.current = Opt.some(default(LogosNSModuleConfigurationValueRecord))
-    w.later(stepDecLogosNSModuleConfigurationValueRecord, f38.get, addr r.current.get)
-  let f39 = v.lookup("schema_commitment").get
-  w.later(stepDecLogosNSModuleConfigurationSchemaCommitment, f39, addr r.schema_commitment)
-  let f40 = v.lookup("staged")
+  let f40 = v.lookup("current")
   if f40.isSome:
+    r.current = Opt.some(default(LogosNSModuleConfigurationValueRecord))
+    w.later(stepDecLogosNSModuleConfigurationValueRecord, f40.get, addr r.current.get)
+  let f41 = v.lookup("schema_commitment").get
+  w.later(stepDecLogosNSModuleConfigurationSchemaCommitment, f41, addr r.schema_commitment)
+  let f42 = v.lookup("staged")
+  if f42.isSome:
     r.staged = Opt.some(default(LogosNSModuleConfigurationValueRecord))
-    w.later(stepDecLogosNSModuleConfigurationValueRecord, f40.get, addr r.staged.get)
+    w.later(stepDecLogosNSModuleConfigurationValueRecord, f42.get, addr r.staged.get)
   r.state_revision = uint64(v.lookup("state_revision").get.uint)
 
 proc toCbor*(x: LogosNSModuleConfigurationConfigurationState): CborValue =
@@ -1924,18 +1954,18 @@ proc stepEncLogosNSModuleConfigurationConfigurationStateSummary*(w: var EncWork,
 proc stepDecLogosNSModuleConfigurationConfigurationStateSummary*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleConfigurationConfigurationStateSummary](dst)
   r[] = LogosNSModuleConfigurationConfigurationStateSummary()
-  let f41 = v.lookup("current")
-  if f41.isSome:
-    r.current = Opt.some(default(LogosNSModuleConfigurationValueRecordMetadata))
-    w.later(stepDecLogosNSModuleConfigurationValueRecordMetadata, f41.get, addr r.current.get)
-  let f42 = v.lookup("schema_commitment")
-  if f42.isSome:
-    r.schema_commitment = Opt.some(default(LogosNSModuleConfigurationSchemaCommitment))
-    w.later(stepDecLogosNSModuleConfigurationSchemaCommitment, f42.get, addr r.schema_commitment.get)
-  let f43 = v.lookup("staged")
+  let f43 = v.lookup("current")
   if f43.isSome:
+    r.current = Opt.some(default(LogosNSModuleConfigurationValueRecordMetadata))
+    w.later(stepDecLogosNSModuleConfigurationValueRecordMetadata, f43.get, addr r.current.get)
+  let f44 = v.lookup("schema_commitment")
+  if f44.isSome:
+    r.schema_commitment = Opt.some(default(LogosNSModuleConfigurationSchemaCommitment))
+    w.later(stepDecLogosNSModuleConfigurationSchemaCommitment, f44.get, addr r.schema_commitment.get)
+  let f45 = v.lookup("staged")
+  if f45.isSome:
     r.staged = Opt.some(default(LogosNSModuleConfigurationValueRecordMetadata))
-    w.later(stepDecLogosNSModuleConfigurationValueRecordMetadata, f43.get, addr r.staged.get)
+    w.later(stepDecLogosNSModuleConfigurationValueRecordMetadata, f45.get, addr r.staged.get)
   r.state_revision = uint64(v.lookup("state_revision").get.uint)
 
 proc toCbor*(x: LogosNSModuleConfigurationConfigurationStateSummary): CborValue =
@@ -2008,12 +2038,12 @@ proc stepDecLogosNSModuleConfigurationSchemaBinding*(w: var DecWork, v: CborValu
   let r = cast[ptr LogosNSModuleConfigurationSchemaBinding](dst)
   r[] = LogosNSModuleConfigurationSchemaBinding()
   r.document = v.lookup("document").get.text
-  let f44 = v.lookup("live_reconfiguration")
-  if f44.isSome:
+  let f46 = v.lookup("live_reconfiguration")
+  if f46.isSome:
     r.live_reconfiguration = Opt.some(true)
   r.root = v.lookup("root").get.text
-  let f45 = v.lookup("schema_commitment").get
-  w.later(stepDecLogosNSModuleConfigurationSchemaCommitment, f45, addr r.schema_commitment)
+  let f47 = v.lookup("schema_commitment").get
+  w.later(stepDecLogosNSModuleConfigurationSchemaCommitment, f47, addr r.schema_commitment)
 
 proc toCbor*(x: LogosNSModuleConfigurationSchemaBinding): CborValue =
   runEnc(stepEncLogosNSModuleConfigurationSchemaBinding, addr x)
@@ -2108,13 +2138,13 @@ proc stepEncLogosNSModuleConfigurationValueRecord*(w: var EncWork, src: pointer,
 proc stepDecLogosNSModuleConfigurationValueRecord*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleConfigurationValueRecord](dst)
   r[] = LogosNSModuleConfigurationValueRecord()
-  let f46 = v.lookup("provenance").get
-  w.later(stepDecLogosNSModuleConfigurationProvenance, f46, addr r.provenance)
-  let f47 = v.lookup("schema_commitment").get
-  w.later(stepDecLogosNSModuleConfigurationSchemaCommitment, f47, addr r.schema_commitment)
+  let f48 = v.lookup("provenance").get
+  w.later(stepDecLogosNSModuleConfigurationProvenance, f48, addr r.provenance)
+  let f49 = v.lookup("schema_commitment").get
+  w.later(stepDecLogosNSModuleConfigurationSchemaCommitment, f49, addr r.schema_commitment)
   r.value = decLogosNSModuleConfigurationConfigurationValue(v.lookup("value").get)
-  let f48 = v.lookup("value_commitment").get
-  w.later(stepDecLogosNSModuleConfigurationValueCommitment, f48, addr r.value_commitment)
+  let f50 = v.lookup("value_commitment").get
+  w.later(stepDecLogosNSModuleConfigurationValueCommitment, f50, addr r.value_commitment)
   r.value_revision = uint64(v.lookup("value_revision").get.uint)
 
 proc toCbor*(x: LogosNSModuleConfigurationValueRecord): CborValue =
@@ -2146,12 +2176,12 @@ proc stepEncLogosNSModuleConfigurationValueRecordMetadata*(w: var EncWork, src: 
 proc stepDecLogosNSModuleConfigurationValueRecordMetadata*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSModuleConfigurationValueRecordMetadata](dst)
   r[] = LogosNSModuleConfigurationValueRecordMetadata()
-  let f49 = v.lookup("provenance").get
-  w.later(stepDecLogosNSModuleConfigurationProvenance, f49, addr r.provenance)
-  let f50 = v.lookup("schema_commitment").get
-  w.later(stepDecLogosNSModuleConfigurationSchemaCommitment, f50, addr r.schema_commitment)
-  let f51 = v.lookup("value_commitment").get
-  w.later(stepDecLogosNSModuleConfigurationValueCommitment, f51, addr r.value_commitment)
+  let f51 = v.lookup("provenance").get
+  w.later(stepDecLogosNSModuleConfigurationProvenance, f51, addr r.provenance)
+  let f52 = v.lookup("schema_commitment").get
+  w.later(stepDecLogosNSModuleConfigurationSchemaCommitment, f52, addr r.schema_commitment)
+  let f53 = v.lookup("value_commitment").get
+  w.later(stepDecLogosNSModuleConfigurationValueCommitment, f53, addr r.value_commitment)
   r.value_revision = uint64(v.lookup("value_revision").get.uint)
 
 proc toCbor*(x: LogosNSModuleConfigurationValueRecordMetadata): CborValue =
@@ -2220,9 +2250,9 @@ proc stepDecLogosNSRuntimeModuleProviderAddress*(w: var DecWork, v: CborValue, d
   let r = cast[ptr LogosNSRuntimeModuleProviderAddress](dst)
   r[] = LogosNSRuntimeModuleProviderAddress()
   r.provider = decLogosNSRuntimeModuleProviderId(v.lookup("provider").get)
-  let f52 = v.lookup("runtime_instance_id")
-  if f52.isSome:
-    r.runtime_instance_id = Opt.some(decLogosNSRuntimeRuntimeInstanceId(f52.get))
+  let f54 = v.lookup("runtime_instance_id")
+  if f54.isSome:
+    r.runtime_instance_id = Opt.some(decLogosNSRuntimeRuntimeInstanceId(f54.get))
 
 proc toCbor*(x: LogosNSRuntimeModuleProviderAddress): CborValue =
   runEnc(stepEncLogosNSRuntimeModuleProviderAddress, addr x)

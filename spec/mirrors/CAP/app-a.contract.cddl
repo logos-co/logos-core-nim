@@ -55,6 +55,7 @@ logos.capability_authority.module_execution_scope = {
     actions: [* ("start" / "stop")],
     ? modes: [* logos.capability_authority.execution_mode],
     ? placements: [* logos.capability_authority.hosted_placement],
+    ? host_groups: [* tstr .size (1..128)],
     ? package: tstr .size (1..128),
     ? version: tstr .size (1..128),
     ? artifact: logos.capability_authority.artifact_id,

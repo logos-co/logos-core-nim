@@ -65,7 +65,7 @@ import logos_sdk_common/base/testhooks
 export
   host, outcome.ErrorCode, plumbing.EngineError, plumbing.TerminationHook,
   plumbing.RetireHook, plumbing.InstanceHandoffInfo, CallRecordSink, Diagnostic,
-  PackagePin, RetainedPackageSelection
+  PackagePin, RetainedPackageSelection, HostGroupDef, HostGroupMember
 export
   remotesup.RemoteHooks, RemoteSign, RemoteNote, remoteLockDir, lockFileName,
   plumbing.RemotePersist, plumbing.ExposureField
@@ -760,6 +760,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
     requireHostAssignment: c.requireHostAssignment,
     hostChannels: c.hostChannels,
     resourceFolders: c.resourceFolders,
+    hostGroups: c.hostGroups,
     permissions: c.permissions,
     initialSettings: c.initialSettings,
     defaultPackagePermissions: c.defaultPackagePermissions,
@@ -1340,6 +1341,34 @@ proc runtimeSetResourceFolder*(
   if e == nil:
     return err(engineError(ecNotReady, "the Runtime has not started"))
   e.setResourceFolder(module, path)
+
+proc runtimeUpdateHostGroup*(
+    rt: ptr LogosRuntimeHandle, def: HostGroupDef
+): Result[uint64, EngineError] =
+  ## [AMEND RUNTIME §5.3; D32] In-process hosts only (not exported in
+  ## `liblogos_runtime`): validates and upserts a host-group definition,
+  ## invalidates cached execution decisions for the group, and triggers an
+  ## enforcement stop on any live/starting member no longer admitted.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.updateHostGroup(def)
+
+proc runtimeRemoveHostGroup*(
+    rt: ptr LogosRuntimeHandle, name: string
+): Result[uint64, EngineError] =
+  ## [AMEND RUNTIME §5.3; D32] In-process hosts only (not exported in
+  ## `liblogos_runtime`): removes host-group `name`, invalidates cached
+  ## execution decisions for it, and triggers an enforcement stop on every
+  ## live/starting member of the group.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.removeHostGroup(name)
 
 proc runtimeReplaceProtectedInput*(
     rt: ptr LogosRuntimeHandle, instance: string, data: openArray[byte]

@@ -45,6 +45,12 @@ lcn.carrier_message =
   lcn.carrier_applied /
   lcn.carrier_released /
   lcn.carrier_fatal /
+  lcn.carrier_group_hello /
+  lcn.carrier_group_hello_refused /
+  lcn.carrier_group_add_member /
+  lcn.carrier_group_member_ack /
+  lcn.carrier_group_member_ended /
+  lcn.carrier_group_shutdown /
   lcn.carrier_connect_route /
   lcn.carrier_connect_route_reply /
   lcn.carrier_rc_call /
@@ -287,6 +293,56 @@ lcn.carrier_released = {
 lcn.carrier_fatal = {
   kind: "fatal",
   message: tstr .size (0..512),
+}
+
+; Group control channel (fd 3 on `--group` Module Hosts; [AMEND LOADER §6.1]) ------
+
+; First frame on a group control channel (Runtime -> Group Host). Protocol
+; mismatch answers `group_hello_refused` and exits 3 (G1114).
+lcn.carrier_group_hello = {
+  kind: "group_hello",
+  protocol: tstr .size (1..128),
+}
+
+lcn.carrier_group_hello_refused = {
+  kind: "group_hello_refused",
+  host: tstr .size (1..128),
+  runtime: tstr .size (1..128),
+}
+
+; Runtime -> Group Host: add a member to the running host group. Accompanied
+; over SCM_RIGHTS by [member_carrier_fd] or [member_carrier_fd, listener_fd]
+; (1 or 2 fds; never a system listener fd). `module` and `module_instance` are
+; the Runtime-authenticated identity for host-program hooks (C3-C6).
+lcn.carrier_group_add_member = {
+  kind: "group_add_member",
+  member_seq: uint64,
+  module: tstr .size (1..64),
+  module_instance: tstr .size (1..128),
+  with_listener: bool,
+}
+
+; Group Host -> Runtime: acknowledges receipt of fds and member thread launch,
+; or reports an `on_member_add` hook refusal (`error` present).
+lcn.carrier_group_member_ack = {
+  kind: "group_member_ack",
+  member_seq: uint64,
+  ? error: tstr .size (0..512),
+}
+
+; Group Host -> Runtime: one member's `lcn_member_run` returned while the group
+; host continues running (`carrier_lost: true` when only that member's carrier
+; failed; [AMEND RUNTIME §4.2.1, §9.3.19]).
+lcn.carrier_group_member_ended = {
+  kind: "group_member_ended",
+  member_seq: uint64,
+  status: int32,
+  carrier_lost: bool,
+}
+
+; Runtime -> Group Host: orderly shutdown after the last live member released.
+lcn.carrier_group_shutdown = {
+  kind: "group_shutdown",
 }
 
 ; Lane 1, the host -> the Runtime --------------------------------------------------

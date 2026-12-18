@@ -1,0 +1,1244 @@
+## Host Groups end-to-end & unit suites (Phase 3 Step C3; DECISIONS D32):
+## covers all 12 acceptance rules from `basecamp-refactor-plan.md` §3 Phase 3,
+## review conditions `C3-C2`–`C3-C7`, and `Q-E` Option 1 (`A1` clean-start
+## fail-closed check).
+
+import std/os
+import unittest2
+import ../src/logos_core/directstatic
+
+when defined(windows) or defined(ios) or defined(android) or DirectStaticOnly:
+  suite "host.groups: shared Module Hosts (Phase 3 C3, D32)":
+    test "[LDR-A004] host groups are for POSIX hosted builds (Windows deferred to Phase 6)":
+      skip()
+else:
+  import
+    std/[algorithm, monotimes, sequtils, sets, strutils, tables, times, typedthreads]
+  import std/posix except Time
+  import logos_sdk_common/testing/repopaths
+  import ../src/logos_core/testing/sanitizerenv
+  import
+    ../src/logos_core/runtime/[
+      authscopes, authz, engine, host_config, hostgroups, hostlock, hostsup, realizer,
+      sidetable, store,
+    ]
+  from ../src/logos_core/authority/core as caCore import nil
+  from ../src/logos_core/authority/provider as caProvider import nil
+  from ../src/logos_core/authority/state_types as caState import nil
+  from ../src/logos_core/authority/scopes as caScopes import nil
+  from ../src/logos_core/loader/core as ldrCore import nil
+  from ../src/logos_core/loader/logos_module_loader_types as ldrTypes import nil
+  import ../src/logos_core/permissions
+  import logos_sdk_common/abi/types
+  import logos_sdk_common/cbor
+  import logos_sdk_common/crypto/blake3
+  import logos_sdk_common/iface/outcome
+  import logos_sdk_common/codegen/common_types
+  import logos_sdk_common/contracts/rc_types
+  import logos_sdk_common/pins
+  import
+    ./support/permfixture,
+    ../src/logos_core/testing/[modulehostbuild, shortdir],
+    logos_sdk_common/testing/kitruntime,
+    logos_sdk/testing/kitbuild
+  import logos_sdk/testing/fixtures/meter_impl
+  import logos_sdk/testing/generated/meter_module_calls
+
+  let
+    repo = repoRoot(1)
+    work = scratchBase(repo / "build") / hostFormDir("host_groups") / kitVariant
+  removeDir(work)
+  createDir(work)
+
+  include ./support/routefixture
+
+  let shortBase = makeShortBase("lcnhg", "/e999/12345678/logos_meter_module.sock")
+
+  let
+    hostProg = moduleHostProgram()
+    probeLib = buildKitLibrary("probe_impl.nim", "hgprobe")
+    meterLib = buildKitLibrary("meter_impl.nim", "hgmeter")
+
+  proc digestOf(path: string): array[32, byte] =
+    var h: Blake3Hasher
+    h.init()
+    let bytes = readFile(path)
+    h.update(bytes.toOpenArrayByte(0, bytes.high))
+    h.finish()
+
+  let
+    probeDigest = digestOf(probeLib)
+    meterDigest = digestOf(meterLib)
+
+  var seqNum = 0
+
+  proc freshDir(tag: string): string =
+    inc seqNum
+    result = work / (tag & "_" & $seqNum)
+    removeDir(result)
+    createDir(result)
+
+  proc noHostLeft(): bool =
+    waitUntil(
+      proc(): bool =
+        hostPids(hostProg).len == 0
+    )
+
+  proc probeRec(state = "p", placement = "process"): ModuleRecord =
+    ModuleRecord(
+      module: "probe_module",
+      strategy: stHostedDynamic,
+      placement: placement,
+      artifact: ArtifactRecord(
+        id: "hgprobe", localPath: probeLib, hash: probeDigest, hashSuite: HashSuiteId
+      ),
+      stateAssignment: Opt.some(state),
+    )
+
+  proc meterRec(state = "m", placement = "process"): ModuleRecord =
+    ModuleRecord(
+      module: "meter_module",
+      strategy: stHostedDynamic,
+      placement: placement,
+      artifact: ArtifactRecord(
+        id: "hgmeter", localPath: meterLib, hash: meterDigest, hashSuite: HashSuiteId
+      ),
+      primaryContract: Opt.some(meterRoot),
+      stateAssignment: Opt.some(state),
+    )
+
+  proc probeMember(): HostGroupMember =
+    HostGroupMember(module: "probe_module", bootstrapDigest: Opt.some(@probeDigest))
+
+  proc meterMember(): HostGroupMember =
+    HostGroupMember(module: "meter_module", bootstrapDigest: Opt.some(@meterDigest))
+
+  proc groupDef(
+      name = "ui",
+      members: seq[HostGroupMember] = @[probeMember(), meterMember()],
+      controls: seq[PermissionSetting] = @[],
+      allowSoloFallback = false,
+      program = Opt.none(string),
+  ): HostGroupDef =
+    HostGroupDef(
+      name: name,
+      placement: "process",
+      program: program,
+      controls: controls,
+      members: members,
+      allowSoloFallback: allowSoloFallback,
+    )
+
+  proc prepareAt(cfg: EngineConfig, state: string, commands: varargs[string]): string =
+    result = cfg.stateRoot.get / state
+    createDir(result)
+    writeFile(result / "probe.cmd", commands.join("\n") & "\n")
+
+  proc readLinesSafe(path: string): seq[string] =
+    if not fileExists(path):
+      return @[]
+    try:
+      for l in readFile(path).splitLines:
+        if l.len > 0:
+          result.add(l)
+    except IOError, OSError:
+      discard
+
+  proc baseCfg(
+      dir: string,
+      groups: seq[HostGroupDef] = @[],
+      withStore = false,
+      profile: ProfileSource = nil,
+      initial: seq[InitialSettings] = @[],
+      stopMs = 5000,
+      extraStatics: seq[StaticRegistration] = @[],
+  ): EngineConfig =
+    result = config(extra = extraStatics)
+    result.workDir = dir / "work"
+    createDir(result.workDir)
+    result.stateRoot = Opt.some(dir / "state")
+    createDir(result.stateRoot.get)
+    if withStore:
+      result.storeDir = Opt.some(dir / "store")
+      createDir(result.storeDir.get)
+      setFilePermissions(result.storeDir.get, {fpUserRead, fpUserWrite, fpUserExec})
+    result.endpointDir = shortBase / ("g" & $seqNum)
+    result.moduleHost = Opt.some(hostProg)
+    result.moduleHostEnv = @SanitizerEnv
+    result.hostGroups = groups
+    result.stopDeadline = initDuration(milliseconds = stopMs)
+    result.permissions = profile
+    result.initialSettings = initial
+
+  proc ambientSetting(): PermissionSetting =
+    PermissionSetting(permission: HostAmbient, constraints: HostAmbientConstraints)
+
+  proc displaySetting(): PermissionSetting =
+    PermissionSetting(permission: Display, constraints: encodeCbor(cborMap()))
+
+  proc summaryViaRc(
+      rc: ptr LogosRuntimeControlBinding, rtId, targetId: string
+  ): Result[LogosNSRuntimeControlGetExecutionSummaryResponse, RcResult] =
+    let req = LogosNSRuntimeControlGetExecutionSummaryRequest(
+      target: LogosNSRuntimeModuleInstanceAddress(
+        runtime_instance_id: rtId, module_instance_id: targetId
+      )
+    )
+    let r = rcCall(rc, "get_execution_summary", encode(req).tryGet)
+    if r.code != ecOk:
+      return err(r)
+    ok(LogosNSRuntimeControlGetExecutionSummaryResponse.decode(r.response).tryGet)
+
+  proc startViaRc(
+      rc: ptr LogosRuntimeControlBinding, module, targetId: string
+  ): RcResult =
+    let req = LogosNSRuntimeControlStartModuleRequest(
+      module: module, instance: Opt.some(targetId)
+    )
+    rcCall(rc, "start_module", encode(req).tryGet)
+
+  proc stopViaRc(
+      rc: ptr LogosRuntimeControlBinding, module, targetId: string
+  ): RcResult =
+    let req = LogosNSRuntimeControlStopModuleRequest(
+      module: module, instance: Opt.some(targetId)
+    )
+    rcCall(rc, "stop_module", encode(req).tryGet)
+
+  proc updatePermsViaRc(
+      rc: ptr LogosRuntimeControlBinding,
+      rtId, targetId: string,
+      rev: uint64,
+      perms: seq[PermissionSetting],
+  ): Result[LogosNSRuntimeControlUpdatePermissionSettingsResponse, RcResult] =
+    var rcPerms: seq[LogosNSRuntimeControlPermissionSetting]
+    for p in perms:
+      rcPerms.add(
+        LogosNSRuntimeControlPermissionSetting(
+          permission: p.permission, constraints: p.constraints
+        )
+      )
+    let req = LogosNSRuntimeControlUpdatePermissionSettingsRequest(
+      target: LogosNSRuntimeModuleInstanceAddress(
+        runtime_instance_id: rtId, module_instance_id: targetId
+      ),
+      expected_revision: rev,
+      permissions: rcPerms,
+    )
+    let r = rcCall(rc, "update_permission_settings", encode(req).tryGet)
+    if r.code != ecOk:
+      return err(r)
+    ok(LogosNSRuntimeControlUpdatePermissionSettingsResponse.decode(r.response).tryGet)
+
+  proc cborSorted(items: seq[CborValue]): CborValue =
+    var sortedItems = items
+    sortedItems.sort(
+      proc(a, b: CborValue): int =
+        let ea = encodeCbor(a)
+        let eb = encodeCbor(b)
+        let n = min(ea.len, eb.len)
+        for i in 0 ..< n:
+          if ea[i] != eb[i]:
+            return cmp(ea[i], eb[i])
+        cmp(ea.len, eb.len)
+    )
+    cborArray(sortedItems)
+
+  proc policyBytes(rules: seq[CborValue]): seq[byte] =
+    encodeCbor(
+      cborMap(
+        [
+          (cbor("format"), cbor("logos-core-nim.authority-policy.v1")),
+          (cbor("source"), cbor("hg-test")),
+          (cbor("rules"), cborSorted(rules)),
+        ]
+      )
+    )
+
+  proc allowAllRcRule(consumer: string): CborValue =
+    cborMap(
+      [
+        (cbor("kind"), cbor("allow")),
+        (cbor("subject"), cborMap([(cbor("instances"), cborArray([cbor(consumer)]))])),
+        (
+          cbor("scopes"),
+          cborArray(
+            [
+              cborMap(
+                [
+                  (cbor("kind"), cbor("runtime-control")),
+                  (
+                    cbor("methods"),
+                    cborSorted(
+                      @[
+                        cbor("get_self"),
+                        cbor("start_module"),
+                        cbor("stop_module"),
+                        cbor("get_execution_summary"),
+                        cbor("get_execution_permissions"),
+                        cbor("get_permission_settings"),
+                        cbor("update_permission_settings"),
+                      ]
+                    ),
+                  ),
+                ]
+              )
+            ]
+          ),
+        ),
+      ]
+    )
+
+  proc execRule(
+      effect, consumer, targetModule: string,
+      actions: seq[string],
+      hostGroups: Opt[seq[string]] = Opt.none(seq[string]),
+  ): CborValue =
+    var scopeEntries = @[
+      (cbor("kind"), cbor("module-execution")),
+      (cbor("targets"), cborMap([(cbor("modules"), cborArray([cbor(targetModule)]))])),
+      (cbor("actions"), cborSorted(actions.mapIt(cbor(it)))),
+      (cbor("modes"), cborArray([cbor("local-transport")])),
+      (cbor("placements"), cborArray([cbor("process")])),
+    ]
+    if hostGroups.isSome:
+      scopeEntries.add(
+        (cbor("host_groups"), cborSorted(hostGroups.get.mapIt(cbor(it))))
+      )
+    cborMap(
+      [
+        (cbor("kind"), cbor(effect)),
+        (cbor("subject"), cborMap([(cbor("instances"), cborArray([cbor(consumer)]))])),
+        (cbor("scopes"), cborArray([cborMap(scopeEntries)])),
+      ]
+    )
+
+  suite "host.groups: shared Module Hosts (Phase 3 C3, D32)":
+    test "[LDR-A007] [LDR-A008] [LDR-A012] [LDR-A013] [LDR-A016] [LDR-A019] [LDR-A020] [RUN-A001] [TRN-A001] HG-01: group object, join to running host, shared PID, independent routes, last-member release ends host":
+      let dir = freshDir("hg01")
+      var cfg = baseCfg(dir, groups = @[groupDef("ui")])
+      cfg.routing = @[RoutingRule(callee: "meter_module", mode: rmLocalTransport)]
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+
+      let pDir = cfg.prepareAt("p1", "rc get_self a0")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      let (_, rcCtl) = startClient(e, "ctl")
+
+      check e.start("p1").isOk
+      let pid1 = e.groupPidForTests("p1")
+      check pid1.len > 0
+
+      # Second member joins the ALREADY-RUNNING group host with its own provider listener
+      check e.start("m1").isOk
+      let pid2 = e.groupPidForTests("m1")
+      check pid2 == pid1
+
+      # Verify independent identity from probe's get_self
+      let outLines = readLinesSafe(pDir / "rc")
+      check outLines.len > 0
+      let selfParts = outLines[0].splitWhitespace
+      check selfParts.len >= 2 and selfParts[0] == "0"
+      let selfBytes = parseHexStr(selfParts[1]).mapIt(byte(it))
+      let selfResp = LogosNSRuntimeControlGetSelfResponse.decode(selfBytes).tryGet
+      check selfResp.consumer.module_instance_id == "p1"
+
+      # Verify m1's transferred listener serves routes cleanly while sharing process with p1
+      let rId = rcCtl.routeId("k1")
+      var h = rcCtl.handle(rId)
+      let reading = h.read(1'u32)
+      check reading.isOk
+      h.release()
+
+      # Releasing m1 keeps p1 alive in the exact same group host PID
+      check e.stop("m1").isOk
+      check e.view("m1").get.state == msUnloaded
+      check e.view("p1").get.state == msReady
+      check e.groupPidForTests("p1") == pid1
+
+      # Releasing p1 (last member) ends the shared host process
+      check e.stop("p1").isOk
+      check e.view("p1").get.state == msUnloaded
+      check noHostLeft()
+
+    test "[LDR-A001] [LDR-A002] [LDR-A004] [LDR-A005] HG-02: capabilities advertise host_groups & force_release; Loader refuses unadvertised or unknown group":
+      let dir = freshDir("hg02")
+      var rNoGroup = newRealizer(dir / "w1", Opt.none(string))
+      check rNoGroup.registerDriver(
+        StrategyDriver(
+          strategy: stHostedDynamic,
+          placements: @["process"],
+          hostGroups: false,
+          forceRelease: true,
+        )
+      ).isOk
+      var reqUnadv = RealizeRequest(
+        moduleInstance: "x1",
+        descriptor: probeRec("s1").descriptor,
+        hostGroup: Opt.some("ui"),
+      )
+      let resUnadv = rNoGroup.begin(reqUnadv)
+      check resUnadv.isErr
+      check resUnadv.error.code == lecUnsupportedStrategy
+
+      let reg = newSharedGroupRegistry(@[groupDef("known")])
+      defer:
+        reg.destroy()
+      let side = newSideTable()
+      defer:
+        freeSideTable(side)
+      let lc = ldrCore.openCore(
+        ldrCore.CoreConfig(
+          workDir: dir / "w2", side: side, hosted: true, groupRegistry: reg
+        )
+      ).tryGet
+      defer:
+        ldrCore.closeCore(lc)
+      let caps = ldrCore.capabilities(lc).get
+      check caps.forceRelease
+      check caps.hostedHostGroups
+      let badReq = RealizeRequest(
+        moduleInstance: "x2",
+        descriptor: probeRec("s2").descriptor,
+        hostGroup: Opt.some("nonexistent"),
+      )
+      let badRes = ldrCore.beginRealize(lc, badReq, handoff = true)
+      check badRes.kind == ldrCore.pkDone
+      check badRes.outcome.isErr
+      check badRes.outcome.error.code == lecRealizationFailed
+
+    test "[LDR-A009] [LDR-A015] [RUN-A011] [RUN-A012] HG-03: shared fate on SIGKILL and C3-C4 bystander host-terminated + kept intent on offender overrun":
+      # Part A: SIGKILL of shared host fails all members with host-terminated + kept intent
+      block:
+        let dir = freshDir("hg03a")
+        let cfg = baseCfg(dir, groups = @[groupDef("ui")])
+        let e = openEngine(cfg).tryGet
+        defer:
+          e.shutdown()
+          discard e.close()
+          check noHostLeft()
+
+        discard cfg.prepareAt("p1")
+        discard cfg.prepareAt("p2")
+        check e.create(probeRec("p1"), "p1").isOk
+        check e.create(probeRec("p2"), "p2").isOk
+        check e.start("p1").isOk
+        check e.start("p2").isOk
+        let pidStr = e.groupPidForTests("p1")
+        check pidStr == e.groupPidForTests("p2")
+        let pid = Pid(parseInt(pidStr))
+        check posix.kill(pid, SIGKILL) == 0
+
+        check waitUntil(
+          proc(): bool =
+            e.view("p1").get.state == msError and e.view("p2").get.state == msError
+        )
+        let v1 = e.view("p1").get
+        let v2 = e.view("p2").get
+        check v1.failure.isSome and v1.failure.get.kind == fkHostTerminated
+        check v2.failure.isSome and v2.failure.get.kind == fkHostTerminated
+        check v1.execution.intent == inRequested
+        check v2.execution.intent == inRequested
+
+      # Part B (C3-C4): offender p2 hangs in _MODULE_destroy past stopDeadline;
+      # Runtime terminates the group host -> bystander p1 MUST get msError +
+      # fkHostTerminated + kept intent, while offender p2 finishes stopping.
+      block:
+        let dir = freshDir("hg03b")
+        let cfg = baseCfg(dir, groups = @[groupDef("ui")], stopMs = 250)
+        let e = openEngine(cfg).tryGet
+        defer:
+          e.shutdown()
+          discard e.close()
+          check noHostLeft()
+
+        discard cfg.prepareAt("p1")
+        discard cfg.prepareAt("p2", "block-destroy")
+        check e.create(probeRec("p1"), "p1").isOk
+        check e.create(probeRec("p2"), "p2").isOk
+        check e.start("p1").isOk
+        check e.start("p2").isOk
+        check e.groupPidForTests("p1") == e.groupPidForTests("p2")
+
+        discard e.stop("p2")
+        check waitUntil(
+          proc(): bool =
+            e.view("p1").get.state == msError and e.view("p2").get.state == msUnloaded
+        )
+        let v1 = e.view("p1").get
+        check v1.failure.isSome and v1.failure.get.kind == fkHostTerminated
+        check v1.execution.intent == inRequested
+        check v1.intentOrigin.host == true
+
+    test "[CAP-A001] [CAP-A002] [CAP-A003] [CAP-A004] [LDR-A021] [RUN-A007] HG-04: shared_host, absent=none, denial naming group, C3-C2 aaStop, and C3-C3 solo fallback & fitsSoloExecution":
+      let pBytes = policyBytes(
+        @[
+          allowAllRcRule("ctl_no_grp"),
+          allowAllRcRule("ctl_with_grp"),
+          allowAllRcRule("ctl_denied"),
+          execRule("allow", "ctl_no_grp", "probe_module", @["start", "stop"]),
+          execRule(
+            "allow",
+            "ctl_with_grp",
+            "probe_module",
+            @["start", "stop"],
+            hostGroups = Opt.some(@["ui"]),
+          ),
+          execRule("allow", "ctl_denied", "probe_module", @["start", "stop"]),
+          execRule("deny", "ctl_denied", "probe_module", @["start"]),
+        ]
+      )
+      let dir2 = freshDir("hg04")
+      var cfg2 = baseCfg(
+        dir2,
+        groups =
+          @[groupDef("ui", members = @[probeMember()], allowSoloFallback = false)],
+        extraStatics = @[caProvider.caStaticRegistration()],
+      )
+      let caStateDir = cfg2.stateRoot.get / "ca_s"
+      createDir(caStateDir)
+      setFilePermissions(caStateDir, {fpUserRead, fpUserWrite, fpUserExec})
+      cfg2.authority = Opt.some(AuthorityPolicy(instance: "ca"))
+      let caFacts2 = newSharedFacts(cfg2.runtimeInstanceId)
+      cfg2.facts = caFacts2
+      check caProvider.wireAuthority(
+        caStateDir,
+        caProvider.AuthorityWiring(
+          runtimeId: cfg2.runtimeInstanceId, policy: pBytes, facts: caFacts2
+        ),
+      ).isOk
+      defer:
+        caProvider.unwireAuthority(caStateDir)
+        freeSharedFacts(caFacts2)
+
+      let e2 = openEngine(cfg2).tryGet
+      defer:
+        e2.shutdown()
+        discard e2.close()
+        check noHostLeft()
+
+      let caModRec = ModuleRecord(
+        module: AuthorityModule,
+        strategy: stDirectStatic,
+        binding: AuthorityModule,
+        primaryContract: Opt.some(toDigest(caRoots().contract).get),
+        stateAssignment: Opt.some("ca_s"),
+      )
+      check e2.create(caModRec, "ca").isOk
+      check e2.start("ca").isOk
+      check waitUntil(
+        proc(): bool =
+          e2.authorityBound()[0]
+      )
+
+      let (_, rcNoGrp) = startClient(e2, "ctl_no_grp")
+      let (_, rcWithGrp) = startClient(e2, "ctl_with_grp")
+      let (_, rcDenied) = startClient(e2, "ctl_denied")
+      let rtId = e2.runtimeInstanceId
+
+      discard cfg2.prepareAt("p1")
+      check e2.create(probeRec("p1"), "p1").isOk
+
+      # Rule 4: ctl_no_grp has absent host_groups -> denied, message names "ui"!
+      let deniedStart = startViaRc(rcNoGrp, "probe_module", "p1")
+      check deniedStart.code == ecNotAuthorised
+      check "ui" in deniedStart.message
+
+      # ctl_with_grp has host_groups: ["ui"] -> allowed!
+      let okStart = startViaRc(rcWithGrp, "probe_module", "p1")
+      check okStart.isAccepted
+      check waitUntil(
+        proc(): bool =
+          e2.view("p1").get.state == msReady
+      )
+
+      # Rule 3: get_execution_summary reports shared_host: true while in group
+      let sumLive = summaryViaRc(rcWithGrp, rtId, "p1").tryGet
+      check sumLive.selection.isSome
+      let impLive = sumLive.selection.get.implementation
+      check impLive.kind ==
+        LogosNSRuntimeControlExecutionSelectionImplementationChoiceKind.Hosted_dynamic
+      check impLive.arm_Hosted_dynamic.shared_host == Opt.some(true)
+
+      # C3-C2: ctl_no_grp (without host_groups: ["ui"] on stop) MUST NOT stop p1!
+      let deniedStop = stopViaRc(rcNoGrp, "probe_module", "p1")
+      check deniedStop.code == ecNotAuthorised
+      check e2.view("p1").get.state == msReady
+
+      # C3-C2: ctl_with_grp (with host_groups: ["ui"] on stop) CAN stop p1!
+      check stopViaRc(rcWithGrp, "probe_module", "p1").isAccepted
+      check waitUntil(
+        proc(): bool =
+          e2.view("p1").get.state == msUnloaded
+      )
+
+      # Rule 3: once unloaded, shared_host is absent!
+      let sumUnloaded = summaryViaRc(rcWithGrp, rtId, "p1").tryGet
+      check sumUnloaded.selection.get.implementation.arm_Hosted_dynamic.shared_host.isNone
+
+      # C3-C3 (built-in CA azDeny solo fallback): enable allow_solo_fallback on "ui"
+      check e2.updateHostGroup(
+        groupDef("ui", members = @[probeMember()], allowSoloFallback = true)
+      ).isOk
+      # ctl_no_grp gets azDeny on group "ui" -> falls back to solo process!
+      check startViaRc(rcNoGrp, "probe_module", "p1").isAccepted
+      check waitUntil(
+        proc(): bool =
+          e2.view("p1").get.state == msReady
+      )
+      let sumSolo = summaryViaRc(rcWithGrp, rtId, "p1").tryGet
+      check sumSolo.selection.get.implementation.arm_Hosted_dynamic.shared_host.isNone
+      check e2.groupPidForTests("p1").len == 0
+      check stopViaRc(rcNoGrp, "probe_module", "p1").isAccepted
+      check waitUntil(
+        proc(): bool =
+          e2.view("p1").get.state == msUnloaded
+      )
+
+      # C3-C3 (explicit deny blocks solo fallback!): ctl_denied has module-wide deny
+      let deniedFb = startViaRc(rcDenied, "probe_module", "p1")
+      check deniedFb.code == ecNotAuthorised
+
+      # C3-C3 (unit check of fitsSoloExecution for narrowed-Allow external/mock CA):
+      let q = AuthzRequest(
+        action: aaExecute,
+        operation: "execute",
+        consumer: "ctl_no_grp",
+        target: "p1",
+        instance: "p1",
+        module: "probe_module",
+        hosted: true,
+        placement: "process",
+        hostGroup: "ui",
+      )
+      let qBytes = encodeRequest(q, rtId).tryGet
+      let soloQ = AuthzRequest(
+        action: aaExecute,
+        operation: "execute",
+        consumer: "ctl_no_grp",
+        target: "p1",
+        instance: "p1",
+        module: "probe_module",
+        hosted: true,
+        placement: "process",
+        hostGroup: "",
+      )
+      let soloEv = evaluateRequest(soloQ, rtId).tryGet
+      let ansSoloNarrow = AuthzAnswer(
+        outcome: azAllow,
+        narrowed: true,
+        allowed: soloEv.scopes.mapIt(caScopes.encode(it).tryGet),
+      )
+      check fitsSoloExecution(ansSoloNarrow, qBytes, rtId)
+      let wrongPlaceQ = AuthzRequest(
+        action: aaExecute,
+        operation: "execute",
+        consumer: "ctl_no_grp",
+        target: "p1",
+        instance: "p1",
+        module: "probe_module",
+        hosted: true,
+        placement: "sandbox",
+        hostGroup: "",
+      )
+      let wrongEv = evaluateRequest(wrongPlaceQ, rtId).tryGet
+      let ansWrongPlace = AuthzAnswer(
+        outcome: azAllow,
+        narrowed: true,
+        allowed: wrongEv.scopes.mapIt(caScopes.encode(it).tryGet),
+      )
+      check not fitsSoloExecution(ansWrongPlace, qBytes, rtId)
+
+    test "[RUN-A011] HG-05: member ending alone (carrier lost while shared host continues) classifies as other; peer stays ready":
+      let dir = freshDir("hg05")
+      let cfg = baseCfg(dir, groups = @[groupDef("ui")])
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+
+      discard cfg.prepareAt("p1")
+      discard cfg.prepareAt("p2")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(probeRec("p2"), "p2").isOk
+      check e.start("p1").isOk
+      check e.start("p2").isOk
+      let pid = e.groupPidForTests("p1")
+      check pid == e.groupPidForTests("p2")
+
+      # Break ONLY p2's member carrier while group host stays running
+      check e.breakMemberCarrierForTests("p2").isOk
+
+      check waitUntil(
+        proc(): bool =
+          e.view("p2").get.state == msUnloaded and e.view("p2").get.failure.isSome
+      )
+      let v2 = e.view("p2").get
+      check v2.failure.get.kind == fkOther
+      check v2.execution.intent == inRequested
+      # Peer p1 is untouched in the exact same shared host PID!
+      check e.view("p1").get.state == msReady
+      check e.groupPidForTests("p1") == pid
+
+    test "[RUN-A002] [RUN-A006] [RUN-A007] HG-06: changed-definition rule — added member cannot join pre-change host; joins once host restarts":
+      let dir = freshDir("hg06")
+      let cfg = baseCfg(dir, groups = @[groupDef("ui", members = @[probeMember()])])
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      check e.start("p1").isOk
+      let oldPid = e.groupPidForTests("p1")
+      check oldPid.len > 0
+
+      # Update group "ui" to add meter_module while p1's pre-change host is running
+      check e.updateHostGroup(groupDef("ui", members = @[probeMember(), meterMember()])).isOk
+
+      check e.view("p1").get.state == msReady
+      check e.groupPidForTests("p1") == oldPid
+
+      # m1 (added by the change) MUST NOT join p1's pre-change host!
+      let mStart = e.start("m1")
+      check mStart.isErr
+      check mStart.error.code == ecNotReady
+
+      # Once p1 stops and pre-change host exits, both m1 and p1 start in a new host
+      check e.stop("p1").isOk
+      check noHostLeft()
+      check e.start("m1").isOk
+      check e.start("p1").isOk
+      let newPid = e.groupPidForTests("m1")
+      check newPid.len > 0
+      check newPid != oldPid
+      check e.groupPidForTests("p1") == newPid
+
+    test "[LDR-A017] [LDR-A018] [RUN-A013] HG-07: pending-force rule (C3-C5 Runtime retry loop + live direct retained failed record)":
+      # Part A (C3-C5 end-to-end Runtime retry loop):
+      block:
+        let dir = freshDir("hg07a")
+        let cfg = baseCfg(dir, groups = @[groupDef("ui")])
+        let e = openEngine(cfg).tryGet
+        defer:
+          e.shutdown()
+          discard e.close()
+          check noHostLeft()
+
+        discard cfg.prepareAt("p1")
+        discard cfg.prepareAt("p2")
+        check e.create(probeRec("p1"), "p1").isOk
+        check e.create(probeRec("p2"), "p2").isOk
+        check e.start("p1").isOk
+        check e.start("p2").isOk
+        let pid = e.groupPidForTests("p1")
+        check pid == e.groupPidForTests("p2")
+
+        # Force release p2 while p1 is still live -> Loader records p2 pendingForce
+        # and returns failed record; Runtime retains p2 (NOT cleanup-failed!), p1 stays ready!
+        check e.forceReleaseForTests("p2").isOk
+        sleep(100)
+        check e.view("p1").get.state == msReady
+        check e.groupPidForTests("p1") == pid
+        let v2Mid = e.view("p2").get
+        check v2Mid.failure.isNone or v2Mid.failure.get.kind != fkCleanupFailed
+
+        # Now stop p1 normally -> Loader terminates group host on p1's finishRelease
+        # and Runtime automatically retries p2's pending force release -> both absent!
+        check e.stop("p1").isOk
+        check waitUntil(
+          proc(): bool =
+            not e.cleanupPending("p2") and noHostLeft()
+        )
+        check e.view("p1").get.state == msUnloaded
+
+      # Part B (direct Realizer unit check: live direct force retains failed record):
+      block:
+        let dir = freshDir("hg07b")
+        var r = newRealizer(dir / "w", Opt.none(string))
+        check r.registerDriver(
+          StrategyDriver(
+            strategy: stHostedDynamic,
+            placements: @["process"],
+            hostGroups: true,
+            forceRelease: true,
+          )
+        ).isOk
+        let stReg = checkStaticRegistration("client", clientTable()).tryGet
+        check r.registerStatic(stReg).isOk
+        var svc = InitServices(
+          runtimeControl: addr rcBinding,
+          publish: publishOp,
+          publishUserData: addr publishState,
+          invocationAccess:
+            LogosInvocationAccess(state: addr accessState, current: currentOp),
+        )
+        let req = RealizeRequest(
+          moduleInstance: "d1", descriptor: client().descriptor, services: svc
+        )
+        let step = r.begin(req).tryGet
+        let binding =
+          case step.kind
+          of skBind:
+            let br = runBind(step.spec)
+            r.storeBinding(br).tryGet
+          of skInit:
+            step.binding
+          else:
+            raiseAssert "unexpected step kind"
+        let h = r.prepareInit(req, binding).tryGet
+        let fakeCtx = cast[ptr LogosModuleContext](0x1000'u)
+        var orphan: ptr LogosModuleContext
+        let made = r.completeInit(h, LogosResult(code: 0), fakeCtx, orphan)
+        check made.isOk
+        let td = r.beginRelease(made.get.id, "d1", force = true).tryGet
+        check td.isSome and td.get.pendingFailed.isSome
+        let stRec = r.getStatus("d1", Opt.none(string)).tryGet
+        check stRec.status == rsFailed
+
+    test "[RUN-A006] [RUN-A011] HG-08: member stopped with authority-revoked when its group no longer admits it; peer keeps running":
+      let dir = freshDir("hg08")
+      let cfg = baseCfg(dir, groups = @[groupDef("ui")])
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      check e.start("p1").isOk
+      check e.start("m1").isOk
+      let pid = e.groupPidForTests("p1")
+      check pid == e.groupPidForTests("m1")
+
+      # Update group "ui" removing meter_module while keeping probe_module
+      check e.updateHostGroup(groupDef("ui", members = @[probeMember()])).isOk
+
+      check waitUntil(
+        proc(): bool =
+          e.view("m1").get.state == msUnloaded
+      )
+      let vm = e.view("m1").get
+      check vm.failure.isSome and vm.failure.get.kind == fkAuthorityRevoked
+      check vm.execution.intent == inRequested
+
+      # Peer p1 stays running in the same shared host!
+      check e.view("p1").get.state == msReady
+      check e.groupPidForTests("p1") == pid
+
+      # Remove group "ui" altogether -> p1 stops with authority-revoked & host exits
+      check e.removeHostGroup("ui").isOk
+      check waitUntil(
+        proc(): bool =
+          e.view("p1").get.state == msUnloaded
+      )
+      let vp = e.view("p1").get
+      check vp.failure.isSome and vp.failure.get.kind == fkAuthorityRevoked
+      check vp.execution.intent == inRequested
+      check noHostLeft()
+
+    test "[LDR-A006] [RUN-A003] [RUN-A005] [BCP-A001] HG-09: signer/digest XOR check, wrong digest refused admission, forbidden system/orchestration modules rejected":
+      let dir = freshDir("hg09")
+      var wrongDigest: array[32, byte]
+      wrongDigest[0] = 0xFF'u8
+      let wrongMember =
+        HostGroupMember(module: "probe_module", bootstrapDigest: Opt.some(@wrongDigest))
+      let cfg = baseCfg(dir, groups = @[groupDef("ui", members = @[wrongMember])])
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.start("p1").isOk
+      check e.groupPidForTests("p1").len == 0
+
+      var fakeSigner = newSeq[byte](48)
+      fakeSigner[0] = 0xAA'u8
+      let signerOnly =
+        HostGroupMember(module: "probe_module", signer: Opt.some(fakeSigner))
+      check not groupDef("g", members = @[signerOnly]).admitsMember(
+        "probe_module",
+        packageBacked = false,
+        signerKey = fakeSigner,
+        artifactHash = @probeDigest,
+      )
+      check not groupDef("g", members = @[probeMember()]).admitsMember(
+        "probe_module",
+        packageBacked = true,
+        signerKey = fakeSigner,
+        artifactHash = @probeDigest,
+      )
+
+      var forbidden = initHashSet[string]()
+      forbidden.incl(LoaderModuleName)
+      forbidden.incl(AuthorityModule)
+      forbidden.incl("orch_mod")
+      for badMod in [LoaderModuleName, AuthorityModule, "orch_mod"]:
+        let badDef = HostGroupDef(
+          name: "bad",
+          placement: "process",
+          members:
+            @[HostGroupMember(module: badMod, bootstrapDigest: Opt.some(@probeDigest))],
+        )
+        check validateHostGroupDef(
+          badDef, NoProfile, true, initHashSet[string](), forbidden
+        ).isErr
+
+      check checkCrossGroupUniqueness(
+        @[
+          groupDef("g1", members = @[probeMember()]),
+          groupDef("g2", members = @[probeMember()]),
+        ]
+      ).isErr
+
+    test "[LDR-A003] [CAP-A002] HG-10: refusal of every placement other than process (config, CA scope, Loader realize)":
+      for badPlace in ["sandbox", "container", ""]:
+        let badDef =
+          HostGroupDef(name: "g", placement: badPlace, members: @[probeMember()])
+        check validateHostGroupDef(
+          badDef, NoProfile, true, initHashSet[string](), initHashSet[string]()
+        ).isErr
+
+      var meBadPlace = caScopes.LogosNSCapabilityAuthorityModuleExecutionScope(
+        runtime: "0b6f2d4e-8a1c-4f3b-9d2e-7c5a1b3e9f40",
+        module: "probe_module",
+        actions: @[
+          caScopes.LogosNSCapabilityAuthorityModuleExecutionScopeActionsLIChoice(
+            kind:
+              caScopes.LogosNSCapabilityAuthorityModuleExecutionScopeActionsLIChoiceKind.Start
+          )
+        ],
+        modes: Opt.some(
+          @[
+            caScopes.LogosNSCapabilityAuthorityExecutionMode(
+              kind: caScopes.LogosNSCapabilityAuthorityExecutionModeKind.Local_transport
+            )
+          ]
+        ),
+        placements: Opt.some(
+          @[
+            caScopes.LogosNSCapabilityAuthorityHostedPlacement(
+              kind: caScopes.LogosNSCapabilityAuthorityHostedPlacementKind.Sandbox
+            )
+          ]
+        ),
+        host_groups: Opt.some(@["ui"]),
+      )
+      check caScopes.checkScope(caScopes.toScope(meBadPlace)).isErr
+
+      var meDirect = meBadPlace
+      meDirect.modes = Opt.some(
+        @[
+          caScopes.LogosNSCapabilityAuthorityExecutionMode(
+            kind: caScopes.LogosNSCapabilityAuthorityExecutionModeKind.Direct
+          )
+        ]
+      )
+      meDirect.placements =
+        Opt.none(seq[caScopes.LogosNSCapabilityAuthorityHostedPlacement])
+      check caScopes.checkScope(caScopes.toScope(meDirect)).isErr
+
+      let dir = freshDir("hg10")
+      var r = newRealizer(dir / "w", Opt.none(string))
+      check r.registerDriver(
+        StrategyDriver(
+          strategy: stHostedDynamic,
+          placements: @["process", "sandbox"],
+          hostGroups: true,
+          forceRelease: true,
+        )
+      ).isOk
+      let reqSandbox = RealizeRequest(
+        moduleInstance: "s1",
+        descriptor: probeRec("s1", placement = "sandbox").descriptor,
+        hostGroup: Opt.some("ui"),
+      )
+      let resSandbox = r.begin(reqSandbox)
+      check resSandbox.isErr
+      check resSandbox.error.code == lecInvalidRequest
+
+      let reqDirect = RealizeRequest(
+        moduleInstance: "d1", descriptor: client().descriptor, hostGroup: Opt.some("ui")
+      )
+      let resDirect = r.begin(reqDirect)
+      check resDirect.isErr
+      check resDirect.error.code == lecInvalidRequest
+
+    test "[RUN-A008] HG-11: state transfer quiescence (C3-C7) — refused while live, refused if grp-*.lock missing after unclean restart, succeeds after clean host exit for group-only instance":
+      let dir = freshDir("hg11")
+      let cfg = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+      let e = openEngine(cfg).tryGet
+      let rtId = e.runtimeInstanceId
+      discard cfg.prepareAt("p1")
+      discard cfg.prepareAt("p2")
+      writeFile(cfg.stateRoot.get / "p1" / "payload.txt", "hello-group-state")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(probeRec("p2"), "p2").isOk
+      check e.create(client(), "orch").isOk
+      check e.start("p1").isOk
+      check e.start("p2").isOk
+      let lockFile = e.groupLockForTests("p1")
+      check lockFile.startsWith("grp-") and lockFile.endsWith(".lock")
+      check fileExists(groupLockPath(cfg.workDir, lockFile))
+      check not fileExists(lockPath(cfg.workDir, "p1"))
+
+      check e.stop("p1").isOk
+      check e.view("p1").get.state == msUnloaded
+      check e.stop("p2").isOk
+      e.shutdown()
+      discard e.close()
+      check noHostLeft()
+
+      var biOrch = BootstrapInstance(instance: "orch", record: client())
+      var biP2 = BootstrapInstance(instance: "p2", record: probeRec("p2"))
+      var biP3 = BootstrapInstance(instance: "p3", record: probeRec("p3"))
+
+      # Persist groupLocks = @[lockFile] (simulating unclean restart before pruning)
+      var (st, snapOpt) = openStore(cfg.storeDir.get).tryGet
+      var snap = snapOpt.get
+      for inst in snap.instances.mitems:
+        if inst.instance == "p1":
+          inst.groupLocks = @[lockFile]
+          inst.groupHosted = true
+          inst.soloHosted = false
+      check st.write(snap).isOk
+      st.close()
+
+      # Case A: flock held on grp-*.lock -> transfer MUST be NOT_READY
+      let (taken, heldFd) = takeGroupLock(cfg.workDir, lockFile)
+      check taken == loTaken
+      block:
+        var cfgA = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+        cfgA.runtimeInstanceId = rtId
+        let eA = openEngine(cfgA).tryGet
+        defer:
+          eA.shutdown()
+          discard eA.close()
+        let brA = eA.bootstrap(
+          @[biOrch, biP2, biP3],
+          "orch",
+          @[StateTransfer(source: "p1", target: "p3", mode: tmCopy)],
+        )
+        check brA.isErr
+        check brA.error.code == ecNotReady
+      closeLock(heldFd)
+
+      # Case B (C3-C7 missing grp-*.lock after unclean restart): remove grp-*.lock -> MUST be NOT_READY!
+      removeFile(groupLockPath(cfg.workDir, lockFile))
+      check not fileExists(groupLockPath(cfg.workDir, lockFile))
+      block:
+        var cfgB = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+        cfgB.runtimeInstanceId = rtId
+        let eB = openEngine(cfgB).tryGet
+        defer:
+          eB.shutdown()
+          discard eB.close()
+        let brB = eB.bootstrap(
+          @[biOrch, biP2, biP3],
+          "orch",
+          @[StateTransfer(source: "p1", target: "p3", mode: tmCopy)],
+        )
+        check brB.isErr
+        check brB.error.code == ecNotReady
+
+      # Case C (C3-C7 group-only instance after host exited cleanly): lock file exists & is free,
+      # NO solo lock file exists -> transfer SUCCEEDS!
+      writeFile(groupLockPath(cfg.workDir, lockFile), "")
+      block:
+        var cfgC = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+        cfgC.runtimeInstanceId = rtId
+        let eC = openEngine(cfgC).tryGet
+        defer:
+          eC.shutdown()
+          discard eC.close()
+        let brC = eC.bootstrap(
+          @[biOrch, biP2, biP3],
+          "orch",
+          @[StateTransfer(source: "p1", target: "p3", mode: tmCopy)],
+        )
+        check brC.isOk
+        check readFile(cfgC.stateRoot.get / "p3" / "payload.txt") == "hello-group-state"
+
+    test "[LDR-A020] HG-12: join racing the last member's release / host end succeeds cleanly":
+      let dir = freshDir("hg12")
+      let cfg = baseCfg(dir, groups = @[groupDef("ui")])
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+
+      discard cfg.prepareAt("p1")
+      discard cfg.prepareAt("p2")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(probeRec("p2"), "p2").isOk
+
+      type RaceArg = object
+        eng: Engine
+        inst: string
+        ok: bool
+
+      proc startWorker(arg: ptr RaceArg) {.thread.} =
+        arg.ok = arg.eng.start(arg.inst).isOk
+
+      proc stopWorker(arg: ptr RaceArg) {.thread.} =
+        arg.ok = arg.eng.stop(arg.inst).isOk
+
+      for round in 1 .. 4:
+        check e.start("p1").isOk
+        var aStop = RaceArg(eng: e, inst: "p1")
+        var aStart = RaceArg(eng: e, inst: "p2")
+        var t1, t2: Thread[ptr RaceArg]
+        createThread(t1, stopWorker, addr aStop)
+        createThread(t2, startWorker, addr aStart)
+        joinThread(t1)
+        joinThread(t2)
+        check aStop.ok
+        check aStart.ok
+        check e.view("p2").get.state == msReady
+        check e.stop("p2").isOk
+        check noHostLeft()
+
+    test "[LDR-A010] [LDR-A011] [RUN-A004] [RUN-A009] [RUN-A010] HG-13: group controls snapshot, permission narrowing stops member, and A1 (Q-E Option 1) clean-start fail-closed on old CA root":
+      # Part A: group controls + permission narrowing / widening
+      block:
+        let dir = freshDir("hg13a")
+        let q50 = PermissionSetting(permission: Quota, constraints: quota(50'u64))
+        let q10 = PermissionSetting(permission: Quota, constraints: quota(10'u64))
+        let q25 = PermissionSetting(permission: Quota, constraints: quota(25'u64))
+        let q80 = PermissionSetting(permission: Quota, constraints: quota(80'u64))
+        let q100 = PermissionSetting(permission: Quota, constraints: quota(100'u64))
+        let grp = groupDef(
+          "ui",
+          members = @[probeMember(), meterMember()],
+          controls = @[q50, ambientSetting()],
+        )
+        let cfg = baseCfg(
+          dir,
+          groups = @[grp],
+          profile = ProfileSource(testProfile),
+          initial = @[
+            InitialSettings(
+              module: "probe_module",
+              instance: "p1",
+              permissions: @[q100, ambientSetting()],
+            ),
+            InitialSettings(
+              module: "probe_module",
+              instance: "p_low",
+              permissions: @[q10, ambientSetting()],
+            ),
+            InitialSettings(
+              module: "meter_module",
+              instance: "m1",
+              permissions: @[q50, ambientSetting()],
+            ),
+            InitialSettings(
+              module: "client_module", instance: "ctl", permissions: @[ambientSetting()]
+            ),
+          ],
+        )
+        let e = openEngine(cfg).tryGet
+        defer:
+          e.shutdown()
+          discard e.close()
+          check noHostLeft()
+
+        let p1Dir = cfg.prepareAt("p1", "rc get_execution_permissions a0")
+        discard cfg.prepareAt("p_low")
+        check e.create(probeRec("p1"), "p1").isOk
+        check e.create(probeRec("p_low"), "p_low").isOk
+        check e.create(meterRec("m1"), "m1").isOk
+        let (_, rcCtl) = startClient(e, "ctl")
+        let rtId = e.runtimeInstanceId
+
+        # p_low has saved [Quota(10), HostAmbient] which does not cover group controls [Quota(50), HostAmbient] -> refused!
+        let lowStart = e.start("p_low")
+        check lowStart.isErr
+        check lowStart.error.code == ecNotAuthorised
+        check e.view("p_low").get.failure.isSome
+        check e.view("p_low").get.failure.get.kind == fkPermissionEnforcementFailed
+
+        # p1 (saved [Quota(100), HostAmbient]) and m1 (saved [Quota(50), HostAmbient]) join group "ui"
+        check e.start("p1").isOk
+        check e.start("m1").isOk
+        let pid = e.groupPidForTests("p1")
+        check pid == e.groupPidForTests("m1")
+
+        # p1's get_execution_permissions sees ONLY G.controls ([Quota(50), HostAmbient]), NOT Quota(100)!
+        let rcLines = readLinesSafe(p1Dir / "rc")
+        check rcLines.len > 0
+        # Decode the CBOR response payload from `probe_impl`'s rc line (`0 <hex>`)
+        let parts = rcLines[0].splitWhitespace
+        check parts.len >= 2 and parts[0] == "0"
+        let respBytes = parseHexStr(parts[1]).mapIt(byte(it))
+        let permResp =
+          LogosNSRuntimeControlGetExecutionPermissionsResponse.decode(respBytes).tryGet
+        check permResp.kind ==
+          LogosNSRuntimeControlGetExecutionPermissionsResponseKind.Available
+        let installedPerms = permResp.arm_Available.permissions
+        check installedPerms.len == 2
+        check installedPerms[0].permission == Quota
+        check installedPerms[0].constraints == quota(50'u64)
+
+        # Updating p1's saved settings to [Quota(80), HostAmbient] (still covers G.controls 50) -> saApplied, p1 stays ready
+        let uKeep =
+          updatePermsViaRc(rcCtl, rtId, "p1", 1'u64, @[q80, ambientSetting()]).tryGet
+        check uKeep.kind ==
+          LogosNSRuntimeControlUpdatePermissionSettingsResponseKind.Map_state_target
+        check uKeep.arm_Map_state_target.state.application.kind ==
+          LogosNSRuntimeControlPermissionSettingsStateApplicationChoiceKind.Applied
+        check e.view("p1").get.state == msReady
+
+        # Narrowing p1's saved settings below G.controls ([Quota(25), HostAmbient]) -> stops ONLY p1; m1 stays ready!
+        let uNarrow =
+          updatePermsViaRc(rcCtl, rtId, "p1", 2'u64, @[q25, ambientSetting()]).tryGet
+        check uNarrow.kind ==
+          LogosNSRuntimeControlUpdatePermissionSettingsResponseKind.Map_state_target
+        check waitUntil(
+          proc(): bool =
+            e.view("p1").get.state == msUnloaded
+        )
+        check e.view("m1").get.state == msReady
+        check e.groupPidForTests("m1") == pid
+
+      # Part B (A1 / Q-E Option 1): clean-start fail-closed on a pre-amendment CA meta.cbor
+      block:
+        let dir = freshDir("hg13b")
+        let caDir = dir / "ca_old"
+        createDir(caDir)
+        setFilePermissions(caDir, {fpUserRead, fpUserWrite, fpUserExec})
+        let rtId = "0b6f2d4e-8a1c-4f3b-9d2e-7c5a1b3e9f40"
+        let pBytes = policyBytes(@[allowAllRcRule("ctl")])
+        var bh: Blake3Hasher
+        bh.init()
+        bh.update(pBytes)
+        let pd = bh.finish()
+        let oldRoot = newSeq[byte](32)
+        var meta = caState.LcnAsMeta(
+          runtime_instance_id: rtId,
+          contract: oldRoot,
+          policy: caState.LcnAsPolicy(digest: @pd, revision: 1'u64, changed_at: 1'u64),
+          audit_floor: 0'u64,
+          policy_records: @[],
+        )
+        writeFile(caDir / "meta.cbor", caState.encode(meta).tryGet)
+        let opened = caCore.openAuthority(
+          caCore.AuthorityConfig(stateDir: caDir, runtimeId: rtId, policy: pBytes)
+        )
+        check opened.isErr
+        check "contract" in opened.error.toLowerAscii or
+          "root" in opened.error.toLowerAscii

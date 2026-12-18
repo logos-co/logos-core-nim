@@ -393,7 +393,7 @@ when defined(posix) or defined(windows):
         return
 
   suite "host.module: a provider's listener (LOADER §5.3, §6, §12; TRANSPORT §8.2)":
-    test "[LDR-0081] [LDR-0082] [LDR-0146] [TRN-0184] H-5 the host holds the listener it was given and accepts nothing until _MODULE_init succeeded; then it serves that listener, and after a failed init never":
+    test "[LDR-0081] [LDR-0082] [LDR-0146] [TRN-A001] H-5 the host holds the listener it was given and accepts nothing until _MODULE_init succeeded; then it serves that listener, and after a failed init never":
       type K = LcnCarrierMessageKind
       block served:
         let ep = newEndpoint()

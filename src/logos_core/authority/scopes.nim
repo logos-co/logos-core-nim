@@ -307,6 +307,15 @@ proc checkScope*(s: Scope): Result[void, CaError] =
     ?checkList(s.me.actions, true, "actions")
     ?checkList(s.me.modes, true, "modes")
     ?checkList(s.me.placements, true, "placements")
+    ?checkList(s.me.host_groups, true, "host_groups")
+    if s.me.host_groups.isSome:
+      # [AMEND CA §3.3; CAP-A002; Rule 10] host_groups requires local-transport + process
+      if s.me.modes.isNone or s.me.modes.get.len != 1 or
+          s.me.modes.get[0].kind != ExecModeKind.Local_transport:
+        return err(invalid("host_groups requires modes [\"local-transport\"]"))
+      if s.me.placements.isNone or s.me.placements.get.len != 1 or
+          s.me.placements.get[0].kind != PlacementKind.Process:
+        return err(invalid("host_groups requires placements [\"process\"]"))
   of skEnrollment:
     ?checkList(s.enr.actions, true, "actions")
     ?checkList(s.enr.uses, true, "uses")
@@ -367,6 +376,16 @@ proc checkShape*(s: Scope): Result[void, CaError] =
       for x in m.modes.get:
         if x.kind != ExecModeKind.Local_transport:
           return err(invalid("placements with direct execution"))
+    if m.host_groups.isSome:
+      # [AMEND CA §3.3] host_groups requires local-transport and placements == ["process"].
+      if m.modes.isNone:
+        return err(invalid("host_groups without local-transport"))
+      for x in m.modes.get:
+        if x.kind != ExecModeKind.Local_transport:
+          return err(invalid("host_groups with direct execution"))
+      if m.placements.isNone or m.placements.get.len != 1 or
+          m.placements.get[0].kind != PlacementKind.Process:
+        return err(invalid("host_groups requires placements [\"process\"]"))
   of skControl:
     # [G574] Local Runtime Control must name this Runtime's pinned RC contract;
     # remote Runtime Control (`checkLocality`) carries the caller's expected root.
@@ -563,6 +582,10 @@ proc canonicalOrder*(scopes: var seq[Scope]) =
         var x = s.me.placements.get
         sortSet(x)
         s.me.placements = Opt.some(x)
+      if s.me.host_groups.isSome:
+        var x = s.me.host_groups.get
+        sortSet(x)
+        s.me.host_groups = Opt.some(x)
     of skEnrollment:
       sortSet(s.enr.actions)
       sortSet(s.enr.uses)
@@ -632,6 +655,17 @@ func accessCovers*(broad, narrow: Opt[RouteAccess]): bool =
   listCovers(b.methods, n.methods) and listCovers(b.publish_events, n.publish_events) and
     listCovers(b.subscribe_events, n.subscribe_events)
 
+func hostGroupsCover*(broad, narrow: Opt[seq[string]]): bool =
+  ## [AMEND CA §3] Absent `host_groups` is the empty set (permits NO host
+  ## group); a listed group also permits realization in a Module Host of its
+  ## own (`narrow.isNone` is always covered).
+  if narrow.isNone:
+    true
+  elif broad.isNone:
+    false
+  else:
+    subsetOf(narrow.get, broad.get)
+
 func covers*(broader, narrower: Scope, localRuntime: string): bool =
   ## [SPEC CA l.122-130] Whether `narrower` is equal to or narrower than
   ## `broader`. A permission scope never covers here: its containment is its
@@ -665,8 +699,9 @@ func covers*(broader, narrower: Scope, localRuntime: string): bool =
         n.placements.isSome and kindsSubset(n.placements.get, b.placements.get)
     b.runtime == n.runtime and b.module == n.module and
       identityCovers(b.instance, n.instance) and kindsSubset(n.actions, b.actions) and
-      modesOk and placementsOk and identityCovers(b.package, n.package) and
-      identityCovers(b.version, n.version) and identityCovers(b.artifact, n.artifact)
+      modesOk and placementsOk and hostGroupsCover(b.host_groups, n.host_groups) and
+      identityCovers(b.package, n.package) and identityCovers(b.version, n.version) and
+      identityCovers(b.artifact, n.artifact)
   of skEnrollment:
     let b = broader.enr
     let n = narrower.enr

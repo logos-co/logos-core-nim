@@ -27,6 +27,7 @@ import logos_sdk_common/cbor/utf8
 import logos_sdk_common/codegen/describe
 import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/crypto/blake3
+import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/[accept, surface]
 import ./logos_core/coredumps
 from ./logos_core/durable import createPrivateFile

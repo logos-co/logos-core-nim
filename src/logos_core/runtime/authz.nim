@@ -105,6 +105,13 @@ type
       ## [Track B] exact hosted placement (`"process"` or `"sandbox"`); empty
       ## with `hosted == true` defaults to `"process"` for callers that set
       ## `hosted` alone
+    hostGroup*: string
+      ## [AMEND CA §3, RUNTIME §5.3] target host-group name for group-hosted
+      ## `aaExecute`/`aaStop`; empty for solo or direct execution
+    groupDefRev*: uint64
+      ## [AMEND RUNTIME §5.3; C3-C2] SharedGroupRegistry revision at request
+      ## construction; ensures pre-change decisions never authorize post-change
+      ## hosts and lets `executeDecided` detect in-flight definition changes
     package*: string
       ## [5-8; PKG-0346, PKG-0512] package name for package-backed `aaExecute`
     version*: string
@@ -180,6 +187,8 @@ type
     contract*: seq[byte]
       ## [IMPL] the request's contract root; a test denies one contract view
       ## of a provider by it (re-pin P8b)
+    hostGroup*: string
+      ## [AMEND CA §3] optional host-group filter for internal test policy rules
     outcome*: AuthzOutcome ## what a matching request gets
 
   AuthzPolicy* = object ## Allow-all, except what the first matching rule says.
@@ -212,6 +221,7 @@ func deny*(
     route = "",
     outcome = azDeny,
     contract: seq[byte] = @[],
+    hostGroup = "",
 ): AuthzRule =
   AuthzRule(
     action: action,
@@ -221,6 +231,7 @@ func deny*(
     module: module,
     route: route,
     contract: contract,
+    hostGroup: hostGroup,
     outcome: outcome,
   )
 
@@ -236,7 +247,8 @@ func matches(r: AuthzRule, q: AuthzRequest): bool =
     (r.target.len == 0 or r.target == q.target) and
     (r.module.len == 0 or r.module == q.module) and
     (r.route.len == 0 or r.route == q.route) and
-    (r.contract.len == 0 or r.contract == q.contract)
+    (r.contract.len == 0 or r.contract == q.contract) and
+    (r.hostGroup.len == 0 or r.hostGroup == q.hostGroup)
 
 func scopeOf*(q: AuthzRequest): string =
   ## [IMPL] An internal decision covers exactly the one request it answered.
@@ -256,7 +268,7 @@ func key*(q: AuthzRequest): string =
     q.provider & "\x1F" & hexOf(q.contract) & "\x1F" & hexOf(q.declaration) & "\x1F" &
     hexOf(q.access) & "\x1F" & $q.providerSelector & "\x1F" & $q.renewal & "\x1F" &
     $q.filters & "\x1F" & q.package & "\x1F" & q.version & "\x1F" & q.artifact & "\x1F" &
-    q.placement
+    q.placement & "\x1F" & q.hostGroup & "\x1F" & $q.groupDefRev
 
 proc retain*(a: var Authorizer, answer: AuthzAnswer) =
   ## Keeps one answer for observation, the oldest dropped first.

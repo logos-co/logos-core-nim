@@ -40,8 +40,16 @@ func failedWith(e: LoaderError, phase = fpNone): HostedOutcome =
 func realizationFailed(why: string): LoaderError =
   loaderError(lecRealizationFailed, why)
 
-proc endHost(h: Host, why: string) =
-  ## [SPEC LOADER l.418-421] Ended and reaped before the error returns.
+proc endHost(h: Host, why: string, grp: GroupHost = nil) =
+  ## [SPEC LOADER l.418-421; AMEND LOADER §6.1] Solo: ended and reaped before
+  ## the error returns. Group member: leaves the group without killing peer
+  ## members; if it was the last member, awaits confirmed group exit.
+  if grp != nil:
+    let wasLast = h.leaveGroup()
+    if wasLast:
+      awaitEndGroup(grp)
+    dropGroup(grp)
+    return
   h.terminate(why)
   discard h.awaitEnd()
 
@@ -52,11 +60,13 @@ func refusal(r: LcnCarrierHelloRefused, ours: string): LoaderError =
       ": build both from one core revision"
   )
 
-proc refusedOr(h: Host, why, fallback, ours: string): HostedOutcome =
+proc refusedOr(
+    h: Host, why, fallback, ours: string, grp: GroupHost = nil
+): HostedOutcome =
   ## [G1128] A write to the host failed: the host is ended and reaped, then lane 0 is
   ## read to its end, since what the host wrote last is read before its end is final
   ## (`hostsup.confirm`, R3). A `hello_refused` there is the reason; else `fallback`.
-  h.endHost(why)
+  h.endHost(why, grp)
   while true:
     let m = h.awaitLane0().valueOr:
       break
@@ -72,10 +82,14 @@ func codeOf(c: LcnCarrierInitFailedCodeChoice): LoaderErrorCode =
   of K.Realization_failed: lecRealizationFailed
 
 proc startHosted*(
-    host: pointer, call: HostedCall, maxPayloadDepth: int
+    host: pointer,
+    call: HostedCall,
+    maxPayloadDepth: int,
+    groupProgramIdx = -1,
+    groupLockName = "",
 ): HostedOutcome =
-  ## [plan §2.5 steps 3-9] Steps 3, 6 and 7 here; the state directory (step 4)
-  ## was established by the Loader's thread.
+  ## [plan §2.5 steps 3-9; AMEND LOADER §6.1] Steps 3, 6 and 7 here; the state
+  ## directory (step 4) was established by the Loader's thread.
   let h = cast[Host](host)
   if h == nil:
     return failedWith(realizationFailed("no Module Host handoff came for the instance"))
@@ -93,13 +107,24 @@ proc startHosted*(
           "the sandbox placement came with no OS sandbox policy"
       )
     )
+  if spec.hostGroup.isSome and h.isSandboxed():
+    return failedWith(realizationFailed("host groups cannot use sandbox placement"))
   let path = stageArtifact(spec.artifact, spec.dir, spec.name).valueOr:
     return failedWith(error)
-  if h.isSandboxed():
-    h.setSandboxPaths(path, spec.stateDir.get(""))
-  h.spawn().isOkOr:
-    # [SPEC LOADER l.622] Module Host creation failed.
-    return failedWith(realizationFailed("the Module Host was not created: " & error))
+  var grp: GroupHost = nil
+  if spec.hostGroup.isSome:
+    var actualLock = ""
+    grp = h.supervisor.joinOrSpawnGroup(
+      spec.hostGroup.get, groupProgramIdx, spec.workDir, groupLockName, h, spec.module,
+      spec.moduleInstance, actualLock,
+    ).valueOr:
+      return failedWith(realizationFailed(error))
+  else:
+    if h.isSandboxed():
+      h.setSandboxPaths(path, spec.stateDir.get(""))
+    h.spawn().isOkOr:
+      # [SPEC LOADER l.622] Module Host creation failed.
+      return failedWith(realizationFailed("the Module Host was not created: " & error))
   type K = LcnCarrierMessageKind
   # [G1114] The exact protocol first; no answer is awaited: a refusal comes in
   # place of the next lane-0 answer.
@@ -111,7 +136,7 @@ proc startHosted*(
   h.sendMsg(toMessage(LcnCarrierHello(protocol: ours))).isOkOr:
     return h.refusedOr(
       "the hello message was not sent",
-      "the Module Host ended before it was initialized", ours,
+      "the Module Host ended before it was initialized", ours, grp,
     )
   if h.isSandboxed():
     # [Track B; B-C2] Send OS sandbox policy BEFORE `init`, while the host is
@@ -192,10 +217,16 @@ proc startHosted*(
   h.sendMsg(toMessage(init)).isOkOr:
     return h.refusedOr(
       "the init message was not sent",
-      "the Module Host ended before it was initialized", ours,
+      "the Module Host ended before it was initialized", ours, grp,
     )
   let m = h.awaitLane0().valueOr:
-    discard h.awaitEnd()
+    if grp != nil:
+      let wasLast = h.leaveGroup()
+      if wasLast:
+        awaitEndGroup(grp)
+      dropGroup(grp)
+    else:
+      discard h.awaitEnd()
     return
       failedWith(realizationFailed("the Module Host ended before it was initialized"))
   case m.kind
@@ -210,12 +241,13 @@ proc startHosted*(
               Opt.some(ep.get.path)
             else:
               Opt.none(string),
+          groupHost: cast[pointer](grp), # transfers caller ref from joinOrSpawnGroup
         )
       )
     )
   of K.lcn_Carrier_init_failed:
     let f = m.arm_lcn_Carrier_init_failed
-    h.endHost("its initialization failed")
+    h.endHost("its initialization failed", grp)
     if f.phase.kind == LcnCarrierInitFailedPhaseChoiceKind.Init:
       # [IMPL-DECISION G796] The record keeps this sentence, so the Runtime's
       # side writes it: the host's `message` may be the module's.
@@ -227,33 +259,90 @@ proc startHosted*(
       e.cause = Opt.some(toAbi(f.cause.get))
     failedWith(e)
   of K.lcn_Carrier_hello_refused:
-    h.endHost("it refused the carrier protocol")
+    h.endHost("it refused the carrier protocol", grp)
     failedWith(refusal(m.arm_lcn_Carrier_hello_refused, ours))
   of K.lcn_Carrier_fatal:
-    h.endHost("it failed")
+    h.endHost("it failed", grp)
     failedWith(
       realizationFailed("the Module Host failed: " & m.arm_lcn_Carrier_fatal.message)
     )
   else:
-    h.endHost("an unexpected lane-0 message")
+    h.endHost("an unexpected lane-0 message", grp)
     failedWith(realizationFailed("the Module Host answered init with " & $m.kind))
 
-proc releaseHosted*(host: pointer) =
-  ## [SPEC LOADER §9; plan §2.9 step 4] `release`, then the confirmed end;
-  ## drops the realization's reference. A host already ended is only reaped.
+proc releaseHosted*(
+    host: pointer,
+    force = false,
+    inGroup = false,
+    terminateGrp = false,
+    groupHost: pointer = nil,
+) =
+  ## [SPEC LOADER §9; AMEND LOADER §6.1, §9] Graceful or forced release of a
+  ## solo or host-group member; drops the realization's references.
   let h = cast[Host](host)
-  if h == nil:
+  let g = cast[GroupHost](groupHost)
+  if not inGroup:
+    if h == nil:
+      return
+    if force:
+      h.terminate("force release", byRuntime = true)
+      discard h.awaitEnd()
+      dropHost(h)
+      return
+    if h.sendMsg(toMessage(LcnCarrierRelease(id: h.nextRequest()))).isOk:
+      type K = LcnCarrierMessageKind
+      while true:
+        let m = h.awaitLane0()
+        if m.isNone or m.get.kind == K.lcn_Carrier_released:
+          break
+        if m.get.kind == K.lcn_Carrier_fatal:
+          h.terminate("it failed during release")
+    discard h.awaitEnd()
+    dropHost(h)
     return
-  if h.sendMsg(toMessage(LcnCarrierRelease(id: h.nextRequest()))).isOk:
-    type K = LcnCarrierMessageKind
-    while true:
-      let m = h.awaitLane0()
-      if m.isNone or m.get.kind == K.lcn_Carrier_released:
-        break
-      if m.get.kind == K.lcn_Carrier_fatal:
-        h.terminate("it failed during release")
-  discard h.awaitEnd()
-  dropHost(h)
+  # Host-group member release:
+  if force:
+    if terminateGrp and g != nil:
+      terminateGroup(g, "force release of host group", offender = h, byRuntime = true)
+      awaitEndGroup(g)
+    elif g != nil:
+      awaitEndGroup(g)
+    if h != nil:
+      discard h.leaveGroup()
+      dropHost(h)
+    if g != nil:
+      dropGroup(g)
+    return
+  if h != nil:
+    if h.sendMsg(toMessage(LcnCarrierRelease(id: h.nextRequest()))).isOk:
+      type K = LcnCarrierMessageKind
+      while true:
+        let m = h.awaitLane0()
+        if m.isNone or m.get.kind == K.lcn_Carrier_released:
+          break
+        if m.get.kind == K.lcn_Carrier_fatal:
+          h.terminate("it failed during release")
+    let wasLast = h.leaveGroup()
+    if wasLast and g != nil:
+      awaitEndGroup(g)
+    dropHost(h)
+  if g != nil:
+    dropGroup(g)
+
+proc groupEnded*(groupHost: pointer): bool {.nimcall.} =
+  ## [AMEND LOADER §9] Confirmed end of a host-group's Module Host.
+  isGroupConfirmed(cast[GroupHost](groupHost))
+
+proc terminateGroupForPending*(groupHost: pointer) =
+  ## [AMEND LOADER §9] Terminates a group host whose remaining live members all
+  ## have pending force releases, and awaits its confirmed end.
+  let g = cast[GroupHost](groupHost)
+  if g == nil:
+    return
+  terminateGroup(
+    g, "all remaining host-group members have pending force release", byRuntime = true
+  )
+  awaitEndGroup(g)
 
 proc applyHosted*(host: pointer, configuration: openArray[byte]): AbiCheck =
   ## [SPEC LOADER §8, l.496-498; plan §2.10; G270] The hook's status as the

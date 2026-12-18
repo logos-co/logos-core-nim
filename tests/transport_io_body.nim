@@ -412,7 +412,7 @@ suite "trnio.endpoint: endpoint placement and validation (TRANSPORT §8.2, G58)"
     check not fileExists(ep.path) and not dirExists(ep.dir.path)
     check dirExists(base)
 
-  test "[TRN-0184] adoptListener takes only a listening unix stream socket":
+  test "[TRN-A001] adoptListener takes only a listening unix stream socket":
     # Tagged, claimed with step 4b: the child of `trnio.peer` serves an
     # inherited listener through it.
     let ep = newEndpoint()

@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "_module = \"logos_capability_authority\"\x0A\x0Alogos.capability_authority.decision_id = tstr .size (1..128)\x0A\x0Alogos.capability_authority.route_access = {\x0A    ? methods: [* bstr .size 32],\x0A    ? publish_events: [* bstr .size 32],\x0A    ? subscribe_events: [* bstr .size 32],\x0A}\x0A\x0Alogos.capability_authority.execution_mode =\x0A    \"direct\" /\x0A    \"local-transport\"\x0A\x0Alogos.capability_authority.hosted_placement =\x0A    \"process\" /\x0A    \"sandbox\" /\x0A    \"container\"\x0A\x0Alogos.capability_authority.artifact_id = tstr .size (1..128)\x0A\x0Alogos.capability_authority.provider_access_scope = {\x0A    kind: \"provider-access\",\x0A    contract: logos.schema_commitment,\x0A    actions: [* (\x0A        \"discover\" /\x0A        \"establish-route\" /\x0A        \"renew-route\" /\x0A        \"call\" /\x0A        \"publish-event\" /\x0A        \"subscribe-event\"\x0A    )],\x0A    ? providers: [* logos.runtime.module_provider_address],\x0A    ? routes: [* logos.runtime.route_id],\x0A    ? access: logos.capability_authority.route_access,\x0A}\x0A\x0Alogos.capability_authority.runtime_control_scope = {\x0A    kind: \"runtime-control\",\x0A    runtime: logos.runtime.runtime_instance_id,\x0A    contract: logos.schema_commitment,\x0A    ? methods: [* bstr .size 32],\x0A    ? events: [* bstr .size 32],\x0A    ? modules: [* logos.runtime.module_name],\x0A    ? instances: [* logos.runtime.module_instance_id],\x0A    ? providers: [* logos.runtime.module_provider_address],\x0A    ? routes: [* logos.runtime.route_id],\x0A}\x0A\x0Alogos.capability_authority.module_execution_scope = {\x0A    kind: \"module-execution\",\x0A    runtime: logos.runtime.runtime_instance_id,\x0A    module: logos.runtime.module_name,\x0A    ? instance: logos.runtime.module_instance_id,\x0A    actions: [* (\"start\" / \"stop\")],\x0A    ? modes: [* logos.capability_authority.execution_mode],\x0A    ? placements: [* logos.capability_authority.hosted_placement],\x0A    ? package: tstr .size (1..128),\x0A    ? version: tstr .size (1..128),\x0A    ? artifact: logos.capability_authority.artifact_id,\x0A}\x0A\x0Alogos.capability_authority.remote_enrollment_scope = {\x0A    kind: \"remote-enrollment\",\x0A    remote_runtime: logos.runtime.runtime_instance_id,\x0A    actions: [* (\"enroll\" / \"refresh\" / \"remove\")],\x0A    uses: [* (\"runtime-control\" / \"provider-access\")],\x0A}\x0A\x0Alogos.capability_authority.permission_scope = {\x0A    kind: \"permission\",\x0A    permission: tstr .size (1..128),\x0A    constraints: bstr .size (1..1048576),\x0A}\x0A\x0Alogos.capability_authority.scope =\x0A    logos.capability_authority.provider_access_scope /\x0A    logos.capability_authority.runtime_control_scope /\x0A    logos.capability_authority.module_execution_scope /\x0A    logos.capability_authority.remote_enrollment_scope /\x0A    logos.capability_authority.permission_scope\x0A\x0Alogos.capability_authority.commitment_retention = \"retain-root\"\x0A\x0Alogos.capability_authority.commitment_requirements = {\x0A    ? request: logos.capability_authority.commitment_retention,\x0A    ? response: logos.capability_authority.commitment_retention,\x0A}\x0A\x0Alogos.capability_authority.timestamp = uint64\x0Alogos.capability_authority.grant_id = tstr .size (1..128)\x0Alogos.capability_authority.cursor = tstr .size (1..512)\x0A\x0Alogos.capability_authority.decision_result = \"allow\" / \"deny\"\x0A\x0Alogos.capability_authority.denial_code =\x0A    \"not-granted\" /\x0A    \"scope-denied\" /\x0A    \"consumer-denied\" /\x0A    \"target-denied\" /\x0A    \"approval-required\" /\x0A    \"grant-expired\" /\x0A    \"grant-revoked\"\x0A\x0Alogos.capability_authority.denial = {\x0A    code: logos.capability_authority.denial_code,\x0A    ? message: tstr .size (0..512),\x0A}\x0A\x0Alogos.capability_authority.evaluate_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A    scopes: [* logos.capability_authority.scope],\x0A    ? execution_renewal: true,\x0A    ? commitment: logos.capability_authority.commitment_requirements,\x0A}\x0A\x0Alogos.capability_authority.decision = {\x0A    decision_id: logos.capability_authority.decision_id,\x0A    policy_revision: uint64,\x0A    result: logos.capability_authority.decision_result,\x0A    consumer: logos.runtime.module_instance_address,\x0A    requested_scopes: [* logos.capability_authority.scope],\x0A    ? allowed_scopes: [* logos.capability_authority.scope],\x0A    issued_at: logos.capability_authority.timestamp,\x0A    ? valid_until: logos.capability_authority.timestamp,\x0A    ? grant_ids: [* logos.capability_authority.grant_id],\x0A    ? commitment: logos.capability_authority.commitment_requirements,\x0A    ? denial: logos.capability_authority.denial,\x0A}\x0A\x0Alogos.capability_authority.evaluate_response =\x0A    { decision: logos.capability_authority.decision } /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.grant_status = \"active\" / \"expired\" / \"revoked\"\x0A\x0Alogos.capability_authority.grant_issuer =\x0A    {\x0A        kind: \"module\",\x0A        module: logos.runtime.module_instance_address,\x0A    } /\x0A    {\x0A        kind: \"protected-policy\",\x0A        source: tstr .size (1..128),\x0A    }\x0A\x0Alogos.capability_authority.grant = {\x0A    grant_id: logos.capability_authority.grant_id,\x0A    issuer: logos.capability_authority.grant_issuer,\x0A    target: logos.runtime.module_instance_address,\x0A    scopes: [* logos.capability_authority.scope],\x0A    issued_at: logos.capability_authority.timestamp,\x0A    ? expires_at: logos.capability_authority.timestamp,\x0A    status: logos.capability_authority.grant_status,\x0A    ? commitment: logos.capability_authority.commitment_requirements,\x0A    ? revoked_at: logos.capability_authority.timestamp,\x0A    ? revocation_reason: tstr .size (0..512),\x0A}\x0A\x0Alogos.capability_authority.issue_grant_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A    target: logos.runtime.module_instance_address,\x0A    scopes: [* logos.capability_authority.scope],\x0A    ? expires_at: logos.capability_authority.timestamp,\x0A    ? commitment: logos.capability_authority.commitment_requirements,\x0A}\x0A\x0Alogos.capability_authority.issue_grant_response =\x0A    { grant: logos.capability_authority.grant } /\x0A    { denial: logos.capability_authority.denial } /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.revoke_grant_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A    grant_id: logos.capability_authority.grant_id,\x0A    ? reason: tstr .size (0..512),\x0A}\x0A\x0Alogos.capability_authority.revoke_grant_response =\x0A    { grant: logos.capability_authority.grant } /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.get_grant_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A    grant_id: logos.capability_authority.grant_id,\x0A}\x0A\x0Alogos.capability_authority.get_grant_response =\x0A    { grant: logos.capability_authority.grant } /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.list_grants_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A    ? target: logos.runtime.module_instance_address,\x0A    ? status: logos.capability_authority.grant_status,\x0A    ? cursor: logos.capability_authority.cursor,\x0A    ? limit: uint16,\x0A}\x0A\x0Alogos.capability_authority.list_grants_response =\x0A    {\x0A        grants: [* logos.capability_authority.grant],\x0A        ? next_cursor: logos.capability_authority.cursor,\x0A    } /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.error_code =\x0A    \"invalid-request\" /\x0A    \"not-authorised\" /\x0A    \"unsupported-scope\" /\x0A    \"unknown-permission\" /\x0A    \"invalid-constraints\" /\x0A    \"grant-not-found\" /\x0A    \"grant-not-active\" /\x0A    \"authority-unavailable\" /\x0A    \"internal-error\"\x0A\x0Alogos.capability_authority.error = {\x0A    code: logos.capability_authority.error_code,\x0A    ? message: tstr .size (0..512),\x0A}\x0A\x0Alogos.capability_authority.grant_changed_event = {\x0A    grant: logos.capability_authority.grant,\x0A}\x0A\x0Alogos.capability_authority.policy_changed_event = {\x0A    changed_at: logos.capability_authority.timestamp,\x0A    previous_policy_revision: uint64,\x0A    policy_revision: uint64,\x0A    ? affected_executions: [* logos.runtime.module_instance_address],\x0A}\x0A\x0Alogos.capability_authority.watch_changes_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A}\x0A\x0Alogos.capability_authority.watch_changes_response =\x0A    {} /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.observed_change_event =\x0A    { grant: logos.capability_authority.grant } /\x0A    {\x0A        changed_at: logos.capability_authority.timestamp,\x0A        previous_policy_revision: uint64,\x0A        policy_revision: uint64,\x0A        ? affected_executions: [* logos.runtime.module_instance_address],\x0A    }\x0A\x0Alogos.capability_authority.audit_value_commitment = {\x0A    schema_subtree_root: bstr .size 32,\x0A    value_root: bstr .size 32,\x0A}\x0A\x0Alogos.capability_authority.call_commitments = {\x0A    request: logos.capability_authority.audit_value_commitment,\x0A    ? response: logos.capability_authority.audit_value_commitment,\x0A} / {\x0A    response: logos.capability_authority.audit_value_commitment,\x0A}\x0A\x0Alogos.capability_authority.audit_record =\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"evaluate\",\x0A        outcome: \"allow\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        decision_id: logos.capability_authority.decision_id,\x0A        scopes: [* logos.capability_authority.scope],\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"evaluate\",\x0A        outcome: \"deny\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        decision_id: logos.capability_authority.decision_id,\x0A        scopes: [* logos.capability_authority.scope],\x0A        denial: logos.capability_authority.denial,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"evaluate\",\x0A        outcome: \"failure\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        ? scopes: [* logos.capability_authority.scope],\x0A        error: logos.capability_authority.error_code,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"call\",\x0A        outcome: \"success\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        decision_id: logos.capability_authority.decision_id,\x0A        scopes: [logos.capability_authority.scope],\x0A        commitments: logos.capability_authority.call_commitments,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"call\",\x0A        outcome: \"failure\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        decision_id: logos.capability_authority.decision_id,\x0A        scopes: [logos.capability_authority.scope],\x0A        ? commitments: logos.capability_authority.call_commitments,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"issue-grant\",\x0A        outcome: \"success\",\x0A        ? consumer: logos.runtime.module_instance_address,\x0A        target: logos.runtime.module_instance_address,\x0A        grant_id: logos.capability_authority.grant_id,\x0A        scopes: [* logos.capability_authority.scope],\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"issue-grant\",\x0A        outcome: \"deny\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        target: logos.runtime.module_instance_address,\x0A        scopes: [* logos.capability_authority.scope],\x0A        denial: logos.capability_authority.denial,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"issue-grant\",\x0A        outcome: \"failure\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        target: logos.runtime.module_instance_address,\x0A        ? scopes: [* logos.capability_authority.scope],\x0A        error: logos.capability_authority.error_code,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"revoke-grant\",\x0A        outcome: \"success\",\x0A        ? consumer: logos.runtime.module_instance_address,\x0A        target: logos.runtime.module_instance_address,\x0A        grant_id: logos.capability_authority.grant_id,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"revoke-grant\",\x0A        outcome: \"failure\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        ? target: logos.runtime.module_instance_address,\x0A        grant_id: logos.capability_authority.grant_id,\x0A        error: logos.capability_authority.error_code,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"grant-expired\",\x0A        outcome: \"success\",\x0A        target: logos.runtime.module_instance_address,\x0A        grant_id: logos.capability_authority.grant_id,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"policy-change\",\x0A        outcome: \"success\",\x0A    }\x0A\x0Alogos.capability_authority.query_audit_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A    ? record_consumer: logos.runtime.module_instance_address,\x0A    ? target: logos.runtime.module_instance_address,\x0A    ? decision_id: logos.capability_authority.decision_id,\x0A    ? grant_id: logos.capability_authority.grant_id,\x0A    ? since: logos.capability_authority.timestamp,\x0A    ? until: logos.capability_authority.timestamp,\x0A}\x0A\x0Alogos.capability_authority.query_audit_response =\x0A    {\x0A        records: [* logos.capability_authority.audit_record],\x0A    } /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.call_evidence_profile =\x0A    \"logos.call-evidence.cose-sign1-slh-dsa-sha2-192s\"\x0A\x0Alogos.capability_authority.evidence_key_id = bstr .size (1..128)\x0A\x0Alogos.capability_authority.call_evidence_proofs = {\x0A    ? request: [* bstr],\x0A    ? response: [* bstr],\x0A}\x0A\x0Alogos.capability_authority.call_evidence_claim = {\x0A    profile: logos.capability_authority.call_evidence_profile,\x0A    producer: logos.runtime.runtime_instance_id,\x0A    record: logos.capability_authority.audit_record,\x0A    ? proofs: logos.capability_authority.call_evidence_proofs,\x0A}\x0A"
+  primaryDocument = "_module = \"logos_capability_authority\"\x0A\x0Alogos.capability_authority.decision_id = tstr .size (1..128)\x0A\x0Alogos.capability_authority.route_access = {\x0A    ? methods: [* bstr .size 32],\x0A    ? publish_events: [* bstr .size 32],\x0A    ? subscribe_events: [* bstr .size 32],\x0A}\x0A\x0Alogos.capability_authority.execution_mode =\x0A    \"direct\" /\x0A    \"local-transport\"\x0A\x0Alogos.capability_authority.hosted_placement =\x0A    \"process\" /\x0A    \"sandbox\" /\x0A    \"container\"\x0A\x0Alogos.capability_authority.artifact_id = tstr .size (1..128)\x0A\x0Alogos.capability_authority.provider_access_scope = {\x0A    kind: \"provider-access\",\x0A    contract: logos.schema_commitment,\x0A    actions: [* (\x0A        \"discover\" /\x0A        \"establish-route\" /\x0A        \"renew-route\" /\x0A        \"call\" /\x0A        \"publish-event\" /\x0A        \"subscribe-event\"\x0A    )],\x0A    ? providers: [* logos.runtime.module_provider_address],\x0A    ? routes: [* logos.runtime.route_id],\x0A    ? access: logos.capability_authority.route_access,\x0A}\x0A\x0Alogos.capability_authority.runtime_control_scope = {\x0A    kind: \"runtime-control\",\x0A    runtime: logos.runtime.runtime_instance_id,\x0A    contract: logos.schema_commitment,\x0A    ? methods: [* bstr .size 32],\x0A    ? events: [* bstr .size 32],\x0A    ? modules: [* logos.runtime.module_name],\x0A    ? instances: [* logos.runtime.module_instance_id],\x0A    ? providers: [* logos.runtime.module_provider_address],\x0A    ? routes: [* logos.runtime.route_id],\x0A}\x0A\x0Alogos.capability_authority.module_execution_scope = {\x0A    kind: \"module-execution\",\x0A    runtime: logos.runtime.runtime_instance_id,\x0A    module: logos.runtime.module_name,\x0A    ? instance: logos.runtime.module_instance_id,\x0A    actions: [* (\"start\" / \"stop\")],\x0A    ? modes: [* logos.capability_authority.execution_mode],\x0A    ? placements: [* logos.capability_authority.hosted_placement],\x0A    ? host_groups: [* tstr .size (1..128)],\x0A    ? package: tstr .size (1..128),\x0A    ? version: tstr .size (1..128),\x0A    ? artifact: logos.capability_authority.artifact_id,\x0A}\x0A\x0Alogos.capability_authority.remote_enrollment_scope = {\x0A    kind: \"remote-enrollment\",\x0A    remote_runtime: logos.runtime.runtime_instance_id,\x0A    actions: [* (\"enroll\" / \"refresh\" / \"remove\")],\x0A    uses: [* (\"runtime-control\" / \"provider-access\")],\x0A}\x0A\x0Alogos.capability_authority.permission_scope = {\x0A    kind: \"permission\",\x0A    permission: tstr .size (1..128),\x0A    constraints: bstr .size (1..1048576),\x0A}\x0A\x0Alogos.capability_authority.scope =\x0A    logos.capability_authority.provider_access_scope /\x0A    logos.capability_authority.runtime_control_scope /\x0A    logos.capability_authority.module_execution_scope /\x0A    logos.capability_authority.remote_enrollment_scope /\x0A    logos.capability_authority.permission_scope\x0A\x0Alogos.capability_authority.commitment_retention = \"retain-root\"\x0A\x0Alogos.capability_authority.commitment_requirements = {\x0A    ? request: logos.capability_authority.commitment_retention,\x0A    ? response: logos.capability_authority.commitment_retention,\x0A}\x0A\x0Alogos.capability_authority.timestamp = uint64\x0Alogos.capability_authority.grant_id = tstr .size (1..128)\x0Alogos.capability_authority.cursor = tstr .size (1..512)\x0A\x0Alogos.capability_authority.decision_result = \"allow\" / \"deny\"\x0A\x0Alogos.capability_authority.denial_code =\x0A    \"not-granted\" /\x0A    \"scope-denied\" /\x0A    \"consumer-denied\" /\x0A    \"target-denied\" /\x0A    \"approval-required\" /\x0A    \"grant-expired\" /\x0A    \"grant-revoked\"\x0A\x0Alogos.capability_authority.denial = {\x0A    code: logos.capability_authority.denial_code,\x0A    ? message: tstr .size (0..512),\x0A}\x0A\x0Alogos.capability_authority.evaluate_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A    scopes: [* logos.capability_authority.scope],\x0A    ? execution_renewal: true,\x0A    ? commitment: logos.capability_authority.commitment_requirements,\x0A}\x0A\x0Alogos.capability_authority.decision = {\x0A    decision_id: logos.capability_authority.decision_id,\x0A    policy_revision: uint64,\x0A    result: logos.capability_authority.decision_result,\x0A    consumer: logos.runtime.module_instance_address,\x0A    requested_scopes: [* logos.capability_authority.scope],\x0A    ? allowed_scopes: [* logos.capability_authority.scope],\x0A    issued_at: logos.capability_authority.timestamp,\x0A    ? valid_until: logos.capability_authority.timestamp,\x0A    ? grant_ids: [* logos.capability_authority.grant_id],\x0A    ? commitment: logos.capability_authority.commitment_requirements,\x0A    ? denial: logos.capability_authority.denial,\x0A}\x0A\x0Alogos.capability_authority.evaluate_response =\x0A    { decision: logos.capability_authority.decision } /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.grant_status = \"active\" / \"expired\" / \"revoked\"\x0A\x0Alogos.capability_authority.grant_issuer =\x0A    {\x0A        kind: \"module\",\x0A        module: logos.runtime.module_instance_address,\x0A    } /\x0A    {\x0A        kind: \"protected-policy\",\x0A        source: tstr .size (1..128),\x0A    }\x0A\x0Alogos.capability_authority.grant = {\x0A    grant_id: logos.capability_authority.grant_id,\x0A    issuer: logos.capability_authority.grant_issuer,\x0A    target: logos.runtime.module_instance_address,\x0A    scopes: [* logos.capability_authority.scope],\x0A    issued_at: logos.capability_authority.timestamp,\x0A    ? expires_at: logos.capability_authority.timestamp,\x0A    status: logos.capability_authority.grant_status,\x0A    ? commitment: logos.capability_authority.commitment_requirements,\x0A    ? revoked_at: logos.capability_authority.timestamp,\x0A    ? revocation_reason: tstr .size (0..512),\x0A}\x0A\x0Alogos.capability_authority.issue_grant_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A    target: logos.runtime.module_instance_address,\x0A    scopes: [* logos.capability_authority.scope],\x0A    ? expires_at: logos.capability_authority.timestamp,\x0A    ? commitment: logos.capability_authority.commitment_requirements,\x0A}\x0A\x0Alogos.capability_authority.issue_grant_response =\x0A    { grant: logos.capability_authority.grant } /\x0A    { denial: logos.capability_authority.denial } /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.revoke_grant_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A    grant_id: logos.capability_authority.grant_id,\x0A    ? reason: tstr .size (0..512),\x0A}\x0A\x0Alogos.capability_authority.revoke_grant_response =\x0A    { grant: logos.capability_authority.grant } /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.get_grant_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A    grant_id: logos.capability_authority.grant_id,\x0A}\x0A\x0Alogos.capability_authority.get_grant_response =\x0A    { grant: logos.capability_authority.grant } /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.list_grants_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A    ? target: logos.runtime.module_instance_address,\x0A    ? status: logos.capability_authority.grant_status,\x0A    ? cursor: logos.capability_authority.cursor,\x0A    ? limit: uint16,\x0A}\x0A\x0Alogos.capability_authority.list_grants_response =\x0A    {\x0A        grants: [* logos.capability_authority.grant],\x0A        ? next_cursor: logos.capability_authority.cursor,\x0A    } /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.error_code =\x0A    \"invalid-request\" /\x0A    \"not-authorised\" /\x0A    \"unsupported-scope\" /\x0A    \"unknown-permission\" /\x0A    \"invalid-constraints\" /\x0A    \"grant-not-found\" /\x0A    \"grant-not-active\" /\x0A    \"authority-unavailable\" /\x0A    \"internal-error\"\x0A\x0Alogos.capability_authority.error = {\x0A    code: logos.capability_authority.error_code,\x0A    ? message: tstr .size (0..512),\x0A}\x0A\x0Alogos.capability_authority.grant_changed_event = {\x0A    grant: logos.capability_authority.grant,\x0A}\x0A\x0Alogos.capability_authority.policy_changed_event = {\x0A    changed_at: logos.capability_authority.timestamp,\x0A    previous_policy_revision: uint64,\x0A    policy_revision: uint64,\x0A    ? affected_executions: [* logos.runtime.module_instance_address],\x0A}\x0A\x0Alogos.capability_authority.watch_changes_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A}\x0A\x0Alogos.capability_authority.watch_changes_response =\x0A    {} /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.observed_change_event =\x0A    { grant: logos.capability_authority.grant } /\x0A    {\x0A        changed_at: logos.capability_authority.timestamp,\x0A        previous_policy_revision: uint64,\x0A        policy_revision: uint64,\x0A        ? affected_executions: [* logos.runtime.module_instance_address],\x0A    }\x0A\x0Alogos.capability_authority.audit_value_commitment = {\x0A    schema_subtree_root: bstr .size 32,\x0A    value_root: bstr .size 32,\x0A}\x0A\x0Alogos.capability_authority.call_commitments = {\x0A    request: logos.capability_authority.audit_value_commitment,\x0A    ? response: logos.capability_authority.audit_value_commitment,\x0A} / {\x0A    response: logos.capability_authority.audit_value_commitment,\x0A}\x0A\x0Alogos.capability_authority.audit_record =\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"evaluate\",\x0A        outcome: \"allow\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        decision_id: logos.capability_authority.decision_id,\x0A        scopes: [* logos.capability_authority.scope],\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"evaluate\",\x0A        outcome: \"deny\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        decision_id: logos.capability_authority.decision_id,\x0A        scopes: [* logos.capability_authority.scope],\x0A        denial: logos.capability_authority.denial,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"evaluate\",\x0A        outcome: \"failure\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        ? scopes: [* logos.capability_authority.scope],\x0A        error: logos.capability_authority.error_code,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"call\",\x0A        outcome: \"success\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        decision_id: logos.capability_authority.decision_id,\x0A        scopes: [logos.capability_authority.scope],\x0A        commitments: logos.capability_authority.call_commitments,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"call\",\x0A        outcome: \"failure\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        decision_id: logos.capability_authority.decision_id,\x0A        scopes: [logos.capability_authority.scope],\x0A        ? commitments: logos.capability_authority.call_commitments,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"issue-grant\",\x0A        outcome: \"success\",\x0A        ? consumer: logos.runtime.module_instance_address,\x0A        target: logos.runtime.module_instance_address,\x0A        grant_id: logos.capability_authority.grant_id,\x0A        scopes: [* logos.capability_authority.scope],\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"issue-grant\",\x0A        outcome: \"deny\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        target: logos.runtime.module_instance_address,\x0A        scopes: [* logos.capability_authority.scope],\x0A        denial: logos.capability_authority.denial,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"issue-grant\",\x0A        outcome: \"failure\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        target: logos.runtime.module_instance_address,\x0A        ? scopes: [* logos.capability_authority.scope],\x0A        error: logos.capability_authority.error_code,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"revoke-grant\",\x0A        outcome: \"success\",\x0A        ? consumer: logos.runtime.module_instance_address,\x0A        target: logos.runtime.module_instance_address,\x0A        grant_id: logos.capability_authority.grant_id,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"revoke-grant\",\x0A        outcome: \"failure\",\x0A        consumer: logos.runtime.module_instance_address,\x0A        ? target: logos.runtime.module_instance_address,\x0A        grant_id: logos.capability_authority.grant_id,\x0A        error: logos.capability_authority.error_code,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"grant-expired\",\x0A        outcome: \"success\",\x0A        target: logos.runtime.module_instance_address,\x0A        grant_id: logos.capability_authority.grant_id,\x0A    } /\x0A    {\x0A        timestamp: logos.capability_authority.timestamp,\x0A        operation: \"policy-change\",\x0A        outcome: \"success\",\x0A    }\x0A\x0Alogos.capability_authority.query_audit_request = {\x0A    consumer: logos.runtime.module_instance_address,\x0A    ? record_consumer: logos.runtime.module_instance_address,\x0A    ? target: logos.runtime.module_instance_address,\x0A    ? decision_id: logos.capability_authority.decision_id,\x0A    ? grant_id: logos.capability_authority.grant_id,\x0A    ? since: logos.capability_authority.timestamp,\x0A    ? until: logos.capability_authority.timestamp,\x0A}\x0A\x0Alogos.capability_authority.query_audit_response =\x0A    {\x0A        records: [* logos.capability_authority.audit_record],\x0A    } /\x0A    { error: logos.capability_authority.error }\x0A\x0Alogos.capability_authority.call_evidence_profile =\x0A    \"logos.call-evidence.cose-sign1-slh-dsa-sha2-192s\"\x0A\x0Alogos.capability_authority.evidence_key_id = bstr .size (1..128)\x0A\x0Alogos.capability_authority.call_evidence_proofs = {\x0A    ? request: [* bstr],\x0A    ? response: [* bstr],\x0A}\x0A\x0Alogos.capability_authority.call_evidence_claim = {\x0A    profile: logos.capability_authority.call_evidence_profile,\x0A    producer: logos.runtime.runtime_instance_id,\x0A    record: logos.capability_authority.audit_record,\x0A    ? proofs: logos.capability_authority.call_evidence_proofs,\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[1, string] = ["logos.runtime.module_name = tstr .size (1..64)\x0Alogos.runtime.runtime_instance_id = tstr .size (1..128)\x0Alogos.runtime.module_instance_id = tstr .size (1..128)\x0Alogos.runtime.module_provider_id = tstr .size (1..128)\x0Alogos.runtime.route_id = tstr .size (1..128)\x0Alogos.runtime.module_state_assignment_id = tstr .size (1..128)\x0A\x0Alogos.runtime.module_instance_address = {\x0A    runtime_instance_id: logos.runtime.runtime_instance_id,\x0A    module_instance_id: logos.runtime.module_instance_id,\x0A}\x0A\x0Alogos.runtime.module_provider_address = {\x0A    ? runtime_instance_id: logos.runtime.runtime_instance_id,\x0A    provider: logos.runtime.module_provider_id,\x0A}\x0A"]
 
@@ -497,6 +497,7 @@ type
   LogosNSCapabilityAuthorityModuleExecutionScope* = object
     actions*: seq[LogosNSCapabilityAuthorityModuleExecutionScopeActionsLIChoice]
     artifact*: Opt[LogosNSCapabilityAuthorityArtifactId]
+    host_groups*: Opt[seq[string]]
     instance*: Opt[LogosNSRuntimeModuleInstanceId]
     kind*: string = "module-execution"
     modes*: Opt[seq[LogosNSCapabilityAuthorityExecutionMode]]
@@ -3176,6 +3177,8 @@ proc stepEncLogosNSCapabilityAuthorityModuleExecutionScope*(w: var EncWork, src:
   var n = 4
   if x.artifact.isSome:
     inc n
+  if x.host_groups.isSome:
+    inc n
   if x.instance.isSome:
     inc n
   if x.modes.isSome:
@@ -3199,6 +3202,13 @@ proc stepEncLogosNSCapabilityAuthorityModuleExecutionScope*(w: var EncWork, src:
     node.entries[k].key = cbor("artifact")
     node.entries[k].value = encLogosNSCapabilityAuthorityArtifactId(x.artifact.get)
     inc k
+  if x.host_groups.isSome:
+    node.entries[k].key = cbor("host_groups")
+    let a140 = newCborArray(x.host_groups.get.len)
+    node.entries[k].value = a140
+    for i141 in 0 ..< x.host_groups.get.len:
+      a140.items[i141] = cbor(x.host_groups.get[i141])
+    inc k
   if x.instance.isSome:
     node.entries[k].key = cbor("instance")
     node.entries[k].value = encLogosNSRuntimeModuleInstanceId(x.instance.get)
@@ -3208,10 +3218,10 @@ proc stepEncLogosNSCapabilityAuthorityModuleExecutionScope*(w: var EncWork, src:
   inc k
   if x.modes.isSome:
     node.entries[k].key = cbor("modes")
-    let a141 = newCborArray(x.modes.get.len)
-    node.entries[k].value = a141
-    for i142 in 0 ..< x.modes.get.len:
-      w.later(stepEncLogosNSCapabilityAuthorityExecutionMode, addr x.modes.get[i142], addr a141.items[i142])
+    let a145 = newCborArray(x.modes.get.len)
+    node.entries[k].value = a145
+    for i146 in 0 ..< x.modes.get.len:
+      w.later(stepEncLogosNSCapabilityAuthorityExecutionMode, addr x.modes.get[i146], addr a145.items[i146])
     inc k
   node.entries[k].key = cbor("module")
   node.entries[k].value = encLogosNSRuntimeModuleName(x.module)
@@ -3222,10 +3232,10 @@ proc stepEncLogosNSCapabilityAuthorityModuleExecutionScope*(w: var EncWork, src:
     inc k
   if x.placements.isSome:
     node.entries[k].key = cbor("placements")
-    let a146 = newCborArray(x.placements.get.len)
-    node.entries[k].value = a146
-    for i147 in 0 ..< x.placements.get.len:
-      w.later(stepEncLogosNSCapabilityAuthorityHostedPlacement, addr x.placements.get[i147], addr a146.items[i147])
+    let a150 = newCborArray(x.placements.get.len)
+    node.entries[k].value = a150
+    for i151 in 0 ..< x.placements.get.len:
+      w.later(stepEncLogosNSCapabilityAuthorityHostedPlacement, addr x.placements.get[i151], addr a150.items[i151])
     inc k
   node.entries[k].key = cbor("runtime")
   node.entries[k].value = encLogosNSRuntimeRuntimeInstanceId(x.runtime)
@@ -3245,29 +3255,35 @@ proc stepDecLogosNSCapabilityAuthorityModuleExecutionScope*(w: var DecWork, v: C
   let f139 = v.lookup("artifact")
   if f139.isSome:
     r.artifact = Opt.some(decLogosNSCapabilityAuthorityArtifactId(f139.get))
-  let f140 = v.lookup("instance")
-  if f140.isSome:
-    r.instance = Opt.some(decLogosNSRuntimeModuleInstanceId(f140.get))
-  let f143 = v.lookup("modes")
-  if f143.isSome:
+  let f142 = v.lookup("host_groups")
+  if f142.isSome:
+    r.host_groups = Opt.some(default(seq[string]))
+    r.host_groups.get.setLen(f142.get.items.len)
+    for i143 in 0 ..< f142.get.items.len:
+      r.host_groups.get[i143] = f142.get.items[i143].text
+  let f144 = v.lookup("instance")
+  if f144.isSome:
+    r.instance = Opt.some(decLogosNSRuntimeModuleInstanceId(f144.get))
+  let f147 = v.lookup("modes")
+  if f147.isSome:
     r.modes = Opt.some(default(seq[LogosNSCapabilityAuthorityExecutionMode]))
-    r.modes.get.setLen(f143.get.items.len)
-    for i144 in 0 ..< f143.get.items.len:
-      w.later(stepDecLogosNSCapabilityAuthorityExecutionMode, f143.get.items[i144], addr r.modes.get[i144])
+    r.modes.get.setLen(f147.get.items.len)
+    for i148 in 0 ..< f147.get.items.len:
+      w.later(stepDecLogosNSCapabilityAuthorityExecutionMode, f147.get.items[i148], addr r.modes.get[i148])
   r.module = decLogosNSRuntimeModuleName(v.lookup("module").get)
-  let f145 = v.lookup("package")
-  if f145.isSome:
-    r.package = Opt.some(f145.get.text)
-  let f148 = v.lookup("placements")
-  if f148.isSome:
+  let f149 = v.lookup("package")
+  if f149.isSome:
+    r.package = Opt.some(f149.get.text)
+  let f152 = v.lookup("placements")
+  if f152.isSome:
     r.placements = Opt.some(default(seq[LogosNSCapabilityAuthorityHostedPlacement]))
-    r.placements.get.setLen(f148.get.items.len)
-    for i149 in 0 ..< f148.get.items.len:
-      w.later(stepDecLogosNSCapabilityAuthorityHostedPlacement, f148.get.items[i149], addr r.placements.get[i149])
+    r.placements.get.setLen(f152.get.items.len)
+    for i153 in 0 ..< f152.get.items.len:
+      w.later(stepDecLogosNSCapabilityAuthorityHostedPlacement, f152.get.items[i153], addr r.placements.get[i153])
   r.runtime = decLogosNSRuntimeRuntimeInstanceId(v.lookup("runtime").get)
-  let f150 = v.lookup("version")
-  if f150.isSome:
-    r.version = Opt.some(f150.get.text)
+  let f154 = v.lookup("version")
+  if f154.isSome:
+    r.version = Opt.some(f154.get.text)
 
 proc toCbor*(x: LogosNSCapabilityAuthorityModuleExecutionScope): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityModuleExecutionScope, addr x)
@@ -3287,10 +3303,10 @@ proc stepEncLogosNSCapabilityAuthorityObservedChangeEventARMapChangedAtPolicyRev
   var k = 0
   if x.affected_executions.isSome:
     node.entries[k].key = cbor("affected_executions")
-    let a151 = newCborArray(x.affected_executions.get.len)
-    node.entries[k].value = a151
-    for i152 in 0 ..< x.affected_executions.get.len:
-      w.later(stepEncLogosNSRuntimeModuleInstanceAddress, addr x.affected_executions.get[i152], addr a151.items[i152])
+    let a155 = newCborArray(x.affected_executions.get.len)
+    node.entries[k].value = a155
+    for i156 in 0 ..< x.affected_executions.get.len:
+      w.later(stepEncLogosNSRuntimeModuleInstanceAddress, addr x.affected_executions.get[i156], addr a155.items[i156])
     inc k
   node.entries[k].key = cbor("changed_at")
   node.entries[k].value = encLogosNSCapabilityAuthorityTimestamp(x.changed_at)
@@ -3305,12 +3321,12 @@ proc stepEncLogosNSCapabilityAuthorityObservedChangeEventARMapChangedAtPolicyRev
 proc stepDecLogosNSCapabilityAuthorityObservedChangeEventARMapChangedAtPolicyRevisionPreviousPolicyRevisionMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityObservedChangeEventARMapChangedAtPolicyRevisionPreviousPolicyRevisionMap](dst)
   r[] = LogosNSCapabilityAuthorityObservedChangeEventARMapChangedAtPolicyRevisionPreviousPolicyRevisionMap()
-  let f153 = v.lookup("affected_executions")
-  if f153.isSome:
+  let f157 = v.lookup("affected_executions")
+  if f157.isSome:
     r.affected_executions = Opt.some(default(seq[LogosNSRuntimeModuleInstanceAddress]))
-    r.affected_executions.get.setLen(f153.get.items.len)
-    for i154 in 0 ..< f153.get.items.len:
-      w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f153.get.items[i154], addr r.affected_executions.get[i154])
+    r.affected_executions.get.setLen(f157.get.items.len)
+    for i158 in 0 ..< f157.get.items.len:
+      w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f157.get.items[i158], addr r.affected_executions.get[i158])
   r.changed_at = decLogosNSCapabilityAuthorityTimestamp(v.lookup("changed_at").get)
   r.policy_revision = uint64(v.lookup("policy_revision").get.uint)
   r.previous_policy_revision = uint64(v.lookup("previous_policy_revision").get.uint)
@@ -3335,8 +3351,8 @@ proc stepEncLogosNSCapabilityAuthorityObservedChangeEventARMapGrantMap*(w: var E
 proc stepDecLogosNSCapabilityAuthorityObservedChangeEventARMapGrantMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityObservedChangeEventARMapGrantMap](dst)
   r[] = LogosNSCapabilityAuthorityObservedChangeEventARMapGrantMap()
-  let f155 = v.lookup("grant").get
-  w.later(stepDecLogosNSCapabilityAuthorityGrant, f155, addr r.grant)
+  let f159 = v.lookup("grant").get
+  w.later(stepDecLogosNSCapabilityAuthorityGrant, f159, addr r.grant)
 
 proc toCbor*(x: LogosNSCapabilityAuthorityObservedChangeEventARMapGrantMap): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityObservedChangeEventARMapGrantMap, addr x)
@@ -3413,10 +3429,10 @@ proc stepEncLogosNSCapabilityAuthorityPolicyChangedEvent*(w: var EncWork, src: p
   var k = 0
   if x.affected_executions.isSome:
     node.entries[k].key = cbor("affected_executions")
-    let a156 = newCborArray(x.affected_executions.get.len)
-    node.entries[k].value = a156
-    for i157 in 0 ..< x.affected_executions.get.len:
-      w.later(stepEncLogosNSRuntimeModuleInstanceAddress, addr x.affected_executions.get[i157], addr a156.items[i157])
+    let a160 = newCborArray(x.affected_executions.get.len)
+    node.entries[k].value = a160
+    for i161 in 0 ..< x.affected_executions.get.len:
+      w.later(stepEncLogosNSRuntimeModuleInstanceAddress, addr x.affected_executions.get[i161], addr a160.items[i161])
     inc k
   node.entries[k].key = cbor("changed_at")
   node.entries[k].value = encLogosNSCapabilityAuthorityTimestamp(x.changed_at)
@@ -3431,12 +3447,12 @@ proc stepEncLogosNSCapabilityAuthorityPolicyChangedEvent*(w: var EncWork, src: p
 proc stepDecLogosNSCapabilityAuthorityPolicyChangedEvent*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityPolicyChangedEvent](dst)
   r[] = LogosNSCapabilityAuthorityPolicyChangedEvent()
-  let f158 = v.lookup("affected_executions")
-  if f158.isSome:
+  let f162 = v.lookup("affected_executions")
+  if f162.isSome:
     r.affected_executions = Opt.some(default(seq[LogosNSRuntimeModuleInstanceAddress]))
-    r.affected_executions.get.setLen(f158.get.items.len)
-    for i159 in 0 ..< f158.get.items.len:
-      w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f158.get.items[i159], addr r.affected_executions.get[i159])
+    r.affected_executions.get.setLen(f162.get.items.len)
+    for i163 in 0 ..< f162.get.items.len:
+      w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f162.get.items[i163], addr r.affected_executions.get[i163])
   r.changed_at = decLogosNSCapabilityAuthorityTimestamp(v.lookup("changed_at").get)
   r.policy_revision = uint64(v.lookup("policy_revision").get.uint)
   r.previous_policy_revision = uint64(v.lookup("previous_policy_revision").get.uint)
@@ -3508,10 +3524,10 @@ proc stepEncLogosNSCapabilityAuthorityProviderAccessScope*(w: var EncWork, src: 
     w.later(stepEncLogosNSCapabilityAuthorityRouteAccess, addr x.access.get, addr node.entries[k].value)
     inc k
   node.entries[k].key = cbor("actions")
-  let a161 = newCborArray(x.actions.len)
-  node.entries[k].value = a161
-  for i162 in 0 ..< x.actions.len:
-    w.later(stepEncLogosNSCapabilityAuthorityProviderAccessScopeActionsLIChoice, addr x.actions[i162], addr a161.items[i162])
+  let a165 = newCborArray(x.actions.len)
+  node.entries[k].value = a165
+  for i166 in 0 ..< x.actions.len:
+    w.later(stepEncLogosNSCapabilityAuthorityProviderAccessScopeActionsLIChoice, addr x.actions[i166], addr a165.items[i166])
   inc k
   node.entries[k].key = cbor("contract")
   w.later(stepEncSchemaCommitment, addr x.contract, addr node.entries[k].value)
@@ -3521,44 +3537,44 @@ proc stepEncLogosNSCapabilityAuthorityProviderAccessScope*(w: var EncWork, src: 
   inc k
   if x.providers.isSome:
     node.entries[k].key = cbor("providers")
-    let a166 = newCborArray(x.providers.get.len)
-    node.entries[k].value = a166
-    for i167 in 0 ..< x.providers.get.len:
-      w.later(stepEncLogosNSRuntimeModuleProviderAddress, addr x.providers.get[i167], addr a166.items[i167])
+    let a170 = newCborArray(x.providers.get.len)
+    node.entries[k].value = a170
+    for i171 in 0 ..< x.providers.get.len:
+      w.later(stepEncLogosNSRuntimeModuleProviderAddress, addr x.providers.get[i171], addr a170.items[i171])
     inc k
   if x.routes.isSome:
     node.entries[k].key = cbor("routes")
-    let a170 = newCborArray(x.routes.get.len)
-    node.entries[k].value = a170
-    for i171 in 0 ..< x.routes.get.len:
-      a170.items[i171] = encLogosNSRuntimeRouteId(x.routes.get[i171])
+    let a174 = newCborArray(x.routes.get.len)
+    node.entries[k].value = a174
+    for i175 in 0 ..< x.routes.get.len:
+      a174.items[i175] = encLogosNSRuntimeRouteId(x.routes.get[i175])
     inc k
 
 proc stepDecLogosNSCapabilityAuthorityProviderAccessScope*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityProviderAccessScope](dst)
   r[] = LogosNSCapabilityAuthorityProviderAccessScope()
-  let f160 = v.lookup("access")
-  if f160.isSome:
+  let f164 = v.lookup("access")
+  if f164.isSome:
     r.access = Opt.some(default(LogosNSCapabilityAuthorityRouteAccess))
-    w.later(stepDecLogosNSCapabilityAuthorityRouteAccess, f160.get, addr r.access.get)
-  let f163 = v.lookup("actions").get
-  r.actions.setLen(f163.items.len)
-  for i164 in 0 ..< f163.items.len:
-    w.later(stepDecLogosNSCapabilityAuthorityProviderAccessScopeActionsLIChoice, f163.items[i164], addr r.actions[i164])
-  let f165 = v.lookup("contract").get
-  w.later(stepDecSchemaCommitment, f165, addr r.contract)
-  let f168 = v.lookup("providers")
-  if f168.isSome:
-    r.providers = Opt.some(default(seq[LogosNSRuntimeModuleProviderAddress]))
-    r.providers.get.setLen(f168.get.items.len)
-    for i169 in 0 ..< f168.get.items.len:
-      w.later(stepDecLogosNSRuntimeModuleProviderAddress, f168.get.items[i169], addr r.providers.get[i169])
-  let f172 = v.lookup("routes")
+    w.later(stepDecLogosNSCapabilityAuthorityRouteAccess, f164.get, addr r.access.get)
+  let f167 = v.lookup("actions").get
+  r.actions.setLen(f167.items.len)
+  for i168 in 0 ..< f167.items.len:
+    w.later(stepDecLogosNSCapabilityAuthorityProviderAccessScopeActionsLIChoice, f167.items[i168], addr r.actions[i168])
+  let f169 = v.lookup("contract").get
+  w.later(stepDecSchemaCommitment, f169, addr r.contract)
+  let f172 = v.lookup("providers")
   if f172.isSome:
-    r.routes = Opt.some(default(seq[LogosNSRuntimeRouteId]))
-    r.routes.get.setLen(f172.get.items.len)
+    r.providers = Opt.some(default(seq[LogosNSRuntimeModuleProviderAddress]))
+    r.providers.get.setLen(f172.get.items.len)
     for i173 in 0 ..< f172.get.items.len:
-      r.routes.get[i173] = decLogosNSRuntimeRouteId(f172.get.items[i173])
+      w.later(stepDecLogosNSRuntimeModuleProviderAddress, f172.get.items[i173], addr r.providers.get[i173])
+  let f176 = v.lookup("routes")
+  if f176.isSome:
+    r.routes = Opt.some(default(seq[LogosNSRuntimeRouteId]))
+    r.routes.get.setLen(f176.get.items.len)
+    for i177 in 0 ..< f176.get.items.len:
+      r.routes.get[i177] = decLogosNSRuntimeRouteId(f176.get.items[i177])
 
 proc toCbor*(x: LogosNSCapabilityAuthorityProviderAccessScope): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityProviderAccessScope, addr x)
@@ -3617,28 +3633,28 @@ proc stepEncLogosNSCapabilityAuthorityQueryAuditRequest*(w: var EncWork, src: po
 proc stepDecLogosNSCapabilityAuthorityQueryAuditRequest*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityQueryAuditRequest](dst)
   r[] = LogosNSCapabilityAuthorityQueryAuditRequest()
-  let f174 = v.lookup("consumer").get
-  w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f174, addr r.consumer)
-  let f175 = v.lookup("decision_id")
-  if f175.isSome:
-    r.decision_id = Opt.some(decLogosNSCapabilityAuthorityDecisionId(f175.get))
-  let f176 = v.lookup("grant_id")
-  if f176.isSome:
-    r.grant_id = Opt.some(decLogosNSCapabilityAuthorityGrantId(f176.get))
-  let f177 = v.lookup("record_consumer")
-  if f177.isSome:
-    r.record_consumer = Opt.some(default(LogosNSRuntimeModuleInstanceAddress))
-    w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f177.get, addr r.record_consumer.get)
-  let f178 = v.lookup("since")
-  if f178.isSome:
-    r.since = Opt.some(decLogosNSCapabilityAuthorityTimestamp(f178.get))
-  let f179 = v.lookup("target")
+  let f178 = v.lookup("consumer").get
+  w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f178, addr r.consumer)
+  let f179 = v.lookup("decision_id")
   if f179.isSome:
-    r.target = Opt.some(default(LogosNSRuntimeModuleInstanceAddress))
-    w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f179.get, addr r.target.get)
-  let f180 = v.lookup("until")
+    r.decision_id = Opt.some(decLogosNSCapabilityAuthorityDecisionId(f179.get))
+  let f180 = v.lookup("grant_id")
   if f180.isSome:
-    r.until = Opt.some(decLogosNSCapabilityAuthorityTimestamp(f180.get))
+    r.grant_id = Opt.some(decLogosNSCapabilityAuthorityGrantId(f180.get))
+  let f181 = v.lookup("record_consumer")
+  if f181.isSome:
+    r.record_consumer = Opt.some(default(LogosNSRuntimeModuleInstanceAddress))
+    w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f181.get, addr r.record_consumer.get)
+  let f182 = v.lookup("since")
+  if f182.isSome:
+    r.since = Opt.some(decLogosNSCapabilityAuthorityTimestamp(f182.get))
+  let f183 = v.lookup("target")
+  if f183.isSome:
+    r.target = Opt.some(default(LogosNSRuntimeModuleInstanceAddress))
+    w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f183.get, addr r.target.get)
+  let f184 = v.lookup("until")
+  if f184.isSome:
+    r.until = Opt.some(decLogosNSCapabilityAuthorityTimestamp(f184.get))
 
 proc toCbor*(x: LogosNSCapabilityAuthorityQueryAuditRequest): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityQueryAuditRequest, addr x)
@@ -3660,8 +3676,8 @@ proc stepEncLogosNSCapabilityAuthorityQueryAuditResponseARMapErrorMap*(w: var En
 proc stepDecLogosNSCapabilityAuthorityQueryAuditResponseARMapErrorMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityQueryAuditResponseARMapErrorMap](dst)
   r[] = LogosNSCapabilityAuthorityQueryAuditResponseARMapErrorMap()
-  let f181 = v.lookup("error").get
-  w.later(stepDecLogosNSCapabilityAuthorityError, f181, addr r.error)
+  let f185 = v.lookup("error").get
+  w.later(stepDecLogosNSCapabilityAuthorityError, f185, addr r.error)
 
 proc toCbor*(x: LogosNSCapabilityAuthorityQueryAuditResponseARMapErrorMap): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityQueryAuditResponseARMapErrorMap, addr x)
@@ -3677,19 +3693,19 @@ proc stepEncLogosNSCapabilityAuthorityQueryAuditResponseARMapRecordsMap*(w: var 
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("records")
-  let a182 = newCborArray(x.records.len)
-  node.entries[k].value = a182
-  for i183 in 0 ..< x.records.len:
-    w.later(stepEncLogosNSCapabilityAuthorityAuditRecord, addr x.records[i183], addr a182.items[i183])
+  let a186 = newCborArray(x.records.len)
+  node.entries[k].value = a186
+  for i187 in 0 ..< x.records.len:
+    w.later(stepEncLogosNSCapabilityAuthorityAuditRecord, addr x.records[i187], addr a186.items[i187])
   inc k
 
 proc stepDecLogosNSCapabilityAuthorityQueryAuditResponseARMapRecordsMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityQueryAuditResponseARMapRecordsMap](dst)
   r[] = LogosNSCapabilityAuthorityQueryAuditResponseARMapRecordsMap()
-  let f184 = v.lookup("records").get
-  r.records.setLen(f184.items.len)
-  for i185 in 0 ..< f184.items.len:
-    w.later(stepDecLogosNSCapabilityAuthorityAuditRecord, f184.items[i185], addr r.records[i185])
+  let f188 = v.lookup("records").get
+  r.records.setLen(f188.items.len)
+  for i189 in 0 ..< f188.items.len:
+    w.later(stepDecLogosNSCapabilityAuthorityAuditRecord, f188.items[i189], addr r.records[i189])
 
 proc toCbor*(x: LogosNSCapabilityAuthorityQueryAuditResponseARMapRecordsMap): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityQueryAuditResponseARMapRecordsMap, addr x)
@@ -3789,10 +3805,10 @@ proc stepEncLogosNSCapabilityAuthorityRemoteEnrollmentScope*(w: var EncWork, src
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("actions")
-  let a186 = newCborArray(x.actions.len)
-  node.entries[k].value = a186
-  for i187 in 0 ..< x.actions.len:
-    w.later(stepEncLogosNSCapabilityAuthorityRemoteEnrollmentScopeActionsLIChoice, addr x.actions[i187], addr a186.items[i187])
+  let a190 = newCborArray(x.actions.len)
+  node.entries[k].value = a190
+  for i191 in 0 ..< x.actions.len:
+    w.later(stepEncLogosNSCapabilityAuthorityRemoteEnrollmentScopeActionsLIChoice, addr x.actions[i191], addr a190.items[i191])
   inc k
   node.entries[k].key = cbor("kind")
   node.entries[k].value = cbor("remote-enrollment")
@@ -3801,24 +3817,24 @@ proc stepEncLogosNSCapabilityAuthorityRemoteEnrollmentScope*(w: var EncWork, src
   node.entries[k].value = encLogosNSRuntimeRuntimeInstanceId(x.remote_runtime)
   inc k
   node.entries[k].key = cbor("uses")
-  let a190 = newCborArray(x.uses.len)
-  node.entries[k].value = a190
-  for i191 in 0 ..< x.uses.len:
-    w.later(stepEncLogosNSCapabilityAuthorityRemoteEnrollmentScopeUsesLIChoice, addr x.uses[i191], addr a190.items[i191])
+  let a194 = newCborArray(x.uses.len)
+  node.entries[k].value = a194
+  for i195 in 0 ..< x.uses.len:
+    w.later(stepEncLogosNSCapabilityAuthorityRemoteEnrollmentScopeUsesLIChoice, addr x.uses[i195], addr a194.items[i195])
   inc k
 
 proc stepDecLogosNSCapabilityAuthorityRemoteEnrollmentScope*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityRemoteEnrollmentScope](dst)
   r[] = LogosNSCapabilityAuthorityRemoteEnrollmentScope()
-  let f188 = v.lookup("actions").get
-  r.actions.setLen(f188.items.len)
-  for i189 in 0 ..< f188.items.len:
-    w.later(stepDecLogosNSCapabilityAuthorityRemoteEnrollmentScopeActionsLIChoice, f188.items[i189], addr r.actions[i189])
-  r.remote_runtime = decLogosNSRuntimeRuntimeInstanceId(v.lookup("remote_runtime").get)
-  let f192 = v.lookup("uses").get
-  r.uses.setLen(f192.items.len)
+  let f192 = v.lookup("actions").get
+  r.actions.setLen(f192.items.len)
   for i193 in 0 ..< f192.items.len:
-    w.later(stepDecLogosNSCapabilityAuthorityRemoteEnrollmentScopeUsesLIChoice, f192.items[i193], addr r.uses[i193])
+    w.later(stepDecLogosNSCapabilityAuthorityRemoteEnrollmentScopeActionsLIChoice, f192.items[i193], addr r.actions[i193])
+  r.remote_runtime = decLogosNSRuntimeRuntimeInstanceId(v.lookup("remote_runtime").get)
+  let f196 = v.lookup("uses").get
+  r.uses.setLen(f196.items.len)
+  for i197 in 0 ..< f196.items.len:
+    w.later(stepDecLogosNSCapabilityAuthorityRemoteEnrollmentScopeUsesLIChoice, f196.items[i197], addr r.uses[i197])
 
 proc toCbor*(x: LogosNSCapabilityAuthorityRemoteEnrollmentScope): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityRemoteEnrollmentScope, addr x)
@@ -3850,12 +3866,12 @@ proc stepEncLogosNSCapabilityAuthorityRevokeGrantRequest*(w: var EncWork, src: p
 proc stepDecLogosNSCapabilityAuthorityRevokeGrantRequest*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityRevokeGrantRequest](dst)
   r[] = LogosNSCapabilityAuthorityRevokeGrantRequest()
-  let f194 = v.lookup("consumer").get
-  w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f194, addr r.consumer)
+  let f198 = v.lookup("consumer").get
+  w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f198, addr r.consumer)
   r.grant_id = decLogosNSCapabilityAuthorityGrantId(v.lookup("grant_id").get)
-  let f195 = v.lookup("reason")
-  if f195.isSome:
-    r.reason = Opt.some(f195.get.text)
+  let f199 = v.lookup("reason")
+  if f199.isSome:
+    r.reason = Opt.some(f199.get.text)
 
 proc toCbor*(x: LogosNSCapabilityAuthorityRevokeGrantRequest): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityRevokeGrantRequest, addr x)
@@ -3877,8 +3893,8 @@ proc stepEncLogosNSCapabilityAuthorityRevokeGrantResponseARMapErrorMap*(w: var E
 proc stepDecLogosNSCapabilityAuthorityRevokeGrantResponseARMapErrorMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityRevokeGrantResponseARMapErrorMap](dst)
   r[] = LogosNSCapabilityAuthorityRevokeGrantResponseARMapErrorMap()
-  let f196 = v.lookup("error").get
-  w.later(stepDecLogosNSCapabilityAuthorityError, f196, addr r.error)
+  let f200 = v.lookup("error").get
+  w.later(stepDecLogosNSCapabilityAuthorityError, f200, addr r.error)
 
 proc toCbor*(x: LogosNSCapabilityAuthorityRevokeGrantResponseARMapErrorMap): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityRevokeGrantResponseARMapErrorMap, addr x)
@@ -3900,8 +3916,8 @@ proc stepEncLogosNSCapabilityAuthorityRevokeGrantResponseARMapGrantMap*(w: var E
 proc stepDecLogosNSCapabilityAuthorityRevokeGrantResponseARMapGrantMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityRevokeGrantResponseARMapGrantMap](dst)
   r[] = LogosNSCapabilityAuthorityRevokeGrantResponseARMapGrantMap()
-  let f197 = v.lookup("grant").get
-  w.later(stepDecLogosNSCapabilityAuthorityGrant, f197, addr r.grant)
+  let f201 = v.lookup("grant").get
+  w.later(stepDecLogosNSCapabilityAuthorityGrant, f201, addr r.grant)
 
 proc toCbor*(x: LogosNSCapabilityAuthorityRevokeGrantResponseARMapGrantMap): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityRevokeGrantResponseARMapGrantMap, addr x)
@@ -3953,47 +3969,47 @@ proc stepEncLogosNSCapabilityAuthorityRouteAccess*(w: var EncWork, src: pointer,
   var k = 0
   if x.methods.isSome:
     node.entries[k].key = cbor("methods")
-    let a198 = newCborArray(x.methods.get.len)
-    node.entries[k].value = a198
-    for i199 in 0 ..< x.methods.get.len:
-      a198.items[i199] = cbor(x.methods.get[i199])
+    let a202 = newCborArray(x.methods.get.len)
+    node.entries[k].value = a202
+    for i203 in 0 ..< x.methods.get.len:
+      a202.items[i203] = cbor(x.methods.get[i203])
     inc k
   if x.publish_events.isSome:
     node.entries[k].key = cbor("publish_events")
-    let a202 = newCborArray(x.publish_events.get.len)
-    node.entries[k].value = a202
-    for i203 in 0 ..< x.publish_events.get.len:
-      a202.items[i203] = cbor(x.publish_events.get[i203])
+    let a206 = newCborArray(x.publish_events.get.len)
+    node.entries[k].value = a206
+    for i207 in 0 ..< x.publish_events.get.len:
+      a206.items[i207] = cbor(x.publish_events.get[i207])
     inc k
   if x.subscribe_events.isSome:
     node.entries[k].key = cbor("subscribe_events")
-    let a206 = newCborArray(x.subscribe_events.get.len)
-    node.entries[k].value = a206
-    for i207 in 0 ..< x.subscribe_events.get.len:
-      a206.items[i207] = cbor(x.subscribe_events.get[i207])
+    let a210 = newCborArray(x.subscribe_events.get.len)
+    node.entries[k].value = a210
+    for i211 in 0 ..< x.subscribe_events.get.len:
+      a210.items[i211] = cbor(x.subscribe_events.get[i211])
     inc k
 
 proc stepDecLogosNSCapabilityAuthorityRouteAccess*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityRouteAccess](dst)
   r[] = LogosNSCapabilityAuthorityRouteAccess()
-  let f200 = v.lookup("methods")
-  if f200.isSome:
-    r.methods = Opt.some(default(seq[seq[byte]]))
-    r.methods.get.setLen(f200.get.items.len)
-    for i201 in 0 ..< f200.get.items.len:
-      r.methods.get[i201] = f200.get.items[i201].bytes
-  let f204 = v.lookup("publish_events")
+  let f204 = v.lookup("methods")
   if f204.isSome:
-    r.publish_events = Opt.some(default(seq[seq[byte]]))
-    r.publish_events.get.setLen(f204.get.items.len)
+    r.methods = Opt.some(default(seq[seq[byte]]))
+    r.methods.get.setLen(f204.get.items.len)
     for i205 in 0 ..< f204.get.items.len:
-      r.publish_events.get[i205] = f204.get.items[i205].bytes
-  let f208 = v.lookup("subscribe_events")
+      r.methods.get[i205] = f204.get.items[i205].bytes
+  let f208 = v.lookup("publish_events")
   if f208.isSome:
-    r.subscribe_events = Opt.some(default(seq[seq[byte]]))
-    r.subscribe_events.get.setLen(f208.get.items.len)
+    r.publish_events = Opt.some(default(seq[seq[byte]]))
+    r.publish_events.get.setLen(f208.get.items.len)
     for i209 in 0 ..< f208.get.items.len:
-      r.subscribe_events.get[i209] = f208.get.items[i209].bytes
+      r.publish_events.get[i209] = f208.get.items[i209].bytes
+  let f212 = v.lookup("subscribe_events")
+  if f212.isSome:
+    r.subscribe_events = Opt.some(default(seq[seq[byte]]))
+    r.subscribe_events.get.setLen(f212.get.items.len)
+    for i213 in 0 ..< f212.get.items.len:
+      r.subscribe_events.get[i213] = f212.get.items[i213].bytes
 
 proc toCbor*(x: LogosNSCapabilityAuthorityRouteAccess): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityRouteAccess, addr x)
@@ -4026,48 +4042,48 @@ proc stepEncLogosNSCapabilityAuthorityRuntimeControlScope*(w: var EncWork, src: 
   inc k
   if x.events.isSome:
     node.entries[k].key = cbor("events")
-    let a211 = newCborArray(x.events.get.len)
-    node.entries[k].value = a211
-    for i212 in 0 ..< x.events.get.len:
-      a211.items[i212] = cbor(x.events.get[i212])
+    let a215 = newCborArray(x.events.get.len)
+    node.entries[k].value = a215
+    for i216 in 0 ..< x.events.get.len:
+      a215.items[i216] = cbor(x.events.get[i216])
     inc k
   if x.instances.isSome:
     node.entries[k].key = cbor("instances")
-    let a215 = newCborArray(x.instances.get.len)
-    node.entries[k].value = a215
-    for i216 in 0 ..< x.instances.get.len:
-      a215.items[i216] = encLogosNSRuntimeModuleInstanceId(x.instances.get[i216])
+    let a219 = newCborArray(x.instances.get.len)
+    node.entries[k].value = a219
+    for i220 in 0 ..< x.instances.get.len:
+      a219.items[i220] = encLogosNSRuntimeModuleInstanceId(x.instances.get[i220])
     inc k
   node.entries[k].key = cbor("kind")
   node.entries[k].value = cbor("runtime-control")
   inc k
   if x.methods.isSome:
     node.entries[k].key = cbor("methods")
-    let a219 = newCborArray(x.methods.get.len)
-    node.entries[k].value = a219
-    for i220 in 0 ..< x.methods.get.len:
-      a219.items[i220] = cbor(x.methods.get[i220])
+    let a223 = newCborArray(x.methods.get.len)
+    node.entries[k].value = a223
+    for i224 in 0 ..< x.methods.get.len:
+      a223.items[i224] = cbor(x.methods.get[i224])
     inc k
   if x.modules.isSome:
     node.entries[k].key = cbor("modules")
-    let a223 = newCborArray(x.modules.get.len)
-    node.entries[k].value = a223
-    for i224 in 0 ..< x.modules.get.len:
-      a223.items[i224] = encLogosNSRuntimeModuleName(x.modules.get[i224])
+    let a227 = newCborArray(x.modules.get.len)
+    node.entries[k].value = a227
+    for i228 in 0 ..< x.modules.get.len:
+      a227.items[i228] = encLogosNSRuntimeModuleName(x.modules.get[i228])
     inc k
   if x.providers.isSome:
     node.entries[k].key = cbor("providers")
-    let a227 = newCborArray(x.providers.get.len)
-    node.entries[k].value = a227
-    for i228 in 0 ..< x.providers.get.len:
-      w.later(stepEncLogosNSRuntimeModuleProviderAddress, addr x.providers.get[i228], addr a227.items[i228])
+    let a231 = newCborArray(x.providers.get.len)
+    node.entries[k].value = a231
+    for i232 in 0 ..< x.providers.get.len:
+      w.later(stepEncLogosNSRuntimeModuleProviderAddress, addr x.providers.get[i232], addr a231.items[i232])
     inc k
   if x.routes.isSome:
     node.entries[k].key = cbor("routes")
-    let a231 = newCborArray(x.routes.get.len)
-    node.entries[k].value = a231
-    for i232 in 0 ..< x.routes.get.len:
-      a231.items[i232] = encLogosNSRuntimeRouteId(x.routes.get[i232])
+    let a235 = newCborArray(x.routes.get.len)
+    node.entries[k].value = a235
+    for i236 in 0 ..< x.routes.get.len:
+      a235.items[i236] = encLogosNSRuntimeRouteId(x.routes.get[i236])
     inc k
   node.entries[k].key = cbor("runtime")
   node.entries[k].value = encLogosNSRuntimeRuntimeInstanceId(x.runtime)
@@ -4076,44 +4092,44 @@ proc stepEncLogosNSCapabilityAuthorityRuntimeControlScope*(w: var EncWork, src: 
 proc stepDecLogosNSCapabilityAuthorityRuntimeControlScope*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityRuntimeControlScope](dst)
   r[] = LogosNSCapabilityAuthorityRuntimeControlScope()
-  let f210 = v.lookup("contract").get
-  w.later(stepDecSchemaCommitment, f210, addr r.contract)
-  let f213 = v.lookup("events")
-  if f213.isSome:
-    r.events = Opt.some(default(seq[seq[byte]]))
-    r.events.get.setLen(f213.get.items.len)
-    for i214 in 0 ..< f213.get.items.len:
-      r.events.get[i214] = f213.get.items[i214].bytes
-  let f217 = v.lookup("instances")
+  let f214 = v.lookup("contract").get
+  w.later(stepDecSchemaCommitment, f214, addr r.contract)
+  let f217 = v.lookup("events")
   if f217.isSome:
-    r.instances = Opt.some(default(seq[LogosNSRuntimeModuleInstanceId]))
-    r.instances.get.setLen(f217.get.items.len)
+    r.events = Opt.some(default(seq[seq[byte]]))
+    r.events.get.setLen(f217.get.items.len)
     for i218 in 0 ..< f217.get.items.len:
-      r.instances.get[i218] = decLogosNSRuntimeModuleInstanceId(f217.get.items[i218])
-  let f221 = v.lookup("methods")
+      r.events.get[i218] = f217.get.items[i218].bytes
+  let f221 = v.lookup("instances")
   if f221.isSome:
-    r.methods = Opt.some(default(seq[seq[byte]]))
-    r.methods.get.setLen(f221.get.items.len)
+    r.instances = Opt.some(default(seq[LogosNSRuntimeModuleInstanceId]))
+    r.instances.get.setLen(f221.get.items.len)
     for i222 in 0 ..< f221.get.items.len:
-      r.methods.get[i222] = f221.get.items[i222].bytes
-  let f225 = v.lookup("modules")
+      r.instances.get[i222] = decLogosNSRuntimeModuleInstanceId(f221.get.items[i222])
+  let f225 = v.lookup("methods")
   if f225.isSome:
-    r.modules = Opt.some(default(seq[LogosNSRuntimeModuleName]))
-    r.modules.get.setLen(f225.get.items.len)
+    r.methods = Opt.some(default(seq[seq[byte]]))
+    r.methods.get.setLen(f225.get.items.len)
     for i226 in 0 ..< f225.get.items.len:
-      r.modules.get[i226] = decLogosNSRuntimeModuleName(f225.get.items[i226])
-  let f229 = v.lookup("providers")
+      r.methods.get[i226] = f225.get.items[i226].bytes
+  let f229 = v.lookup("modules")
   if f229.isSome:
-    r.providers = Opt.some(default(seq[LogosNSRuntimeModuleProviderAddress]))
-    r.providers.get.setLen(f229.get.items.len)
+    r.modules = Opt.some(default(seq[LogosNSRuntimeModuleName]))
+    r.modules.get.setLen(f229.get.items.len)
     for i230 in 0 ..< f229.get.items.len:
-      w.later(stepDecLogosNSRuntimeModuleProviderAddress, f229.get.items[i230], addr r.providers.get[i230])
-  let f233 = v.lookup("routes")
+      r.modules.get[i230] = decLogosNSRuntimeModuleName(f229.get.items[i230])
+  let f233 = v.lookup("providers")
   if f233.isSome:
-    r.routes = Opt.some(default(seq[LogosNSRuntimeRouteId]))
-    r.routes.get.setLen(f233.get.items.len)
+    r.providers = Opt.some(default(seq[LogosNSRuntimeModuleProviderAddress]))
+    r.providers.get.setLen(f233.get.items.len)
     for i234 in 0 ..< f233.get.items.len:
-      r.routes.get[i234] = decLogosNSRuntimeRouteId(f233.get.items[i234])
+      w.later(stepDecLogosNSRuntimeModuleProviderAddress, f233.get.items[i234], addr r.providers.get[i234])
+  let f237 = v.lookup("routes")
+  if f237.isSome:
+    r.routes = Opt.some(default(seq[LogosNSRuntimeRouteId]))
+    r.routes.get.setLen(f237.get.items.len)
+    for i238 in 0 ..< f237.get.items.len:
+      r.routes.get[i238] = decLogosNSRuntimeRouteId(f237.get.items[i238])
   r.runtime = decLogosNSRuntimeRuntimeInstanceId(v.lookup("runtime").get)
 
 proc toCbor*(x: LogosNSCapabilityAuthorityRuntimeControlScope): CborValue =
@@ -4185,8 +4201,8 @@ proc stepEncLogosNSCapabilityAuthorityWatchChangesRequest*(w: var EncWork, src: 
 proc stepDecLogosNSCapabilityAuthorityWatchChangesRequest*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityWatchChangesRequest](dst)
   r[] = LogosNSCapabilityAuthorityWatchChangesRequest()
-  let f235 = v.lookup("consumer").get
-  w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f235, addr r.consumer)
+  let f239 = v.lookup("consumer").get
+  w.later(stepDecLogosNSRuntimeModuleInstanceAddress, f239, addr r.consumer)
 
 proc toCbor*(x: LogosNSCapabilityAuthorityWatchChangesRequest): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityWatchChangesRequest, addr x)
@@ -4225,8 +4241,8 @@ proc stepEncLogosNSCapabilityAuthorityWatchChangesResponseARMapErrorMap*(w: var 
 proc stepDecLogosNSCapabilityAuthorityWatchChangesResponseARMapErrorMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LogosNSCapabilityAuthorityWatchChangesResponseARMapErrorMap](dst)
   r[] = LogosNSCapabilityAuthorityWatchChangesResponseARMapErrorMap()
-  let f236 = v.lookup("error").get
-  w.later(stepDecLogosNSCapabilityAuthorityError, f236, addr r.error)
+  let f240 = v.lookup("error").get
+  w.later(stepDecLogosNSCapabilityAuthorityError, f240, addr r.error)
 
 proc toCbor*(x: LogosNSCapabilityAuthorityWatchChangesResponseARMapErrorMap): CborValue =
   runEnc(stepEncLogosNSCapabilityAuthorityWatchChangesResponseARMapErrorMap, addr x)
@@ -4322,9 +4338,9 @@ proc stepDecLogosNSRuntimeModuleProviderAddress*(w: var DecWork, v: CborValue, d
   let r = cast[ptr LogosNSRuntimeModuleProviderAddress](dst)
   r[] = LogosNSRuntimeModuleProviderAddress()
   r.provider = decLogosNSRuntimeModuleProviderId(v.lookup("provider").get)
-  let f237 = v.lookup("runtime_instance_id")
-  if f237.isSome:
-    r.runtime_instance_id = Opt.some(decLogosNSRuntimeRuntimeInstanceId(f237.get))
+  let f241 = v.lookup("runtime_instance_id")
+  if f241.isSome:
+    r.runtime_instance_id = Opt.some(decLogosNSRuntimeRuntimeInstanceId(f241.get))
 
 proc toCbor*(x: LogosNSRuntimeModuleProviderAddress): CborValue =
   runEnc(stepEncLogosNSRuntimeModuleProviderAddress, addr x)

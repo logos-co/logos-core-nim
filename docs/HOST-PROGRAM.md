@@ -275,7 +275,7 @@ The Nix output `lcn-member` holds `lib/liblcn_member.so` (Linux) or `lib/liblcn_
 `@rpath/liblcn_member.dylib`), `include/lcn/member.h` and `lib/pkgconfig/lcn-member.pc`. C and C++. [G1124]
 
 ```c
-#define LCN_MEMBER_API_VERSION 2
+#define LCN_MEMBER_API_VERSION 3
 
 typedef struct lcn_member lcn_member_t;
 
@@ -283,6 +283,7 @@ typedef struct {
   uint32_t size;          /* sizeof(lcn_member_fds_t) */
   int carrier, listener, lock, system;   /* -1: none */
   int sandbox;            /* 1: started with --sandbox; call lcn_member_sandbox (§9) */
+  int group;              /* 1: started with --group; call lcn_group_run (v3) */
 } lcn_member_fds_t;
 
 typedef int (*lcn_member_before_load_fn)(void *host_data, const char *module,
@@ -293,6 +294,7 @@ typedef void (*lcn_member_channel_fn)(void *host_data, const char *channel,
     const char *peer_module, const char *peer_instance, int fd);
 
 #define LCN_MEMBER_RETURN 1u  /* lcn_member_run returns at release instead of ending the process */
+#define LCN_MEMBER_SHARED 2u  /* member shares the process (carrier loss ends this member only) */
 
 typedef struct {
   uint32_t size;          /* sizeof(lcn_member_hooks_t) */
@@ -302,6 +304,19 @@ typedef struct {
   lcn_member_run_on_main_fn run_on_main;   /* NULL: the lifecycle thread */
   lcn_member_channel_fn on_channel;        /* NULL: close received fd */
 } lcn_member_hooks_t;
+
+typedef int (*lcn_group_member_add_fn)(void *group_data, uint64_t member_seq,
+    const char *module, const char *instance, lcn_member_hooks_t *out_hooks,
+    char *reason, size_t reason_cap);
+typedef void (*lcn_group_member_remove_fn)(void *group_data, uint64_t member_seq,
+    void *member_host_data, int exit_status);
+
+typedef struct {
+  uint32_t size;          /* sizeof(lcn_group_hooks_t) */
+  void *group_data;
+  lcn_group_member_add_fn on_member_add;       /* NULL: inherit base hooks */
+  lcn_group_member_remove_fn on_member_remove; /* NULL: no removal callback */
+} lcn_group_hooks_t;
 
 /* §3. Never returns on a failure. */
 void lcn_host_start(int argc, char **argv, lcn_member_fds_t *out);
@@ -318,12 +333,27 @@ lcn_member_t *lcn_member_new(const lcn_member_fds_t *fds, const lcn_member_hooks
                              char *err, size_t err_cap);
 int lcn_member_run(lcn_member_t *m);     /* §5 */
 void lcn_member_free(lcn_member_t *m);   /* after lcn_member_run returned */
+int lcn_group_run(const lcn_member_fds_t *fds, const lcn_member_hooks_t *hooks,
+                  const lcn_group_hooks_t *group_hooks, char *err, size_t err_cap);
+void *lcn_current_member_host_data(void);
 const char *lcn_member_protocol(void);   /* §4's identifier */
 ```
 
 - **A struct's `size`** is the caller's `sizeof`, and must be this library's: a size smaller than this version's
-  (`lcn_member_fds_t` and `lcn_sandbox_extra_t` version 1; `lcn_member_hooks_t` version 2) is refused, and so is a
+  (`lcn_sandbox_extra_t` version 1; `lcn_member_hooks_t` version 2; `lcn_member_fds_t` and `lcn_group_hooks_t`
+  version 3) is refused, and so is a
   larger one, which comes from a newer header than the library (§4: build both from one core revision).
+- **Host groups (`--group`, `lcn_group_run`, `LCN_MEMBER_API_VERSION 3`; [G1140–G1142]).** When the Runtime starts a
+  shared group host (`host_groups`, `placement: "process"` on POSIX), it passes `--group` (setting
+  `lcn_member_fds_t.group = 1`; never combined with `--sandbox`). The host program calls `lcn_group_run`, which
+  accepts member additions over the group control carrier (`group_add_member` carrying the Runtime-authenticated
+  `module` and `instance` identifiers plus transferred `carrier`/`listener` fds), invokes optional
+  `group_hooks->on_member_add` to customize per-member `out_hooks` (e.g., distinct `host_data`), runs each member
+  on its own thread with `LCN_MEMBER_RETURN | LCN_MEMBER_SHARED` (never unmapping loaded member code while the group
+  runs, `LDR-A013`), and invokes `group_hooks->on_member_remove` after each member thread finishes. Inside any
+  member-scoped callback (`before_load`, `run_on_main`, `on_channel`, or module lifecycle code invoked via
+  `run_on_main` on the main thread), `lcn_current_member_host_data()` returns the active member's `host_data`
+  (or `NULL` outside a member scope).
 - **`lcn_member_new` refuses fd 0, 1 or 2** as `listener`, `lock` or `system`: none is -1, and only a struct left
   at zero names them.
 - **The library holds its own Nim runtime,** started when it is loaded, and installs no signal handler (built
@@ -418,6 +448,9 @@ process has one thread: before it starts a toolkit, a thread pool or anything el
   acknowledged with its reason and the run ends with 70.
 - **Host programs** (`test_hosted`, "host programs per module", with a stand-in program,
   `tests/support/hostprogstand.nim`, that records its path, its variables and its responsibility, then becomes the
+  plain host) and **host groups** (`test_host_groups`, `test_host_groups_c` exercising `LCN_MEMBER_API_VERSION 3`,
+  `lcn_group_run`, `lcn_group_hooks_t`, `lcn_current_member_host_data`, `--main-loop`, and `on_channel` across
+  interleaved group members).
   host): an assignment chooses the program and its variables replace `module_host_env`, the instance's entry wins,
   `runtimeSetHostProgram` changes the program of the next start and not a running host's, none removes it, and an
   undefined name is refused; on the Mac the disclaimed program is responsible for itself and a missing call fails

@@ -42,7 +42,7 @@
 import std/[locks, strutils, tables]
 import results
 import logos_sdk_common/abi/checks
-import ../runtime/[config, native]
+import ../runtime/[config, hostgroups, native]
 from ../runtime/callside import barrier, push, pop, Frame
 import logos_sdk_common/hash/hashinput
 import logos_sdk_common/crypto/blake3
@@ -68,6 +68,8 @@ type
       ## [plan §2.5] the Runtime supervises Module Hosts: `hosted_dynamic`
       ## with placement `process` is served
     maxPayloadDepth*: int ## [IF-02] what a Module Host enforces, as the Runtime does
+    groupRegistry*: SharedGroupRegistry
+      ## [AMEND LOADER §6.1] shared accepted host-group definitions with Runtime
 
   SharedSymbol = object
     name: cstring
@@ -89,6 +91,7 @@ type
     side: SideTable
     hosted: bool
     maxPayloadDepth: int
+    groupRegistry: SharedGroupRegistry
     next: ptr WiringEntry
 
 var wiringLock: Lock
@@ -132,6 +135,7 @@ proc wireLoader*(key: pointer, w: LoaderWiring): Result[void, string] =
   e.side = w.side
   e.hosted = w.hosted
   e.maxPayloadDepth = w.maxPayloadDepth
+  e.groupRegistry = w.groupRegistry
   e.workDir = sharedText(w.workDir)
   if w.stateRoot.isSome:
     e.stateRoot = sharedText(w.stateRoot.get)
@@ -194,6 +198,7 @@ proc readWiring(key: pointer): Opt[LoaderWiring] =
           side: p.side,
           hosted: p.hosted,
           maxPayloadDepth: p.maxPayloadDepth,
+          groupRegistry: p.groupRegistry,
         )
         if p.stateRoot != nil:
           w.stateRoot = Opt.some($p.stateRoot)
@@ -234,7 +239,9 @@ proc initModule(
       side: w.side,
       hosted: w.hosted,
       hostEnded: hostEnded,
+      groupEnded: groupEnded,
       endHosts: endHosts,
+      groupRegistry: w.groupRegistry,
     )
   ).valueOr:
     return err(moduleError("the Module Loader does not start: " & error))
@@ -475,7 +482,11 @@ proc `list_capabilities`(
         h.container = Opt.some(true)
       else:
         discard
+    if c.hostedHostGroups:
+      h.host_groups = Opt.some(true)
     caps.hosted_dynamic = Opt.some(h)
+  if c.forceRelease:
+    caps.force_release = Opt.some(true)
   ok(LogosNSModuleLoaderListCapabilitiesResponse(capabilities: caps))
 
 # The protected realization input (G400) -----------------------------------------------
@@ -575,7 +586,11 @@ proc `realize`(
   var req = RealizeRequest(moduleInstance: instance, descriptor: descriptor)
   if request.state.isSome:
     req.state = Opt.some(request.state.get.assignment)
+  if request.host_group.isSome:
+    req.hostGroup = Opt.some(request.host_group.get)
   let handoff = m.side.inbound(instance)
+  var groupProgramIdx = -1
+  var groupLockName = ""
   if handoff.isSome:
     let h = handoff.get
     req.services = InitServices(
@@ -585,6 +600,13 @@ proc `realize`(
       invocationAccess: h.invocationAccess,
       declareContract: cast[DeclareContractFn](h.declareContract),
     )
+    req.groupDefRev = h.groupDefRev
+    groupProgramIdx = h.groupProgramIdx
+    if h.groupLockNameLen > 0:
+      let n = min(h.groupLockNameLen, h.groupLockName.len)
+      groupLockName = newString(n)
+      for i in 0 ..< n:
+        groupLockName[i] = h.groupLockName[i]
   req.protectedDigest = protectedDigestOf(handoff)
   if handoff.isSome and handoff.get.sandboxDigestLen > 0:
     let n = min(handoff.get.sandboxDigestLen, handoff.get.sandboxDigest.len)
@@ -628,8 +650,10 @@ proc `realize`(
       placeProtectedInput(dir, handoff).isOkOr:
         m.core.abandon(instance)
         return ok(realizeResponse(RecordResult.err(error)))
-      # [plan §2.5] The Module Host runs `_MODULE_init`; this thread waits.
-      var r = startHosted(host, step.hosted, m.maxPayloadDepth)
+      # [plan §2.5; AMEND LOADER §6.1] The Module Host runs `_MODULE_init`; this thread waits.
+      var r = startHosted(
+        host, step.hosted, m.maxPayloadDepth, groupProgramIdx, groupLockName
+      )
       clearProtectedInput(dir)
       step = m.core.hostedDone(instance, move r.outcome, r.phase, host)
 
@@ -733,14 +757,27 @@ proc `release`(
     )
   if t.isSome:
     let d = t.get
-    if d.host != nil:
-      # [plan §2.5] The host destroys the context, exits, and is reaped.
-      releaseHosted(d.host)
+    if d.pendingFailed.isSome:
+      # [AMEND LOADER §9] Pending force release (host group) or live direct force:
+      # retained as failed realization without destroying/terminating.
+      return ok(
+        LogosNSModuleLoaderReleaseResponse(
+          kind: K.Case2,
+          arm_2: LogosNSModuleLoaderReleaseResponseAR2Map(
+            realization: failedOf(d.pendingFailed.get)
+          ),
+        )
+      )
+    if d.host != nil or d.inGroup:
+      # [plan §2.5; AMEND LOADER §6.1, §9] Release host or group member.
+      releaseHosted(d.host, d.force, d.inGroup, d.terminateGroup, d.groupHost)
     else:
       barrier:
         d.destroy(d.context)
     clearProtectedInput(d.stateDir) # [G400] the backstop
-    m.core.releaseDone(instance)
+    let termGrp = m.core.releaseDone(instance)
+    if termGrp != nil:
+      terminateGroupForPending(termGrp)
   ok(
     LogosNSModuleLoaderReleaseResponse(
       kind: K.Case0, arm_0: LogosNSModuleLoaderReleaseResponseAR0Map()

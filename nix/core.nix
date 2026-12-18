@@ -228,15 +228,16 @@ let
               (void)ud; (void)ch; (void)pm; (void)pi; (void)fd;
             }
             int main(void) {
-              _Static_assert(LCN_MEMBER_API_VERSION == 2, "the header's version");
+              _Static_assert(LCN_MEMBER_API_VERSION == 3, "the header's version");
+              _Static_assert(LCN_MEMBER_SHARED == 2u, "the shared flag");
               const char *p = lcn_member_protocol();
               char err[256] = "";
               lcn_member_fds_t fds;
               memset(&fds, 0, sizeof fds);
-              fds.size = 4; /* smaller than version 1's */
+              fds.size = 4; /* smaller than version 3's */
               lcn_member_t *m = lcn_member_new(&fds, NULL, err, sizeof err);
               /* [G1124] A newer header's larger struct, and fd 0 named. */
-              char e2[256] = "", e3[256] = "", e4[256] = "", e5[256] = "";
+              char e2[256] = "", e3[256] = "", e4[256] = "", e5[256] = "", e6[256] = "";
               fds.size = sizeof fds + 4;
               int larger = lcn_member_new(&fds, NULL, e2, sizeof e2) == NULL &&
                            strstr(e2, "newer header") != NULL;
@@ -256,14 +257,18 @@ let
               h.on_channel = noop_channel;
               int hooks = pair && lcn_member_new(&fds, &h, e4, sizeof e4) == NULL &&
                           strstr(e4, "newer header") != NULL;
-              h.size = sizeof h - sizeof(void *); /* version 1 size rejected by version 2 */
+              h.size = sizeof h - sizeof(void *); /* version 1 size rejected by version 2+ */
               int hooks_old = pair && lcn_member_new(&fds, &h, e5, sizeof e5) == NULL &&
                               strstr(e5, "version 2") != NULL;
+              int grp_err = lcn_group_run(&fds, NULL, NULL, e6, sizeof e6) == -1 &&
+                            strstr(e6, "group == 1") != NULL;
+              int no_data = lcn_current_member_host_data() == NULL;
               int ok = strncmp(p, "lcn.carrier/", 12) == 0 && strlen(p) == 12 + 64 && m == NULL &&
-                       strstr(err, "version 1") != NULL && larger && low && hooks && hooks_old &&
+                       strstr(err, "version 3") != NULL && larger && low && hooks && hooks_old &&
+                       grp_err && no_data &&
                        dfl(SIGINT) && dfl(SIGSEGV) && dfl(SIGPIPE) && dfl(SIGBUS);
-              printf("protocol=%s err=%s larger=%d low=%d hooks=%d hooks_old=%d ok=%d\n", p, err, larger, low,
-                     hooks, hooks_old, ok);
+              printf("protocol=%s err=%s larger=%d low=%d hooks=%d hooks_old=%d grp_err=%d no_data=%d ok=%d\n",
+                     p, err, larger, low, hooks, hooks_old, grp_err, no_data, ok);
               return ok ? 0 : 1;
             }
           EOF
@@ -272,12 +277,14 @@ let
             #include <cstring>
             int main() {
               static_assert(LCN_MEMBER_RETURN == 1u, "the return flag");
+              static_assert(LCN_MEMBER_SHARED == 2u, "the shared flag");
               lcn_member_hooks_t h;
               std::memset(&h, 0, sizeof h);
               h.size = sizeof h;
-              h.flags = LCN_MEMBER_RETURN;
+              h.flags = LCN_MEMBER_RETURN | LCN_MEMBER_SHARED;
               char err[256];
-              return lcn_member_new(nullptr, &h, err, sizeof err) == nullptr ? 0 : 1;
+              return lcn_member_new(nullptr, &h, err, sizeof err) == nullptr &&
+                     lcn_current_member_host_data() == nullptr ? 0 : 1;
             }
           EOF
             libdir=$(pkg-config --variable=libdir lcn-member)
@@ -293,6 +300,8 @@ let
                 ''syms=$($NM -D --defined-only "$lib" | awk '{print $3}')''
             }
             echo "$syms" | grep -qx lcn_member_run
+            echo "$syms" | grep -qx lcn_group_run
+            echo "$syms" | grep -qx lcn_current_member_host_data
             other=$(echo "$syms" | grep -v -e '^lcn_' -e '^liblcn_memberNim' -e '^_\?blake3_' -e '^$' || true)
             if [ -n "$other" ]; then
               echo "lcn-member-link: exported beyond the kit's own: $other" >&2

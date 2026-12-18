@@ -64,6 +64,14 @@ type
     packageSelection*: Opt[RetainedPackageSelection]
       ## [5-8 D2] Retained handoff selection facts once resolved; none before
       ## first handoff for a configured package-backed instance
+    groupLocks*: seq[string]
+      ## [AMEND RUNTIME §9.3; C3-C7] Persisted `grp-<uuid>.lock` basenames of
+      ## shared Module Hosts that ever held this instance; pruned only when
+      ## confirmed ended (in-run or via `lockExistsAndFree` on recovery).
+    groupHosted*: bool
+      ## [C3-C7] True once this instance has ever been realized in a shared host.
+    soloHosted*: bool
+      ## [C3-C7] True once this instance has ever been realized in a solo host.
 
   RetiredId* = object
     ## A tombstone: a retired host-assigned instance id, or a retired
@@ -527,6 +535,12 @@ func toRs(x: StoredInstance): LcnRsInstance =
     result.package_pin = Opt.some(rsPackagePin(x.packagePin.get))
   if x.packageSelection.isSome:
     result.package_selection = Opt.some(rsPackageSelection(x.packageSelection.get))
+  if x.groupLocks.len > 0:
+    result.group_locks = Opt.some(x.groupLocks)
+  if x.groupHosted:
+    result.group_hosted = Opt.some(true)
+  if x.soloHosted:
+    result.solo_hosted = Opt.some(true)
   if x.intent == inRequested:
     result.intent_revision = Opt.some(x.intentRevision)
     result.origin = Opt.some(
@@ -643,6 +657,16 @@ func fromRs(x: LcnRsInstance): Result[StoredInstance, string] =
       "instance " & x.instance &
         ": resolved package-backed instance is missing package_selection"
     )
+  if x.group_locks.isSome:
+    if x.group_locks.get.len == 0:
+      return err("instance " & x.instance & ": group_locks is present but empty")
+    for lk in x.group_locks.get:
+      if lk.len == 0 or lk.len > 128 or '/' in lk or '\\' in lk or '\0' in lk or
+          lk == "." or lk == "..":
+        return err("instance " & x.instance & ": invalid group_locks entry")
+      s.groupLocks.add(lk)
+  s.groupHosted = x.group_hosted.isSome
+  s.soloHosted = x.solo_hosted.isSome
   ok(s)
 
 proc encodeSnapshot*(snap: Snapshot): Result[seq[byte], string] =
@@ -739,6 +763,8 @@ proc decodeSnapshot*(data: openArray[byte]): Result[Snapshot, string] =
       if i.packagePin.isSome or i.packageSelection.isSome or
           i.record.pendingPackage.isSome:
         return err("a v1 state store carries package-backed selection state")
+      if i.groupLocks.len > 0 or i.groupHosted or i.soloHosted:
+        return err("a v1 state store carries host-group quiescence state")
   for r in x.retired:
     s.retired.add(RetiredId(instance: r.instance, stateAssignment: r.state_assignment))
   for k in x.create_keys:

@@ -41,6 +41,16 @@ lcn.rs_instance = {
   ; once the first handoff has resolved. Both absent for non-package instances.
   ? package_pin: lcn.rs_package_pin,
   ? package_selection: lcn.rs_package_selection,
+  ; [AMEND RUNTIME §5.3; C3-C7] State-transfer quiescence for host-group runs:
+  ; `group_locks` holds the `<work_dir>/hosts/grp-<uuid>.lock` basenames of
+  ; unconfirmed group Module Hosts this instance ran in (persisted before
+  ; spawn/join; pruned when confirmed ended in-run or confirmed existing and
+  ; free after an unclean restart). `group_hosted` and `solo_hosted` distinguish
+  ; group-only instances (which never create a per-instance restart lock) from
+  ; instances with solo-hosted history.
+  ? group_locks: [* tstr .size (1..128)],
+  ? group_hosted: true,
+  ? solo_hosted: true,
 }
 
 ; a classification as RUNTIME l.3605 spells it, loader-<code> included (l.3607).

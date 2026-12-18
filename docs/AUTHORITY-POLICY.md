@@ -149,6 +149,10 @@ lcn.ap_module_execution = {
   actions: [* ("start" / "stop")],
   ? modes: [* ("direct" / "local-transport")],
   ? placements: [* ("process" / "sandbox" / "container")],
+  ; [AMEND CA §3, §3.3] Absent = empty set on allow/issue (permits no host group);
+  ; absent on deny = matches both solo and host-group starts. When present,
+  ; modes MUST be ["local-transport"] and placements MUST be ["process"].
+  ? host_groups: [* tstr .size (1..128)],
 }
 
 ; A permission scope (CA l.214-218; DECISIONS I93): the name, and the broadest
@@ -336,6 +340,15 @@ A pattern covers a requested scope when everything the scope asks for is inside 
   other `targets` loads, and allows none of them.
 - **`module-execution`.** Starting or stopping instances matching `targets`. `modes` and `placements`
   restrict how; `placements` needs `modes` to be exactly `["local-transport"]`.
+  Optional `host_groups` (`[AMEND CA §3.3]`; `D32`) lists the host-group names the rule permits for
+  hosted `process` placement (each `1..128` UTF-8 bytes, strictly ascending, unique; refused beside
+  `"direct"` mode or any placement other than `"process"`). Absent `host_groups` means the empty set
+  (permits solo execution only, never any host group); a listed host group also permits solo execution
+  in a Module Host of its own.
+- **Clean start across the `shared-module-host` overlay (`Q-E` Option 1).** Extending
+  `logos.capability_authority.module_execution_scope` with `host_groups` changes the Capability
+  Authority contract root. Opening a pre-overlay CA state directory (`meta.cbor` pinned to the
+  pre-overlay `6cac8335` contract root) fails closed cleanly; start with a fresh state directory.
 - **`permission`.** A permission the selected permission profile defines (`docs/PERMISSIONS.md`), with
   the broadest `constraints` allowed. The pattern covers a requested permission scope of the same name
   whose constraints are contained in the pattern's under the definition's containment (CA l.132); with

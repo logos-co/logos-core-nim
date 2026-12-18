@@ -82,6 +82,7 @@ type
       meActions*: set[MeActionKind]
       modes*: Opt[set[ExecModeKind]]
       placements*: Opt[set[PlacementKind]]
+      hostGroups*: Opt[seq[string]]
     of pkPermission:
       permission*: string
       constraints*: Opt[seq[byte]] ## none: any conforming value
@@ -433,6 +434,7 @@ proc compilePattern(
     ?setOf(p.actions, true, what & ".actions")
     ?setOf(p.modes, true, what & ".modes")
     ?setOf(p.placements, true, what & ".placements")
+    ?setOf(p.host_groups, true, what & ".host_groups")
     var r = Pattern(kind: pkExecution)
     r.execTargets = ?compileSelector(p.targets, what & ".targets")
     for a in p.actions:
@@ -450,6 +452,13 @@ proc compilePattern(
       for x in p.placements.get:
         m.incl PlacementKind(ord(x.kind))
       r.placements = Opt.some(m)
+    if p.host_groups.isSome:
+      # [AMEND CA §3.3] host_groups requires local-transport and placements == ["process"].
+      if r.modes.isNone or r.modes.get != {ExecModeKind.Local_transport}:
+        return err(what & ": host_groups needs modes [\"local-transport\"]")
+      if r.placements.isNone or r.placements.get != {PlacementKind.Process}:
+        return err(what & ": host_groups needs placements [\"process\"]")
+      r.hostGroups = p.host_groups
     ok(r)
   of LcnApScopeKind.lcn_Ap_permission:
     let p = s.arm_lcn_Ap_permission
@@ -726,6 +735,25 @@ proc patternContains*(
       for m in x.placements.get:
         if m.kind notin p.placements.get:
           return false
+    if deny:
+      # [IMPL; D32] On explicit deny: absent host_groups matches both solo and
+      # host-group starts (fail-closed); present host_groups matches only when
+      # the request names a group in the deny list.
+      if p.hostGroups.isSome:
+        if x.host_groups.isNone:
+          return false
+        var overlap = false
+        for g in x.host_groups.get:
+          if g in p.hostGroups.get:
+            overlap = true
+            break
+        if not overlap:
+          return false
+    else:
+      # [AMEND CA §3] On allow/issue: absent host_groups is the empty set
+      # (permits no host group); a listed group also permits solo execution.
+      if not hostGroupsCover(p.hostGroups, x.host_groups):
+        return false
     if x.instance.isSome:
       let f = view.lookup(x.instance.get)
       f.kind == flFound and f.facts.module == x.module and

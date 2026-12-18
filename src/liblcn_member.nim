@@ -40,6 +40,7 @@ type
     size: uint32
     carrier, listener, lock, system: cint
     sandbox: cint
+    group: cint
 
   CHooks {.importc: "lcn_member_hooks_t", header: "lcn/member.h", bycopy.} = object
     size: uint32
@@ -48,6 +49,21 @@ type
     before_load: pointer ## a `lcn_member_before_load_fn`, cast where it is read
     run_on_main: pointer ## a `lcn_member_run_on_main_fn`
     on_channel: pointer ## [G1129] a `lcn_member_channel_fn`
+
+  CGroupAddFn = proc(
+    groupData: pointer,
+    memberSeq: uint64,
+    module, instance: cstring,
+    outHooks: ptr CHooks,
+    reason: ptr char,
+    reasonCap: csize_t,
+  ): cint {.cdecl, gcsafe, raises: [].}
+
+  CGroupHooks {.importc: "lcn_group_hooks_t", header: "lcn/member.h", bycopy.} = object
+    size: uint32
+    group_data: pointer
+    on_member_add: pointer
+    on_member_remove: pointer
 
   CExtra {.importc: "lcn_sandbox_extra_t", header: "lcn/member.h", bycopy.} = object
     size: uint32
@@ -63,6 +79,10 @@ type
 
   ConstHooks {.
     importc: "const lcn_member_hooks_t", header: "lcn/member.h", incompleteStruct
+  .} = object
+
+  ConstGroupHooks {.
+    importc: "const lcn_group_hooks_t", header: "lcn/member.h", incompleteStruct
   .} = object
 
   ConstExtra {.
@@ -88,7 +108,7 @@ proc lcnHostStart(
 ) {.exportc: "lcn_host_start", dynlib, cdecl.} =
   bindingEnter()
   if outFds.isNil or outFds.size < uint32(sizeof(CFds)):
-    carrierLost("lcn_host_start: no lcn_member_fds_t, or one smaller than version 1's")
+    carrierLost("lcn_host_start: no lcn_member_fds_t, or one smaller than version 3's")
   var args: seq[string]
   if argv != nil:
     for i in 1 ..< int(argc):
@@ -99,6 +119,7 @@ proc lcnHostStart(
   outFds.lock = f.lock
   outFds.system = f.system
   outFds.sandbox = cint(ord(f.sandbox))
+  outFds.group = cint(ord(f.group))
 
 proc lcnMemberNew(
     fdsIn: ptr ConstFds, hooksIn: ptr ConstHooks, err: cstring, errCap: csize_t
@@ -113,12 +134,18 @@ proc lcnMemberNew(
     return nil
   let fds = cast[ptr CFds](fdsIn)
   if fds.isNil or fds.size < uint32(sizeof(CFds)):
-    putErr(err, errCap, "no lcn_member_fds_t, or one smaller than version 1's")
+    putErr(err, errCap, "no lcn_member_fds_t, or one smaller than version 3's")
     return nil
   if fds.size > uint32(sizeof(CFds)):
     # [G1124] A header newer than the library: a field it adds would be
     # ignored without a word (docs/HOST-PROGRAM.md §4: one core revision).
     putErr(err, errCap, newerHeader("lcn_member_fds_t"))
+    return nil
+  if fds.group != 0:
+    putErr(
+      err, errCap,
+      "lcn_member_fds_t has group=1: call lcn_group_run instead of lcn_member_new",
+    )
     return nil
   for fd in [fds.listener, fds.lock, fds.system]:
     if fd in 0 .. 2:
@@ -141,7 +168,7 @@ proc lcnMemberNew(
     if h.size > uint32(sizeof(CHooks)):
       putErr(err, errCap, newerHeader("lcn_member_hooks_t"))
       return nil
-    if (h.flags and not MemberReturn) != 0:
+    if (h.flags and not (MemberReturn or MemberShared)) != 0:
       putErr(err, errCap, "lcn_member_hooks_t has a flag this version does not know")
       return nil
     hooks = MemberHooks(
@@ -223,6 +250,135 @@ proc lcnMemberProtocol(): ptr ConstChar {.
 .} =
   bindingEnter()
   cast[ptr ConstChar](cstring(protocolText))
+
+type CGroupBridge = object
+  userData: pointer
+  onAdd: CGroupAddFn
+  onRemove: GroupMemberRemoveFn
+
+proc cGroupAddTrampoline(
+    groupData: pointer,
+    memberSeq: uint64,
+    module, instance: cstring,
+    outHooks: ptr MemberHooks,
+    reason: ptr char,
+    reasonCap: csize_t,
+): cint {.cdecl, gcsafe, raises: [].} =
+  bindingEnter()
+  let b = cast[ptr CGroupBridge](groupData)
+  if b == nil or b.onAdd.isNil:
+    return 0
+  var ch = CHooks(
+    size: uint32(sizeof(CHooks)),
+    flags: outHooks.flags,
+    host_data: outHooks.hostData,
+    before_load: cast[pointer](outHooks.beforeLoad),
+    run_on_main: cast[pointer](outHooks.runOnMain),
+    on_channel: cast[pointer](outHooks.onChannel),
+  )
+  let rc = b.onAdd(b.userData, memberSeq, module, instance, addr ch, reason, reasonCap)
+  if rc != 0:
+    return rc
+  outHooks.flags = ch.flags
+  outHooks.hostData = ch.host_data
+  outHooks.beforeLoad = cast[BeforeLoadFn](ch.before_load)
+  outHooks.runOnMain = cast[RunOnMainFn](ch.run_on_main)
+  outHooks.onChannel = cast[ChannelFn](ch.on_channel)
+  0
+
+proc cGroupRemoveTrampoline(
+    groupData: pointer, memberSeq: uint64, memberHostData: pointer, exitStatus: cint
+) {.cdecl, gcsafe, raises: [].} =
+  bindingEnter()
+  let b = cast[ptr CGroupBridge](groupData)
+  if b != nil and not b.onRemove.isNil:
+    b.onRemove(b.userData, memberSeq, memberHostData, exitStatus)
+
+proc lcnGroupRun(
+    fdsIn: ptr ConstFds,
+    hooksIn: ptr ConstHooks,
+    groupHooksIn: ptr ConstGroupHooks,
+    err: cstring,
+    errCap: csize_t,
+): cint {.exportc: "lcn_group_run", dynlib, cdecl.} =
+  bindingEnter()
+  if sandboxedProcess():
+    putErr(err, errCap, "the process is sandboxed and cannot run a host group")
+    return -1
+  let fds = cast[ptr CFds](fdsIn)
+  if fds.isNil or fds.size < uint32(sizeof(CFds)):
+    putErr(err, errCap, "no lcn_member_fds_t, or one smaller than version 3's")
+    return -1
+  if fds.size > uint32(sizeof(CFds)):
+    putErr(err, errCap, newerHeader("lcn_member_fds_t"))
+    return -1
+  if fds.group == 0:
+    putErr(err, errCap, "lcn_group_run requires lcn_member_fds_t.group == 1")
+    return -1
+  if fds.sandbox != 0:
+    putErr(err, errCap, "lcn_group_run cannot be combined with sandbox")
+    return -1
+  var hooks: MemberHooks
+  let h = cast[ptr CHooks](hooksIn)
+  if not h.isNil:
+    if h.size < uint32(sizeof(CHooks)):
+      putErr(err, errCap, "lcn_member_hooks_t is smaller than version 3's")
+      return -1
+    if h.size > uint32(sizeof(CHooks)):
+      putErr(err, errCap, newerHeader("lcn_member_hooks_t"))
+      return -1
+    if (h.flags and not (MemberReturn or MemberShared)) != 0:
+      putErr(err, errCap, "lcn_member_hooks_t has a flag this version does not know")
+      return -1
+    hooks = MemberHooks(
+      flags: h.flags,
+      hostData: h.host_data,
+      beforeLoad: cast[BeforeLoadFn](h.before_load),
+      runOnMain: cast[RunOnMainFn](h.run_on_main),
+      onChannel: cast[ChannelFn](h.on_channel),
+    )
+  var bridge: CGroupBridge
+  var gHooks: GroupHooks
+  let gh = cast[ptr CGroupHooks](groupHooksIn)
+  if not gh.isNil:
+    if gh.size < uint32(sizeof(CGroupHooks)):
+      putErr(err, errCap, "lcn_group_hooks_t is smaller than version 3's")
+      return -1
+    if gh.size > uint32(sizeof(CGroupHooks)):
+      putErr(err, errCap, newerHeader("lcn_group_hooks_t"))
+      return -1
+    bridge = CGroupBridge(
+      userData: gh.group_data,
+      onAdd: cast[CGroupAddFn](gh.on_member_add),
+      onRemove: cast[GroupMemberRemoveFn](gh.on_member_remove),
+    )
+    gHooks = GroupHooks(
+      groupData: addr bridge,
+      onMemberAdd: (if not bridge.onAdd.isNil: cGroupAddTrampoline else: nil),
+      onMemberRemove: (if not bridge.onRemove.isNil: cGroupRemoveTrampoline else: nil),
+    )
+  let r = groupRun(
+    MemberFds(
+      carrier: fds.carrier,
+      listener: fds.listener,
+      lock: fds.lock,
+      system: fds.system,
+      sandbox: false,
+      group: true,
+    ),
+    hooks,
+    gHooks,
+  )
+  if r.isErr:
+    putErr(err, errCap, r.error)
+    return -1
+  r.get
+
+proc lcnCurrentMemberHostData(): pointer {.
+    exportc: "lcn_current_member_host_data", dynlib, cdecl
+.} =
+  bindingEnter()
+  currentMemberHostData()
 
 # [DECISIONS G340] Last in the library's initializer, after chronos's.
 restoreHostSignals()

@@ -1,5 +1,11 @@
 # Spec status: what is built against which open item
 
+> [!WARNING]
+> **Provisional Spec Overlay (`D32` — `shared-module-host`):** `master` (`v0.7.0-rc`) builds on published specs at `6cac8335` plus `logos-sdk-common`'s `spec/overlay/shared-module-host.patch` (proposed amendment `logos-lips` `98328ef0`, awaiting spec-owner acceptance). Builds from `master` do **not** conform to the published `6cac8335` contracts until the amendment is accepted; conformant `6cac8335` builds live on `release/v0.6.x`.
+>
+> - **Clean start (`Q-E` Option 1):** Because the overlay extends `logos.capability_authority.module_execution_scope` with `host_groups`, the Capability Authority contract root changed (`0x44f4…` -> overlaid root). Pre-overlay CA state stores fail closed cleanly on open (`meta.cbor` contract-root mismatch); no migration code is carried.
+> - **Windows Phase 6 deferral:** On POSIX (Linux and macOS), the Module Loader advertises both `force_release: true` and `host_groups: true`. On Windows, Phase 3 advertises `force_release: true` for solo Job Objects, omits `host_groups`, and refuses `host_groups` in `host_config.nim` and `realize(host_group)` (`unsupported-strategy`) until Phase 6.
+
 The specs are logos-lips `draft/logos-core-module-specs` at `6cac8335` (the `logos-lips` flake input)
 since the re-pin (P0 to P9, 2026-11-18 to 2026-11-20; DECISIONS I104 to I113); `6a4dfa28` from
 2026-11-10, before that `f4f83471`. The spec owner revised them after four reports in

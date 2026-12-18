@@ -3,7 +3,10 @@ logos.module_loader.realize_request = {
   descriptor: logos.module_loader.realization_descriptor,
   ? state: logos.module_loader.state_context,
   ? configuration: logos.module_loader.configuration_handoff,
+  ? host_group: logos.module_loader.host_group,
 }
+
+logos.module_loader.host_group = tstr .size (1..128)
 
 logos.module_loader.realize_response =
   {

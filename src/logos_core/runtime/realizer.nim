@@ -141,6 +141,10 @@ type
     sandboxDigest*: string
       ## [Track B; B-C3] the hex BLAKE3-256 of the canonical sandbox permission
       ## snapshot, part of the private handoff L l.368-374 compares; empty: none
+    hostGroup*: Opt[string]
+      ## [AMEND LOADER §6] optional host-group name (`process` placement only)
+    groupDefRev*: uint64
+      ## [AMEND LOADER §6.1] SharedGroupRegistry revision checked by Loader
 
   RealizationStatus* = enum
     rsActive = "active"
@@ -166,6 +170,9 @@ type
     host*: pointer
       ## the `hostsup.Host` of a hosted realization (opaque here); nil once its
       ## release has begun
+    hostGroup*: Opt[string] ## [AMEND LOADER §6.1] group name if group-hosted
+    groupHost*: pointer ## [AMEND LOADER §6.1] `hostsup.GroupHost`
+    pendingForce*: bool ## [AMEND LOADER §9] force release recorded as pending
     surface*: Opt[seq[byte]] ## a hosted provider's exact call surface
     endpoint*: Opt[string]
       ## [SPEC LOADER §5.3] a hosted provider's endpoint address: the
@@ -190,6 +197,7 @@ type
     directStatic*: bool
     directDynamic*: bool
     hostedPlacements*: seq[string]
+    hostedHostGroups*: bool ## [AMEND LOADER §4] `hosted_dynamic.host_groups`
     forceRelease*: bool
 
   DriverKind* = enum
@@ -207,6 +215,8 @@ type
     strategy*: Strategy
     kind*: DriverKind
     placements*: seq[string] ## the hosted placements served (hosted only)
+    hostGroups*: bool ## [AMEND LOADER §4] serves `host_groups` (POSIX hosted only)
+    forceRelease*: bool ## [AMEND LOADER §4] serves `force_release`
 
   BindSpec* = object ## What binding module code needs, as plain values (`runBind`).
     key*: string
@@ -241,17 +251,21 @@ type
     ## values: the artifact to stage in `dir` as `name`, and the state
     ## directory already established.
     module*: string
+    moduleInstance*: string ## [C3-C6] authenticated instance id for group_add_member
     artifact*: ArtifactRecord
     dir*: string
     name*: string
+    workDir*: string ## `<work_dir>` for host-group restart lock files (C3-C7)
     stateDir*: Opt[string]
     placement*: string
       ## the descriptor's: the start checks the host carries a sandbox policy
       ## exactly when it is `sandbox` (Fable's Track B review, finding 3)
+    hostGroup*: Opt[string] ## [AMEND LOADER §6.1] host-group name, if any
 
   HostedInit* = object ## [plan §2.5 step 8] A Module Host's successful initialization.
     surface*: Opt[seq[byte]] ## a provider's exact call surface
     endpoint*: Opt[string] ## [SPEC LOADER §5.3] the address it serves
+    groupHost*: pointer ## [AMEND LOADER §6.1] `hostsup.GroupHost` (retained ref)
 
   Step* = object
     case kind*: StepKind
@@ -282,6 +296,15 @@ type
     stateDir*: Opt[string]
       ## [G400] the realization's state directory, where the caller removes
       ## the protected realization input's file again once it is released
+    force*: bool ## [AMEND LOADER §9] forced release
+    inGroup*: bool ## realization belongs to a host group
+    terminateGroup*: bool
+      ## [AMEND LOADER §9] every live member of `groupHost` has pendingForce;
+      ## caller terminates `groupHost` and awaits confirmed end
+    groupHost*: pointer ## `hostsup.GroupHost`
+    pendingFailed*: Opt[RealizationRecord]
+      ## [AMEND LOADER §9] when set: release retains this failed realization
+      ## (`{ status: "failed", realization }`) without destroying/terminating
 
   ApplyHook* = object
     ## [SPEC LOADER §8] The one `_MODULE_apply_configuration` call an apply
@@ -350,12 +373,16 @@ proc registerDriver*(r: Realizer, d: StrategyDriver): Result[void, string] =
   ok()
 
 func capabilities*(r: Realizer): Capabilities =
-  ## [SPEC LOADER §4] Only what this Loader can satisfy in full: the strategies
-  ## of its drivers. `force_release` is never advertised (K7).
+  ## [SPEC LOADER §4; AMEND LOADER §4] Only what this Loader can satisfy in
+  ## full: the strategies of its drivers, plus `host_groups` and `force_release`
+  ## when the hosted driver supports them.
   result.directStatic = r.drivers[stDirectStatic].isSome
   result.directDynamic = r.drivers[stDirectDynamic].isSome
   if r.drivers[stHostedDynamic].isSome:
-    result.hostedPlacements = r.drivers[stHostedDynamic].get.placements
+    let d = r.drivers[stHostedDynamic].get
+    result.hostedPlacements = d.placements
+    result.hostedHostGroups = d.hostGroups
+    result.forceRelease = d.forceRelease
 
 proc registerStatic*(r: Realizer, reg: StaticRegistration): Result[void, string] =
   ## [SPEC RUNTIME §13.3] A duplicate binding identifier leaves the existing
@@ -409,6 +436,16 @@ func checkRequest(req: RealizeRequest): Result[void, LoaderError] =
       return fail(
         lecInvalidRequest, "state.assignment must be 1 to 128 bytes of [A-Za-z0-9._-]"
       )
+  if req.hostGroup.isSome:
+    # [AMEND LOADER §6] `host_group` requires `hosted_dynamic` + `process`.
+    let g = req.hostGroup.get
+    if not g.sized(1, MaxInstanceIdBytes):
+      return fail(lecInvalidRequest, "host_group must have 1 to 128 UTF-8 bytes")
+    if d.strategy != stHostedDynamic or d.placement != "process":
+      return fail(
+        lecInvalidRequest,
+        "host_group requires hosted_dynamic strategy with process placement",
+      )
   ok()
 
 func addressText(p: pointer): string =
@@ -438,6 +475,8 @@ func keyOf(req: RealizeRequest): string =
   # [Track B; B-C3] The canonical sandbox permission snapshot is a private
   # handoff too (LOADER §6 l.368-374).
   result.add("\0" & req.sandboxDigest)
+  # [AMEND LOADER §6] `host_group` (or its absence) is part of the request key.
+  result.add("\0" & req.hostGroup.get("") & "\0" & $req.groupDefRev)
   if req.configuration.isSome:
     # [SPEC LOADER §6] A retry with another snapshot is another request.
     let c = req.configuration.get
@@ -663,12 +702,14 @@ proc stateDirFor(r: Realizer, assignment: string): Result[string, LoaderError] =
   ok(dir)
 
 proc admissible*(r: Realizer, req: RealizeRequest): Result[void, LoaderError] =
-  ## [SPEC LOADER §3, §4, §6] The checks of a request that touch nothing: its
-  ## form, then whether a driver serves its strategy (`unsupported-strategy`
-  ## before any artifact is read, l.364).
+  ## [SPEC LOADER §3, §4, §6; AMEND LOADER §6] The checks of a request that
+  ## touch nothing: its form, then whether a driver serves its strategy and
+  ## `host_group` (`unsupported-strategy` before any artifact is read, l.364).
   ?checkRequest(req)
   if r.drivers[req.descriptor.strategy].isNone:
     return fail(lecUnsupportedStrategy, $req.descriptor.strategy & " is not advertised")
+  if req.hostGroup.isSome and not r.capabilities.hostedHostGroups:
+    return fail(lecUnsupportedStrategy, "host_groups is not advertised")
   ok()
 
 proc begin*(r: Realizer, req: RealizeRequest): Result[Step, LoaderError] =
@@ -696,17 +737,23 @@ proc begin*(r: Realizer, req: RealizeRequest): Result[Step, LoaderError] =
         return fail(
           lecUnsupportedStrategy, "the placement " & d.placement & " is not advertised"
         )
+      if req.hostGroup.isSome and not r.drivers[d.strategy].get.hostGroups:
+        return fail(lecUnsupportedStrategy, "host_groups is not advertised")
       if r.artifactDir.len == 0:
         r.artifactDir = privateDir(r.workDir).valueOr:
           return fail(lecRealizationFailed, "no private artifact directory: " & error)
       inc r.staged
       var h = HostedSpec(
         module: d.module,
+        moduleInstance: req.moduleInstance,
         artifact: d.artifact,
         dir: r.artifactDir,
         name: "h" & $r.staged,
+        workDir: r.workDir,
         placement: d.placement,
       )
+      if req.hostGroup.isSome:
+        h.hostGroup = Opt.some(req.hostGroup.get)
       if req.state.isSome:
         # [SPEC LOADER §5.1; G143] Established before the host initializes.
         h.stateDir = Opt.some(?r.stateDirFor(req.state.get))
@@ -869,10 +916,13 @@ proc completeHosted*(
     status: rsActive,
     hosted: true,
     host: host,
+    groupHost: init.groupHost,
     surface: init.surface,
     endpoint: init.endpoint,
     key: keyOf(req),
   )
+  if req.hostGroup.isSome:
+    result.hostGroup = Opt.some(req.hostGroup.get)
   if req.state.isSome and r.stateRoot.isSome:
     result.stateDir = Opt.some(r.stateRoot.get / req.state.get)
   if req.configuration.isSome:
@@ -903,14 +953,54 @@ proc realize*(r: Realizer, req: RealizeRequest): Result[Realization, LoaderError
   if orphan != nil:
     b.destroy(orphan)
 
+proc groupHostAllPending*(
+    r: Realizer, groupHost: pointer, hasLiveAttemptInGroup = false
+): bool =
+  ## [AMEND LOADER §9] True when `groupHost` still has >= 1 live realization
+  ## and EVERY live realization sharing `groupHost` has `pendingForce == true`
+  ## (and no in-progress attempt is establishing in that group).
+  if groupHost == nil or hasLiveAttemptInGroup:
+    return false
+  var count = 0
+  for x in r.live.values:
+    if x.groupHost == groupHost and not x.releasing:
+      inc count
+      if not x.pendingForce:
+        return false
+  count > 0
+
+proc hasOtherNonPendingMember*(
+    r: Realizer, target: Realization, hasLiveAttemptInGroup = false
+): bool =
+  ## [AMEND LOADER §9] True when another live member (or establishing attempt)
+  ## of `target.groupHost` does not have `pendingForce == true`.
+  if hasLiveAttemptInGroup:
+    return true
+  if target.groupHost == nil:
+    return false
+  for x in r.live.values:
+    if x.id != target.id and x.groupHost == target.groupHost and not x.releasing and
+        not x.pendingForce:
+      return true
+  false
+
+proc groupHostOf*(r: Realizer, moduleInstance: string): (pointer, string) =
+  let x = r.live.getOrDefault(moduleInstance)
+  if x.isNil:
+    return (nil, "")
+  (x.groupHost, x.hostGroup.get(""))
+
+func record*(x: Realization): RealizationRecord
+
 proc beginRelease*(
-    r: Realizer, realization, moduleInstance: string, force = false
+    r: Realizer,
+    realization, moduleInstance: string,
+    force = false,
+    groupAlreadyEnded = false,
+    hasLiveAttemptInGroup = false,
 ): Result[Opt[Teardown], LoaderError] =
-  ## [SPEC LOADER §9] Graceful release, first phase: the context to destroy,
-  ## if the realization still has one. The Runtime has already stopped and
-  ## drained the instance's work. The record stays (as releasing) until
-  ## `finishRelease`.
-  if force:
+  ## [SPEC LOADER §9; AMEND LOADER §9] Graceful or forced release, first phase.
+  if force and not r.capabilities.forceRelease:
     return fail(lecInvalidRequest, "force_release is not advertised")
   var found: Realization = nil
   for x in r.live.values:
@@ -923,26 +1013,90 @@ proc beginRelease*(
   if found.applying:
     # [SPEC LOADER §11 (LDR-0136)] Application is excluded from release.
     return fail(lecInvalidRequest, "a configuration is being applied")
+  if force:
+    if not found.hosted:
+      # [LOADER §9 l.584-585; RUNTIME l.3705-3706] Direct realization with live
+      # context cannot be force-released safely: mark failed and retain record.
+      if found.context != nil:
+        found.status = rsFailed
+        found.failure = loaderError(
+          lecRealizationFailed, "direct realization cannot be force-released while live"
+        )
+        return ok(Opt.some(Teardown(pendingFailed: Opt.some(found.record))))
+      found.releasing = true
+      return ok(Opt.none(Teardown))
+    if found.hostGroup.isNone:
+      # Solo hosted: terminate host process group immediately, await end, remove.
+      found.releasing = true
+      if found.host == nil:
+        return ok(Opt.none(Teardown))
+      var t = Teardown(host: found.host, force: true)
+      if found.stateDir.isSome:
+        t.stateDir = Opt.some(found.stateDir.get)
+      found.host = nil
+      return ok(Opt.some(t))
+    # [AMEND LOADER §9] Host-group member force release:
+    if groupAlreadyEnded:
+      found.releasing = true
+      var t = Teardown(
+        host: found.host, force: true, inGroup: true, groupHost: found.groupHost
+      )
+      if found.stateDir.isSome:
+        t.stateDir = Opt.some(found.stateDir.get)
+      found.host = nil
+      return ok(Opt.some(t))
+    if r.hasOtherNonPendingMember(found, hasLiveAttemptInGroup):
+      # Record pending force; retain failed record; do NOT terminate host!
+      found.pendingForce = true
+      found.status = rsFailed
+      found.failure = loaderError(
+        lecRealizationFailed,
+        "force release pending while other members of host group remain live",
+      )
+      return ok(Opt.some(Teardown(pendingFailed: Opt.some(found.record))))
+    # Every live member of this group host now has pendingForce -> terminate!
+    found.pendingForce = true
+    found.releasing = true
+    var t = Teardown(
+      host: found.host,
+      force: true,
+      inGroup: true,
+      terminateGroup: true,
+      groupHost: found.groupHost,
+    )
+    if found.stateDir.isSome:
+      t.stateDir = Opt.some(found.stateDir.get)
+    found.host = nil
+    return ok(Opt.some(t))
+
+  # Graceful release (force == false):
   found.releasing = true
   if found.hosted:
     if found.host == nil:
       return ok(Opt.none(Teardown))
-    let t = Teardown(host: found.host, stateDir: found.stateDir)
-    found.host = nil # the caller ends the host
+    var t = Teardown(
+      host: found.host, inGroup: found.hostGroup.isSome, groupHost: found.groupHost
+    )
+    if found.stateDir.isSome:
+      t.stateDir = Opt.some(found.stateDir.get)
+    found.host = nil # the caller ends the host (or leaves the group)
     return ok(Opt.some(t))
   if found.context == nil:
     return ok(Opt.none(Teardown))
-  let t = Teardown(
-    destroy: found.binding.destroy, context: found.context, stateDir: found.stateDir
-  )
+  var t = Teardown(destroy: found.binding.destroy, context: found.context)
+  if found.stateDir.isSome:
+    t.stateDir = Opt.some(found.stateDir.get)
   found.context = nil # destruction begins: the context is consumed
   ok(Opt.some(t))
 
-proc finishRelease*(r: Realizer, moduleInstance: string) =
+proc finishRelease*(r: Realizer, moduleInstance: string): (pointer, string) =
   ## [SPEC LOADER §9] `_MODULE_destroy` has returned: the record is gone. The
-  ## binding stays (never unloaded).
+  ## binding stays (never unloaded). Returns `(groupHost, hostGroupName)` of
+  ## the released member so the caller can check if all remaining members now
+  ## have `pendingForce == true` ([AMEND LOADER §9]).
   let x = r.live.getOrDefault(moduleInstance)
   if not x.isNil and x.releasing:
+    result = (x.groupHost, x.hostGroup.get(""))
     r.live.del(moduleInstance)
 
 proc release*(
@@ -952,8 +1106,14 @@ proc release*(
   ## exactly once, then the record is gone.
   let t = ?r.beginRelease(realization, moduleInstance, force)
   if t.isSome:
+    if t.get.pendingFailed.isSome:
+      return err(
+        t.get.pendingFailed.get.failure.get(
+          loaderError(lecRealizationFailed, "force release failed")
+        )
+      )
     t.get.destroy(t.get.context)
-  r.finishRelease(moduleInstance)
+  discard r.finishRelease(moduleInstance)
   ok()
 
 proc beginApply*(

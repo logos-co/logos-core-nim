@@ -127,6 +127,10 @@ lcn.ap_module_execution = {
   actions: [* ("start" / "stop")],
   ? modes: [* ("direct" / "local-transport")],
   ? placements: [* ("process" / "sandbox" / "container")],
+  ; [AMEND CA §3, §3.3] Absent = empty set on allow/issue (permits no host group);
+  ; absent on deny = matches both solo and host-group starts. When present,
+  ; modes MUST be ["local-transport"] and placements MUST be ["process"].
+  ? host_groups: [* tstr .size (1..128)],
 }
 
 ; A permission scope (CA l.214-218; DECISIONS I93): the name, and the broadest

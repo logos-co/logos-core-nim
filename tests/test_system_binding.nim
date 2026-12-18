@@ -573,7 +573,7 @@ when defined(posix):
       if live == nil:
         freeClock(caseClock)
 
-    test "[RUN-0313] [RUN-0314] [RUN-0315] [RUN-0316] [RUN-0317] [RUN-0318] [RUN-0319] [RUN-0851] [TRN-0182] [TRN-0183] [TRN-0184] [TRN-0185] [TRN-0328] [TRN-0333] [IMPL-DECISION G492] [IMPL-DECISION G493] pending until the marked instance is ready and its first Hello succeeds, then ready; start waits for neither; the system-service endpoint is a listener of its own in a private directory":
+    test "[RUN-0313] [RUN-0314] [RUN-0315] [RUN-0316] [RUN-0317] [RUN-0318] [RUN-0319] [RUN-0851] [TRN-0182] [TRN-0183] [TRN-A001] [TRN-0185] [TRN-0328] [TRN-0333] [IMPL-DECISION G492] [IMPL-DECISION G493] pending until the marked instance is ready and its first Hello succeeds, then ready; start waits for neither; the system-service endpoint is a listener of its own in a private directory":
       let clk = testClock()
       let s = setup("readiness", clk, refuse = true)
       let e = s.e

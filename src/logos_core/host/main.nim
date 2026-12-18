@@ -52,7 +52,7 @@ import logos_sdk_common/iface/accept
 import ../runtime/[carrierid, realizer]
 import ../sandbox
 import ../coredumps
-from ../runtime/hostsup import SandboxFlag
+from ../runtime/hostsup import GroupFlag, SandboxFlag
 when defined(lcnWipeAudit):
   import logos_sdk_common/base/wipeaudit
 import ../transport/io/sock
@@ -122,16 +122,38 @@ type
 
   MemberHooks* = object
     ## [G1111] What a host program gives a member; the plain host gives none.
-    flags*: uint32 ## `MemberReturn`
+    flags*: uint32 ## `MemberReturn` | `MemberShared`
     hostData*: pointer
     beforeLoad*: BeforeLoadFn ## nil: every load is allowed
     runOnMain*: RunOnMainFn ## nil: the lifecycle thread runs the entries
     onChannel*: ChannelFn ## [G1129] nil: close received channel fd
 
+  GroupMemberAddFn* = proc(
+    groupData: pointer,
+    memberSeq: uint64,
+    module, instance: cstring,
+    outHooks: ptr MemberHooks,
+    reason: ptr char,
+    reasonCap: csize_t,
+  ): cint {.cdecl, gcsafe, raises: [].}
+    ## [AMEND LOADER §6.1; C3-C6] Per-member admission & hook customization.
+
+  GroupMemberRemoveFn* = proc(
+    groupData: pointer, memberSeq: uint64, memberHostData: pointer, exitStatus: cint
+  ) {.cdecl, gcsafe, raises: [].}
+    ## [AMEND LOADER §6.1; C3-C6] Guaranteed cleanup after a member exits.
+
+  GroupHooks* = object
+    ## [AMEND LOADER §6.1; C3-C6] Optional group-level callbacks for `groupRun`.
+    groupData*: pointer
+    onMemberAdd*: GroupMemberAddFn
+    onMemberRemove*: GroupMemberRemoveFn
+
   MemberFds* = object
     ## [G1111; docs/HOST-PROGRAM.md §3] What the process duties found.
     carrier*, listener*, lock*, system*: cint ## -1: none
     sandbox*: bool ## started with `--sandbox`
+    group*: bool ## [AMEND LOADER §6.1] started with `--group`
     parentHandle*: uint64 ## Windows: the Runtime's process
     selfSid*: string ## Windows: this process's user
     lockHandle*: uint64 ## Windows: the restart lock (`--lock`)
@@ -193,9 +215,24 @@ type
       ## [G1112] the return mode's: the lifecycle thread wakes the carrier loop
     running: bool ## `memberRun` was called
 
-const MemberReturn* = 1'u32
-  ## [G1112] `lcn_member_run` returns at the release instead of ending the
-  ## process.
+const
+  MemberReturn* = 1'u32
+    ## [G1112] `lcn_member_run` returns at the release instead of ending the
+    ## process.
+  MemberShared* = 2'u32
+    ## [AMEND RUNTIME §4.2.1] Per-member carrier loss returns 70 from
+    ## `memberRun` instead of exiting the process, leaving peer members alive.
+
+proc currentMemberHostData*(): pointer =
+  ## [C3-C6] Returns the active member's `hooks.hostData` on the calling thread,
+  ## or `nil` when outside a member scope.
+  let m = currentMemberOrNil()
+  if m == nil:
+    return nil
+  let life = cast[ptr LifeState](m.parts[mpLife])
+  if life == nil:
+    return nil
+  life.hooks.hostData
 
 template lifeState(): ptr LifeState =
   part(LifeState, mpLife)
@@ -256,6 +293,8 @@ proc runMainCall(arg: pointer) {.cdecl, gcsafe, raises: [].} =
   let c = cast[ptr MainCall](arg)
   memberScope(c.member)
   let owned = swapHostOwned(true)
+  defer:
+    discard swapHostOwned(owned)
   case c.kind
   of mcInit:
     (c.res, c.ctx) = initModule(c.initFn, c.input)
@@ -264,7 +303,6 @@ proc runMainCall(arg: pointer) {.cdecl, gcsafe, raises: [].} =
   of mcDestroy:
     c.destroyFn(c.ctx)
   c.ran = true
-  discard swapHostOwned(owned)
 
 proc onMain(c: var MainCall) =
   ## Lifecycle thread: `c` through the host program's `run_on_main`, or here
@@ -400,6 +438,9 @@ proc initialize(life: var Lifecycle, m: LcnCarrierInit) =
     refuse(loaderError(lecRealizationFailed, refusal.get), P.Bind)
   let code = mapStaged(m.artifact_path).valueOr:
     refuse(error, P.Bind)
+  # [AMEND LOADER §6.1, RUNTIME §2.2] `mapStaged` never calls `dlclose`; loaded
+  # libraries stay mapped for the life of the Module Host process so peer
+  # members in a host group are never disturbed by another member's release.
   # [G490] Only the host of the instance the host configuration's
   # `package_manager` marks accepts a reserved `logos_` name and the `logos.`
   # rules; every other hosted module is refused them, as before.
@@ -580,29 +621,35 @@ proc lifecycleLoop() =
     try:
       f = lifeCh[].recv()
     except Exception:
-      carrierLost("the lifecycle queue failed")
+      memberCarrierLost("the lifecycle queue failed")
+      return
     if f.len == 0:
       return # [G1112] the return mode's end, with no release
     let m = decodeMessage(f).valueOr:
-      carrierLost("a lane-0 frame does not decode")
+      memberCarrierLost("a lane-0 frame does not decode")
+      return
     case m.kind
     of K.lcn_Carrier_init:
       if life.phase != phWaiting:
-        carrierLost("a second init")
+        memberCarrierLost("a second init")
+        return
       life.initialize(m.arm_lcn_Carrier_init)
     of K.lcn_Carrier_apply:
       # [SPEC LOADER l.532 (LDR-0113)] The Loader refuses an apply for a
       # startup-only realization: one here calls no hook.
       if life.phase != phActive or not life.live:
-        carrierLost("an apply with no live instance")
+        memberCarrierLost("an apply with no live instance")
+        return
       life.apply(m.arm_lcn_Carrier_apply)
     of K.lcn_Carrier_release:
       if life.phase notin {phActive, phFailed}:
-        carrierLost("a release with no realization")
+        memberCarrierLost("a release with no realization")
+        return
       life.release(m.arm_lcn_Carrier_release)
       return # [G1112] only in the return mode
     else:
-      carrierLost("an unexpected lane-0 message")
+      memberCarrierLost("an unexpected lane-0 message")
+      return
 
 proc lifecycleMain(m: Member) {.thread.} =
   enterMember(m)
@@ -638,12 +685,14 @@ when defined(lcnWipeAudit):
     f = encode(m).valueOr:
       carrierLost("an init does not encode")
 
-proc route(f: var seq[byte], receivedFds: var seq[cint], ctruncCount: var int) =
-  ## Main thread: one frame to whoever handles its kind.
+proc route(f: var seq[byte], receivedFds: var seq[cint], ctruncCount: var int): bool =
+  ## Main thread: one frame to whoever handles its kind. Returns false if a
+  ## shared member suffered carrier loss and must stop reading.
   var m = decodeMessage(f).valueOr:
     # [SPEC INTERFACE l.375] Not the codec's text: its path may hold a value
     # from the frame.
-    carrierLost("a frame does not decode")
+    memberCarrierLost("a frame does not decode")
+    return false
   type K = LcnCarrierMessageKind
   when defined(lcnStepTrace):
     case m.kind
@@ -663,7 +712,8 @@ proc route(f: var seq[byte], receivedFds: var seq[cint], ctruncCount: var int) =
     try:
       lifeCh[].send(f)
     except Exception:
-      carrierLost("the lifecycle queue failed")
+      memberCarrierLost("the lifecycle queue failed")
+      return false
   of K.lcn_Carrier_channel_open:
     let ch = m.arm_lcn_Carrier_channel_open
     when defined(posix):
@@ -678,11 +728,13 @@ proc route(f: var seq[byte], receivedFds: var seq[cint], ctruncCount: var int) =
         dec ctruncCount
         fd = -1
       else:
-        carrierLost("channel_open missing SCM_RIGHTS fd")
+        memberCarrierLost("channel_open missing SCM_RIGHTS fd")
+        return false
       if fd >= 0:
         enqueueChannel(ch, fd)
     else:
-      carrierLost("channel_open is only supported on POSIX")
+      memberCarrierLost("channel_open is only supported on POSIX")
+      return false
   of K.lcn_Carrier_rc_reply:
     let r = m.arm_lcn_Carrier_rc_reply
     answered(r.id, answerOf(r))
@@ -701,7 +753,8 @@ proc route(f: var seq[byte], receivedFds: var seq[cint], ctruncCount: var int) =
           dec ctruncCount
           fd = -1
         else:
-          carrierLost("connect_route_reply missing SCM_RIGHTS fd")
+          memberCarrierLost("connect_route_reply missing SCM_RIGHTS fd")
+          return false
     answered(r.id, answerOf(r, fd))
   of K.lcn_Carrier_rc_delivery:
     delivered(f)
@@ -724,7 +777,9 @@ proc route(f: var seq[byte], receivedFds: var seq[cint], ctruncCount: var int) =
     # a cancellation and a session order apply as they came.
     order(f)
   else:
-    carrierLost("an unexpected message: " & $m.kind)
+    memberCarrierLost("an unexpected message: " & $m.kind)
+    return false
+  not hs.carrierLost.load
 
 proc carrierLoop(
     reader: var FrameReader,
@@ -736,11 +791,14 @@ proc carrierLoop(
   ## return mode [G1112] it returns once the member was released (the
   ## lifecycle thread's wake) or the carrier ended after an orderly end.
   for f in initialFrames.mitems:
-    route(f, receivedFds, ctruncCount)
+    if not route(f, receivedFds, ctruncCount):
+      return
   initialFrames.setLen(0)
-  let returning = (lifeState.hooks.flags and MemberReturn) != 0
+  let returning = (lifeState.hooks.flags and (MemberReturn or MemberShared)) != 0
   var frames: seq[seq[byte]]
   while true:
+    if hs.carrierLost.load:
+      return
     when defined(posix):
       var p = [
         TPollfd(fd: hs.fd, events: POLLIN),
@@ -759,7 +817,8 @@ proc carrierLoop(
       discard winPollSockets(0, addr fd, 1, 0, -1, addr ready, nil)
       let (outcome, why) = readFrames(hs.fd, reader, frames)
     for f in frames.mitems:
-      route(f, receivedFds, ctruncCount)
+      if not route(f, receivedFds, ctruncCount):
+        return
     frames.setLen(0)
     case outcome
     of roFrames:
@@ -769,9 +828,11 @@ proc carrierLoop(
         if returning:
           return
         exitnow(gracefulStatus())
-      carrierLost(why)
+      memberCarrierLost(why)
+      return
     of roFailed:
-      carrierLost(why)
+      memberCarrierLost(why)
+      return
 
 proc sharedCopy(s: string): cstring =
   let p = cast[cstring](allocShared0(s.len + 1))
@@ -933,6 +994,9 @@ proc nextInitialFrame(
     for f in frames.mitems:
       pending.add(move f)
     if pending.len == 0 and outcome != roFrames:
+      if hs.shared:
+        memberCarrierLost(if why.len > 0: why else: closedWhy)
+        return @[]
       carrierLost(if why.len > 0: why else: closedWhy)
   result = move pending[0]
   pending.delete(0)
@@ -950,6 +1014,8 @@ proc checkHello(
   let f = nextInitialFrame(
     reader, pending, receivedFds, ctruncCount, "the carrier closed before hello"
   )
+  if f.len == 0 and hs.shared:
+    return
   let ours = carrierProtocol()
   let m = decodeMessage(f)
   var theirs: string
@@ -1127,6 +1193,9 @@ proc hostStart*(args: openArray[string]): MemberFds =
   guardCoreDumps("logos-module-host", args) # [G795] before any module
   result = MemberFds(carrier: -1, listener: -1, lock: -1, system: -1)
   result.sandbox = SandboxFlag in args
+  result.group = GroupFlag in args
+  if result.group and result.sandbox:
+    notStarted("--group and --sandbox cannot be combined")
   when defined(posix):
     discard signal(SIGPIPE, SIG_IGN)
     # [G264, amended 2026-11-21] The parent watch first, then the parent the
@@ -1141,9 +1210,16 @@ proc hostStart*(args: openArray[string]): MemberFds =
     keepPrivate(LockFd, listening = false)
     keepPrivate(SystemFd, listening = true)
     result.carrier = carrierFd()
-    result.listener = ListenerFd
-    result.lock = LockFd
-    result.system = SystemFd
+    if result.group:
+      # [AMEND LOADER §6.1] Group hosts receive per-member carriers and listeners
+      # over fd 3 via SCM_RIGHTS; fd 5 holds the single group restart lock.
+      result.listener = -1
+      result.lock = LockFd
+      result.system = -1
+    else:
+      result.listener = ListenerFd
+      result.lock = LockFd
+      result.system = SystemFd
   elif defined(windows):
     if not unixStreamSupported():
       notStarted("hosted placement is not supported on this Windows build")
@@ -1219,6 +1295,7 @@ proc memberNew*(fds: MemberFds, hooks: MemberHooks): Member =
   ## its hooks; current on no thread yet.
   result =
     newMember(fds.carrier, parentHandle = fds.parentHandle, selfSid = fds.selfSid)
+  result.shared.shared = (hooks.flags and MemberShared) != 0
   let life = createShared(LifeState)
   life.listenerFd = fds.listener
   life.systemFd = fds.system
@@ -1305,6 +1382,8 @@ proc memberSandbox*(m: Member, extra = SandboxExtra()): Result[void, string] =
   if not life.helloChecked:
     checkHello(reader, pending, fds, ctrunc)
     life.helloChecked = true
+    if hs.carrierLost.load:
+      return err("the carrier ended during handshake")
   let applied = applyInitialSandbox(reader, pending, fds, ctrunc, extra)
   keepCarry(reader, pending, fds, ctrunc)
   if applied.isErr:
@@ -1372,6 +1451,10 @@ proc memberRun*(m: Member): cint =
   if not life.helloChecked:
     checkHello(reader, pending, fds, ctrunc)
     life.helloChecked = true
+    if hs.carrierLost.load:
+      closeMemberFds(life)
+      discard swapMember(prev)
+      return ExitCarrierLost
   when defined(lcnTestHooks):
     # [G1110] `LCN_TEST_NO_MEMBER_THREAD=1`: host code on a thread with no
     # member (`test_module_host` H-27).
@@ -1391,7 +1474,7 @@ proc memberRun*(m: Member): cint =
   initEndpoint()
   if life.sandboxWanted:
     setConsumerSandboxBrokered(true)
-  let returning = (life.hooks.flags and MemberReturn) != 0
+  let returning = (life.hooks.flags and (MemberReturn or MemberShared)) != 0
   when defined(posix):
     if returning:
       var p: array[2, cint]
@@ -1401,6 +1484,7 @@ proc memberRun*(m: Member): cint =
         discard fcntl(fd, F_SETFD, FD_CLOEXEC)
       life.wakeRead = p[0]
       life.wakeWrite = p[1]
+      hs.sharedWakeWrite = p[1]
   else:
     if returning:
       carrierLost("the return mode is for Linux and macOS")
@@ -1438,7 +1522,11 @@ proc memberRun*(m: Member): cint =
   stopConsumer()
   stopBinding()
   closeMemberFds(life)
-  result = gracefulStatus()
+  result =
+    if hs.carrierLost.load:
+      ExitCarrierLost
+    else:
+      gracefulStatus()
   discard swapMember(prev)
 
 proc memberFree*(m: Member) =
@@ -1455,6 +1543,234 @@ proc memberFree*(m: Member) =
     life.carry = nil
     life.carryLen = 0
 
+when defined(posix):
+  type
+    GroupRunState = object
+      ctlWriter: CarrierWriter
+      groupHooks: GroupHooks
+      lock: Lock
+      doneCond: Cond
+      activeCount: int
+      shuttingDown: bool
+      anyWipeAudit: bool
+
+    GroupMemberArg = object
+      gs: ptr GroupRunState
+      member: Member
+      memberSeq: uint64
+      hostData: pointer
+
+  proc groupMemberMain(arg: ptr GroupMemberArg) {.thread.} =
+    ## [AMEND LOADER §6.1; C3-C6] Dedicated thread for one member inside a
+    ## `--group` Module Host process.
+    let gs = arg.gs
+    let m = arg.member
+    let seqNo = arg.memberSeq
+    let hData = arg.hostData
+    freeShared(arg)
+    let rc = memberRun(m)
+    memberFree(m)
+    if not gs.groupHooks.onMemberRemove.isNil:
+      gs.groupHooks.onMemberRemove(gs.groupHooks.groupData, seqNo, hData, rc)
+    discard gs.ctlWriter.send(
+      toMessage(
+        LcnCarrierGroupMemberEnded(
+          member_seq: seqNo, status: int32(rc), carrier_lost: rc == ExitCarrierLost
+        )
+      )
+    )
+    withLock gs.lock:
+      if rc == ExitWipeAudit:
+        gs.anyWipeAudit = true
+      dec gs.activeCount
+      if gs.activeCount == 0:
+        signal(gs.doneCond)
+    releasePerThread()
+
+  proc groupNextFrame(
+      fd: cint,
+      reader: var FrameReader,
+      pending: var seq[seq[byte]],
+      receivedFds: var seq[cint],
+      ctruncCount: var int,
+  ): Opt[seq[byte]] =
+    while pending.len == 0:
+      var p = TPollfd(fd: fd, events: POLLIN)
+      discard posix.poll(addr p, 1, -1)
+      var frames: seq[seq[byte]]
+      var newFds: seq[cint]
+      let (outcome, _) = readFramesWithFds(fd, reader, frames, newFds, ctruncCount)
+      for x in newFds:
+        receivedFds.add(x)
+      for f in frames.mitems:
+        pending.add(move f)
+      if pending.len == 0 and outcome != roFrames:
+        return Opt.none(seq[byte])
+    let res = move pending[0]
+    pending.delete(0)
+    Opt.some(res)
+
+  proc groupRun*(
+      fds: MemberFds, baseHooks: MemberHooks, groupHooks = GroupHooks()
+  ): Result[cint, string] =
+    ## [AMEND LOADER §6.1; C3-C6] Host-group process loop on `fds.carrier` (fd 3).
+    if not fds.group:
+      return err("groupRun requires a host started with --group")
+    if fds.sandbox:
+      return err("host groups cannot use --sandbox")
+    ?checkCarrier(fds.carrier)
+    let gs = createShared(GroupRunState)
+    gs.ctlWriter.initWriter(fds.carrier)
+    gs.groupHooks = groupHooks
+    initLock(gs.lock)
+    initCond(gs.doneCond)
+    var threads: seq[ptr Thread[ptr GroupMemberArg]]
+    var reader = newCarrierReader()
+    var pending: seq[seq[byte]]
+    var receivedFds: seq[cint]
+    var ctrunc = 0
+    # 1. Verify group_hello protocol match (G1114).
+    let helloBytes = groupNextFrame(fds.carrier, reader, pending, receivedFds, ctrunc)
+    if helloBytes.isNone:
+      carrierLost("the group control channel closed before group_hello")
+    let ours = carrierProtocol()
+    let hm = decodeMessage(helloBytes.get)
+    var theirs = ""
+    var matched = false
+    if hm.isOk and hm.get.kind == LcnCarrierMessageKind.lcn_Carrier_group_hello:
+      theirs = hm.get.arm_lcn_Carrier_group_hello.protocol
+      matched = theirs == ours
+    elif hm.isOk:
+      theirs = "(none: " & ($hm.get.kind).replace("lcn_Carrier_", "") & ")"
+    else:
+      theirs = "(none: a frame that does not decode)"
+    if not matched:
+      discard gs.ctlWriter.send(
+        toMessage(LcnCarrierGroupHelloRefused(host: ours, runtime: theirs))
+      )
+      gs.ctlWriter.closeWriter()
+      deinitCond(gs.doneCond)
+      deinitLock(gs.lock)
+      freeShared(gs)
+      return ok(ExitProtocolRefused)
+    # 2. Dispatch group_add_member until group_shutdown.
+    var orderly = false
+    while true:
+      let fOpt = groupNextFrame(fds.carrier, reader, pending, receivedFds, ctrunc)
+      if fOpt.isNone:
+        break
+      let msg = decodeMessage(fOpt.get).valueOr:
+        carrierLost("group control frame does not decode")
+      case msg.kind
+      of LcnCarrierMessageKind.lcn_Carrier_group_add_member:
+        let add = msg.arm_lcn_Carrier_group_add_member
+        let needFds = if add.with_listener: 2 else: 1
+        if ctrunc > 0 or receivedFds.len < needFds:
+          for x in receivedFds:
+            discard posix.close(x)
+          carrierLost("group_add_member missing or truncated SCM_RIGHTS descriptors")
+        let memberCarrier = receivedFds[0]
+        receivedFds.delete(0)
+        var memberListener: cint = -1
+        if add.with_listener:
+          memberListener = receivedFds[0]
+          receivedFds.delete(0)
+          discard fcntl(memberListener, F_SETFD, FD_CLOEXEC)
+        if checkCarrier(memberCarrier).isErr:
+          discard posix.close(memberCarrier)
+          if memberListener >= 0:
+            discard posix.close(memberListener)
+          carrierLost("group_add_member received invalid member carrier fd")
+        var mHooks = baseHooks
+        mHooks.flags = mHooks.flags or MemberReturn or MemberShared
+        var refusedMsg = ""
+        if not groupHooks.onMemberAdd.isNil:
+          var reasonBuf: array[512, char]
+          let rc = groupHooks.onMemberAdd(
+            groupHooks.groupData,
+            add.member_seq,
+            cstring(add.module),
+            cstring(add.module_instance),
+            addr mHooks,
+            addr reasonBuf[0],
+            csize_t(reasonBuf.len),
+          )
+          if rc != 0:
+            reasonBuf[^1] = '\0'
+            refusedMsg = repairUtf8($cast[cstring](addr reasonBuf[0]))
+            if refusedMsg.len == 0:
+              refusedMsg = "host program refused member"
+        if refusedMsg.len > 0:
+          discard posix.close(memberCarrier)
+          if memberListener >= 0:
+            discard posix.close(memberListener)
+          discard gs.ctlWriter.send(
+            toMessage(
+              LcnCarrierGroupMemberAck(
+                member_seq: add.member_seq, error: Opt.some(clipUtf8(refusedMsg, 512))
+              )
+            )
+          )
+          continue
+        mHooks.flags = mHooks.flags or MemberReturn or MemberShared
+        let mFds = MemberFds(
+          carrier: memberCarrier,
+          listener: memberListener,
+          lock: -1,
+          system: -1,
+          sandbox: false,
+          group: false,
+        )
+        let m = memberNew(mFds, mHooks)
+        let arg = createShared(GroupMemberArg)
+        arg.gs = gs
+        arg.member = m
+        arg.memberSeq = add.member_seq
+        arg.hostData = mHooks.hostData
+        let thr = createShared(Thread[ptr GroupMemberArg])
+        withLock gs.lock:
+          inc gs.activeCount
+        try:
+          createThread(thr[], groupMemberMain, arg)
+        except Exception:
+          withLock gs.lock:
+            dec gs.activeCount
+          freeShared(arg)
+          freeShared(thr)
+          discard posix.close(memberCarrier)
+          if memberListener >= 0:
+            discard posix.close(memberListener)
+          carrierLost("could not start host-group member thread")
+        threads.add(thr)
+        discard gs.ctlWriter.send(
+          toMessage(LcnCarrierGroupMemberAck(member_seq: add.member_seq))
+        )
+      of LcnCarrierMessageKind.lcn_Carrier_group_shutdown:
+        orderly = true
+        break
+      else:
+        carrierLost("unexpected group control message: " & $msg.kind)
+    if not orderly:
+      # [AMEND RUNTIME §4.2.1] Group control channel lost: fatal to whole group host.
+      carrierLost("the group control channel closed unexpectedly")
+    withLock gs.lock:
+      gs.shuttingDown = true
+      while gs.activeCount > 0:
+        wait(gs.doneCond, gs.lock)
+    for thr in threads:
+      joinThread(thr[])
+      freeShared(thr)
+    for x in receivedFds:
+      discard posix.close(x)
+    let auditHit = gs.anyWipeAudit
+    gs.ctlWriter.closeWriter()
+    deinitCond(gs.doneCond)
+    deinitLock(gs.lock)
+    freeShared(gs)
+    if auditHit:
+      return ok(ExitWipeAudit)
+    ok(gracefulStatus())
+
 proc runHost*() {.noreturn.} =
   ## The plain host [G1125]: the kit with no hooks, on its main thread.
   let args =
@@ -1463,6 +1779,11 @@ proc runHost*() {.noreturn.} =
     except system.OSError: # only in a library build, which has no `runHost`
       notStarted("no command line")
   let fds = hostStart(args)
+  when defined(posix):
+    if fds.group:
+      let rc = groupRun(fds, MemberHooks(), GroupHooks()).valueOr:
+        carrierLost(error)
+      exitnow(rc)
   let m = memberNew(fds, MemberHooks())
   if fds.sandbox:
     discard memberSandbox(m) # a failure ends the run with 70

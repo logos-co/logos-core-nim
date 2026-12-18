@@ -67,10 +67,12 @@ func lockName(instance: string): string =
 func lockPath*(workDir, instance: string): string =
   workDir / "hosts" / lockName(instance)
 
-proc takeHostLock*(workDir, instance: string): (LockOutcome, HostLock) =
-  ## [G275] Opens (making it if needed) and locks `instance`'s restart lock,
-  ## without waiting. `loTaken` gives the descriptor/handle (non-inheritable
-  ## until spawn), which the caller owns; closing it releases the lock.
+func groupLockPath*(workDir, lockFileName: string): string =
+  ## [AMEND RUNTIME §5.3; C3-C7] Full path of a host-group restart lock file.
+  workDir / "hosts" / lockFileName
+
+proc takeHostLockAt*(workDir, path: string): (LockOutcome, HostLock) =
+  ## Opens (making `<work_dir>/hosts` if needed) and locks `path` without waiting.
   when defined(posix):
     let dir = workDir / "hosts"
     try:
@@ -78,9 +80,7 @@ proc takeHostLock*(workDir, instance: string): (LockOutcome, HostLock) =
       setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
     except OSError, IOError:
       return (loFailed, InvalidHostLock)
-    let fd = posix.open(
-      cstring(lockPath(workDir, instance)), O_RDWR or O_CREAT or O_CLOEXEC, 0o600
-    )
+    let fd = posix.open(cstring(path), O_RDWR or O_CREAT or O_CLOEXEC, 0o600)
     if fd < 0:
       return (loFailed, InvalidHostLock)
     if flock(fd, LockEx or LockNb) != 0:
@@ -90,11 +90,10 @@ proc takeHostLock*(workDir, instance: string): (LockOutcome, HostLock) =
       return (o, InvalidHostLock)
     (loTaken, fd)
   elif defined(windows):
-    # [G749] An existing directory is checked too, as POSIX sets its mode again.
     if ensurePrivateDir(workDir / "hosts").isErr:
       return (loFailed, InvalidHostLock)
     var h: uint
-    let r = winLockExclusiveOpen(cstring(lockPath(workDir, instance)), 0'i32, addr h)
+    let r = winLockExclusiveOpen(cstring(path), 0'i32, addr h)
     if r == 0:
       return (loTaken, uint64(h))
     if wouldBlock(r):
@@ -102,6 +101,17 @@ proc takeHostLock*(workDir, instance: string): (LockOutcome, HostLock) =
     (loFailed, InvalidHostLock)
   else:
     (loTaken, InvalidHostLock)
+
+proc takeGroupLock*(workDir, lockFileName: string): (LockOutcome, HostLock) =
+  ## [AMEND RUNTIME §5.3; C3-C7] Takes an exclusive lock for a host-group
+  ## Module Host before spawn; handed to the group host as fd 5.
+  takeHostLockAt(workDir, groupLockPath(workDir, lockFileName))
+
+proc takeHostLock*(workDir, instance: string): (LockOutcome, HostLock) =
+  ## [G275] Opens (making it if needed) and locks `instance`'s restart lock,
+  ## without waiting. `loTaken` gives the descriptor/handle (non-inheritable
+  ## until spawn), which the caller owns; closing it releases the lock.
+  takeHostLockAt(workDir, lockPath(workDir, instance))
 
 proc closeLock*(h: HostLock) =
   when defined(posix):
@@ -128,3 +138,23 @@ proc lockFree*(workDir, instance: string): bool =
     winLockProbe(cstring(lockPath(workDir, instance))) == 1
   else:
     true
+
+proc lockExistsAndFree*(path: string): bool =
+  ## [AMEND RUNTIME §5.3; C3-C7] Fail-closed restart-lock probe for persisted
+  ## `group_locks`: returns true ONLY when `path` exists on disk AND an
+  ## immediate non-blocking exclusive `flock` succeeds. A missing lock file
+  ## returns false so deleting `<work_dir>/hosts/` across an unclean restart
+  ## never falsely confirms that an orphaned group Module Host has ended.
+  when defined(posix):
+    if not fileExists(path):
+      return false
+    let fd = posix.open(cstring(path), O_RDWR or O_CLOEXEC)
+    if fd < 0:
+      return false
+    let taken = flock(fd, LockEx or LockNb) == 0
+    discard posix.close(fd)
+    taken
+  elif defined(windows):
+    fileExists(path) and winLockProbe(cstring(path)) == 1
+  else:
+    false

@@ -33,7 +33,7 @@ import std/[atomics, deques, locks, tables]
 import results
 import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/base/perthread
-import ../runtime/[bell, config, realizer, sidetable]
+import ../runtime/[bell, config, hostgroups, realizer, sidetable]
 import ../sandbox
 
 export realizer, sidetable
@@ -51,8 +51,12 @@ type
       ## driver serves placement `process` (LDR-0033-LDR-0035)
     hostEnded*: proc(host: pointer): bool {.nimcall, gcsafe, raises: [].}
       ## [L l.496-498] a hosted realization's host has ended (`hosted.nim`)
+    groupEnded*: proc(groupHost: pointer): bool {.nimcall, gcsafe, raises: [].}
+      ## [AMEND LOADER §9] a host-group's Module Host has confirmed ended
     endHosts*: proc(hosts: openArray[pointer]) {.nimcall, gcsafe, raises: [].}
       ## [plan §2.9] ends and drops the hosts still held when the thread stops
+    groupRegistry*: SharedGroupRegistry
+      ## [AMEND LOADER §6.1] shared accepted host-group definitions with Runtime
 
   InitCall* = object
     ## The one `_MODULE_init(input, &context)` call the caller runs. `input`
@@ -160,7 +164,11 @@ type
       hook: Result[ApplyHook, LoaderError]
     of rkApplyDone:
       applied: Result[void, LoaderError]
-    of rkAbandon, rkReleaseDone:
+    of rkReleaseDone:
+      terminateGroup: pointer
+        ## [AMEND LOADER §9] non-nil when completing this release left ONLY
+        ## pending-force members on this `GroupHost`, which caller must end
+    of rkAbandon:
       discard
 
   ReplySlot = object
@@ -205,6 +213,8 @@ type
     attempts: Table[string, Attempt]
     releasing: Table[string, string] ## instance: the realization being released
     hostEnded: proc(host: pointer): bool {.nimcall, gcsafe, raises: [].}
+    groupEnded: proc(groupHost: pointer): bool {.nimcall, gcsafe, raises: [].}
+    groupRegistry: SharedGroupRegistry
 
 const ClosingText* = "the Module Loader is closing"
 
@@ -255,8 +265,10 @@ proc refuse(q: Request) =
     q.slot.answer(Reply(kind: rkBeginApply, hook: HookResult.err(e)))
   of rkApplyDone:
     q.slot.answer(Reply(kind: rkApplyDone, applied: VoidResult.err(e)))
-  of rkAbandon, rkReleaseDone:
+  of rkAbandon:
     q.slot.answer(Reply(kind: q.kind))
+  of rkReleaseDone:
+    q.slot.answer(Reply(kind: rkReleaseDone))
 
 # The thread ---------------------------------------------------------------------------
 
@@ -327,9 +339,17 @@ proc prepare(c: var Core, q: Request, b: ref NativeBinding) =
     )
   )
 
+proc hasLiveAttemptInGroup(c: Core, groupName: string): bool =
+  if groupName.len == 0:
+    return false
+  for a in c.attempts.values:
+    if a.request.hostGroup.isSome and a.request.hostGroup.get == groupName:
+      return true
+  false
+
 proc beginRealize(c: var Core, q: Request) =
-  ## [SPEC LOADER §6] Admission, then the instance's current realization, a
-  ## cached binding, or the binding work still to do.
+  ## [SPEC LOADER §6; AMEND LOADER §6, §6.1] Admission, host-group definition
+  ## check at the shared revision, then realization dispatch.
   c.r.admissible(q.realize).isOkOr:
     dropInput(q.realize)
     q.slot.answer(
@@ -339,6 +359,33 @@ proc beginRealize(c: var Core, q: Request) =
     )
     c.finish(q.instance)
     return
+  if q.realize.hostGroup.isSome:
+    let gName = q.realize.hostGroup.get
+    var okGroup = false
+    if c.groupRegistry != nil:
+      let snap = c.groupRegistry.snapshot()
+      let found = snap.findGroup(gName)
+      if found.isSome and
+          (q.realize.groupDefRev == 0 or found.get.revision == q.realize.groupDefRev):
+        okGroup = true
+    if not okGroup:
+      dropInput(q.realize)
+      q.slot.answer(
+        Reply(
+          kind: rkBegin,
+          step: PhaseReply(
+            kind: pkDone,
+            outcome: RecordResult.err(
+              loaderError(
+                lecRealizationFailed,
+                "host group \"" & gName & "\" is undefined or out of revision",
+              )
+            ),
+          ),
+        )
+      )
+      c.finish(q.instance)
+      return
   if not q.handoff:
     # [SPEC LOADER l.427 (LDR-0088)] No private handoff came from the
     # Runtime for this instance.
@@ -384,15 +431,31 @@ proc start(c: var Core, q: sink Request) =
   of rkBegin:
     c.beginRealize(q)
   of rkBeginRelease:
-    let t = c.r.beginRelease(q.releaseId, q.instance, q.force)
+    let (grpHost, grpName) = c.r.groupHostOf(q.instance)
+    let grpEnded = grpHost != nil and c.groupEnded != nil and c.groupEnded(grpHost)
+    let hasAttempt = c.hasLiveAttemptInGroup(grpName)
+    let t = c.r.beginRelease(
+      q.releaseId,
+      q.instance,
+      q.force,
+      groupAlreadyEnded = grpEnded,
+      hasLiveAttemptInGroup = hasAttempt,
+    )
     if t.isOk and t.get.isSome:
-      # `_MODULE_destroy` is out: the instance stays busy until it returns.
+      if t.get.get.pendingFailed.isSome:
+        # [AMEND LOADER §9] Pending force release or live direct force release:
+        # retained as failed; no teardown or `releaseDone` follows.
+        c.countLive()
+        q.slot.answer(Reply(kind: rkBeginRelease, teardown: t))
+        c.finish(q.instance)
+        return
+      # `_MODULE_destroy` / host release is out: the instance stays busy until it returns.
       c.releasing[q.instance] = q.releaseId
       q.slot.answer(Reply(kind: rkBeginRelease, teardown: t))
       return
     if t.isOk:
       # Nothing to destroy: the record (if any) is gone now.
-      c.r.finishRelease(q.instance)
+      discard c.r.finishRelease(q.instance)
       c.side.withdrawOutbound(q.releaseId)
       c.countLive()
     q.slot.answer(Reply(kind: rkBeginRelease, teardown: t))
@@ -474,12 +537,18 @@ proc handle(c: var Core, q: sink Request) =
     c.endAttempt(q.instance)
     q.slot.answer(Reply(kind: rkAbandon))
   of rkReleaseDone:
-    c.r.finishRelease(q.instance)
+    let (grpHost, grpName) = c.r.finishRelease(q.instance)
     var id: string
     if c.releasing.pop(q.instance, id):
       c.side.withdrawOutbound(id)
+    var termGrp: pointer = nil
+    if grpHost != nil and
+        c.r.groupHostAllPending(grpHost, c.hasLiveAttemptInGroup(grpName)):
+      # [AMEND LOADER §9] The last non-pending member finished releasing while
+      # every remaining live member has `pendingForce == true`: terminate now!
+      termGrp = grpHost
     c.countLive()
-    q.slot.answer(Reply(kind: rkReleaseDone))
+    q.slot.answer(Reply(kind: rkReleaseDone, terminateGroup: termGrp))
     c.finish(q.instance)
   of rkApplyDone:
     let r = c.r.completeApplyChecked(q.instance, q.applyStatus)
@@ -508,8 +577,11 @@ proc handle(c: var Core, q: sink Request) =
       outcome = RecordResult.err(q.hostedOutcome.error)
     else:
       let x = c.r.completeHosted(a.request, q.hostedOutcome.get, q.host)
-      # [plan §2.5] The Runtime calls a hosted realization through its host.
-      discard c.side.putOutbound(x.id, OutboundHandoff(host: q.host))
+      # [plan §2.5; AMEND LOADER §6.1] The Runtime calls a hosted realization
+      # through its host and tracks its `groupHost` for quiescence.
+      discard c.side.putOutbound(
+        x.id, OutboundHandoff(host: q.host, groupHost: q.hostedOutcome.get.groupHost)
+      )
       outcome = RecordResult.ok(x.record)
     dropInput(a.request)
     c.countLive()
@@ -562,16 +634,25 @@ proc coreLoop(sh: ptr CoreShared) =
     side: cfg.side,
     r: newRealizer(cfg.workDir, cfg.stateRoot),
     hostEnded: cfg.hostEnded,
+    groupEnded: cfg.groupEnded,
+    groupRegistry: cfg.groupRegistry,
   )
   if cfg.hosted:
-    # [plan §2.5; LOADER §4; Track B] Advertised only with a Module Host
-    # program (K7: never `force_release`). `sandbox` is advertised only when
-    # the OS sandbox probe succeeds (LDR-0030, LDR-0034, LDR-0051).
+    # [plan §2.5; AMEND LOADER §4; Track B] Advertised only with a Module Host
+    # program. `force_release: true` is always advertised when hosted;
+    # `host_groups: true` is advertised on POSIX (Phase 6 on Windows).
     var placements = @["process"]
     if sandboxSupported():
       placements.add("sandbox")
+    let supportsGroups = when defined(posix): true else: false
     discard c.r.registerDriver(
-      StrategyDriver(strategy: stHostedDynamic, kind: dkHosted, placements: placements)
+      StrategyDriver(
+        strategy: stHostedDynamic,
+        kind: dkHosted,
+        placements: placements,
+        hostGroups: supportsGroups,
+        forceRelease: true,
+      )
     )
   for reg in cfg.statics:
     # [SPEC RUNTIME §13.3] A duplicate binding identifier leaves the first
@@ -806,9 +887,14 @@ proc beginRelease*(
     return err(closing())
   r.get.teardown
 
-proc releaseDone*(c: LoaderCore, instance: string) =
-  ## `_MODULE_destroy` has returned.
-  discard c.submit(Request(kind: rkReleaseDone, instance: instance))
+proc releaseDone*(c: LoaderCore, instance: string): pointer =
+  ## `_MODULE_destroy` / host release has returned. Returns a non-nil `GroupHost`
+  ## pointer if completing this release left ONLY pending-force members on that
+  ## group host, which the caller MUST terminate and await ([AMEND LOADER §9]).
+  let r = c.submit(Request(kind: rkReleaseDone, instance: instance))
+  if r.isNone:
+    return nil
+  r.get.terminateGroup
 
 proc beginApply*(
     c: LoaderCore, realization, instance: string

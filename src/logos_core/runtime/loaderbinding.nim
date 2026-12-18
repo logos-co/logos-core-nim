@@ -87,6 +87,14 @@ type
     endpoint*: Opt[string]
       ## [SPEC LOADER §7] a hosted realization's endpoint; never set by the
       ## direct strategies (4b-3)
+    hostGroup*: Opt[string]
+      ## [AMEND RUNTIME §9.3, §9.3.17] non-none when realized in a host group
+      ## (`shared_host: true` in `get_execution_summary`)
+    groupHost*: pointer
+      ## [AMEND RUNTIME §5.3] `hostsup.GroupHost` for state-transfer quiescence
+    pendingForceRelease*: bool
+      ## [AMEND RUNTIME §10.2; C3-C5] force release returned failed/pending;
+      ## Runtime automatically retries when any peer group member finishes release
 
 func viewOf*(r: Realization): RealizationView =
   ## The bootstrap mechanism's realization as the engine keeps it.
@@ -166,6 +174,8 @@ proc realizeBytes*(r: RealizeRequest): Result[seq[byte], string] =
   )
   if r.state.isSome:
     q.state = Opt.some(LogosNSModuleLoaderStateContext(assignment: r.state.get))
+  if r.hostGroup.isSome:
+    q.host_group = Opt.some(r.hostGroup.get)
   if r.configuration.isSome:
     let c = r.configuration.get
     let input = ContractInput.decode(c.input.bytesOf).valueOr:
@@ -185,9 +195,12 @@ proc statusBytes*(instance: string, id = Opt.none(string)): seq[byte] =
   )
     .expect("a status request encodes")
 
-proc releaseBytes*(instance, id: string): seq[byte] =
-  encode(LogosNSModuleLoaderReleaseRequest(module_instance: instance, realization: id))
-    .expect("a release request encodes")
+proc releaseBytes*(instance, id: string, force = false): seq[byte] =
+  var req =
+    LogosNSModuleLoaderReleaseRequest(module_instance: instance, realization: id)
+  if force:
+    req.force = Opt.some(true)
+  encode(req).expect("a release request encodes")
 
 proc applyBytes*(
     instance, id: string, input: openArray[byte]
@@ -308,6 +321,7 @@ proc readReply*(
         caps.hostedPlacements.add("sandbox")
       if h.container.get(false):
         caps.hostedPlacements.add("container")
+      caps.hostedHostGroups = h.host_groups.get(false)
     LoaderReply(kind: lrCapabilities, capabilities: caps)
   of lmRealize:
     type K = LogosNSModuleLoaderRealizeResponseKind

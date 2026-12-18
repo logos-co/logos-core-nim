@@ -94,5 +94,9 @@ proc dropInstance*(c: var DecisionCache, instance: string, provider = "") =
       (provider.len > 0 and a.request.provider == provider)
   )
 
+proc dropHostGroup*(c: var DecisionCache, groupName: string) =
+  ## [AMEND RUNTIME §5.3] Evicts any cached decision referencing `groupName`.
+  c.dropWhere(a.request.hostGroup == groupName)
+
 func len*(c: DecisionCache): int =
   c.entries.len

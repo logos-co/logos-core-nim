@@ -263,11 +263,13 @@ suite "ldr.module: capabilities (LOADER §4)":
     check c.direct_dynamic.get(true)
     check c.hosted_dynamic.isNone and c.force_release.isNone
 
-  test "[LDR-0030] [LDR-0034] [LDR-0035] [LDR-0051] with a Module Host program, hosted_dynamic in a process; still never force_release":
+  test "[LDR-0030] [LDR-0034] [LDR-0035] [LDR-0051] [LDR-A001] [LDR-A002] with a Module Host program, hosted_dynamic in a process, force_release, and host_groups on POSIX":
     # Tier 4b step 4b-3 S-1 (plan §2.5) built `process`; Track B added
     # `sandbox` where the OS sandbox probe succeeds (Linux, macOS; never
-    # Windows, G998). `container` stays unadvertised. With
-    # `LCN_SANDBOX_LIVE_REQUIRED` set (CI's Linux nimble jobs, G999) the
+    # Windows, G998). `container` stays unadvertised. Phase 3 (`C3`) added
+    # `force_release: true` for hosted realizations and `host_groups: true` on
+    # POSIX (Windows `host_groups` deferred to Phase 6).
+    # With `LCN_SANDBOX_LIVE_REQUIRED` set (CI's Linux nimble jobs, G999) the
     # probe must succeed, so `sandbox` must be advertised.
     h = open(hosted = true)
     let c = h.at.typed(
@@ -290,7 +292,11 @@ suite "ldr.module: capabilities (LOADER §4)":
           $sandboxCapabilities()
         check p.sandbox == Opt.some(true)
       check p.container.isNone
-      check c.force_release.isNone
+      check c.force_release == Opt.some(true)
+      when defined(posix):
+        check p.host_groups == Opt.some(true)
+      else:
+        check p.host_groups.isNone
 
 suite "ldr.module: realize (LOADER §6, §7, §10)":
   teardown:

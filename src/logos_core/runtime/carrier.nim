@@ -103,6 +103,24 @@ arm(LcnCarrierInitFailed, lcn_Carrier_init_failed, arm_lcn_Carrier_init_failed)
 arm(LcnCarrierApplied, lcn_Carrier_applied, arm_lcn_Carrier_applied)
 arm(LcnCarrierReleased, lcn_Carrier_released, arm_lcn_Carrier_released)
 arm(LcnCarrierFatal, lcn_Carrier_fatal, arm_lcn_Carrier_fatal)
+arm(LcnCarrierGroupHello, lcn_Carrier_group_hello, arm_lcn_Carrier_group_hello)
+arm(
+  LcnCarrierGroupHelloRefused, lcn_Carrier_group_hello_refused,
+  arm_lcn_Carrier_group_hello_refused,
+)
+arm(
+  LcnCarrierGroupAddMember, lcn_Carrier_group_add_member,
+  arm_lcn_Carrier_group_add_member,
+)
+arm(
+  LcnCarrierGroupMemberAck, lcn_Carrier_group_member_ack,
+  arm_lcn_Carrier_group_member_ack,
+)
+arm(
+  LcnCarrierGroupMemberEnded, lcn_Carrier_group_member_ended,
+  arm_lcn_Carrier_group_member_ended,
+)
+arm(LcnCarrierGroupShutdown, lcn_Carrier_group_shutdown, arm_lcn_Carrier_group_shutdown)
 arm(LcnCarrierRcCall, lcn_Carrier_rc_call, arm_lcn_Carrier_rc_call)
 arm(LcnCarrierRcSubscribe, lcn_Carrier_rc_subscribe, arm_lcn_Carrier_rc_subscribe)
 arm(LcnCarrierRcUnsubscribe, lcn_Carrier_rc_unsubscribe, arm_lcn_Carrier_rc_unsubscribe)
@@ -309,6 +327,50 @@ when defined(posix):
         discard posix.poll(addr p, 1, WriteStepMs)
         if alive != nil and not alive(ctx):
           return err("the other side has ended")
+      if off < f.len:
+        result = sendAll(w.fd, f.toOpenArray(off, f.high), alive, ctx)
+      else:
+        result = ok()
+
+  proc sendFrameWithFds*(
+      w: var CarrierWriter,
+      f: openArray[byte],
+      passFds: openArray[cint],
+      alive: AliveFn = nil,
+      ctx: pointer = nil,
+  ): Result[void, string] =
+    ## [AMEND LOADER §6.1] Sends one whole frame under `w.lock`, attaching
+    ## `passFds` (1 or 2 fds) via `SCM_RIGHTS` in exact FIFO order so all fds
+    ## have been delivered by the time the frame's last byte is read.
+    if passFds.len == 0:
+      return sendFrame(w, f, alive, ctx)
+    if passFds.len == 1:
+      return sendFrameWithFd(w, f, passFds[0], alive, ctx)
+    if f.len < passFds.len:
+      return err("frame too short for SCM_RIGHTS fd list")
+    for fd in passFds:
+      if fd < 0:
+        return err("invalid fd for SCM_RIGHTS")
+    withLock w.lock:
+      var off = 0
+      for i, fd in passFds:
+        let chunkLen =
+          if i < passFds.high:
+            1
+          else:
+            f.len - off
+        while true:
+          let n = sockSendWithFd(w.fd, unsafeAddr f[off], csize_t(chunkLen), fd)
+          if n > 0:
+            off += int(n)
+            break
+          let retry = wouldBlock(n) or cint(-n) == posix.EINTR
+          if n == 0 or not retry:
+            return err("the carrier is closed (" & $(-n) & ")")
+          var p = TPollfd(fd: w.fd, events: POLLOUT)
+          discard posix.poll(addr p, 1, WriteStepMs)
+          if alive != nil and not alive(ctx):
+            return err("the other side has ended")
       if off < f.len:
         result = sendAll(w.fd, f.toOpenArray(off, f.high), alive, ctx)
       else:

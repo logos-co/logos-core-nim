@@ -5,6 +5,7 @@ logos.module_loader.capabilities = {
     ? process: true,
     ? sandbox: true,
     ? container: true,
+    ? host_groups: true,
   },
   ? force_release: true,
 }

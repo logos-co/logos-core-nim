@@ -26,7 +26,7 @@ reason = "Where constraints come from (LOADER l.425). Requests reach the Loader 
 
 [[item]]
 ids = ["LDR-0118"]
-reason = "A MAY about forced termination of the execution envelope (LOADER l.568). Nothing in this revision forces termination: `force_release` is never advertised (K7; the refusal is tested as LDR-0120 and LDR-0121 in tests/test_loader.nim), and direct execution has no envelope apart from the host process."
+reason = "A MAY about forced termination of the execution envelope (LOADER l.568; amended by shared-module-host). With C3, hosted Module Hosts advertise `force_release: true` and `release(force: true)` forcibly ends a solo hosted process or, for a host group, follows the pending-force and shared-fate rules (`tests/test_host_groups.nim` HG-07, HG-03). Direct execution has no separate execution envelope beyond the host process, so `force_release` on direct realizations refuses with `unsupported-strategy` (`tests/test_loader.nim`)."
 
 [[item]]
 ids = ["LDR-0152"]
@@ -39,3 +39,7 @@ reason = "A rule for a cleanup that cannot establish absence (LOADER l.590-591).
 [[item]]
 ids = ["LDR-0057"]
 reason = "A negative over what the §5.4 handoff carries (LOADER l.331; DECISIONS G410, G414; Track B B-C1). Two private §5.4 channels exist: (1) a remote session's local leg, where the listener connects to the provider's served endpoint and presents a one-time local ticket minted by the Runtime (`runtime/remoteroutes.nim`, `runtime/engine.nim`, `remote/leg.nim`) without exposing TLS keys, remote tickets, or channel-binding values (`tests/test_remote_routes.nim`); and (2) carrier-brokered local-transport connections for `placement: \"sandbox\"` consumers (`runtime/carrier.cddl` `lcn.carrier_connect_route`, `runtime/hostsup.nim`, `host/consumer.nim`), where the Runtime verifies the consumer's active authorized route before connecting and passing only the connected socket fd over `SCM_RIGHTS`/`WSADuplicateSocketW` (`tests/test_sandbox.nim`), giving the sandboxed host zero filesystem/socket access to `runtime.endpoint_dir` or any unrelated endpoint."
+
+[[item]]
+ids = ["LDR-A014"]
+reason = "A deployment-configuration rule about ABI/native-dependency compatibility among members of a host group (AMEND LOADER §6.1). Only the deployment operator knows whether two native module builds share compatible native runtimes (e.g., matching Qt/C++ ABI); Runtime and Module Loader document this requirement in `docs/HOST-CONFIG.md` and `docs/HOST-PROGRAM.md` and never unmap loaded member libraries while the group Module Host runs (`LDR-A013`)."

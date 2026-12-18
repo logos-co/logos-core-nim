@@ -171,6 +171,12 @@ proc executionScope(
       me.version = Opt.some(q.version)
     if q.artifact.len > 0:
       me.artifact = Opt.some(q.artifact)
+  # [AMEND CA §3.3, RUNTIME §5.3] Group-hosted execution names its host group;
+  # only permitted with hosted_dynamic + process placement.
+  if q.hostGroup.len > 0:
+    if not q.hosted or (q.placement.len > 0 and q.placement != "process"):
+      return err("host_groups requires hosted_dynamic process placement")
+    me.host_groups = Opt.some(@[q.hostGroup])
   ok(toScope(me))
 
 proc accessScope(q: AuthzRequest, runtimeId: string): Result[Scope, string] =
@@ -342,6 +348,12 @@ proc enforceable(s: Scope, profile: PermissionProfile, reqPlacement = ""): bool 
       for m in s.me.modes.get:
         if m.kind == ExecModeKind.Local_transport and not hostedOnly:
           return false
+    if s.me.host_groups.isSome:
+      when not defined(posix):
+        return false
+      if s.me.placements.isNone or s.me.placements.get.len != 1 or
+          s.me.placements.get[0].kind != PlacementKind.Process:
+        return false
     true
   else:
     true
@@ -487,6 +499,28 @@ proc fits*(
     if not any:
       return false
   true
+
+proc fitsSoloExecution*(
+    x: AuthzAnswer, request: openArray[byte], localRuntime: string, profile = NoProfile
+): bool =
+  ## [AMEND CA §3, RUNTIME §5.3; C3-C3] For a narrowed `Allow` answering a
+  ## group-hosted `aaExecute` request: returns true iff `allowed_scopes` covers
+  ## the exact same request with ONLY `host_groups` removed from its
+  ## `module-execution` scope (instance, modes, placements, package/version/
+  ## artifact, and every permission scope all intact).
+  if x.outcome != azAllow:
+    return false
+  let r = EvaluateRequest.decode(request).valueOr:
+    return false
+  var soloReq = r
+  var hadGroup = false
+  for s in soloReq.scopes.mitems:
+    if s.kind == skExecution and s.me.host_groups.isSome:
+      s.me.host_groups = Opt.none(seq[string])
+      hadGroup = true
+  if not hadGroup:
+    return false
+  x.fits(soloReq, localRuntime, profile)
 
 proc allowedAccess*(
     x: AuthzAnswer, request: EvaluateRequest, localRuntime: string

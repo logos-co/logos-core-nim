@@ -111,6 +111,7 @@ const
     "logos.module_loader.failed_realization",
     "logos.module_loader.get_status_request",
     "logos.module_loader.get_status_response",
+    "logos.module_loader.host_group",
     "logos.module_loader.hosted_placement",
     "logos.module_loader.list_capabilities_request",
     "logos.module_loader.list_capabilities_response",

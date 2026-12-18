@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define LCN_MEMBER_API_VERSION 2
+#define LCN_MEMBER_API_VERSION 3
 
 typedef struct lcn_member lcn_member_t;
 
@@ -25,6 +25,7 @@ typedef struct {
   uint32_t size; /* sizeof(lcn_member_fds_t) */
   int carrier, listener, lock, system; /* -1: none */
   int sandbox; /* 1: started with --sandbox; call lcn_member_sandbox (§9) */
+  int group;   /* 1: started with --group; call lcn_group_run (§10) */
 } lcn_member_fds_t;
 
 /* §6.1. 0: load it. Anything else refuses, with a NUL-terminated reason
@@ -53,15 +54,45 @@ typedef void (*lcn_member_channel_fn)(void *host_data, const char *channel,
 
 /* lcn_member_run returns at release instead of ending the process (G1112). */
 #define LCN_MEMBER_RETURN 1u
+/* Member runs in a shared host group (§10): per-member carrier loss returns 70
+ * from lcn_member_run instead of calling _exit(70), leaving peer members alive. */
+#define LCN_MEMBER_SHARED 2u
 
 typedef struct {
   uint32_t size; /* sizeof(lcn_member_hooks_t) */
-  uint32_t flags; /* LCN_MEMBER_RETURN */
+  uint32_t flags; /* LCN_MEMBER_RETURN | LCN_MEMBER_SHARED */
   void *host_data;
   lcn_member_before_load_fn before_load; /* NULL: every load is allowed */
   lcn_member_run_on_main_fn run_on_main; /* NULL: the lifecycle thread */
   lcn_member_channel_fn on_channel;      /* NULL: close received fd */
 } lcn_member_hooks_t;
+
+/* §10 [C3-C6]. Invoked on the lcn_group_run thread before a joining member's
+ * carrier thread starts, with the Runtime-authenticated (module, instance).
+ * `out_hooks` is pre-filled from the base `hooks` passed to lcn_group_run; the
+ * callback may set per-member `out_hooks->host_data` or hook pointers.
+ * Return 0 to admit, or non-zero to refuse before load (writing a NUL-terminated
+ * reason to `reason`, at most `reason_cap` bytes). */
+typedef int (*lcn_group_member_add_fn)(void *group_data,
+                                       uint64_t member_seq,
+                                       const char *module,
+                                       const char *instance,
+                                       lcn_member_hooks_t *out_hooks,
+                                       char *reason, size_t reason_cap);
+
+/* §10 [C3-C6]. Invoked after a member's lcn_member_run returns (including on
+ * per-member carrier loss) with the `member_host_data` from `out_hooks`. */
+typedef void (*lcn_group_member_remove_fn)(void *group_data,
+                                           uint64_t member_seq,
+                                           void *member_host_data,
+                                           int exit_status);
+
+typedef struct {
+  uint32_t size; /* sizeof(lcn_group_hooks_t) */
+  void *group_data;
+  lcn_group_member_add_fn on_member_add;       /* NULL: use base hooks as-is */
+  lcn_group_member_remove_fn on_member_remove; /* NULL: no remove callback */
+} lcn_group_hooks_t;
 
 /* §3. The process duties, first in main. Never returns on a failure: the
  * process ends with 2 (not started by a Loader) or 70. */
@@ -109,6 +140,23 @@ void lcn_member_free(lcn_member_t *m);
 
 /* §4's identifier, "lcn.carrier/" and 64 hex digits. */
 const char *lcn_member_protocol(void);
+
+/* §10 [AMEND LOADER §6.1; C3-C6]. Run a host-group process on fds->carrier
+ * (requires fds->group == 1 and fds->sandbox == 0). Reads group_hello and
+ * group_add_member frames from the Runtime, invokes optional group_hooks, runs
+ * each member on its own thread with LCN_MEMBER_RETURN | LCN_MEMBER_SHARED,
+ * and returns 0 (or 97 in an armed audit build, 3 on protocol refusal, -1 on
+ * invalid arguments with `err`, or exits 70 on group-control loss) once the
+ * Runtime sends group_shutdown and every member thread has exited. */
+int lcn_group_run(const lcn_member_fds_t *fds,
+                  const lcn_member_hooks_t *hooks,
+                  const lcn_group_hooks_t *group_hooks,
+                  char *err, size_t err_cap);
+
+/* §10 [C3-C6]. Returns the active member's `hooks.host_data` on the calling
+ * thread (e.g. inside `run_on_main`, `before_load`, `on_channel`, or a module
+ * ABI entry), or NULL when outside any member scope. */
+void *lcn_current_member_host_data(void);
 
 #ifdef __cplusplus
 }

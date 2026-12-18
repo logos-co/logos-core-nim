@@ -98,6 +98,13 @@ type
       ## a `placement: "sandbox"` attempt, included in private-handoff equality
       ## (`realizer.keyOf` -> `instance-conflict` on mismatch)
     sandboxDigestLen*: int
+    groupDefRev*: uint64
+      ## [AMEND LOADER §6.1] Runtime's accepted SharedGroupRegistry revision
+    groupProgramIdx*: int
+      ## index in `supervisor.programs` (-1 for default `module_host`)
+    groupLockName*: array[128, char]
+      ## [C3-C7] pre-persisted `grp-<hex>.lock` filename for this attempt
+    groupLockNameLen*: int
 
   OutboundHandoff* = object
     ## [SPEC LOADER l.703] What the Runtime calls an active direct
@@ -108,6 +115,8 @@ type
     context*: ptr LogosModuleContext
     declaresEvents*: bool
     host*: pointer ## [plan §2.5] a hosted realization's `hostsup.Host`; nil: direct
+    groupHost*: pointer
+      ## [AMEND LOADER §6.1] a group-hosted realization's `hostsup.GroupHost`; nil: solo/direct
 
   InitNote = object
     ## [G796] What a failed `_MODULE_init` said (`AbiFailure` without its

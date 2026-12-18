@@ -92,6 +92,28 @@ lcn.app_config = {
   ; [G1133; PM l.1181-1190] Protected read-only packaged resource folders for
   ; sandboxed modules (canonical absolute directories, no execute).
   ? resource_folders: [* lcn.app_resource_folder],
+  ; [AMEND LOADER §6.1, RUNTIME §5.3] Protected host-group definitions: one
+  ; Module Host in `process` placement shared by admitted members (POSIX only
+  ; in Phase 3; refused on Windows until Phase 6).
+  ? host_groups: [* lcn.app_host_group],
+}
+
+lcn.app_host_group = {
+  name: tstr .size (1..128),
+  placement: "process",
+  ? program: tstr .size (1..64),
+  ? controls: [* lcn.app_permission_setting],
+  members: [* lcn.app_host_group_member],
+  ? allow_solo_fallback: bool,
+}
+
+; Exactly one of `signer` (package-backed modules: SLH-DSA-SHA2-192s 48-byte
+; public key) and `bootstrap_digest` (configured non-package modules: 32-byte
+; BLAKE3-256 artifact hash) MUST be present.
+lcn.app_host_group_member = {
+  module: tstr .size (1..64),
+  ? signer: bstr .size 48,
+  ? bootstrap_digest: bstr .size 32,
 }
 
 lcn.app_host_program_assignment = {
@@ -990,6 +1012,23 @@ built-in modules is selected in its own way:
 - **Validation and overlap exclusion.** `path` must be a canonical absolute directory (no symlink components, not `/`, `S_ISDIR`), and must not overlap (equal, ancestor, or descendant) `work_dir`, `store_dir`, `endpoint_dir`, `state_root` (except the read-only Package Manager carve-out `<state_root>/<pmState>/install/r/<32-lowercase-hex-rid>/a/<non-empty-subdir>` when `package_manager` has a configured `state_assignment`; DECISIONS G1139 — `fs-write` still excludes `state_root` unconditionally), any `state_dir`, any `fs-write` grant, the staged artifact directory, the host executable directory, or any host read-only path. Both the Runtime (`compileSandboxPolicy` / `validateResourceFolder`) and the host lockdown (`sandbox_linux.c`, `sandbox_darwin.c`) verify these invariants independently.
 - **Sandbox enforcement.** On Linux Landlock and macOS Seatbelt, the sandbox grants read-only directory access (`fs_read` without execute; on macOS with explicit trailing `(deny file-map-executable ...)` and `(deny process-exec ...)`) even when `process-spawn` is granted (PM §9.3 l.1189). `sandboxSnapshotDigest` binds `resource_dir`.
 - **Run-time updates.** An in-process embedding host may call `runtimeSetResourceFolder(rt, module, path)` (`runtime/host.nim`, not exported from `liblogos_runtime`). Changes are module-wide (leaving configured instance-specific entries untouched), validated via `validateResourceFolder`, serialized on the Runtime thread, and apply to subsequent starts.
+
+### `host_groups`
+
+[AMEND LOADER §6.1, RUNTIME §5.3; DECISIONS D32, G1140–G1146, I181] Optional array of protected host-group definitions (`lcn.app_host_group`) that allow multiple admitted `hosted_dynamic` module instances to share one Module Host process in `placement: "process"` on POSIX (Linux and macOS; refused on Windows until Phase 6).
+
+| Field | Meaning |
+|---|---|
+| `name` | Unique group identifier (`1..128` UTF-8 bytes; matches `logos.module_loader.host_group`). |
+| `placement` | Must be `"process"`. Every other placement (`"sandbox"`, `"container"`, etc.) is refused. |
+| `program` | Optional host program name defined in `runtime.host_programs` (absent: `runtime.module_host`). |
+| `members` | Non-empty array of member admission rules (`lcn.app_host_group_member`): each names a `module` (never `logos_module_loader`, `logos_capability_authority`, `logos_package_manager`, or the orchestration instance's module) and **exactly one** of `signer` (48-byte SLH-DSA public key for package-backed instances) or `bootstrap_digest` (32-byte BLAKE3 artifact digest for bootstrap/non-packaged instances). |
+| `controls` | Optional group-wide permission controls (same shape as `permissions` settings; must be within the selected permission profile and never wider than any member's saved permission settings). |
+| `allow_solo_fallback` | Optional `bool` (default `false`): when `true` and Capability Authority denies group placement (`azDeny`), Runtime re-evaluates once for solo `process` execution (`host_group` omitted) and realizes solo if that decision fits (`fitsSoloExecution`). |
+
+- **Admission, shared fate, and isolation.** A member enters a group only when the group definition admits its module and signer/digest, its saved permission settings are at least as broad as the group's `controls`, and Capability Authority explicitly lists the group in `module_execution_scope.host_groups` (absent = no group permitted; denial names the group). Runtime passes each member its own carrier, listener, bindings, state directory, and Runtime Control identity (`RUN-A001`, `LDR-A012`), never claims containment or per-module device restrictions between group members (`CAP-A003`, `CAP-A004`), and never unmaps a member's library while the group Module Host runs (`LDR-A013`). Deployment configuration MUST place in one group only implementations whose native dependencies are ABI-compatible (`LDR-A014`).
+- **Changed-definition rule & run-time updates.** An in-process embedding host may call `runtimeUpdateHostGroup` / `runtimeRemoveHostGroup` (`runtime/host.nim`, not exported from `liblogos_runtime`). While a group's Module Host is running, it admits only the intersection of its creation-time definition and the current definition (`RUN-A006`), stops live members no longer admitted (`RUN-A011`), and re-checks the group revision when async authorization returns (`RUN-A007`).
+- **Release, pending force, and state transfer.** Releasing one member leaves peers running (`LDR-A016`). Forced release of one member while a peer is live records a pending force release (`LDR-A017`) and retries once peers finish (`RUN-A013`); once every live member has a pending force request (or an enforcement cleanup deadline expires), the group's Module Host terminates (`LDR-A018`, `RUN-A012`). Bystander peers end in `error` with `host-terminated` and retained intent/origin (`[AMEND RUNTIME §9.3.19]`), whereas a member ending alone while its group host stays alive ends with `other`. State transfer from any instance that ever belonged to a group requires every group Module Host it belonged to to have ended, verified across unclean restarts via `grp-<uuid>.lock` (`RUN-A008`, `G1143`).
 
 ## Module configuration
 
