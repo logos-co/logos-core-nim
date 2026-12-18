@@ -1276,6 +1276,9 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
       writeFile(mh, "#!/bin/sh\n")
       when defined(posix):
         doAssert chmod(cstring(mh), Mode(0o755)) == 0
+      elif defined(windows):
+        var errBuf: array[256, char]
+        check winProtectPath(cstring(mh), 0'i32, addr errBuf[0], cint(errBuf.len)) == 0
       var c = baseConfig()
       c.runtime.module_host = Opt.some(mh)
       c.permissions = Opt.some(
