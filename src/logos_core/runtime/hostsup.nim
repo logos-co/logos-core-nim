@@ -2230,6 +2230,9 @@ when defined(posix) or defined(windows):
       let g = h.hostGroup()
       if g == nil:
         return false
+      retainGroup(g)
+      defer:
+        dropGroup(g)
       let s = h.sup
       # Wait briefly for `group_member_ended` on fd 3 if host hasn't ended yet.
       withLock h.lock:
@@ -2251,8 +2254,9 @@ when defined(posix) or defined(windows):
       withLock h.lock:
         h.confirmed = true
         broadcast(h.cond)
-      if s.unlistHost(h):
-        dropHost(h) # supervision list ref
+      # Unlisting `h` from `s.hosts` and removing its `readers` entry happens
+      # strictly on the supervision thread (`superviseLoop`, woken below) so it
+      # can never race with `superviseLoop`'s `live` slice or leak `readers`.
       if removed:
         dropHost(h) # g.members ref
       if becameEmpty:
@@ -4339,11 +4343,13 @@ when defined(posix) or defined(windows):
       withLock s.lock:
         var p = s.hosts
         while p != nil:
+          retain(p)
           live.add(p)
           p = p.next
         when defined(posix):
           var gp = s.groups
           while gp != nil:
+            retainGroup(gp)
             liveGroups.add(gp)
             gp = gp.next
         # Under the lock: a spawn admitted before the close is run (refused).
@@ -4368,6 +4374,11 @@ when defined(posix) or defined(windows):
           if watchCtl:
             watchedGroups.add(g)
       if stop:
+        for h in live:
+          dropHost(h)
+        when defined(posix):
+          for g in liveGroups:
+            dropGroup(g)
         break
       when defined(posix):
         var fds = newSeq[TPollfd](1 + watched.len + watchedGroups.len)
@@ -4418,6 +4429,13 @@ when defined(posix) or defined(windows):
               discard
       for h in live:
         if h.hostGroup() != nil:
+          var grpConfirmed = false
+          withLock h.lock:
+            grpConfirmed = h.confirmed
+          if grpConfirmed:
+            readers.del(cast[uint](h))
+            if s.unlistHost(h):
+              dropHost(h) # the supervision list's
           continue
             # group members are reaped via `reapGroupStep` or detached in `leaveGroup`
         var done = false
@@ -4442,6 +4460,11 @@ when defined(posix) or defined(windows):
                   break
                 gp = addr gp[].next
             dropGroup(g) # supervision list ref
+      for h in live:
+        dropHost(h)
+      when defined(posix):
+        for g in liveGroups:
+          dropGroup(g)
 
   proc superviseMain(s: HostSupervisor) {.thread.} =
     superviseLoop(s)
@@ -4491,10 +4514,12 @@ when defined(posix) or defined(windows):
     withLock s.lock:
       var p = s.hosts
       while p != nil:
+        retain(p)
         live.add(p)
         p = p.next
       var gp = s.groups
       while gp != nil:
+        retainGroup(gp)
         liveGroups.add(gp)
         gp = gp.next
     for g in liveGroups:
@@ -4502,6 +4527,10 @@ when defined(posix) or defined(windows):
     for h in live:
       if h.hostGroup() == nil:
         h.terminate("the Runtime is closing")
+    for g in liveGroups:
+      dropGroup(g)
+    for h in live:
+      dropHost(h)
     var started: bool
     withLock s.lock:
       started = s.started
