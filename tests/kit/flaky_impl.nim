@@ -8,7 +8,8 @@
 ## during `_MODULE_init` (RUNTIME l.2483-2484). Per slot:
 ##
 ## - `failInits`: the next n initializations fail (`initialization-failed`);
-## - `initGate`: `_MODULE_init` waits while it is set;
+## - `initGate`: `_MODULE_init` waits while it is set; with `initGateAt` set,
+##   only that initialization, counted from 1, waits;
 ## - `destroyGate`: `_MODULE_destroy` waits while it is set (a cleanup that
 ##   overruns its deadline, G180);
 ## - `inits` and the monotonic time of each, for spacing;
@@ -27,6 +28,7 @@ const
 type FlakySlot* = object
   failInits*: Atomic[int]
   initGate*: Atomic[bool]
+  initGateAt*: Atomic[int] ## the one init `initGate` holds, from 1; 0: every one
   destroyGate*: Atomic[bool]
   inits*: Atomic[int]
   initNs*: array[FlakyTimes, Atomic[int64]]
@@ -57,6 +59,7 @@ proc resetFlaky*() =
   for i in 0 ..< FlakySlots:
     flaky[i].failInits.store(0)
     flaky[i].initGate.store(false)
+    flaky[i].initGateAt.store(0)
     flaky[i].destroyGate.store(false)
     flaky[i].inits.store(0)
     flaky[i].heldInit.store(0)
@@ -85,7 +88,8 @@ proc initModule(_: type Flaky, init: ModuleInit): Result[Flaky, InvocationFailur
   let k = flaky[i].inits.fetchAdd(1)
   if k < FlakyTimes:
     flaky[i].initNs[k].store(getMonoTime().ticks)
-  if flaky[i].initGate.load:
+  let at = flaky[i].initGateAt.load
+  if flaky[i].initGate.load and (at == 0 or at == k + 1):
     flaky[i].heldInit += 1
     while flaky[i].initGate.load:
       sleep(2)

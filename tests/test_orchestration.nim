@@ -519,11 +519,26 @@ suite "orch: the reference orchestration module (RUNTIME §10.1) [IMPL-DECISION 
 
   test "[RUN-0684] [RUN-0686] failures are recovered on the backoff, then the episode closes after stable_ms":
     flaky[0].failInits.store(3)
+    # The third recovery's initialization, the fourth, waits at the gate. Its
+    # charge is written before the call, and the episode cannot close before
+    # the instance is ready, so the case reads the attempts there: read after
+    # the ready wait, it had only stable_ms, which a loaded runner can pass.
+    flaky[0].initGateAt.store(4)
+    flaky[0].initGate.store(true)
     let e = boot(
       value(
         defaults = starts(0), restart = Opt.some(restart(attempts = 5, stable = 150))
       )
     )
+    check waitUntil(
+      proc(): bool =
+        flaky[0].heldInit.load == 1
+    )
+    check recovers(flakyInstance(0)) == 3
+    let held = entryOf(flakyInstance(0))
+    check held.isSome and held.get.attempts == 3
+    let opened = getMonoTime()
+    flaky[0].initGate.store(false)
     check waitUntil(e.isReady(flakyInstance(0)))
     check recovers(flakyInstance(0)) == 3
     let started = callTimesForTests("start_module", flakyInstance(0))
@@ -533,11 +548,12 @@ suite "orch: the reference orchestration module (RUNTIME §10.1) [IMPL-DECISION 
     check g[0] >= ms(20) - 2 # delay(0) after the failure was seen
     check g[1] >= ms(20) - 2 # delay(1)
     check g[2] >= ms(40) - 2 # delay(2)
-    check entryOf(flakyInstance(0)).get.attempts == 3
     check waitUntil(
       proc(): bool =
         entryOf(flakyInstance(0)).isNone
     )
+    # Not ready before the gate opened, the instance was ready for stable_ms first.
+    check (getMonoTime() - opened).inMilliseconds >= ms(150) - 2
     e.finish()
 
   test "[RUN-0686] always failing: exactly max_attempts recoveries, a diagnostic, nothing more":
