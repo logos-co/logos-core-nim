@@ -21,15 +21,20 @@ let
 
   coreVersion = versionOf (tree.root + "/${tree.nimble}");
 
-  # [DECISIONS G1124, G1314] `liblcn_member`, the host kit's C library (docs/HOST-PROGRAM.md §8),
-  # built from core's source with the nixpkgs the caller gives (C1 plan §2.2, Q1's request):
-  # common's Nim overlay applied to the build platform (`buildPackages.lcn-nim`), core's locked
-  # dependencies, as `liblogos_runtime` is built. Supports Linux, macOS, and Windows (UCRT cross).
-  mkLcnMember =
-    { pkgs }:
+  # Shared helper for caller-supplied nixpkgs (`mkLcnMember`, `mkLiblogosRuntime`,
+  # `mkLogosModuleHost`): avoids `pkgs.extend` on cross-Windows so `pkgsBuildBuild`
+  # is never mutated when called with external nixpkgs crossOverlays, resolves Nim
+  # and nimble deps from `buildPkgs` (or `pkgs.buildPackages`), and shares the
+  # Nim-on-Linux `--os:windows` compile/link normalizer (stripping `-lpthread`/`-ldl`).
+  mkCallerNimEnv =
+    {
+      pkgs,
+      buildPkgs ? null,
+    }:
     let
-      p = pkgs.extend common.overlays.default;
-      buildP = p.buildPackages.extend common.overlays.default;
+      isCrossWin = pkgs.stdenv.hostPlatform.isWindows;
+      p = if isCrossWin then pkgs else pkgs.extend common.overlays.default;
+      buildP = (if buildPkgs != null then buildPkgs else p.buildPackages).extend common.overlays.default;
       requirement = common.lib.nimRequirementOf (tree.root + "/${tree.nimble}");
       nim =
         assert lib.assertMsg (common.lib.meets requirement buildP.lcn-nim.version)
@@ -42,7 +47,100 @@ let
         hashesFile = tree.root + "/nix/nimble-deps.json";
       };
       nimDerivation = p.callPackage "${common}/nix/nim-derivation.nix" { inherit nim deps; };
-      isWindows = p.stdenv.hostPlatform.isWindows;
+    in
+    {
+      inherit
+        p
+        buildP
+        nim
+        deps
+        nimDerivation
+        ;
+      isWindows = isCrossWin;
+    };
+
+  winCrossBuildPy = ''
+    python3 - <<'PY'
+    import concurrent.futures, glob, json, os, re, shlex, subprocess, sys
+
+    # Nim with --os:windows on a Linux build host emits Windows backslashes
+    # in compile-time currentSourcePath()-derived #include and -I paths.
+    inc_re = re.compile(r'^(\s*#\s*include\s*")(\\.+?)(".*)$')
+    for cpath in glob.glob("build/nimcache/*.c") + glob.glob("build/nimcache/*.cpp"):
+        with open(cpath, "r", encoding="utf-8", errors="surrogateescape") as f:
+            lines = f.readlines()
+        changed = False
+        for i, line in enumerate(lines):
+            m = inc_re.match(line)
+            if m:
+                lines[i] = m.group(1) + m.group(2).replace("\\", "/") + m.group(3) + "\n"
+                changed = True
+        if changed:
+            with open(cpath, "w", encoding="utf-8", errors="surrogateescape") as f:
+                f.writelines(lines)
+
+    json_files = glob.glob("build/nimcache/*.json")
+    assert len(json_files) == 1, f"expected 1 nim json, got {json_files}"
+    with open(json_files[0], "r", encoding="utf-8") as f:
+        spec = json.load(f)
+
+    def fix_cmd(cmd):
+        parts = shlex.split(cmd)
+        fixed = []
+        for tok in parts:
+            if tok.startswith("-I\\"):
+                tok = "-I/" + tok[3:].replace("\\", "/")
+            elif tok.startswith("\\"):
+                tok = "/" + tok[1:].replace("\\", "/")
+            fixed.append(tok)
+        return fixed
+
+    def run_one(entry):
+        cmd = fix_cmd(entry[1])
+        r = subprocess.run(cmd)
+        if r.returncode != 0:
+            raise SystemExit(f"compile failed ({r.returncode}): {cmd}")
+
+    jobs = int(os.environ.get("NIX_BUILD_CORES", "4")) or 4
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+        list(ex.map(run_one, spec["compile"]))
+
+    link_cmd = fix_cmd(spec["linkcmd"])
+    # Nim's default Windows/Linux configs append `-Wl,-Bstatic -lpthread` and `-ldl`;
+    # Nim uses native Win32 threads and UCRT toolchains use mcfgthread (no libpthread.a/libdl).
+    cleaned_link = []
+    i = 0
+    while i < len(link_cmd):
+        if link_cmd[i] == "-Wl,-Bstatic" and i + 1 < len(link_cmd) and link_cmd[i + 1] == "-lpthread":
+            i += 2
+        elif link_cmd[i] in ("-lpthread", "-ldl"):
+            i += 1
+        else:
+            cleaned_link.append(link_cmd[i])
+            i += 1
+    r = subprocess.run(cleaned_link)
+    if r.returncode != 0:
+        raise SystemExit(f"link failed ({r.returncode}): {cleaned_link}")
+    PY
+  '';
+
+  # [DECISIONS G1124, G1314] `liblcn_member`, the host kit's C library (docs/HOST-PROGRAM.md §8),
+  # built from core's source with the nixpkgs the caller gives (C1 plan §2.2, Q1's request):
+  # common's Nim overlay applied to the build platform (`buildPackages.lcn-nim`), core's locked
+  # dependencies, as `liblogos_runtime` is built. Supports Linux, macOS, and Windows (UCRT cross).
+  mkLcnMember =
+    {
+      pkgs,
+      buildPkgs ? null,
+    }:
+    let
+      env = mkCallerNimEnv { inherit pkgs buildPkgs; };
+      inherit (env)
+        p
+        buildP
+        nimDerivation
+        isWindows
+        ;
       libExt = p.stdenv.hostPlatform.extensions.sharedLibrary;
       libName = if isWindows then "lcn_member.dll" else "liblcn_member${libExt}";
       installName = lib.optionalString p.stdenv.hostPlatform.isDarwin " --passL:-Wl,-install_name,@rpath/${libName}";
@@ -83,68 +181,7 @@ let
               --passL:build/lcn_member.def \
               --passL:-lws2_32 --passL:-ladvapi32 --passL:-luserenv --passL:-lbcrypt --passL:-lversion \
               -o:build/bin/${libName} ${tree.src}/liblcn_member.nim
-            python3 - <<'PY'
-            import concurrent.futures, glob, json, os, re, shlex, subprocess, sys
-
-            # Nim with --os:windows on a Linux build host emits Windows backslashes
-            # in compile-time currentSourcePath()-derived #include and -I paths.
-            inc_re = re.compile(r'^(\s*#\s*include\s*")(\\.+?)(".*)$')
-            for cpath in glob.glob("build/nimcache/*.c"):
-                with open(cpath, "r", encoding="utf-8", errors="surrogateescape") as f:
-                    lines = f.readlines()
-                changed = False
-                for i, line in enumerate(lines):
-                    m = inc_re.match(line)
-                    if m:
-                        lines[i] = m.group(1) + m.group(2).replace("\\", "/") + m.group(3) + "\n"
-                        changed = True
-                if changed:
-                    with open(cpath, "w", encoding="utf-8", errors="surrogateescape") as f:
-                        f.writelines(lines)
-
-            json_files = glob.glob("build/nimcache/*.json")
-            assert len(json_files) == 1, f"expected 1 nim json, got {json_files}"
-            with open(json_files[0], "r", encoding="utf-8") as f:
-                spec = json.load(f)
-
-            def fix_cmd(cmd):
-                parts = shlex.split(cmd)
-                fixed = []
-                for tok in parts:
-                    if tok.startswith("-I\\"):
-                        tok = "-I/" + tok[3:].replace("\\", "/")
-                    elif tok.startswith("\\"):
-                        tok = "/" + tok[1:].replace("\\", "/")
-                    fixed.append(tok)
-                return fixed
-
-            def run_one(entry):
-                cmd = fix_cmd(entry[1])
-                r = subprocess.run(cmd)
-                if r.returncode != 0:
-                    raise SystemExit(f"compile failed ({r.returncode}): {cmd}")
-
-            jobs = int(os.environ.get("NIX_BUILD_CORES", "4")) or 4
-            with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-                list(ex.map(run_one, spec["compile"]))
-
-            link_cmd = fix_cmd(spec["linkcmd"])
-            # Nim's default Windows config appends `-Wl,-Bstatic -lpthread`, but Nim
-            # uses native Win32 threads and UCRT toolchains use mcfgthread (no libpthread.a).
-            cleaned_link = []
-            i = 0
-            while i < len(link_cmd):
-                if link_cmd[i] == "-Wl,-Bstatic" and i + 1 < len(link_cmd) and link_cmd[i + 1] == "-lpthread":
-                    i += 2
-                elif link_cmd[i] == "-lpthread":
-                    i += 1
-                else:
-                    cleaned_link.append(link_cmd[i])
-                    i += 1
-            r = subprocess.run(cleaned_link)
-            if r.returncode != 0:
-                raise SystemExit(f"link failed ({r.returncode}): {cleaned_link}")
-            PY
+            ${winCrossBuildPy}
             runHook postBuild
           ''
         else
@@ -195,6 +232,171 @@ let
           EOF
             runHook postInstall
           '';
+    };
+
+  # [DECISIONS G340, G701, G1314] `liblogos_runtime`, the Host Embedding C library
+  # (RUNTIME §13), built with caller-supplied nixpkgs for Linux, macOS, and Windows (UCRT cross),
+  # installing generated `logos_types.h` + `logos_runtime.h` and `logos-runtime.pc`.
+  mkLiblogosRuntime =
+    {
+      pkgs,
+      buildPkgs ? null,
+    }:
+    let
+      env = mkCallerNimEnv { inherit pkgs buildPkgs; };
+      inherit (env)
+        p
+        buildP
+        nimDerivation
+        isWindows
+        ;
+      lcnGen = sdk.packages.${buildP.stdenv.hostPlatform.system}.lcn-gen;
+      libExt = p.stdenv.hostPlatform.extensions.sharedLibrary;
+      libName = if isWindows then "logos_runtime.dll" else "liblogos_runtime${libExt}";
+      installName = lib.optionalString p.stdenv.hostPlatform.isDarwin " --passL:-Wl,-install_name,@rpath/${libName}";
+      winDef = ''
+        LIBRARY logos_runtime.dll
+        EXPORTS
+          logos_runtime_create
+          logos_runtime_register_binding
+          logos_runtime_start
+          logos_runtime_request_shutdown
+          logos_runtime_wait_for_shutdown
+          logos_runtime_destroy
+      '';
+    in
+    assert lib.assertMsg (
+      p.stdenv.hostPlatform.isLinux || p.stdenv.hostPlatform.isDarwin || isWindows
+    ) "liblogos_runtime is built for Linux, macOS, and Windows";
+    nimDerivation {
+      pname = "liblogos-runtime";
+      version = coreVersion;
+      src = tree.nimSources;
+      nativeBuildInputs = [ lcnGen ] ++ lib.optional isWindows buildP.python3;
+      buildPhase =
+        if isWindows then
+          ''
+            runHook preBuild
+            mkdir -p build/bin build/lib build/nimcache
+            cat > build/logos_runtime.def <<'EOF'
+            ${winDef}
+            EOF
+            cc="${p.stdenv.cc.targetPrefix}gcc"
+            nim c --compileOnly --nimcache:build/nimcache \
+              --mm:orc --app:lib --nimMainPrefix:liblogos_runtime -d:noSignalHandler -d:release \
+              --os:windows --cpu:amd64 --cc:gcc --gcc.exe:"$cc" --gcc.linkerexe:"$cc" \
+              --passL:-Wl,--out-implib,build/lib/liblogos_runtime.dll.a \
+              --passL:build/logos_runtime.def \
+              --passL:-lws2_32 --passL:-ladvapi32 --passL:-luserenv --passL:-lbcrypt --passL:-lversion \
+              -o:build/bin/${libName} ${tree.src}/liblogos_runtime.nim
+            ${winCrossBuildPy}
+            runHook postBuild
+          ''
+        else
+          ''
+            runHook preBuild
+            mkdir -p build/lib
+            nim c --mm:orc --app:lib --nimMainPrefix:liblogos_runtime -d:noSignalHandler -d:release${installName} -o:build/lib/${libName} ${tree.src}/liblogos_runtime.nim
+            runHook postBuild
+          '';
+      installPhase =
+        if isWindows then
+          ''
+            runHook preInstall
+            install -Dm755 build/bin/${libName} $out/bin/${libName}
+            install -Dm644 build/lib/liblogos_runtime.dll.a $out/lib/liblogos_runtime.dll.a
+            mkdir -p $out/include $out/lib/pkgconfig
+            lcn-gen logos-types --out:$out/include
+            lcn-gen logos-runtime --out:$out/include
+            cat > $out/lib/pkgconfig/logos-runtime.pc <<EOF
+            prefix=$out
+            libdir=\''${prefix}/lib
+            includedir=\''${prefix}/include
+
+            Name: logos-runtime
+            Description: Logos Core Host Embedding C library
+            Version: ${coreVersion}
+            Libs: -L\''${libdir} -llogos_runtime
+            Cflags: -I\''${includedir}
+            EOF
+            sed -i 's/^ *//' $out/lib/pkgconfig/logos-runtime.pc
+            runHook postInstall
+          ''
+        else
+          ''
+            runHook preInstall
+            install -Dm755 build/lib/${libName} $out/lib/${libName}
+            mkdir -p $out/include $out/lib/pkgconfig
+            lcn-gen logos-types --out:$out/include
+            lcn-gen logos-runtime --out:$out/include
+            cat > $out/lib/pkgconfig/logos-runtime.pc <<EOF
+            prefix=$out
+            libdir=\''${prefix}/lib
+            includedir=\''${prefix}/include
+
+            Name: logos-runtime
+            Description: Logos Core Host Embedding C library
+            Version: ${coreVersion}
+            Libs: -L\''${libdir} -llogos_runtime
+            Cflags: -I\''${includedir}
+            EOF
+            sed -i 's/^ *//' $out/lib/pkgconfig/logos-runtime.pc
+            runHook postInstall
+          '';
+    };
+
+  # [DECISIONS G264, G1314] `logos-module-host`, the default Module Host executable, built
+  # with caller-supplied nixpkgs for Linux, macOS, and Windows (UCRT cross).
+  mkLogosModuleHost =
+    {
+      pkgs,
+      buildPkgs ? null,
+    }:
+    let
+      env = mkCallerNimEnv { inherit pkgs buildPkgs; };
+      inherit (env)
+        p
+        buildP
+        nimDerivation
+        isWindows
+        ;
+      exeName = if isWindows then "logos-module-host.exe" else "logos-module-host";
+    in
+    assert lib.assertMsg (
+      p.stdenv.hostPlatform.isLinux || p.stdenv.hostPlatform.isDarwin || isWindows
+    ) "logos-module-host is built for Linux, macOS, and Windows";
+    nimDerivation {
+      pname = "logos-module-host";
+      version = coreVersion;
+      src = tree.nimSources;
+      nativeBuildInputs = lib.optional isWindows buildP.python3;
+      buildPhase =
+        if isWindows then
+          ''
+            runHook preBuild
+            mkdir -p build/bin build/nimcache
+            cc="${p.stdenv.cc.targetPrefix}gcc"
+            nim c --compileOnly --nimcache:build/nimcache \
+              --mm:orc -d:release \
+              --os:windows --cpu:amd64 --cc:gcc --gcc.exe:"$cc" --gcc.linkerexe:"$cc" \
+              --passL:-lws2_32 --passL:-ladvapi32 --passL:-luserenv --passL:-lbcrypt --passL:-lversion \
+              -o:build/bin/${exeName} ${tree.src}/logos_module_host.nim
+            ${winCrossBuildPy}
+            runHook postBuild
+          ''
+        else
+          ''
+            runHook preBuild
+            mkdir -p build/bin
+            nim c -d:release -o:build/bin/${exeName} ${tree.src}/logos_module_host.nim
+            runHook postBuild
+          '';
+      installPhase = ''
+        runHook preInstall
+        install -Dm755 build/bin/${exeName} $out/bin/${exeName}
+        runHook postInstall
+      '';
+      meta.mainProgram = "logos-module-host";
     };
   testFiles = sdk.lib.testFilesIn tree.root tree.tests;
   # [DECISIONS G670] What spectrace reads of core (nix/sdk.nix's `specTreeOf`): its conformance tree
@@ -436,7 +638,18 @@ let
       lcnMemberWindowsUcrt =
         let
           winPkgs = pkgs.pkgsCross.ucrt64;
-          lcnMemberWin = mkLcnMember { pkgs = winPkgs; };
+          lcnMemberWin = mkLcnMember {
+            pkgs = winPkgs;
+            buildPkgs = pkgs;
+          };
+          liblogosRuntimeWin = mkLiblogosRuntime {
+            pkgs = winPkgs;
+            buildPkgs = pkgs;
+          };
+          logosModuleHostWin = mkLogosModuleHost {
+            pkgs = winPkgs;
+            buildPkgs = pkgs;
+          };
           objdump = "${winPkgs.stdenv.cc.bintools.targetPrefix}objdump";
           winCc = "${winPkgs.stdenv.cc.targetPrefix}gcc";
           winCxx = "${winPkgs.stdenv.cc.targetPrefix}g++";
@@ -453,29 +666,49 @@ let
             set -euo pipefail
             dll="${lcnMemberWin}/bin/lcn_member.dll"
             implib="${lcnMemberWin}/lib/liblcn_member.dll.a"
+            rt_dll="${liblogosRuntimeWin}/bin/logos_runtime.dll"
+            rt_implib="${liblogosRuntimeWin}/lib/liblogos_runtime.dll.a"
+            host_exe="${logosModuleHostWin}/bin/logos-module-host.exe"
             test -f "$dll"
             test -f "$implib"
+            test -f "$rt_dll"
+            test -f "$rt_implib"
+            test -f "${liblogosRuntimeWin}/include/logos_types.h"
+            test -f "${liblogosRuntimeWin}/include/logos_runtime.h"
+            test -f "$host_exe"
 
-            # 1. Single-CRT UCRT gate (zero msvcrt.dll, must import api-ms-win-crt-*)
-            ${objdump} -p "$dll" > pe.txt
-            imports=$(awk '/DLL Name:/ {print $3}' pe.txt | tr '[:upper:]' '[:lower:]' | sort -u)
-            echo "lcn_member.dll imports:"
-            echo "$imports"
-            if echo "$imports" | grep -qx 'msvcrt\.dll'; then
-              echo "FAIL: lcn_member.dll imports msvcrt.dll (must be UCRT-only)" >&2
-              exit 1
-            fi
-            if ! echo "$imports" | grep -q '^api-ms-win-crt-'; then
-              echo "FAIL: lcn_member.dll does not import UCRT (api-ms-win-crt-*.dll)" >&2
-              exit 1
-            fi
+            # 1. Single-CRT UCRT gate on all three PE artifacts (zero msvcrt.dll, must import api-ms-win-crt-*)
+            check_ucrt_pe() {
+              local label="$1"
+              local bin="$2"
+              local out_txt="$3"
+              ${objdump} -p "$bin" > "$out_txt"
+              local imports
+              imports=$(awk '/DLL Name:/ {print $3}' "$out_txt" | tr '[:upper:]' '[:lower:]' | sort -u)
+              echo "$label imports:"
+              echo "$imports"
+              if echo "$imports" | grep -qx 'msvcrt\.dll'; then
+                echo "FAIL: $label imports msvcrt.dll (must be UCRT-only)" >&2
+                exit 1
+              fi
+              if ! echo "$imports" | grep -q '^api-ms-win-crt-'; then
+                echo "FAIL: $label does not import UCRT (api-ms-win-crt-*.dll)" >&2
+                exit 1
+              fi
+            }
+            check_ucrt_pe "lcn_member.dll" "$dll" pe.txt
+            check_ucrt_pe "logos_runtime.dll" "$rt_dll" rt-pe.txt
+            check_ucrt_pe "logos-module-host.exe" "$host_exe" host-pe.txt
 
-            # 2. Exact 8 exported lcn_* symbols + Nim library entrypoints (matching Linux/macOS lcn-member-link)
-            exports=$(awk '
-              /^\[Ordinal\/Name Pointer\] Table/ { in_exp = 1; next }
-              in_exp && /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ { print $NF; next }
-              in_exp && /^$/ { in_exp = 0 }
-            ' pe.txt | sort)
+            # 2a. Exact 8 exported lcn_* symbols + Nim library entrypoints (matching Linux/macOS lcn-member-link)
+            extract_exports() {
+              awk '
+                /^\[Ordinal\/Name Pointer\] Table/ { in_exp = 1; next }
+                in_exp && /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ { print $NF; next }
+                in_exp && /^$/ { in_exp = 0 }
+              ' "$1" | sort
+            }
+            exports=$(extract_exports pe.txt)
             echo "lcn_member.dll exports:"
             echo "$exports"
             cat > expected-exports.txt <<'EOF'
@@ -496,16 +729,40 @@ let
               exit 1
             fi
 
-            # 3. Zero test-hooks markers (D27)
-            for marker in LCN_TEST_HOOKS_BUILD LCN_KIT_STRICT_DESTROY_BUILD; do
-              if grep -rlaF "$marker" "${lcnMemberWin}"; then
-                echo "FAIL: lcn_member.dll output carries $marker" >&2
+            # 2b. All 6 logos_runtime_* C API exports present and zero unexpected internal symbols
+            rt_exports=$(extract_exports rt-pe.txt)
+            echo "logos_runtime.dll exports:"
+            echo "$rt_exports"
+            for sym in \
+              logos_runtime_create \
+              logos_runtime_register_binding \
+              logos_runtime_start \
+              logos_runtime_request_shutdown \
+              logos_runtime_wait_for_shutdown \
+              logos_runtime_destroy; do
+              if ! printf '%s\n' "$rt_exports" | grep -qx "$sym"; then
+                echo "FAIL: logos_runtime.dll missing required export $sym" >&2
                 exit 1
               fi
             done
+            rt_other=$(printf '%s\n' "$rt_exports" | grep -Ev '^(logos_runtime_|liblogos_runtimeNim|logos_(lcn_orchestrator|logos_capability_authority|logos_module_loader)_(MODULE|CALL)_|$)' || true)
+            if [ -n "$rt_other" ]; then
+              echo "FAIL: logos_runtime.dll exported unexpected symbols: $rt_other" >&2
+              exit 1
+            fi
 
-            # 4. Cross-compile & link C11 and C++17 consumers via pkg-config
-            export PKG_CONFIG_PATH="${lcnMemberWin}/lib/pkgconfig"
+            # 3. Zero test-hooks markers (D27) across all three outputs
+            for marker in LCN_TEST_HOOKS_BUILD LCN_KIT_STRICT_DESTROY_BUILD; do
+              for dir in "${lcnMemberWin}" "${liblogosRuntimeWin}" "${logosModuleHostWin}"; do
+                if grep -rlaF "$marker" "$dir"; then
+                  echo "FAIL: $dir carries $marker" >&2
+                  exit 1
+                fi
+              done
+            done
+
+            # 4. Cross-compile & link C11 and C++17 consumers via pkg-config for both lcn-member and logos-runtime
+            export PKG_CONFIG_PATH="${lcnMemberWin}/lib/pkgconfig:${liblogosRuntimeWin}/lib/pkgconfig"
             cat > link.c <<'EOF'
             #include <lcn/member.h>
             #include <string.h>
@@ -536,11 +793,44 @@ let
               return lcn_member_new(nullptr, &h, err, sizeof err) == nullptr ? 0 : 1;
             }
             EOF
+            cat > link-rt.c <<'EOF'
+            #include <logos_runtime.h>
+            #include <stddef.h>
+            int main(void) {
+              logos_runtime_t *rt = NULL;
+              (void)logos_runtime_create(NULL, &rt);
+              (void)logos_runtime_register_binding(rt, NULL);
+              (void)logos_runtime_start(rt);
+              (void)logos_runtime_request_shutdown(rt);
+              (void)logos_runtime_wait_for_shutdown(rt);
+              (void)logos_runtime_destroy(rt);
+              return 0;
+            }
+            EOF
+            cat > link-rt.cpp <<'EOF'
+            #include <logos_runtime.h>
+            int main() {
+              logos_runtime_t *rt = nullptr;
+              (void)logos_runtime_create(nullptr, &rt);
+              (void)logos_runtime_destroy(rt);
+              return 0;
+            }
+            EOF
             ${winCc} -std=c11 -Wall -Wextra -Werror -o link-c.exe link.c $(pkg-config --cflags --libs lcn-member)
             ${winCxx} -std=c++17 -Wall -Wextra -Werror -o link-cpp.exe link.cpp $(pkg-config --cflags --libs lcn-member)
+            ${winCc} -std=c11 -Wall -Wextra -Werror -o link-rt-c.exe link-rt.c $(pkg-config --cflags --libs logos-runtime)
+            ${winCxx} -std=c++17 -Wall -Wextra -Werror -o link-rt-cpp.exe link-rt.cpp $(pkg-config --cflags --libs logos-runtime)
             for exe in link-c.exe link-cpp.exe; do
               exe_imports=$(${objdump} -p "$exe" | awk '/DLL Name:/ {print $3}' | tr '[:upper:]' '[:lower:]' | sort -u)
               echo "$exe_imports" | grep -qx 'lcn_member\.dll' || { echo "FAIL: $exe does not import lcn_member.dll" >&2; exit 1; }
+              if echo "$exe_imports" | grep -qx 'msvcrt\.dll'; then
+                echo "FAIL: $exe imports msvcrt.dll" >&2
+                exit 1
+              fi
+            done
+            for exe in link-rt-c.exe link-rt-cpp.exe; do
+              exe_imports=$(${objdump} -p "$exe" | awk '/DLL Name:/ {print $3}' | tr '[:upper:]' '[:lower:]' | sort -u)
+              echo "$exe_imports" | grep -qx 'logos_runtime\.dll' || { echo "FAIL: $exe does not import logos_runtime.dll" >&2; exit 1; }
               if echo "$exe_imports" | grep -qx 'msvcrt\.dll'; then
                 echo "FAIL: $exe imports msvcrt.dll" >&2
                 exit 1
@@ -957,7 +1247,7 @@ in
     ;
   version = coreVersion;
   lib = {
-    inherit mkLcnMember;
+    inherit mkLcnMember mkLiblogosRuntime mkLogosModuleHost;
   };
   packages = forAllSystems (system: bySystem.${system}.packages);
   apps = forAllSystems (system: bySystem.${system}.apps);

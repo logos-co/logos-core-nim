@@ -955,7 +955,7 @@ int lcn_win_job_active_count(uintptr_t job, uint32_t *out_count) {
   return 0;
 }
 
-static int has_env_key_ci(const char *const *entries, int nenv, const char *key) {
+static int has_env_key_ci(char *const *entries, int nenv, const char *key) {
   size_t klen = strlen(key);
   for (int i = 0; i < nenv; i++) {
     if (!entries[i]) continue;
@@ -964,7 +964,7 @@ static int has_env_key_ci(const char *const *entries, int nenv, const char *key)
   return 0;
 }
 
-static int build_wide_env(const char *const *entries, int nenv, WCHAR **out_block) {
+static int build_wide_env(char *const *entries, int nenv, WCHAR **out_block) {
   *out_block = NULL;
   if (nenv < 0) return 0;
 
@@ -1066,7 +1066,7 @@ static int add_unique_handle(HANDLE *list, DWORD *saved_flags, int *count, int c
   return 0;
 }
 
-int lcn_win_spawn_ex(const char *exe, const char *cmdline, const char *const *env_entries,
+int lcn_win_spawn_ex(const char *exe, const char *cmdline, char *const *env_entries,
                      int nenv, const char *workdir, const uintptr_t *handles,
                      int nhandles, uintptr_t job, int use_std_handles, uintptr_t stdin_h,
                      uintptr_t stdout_h, uintptr_t stderr_h, uint32_t extra_flags,
@@ -2590,7 +2590,7 @@ int lcn_win_ac_revoke_path(const char *sid_str, const char *path) {
 }
 
 int lcn_win_spawn_sandbox(const char *exe, const char *cmdline,
-                          const char *const *env_entries, int nenv,
+                          char *const *env_entries, int nenv,
                           const char *workdir, const uintptr_t *handles,
                           int nhandles, uintptr_t job, int use_std_handles,
                           uintptr_t stdin_h, uintptr_t stdout_h, uintptr_t stderr_h,

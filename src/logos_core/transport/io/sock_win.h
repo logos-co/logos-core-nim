@@ -68,7 +68,7 @@ int lcn_win_create_job(uintptr_t *out_job);
 int lcn_win_assign_job(uintptr_t job, uintptr_t proc);
 int lcn_win_terminate_job(uintptr_t job, uint32_t exit_code);
 int lcn_win_job_active_count(uintptr_t job, uint32_t *out_count);
-int lcn_win_spawn_ex(const char *exe, const char *cmdline, const char *const *env_entries,
+int lcn_win_spawn_ex(const char *exe, const char *cmdline, char *const *env_entries,
                      int nenv, const char *workdir, const uintptr_t *handles,
                      int nhandles, uintptr_t job, int use_std_handles, uintptr_t stdin_h,
                      uintptr_t stdout_h, uintptr_t stderr_h, uint32_t extra_flags,
@@ -120,7 +120,7 @@ int lcn_win_ac_delete(const char *profile_name);
 int lcn_win_ac_grant_path(const char *sid_str, const char *path, int access_mode);
 int lcn_win_ac_revoke_path(const char *sid_str, const char *path);
 int lcn_win_spawn_sandbox(const char *exe, const char *cmdline,
-                          const char *const *env_entries, int nenv,
+                          char *const *env_entries, int nenv,
                           const char *workdir, const uintptr_t *handles,
                           int nhandles, uintptr_t job, int use_std_handles,
                           uintptr_t stdin_h, uintptr_t stdout_h, uintptr_t stderr_h,

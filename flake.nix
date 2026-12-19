@@ -137,8 +137,9 @@
     // {
       lib = {
         inherit (lgxLib) mkLgxStage mkMultiPlatformLgxStage;
-        # [DECISIONS G1124] `liblcn_member` from the caller's nixpkgs: `mkLcnMember { pkgs }`.
-        inherit (core.lib) mkLcnMember;
+        # [DECISIONS G1124, G1314] Host kit, Host Embedding runtime, and default Module Host
+        # built from the caller's nixpkgs (Linux, macOS, and Windows UCRT cross).
+        inherit (core.lib) mkLcnMember mkLiblogosRuntime mkLogosModuleHost;
       };
 
       bundlers = sdk.lib.forAllSystems (
