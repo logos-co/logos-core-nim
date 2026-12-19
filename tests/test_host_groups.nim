@@ -1460,6 +1460,7 @@ else:
       block:
         type HookLog = object
           lock: Lock
+          cond: Cond
           hostEndedCount: int
           lastUnexpected: bool
           lastGroup: array[64, char]
@@ -1468,7 +1469,9 @@ else:
 
         let hlog = createShared(HookLog)
         initLock(hlog.lock)
+        initCond(hlog.cond)
         defer:
+          deinitCond(hlog.cond)
           deinitLock(hlog.lock)
           freeShared(hlog)
 
@@ -1488,6 +1491,7 @@ else:
               l.lastGroupLen = min(groupName.len, l.lastGroup.len)
               for i in 0 ..< l.lastGroupLen:
                 l.lastGroup[i] = groupName[i]
+              broadcast(l.cond)
             of hgeMemberFailed:
               inc l.memberFailedCount
 
@@ -1619,18 +1623,35 @@ else:
         check ends1 == 1
         check not unexp1
 
-        # Start p_grp1 again and SIGKILL the GroupHost -> hgeHostEnded(unexpected = true)
-        # + hgeMemberFailed fire!
+        # Start BOTH p_grp1 and p_grp2 again and SIGKILL the GroupHost ->
+        # hgeHostEnded(unexpected = true) + hgeMemberFailed fire, AND
+        # hostGroupStatus("ui").hostAlive MUST ALREADY be false as soon as
+        # hgeHostEnded fires (strictly before confirmGroup finishes confirming
+        # every remaining member / setting g.confirmed).
         check startViaRc(rcGrp, "probe_module", "p_grp1").code == ecOk
         check waitUntil(
           proc(): bool =
             e.view("p_grp1").get.state == msReady
         )
-        let killPid = parseInt(e.groupPidForTests("p_grp1"))
-        check killProcess(killPid)
+        check startViaRc(rcGrp, "probe_module", "p_grp2").code == ecOk
         check waitUntil(
           proc(): bool =
-            e.view("p_grp1").get.state == msError
+            e.view("p_grp2").get.state == msReady
+        )
+        let killPid = parseInt(e.groupPidForTests("p_grp1"))
+        check killProcess(killPid)
+        withLock hlog.lock:
+          while hlog.hostEndedCount < 2:
+            wait(hlog.cond, hlog.lock)
+        # Immediately on hgeHostEnded (before waiting for every member or
+        # releaseRealization), hostAlive MUST already be false (regression guard
+        # for confirmGroup hostGone race).
+        let stOnHook = e.hostGroupStatus("ui").tryGet
+        check not stOnHook.hostAlive
+        check waitUntil(
+          proc(): bool =
+            e.view("p_grp1").get.state == msError and
+              e.view("p_grp2").get.state == msError
         )
         var ends2 = 0
         var unexp2 = false
@@ -1641,11 +1662,12 @@ else:
           failed2 = hlog.memberFailedCount
         check ends2 == 2
         check unexp2
-        check failed2 >= 1
-        # Even after crash in msError, managedInstances STILL contains p_grp1 (D2-C4)
+        check failed2 >= 2
+        # Even after crash in msError, managedInstances STILL contains p_grp1 & p_grp2 (D2-C4)
         let stAfterCrash = e.hostGroupStatus("ui").tryGet
         check not stAfterCrash.hostAlive
         check "p_grp1" in stAfterCrash.managedInstances
+        check "p_grp2" in stAfterCrash.managedInstances
         check "p_solo" notin stAfterCrash.managedInstances
         check e.stop("p_solo").isOk
 

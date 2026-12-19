@@ -330,8 +330,8 @@ proc releaseHosted*(
     dropGroup(g)
 
 proc groupEnded*(groupHost: pointer): bool {.nimcall.} =
-  ## [AMEND LOADER §9] Confirmed end of a host-group's Module Host.
-  isGroupConfirmed(cast[GroupHost](groupHost))
+  ## [AMEND LOADER §9] Confirmed OS end of a host-group's Module Host.
+  isGroupGone(cast[GroupHost](groupHost))
 
 proc terminateGroupForPending*(groupHost: pointer) =
   ## [AMEND LOADER §9] Terminates a group host whose remaining live members all

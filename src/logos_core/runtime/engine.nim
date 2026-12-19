@@ -393,7 +393,7 @@ type
       ## of this bystander solely to terminate its group host for another member
     formerGroupHosts: seq[GroupHost]
       ## [AMEND RUNTIME §9.3; C3-C7] retained GroupHost refs from this run;
-      ## pruned once `isGroupConfirmed(g)` is true
+      ## pruned once `isGroupGone(g)` is true
     groupLocks: seq[string]
       ## [AMEND RUNTIME §9.3; C3-C7] persisted `grp-<uuid>.lock` basenames;
       ## pruned only on confirmed end or `lockExistsAndFree` on recovery
@@ -3207,12 +3207,12 @@ proc resolveTargetGroup(st: State, x: Inst): Opt[HostGroupDef] =
   snap.findAdmittingGroup(x.record.module, packageBacked, signerKey, artifactHash)
 
 proc liveGroupFor(st: State, groupName: string): GroupHost =
-  ## Returns the live, unconfirmed GroupHost currently serving `groupName`, or nil.
+  ## Returns the live, non-gone GroupHost currently serving `groupName`, or nil.
   for y in st.instances.values:
     if y.realization != nil and y.realization.hostGroup.isSome and
         y.realization.hostGroup.get == groupName and y.realization.groupHost != nil:
       let g = cast[GroupHost](y.realization.groupHost)
-      if not isGroupConfirmed(g):
+      if not isGroupGone(g):
         return g
   nil
 
@@ -3240,7 +3240,7 @@ proc pruneGroupHosts(st: State, x: Inst): bool =
   var confirmedLocks: HashSet[string]
   var droppedKeys: seq[uint]
   for g in x.formerGroupHosts:
-    if isGroupConfirmed(g):
+    if isGroupGone(g):
       let ln = groupLockName(g)
       if ln.len > 0:
         confirmedLocks.incl(ln)
@@ -3276,10 +3276,10 @@ proc pruneGroupHosts(st: State, x: Inst): bool =
 
 func hasUnconfirmedGroupHost(x: Inst): bool =
   if x.realization != nil and x.realization.groupHost != nil and
-      not isGroupConfirmed(cast[GroupHost](x.realization.groupHost)):
+      not isGroupGone(cast[GroupHost](x.realization.groupHost)):
     return true
   for g in x.formerGroupHosts:
-    if not isGroupConfirmed(g):
+    if not isGroupGone(g):
       return true
   false
 

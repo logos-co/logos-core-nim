@@ -145,8 +145,9 @@ jobs:
             group: msan
             shard: 5
     runs-on: ${{ matrix.os }}
-    # 150 minutes for a sanitizer group, 90 for the others (the header).
-    timeout-minutes: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && 150 || 90 }}
+    # 150 minutes for sanitizer groups and orc-spec (which builds the Windows UCRT
+    # cross-toolchain when cold), 90 for the others.
+    timeout-minutes: ${{ contains(fromJSON('["asan", "tsan", "msan", "orc-spec"]'), matrix.group) && 150 || 90 }}
     # The owner's decision of 2026-11-21: between waves the sanitizer groups do not block. A failed
     # asan, tsan or msan job still shows as failed, but the run succeeds, and planning triages each
     # run. For the end-of-tier sanitizer pass, set the repository variable SANITIZERS_BLOCKING to

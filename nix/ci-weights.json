@@ -7,6 +7,7 @@
   "kit-toolchains-delivery": 16.0,
   "kit-toolchains-storage": 31.6,
   "lcn-member-link": 0.0,
+  "lcn-member-windows-ucrt": 45.0,
   "lint-callbacks": 0.0,
   "lint-cimports": 0.1,
   "lint-ctor-try": 0.0,

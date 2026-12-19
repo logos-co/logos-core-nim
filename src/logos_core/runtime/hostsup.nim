@@ -399,7 +399,7 @@ type
     daemonCtlFd, hostCtlFd: cint
     ctlWriter: CarrierWriter
     lockFd: HostLock ## fd 5 (or `--lock` on Windows) until spawn
-    spawned, reaped, groupKilled, confirmed, ending, detached, shut, ctlDown,
+    spawned, reaped, groupKilled, hostGone, confirmed, ending, detached, shut, ctlDown,
       operatorStopped: bool
     waitStatus: cint
     terminating: bool
@@ -1780,6 +1780,16 @@ when defined(posix) or defined(windows):
     withLock g.lock:
       result = g.confirmed
 
+  proc isGroupGone*(g: GroupHost): bool =
+    ## True once `reapGroupStep` has confirmed the OS process group is dead and
+    ## `confirmGroup` has latched `hostGone` (strictly BEFORE any member's
+    ## `onEnd` / `hgeHostEnded` is delivered to the Runtime), or once
+    ## `confirmed` is true (including spawn-failure paths).
+    if g == nil:
+      return true
+    withLock g.lock:
+      result = g.hostGone or g.confirmed
+
   proc awaitEndGroup*(g: GroupHost) =
     ## [AMEND LOADER §6.1, §9] Blocks until the group Module Host process group
     ## is reaped and `kill(-pgid, 0) == ESRCH`.
@@ -2046,6 +2056,7 @@ when defined(posix) or defined(windows):
             if s.closing.load:
               g.ending = true
               g.detached = true
+              g.hostGone = true
               g.confirmed = true
               broadcast(g.cond)
               dropGroup(g)
@@ -2074,6 +2085,7 @@ when defined(posix) or defined(windows):
                 discard unlinkMemberFromGroup(g, h)
                 g.ending = true
                 g.detached = true
+                g.hostGone = true
                 g.confirmed = true
                 broadcast(g.cond)
             dropHost(h) # g.members ref
@@ -4052,6 +4064,7 @@ when defined(posix) or defined(windows):
           g.ending = true
           g.detached = true
           g.ctlDown = true
+          g.hostGone = true
           gStatus = g.waitStatus
           when defined(windows):
             gWinCode = g.winExitCode
@@ -4990,6 +5003,9 @@ else:
     0
 
   proc isGroupConfirmed*(g: GroupHost): bool =
+    true
+
+  proc isGroupGone*(g: GroupHost): bool =
     true
 
   proc awaitEndGroup*(g: GroupHost) =
