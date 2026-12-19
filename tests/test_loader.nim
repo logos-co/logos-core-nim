@@ -293,7 +293,7 @@ suite "ldr.module: capabilities (LOADER §4)":
         check p.sandbox == Opt.some(true)
       check p.container.isNone
       check c.force_release == Opt.some(true)
-      when defined(posix):
+      when defined(posix) or defined(windows):
         check p.host_groups == Opt.some(true)
       else:
         check p.host_groups.isNone

@@ -18,6 +18,7 @@ else:
     import std/posix except Time
   elif defined(windows):
     import std/winlean
+    from ../src/logos_core/transport/io/sock import winProtectPath
 
     const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000'u32
 
@@ -87,6 +88,10 @@ else:
     result = work / (tag & "_" & $seqNum)
     removeDir(result)
     createDir(result)
+    when defined(windows):
+      var errBuf: array[256, char]
+      doAssert winProtectPath(cstring(result), 1'i32, addr errBuf[0], cint(errBuf.len)) ==
+        0, $cast[cstring](addr errBuf[0])
 
   when defined(posix):
     proc makeWrapper(dir, name: string, extraArgs: openArray[string]): string =

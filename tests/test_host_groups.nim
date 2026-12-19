@@ -124,6 +124,10 @@ else:
     result = work / (tag & "_" & $seqNum)
     removeDir(result)
     createDir(result)
+    when defined(windows):
+      var errBuf: array[256, char]
+      doAssert winProtectPath(cstring(result), 1'i32, addr errBuf[0], cint(errBuf.len)) ==
+        0, $cast[cstring](addr errBuf[0])
 
   proc noHostLeft(): bool =
     waitUntil(
@@ -209,6 +213,11 @@ else:
       result.storeDir = Opt.some(dir / "store")
       createDir(result.storeDir.get)
       setFilePermissions(result.storeDir.get, {fpUserRead, fpUserWrite, fpUserExec})
+      when defined(windows):
+        var errBuf: array[256, char]
+        doAssert winProtectPath(
+          cstring(result.storeDir.get), 1'i32, addr errBuf[0], cint(errBuf.len)
+        ) == 0, $cast[cstring](addr errBuf[0])
     result.endpointDir = shortBase / ("g" & $seqNum)
     result.moduleHost = Opt.some(hostProg)
     result.moduleHostEnv = @SanitizerEnv
@@ -1350,6 +1359,10 @@ else:
         let caDir = dir / "ca_old"
         createDir(caDir)
         setFilePermissions(caDir, {fpUserRead, fpUserWrite, fpUserExec})
+        when defined(windows):
+          var errBuf: array[256, char]
+          check winProtectPath(cstring(caDir), 1'i32, addr errBuf[0], cint(errBuf.len)) ==
+            0
         let rtId = "0b6f2d4e-8a1c-4f3b-9d2e-7c5a1b3e9f40"
         let pBytes = policyBytes(@[allowAllRcRule("ctl")])
         var bh: Blake3Hasher
@@ -1365,6 +1378,11 @@ else:
           policy_records: @[],
         )
         writeFile(caDir / "meta.cbor", caState.encode(meta).tryGet)
+        when defined(windows):
+          var fErrBuf: array[256, char]
+          check winProtectPath(
+            cstring(caDir / "meta.cbor"), 0'i32, addr fErrBuf[0], cint(fErrBuf.len)
+          ) == 0
         let opened = caCore.openAuthority(
           caCore.AuthorityConfig(stateDir: caDir, runtimeId: rtId, policy: pBytes)
         )
