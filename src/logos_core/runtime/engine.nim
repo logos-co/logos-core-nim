@@ -14309,9 +14309,9 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     # a host-group definition, invalidates cached execution decisions for the
     # group, and triggers an enforcement stop (`authority-revoked`, intent kept)
     # on any live/starting member no longer admitted by the updated definition.
-    when not defined(posix):
+    when not (defined(posix) or defined(windows)):
       q.reply.answerError(
-        ecInvalidParams, "host_groups is only supported on POSIX hosts"
+        ecInvalidParams, "host_groups is only supported on POSIX and Windows hosts"
       )
     else:
       if st.shuttingDown:
@@ -17517,9 +17517,11 @@ proc openEngine*(cfg: EngineConfig): Result[Engine, EngineError] =
     return err(engineError(ecInvalidParams, "routing: " & error))
   var cfgNorm = cfg
   if cfgNorm.hostGroups.len > 0:
-    when not defined(posix):
+    when not (defined(posix) or defined(windows)):
       return err(
-        engineError(ecInvalidParams, "host_groups is only supported on POSIX hosts")
+        engineError(
+          ecInvalidParams, "host_groups is only supported on POSIX and Windows hosts"
+        )
       )
     else:
       if cfgNorm.moduleHost.isNone:

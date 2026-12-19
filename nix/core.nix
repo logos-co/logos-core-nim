@@ -21,63 +21,180 @@ let
 
   coreVersion = versionOf (tree.root + "/${tree.nimble}");
 
-  # [DECISIONS G1124] `liblcn_member`, the host kit's C library (docs/HOST-PROGRAM.md §8), built
-  # from core's source with the nixpkgs the caller gives (C1 plan §2.2, Q1's request): common's
-  # Nim overlay applied to it, core's locked dependencies, as `liblogos_runtime` is built. Linux
-  # and macOS. Whether Nim and the dependencies build on another nixpkgs is the caller's check.
+  # [DECISIONS G1124, G1314] `liblcn_member`, the host kit's C library (docs/HOST-PROGRAM.md §8),
+  # built from core's source with the nixpkgs the caller gives (C1 plan §2.2, Q1's request):
+  # common's Nim overlay applied to the build platform (`buildPackages.lcn-nim`), core's locked
+  # dependencies, as `liblogos_runtime` is built. Supports Linux, macOS, and Windows (UCRT cross).
   mkLcnMember =
     { pkgs }:
     let
       p = pkgs.extend common.overlays.default;
+      buildP = p.buildPackages.extend common.overlays.default;
       requirement = common.lib.nimRequirementOf (tree.root + "/${tree.nimble}");
-      # Tied to the overlay's names: it pins 2.2.14 by overriding nixpkgs' own `nim-2_2`, which
-      # nixpkgs 26.11 removed. To follow when common's overlay exports a name of its own.
       nim =
-        assert lib.assertMsg (common.lib.meets requirement p.nim-2_2.version)
-          "${tree.nimble} requires Nim ${requirement}, but this nixpkgs with common's overlay gives ${p.nim-2_2.version}";
-        p.nim-2_2;
+        assert lib.assertMsg (common.lib.meets requirement buildP.lcn-nim.version)
+          "${tree.nimble} requires Nim ${requirement}, but this nixpkgs with common's overlay gives ${buildP.lcn-nim.version}";
+        buildP.lcn-nim;
       deps = sdk.lib.mkDeps {
-        pkgs = p;
+        pkgs = buildP;
         inherit overrides;
         lockFile = tree.root + "/nimble.lock";
         hashesFile = tree.root + "/nix/nimble-deps.json";
       };
       nimDerivation = p.callPackage "${common}/nix/nim-derivation.nix" { inherit nim deps; };
+      isWindows = p.stdenv.hostPlatform.isWindows;
       libExt = p.stdenv.hostPlatform.extensions.sharedLibrary;
-      libName = "liblcn_member${libExt}";
+      libName = if isWindows then "lcn_member.dll" else "liblcn_member${libExt}";
       installName = lib.optionalString p.stdenv.hostPlatform.isDarwin " --passL:-Wl,-install_name,@rpath/${libName}";
+      winDef = ''
+        LIBRARY lcn_member.dll
+        EXPORTS
+          lcn_current_member_host_data
+          lcn_group_run
+          lcn_host_start
+          lcn_member_free
+          lcn_member_new
+          lcn_member_protocol
+          lcn_member_run
+          lcn_member_sandbox
+      '';
     in
     assert lib.assertMsg (
-      p.stdenv.hostPlatform.isLinux || p.stdenv.hostPlatform.isDarwin
-    ) "liblcn_member is built for Linux and macOS (docs/HOST-PROGRAM.md §8)";
+      p.stdenv.hostPlatform.isLinux || p.stdenv.hostPlatform.isDarwin || isWindows
+    ) "liblcn_member is built for Linux, macOS, and Windows (docs/HOST-PROGRAM.md §8)";
     nimDerivation {
       pname = "lcn-member";
       version = coreVersion;
       src = tree.nimSources;
-      buildPhase = ''
-        runHook preBuild
-        mkdir -p build/lib
-        nim c --mm:orc --app:lib --nimMainPrefix:liblcn_member -d:noSignalHandler -d:release${installName} -o:build/lib/${libName} ${tree.src}/liblcn_member.nim
-        runHook postBuild
-      '';
-      installPhase = ''
-        runHook preInstall
-        install -Dm755 build/lib/${libName} $out/lib/${libName}
-        install -Dm644 ${tree.src}/lcn/member.h $out/include/lcn/member.h
-        mkdir -p $out/lib/pkgconfig
-        cat > $out/lib/pkgconfig/lcn-member.pc <<EOF
-      prefix=$out
-      libdir=\''${prefix}/lib
-      includedir=\''${prefix}/include
+      nativeBuildInputs = lib.optional isWindows buildP.python3;
+      buildPhase =
+        if isWindows then
+          ''
+            runHook preBuild
+            mkdir -p build/bin build/lib build/nimcache
+            cat > build/lcn_member.def <<'EOF'
+            ${winDef}
+            EOF
+            cc="${p.stdenv.cc.targetPrefix}gcc"
+            nim c --compileOnly --nimcache:build/nimcache \
+              --mm:orc --app:lib --nimMainPrefix:liblcn_member -d:noSignalHandler -d:release \
+              --os:windows --cpu:amd64 --cc:gcc --gcc.exe:"$cc" --gcc.linkerexe:"$cc" \
+              --passL:-Wl,--out-implib,build/lib/liblcn_member.dll.a \
+              --passL:build/lcn_member.def \
+              --passL:-lws2_32 --passL:-ladvapi32 --passL:-luserenv --passL:-lbcrypt --passL:-lversion \
+              -o:build/bin/${libName} ${tree.src}/liblcn_member.nim
+            python3 - <<'PY'
+            import concurrent.futures, glob, json, os, re, shlex, subprocess, sys
 
-      Name: lcn-member
-      Description: Logos Core host kit: run module instances in a host program
-      Version: ${coreVersion}
-      Libs: -L\''${libdir} -llcn_member
-      Cflags: -I\''${includedir}
-      EOF
-        runHook postInstall
-      '';
+            # Nim with --os:windows on a Linux build host emits Windows backslashes
+            # in compile-time currentSourcePath()-derived #include and -I paths.
+            inc_re = re.compile(r'^(\s*#\s*include\s*")(\\.+?)(".*)$')
+            for cpath in glob.glob("build/nimcache/*.c"):
+                with open(cpath, "r", encoding="utf-8", errors="surrogateescape") as f:
+                    lines = f.readlines()
+                changed = False
+                for i, line in enumerate(lines):
+                    m = inc_re.match(line)
+                    if m:
+                        lines[i] = m.group(1) + m.group(2).replace("\\", "/") + m.group(3) + "\n"
+                        changed = True
+                if changed:
+                    with open(cpath, "w", encoding="utf-8", errors="surrogateescape") as f:
+                        f.writelines(lines)
+
+            json_files = glob.glob("build/nimcache/*.json")
+            assert len(json_files) == 1, f"expected 1 nim json, got {json_files}"
+            with open(json_files[0], "r", encoding="utf-8") as f:
+                spec = json.load(f)
+
+            def fix_cmd(cmd):
+                parts = shlex.split(cmd)
+                fixed = []
+                for tok in parts:
+                    if tok.startswith("-I\\"):
+                        tok = "-I/" + tok[3:].replace("\\", "/")
+                    elif tok.startswith("\\"):
+                        tok = "/" + tok[1:].replace("\\", "/")
+                    fixed.append(tok)
+                return fixed
+
+            def run_one(entry):
+                cmd = fix_cmd(entry[1])
+                r = subprocess.run(cmd)
+                if r.returncode != 0:
+                    raise SystemExit(f"compile failed ({r.returncode}): {cmd}")
+
+            jobs = int(os.environ.get("NIX_BUILD_CORES", "4")) or 4
+            with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+                list(ex.map(run_one, spec["compile"]))
+
+            link_cmd = fix_cmd(spec["linkcmd"])
+            # Nim's default Windows config appends `-Wl,-Bstatic -lpthread`, but Nim
+            # uses native Win32 threads and UCRT toolchains use mcfgthread (no libpthread.a).
+            cleaned_link = []
+            i = 0
+            while i < len(link_cmd):
+                if link_cmd[i] == "-Wl,-Bstatic" and i + 1 < len(link_cmd) and link_cmd[i + 1] == "-lpthread":
+                    i += 2
+                elif link_cmd[i] == "-lpthread":
+                    i += 1
+                else:
+                    cleaned_link.append(link_cmd[i])
+                    i += 1
+            r = subprocess.run(cleaned_link)
+            if r.returncode != 0:
+                raise SystemExit(f"link failed ({r.returncode}): {cleaned_link}")
+            PY
+            runHook postBuild
+          ''
+        else
+          ''
+            runHook preBuild
+            mkdir -p build/lib
+            nim c --mm:orc --app:lib --nimMainPrefix:liblcn_member -d:noSignalHandler -d:release${installName} -o:build/lib/${libName} ${tree.src}/liblcn_member.nim
+            runHook postBuild
+          '';
+      installPhase =
+        if isWindows then
+          ''
+            runHook preInstall
+            install -Dm755 build/bin/${libName} $out/bin/${libName}
+            install -Dm644 build/lib/liblcn_member.dll.a $out/lib/liblcn_member.dll.a
+            install -Dm644 ${tree.src}/lcn/member.h $out/include/lcn/member.h
+            mkdir -p $out/lib/pkgconfig
+            cat > $out/lib/pkgconfig/lcn-member.pc <<EOF
+            prefix=$out
+            libdir=\''${prefix}/lib
+            includedir=\''${prefix}/include
+
+            Name: lcn-member
+            Description: Logos Core host kit: run module instances in a host program
+            Version: ${coreVersion}
+            Libs: -L\''${libdir} -llcn_member
+            Cflags: -I\''${includedir}
+            EOF
+            sed -i 's/^ *//' $out/lib/pkgconfig/lcn-member.pc
+            runHook postInstall
+          ''
+        else
+          ''
+            runHook preInstall
+            install -Dm755 build/lib/${libName} $out/lib/${libName}
+            install -Dm644 ${tree.src}/lcn/member.h $out/include/lcn/member.h
+            mkdir -p $out/lib/pkgconfig
+            cat > $out/lib/pkgconfig/lcn-member.pc <<EOF
+          prefix=$out
+          libdir=\''${prefix}/lib
+          includedir=\''${prefix}/include
+
+          Name: lcn-member
+          Description: Logos Core host kit: run module instances in a host program
+          Version: ${coreVersion}
+          Libs: -L\''${libdir} -llcn_member
+          Cflags: -I\''${includedir}
+          EOF
+            runHook postInstall
+          '';
     };
   testFiles = sdk.lib.testFilesIn tree.root tree.tests;
   # [DECISIONS G670] What spectrace reads of core (nix/sdk.nix's `specTreeOf`): its conformance tree
@@ -310,83 +427,125 @@ let
             touch $out
           '';
 
-      # [DECISIONS G1060, G1064] Core's view-host confinement entry for Basecamp's QML view host
-      # (src/logos_core/host/view_host_sandbox.{c,h}): a static C archive with the backends'
-      # sandbox_linux.c, the one public header, and a pkg-config file. No Nim and no OpenSSL. Linux
-      # only. It is a deployed output, so `no-test-hooks` scans it: the probe's test-only entry
-      # (`LCN_VIEW_HOST_TESTING`) carries that check's marker.
-      viewHostSandbox =
+      # [DECISIONS G1314; NC-P6-1] Cross-build `lcn_member.dll` + `liblcn_member.dll.a` on
+      # `pkgsCross.ucrt64` (x86_64-linux build host) and assert:
+      # - UCRT imports (`api-ms-win-crt-*.dll`) and ZERO `msvcrt.dll`,
+      # - exact 8 exported `lcn_*` C API symbols and zero internal Nim symbols,
+      # - zero test-hooks markers (`D27`),
+      # - C11 and C++17 consumers compile & link cleanly via `pkg-config`.
+      lcnMemberWindowsUcrt =
         let
-          hostDir = tree.root + "/${tree.src}/logos_core/host";
+          winPkgs = pkgs.pkgsCross.ucrt64;
+          lcnMemberWin = mkLcnMember { pkgs = winPkgs; };
+          objdump = "${winPkgs.stdenv.cc.bintools.targetPrefix}objdump";
+          winCc = "${winPkgs.stdenv.cc.targetPrefix}gcc";
+          winCxx = "${winPkgs.stdenv.cc.targetPrefix}g++";
         in
-        pkgs.stdenv.mkDerivation {
-          pname = "lcn-view-host-sandbox";
-          version = coreVersion;
-          src = lib.fileset.toSource {
-            root = hostDir;
-            fileset = lib.fileset.unions [
-              (hostDir + "/view_host_sandbox.c")
-              (hostDir + "/view_host_sandbox.h")
-              (hostDir + "/sandbox_linux.c")
-              (hostDir + "/sandbox_linux.h")
-            ];
-          };
-          buildPhase = ''
-            runHook preBuild
-            $CC -O2 -fPIC -Wall -c view_host_sandbox.c -o view_host_sandbox.o
-            $CC -O2 -fPIC -Wall -c sandbox_linux.c -o sandbox_linux.o
-            $AR rcs liblcn_view_host_sandbox.a view_host_sandbox.o sandbox_linux.o
-            runHook postBuild
-          '';
-          installPhase = ''
-            runHook preInstall
-            install -Dm644 liblcn_view_host_sandbox.a $out/lib/liblcn_view_host_sandbox.a
-            install -Dm644 view_host_sandbox.h $out/include/lcn/view_host_sandbox.h
-            mkdir -p $out/lib/pkgconfig
-            cat > $out/lib/pkgconfig/lcn-view-host-sandbox.pc <<EOF
-          prefix=$out
-          libdir=\''${prefix}/lib
-          includedir=\''${prefix}/include
-
-          Name: lcn-view-host-sandbox
-          Description: Logos Core's view-host confinement entry (DECISIONS G1060-G1069)
-          Version: ${coreVersion}
-          Libs: -L\''${libdir} -llcn_view_host_sandbox
-          Cflags: -I\''${includedir}
-          EOF
-            sed -i 's/^ *//' $out/lib/pkgconfig/lcn-view-host-sandbox.pc
-            runHook postInstall
-          '';
-          meta.platforms = lib.platforms.linux;
-        };
-
-      # [DECISIONS G1060] The output as Basecamp uses it: a C++ program found through pkg-config,
-      # linked against the archive, that calls the probe and is refused without an app root. It
-      # confines nothing; the live rows are `test_view_host_sandbox`'s.
-      viewHostSandboxLink =
-        pkgs.runCommandCC "view-host-sandbox-link"
+        pkgs.runCommand "lcn-member-windows-ucrt"
           {
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [ viewHostSandbox ];
+            nativeBuildInputs = [
+              pkgs.pkg-config
+              winPkgs.stdenv.cc
+              winPkgs.stdenv.cc.bintools
+            ];
           }
           ''
+            set -euo pipefail
+            dll="${lcnMemberWin}/bin/lcn_member.dll"
+            implib="${lcnMemberWin}/lib/liblcn_member.dll.a"
+            test -f "$dll"
+            test -f "$implib"
+
+            # 1. Single-CRT UCRT gate (zero msvcrt.dll, must import api-ms-win-crt-*)
+            ${objdump} -p "$dll" > pe.txt
+            imports=$(awk '/DLL Name:/ {print $3}' pe.txt | tr '[:upper:]' '[:lower:]' | sort -u)
+            echo "lcn_member.dll imports:"
+            echo "$imports"
+            if echo "$imports" | grep -qx 'msvcrt\.dll'; then
+              echo "FAIL: lcn_member.dll imports msvcrt.dll (must be UCRT-only)" >&2
+              exit 1
+            fi
+            if ! echo "$imports" | grep -q '^api-ms-win-crt-'; then
+              echo "FAIL: lcn_member.dll does not import UCRT (api-ms-win-crt-*.dll)" >&2
+              exit 1
+            fi
+
+            # 2. Exact 8 exported lcn_* symbols + Nim library entrypoints (matching Linux/macOS lcn-member-link)
+            exports=$(awk '
+              /^\[Ordinal\/Name Pointer\] Table/ { in_exp = 1; next }
+              in_exp && /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ { print $NF; next }
+              in_exp && /^$/ { in_exp = 0 }
+            ' pe.txt | sort)
+            echo "lcn_member.dll exports:"
+            echo "$exports"
+            cat > expected-exports.txt <<'EOF'
+            lcn_current_member_host_data
+            lcn_group_run
+            lcn_host_start
+            lcn_member_free
+            lcn_member_new
+            lcn_member_protocol
+            lcn_member_run
+            lcn_member_sandbox
+            liblcn_memberNimDestroyGlobals
+            liblcn_memberNimMain
+            EOF
+            sed -i 's/^ *//' expected-exports.txt
+            if ! diff -u expected-exports.txt <(printf '%s\n' "$exports"); then
+              echo "FAIL: lcn_member.dll export list does not match expected lcn_* + liblcn_memberNim* symbols" >&2
+              exit 1
+            fi
+
+            # 3. Zero test-hooks markers (D27)
+            for marker in LCN_TEST_HOOKS_BUILD LCN_KIT_STRICT_DESTROY_BUILD; do
+              if grep -rlaF "$marker" "${lcnMemberWin}"; then
+                echo "FAIL: lcn_member.dll output carries $marker" >&2
+                exit 1
+              fi
+            done
+
+            # 4. Cross-compile & link C11 and C++17 consumers via pkg-config
+            export PKG_CONFIG_PATH="${lcnMemberWin}/lib/pkgconfig"
+            cat > link.c <<'EOF'
+            #include <lcn/member.h>
+            #include <string.h>
+            int main(void) {
+              _Static_assert(LCN_MEMBER_API_VERSION == 3, "version");
+              const char *p = lcn_member_protocol();
+              lcn_member_fds_t fds;
+              memset(&fds, 0, sizeof fds);
+              fds.size = sizeof fds;
+              char err[128] = "";
+              (void)lcn_member_new(&fds, NULL, err, sizeof err);
+              (void)lcn_group_run(&fds, NULL, NULL, err, sizeof err);
+              (void)lcn_current_member_host_data();
+              return p != NULL ? 0 : 1;
+            }
+            EOF
             cat > link.cpp <<'EOF'
-            #include <lcn/view_host_sandbox.h>
-            #include <cstdio>
+            #include <lcn/member.h>
             #include <cstring>
             int main() {
-              static_assert(LCN_VIEW_HOST_SANDBOX_VERSION == 1, "the header's version");
-              lcn_view_host_cfg_t cfg;
-              std::memset(&cfg, 0, sizeof cfg);
-              char err[256];
-              int p = lcn_view_host_probe();
-              int r = lcn_view_host_confine(&cfg, err, sizeof err);
-              std::printf("probe=%d confine=%d err=%s\n", p, r, err);
-              return (p >= 0 && r == -1 && std::strstr(err, "no app root")) ? 0 : 1;
+              static_assert(LCN_MEMBER_RETURN == 1u, "return");
+              static_assert(LCN_MEMBER_SHARED == 2u, "shared");
+              lcn_member_hooks_t h;
+              std::memset(&h, 0, sizeof h);
+              h.size = sizeof h;
+              h.flags = LCN_MEMBER_RETURN | LCN_MEMBER_SHARED;
+              char err[128];
+              return lcn_member_new(nullptr, &h, err, sizeof err) == nullptr ? 0 : 1;
             }
-          EOF
-            $CXX -Wall -o link link.cpp $(pkg-config --cflags --libs lcn-view-host-sandbox)
-            ./link
+            EOF
+            ${winCc} -std=c11 -Wall -Wextra -Werror -o link-c.exe link.c $(pkg-config --cflags --libs lcn-member)
+            ${winCxx} -std=c++17 -Wall -Wextra -Werror -o link-cpp.exe link.cpp $(pkg-config --cflags --libs lcn-member)
+            for exe in link-c.exe link-cpp.exe; do
+              exe_imports=$(${objdump} -p "$exe" | awk '/DLL Name:/ {print $3}' | tr '[:upper:]' '[:lower:]' | sort -u)
+              echo "$exe_imports" | grep -qx 'lcn_member\.dll' || { echo "FAIL: $exe does not import lcn_member.dll" >&2; exit 1; }
+              if echo "$exe_imports" | grep -qx 'msvcrt\.dll'; then
+                echo "FAIL: $exe imports msvcrt.dll" >&2
+                exit 1
+              fi
+            done
             touch $out
           '';
 
@@ -399,9 +558,6 @@ let
         logos-module-host = logosModuleHost;
         logos-remote = logosRemote;
         inherit (sdk.packages.${system}) lcn-common lcn-gen;
-      }
-      // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-        view-host-sandbox = viewHostSandbox;
       };
       apps = {
         lcn-pkg = {
@@ -536,14 +692,7 @@ let
             lib.optionalAttrs (baseNameOf file == "test_remote_tls.nim") {
               # The independent TLS peer (DECISIONS G128): test only.
               LCN_TLS_PEER_PYTHON = "${tlsPeerPython}/bin/python3";
-            }
-            //
-              lib.optionalAttrs
-                (pkgs.stdenv.hostPlatform.isLinux && baseNameOf file == "test_view_host_sandbox.nim")
-                {
-                  # [DECISIONS G1065; G999's rule] The view-host rows are live: a skip is a failure.
-                  LCN_SANDBOX_LIVE_REQUIRED = "1";
-                };
+            };
         }
         // t.lintChecks {
           src = tree.nimSources;
@@ -582,12 +731,10 @@ let
         // {
           lcn-member-link = lcnMemberLink;
         }
-        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
-          kitChecks t nimDerivation
-          // {
-            view-host-sandbox-link = viewHostSandboxLink;
-          }
-        );
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (kitChecks t nimDerivation)
+        // lib.optionalAttrs (system == "x86_64-linux") {
+          lcn-member-windows-ucrt = lcnMemberWindowsUcrt;
+        };
     in
     {
       inherit packages apps checks;

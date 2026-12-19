@@ -8,15 +8,17 @@
 ##
 ## Built as `liblogos_runtime` is (`nix/core.nix`, `lcnMember`): `--app:lib`,
 ## `--nimMainPrefix:liblcn_member`, `-d:noSignalHandler` (G340), only what
-## `libvisibility` lets through exported. Linux and macOS.
+## `libvisibility` lets through exported. Linux, macOS, and Windows (G1313).
 
 when not defined(noSignalHandler):
   {.
     error:
       "liblcn_member is built with -d:noSignalHandler (DECISIONS G340): otherwise loading it replaces the host program's signal handlers"
   .}
-when not defined(posix):
-  {.error: "liblcn_member is for Linux and macOS (docs/HOST-PROGRAM.md §8)".}
+when not (defined(posix) or defined(windows)):
+  {.
+    error: "liblcn_member is for Linux, macOS, and Windows (docs/HOST-PROGRAM.md §8)"
+  .}
 
 {.push raises: [].}
 
@@ -28,6 +30,21 @@ from std/os import parentDir
 import results
 import ./logos_core/host/[entrysandbox, main, state]
 import ./logos_core/runtime/carrierid
+when defined(windows):
+  import std/atomics
+  import ./logos_core/transport/io/sock
+
+  # [G1313] Hold Windows process-wide handles populated once by `lcn_host_start`
+  # so `LCN_MEMBER_API_VERSION 3` stays ABI-identical across Linux, macOS, and Windows.
+  var gWinParentHandle: Atomic[uint64]
+  var gWinLockHandle: Atomic[uint64]
+
+  proc winSelfSidStr(): string =
+    var sidBuf: array[256, char]
+    let sidLen = winSelfSidRaw(addr sidBuf[0], cint(sidBuf.len))
+    if sidLen > 0:
+      return $cast[cstring](addr sidBuf[0])
+    ""
 
 {.passc: "-I" & currentSourcePath().parentDir.} # `lcn/member.h`, beside it
 
@@ -114,6 +131,9 @@ proc lcnHostStart(
     for i in 1 ..< int(argc):
       args.add($argv[i])
   let f = hostStart(args)
+  when defined(windows):
+    gWinParentHandle.store(f.parentHandle)
+    gWinLockHandle.store(f.lockHandle)
   outFds.carrier = f.carrier
   outFds.listener = f.listener
   outFds.lock = f.lock
@@ -178,62 +198,70 @@ proc lcnMemberNew(
       runOnMain: cast[RunOnMainFn](h.run_on_main),
       onChannel: cast[ChannelFn](h.on_channel),
     )
-  let m = memberNew(
-    MemberFds(
-      carrier: fds.carrier,
-      listener: fds.listener,
-      lock: fds.lock,
-      system: fds.system,
-      sandbox: fds.sandbox != 0,
-    ),
-    hooks,
+  var mFds = MemberFds(
+    carrier: fds.carrier,
+    listener: fds.listener,
+    lock: fds.lock,
+    system: fds.system,
+    sandbox: fds.sandbox != 0,
   )
+  when defined(windows):
+    mFds.parentHandle = gWinParentHandle.load
+    mFds.lockHandle = gWinLockHandle.load
+    mFds.selfSid = winSelfSidStr()
+  let m = memberNew(mFds, hooks)
   cast[ptr CMember](m)
 
 proc lcnMemberSandbox(
     m: ptr CMember, extraIn: ptr ConstExtra, err: cstring, errCap: csize_t
 ): cint {.exportc: "lcn_member_sandbox", dynlib, cdecl.} =
   bindingEnter()
-  if m.isNil:
-    putErr(err, errCap, "no member")
+  when defined(windows):
+    discard m
+    discard extraIn
+    putErr(err, errCap, "sandbox placement is not supported on Windows (G998)")
     return -1
-  let extra = cast[ptr CExtra](extraIn)
-  var sx: SandboxExtra
-  if not extra.isNil:
-    if extra.size < uint32(sizeof(CExtra)):
-      putErr(err, errCap, "lcn_sandbox_extra_t is smaller than version 1's")
+  else:
+    if m.isNil:
+      putErr(err, errCap, "no member")
       return -1
-    if extra.size > uint32(sizeof(CExtra)):
-      putErr(err, errCap, newerHeader("lcn_sandbox_extra_t"))
-      return -1
-    if extra.read_only_len > MaxExtra.csize_t or extra.keep_fds_len > MaxExtra.csize_t:
-      putErr(
-        err,
-        errCap,
-        "lcn_sandbox_extra_t names more than " & $MaxExtra &
-          " read-only paths or kept descriptors",
-      )
-      return -1
-    if (extra.read_only_len > 0 and extra.read_only.isNil) or
-        (extra.keep_fds_len > 0 and extra.keep_fds.isNil):
-      putErr(err, errCap, "lcn_sandbox_extra_t has a length without its array")
-      return -1
-    # [G1117] Copied before anything is read from the carrier: the checks and
-    # the refusal are the entry's (`main.entryApply`).
-    let paths = cast[ptr UncheckedArray[cstring]](extra.read_only)
-    for i in 0 ..< int(extra.read_only_len):
-      if paths[i].isNil:
-        putErr(err, errCap, "lcn_sandbox_extra_t names a read-only path that is NULL")
+    let extra = cast[ptr CExtra](extraIn)
+    var sx: SandboxExtra
+    if not extra.isNil:
+      if extra.size < uint32(sizeof(CExtra)):
+        putErr(err, errCap, "lcn_sandbox_extra_t is smaller than version 1's")
         return -1
-      sx.readOnly.add($paths[i])
-    let kept = cast[ptr UncheckedArray[cint]](extra.keep_fds)
-    for i in 0 ..< int(extra.keep_fds_len):
-      sx.keepFds.add(kept[i])
-  let r = memberSandbox(cast[Member](m), sx)
-  if r.isErr:
-    putErr(err, errCap, r.error)
-    return -1
-  0
+      if extra.size > uint32(sizeof(CExtra)):
+        putErr(err, errCap, newerHeader("lcn_sandbox_extra_t"))
+        return -1
+      if extra.read_only_len > MaxExtra.csize_t or extra.keep_fds_len > MaxExtra.csize_t:
+        putErr(
+          err,
+          errCap,
+          "lcn_sandbox_extra_t names more than " & $MaxExtra &
+            " read-only paths or kept descriptors",
+        )
+        return -1
+      if (extra.read_only_len > 0 and extra.read_only.isNil) or
+          (extra.keep_fds_len > 0 and extra.keep_fds.isNil):
+        putErr(err, errCap, "lcn_sandbox_extra_t has a length without its array")
+        return -1
+      # [G1117] Copied before anything is read from the carrier: the checks and
+      # the refusal are the entry's (`main.entryApply`).
+      let paths = cast[ptr UncheckedArray[cstring]](extra.read_only)
+      for i in 0 ..< int(extra.read_only_len):
+        if paths[i].isNil:
+          putErr(err, errCap, "lcn_sandbox_extra_t names a read-only path that is NULL")
+          return -1
+        sx.readOnly.add($paths[i])
+      let kept = cast[ptr UncheckedArray[cint]](extra.keep_fds)
+      for i in 0 ..< int(extra.keep_fds_len):
+        sx.keepFds.add(kept[i])
+    let r = memberSandbox(cast[Member](m), sx)
+    if r.isErr:
+      putErr(err, errCap, r.error)
+      return -1
+    0
 
 proc lcnMemberRun(m: ptr CMember): cint {.exportc: "lcn_member_run", dynlib, cdecl.} =
   bindingEnter()
@@ -357,18 +385,19 @@ proc lcnGroupRun(
       onMemberAdd: (if not bridge.onAdd.isNil: cGroupAddTrampoline else: nil),
       onMemberRemove: (if not bridge.onRemove.isNil: cGroupRemoveTrampoline else: nil),
     )
-  let r = groupRun(
-    MemberFds(
-      carrier: fds.carrier,
-      listener: fds.listener,
-      lock: fds.lock,
-      system: fds.system,
-      sandbox: false,
-      group: true,
-    ),
-    hooks,
-    gHooks,
+  var gFds = MemberFds(
+    carrier: fds.carrier,
+    listener: fds.listener,
+    lock: fds.lock,
+    system: fds.system,
+    sandbox: false,
+    group: true,
   )
+  when defined(windows):
+    gFds.parentHandle = gWinParentHandle.load
+    gFds.lockHandle = gWinLockHandle.load
+    gFds.selfSid = winSelfSidStr()
+  let r = groupRun(gFds, hooks, gHooks)
   if r.isErr:
     putErr(err, errCap, r.error)
     return -1

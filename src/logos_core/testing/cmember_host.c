@@ -1,6 +1,6 @@
-/* The C test host (C1 plan §2.8; DECISIONS G1110-G1113, G1116, G1125): a
+/* The C test host (C1 plan §2.8; DECISIONS G1110-G1113, G1116, G1125, G1313): a
  * Module Host program written against lcn/member.h only, as a
- * Basecamp-style host program is. `cmember_host.nim` links it to the kit from
+ * custom host program is. `cmember_host.nim` links it to the kit from
  * the tree under test, with the suite's memory manager and sanitizer.
  * `testing/modulehostbuild` returns it for LCN_TEST_HOST_FORM=c.
  *
@@ -48,6 +48,303 @@
  *
  * It ends with _exit(status): as the plain host, no exit handlers run (and a
  * sanitizer's leak check stays as the plain host's). */
+#ifdef _WIN32
+
+#include <windows.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "lcn/member.h"
+
+#ifdef LCN_TEST_STATIC_KIT
+extern void NimMain(void);
+#endif
+
+static const char *record_path;
+static const char *refuse_reason;
+static const char *refuse_member_inst;
+static const char *refuse_load_inst;
+static int group_mode = 0;
+static CRITICAL_SECTION record_lock;
+static CRITICAL_SECTION loop_lock;
+static CONDITION_VARIABLE loop_cond;
+static DWORD main_thread_id;
+
+typedef struct {
+  uint64_t seq;
+  char module[65];
+  char instance[129];
+} group_member_ctx_t;
+
+static void record(const char *fmt, ...) {
+  if (!record_path) return;
+  EnterCriticalSection(&record_lock);
+  FILE *f = fopen(record_path, "a");
+  if (f) {
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+  }
+  LeaveCriticalSection(&record_lock);
+}
+
+static int before_load(void *host_data, const char *module, const char *suite,
+                       const uint8_t *digest, size_t digest_len, const char *path,
+                       char *reason, size_t reason_cap) {
+  char hex[2 * 64 + 1] = "";
+  for (size_t i = 0; i < digest_len && i < 64; i++)
+    snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+  record("before_load %s %s %s %s", module, suite, digest_len ? hex : "-", path);
+  if (group_mode && host_data != NULL) {
+    group_member_ctx_t *ctx = (group_member_ctx_t *)host_data;
+    void *cur = lcn_current_member_host_data();
+    record("group_before_load %s %s match=%d on_main=%d",
+           ctx->module, ctx->instance, cur == host_data ? 1 : 0,
+           GetCurrentThreadId() == main_thread_id ? 1 : 0);
+    if (refuse_load_inst && strcmp(refuse_load_inst, ctx->instance) == 0) {
+      snprintf(reason, reason_cap, "refused instance %s in before_load", ctx->instance);
+      return 1;
+    }
+  }
+  if (!refuse_reason) return 0;
+  snprintf(reason, reason_cap, "%s", refuse_reason);
+  return 1;
+}
+
+typedef struct {
+  void (*fn)(void *);
+  void *arg;
+  int done;
+} main_call_t;
+
+static main_call_t *pending;
+static int members_left;
+
+static void run_on_main(void *host_data, void (*fn)(void *), void *arg) {
+  if (group_mode && host_data != NULL) {
+    group_member_ctx_t *ctx = (group_member_ctx_t *)host_data;
+    void *cur = lcn_current_member_host_data();
+    record("group_run_on_main %s %s caller_match=%d",
+           ctx->module, ctx->instance, cur == host_data ? 1 : 0);
+  }
+  main_call_t c = {fn, arg, 0};
+  EnterCriticalSection(&loop_lock);
+  while (pending) SleepConditionVariableCS(&loop_cond, &loop_lock, INFINITE);
+  pending = &c;
+  WakeAllConditionVariable(&loop_cond);
+  while (!c.done) SleepConditionVariableCS(&loop_cond, &loop_lock, INFINITE);
+  LeaveCriticalSection(&loop_lock);
+}
+
+static int group_on_member_add(void *group_data, uint64_t member_seq,
+                               const char *module, const char *instance,
+                               lcn_member_hooks_t *out_hooks,
+                               char *reason, size_t reason_cap) {
+  (void)group_data;
+  if (refuse_member_inst && instance && strcmp(refuse_member_inst, instance) == 0) {
+    record("group_add_refused %llu %s %s", (unsigned long long)member_seq,
+           module ? module : "-", instance);
+    snprintf(reason, reason_cap, "refused member %s in on_member_add", instance);
+    return 1;
+  }
+  group_member_ctx_t *ctx = (group_member_ctx_t *)calloc(1, sizeof(group_member_ctx_t));
+  if (!ctx) {
+    snprintf(reason, reason_cap, "out of memory");
+    return 1;
+  }
+  ctx->seq = member_seq;
+  if (module) snprintf(ctx->module, sizeof ctx->module, "%s", module);
+  if (instance) snprintf(ctx->instance, sizeof ctx->instance, "%s", instance);
+  out_hooks->host_data = ctx;
+  record("group_add %llu %s %s", (unsigned long long)member_seq, ctx->module, ctx->instance);
+  return 0;
+}
+
+static void group_on_member_remove(void *group_data, uint64_t member_seq,
+                                   void *member_host_data, int exit_status) {
+  (void)group_data;
+  group_member_ctx_t *ctx = (group_member_ctx_t *)member_host_data;
+  if (ctx) {
+    record("group_remove %llu %s %s status=%d", (unsigned long long)member_seq,
+           ctx->module, ctx->instance, exit_status);
+    free(ctx);
+  } else {
+    record("group_remove %llu - - status=%d", (unsigned long long)member_seq, exit_status);
+  }
+}
+
+typedef struct {
+  const lcn_member_fds_t *fds;
+  const lcn_member_hooks_t *hooks;
+  const lcn_group_hooks_t *ghooks;
+  int status;
+} group_run_t;
+
+static DWORD WINAPI group_thread_fn(LPVOID p) {
+  group_run_t *g = (group_run_t *)p;
+  char err[512] = "";
+  g->status = lcn_group_run(g->fds, g->hooks, g->ghooks, err, sizeof err);
+  record("group_exit %d %s", g->status, err[0] ? err : "-");
+  EnterCriticalSection(&loop_lock);
+  members_left--;
+  WakeAllConditionVariable(&loop_cond);
+  LeaveCriticalSection(&loop_lock);
+  return 0;
+}
+
+static void main_loop(void) {
+  EnterCriticalSection(&loop_lock);
+  for (;;) {
+    while (!pending && members_left > 0)
+      SleepConditionVariableCS(&loop_cond, &loop_lock, INFINITE);
+    if (!pending) break;
+    main_call_t *c = pending;
+    LeaveCriticalSection(&loop_lock);
+    record("on_main %d", GetCurrentThreadId() == main_thread_id ? 1 : 0);
+    int before_null = group_mode ? (lcn_current_member_host_data() == NULL ? 1 : 0) : 1;
+    c->fn(c->arg);
+    if (group_mode) {
+      int after_null = lcn_current_member_host_data() == NULL ? 1 : 0;
+      record("on_main_tls before_null=%d after_null=%d", before_null, after_null);
+    }
+    EnterCriticalSection(&loop_lock);
+    c->done = 1;
+    pending = NULL;
+    WakeAllConditionVariable(&loop_cond);
+  }
+  LeaveCriticalSection(&loop_lock);
+}
+
+typedef struct {
+  lcn_member_t *m;
+  int index;
+  int status;
+} member_run_t;
+
+static DWORD WINAPI member_thread(LPVOID p) {
+  member_run_t *r = (member_run_t *)p;
+  r->status = lcn_member_run(r->m);
+  record("status %d %d", r->index, r->status);
+  EnterCriticalSection(&loop_lock);
+  members_left--;
+  WakeAllConditionVariable(&loop_cond);
+  LeaveCriticalSection(&loop_lock);
+  return 0;
+}
+
+static void fail(const char *what, const char *err) {
+  fprintf(stderr, "cmember_host: %s: %s\n", what, err);
+  _exit(71);
+}
+
+int main(int argc, char **argv) {
+#ifdef LCN_TEST_STATIC_KIT
+  NimMain();
+#endif
+  InitializeCriticalSection(&record_lock);
+  InitializeCriticalSection(&loop_lock);
+  InitializeConditionVariable(&loop_cond);
+  main_thread_id = GetCurrentThreadId();
+
+  lcn_member_fds_t fds;
+  memset(&fds, 0, sizeof fds);
+  fds.size = sizeof fds;
+  lcn_host_start(argc, argv, &fds);
+
+  int main_loop_wanted = 0;
+  const char *env_val = getenv("LCN_CMEMBER_RECORD");
+  if (env_val && env_val[0]) record_path = env_val;
+  env_val = getenv("LCN_CMEMBER_REFUSE_LOAD");
+  if (env_val && env_val[0]) refuse_reason = env_val;
+  env_val = getenv("LCN_CMEMBER_REFUSE_MEMBER");
+  if (env_val && env_val[0]) refuse_member_inst = env_val;
+  env_val = getenv("LCN_CMEMBER_REFUSE_LOAD_INSTANCE");
+  if (env_val && env_val[0]) refuse_load_inst = env_val;
+  env_val = getenv("LCN_CMEMBER_MAIN_LOOP");
+  if (env_val && strcmp(env_val, "1") == 0) main_loop_wanted = 1;
+
+  for (int i = 1; i < argc; i++) {
+    const char *a = argv[i];
+    if (strncmp(a, "--record=", 9) == 0) record_path = a + 9;
+    else if (strncmp(a, "--refuse-load=", 14) == 0) refuse_reason = a + 14;
+    else if (strncmp(a, "--refuse-member=", 16) == 0) refuse_member_inst = a + 16;
+    else if (strncmp(a, "--refuse-load-instance=", 23) == 0) refuse_load_inst = a + 23;
+    else if (strcmp(a, "--main-loop") == 0) main_loop_wanted = 1;
+  }
+
+  if (fds.group) {
+    group_mode = 1;
+    record("start sandbox=%d group=%d", fds.sandbox, fds.group);
+    lcn_member_hooks_t hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.size = sizeof hooks;
+    hooks.flags = LCN_MEMBER_RETURN | LCN_MEMBER_SHARED;
+    hooks.before_load = before_load;
+    if (main_loop_wanted) hooks.run_on_main = run_on_main;
+
+    lcn_group_hooks_t ghooks;
+    memset(&ghooks, 0, sizeof ghooks);
+    ghooks.size = sizeof ghooks;
+    ghooks.on_member_add = group_on_member_add;
+    ghooks.on_member_remove = group_on_member_remove;
+
+    int status = 0;
+    if (!main_loop_wanted) {
+      char err[512] = "";
+      status = lcn_group_run(&fds, &hooks, &ghooks, err, sizeof err);
+      record("group_exit %d %s", status, err[0] ? err : "-");
+    } else {
+      group_run_t gr = {&fds, &hooks, &ghooks, 0};
+      members_left = 1;
+      HANDLE gt = CreateThread(NULL, 0, group_thread_fn, &gr, 0, NULL);
+      if (!gt) fail("CreateThread", "failed");
+      main_loop();
+      WaitForSingleObject(gt, INFINITE);
+      CloseHandle(gt);
+      status = gr.status;
+    }
+    _exit(status);
+  }
+
+  record("start sandbox=%d", fds.sandbox);
+  lcn_member_hooks_t hooks;
+  memset(&hooks, 0, sizeof hooks);
+  hooks.size = sizeof hooks;
+  hooks.flags = LCN_MEMBER_RETURN;
+  hooks.before_load = before_load;
+  if (main_loop_wanted) hooks.run_on_main = run_on_main;
+
+  char err[512] = "";
+  member_run_t run;
+  run.m = lcn_member_new(&fds, &hooks, err, sizeof err);
+  if (!run.m) fail("lcn_member_new", err);
+  run.index = 0;
+  run.status = 0;
+
+  int status = 0;
+  if (!main_loop_wanted) {
+    status = lcn_member_run(run.m);
+    record("status 0 %d", status);
+  } else {
+    members_left = 1;
+    HANDLE mt = CreateThread(NULL, 0, member_thread, &run, 0, NULL);
+    if (!mt) fail("CreateThread", "failed");
+    main_loop();
+    WaitForSingleObject(mt, INFINITE);
+    CloseHandle(mt);
+    status = run.status;
+  }
+  lcn_member_free(run.m);
+  _exit(status);
+}
+
+#else
+
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -769,3 +1066,5 @@ int main(int argc, char **argv) {
   for (int i = 0; i < n; i++) lcn_member_free(runs[i].m);
   _exit(status);
 }
+
+#endif /* _WIN32 */

@@ -243,3 +243,16 @@ suite "run.direct-static: logos_runtime_create (RUNTIME §13.3) [IMPL] [IMPL-DEC
     check c.parse.rejects(
       "package_manager must be a hosted_dynamic instance with placement process or sandbox"
     )
+
+  test "[IMPL-DECISION G1320] host_groups is refused under -d:lcnDirectStaticOnly":
+    var c = baseConfig()
+    c.host_groups = Opt.some(
+      @[
+        LcnAppHostGroup(
+          name: "ui",
+          placement: "process",
+          members: @[LcnAppHostGroupMember(module: "meter_module")],
+        )
+      ]
+    )
+    check c.parse.rejects("host_groups" & Refused)

@@ -67,14 +67,14 @@ proc closeWriter*(w: var CarrierWriter) =
       discard fdClose(w.fd)
       w.fd = -1
 
-when defined(posix):
+when defined(posix) or defined(windows):
   proc endWrites*(w: var CarrierWriter) =
     ## Shuts the end for writing, without the write lock: a writer waiting for
     ## room fails at once, and so does every later write [IMPL] (the Module
-    ## Host kit's return mode after `released`, DECISIONS G1112). The
+    ## Host kit's return mode after `released`, DECISIONS G1112, G1313). The
     ## descriptor stays open until `closeWriter`.
     if w.fd >= 0:
-      discard posix.shutdown(SocketHandle(w.fd), SHUT_WR)
+      discard shutdownWrite(w.fd)
 
 proc newCarrierReader*(): FrameReader =
   newFrameReader(CarrierFrameLimit).expect("the carrier limit is over the floor")

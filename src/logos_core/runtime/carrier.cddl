@@ -310,16 +310,22 @@ lcn.carrier_group_hello_refused = {
   runtime: tstr .size (1..128),
 }
 
-; Runtime -> Group Host: add a member to the running host group. Accompanied
-; over SCM_RIGHTS by [member_carrier_fd] or [member_carrier_fd, listener_fd]
-; (1 or 2 fds; never a system listener fd). `module` and `module_instance` are
-; the Runtime-authenticated identity for host-program hooks (C3-C6).
+; Runtime -> Group Host: add a member to the running host group. On POSIX,
+; accompanied over SCM_RIGHTS by [member_carrier_fd] or
+; [member_carrier_fd, listener_fd] (1 or 2 fds; never a system listener fd).
+; On Windows, `win_carrier_proto` (and `win_listener_proto` when
+; `with_listener` is true) carry WSADuplicateSocketW `WSAPROTOCOL_INFOW`
+; bytes targeted at the live Group Host process handle (G1311, TRN-0358).
+; `module` and `module_instance` are the Runtime-authenticated identity for
+; host-program hooks (C3-C6).
 lcn.carrier_group_add_member = {
   kind: "group_add_member",
   member_seq: uint64,
   module: tstr .size (1..64),
   module_instance: tstr .size (1..128),
   with_listener: bool,
+  ? win_carrier_proto: bstr .size (1..1024),
+  ? win_listener_proto: bstr .size (1..1024),
 }
 
 ; Group Host -> Runtime: acknowledges receipt of fds and member thread launch,

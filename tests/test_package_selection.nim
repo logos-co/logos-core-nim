@@ -1757,7 +1757,7 @@ when defined(posix):
         check summaryOf(rc, rtId, "m1").selection.get.signer.get.public_key == @orgPub1
 
     test "[IMPL-DECISION G992] [IMPL-DECISION G990] [Track B] a configured `sandbox_package` entry keeps `sandbox` through its first handoff and a reopened store and runs confined; a record saved as `process` takes the configured `sandbox` at bootstrap; a `process_package` entry stays `process`; with no profile and under logosd's v1 settings":
-      # basecamp-fixes' finding (runtime-pin-placement plan §2, its C2): the
+      # Pin-placement regression fix (G990/G992): the
       # handoff check wrote `process` into the record that replaces the
       # instance's at the first resolution, so a configured `sandbox_package`
       # entry lost `sandbox` from its first start, without a word. `sbo` is

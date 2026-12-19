@@ -212,7 +212,10 @@ type
     carryFdsLen: int
     ctrunc: int
     wakeRead, wakeWrite: cint
-      ## [G1112] the return mode's: the lifecycle thread wakes the carrier loop
+      ## [G1112] the return mode's (POSIX): the lifecycle thread wakes the carrier loop
+    when defined(windows):
+      wakeEv: uint
+        ## [G1313] the return/shared mode's (Windows): wake event for carrierLoop
     running: bool ## `memberRun` was called
 
 const
@@ -567,12 +570,13 @@ proc apply(life: var Lifecycle, m: LcnCarrierApply) =
   send(toMessage(a))
 
 proc wakeCarrierLoop() =
-  ## [G1112] Lifecycle thread, in the return mode: the carrier loop returns.
-  ## (POSIX only: the kit's C entry is Linux and macOS; the Windows host ends
-  ## the process at the release.)
+  ## [G1112, G1313] Lifecycle thread, in the return mode: the carrier loop returns.
   when defined(posix):
     var b = 1'u8
     discard posix.write(lifeState.wakeWrite, addr b, 1)
+  elif defined(windows):
+    if lifeState.wakeEv != 0'u:
+      discard winSetEvent(lifeState.wakeEv)
 
 proc closeChannels() {.gcsafe.}
 proc enqueueChannel(ch: LcnCarrierChannelOpen, fd: cint) {.gcsafe.}
@@ -607,7 +611,7 @@ proc release(life: var Lifecycle, m: LcnCarrierRelease) =
   # Nothing follows `released` on the carrier: a thread still waiting for
   # room to write (a Runtime that no longer reads) fails at once, as it would
   # at the plain host's exit, instead of holding the member's end.
-  when defined(posix):
+  when defined(posix) or defined(windows):
     hs.writer.endWrites()
   endMember(currentMember())
   wakeCarrierLoop()
@@ -814,7 +818,11 @@ proc carrierLoop(
     elif defined(windows):
       var fd = hs.fd
       var ready: uint8
-      discard winPollSockets(0, addr fd, 1, 0, -1, addr ready, nil)
+      var woke: cint = 0
+      let ev = if returning: lifeState.wakeEv else: 0'u
+      discard winPollSockets(ev, addr fd, 1, 0, -1, addr ready, addr woke)
+      if returning and woke != 0:
+        return
       let (outcome, why) = readFrames(hs.fd, reader, frames)
     for f in frames.mitems:
       if not route(f, receivedFds, ctruncCount):
@@ -1250,19 +1258,23 @@ proc hostStart*(args: openArray[string]): MemberFds =
     if setNonblock(fd) < 0:
       notStarted("the carrier cannot be made non-blocking")
     let lOpt = parseU64Flag(args, "--listener=")
-    if lOpt.isSome and lOpt.get <= uint64(high(cint)):
-      result.listener = cint(lOpt.get)
-      clearInherit(lOpt.get)
-      discard setFlags(result.listener)
     let kOpt = parseU64Flag(args, "--lock=")
+    let sOpt = parseU64Flag(args, "--system=")
+    if result.group:
+      if lOpt.isSome or sOpt.isSome:
+        notStarted("--group cannot be combined with --listener or --system")
+    else:
+      if lOpt.isSome and lOpt.get <= uint64(high(cint)):
+        result.listener = cint(lOpt.get)
+        clearInherit(lOpt.get)
+        discard setFlags(result.listener)
+      if sOpt.isSome and sOpt.get <= uint64(high(cint)):
+        result.system = cint(sOpt.get)
+        clearInherit(sOpt.get)
+        discard setFlags(result.system)
     if kOpt.isSome and kOpt.get != 0'u64:
       result.lockHandle = kOpt.get
       clearInherit(result.lockHandle)
-    let sOpt = parseU64Flag(args, "--system=")
-    if sOpt.isSome and sOpt.get <= uint64(high(cint)):
-      result.system = cint(sOpt.get)
-      clearInherit(sOpt.get)
-      discard setFlags(result.system)
     # Verify parent handle identity & liveness before proceeding (TRN-0360..0365, G264)
     let handlePid = winGetProcessId(Handle(parentH))
     if handlePid == 0 or handlePid != DWORD(parent):
@@ -1277,17 +1289,22 @@ proc hostStart*(args: openArray[string]): MemberFds =
     result.parentHandle = parentH
     result.selfSid = $cast[cstring](addr sidBuf[0])
 
-when defined(posix):
+when defined(posix) or defined(windows):
   proc checkCarrier*(fd: cint): Result[void, string] =
-    ## [G1111] A carrier a host program names (`lcn_member_new`): a connected
-    ## local stream socket, made non-blocking and close-on-exec, as fd 3 is.
+    ## [G1111, G1313] A carrier a host program names (`lcn_member_new`): a
+    ## connected local stream socket, made non-blocking and non-inheritable.
     var typ, domain, listening: cint
     if sockInfo(fd, addr typ, addr domain, addr listening) != 0:
       return err("the carrier is not a socket")
     if typ != sock.SockStream or domain != sock.AfUnix or listening != 0:
       return err("the carrier is not a connected local stream socket")
-    if setNonblock(fd) < 0 or fcntl(fd, F_SETFD, FD_CLOEXEC) < 0:
-      return err("the carrier cannot be made non-blocking and close-on-exec")
+    when defined(posix):
+      if setNonblock(fd) < 0 or fcntl(fd, F_SETFD, FD_CLOEXEC) < 0:
+        return err("the carrier cannot be made non-blocking and close-on-exec")
+    elif defined(windows):
+      if setNonblock(fd) < 0:
+        return err("the carrier cannot be made non-blocking")
+      clearInherit(uint64(fd))
     ok()
 
 proc memberNew*(fds: MemberFds, hooks: MemberHooks): Member =
@@ -1409,6 +1426,17 @@ proc closeMemberFds(life: ptr LifeState) =
     life.systemFd = -1
     life.wakeRead = -1
     life.wakeWrite = -1
+  elif defined(windows):
+    if life.listenerFd >= 0:
+      discard fdClose(life.listenerFd)
+      life.listenerFd = -1
+    if life.systemFd >= 0:
+      discard fdClose(life.systemFd)
+      life.systemFd = -1
+    if life.wakeEv != 0'u:
+      hs.sharedWakeEv.store(0'u)
+      discard winCloseHandle(life.wakeEv)
+      life.wakeEv = 0'u
   hs.writer.closeWriter()
   hs.fd = -1
 
@@ -1464,7 +1492,7 @@ proc memberRun*(m: Member): cint =
       except ResourceExhaustedError:
         discard
   when defined(windows):
-    if not parentWatchStarted.exchange(true):
+    if hs.parentHandle != 0'u64 and not parentWatchStarted.exchange(true):
       try:
         createThread(parentWatchThread, parentWatcherMain, hs.parentHandle)
       except Exception:
@@ -1485,9 +1513,16 @@ proc memberRun*(m: Member): cint =
       life.wakeRead = p[0]
       life.wakeWrite = p[1]
       hs.sharedWakeWrite = p[1]
+  elif defined(windows):
+    if returning:
+      let ev = winCreateEvent()
+      if ev == 0'u:
+        carrierLost("the member's wake event cannot be made")
+      life.wakeEv = ev
+      hs.sharedWakeEv.store(ev)
   else:
     if returning:
-      carrierLost("the return mode is for Linux and macOS")
+      carrierLost("the return mode is for POSIX and Windows")
   lifeCh = createShared(Channel[seq[byte]])
   lifeCh[].open()
   if not life.hooks.onChannel.isNil:
@@ -1543,7 +1578,7 @@ proc memberFree*(m: Member) =
     life.carry = nil
     life.carryLen = 0
 
-when defined(posix):
+when defined(posix) or defined(windows):
   type
     GroupReapNode = object
       thr: ptr Thread[ptr GroupMemberArg]
@@ -1622,13 +1657,19 @@ when defined(posix):
       ctruncCount: var int,
   ): Opt[seq[byte]] =
     while pending.len == 0:
-      var p = TPollfd(fd: fd, events: POLLIN)
-      discard posix.poll(addr p, 1, -1)
       var frames: seq[seq[byte]]
-      var newFds: seq[cint]
-      let (outcome, _) = readFramesWithFds(fd, reader, frames, newFds, ctruncCount)
-      for x in newFds:
-        receivedFds.add(x)
+      when defined(posix):
+        var p = TPollfd(fd: fd, events: POLLIN)
+        discard posix.poll(addr p, 1, -1)
+        var newFds: seq[cint]
+        let (outcome, _) = readFramesWithFds(fd, reader, frames, newFds, ctruncCount)
+        for x in newFds:
+          receivedFds.add(x)
+      elif defined(windows):
+        var sfd = fd
+        var ready: uint8
+        discard winPollSockets(0, addr sfd, 1, 0, -1, addr ready, nil)
+        let (outcome, _) = readFrames(fd, reader, frames)
       for f in frames.mitems:
         pending.add(move f)
       if pending.len == 0 and outcome != roFrames:
@@ -1640,12 +1681,18 @@ when defined(posix):
   proc groupRun*(
       fds: MemberFds, baseHooks: MemberHooks, groupHooks = GroupHooks()
   ): Result[cint, string] =
-    ## [AMEND LOADER §6.1; C3-C6] Host-group process loop on `fds.carrier` (fd 3).
+    ## [AMEND LOADER §6.1; C3-C6; G1311-G1313] Host-group process loop on `fds.carrier`.
     if not fds.group:
       return err("groupRun requires a host started with --group")
     if fds.sandbox:
       return err("host groups cannot use --sandbox")
     ?checkCarrier(fds.carrier)
+    when defined(windows):
+      if fds.parentHandle != 0'u64 and not parentWatchStarted.exchange(true):
+        try:
+          createThread(parentWatchThread, parentWatcherMain, fds.parentHandle)
+        except Exception:
+          carrierLost("the parent watcher thread cannot start")
     let gs = createShared(GroupRunState)
     gs.ctlWriter.initWriter(fds.carrier)
     gs.groupHooks = groupHooks
@@ -1692,23 +1739,43 @@ when defined(posix):
       case msg.kind
       of LcnCarrierMessageKind.lcn_Carrier_group_add_member:
         let add = msg.arm_lcn_Carrier_group_add_member
-        let needFds = if add.with_listener: 2 else: 1
-        if ctrunc > 0 or receivedFds.len < needFds:
-          for x in receivedFds:
-            discard posix.close(x)
-          carrierLost("group_add_member missing or truncated SCM_RIGHTS descriptors")
-        let memberCarrier = receivedFds[0]
-        receivedFds.delete(0)
+        var memberCarrier: cint = -1
         var memberListener: cint = -1
-        if add.with_listener:
-          memberListener = receivedFds[0]
+        when defined(posix):
+          if add.win_carrier_proto.isSome or add.win_listener_proto.isSome:
+            for x in receivedFds:
+              discard fdClose(x)
+            carrierLost("group_add_member carried Windows proto_info on POSIX")
+          let needFds = if add.with_listener: 2 else: 1
+          if ctrunc > 0 or receivedFds.len < needFds:
+            for x in receivedFds:
+              discard fdClose(x)
+            carrierLost("group_add_member missing or truncated SCM_RIGHTS descriptors")
+          memberCarrier = receivedFds[0]
           receivedFds.delete(0)
-          discard fcntl(memberListener, F_SETFD, FD_CLOEXEC)
-        if checkCarrier(memberCarrier).isErr:
-          discard posix.close(memberCarrier)
-          if memberListener >= 0:
-            discard posix.close(memberListener)
-          carrierLost("group_add_member received invalid member carrier fd")
+          if add.with_listener:
+            memberListener = receivedFds[0]
+            receivedFds.delete(0)
+            discard fcntl(memberListener, F_SETFD, FD_CLOEXEC)
+          if checkCarrier(memberCarrier).isErr:
+            discard fdClose(memberCarrier)
+            if memberListener >= 0:
+              discard fdClose(memberListener)
+            carrierLost("group_add_member received invalid member carrier fd")
+        elif defined(windows):
+          # [G1311; P6-C4] `WSADuplicateSocketW` installs a handle in this
+          # GroupHost immediately; ALWAYS adopt `win_carrier_proto` (and
+          # `win_listener_proto`) upfront so any subsequent `gaError` refusal
+          # closes both handles cleanly without leaking sockets.
+          if add.win_carrier_proto.isNone or
+              add.win_listener_proto.isSome != add.with_listener:
+            carrierLost("group_add_member missing or mismatched win_*_proto")
+          memberCarrier = adoptDuplicatedCarrier(add.win_carrier_proto.get).valueOr:
+            carrierLost("group_add_member invalid win_carrier_proto: " & error)
+          if add.with_listener:
+            memberListener = adoptDuplicatedListener(add.win_listener_proto.get).valueOr:
+              discard fdClose(memberCarrier)
+              carrierLost("group_add_member invalid win_listener_proto: " & error)
         var mHooks = baseHooks
         mHooks.flags = mHooks.flags or MemberReturn or MemberShared
         var refusedMsg = ""
@@ -1729,9 +1796,11 @@ when defined(posix):
             if refusedMsg.len == 0:
               refusedMsg = "host program refused member"
         if refusedMsg.len > 0:
-          discard posix.close(memberCarrier)
+          # [P6-C4] Close both adopted sockets before answering `gaError` so
+          # refused admissions never leak handles while the GroupHost stays alive.
+          discard fdClose(memberCarrier)
           if memberListener >= 0:
-            discard posix.close(memberListener)
+            discard fdClose(memberListener)
           discard gs.ctlWriter.send(
             toMessage(
               LcnCarrierGroupMemberAck(
@@ -1748,6 +1817,8 @@ when defined(posix):
           system: -1,
           sandbox: false,
           group: false,
+          parentHandle: fds.parentHandle,
+          selfSid: fds.selfSid,
         )
         let m = memberNew(mFds, mHooks)
         let thr = createShared(Thread[ptr GroupMemberArg])
@@ -1766,9 +1837,9 @@ when defined(posix):
             dec gs.activeCount
           freeShared(arg)
           freeShared(thr)
-          discard posix.close(memberCarrier)
+          discard fdClose(memberCarrier)
           if memberListener >= 0:
-            discard posix.close(memberListener)
+            discard fdClose(memberListener)
           carrierLost("could not start host-group member thread")
         discard gs.ctlWriter.send(
           toMessage(LcnCarrierGroupMemberAck(member_seq: add.member_seq))
@@ -1787,7 +1858,7 @@ when defined(posix):
         wait(gs.doneCond, gs.lock)
     reapExitedMembers(gs)
     for x in receivedFds:
-      discard posix.close(x)
+      discard fdClose(x)
     let auditHit = gs.anyWipeAudit
     gs.ctlWriter.closeWriter()
     deinitCond(gs.doneCond)
@@ -1805,7 +1876,7 @@ proc runHost*() {.noreturn.} =
     except system.OSError: # only in a library build, which has no `runHost`
       notStarted("no command line")
   let fds = hostStart(args)
-  when defined(posix):
+  when defined(posix) or defined(windows):
     if fds.group:
       let rc = groupRun(fds, MemberHooks(), GroupHooks()).valueOr:
         carrierLost(error)

@@ -55,9 +55,9 @@ lcn.app_config = {
   ; [G1133; PM l.1181-1190] Protected read-only packaged resource folders for
   ; sandboxed modules (canonical absolute directories, no execute).
   ? resource_folders: [* lcn.app_resource_folder],
-  ; [AMEND LOADER §6.1, RUNTIME §5.3] Protected host-group definitions: one
-  ; Module Host in `process` placement shared by admitted members (POSIX only
-  ; in Phase 3; refused on Windows until Phase 6).
+  ; [AMEND LOADER §6.1, RUNTIME §5.3; G1311-G1314] Protected host-group
+  ; definitions: one Module Host in `process` placement shared by admitted
+  ; members (POSIX and Windows; refused under `-d:lcnDirectStaticOnly`).
   ? host_groups: [* lcn.app_host_group],
 }
 

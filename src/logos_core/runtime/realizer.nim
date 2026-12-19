@@ -215,7 +215,7 @@ type
     strategy*: Strategy
     kind*: DriverKind
     placements*: seq[string] ## the hosted placements served (hosted only)
-    hostGroups*: bool ## [AMEND LOADER §4] serves `host_groups` (POSIX hosted only)
+    hostGroups*: bool ## [AMEND LOADER §4] serves `host_groups` (POSIX & Windows hosted)
     forceRelease*: bool ## [AMEND LOADER §4] serves `force_release`
 
   BindSpec* = object ## What binding module code needs, as plain values (`runBind`).

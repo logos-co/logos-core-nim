@@ -638,13 +638,13 @@ proc coreLoop(sh: ptr CoreShared) =
     groupRegistry: cfg.groupRegistry,
   )
   if cfg.hosted:
-    # [plan §2.5; AMEND LOADER §4; Track B] Advertised only with a Module Host
-    # program. `force_release: true` is always advertised when hosted;
-    # `host_groups: true` is advertised on POSIX (Phase 6 on Windows).
+    # [plan §2.5; AMEND LOADER §4; Track B; G1311-G1314] Advertised only with a
+    # Module Host program. Both `force_release: true` and `host_groups: true`
+    # are advertised when hosted on POSIX and Windows.
     var placements = @["process"]
     if sandboxSupported():
       placements.add("sandbox")
-    let supportsGroups = when defined(posix): true else: false
+    let supportsGroups = when defined(posix) or defined(windows): true else: false
     discard c.r.registerDriver(
       StrategyDriver(
         strategy: stHostedDynamic,

@@ -1,7 +1,7 @@
-## Host Groups end-to-end & unit suites (Phase 3 Step C3; DECISIONS D32):
-## covers all 12 acceptance rules from `basecamp-refactor-plan.md` §3 Phase 3,
-## review conditions `C3-C2`–`C3-C7`, and `Q-E` Option 1 (`A1` clean-start
-## fail-closed check).
+## Host Groups end-to-end & unit suites (Phase 3 Step C3 + Phase 6 WS6-1;
+## DECISIONS D32, G1300-G1306, G1311-G1314): covers all 12 acceptance rules,
+## review conditions `C3-C2`–`C3-C7`, `P6-C4`, and `Q-E` Option 1 (`A1`
+## clean-start fail-closed check) on POSIX and Windows.
 
 import std/os
 import unittest2
@@ -9,76 +9,65 @@ import ../src/logos_core/directstatic
 
 when defined(ios) or defined(android) or DirectStaticOnly:
   suite "host.groups: shared Module Hosts (Phase 3 C3, D32)":
-    test "[LDR-A004] host groups are for POSIX hosted builds":
+    test "[LDR-A004] host groups are for desktop hosted builds":
       skip()
-elif defined(windows):
-  import std/sets
-  import std/strutils
-  import ../src/logos_core/permissions
-  import ../src/logos_core/runtime/[engine, hostgroups, realizer]
-  import logos_sdk_common/pins
-
-  suite "host.groups: Windows Phase 6 deferral (C3-R6)":
-    test "[LDR-A004] [IMPL-DECISION G1300] Windows refuses host_groups in validateHostGroupDef, openEngine, and Realizer(hostGroups=false)":
-      var dig: array[32, byte]
-      dig[0] = 0x11'u8
-      let g = HostGroupDef(
-        name: "ui",
-        placement: "process",
-        members:
-          @[HostGroupMember(module: "probe_module", bootstrapDigest: Opt.some(@dig))],
-      )
-      let vRes = validateHostGroupDef(
-        g, NoProfile, true, initHashSet[string](), initHashSet[string]()
-      )
-      check vRes.isErr
-      check "POSIX" in vRes.error
-      var cfg = defaultConfig(getTempDir() / "lcn_win_hg_test")
-      cfg.hostGroups = @[g]
-      let oRes = openEngine(cfg)
-      check oRes.isErr
-      check "POSIX" in oRes.error.message
-      var r = newRealizer(cfg.workDir, Opt.none(string))
-      check r.registerDriver(
-        StrategyDriver(
-          strategy: stHostedDynamic,
-          kind: dkHosted,
-          placements: @["process"],
-          hostGroups: false,
-          forceRelease: true,
-        )
-      ).isOk
-      var req = RealizeRequest(
-        moduleInstance: "w1",
-        descriptor:
-          ModuleRecord(
-            module: "probe_module",
-            strategy: stHostedDynamic,
-            placement: "process",
-            artifact: ArtifactRecord(
-              id: "w1",
-              localPath: "C:\\nonexistent.dll",
-              hash: dig,
-              hashSuite: HashSuiteId,
-            ),
-          ).descriptor,
-        hostGroup: Opt.some("ui"),
-      )
-      let res = r.begin(req)
-      check res.isErr
-      check res.error.code == lecUnsupportedStrategy
 else:
   import
     std/[
       algorithm, locks, monotimes, sequtils, sets, strutils, tables, times, typedthreads
     ]
-  import std/posix except Time
+  when defined(posix):
+    import std/posix except Time
+
+    proc killProcess(pid: int): bool =
+      posix.kill(Pid(pid), SIGKILL) == 0
+
+    proc isProcessAlive(pid: int): bool =
+      posix.kill(Pid(pid), 0) == 0
+
+  elif defined(windows):
+    import std/winlean
+    import ../src/logos_core/transport/io/[endpoint, winhandoff]
+    import ../src/logos_core/transport/io/sock except OsError
+
+    const
+      PROCESS_TERMINATE = 0x0001'u32
+      PROCESS_QUERY_LIMITED_INFORMATION = 0x1000'u32
+      STILL_ACTIVE = 259'u32
+
+    proc openProcessHg(
+      dwDesiredAccess: DWORD, bInheritHandle: WINBOOL, dwProcessId: DWORD
+    ): Handle {.stdcall, dynlib: "kernel32", importc: "OpenProcess".}
+
+    proc terminateProcessHg(
+      hProcess: Handle, uExitCode: uint32
+    ): WINBOOL {.stdcall, dynlib: "kernel32", importc: "TerminateProcess".}
+
+    proc getExitCodeProcessHg(
+      hProcess: Handle, lpExitCode: ptr DWORD
+    ): WINBOOL {.stdcall, dynlib: "kernel32", importc: "GetExitCodeProcess".}
+
+    proc killProcess(pid: int): bool =
+      let h = openProcessHg(DWORD(PROCESS_TERMINATE), 0, DWORD(pid))
+      if h == 0 or h == INVALID_HANDLE_VALUE:
+        return false
+      result = terminateProcessHg(h, 0xC000013A'u32) != 0
+      discard closeHandle(h)
+
+    proc isProcessAlive(pid: int): bool =
+      let h = openProcessHg(DWORD(PROCESS_QUERY_LIMITED_INFORMATION), 0, DWORD(pid))
+      if h == 0 or h == INVALID_HANDLE_VALUE:
+        return false
+      var code: DWORD = 0
+      result = getExitCodeProcessHg(h, addr code) != 0 and code == DWORD(STILL_ACTIVE)
+      discard closeHandle(h)
+
   import logos_sdk_common/testing/repopaths
   import ../src/logos_core/testing/sanitizerenv
   import
     ../src/logos_core/runtime/[
-      authscopes, authz, engine, host_config, hostgroups, hostlock, hostsup, plumbing,
-      realizer, sidetable, store,
+      authscopes, authz, carrier, carrierid, engine, host_config, hostgroups, hostlock,
+      hostsup, plumbing, realizer, sidetable, store,
     ]
   from ../src/logos_core/authority/core as caCore import nil
   from ../src/logos_core/authority/provider as caProvider import nil
@@ -488,8 +477,8 @@ else:
         check e.start("p2").isOk
         let pidStr = e.groupPidForTests("p1")
         check pidStr == e.groupPidForTests("p2")
-        let pid = Pid(parseInt(pidStr))
-        check posix.kill(pid, SIGKILL) == 0
+        let pid = parseInt(pidStr)
+        check killProcess(pid)
 
         check waitUntil(
           proc(): bool =
@@ -902,7 +891,7 @@ else:
         # p2 becomes pendingForce, GroupHost stays alive.
         check e.forceReleaseForTests("p2").isOk
         sleep(80)
-        check posix.kill(Pid(parseInt(pid)), 0) == 0
+        check isProcessAlive(parseInt(pid))
 
         # Stop p3 gracefully -> now ONLY p1 (releasing=true, pendingForce=false)
         # and p2 (pendingForce=true) remain on GroupHost. GroupHost MUST NOT be
@@ -910,7 +899,7 @@ else:
         check e.stop("p3").isOk
         check e.view("p3").get.state == msUnloaded
         sleep(120)
-        check posix.kill(Pid(parseInt(pid)), 0) == 0
+        check isProcessAlive(parseInt(pid))
         check e.view("p1").get.state == msStopping
 
         # Unblock p1's graceful `_MODULE_destroy` -> p1 completes cleanly as
@@ -1619,8 +1608,8 @@ else:
           proc(): bool =
             e.view("p_grp1").get.state == msReady
         )
-        let killPid = Pid(parseInt(e.groupPidForTests("p_grp1")))
-        check posix.kill(killPid, SIGKILL) == 0
+        let killPid = parseInt(e.groupPidForTests("p_grp1"))
+        check killProcess(killPid)
         check waitUntil(
           proc(): bool =
             e.view("p_grp1").get.state == msError
@@ -1641,3 +1630,107 @@ else:
         check "p_grp1" in stAfterCrash.managedInstances
         check "p_solo" notin stAfterCrash.managedInstances
         check e.stop("p_solo").isOk
+
+    when defined(windows):
+      test "[IMPL-DECISION G1311] HG-15 (NC-P6-3): Windows groupRun rejects corrupted win_carrier_proto and listening socket in win_carrier_proto with exit 70":
+        let dir = freshDir("hg15_win_proto")
+        let cdir = dir / "cdir"
+        createDir(cdir)
+        var errBuf: array[256, char]
+        check winProtectPath(cstring(cdir), 1'i32, addr errBuf[0], cint(errBuf.len)) == 0
+
+        var winEnv: seq[string]
+        for k in ["SYSTEMROOT", "PATH", "TEMP", "TMP"]:
+          let v = getEnv(k)
+          if v.len > 0:
+            winEnv.add(k & "=" & v)
+
+        # Sub-case A: corrupted win_carrier_proto (1 byte flipped) -> exit 70
+        block:
+          let ctlPair = createCarrierPair(cdir).tryGet
+          defer:
+            discard fdClose(ctlPair[0])
+          let mPair = createCarrierPair(cdir).tryGet
+          defer:
+            discard fdClose(mPair[0])
+            discard fdClose(mPair[1])
+          var job = createKillOnCloseJob().tryGet
+          defer:
+            discard terminateJob(job, 1'u32)
+            closeJob(job)
+          var wp = winSpawnHostProc(
+            hostProg,
+            winEnv,
+            ctlPair[1],
+            args = Opt.some(@["--parent=" & $getCurrentProcessId(), GroupFlag]),
+            job = job,
+          ).tryGet
+          discard fdClose(ctlPair[1])
+          defer:
+            closeProcess(wp)
+          var w: CarrierWriter
+          w.initWriter(ctlPair[0])
+          defer:
+            w.deinitWriter()
+          check w.send(toMessage(LcnCarrierGroupHello(protocol: carrierProtocol()))).isOk
+          var badProto = duplicateSocketForHost(mPair[1], wp.procHandle).tryGet
+          for i in 0 ..< badProto.len:
+            badProto[i] = badProto[i] xor 0xFF'u8
+          check w.send(
+            toMessage(
+              LcnCarrierGroupAddMember(
+                member_seq: 1'u64,
+                module: "probe_module",
+                module_instance: "p1",
+                with_listener: false,
+                win_carrier_proto: Opt.some(badProto),
+              )
+            )
+          ).isOk
+          let exitCode = waitProcess(wp, 10_000'u32).tryGet
+          check exitCode == 70'u32
+
+        # Sub-case B: listening AF_UNIX socket passed in win_carrier_proto -> exit 70
+        block:
+          let ctlPair = createCarrierPair(cdir).tryGet
+          defer:
+            discard fdClose(ctlPair[0])
+          let epBase = shortBase / "hg15l"
+          createDir(epBase)
+          check protectEndpointBase(epBase).isOk
+          let ep = createEndpoint(epBase, "probe").tryGet
+          defer:
+            discard removeEndpoint(ep)
+          var job = createKillOnCloseJob().tryGet
+          defer:
+            discard terminateJob(job, 1'u32)
+            closeJob(job)
+          var wp = winSpawnHostProc(
+            hostProg,
+            winEnv,
+            ctlPair[1],
+            args = Opt.some(@["--parent=" & $getCurrentProcessId(), GroupFlag]),
+            job = job,
+          ).tryGet
+          discard fdClose(ctlPair[1])
+          defer:
+            closeProcess(wp)
+          var w: CarrierWriter
+          w.initWriter(ctlPair[0])
+          defer:
+            w.deinitWriter()
+          check w.send(toMessage(LcnCarrierGroupHello(protocol: carrierProtocol()))).isOk
+          let listenProto = duplicateListenerForHost(ep.listener, wp.procHandle).tryGet
+          check w.send(
+            toMessage(
+              LcnCarrierGroupAddMember(
+                member_seq: 1'u64,
+                module: "probe_module",
+                module_instance: "p1",
+                with_listener: false,
+                win_carrier_proto: Opt.some(listenProto),
+              )
+            )
+          ).isOk
+          let exitCode = waitProcess(wp, 10_000'u32).tryGet
+          check exitCode == 70'u32

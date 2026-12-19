@@ -1269,8 +1269,8 @@ proc checkHostGroups(
     profile: PermissionProfile,
     orchestrationModule: string,
 ): Result[void, ConfigError] =
-  ## [AMEND LOADER §6.1, RUNTIME §5.3] `host_groups`: POSIX only (Phase 6 on
-  ## Windows), needs `module_host`, `"process"` placement only, valid controls,
+  ## [AMEND LOADER §6.1, RUNTIME §5.3; G1311-G1314] `host_groups`: POSIX and
+  ## Windows, needs `module_host`, `"process"` placement only, valid controls,
   ## non-empty members excluding system services and orchestration, exact XOR
   ## of `signer` vs `bootstrap_digest`, and cross-group identity uniqueness.
   if entries.isNone:

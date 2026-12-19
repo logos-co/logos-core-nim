@@ -2038,7 +2038,7 @@ when defined(posix) or defined(windows):
         removeDir(c2work)
         for d in [resDir, outside, stDir, wrDir, exDir, art.parentDir]:
           createDir(d)
-        writeFile(resDir / "asset.txt", "qml-asset")
+        writeFile(resDir / "asset.txt", "resource-asset")
         writeFile(outside / "out.txt", "secret")
         writeFile(art, "")
         let lib = buildChild(

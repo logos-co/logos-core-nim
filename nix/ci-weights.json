@@ -621,12 +621,6 @@
   "test_trustdoc-orc-release": 1.1,
   "test_trustdoc-refc": 1.0,
   "test_trustdoc-tsan": 1.0,
-  "test_view_host_sandbox-asan": 0.6,
-  "test_view_host_sandbox-msan": 0.6,
-  "test_view_host_sandbox-orc": 0.4,
-  "test_view_host_sandbox-orc-release": 0.2,
-  "test_view_host_sandbox-refc": 0.6,
-  "test_view_host_sandbox-tsan": 0.2,
   "test_windows_profile-asan": 0.4,
   "test_windows_profile-msan": 0.3,
   "test_windows_profile-orc": 0.4,
@@ -644,8 +638,7 @@
   "test_wipe_routes-orc": 4.5,
   "test_wipe_routes-orc-release": 13.9,
   "test_wipe_routes-refc": 4.2,
-  "test_wipe_routes-tsan": 11.7,
-  "view-host-sandbox-link": 0.0
+  "test_wipe_routes-tsan": 11.7
  },
  "groupMeans": {
   "orc-spec": 4.4,

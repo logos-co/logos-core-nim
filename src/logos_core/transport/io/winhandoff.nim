@@ -276,6 +276,26 @@ when defined(windows):
       discard winCloseHandle(uint(p.procHandle))
       p.procHandle = 0'u64
 
+  proc duplicateSocketForHost*(
+      sockFd: cint, targetProcHandle: uint64
+  ): Result[seq[byte], string] =
+    ## [SPEC TRANSPORT §8.2.1; TRN-0357, TRN-0358; G331, G1311] Produces a
+    ## target-specific `WSAPROTOCOL_INFOW` record for `sockFd` (connected or
+    ## listening AF_UNIX stream socket) bound to the live process identified by
+    ## `targetProcHandle`. Fails if the target handle is invalid or has ended.
+    if not unixStreamSupported():
+      return err("unix-stream is not supported on this Windows build (§8.2.1)")
+    let sz = int(winProtocolInfoSize())
+    if sz <= 0:
+      return err("invalid WSAPROTOCOL_INFOW size")
+    var buf = newSeq[byte](sz)
+    let r =
+      winDuplicateSocketForHandle(sockFd, uint(targetProcHandle), addr buf[0], cint(sz))
+    if r < 0:
+      return err("WSADuplicateSocketW failed: " & errText(r))
+    buf.setLen(int(r))
+    ok(buf)
+
   proc duplicateListenerForHost*(
       listenerFd: cint, targetProcHandle: uint64
   ): Result[seq[byte], string] =
@@ -283,19 +303,28 @@ when defined(windows):
     ## `WSAPROTOCOL_INFOW` record for `listenerFd` bound to the live process
     ## identified by `targetProcHandle`. Fails if the target handle is invalid
     ## or the target process has ended.
+    duplicateSocketForHost(listenerFd, targetProcHandle)
+
+  proc adoptDuplicatedCarrier*(protoInfo: openArray[byte]): Result[cint, string] =
+    ## [DECISIONS G1311; TRN-0358] Reconstructs a duplicated connected AF_UNIX
+    ## stream carrier socket from `protoInfo`, verifies it is a non-listening
+    ## AF_UNIX SOCK_STREAM socket, and ensures it is non-blocking.
     if not unixStreamSupported():
       return err("unix-stream is not supported on this Windows build (§8.2.1)")
-    let sz = int(winProtocolInfoSize())
-    if sz <= 0:
-      return err("invalid WSAPROTOCOL_INFOW size")
-    var buf = newSeq[byte](sz)
-    let r = winDuplicateSocketForHandle(
-      listenerFd, uint(targetProcHandle), addr buf[0], cint(sz)
-    )
-    if r < 0:
-      return err("WSADuplicateSocketW failed: " & errText(r))
-    buf.setLen(int(r))
-    ok(buf)
+    if protoInfo.len == 0:
+      return err("empty WSAPROTOCOL_INFOW")
+    let fd = winAdoptDuplicatedSocket(unsafeAddr protoInfo[0], cint(protoInfo.len))
+    if fd < 0:
+      return err("WSASocketW(FROM_PROTOCOL_INFO) failed: " & errText(fd))
+    var typ, domain, listening: cint
+    if sockInfo(fd, addr typ, addr domain, addr listening) != 0 or typ != sock.SockStream or
+        domain != sock.AfUnix or listening != 0:
+      discard fdClose(fd)
+      return err("duplicated socket is not a connected AF_UNIX stream socket")
+    if setNonblock(fd) < 0:
+      discard fdClose(fd)
+      return err("duplicated carrier cannot be made non-blocking")
+    ok(fd)
 
   proc adoptDuplicatedListener*(protoInfo: openArray[byte]): Result[cint, string] =
     ## [SPEC TRANSPORT §8.2.1; TRN-0357..TRN-0359; G331] Reconstructs a
@@ -346,9 +375,17 @@ else:
   ): Result[uint64, string] =
     err("winhandoff is Windows only")
 
+  proc duplicateSocketForHost*(
+      sockFd: cint, targetProcHandle: uint64
+  ): Result[seq[byte], string] =
+    err("winhandoff is Windows only")
+
   proc duplicateListenerForHost*(
       listenerFd: cint, targetProcHandle: uint64
   ): Result[seq[byte], string] =
+    err("winhandoff is Windows only")
+
+  proc adoptDuplicatedCarrier*(protoInfo: openArray[byte]): Result[cint, string] =
     err("winhandoff is Windows only")
 
   proc adoptDuplicatedListener*(protoInfo: openArray[byte]): Result[cint, string] =

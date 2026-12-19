@@ -26,7 +26,7 @@ const
     "logos-core-nim.carrier.v1 process\n" &
     "posix argv: --parent=<pid> [--sandbox] [--group] [--allow-core-dumps]\n" &
     "windows argv: --parent=<pid> --parent-handle=<h> --carrier=<h> [--listener=<h>] " &
-    "[--lock=<h>] [--system=<h>] [--sandbox] [--allow-core-dumps]\n" &
+    "[--lock=<h>] [--system=<h>] [--sandbox] [--group] [--allow-core-dumps]\n" &
     "fd 3: the carrier (or group control channel with --group), a connected AF_UNIX stream socket\n" &
     "fd 4: the provider's listener, or closed (closed with --group)\n" &
     "fd 5: the restart lock (group lock with --group), or closed\n" &

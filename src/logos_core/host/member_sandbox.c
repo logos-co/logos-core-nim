@@ -3,9 +3,8 @@
 
    `host/main.nim`'s `applyInitialSandbox` calls them after it read the
    `sandbox` message and before the platform's sandbox (`sandbox.applySandbox`):
-   the checks first, which change nothing, then the closing, then the apply.
-   The checks are those of `view_host_sandbox.c` steps 2 to 5, which this entry
-   replaces once C2 adds the resource folder and the display (G1120). */
+   the checks first, which change nothing, then the closing, then the apply
+   (G1117-G1120). */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

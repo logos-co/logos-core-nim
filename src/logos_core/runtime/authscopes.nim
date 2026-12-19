@@ -349,7 +349,7 @@ proc enforceable(s: Scope, profile: PermissionProfile, reqPlacement = ""): bool 
         if m.kind == ExecModeKind.Local_transport and not hostedOnly:
           return false
     if s.me.host_groups.isSome:
-      when not defined(posix):
+      when not (defined(posix) or defined(windows)):
         return false
       if s.me.placements.isNone or s.me.placements.get.len != 1 or
           s.me.placements.get[0].kind != PlacementKind.Process:

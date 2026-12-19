@@ -1421,7 +1421,7 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
           Opt.some(@[LcnAppResourceFolder(module: "view_a", path: badPmRes)])
         check parse(cPm).rejects("must not overlap state_root")
 
-  test "[AMEND LOADER §6.1] [AMEND RUNTIME §5.3] [IMPL-DECISION G1300] C3-R6: host_groups CBOR decodeHostConfig validation (POSIX valid + negative, Windows/DirectStaticOnly refusal)":
+  test "[AMEND LOADER §6.1] [AMEND RUNTIME §5.3] [IMPL-DECISION G1300] [IMPL-DECISION G1311] host_groups CBOR decodeHostConfig validation (POSIX/Windows valid + negative, DirectStaticOnly refusal)":
     let dir = work / "host-groups-cbor"
     createDir(dir)
     var c = baseConfig()
@@ -1461,9 +1461,9 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
     when DirectStaticOnly:
       c.host_groups = Opt.some(@[grp("ui", @[mDig])])
       check parse(c).rejects("host_groups is refused")
-    elif not defined(posix):
+    elif not (defined(posix) or defined(windows)):
       c.host_groups = Opt.some(@[grp("ui", @[mDig])])
-      check parse(c).rejects("host_groups is only supported on POSIX")
+      check parse(c).rejects("host_groups is only supported on POSIX and Windows")
     else:
       # Valid host_groups with bootstrap_digest, signer, program, and allow_solo_fallback
       c.host_groups = Opt.some(

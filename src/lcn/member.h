@@ -4,8 +4,8 @@
  * (lcn_host_start), §5 running a member, §6 the hooks, §8 this library, §9 the
  * sandbox entry. DECISIONS G1110-G1119, G1124.
  *
- * Linux and macOS. Build the host program and the Runtime from one core
- * revision: a host refuses a Runtime with another protocol (§4). */
+ * Linux, macOS, and Windows (G1313). Build the host program and the Runtime
+ * from one core revision: a host refuses a Runtime with another protocol (§4). */
 #ifndef LCN_MEMBER_H
 #define LCN_MEMBER_H
 

@@ -34,6 +34,7 @@ import std/[atomics, locks]
 when defined(posix):
   import std/posix
 elif defined(windows):
+  import ../transport/io/sock
   proc exitnow*(code: cint) {.importc: "_exit", header: "<stdlib.h>", noreturn.}
 import results
 import logos_sdk_common/iface/outcome
@@ -97,6 +98,8 @@ type
     when defined(windows):
       parentHandle*: uint64
       selfSid*: array[256, char]
+      sharedWakeEv*: Atomic[uint]
+        ## Windows wake event handle (0 if none) to wake carrierLoop on shared loss
     writer*: CarrierWriter
     nextId: Atomic[uint64]
     lock: Lock
@@ -261,6 +264,10 @@ proc memberCarrierLost*(why: string) =
     if wfd >= 0:
       var b = 1'u8
       discard posix.write(wfd, addr b, 1)
+  elif defined(windows):
+    let ev = hs.sharedWakeEv.load
+    if ev != 0'u:
+      discard winSetEvent(ev)
 
 proc send*(m: LcnCarrierMessage) =
   ## One message to the Runtime; a carrier that cannot take it is lost.

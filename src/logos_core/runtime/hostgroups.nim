@@ -129,8 +129,8 @@ proc validateHostGroupDef*(
   ## [AMEND LOADER §6.1, RUNTIME §5.3] Validates one host-group definition and
   ## returns the normalized copy (with default `controls` filled when a
   ## permission profile is selected and `controls` was omitted).
-  when not defined(posix):
-    return err("host_groups is only supported on POSIX platforms")
+  when not (defined(posix) or defined(windows)):
+    return err("host_groups is only supported on POSIX and Windows platforms")
   if not hasModuleHost:
     return err("host_groups needs module_host")
   if def.name.len == 0 or def.name.len > MaxHostGroupNameBytes:

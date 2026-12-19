@@ -718,8 +718,8 @@ acme.uihealth.ping_response = {
     uiBin = uiWork / "libdemo_ui_backend.so"
     uiCddlPath = uiWork / "demo_ui_backend.cddl"
     uiLcnbdPath = uiWork / "demo_ui_backend.lcnbd"
-    uiMetaPath = uiWork / "basecamp-app.cbor"
-    uiQmlPath = uiWork / "Main.qml"
+    uiMetaPath = uiWork / "app-meta.cbor"
+    uiEntryPath = uiWork / "ui-entry.txt"
     uiIconPath = uiWork / "icon.svg"
     uiPermsPath = uiWork / "permissions.cbor"
     uiEmptyPermsPath = uiWork / "permissions-empty.cbor"
@@ -732,7 +732,7 @@ acme.uihealth.ping_response = {
     uiMetaBytes = encodeCbor(
       cborMap(
         (cbor("display_name"), cbor("Demo UI")),
-        (cbor("main_qml"), cbor("resources/Main.qml")),
+        (cbor("ui_entry"), cbor("resources/ui-entry.txt")),
         (cbor("icon"), cbor("resources/icon.svg")),
         (cbor("backend_module"), cbor("demo_ui_backend")),
       )
@@ -765,7 +765,7 @@ acme.uihealth.ping_response = {
   put(uiCddlPath, uiBackendCddl)
   put(uiLcnbdPath, str(uiLcnbdBytes))
   put(uiMetaPath, str(uiMetaBytes))
-  put(uiQmlPath, "import QtQuick\nItem { property string title: \"Demo\" }\n")
+  put(uiEntryPath, "ui-entry: Demo\n")
   put(uiIconPath, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n")
   put(uiPermsPath, str(uiPermsBytes))
   put(uiEmptyPermsPath, str(encodeCbor(cborArray())))
@@ -795,9 +795,8 @@ acme.uihealth.ping_response = {
       keyPath = keyPath,
       output = outLgx,
       stageOnly = "",
-      resources = @["ui-icon=" & uiIconPath, "qml-main=" & uiQmlPath],
-      dataArtifacts =
-        @["basecamp-app-meta=" & uiMetaPath, "backend-lcnbd=" & uiLcnbdPath],
+      resources = @["ui-icon=" & uiIconPath, "ui-entry=" & uiEntryPath],
+      dataArtifacts = @["app-meta=" & uiMetaPath, "backend-lcnbd=" & uiLcnbdPath],
       schemas = @["backend-cddl=" & uiCddlPath],
       permissionsFile = uiPermsPath,
     ) == 0
@@ -821,10 +820,10 @@ acme.uihealth.ping_response = {
       kinds.add(a.kind)
     check ids ==
       @[
-        "backend-cddl", "backend-lcnbd", "basecamp-app-meta", "demo_ui_backend",
-        "qml-main", "ui-icon",
+        "app-meta", "backend-cddl", "backend-lcnbd", "demo_ui_backend", "ui-entry",
+        "ui-icon",
       ]
-    check kinds == @[akSchema, akData, akData, akModuleBinary, akResource, akResource]
+    check kinds == @[akData, akSchema, akData, akModuleBinary, akResource, akResource]
     check:
       m.contractDocuments.len == 1
       m.contractDocuments[0].schemaArtifact == "backend-cddl"
@@ -1010,7 +1009,7 @@ acme.uihealth.ping_response = {
       keyPath = keyPath,
       output = badOut,
       stageOnly = "",
-      resources = @["dup-id=" & uiQmlPath],
+      resources = @["dup-id=" & uiEntryPath],
       dataArtifacts = @["dup-id=" & uiMetaPath],
     ) == 1
     check packCmd(
@@ -1031,7 +1030,7 @@ acme.uihealth.ping_response = {
       keyPath = keyPath,
       output = badOut,
       stageOnly = "",
-      resources = @["demo_ui_backend=" & uiQmlPath],
+      resources = @["demo_ui_backend=" & uiEntryPath],
     ) == 1
 
     # 5. Malformed ID=PATH spec is rejected.

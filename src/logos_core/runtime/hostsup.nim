@@ -378,8 +378,8 @@ type
     text: string
 
   GroupHostObj* = object
-    ## [AMEND LOADER §6.1] One `--group` Module Host process serving multiple
-    ## admitted members of a configured host group (POSIX only in Phase 3).
+    ## [AMEND LOADER §6.1; G1311-G1312] One `--group` Module Host process
+    ## serving multiple admitted members of a configured host group.
     sup: HostSupervisor
     refs: Atomic[int]
     lock: Lock
@@ -392,9 +392,13 @@ type
     generation: uint64 ## monotonically increasing per group host spawn
     program: int ## index in `sup.programs`, or -1 for `module_host`
     pid: cint
+    when defined(windows):
+      winProc: WinSpawnedProcess
+      winJob: WinJob
+      winExitCode: uint32
     daemonCtlFd, hostCtlFd: cint
     ctlWriter: CarrierWriter
-    lockFd: HostLock ## fd 5 until spawn
+    lockFd: HostLock ## fd 5 (or `--lock` on Windows) until spawn
     spawned, reaped, groupKilled, confirmed, ending, detached, shut, ctlDown,
       operatorStopped: bool
     waitStatus: cint
@@ -414,6 +418,8 @@ type
     lock: HostLock
     done: bool
     rc: cint
+    when defined(windows):
+      errText: FixedText
     next: ptr GroupSpawnReq
 
   ProxyJob = object
@@ -1729,6 +1735,9 @@ when defined(posix) or defined(windows):
     if g.lockFd.isValid:
       closeLock(g.lockFd)
       g.lockFd = InvalidHostLock
+    when defined(windows):
+      closeProcess(g.winProc)
+      closeJob(g.winJob)
     if g.hostCtlFd >= 0:
       discard fdClose(g.hostCtlFd)
     g.ctlWriter.closeWriter()
@@ -1799,7 +1808,10 @@ when defined(posix) or defined(windows):
     if g == nil:
       return
     let s = g.sup
-    var pid: cint = -1
+    when defined(posix):
+      var pid: cint = -1
+    elif defined(windows):
+      var job: WinJob
     withLock s.lock:
       withLock g.lock:
         if g.confirmed:
@@ -1830,12 +1842,19 @@ when defined(posix) or defined(windows):
         if not g.terminating:
           g.terminating = true
           g.termReason = clipText(reason)
-        if g.spawned:
-          pid = g.pid
+        when defined(posix):
+          if g.pid > 0:
+            pid = g.pid
+        elif defined(windows):
+          if g.winJob.handle != 0'u64:
+            job = g.winJob
       broadcast(g.cond)
     when defined(posix):
       if pid > 0 and signalGroup(pid, SIGKILL) == gsRefused:
         refusedSignal(pid, "terminateGroup")
+    elif defined(windows):
+      if job.handle != 0'u64:
+        discard terminateJob(job, WinTerminatedExitCode)
     s.wakeUp()
 
   proc activeGroupLockName*(s: HostSupervisor, groupName: string): Opt[string] =
@@ -1904,11 +1923,12 @@ when defined(posix) or defined(windows):
       module, instance: string,
       outLockName: var string,
   ): Result[GroupHost, string] =
-    ## [AMEND LOADER §6.1, §11; C3-C6, C3-C7] Atomically joins an existing live
-    ## `GroupHost` for `groupName` OR spawns a fresh `--group` Module Host, then
-    ## transfers `h`'s carrier (and optional listener) over fd 3 via SCM_RIGHTS.
-    when not defined(posix):
-      return err("host groups are only supported on POSIX platforms")
+    ## [AMEND LOADER §6.1, §11; C3-C6, C3-C7; G1311-G1312] Atomically joins an
+    ## existing live `GroupHost` for `groupName` OR spawns a fresh `--group`
+    ## Module Host, then transfers `h`'s carrier (and optional listener) via
+    ## SCM_RIGHTS (POSIX) or `WSADuplicateSocketW` (Windows).
+    when not (defined(posix) or defined(windows)):
+      return err("host groups are only supported on POSIX and Windows platforms")
     else:
       if s == nil or s.closing.load:
         return err("the Runtime is closing")
@@ -1969,13 +1989,25 @@ when defined(posix) or defined(windows):
             if lo != loTaken:
               return err("cannot acquire host group restart lock " & spawnLockName)
             var ctlFds: array[2, cint]
-            let sr = socketPair(addr ctlFds)
-            if sr < 0 or setNonblock(ctlFds[0]) < 0:
-              closeLock(lfd)
-              if sr >= 0:
+            when defined(posix):
+              let sr = socketPair(addr ctlFds)
+              if sr < 0 or setNonblock(ctlFds[0]) < 0:
+                closeLock(lfd)
+                if sr >= 0:
+                  discard fdClose(ctlFds[0])
+                  discard fdClose(ctlFds[1])
+                return err("cannot create group control socketpair")
+            elif defined(windows):
+              let pairRes = createCarrierPair($s.carrierDir)
+              if pairRes.isErr:
+                closeLock(lfd)
+                return err("cannot create group control socketpair: " & pairRes.error)
+              ctlFds = pairRes.get
+              if setNonblock(ctlFds[0]) < 0:
+                closeLock(lfd)
                 discard fdClose(ctlFds[0])
                 discard fdClose(ctlFds[1])
-              return err("cannot create group control socketpair")
+                return err("cannot make group control socket non-blocking")
             g = createShared(GroupHostObj)
             g.sup = s
             g.refs.store(1) # supervision list ref
@@ -2052,8 +2084,14 @@ when defined(posix) or defined(windows):
             if h.listenerFd >= 0:
               discard fdClose(h.listenerFd)
               h.listenerFd = -1
-            return
-              err("the group Module Host cannot be started: " & spawnErrorText(req.rc))
+            let spawnErr =
+              when defined(posix):
+                spawnErrorText(req.rc)
+              elif defined(windows):
+                $req.errText
+              else:
+                "unsupported"
+            return err("the group Module Host cannot be started: " & spawnErr)
           # Send group_hello immediately after spawn.
           var proto = carrierProtocol()
           when defined(lcnTestHooks):
@@ -2101,29 +2139,62 @@ when defined(posix) or defined(windows):
             dropGroup(g) # caller ref
             continue # [Rule 12] raced with group end; spawn fresh GroupHost
 
-        # Serialize fd-3 `group_add_member` + `group_member_ack` under `g.joinLock`.
+        # Serialize group control `group_add_member` + `group_member_ack` under `g.joinLock`.
         var ack: GroupAck
         var sendErr = ""
         withLock g.joinLock:
           let hasL = h.listenerFd >= 0
-          let msg = toMessage(
-            LcnCarrierGroupAddMember(
-              member_seq: memberSeq,
-              module: module,
-              module_instance: instance,
-              with_listener: hasL,
+          when defined(posix):
+            let msg = toMessage(
+              LcnCarrierGroupAddMember(
+                member_seq: memberSeq,
+                module: module,
+                module_instance: instance,
+                with_listener: hasL,
+              )
             )
-          )
-          let fRes = frameOf(msg)
-          if fRes.isErr:
-            sendErr = fRes.error
-          else:
-            var passFds = @[h.hostFd]
-            if hasL:
-              passFds.add(h.listenerFd)
-            let sr = g.ctlWriter.sendFrameWithFds(fRes.get, passFds)
-            if sr.isErr:
-              sendErr = sr.error
+            let fRes = frameOf(msg)
+            if fRes.isErr:
+              sendErr = fRes.error
+            else:
+              var passFds = @[h.hostFd]
+              if hasL:
+                passFds.add(h.listenerFd)
+              let sr = g.ctlWriter.sendFrameWithFds(fRes.get, passFds)
+              if sr.isErr:
+                sendErr = sr.error
+          elif defined(windows):
+            var procH: uint64
+            withLock g.lock:
+              procH = g.winProc.procHandle
+            if procH == 0'u64:
+              sendErr = "group host process handle unavailable"
+            else:
+              let dupC = duplicateSocketForHost(h.hostFd, procH)
+              if dupC.isErr:
+                sendErr = dupC.error
+              else:
+                var dupL = Opt.none(seq[byte])
+                if hasL:
+                  let lr = duplicateListenerForHost(h.listenerFd, procH)
+                  if lr.isErr:
+                    sendErr = lr.error
+                  else:
+                    dupL = Opt.some(lr.get)
+                if sendErr.len == 0:
+                  let msg = toMessage(
+                    LcnCarrierGroupAddMember(
+                      member_seq: memberSeq,
+                      module: module,
+                      module_instance: instance,
+                      with_listener: hasL,
+                      win_carrier_proto: Opt.some(dupC.get),
+                      win_listener_proto: dupL,
+                    )
+                  )
+                  let sr = g.ctlWriter.send(msg)
+                  if sr.isErr:
+                    sendErr = sr.error
           if sendErr.len == 0:
             try:
               ack = g.ackCh.recv()
@@ -2170,7 +2241,7 @@ when defined(posix) or defined(windows):
             # [C3-C6] `on_member_add` refused this member alone; peer members live!
             if becameEmpty:
               discard g.ctlWriter.send(toMessage(LcnCarrierGroupShutdown()))
-              discard posix.shutdown(SocketHandle(g.daemonCtlFd), SHUT_WR)
+              discard shutdownWrite(g.daemonCtlFd)
               s.wakeUp()
             dropGroup(g)
             return err("the host program refused to add member: " & ack.text)
@@ -2222,9 +2293,9 @@ when defined(posix) or defined(windows):
     ## [AMEND LOADER §6.1, §9] Detaches a gracefully released (or init-failed)
     ## member from its `GroupHost` without disturbing peers. If `h` was the
     ## last live member, latches `g.ending = true` + `g.detached = true` and
-    ## sends `group_shutdown` on fd 3; returns true when caller must call
-    ## `awaitEndGroup(g)` before completing `release`.
-    when not defined(posix):
+    ## sends `group_shutdown` on the control channel; returns true when caller
+    ## must call `awaitEndGroup(g)` before completing `release`.
+    when not (defined(posix) or defined(windows)):
       return false
     else:
       let g = h.hostGroup()
@@ -2234,14 +2305,17 @@ when defined(posix) or defined(windows):
       defer:
         dropGroup(g)
       let s = h.sup
-      # Wait briefly for `group_member_ended` on fd 3 if host hasn't ended yet.
+      # Wait briefly for `group_member_ended` on control channel if host hasn't ended yet.
       withLock h.lock:
         h.orderly = true
         h.carrierDown = true
       h.stopSender()
       h.releaseAllRemotes()
       h.endDispatches()
-      discard posix.shutdown(SocketHandle(h.daemonFd), SHUT_RDWR)
+      when defined(posix):
+        discard posix.shutdown(SocketHandle(h.daemonFd), SHUT_RDWR)
+      elif defined(windows):
+        discard shutdownBoth(h.daemonFd)
       try:
         h.lane0.send(@[])
       except Exception:
@@ -2261,7 +2335,7 @@ when defined(posix) or defined(windows):
         dropHost(h) # g.members ref
       if becameEmpty:
         discard g.ctlWriter.send(toMessage(LcnCarrierGroupShutdown()))
-        discard posix.shutdown(SocketHandle(g.daemonCtlFd), SHUT_WR)
+        discard shutdownWrite(g.daemonCtlFd)
         s.wakeUp()
         return true
       s.wakeUp()
@@ -2296,6 +2370,8 @@ when defined(posix) or defined(windows):
     h.endDispatches()
     when defined(posix):
       discard posix.shutdown(SocketHandle(h.daemonFd), SHUT_RDWR)
+    elif defined(windows):
+      discard shutdownBoth(h.daemonFd)
     try:
       h.lane0.send(@[])
     except Exception:
@@ -2311,10 +2387,12 @@ when defined(posix) or defined(windows):
       ## [HG-05] Closes ONLY `h`'s individual carrier socket without killing
       ## its `GroupHost` process, exercising Rule 5 (`other` failure kind while
       ## peer members keep running).
-      when defined(posix):
-        if h != nil and h.daemonFd >= 0:
+      if h != nil and h.daemonFd >= 0:
+        when defined(posix):
           discard posix.shutdown(SocketHandle(h.daemonFd), SHUT_RDWR)
-          h.sup.wakeUp()
+        elif defined(windows):
+          discard shutdownBoth(h.daemonFd)
+        h.sup.wakeUp()
 
   proc endIfConfirmed*(h: Host): Opt[HostEnd] =
     withLock h.lock:
@@ -3541,10 +3619,14 @@ when defined(posix) or defined(windows):
         return
       var grpPid: cint = -1
       var ctlFd: cint = -1
+      when defined(windows):
+        var grpProcH: uint64 = 0
       withLock grp.lock:
         groupEnding = grp.ending or grp.terminating or grp.confirmed or grp.ctlDown
         grpPid = grp.pid
         ctlFd = grp.daemonCtlFd
+        when defined(windows):
+          grpProcH = grp.winProc.procHandle
       when defined(posix):
         if not groupEnding and grpPid > 0:
           var st: cint
@@ -3567,6 +3649,30 @@ when defined(posix) or defined(windows):
           if posix.poll(addr p, 1, 0) > 0 and (
             (p.revents and (POLLHUP or POLLERR)) != 0
           ):
+            groupEnding = true
+      elif defined(windows):
+        # On Windows `TerminateProcess` closes the process's socket handles
+        # during `PspExitProcess` slightly before signaling the process object;
+        # wait briefly on the held process handle so a killed GroupHost is
+        # never misclassified as a solo member carrier loss.
+        if not groupEnding and grpProcH != 0'u64:
+          var code: uint32
+          var w = winWaitProcess(uint(grpProcH), 0'u32, addr code)
+          if wouldBlock(w):
+            w = winWaitProcess(uint(grpProcH), 50'u32, addr code)
+          if w == 0:
+            withLock grp.lock:
+              grp.reaped = true
+              grp.winExitCode = code
+              grp.ending = true
+              grp.detached = true
+            groupEnding = true
+          elif not wouldBlock(w):
+            withLock grp.lock:
+              grp.reaped = true
+              grp.winExitCode = WinTerminatedExitCode
+              grp.ending = true
+              grp.detached = true
             groupEnding = true
       if not groupEnding:
         h.sup.confirmMemberAlone(
@@ -3838,7 +3944,7 @@ when defined(posix) or defined(windows):
         return true
       false
 
-  when defined(posix):
+  when defined(posix) or defined(windows):
     proc readGroup(s: HostSupervisor, g: GroupHost, r: var FrameReader) =
       var frames: seq[seq[byte]]
       let (o, why) = readFrames(g.daemonCtlFd, r, frames)
@@ -3939,12 +4045,16 @@ when defined(posix) or defined(windows):
     ) =
       var remaining: seq[Host]
       var gStatus: cint = 0
+      when defined(windows):
+        var gWinCode: uint32 = 0
       withLock s.lock:
         withLock g.lock:
           g.ending = true
           g.detached = true
           g.ctlDown = true
           gStatus = g.waitStatus
+          when defined(windows):
+            gWinCode = g.winExitCode
           var cur = g.members
           g.members = nil
           g.liveMembers = 0
@@ -3961,6 +4071,8 @@ when defined(posix) or defined(windows):
         withLock h.lock:
           if not h.confirmed:
             h.waitStatus = gStatus
+            when defined(windows):
+              h.winExitCode = gWinCode
         var alreadyConfirmed = false
         withLock h.lock:
           alreadyConfirmed = h.confirmed
@@ -3985,37 +4097,74 @@ when defined(posix) or defined(windows):
     proc reapGroupStep(
         s: HostSupervisor, g: GroupHost, readers: var Table[uint, FrameReader]
     ): bool =
-      var pid: cint
-      var reaped: bool
-      withLock g.lock:
-        if not g.spawned:
-          return g.confirmed
-        pid = g.pid
-        reaped = g.reaped
-      if not reaped:
-        var st: cint
-        let w = waitpid(Pid(pid), st, WNOHANG)
-        if w == Pid(pid):
-          withLock g.lock:
-            g.reaped = true
-            g.waitStatus = st
-          reaped = true
-        elif w < 0 and errno == ECHILD:
-          withLock g.lock:
-            g.reaped = true
-          reaped = true
-      if not reaped:
-        return false
-      var killed: bool
-      withLock g.lock:
-        killed = g.groupKilled
-        g.groupKilled = true
-      if not killed and signalGroup(pid, SIGKILL) == gsRefused:
-        refusedSignal(pid, "the reaped group host's process group")
-      if signalGroup(pid, 0) in {gsGone, gsRefused}:
-        s.confirmGroup(g, readers)
-        return true
-      false
+      when defined(posix):
+        var pid: cint
+        var reaped: bool
+        withLock g.lock:
+          if not g.spawned:
+            return g.confirmed
+          pid = g.pid
+          reaped = g.reaped
+        if not reaped:
+          var st: cint
+          let w = waitpid(Pid(pid), st, WNOHANG)
+          if w == Pid(pid):
+            withLock g.lock:
+              g.reaped = true
+              g.waitStatus = st
+            reaped = true
+          elif w < 0 and errno == ECHILD:
+            withLock g.lock:
+              g.reaped = true
+            reaped = true
+        if not reaped:
+          return false
+        var killed: bool
+        withLock g.lock:
+          killed = g.groupKilled
+          g.groupKilled = true
+        if not killed and signalGroup(pid, SIGKILL) == gsRefused:
+          refusedSignal(pid, "the reaped group host's process group")
+        if signalGroup(pid, 0) in {gsGone, gsRefused}:
+          s.confirmGroup(g, readers)
+          return true
+        false
+      elif defined(windows):
+        var ph: uint64
+        var job: WinJob
+        var reaped: bool
+        withLock g.lock:
+          if not g.spawned:
+            return g.confirmed
+          ph = g.winProc.procHandle
+          job = g.winJob
+          reaped = g.reaped
+        if not reaped:
+          var code: uint32
+          let w = winWaitProcess(uint(ph), 0'u32, addr code)
+          if w == 0:
+            withLock g.lock:
+              g.reaped = true
+              g.winExitCode = code
+            reaped = true
+          elif not wouldBlock(w):
+            withLock g.lock:
+              g.reaped = true
+              g.winExitCode = WinTerminatedExitCode
+            reaped = true
+        if not reaped:
+          return false
+        var killed: bool
+        withLock g.lock:
+          killed = g.groupKilled
+          g.groupKilled = true
+        if not killed and job.handle != 0'u64:
+          discard terminateJob(job, WinTerminatedExitCode)
+        let active = jobActiveCount(job)
+        if active.isErr or active.get == 0'u32:
+          s.confirmGroup(g, readers)
+          return true
+        false
 
     proc runGroupSpawns(s: HostSupervisor) =
       var p: ptr GroupSpawnReq
@@ -4025,52 +4174,112 @@ when defined(posix) or defined(windows):
       while p != nil:
         let n = p.next
         let g = p.g
-        var pid: cint = -1
-        let r =
+        when defined(posix):
+          var pid: cint = -1
+          let r =
+            if s.closing.load:
+              cint(-ECANCELED)
+            else:
+              let parent = ParentFlag & $getpid()
+              var argv =
+                [cstring(ProgramName), cstring(parent), cstring(GroupFlag), nil, nil]
+              var ai = 3
+              if s.allowCoreDumps:
+                argv[ai] = cstring(AllowCoreDumpsFlag)
+                inc ai
+              let (path, env, disclaim) =
+                if g.program >= 0 and g.program < s.programCount:
+                  let pr = s.programs[g.program]
+                  (pr.path, pr.env, pr.disclaim)
+                else:
+                  (s.program, s.env, false)
+              var dis = cint(if disclaim: 1 else: 0)
+              when defined(lcnTestHooks):
+                if disclaim and disclaimMissing.exchange(false):
+                  dis = 2
+              lcnHostSpawn(
+                path,
+                cast[cstringArray](addr argv[0]),
+                env,
+                g.hostCtlFd,
+                cint(-1),
+                p.lock,
+                cint(-1),
+                addr pid,
+                dis,
+              )
+          if r == 0:
+            var late = false
+            withLock g.lock:
+              g.pid = pid
+              late = g.terminating
+            if late and signalGroup(pid, SIGKILL) == gsRefused:
+              refusedSignal(pid, "a group host ended before its spawn")
+            if s.closing.load:
+              terminateGroup(g, "the Runtime is closing")
+          withLock s.lock:
+            p.rc = r
+            p.done = true
+            broadcast(s.spawned)
+        elif defined(windows):
+          var r: cint = 0
+          var errMsg = ""
           if s.closing.load:
-            cint(-ECANCELED)
+            r = -1
+            errMsg = "the Runtime is closing"
           else:
-            let parent = ParentFlag & $getpid()
-            var argv =
-              [cstring(ProgramName), cstring(parent), cstring(GroupFlag), nil, nil]
-            var ai = 3
-            if s.allowCoreDumps:
-              argv[ai] = cstring(AllowCoreDumpsFlag)
-              inc ai
-            let (path, env, disclaim) =
-              if g.program >= 0 and g.program < s.programCount:
-                let pr = s.programs[g.program]
-                (pr.path, pr.env, pr.disclaim)
+            var jobRes = createKillOnCloseJob()
+            if jobRes.isErr:
+              r = -1
+              errMsg = jobRes.error
+            else:
+              var job = jobRes.get
+              let (path, progEnv) =
+                if g.program >= 0 and g.program < s.programCount:
+                  let pr = s.programs[g.program]
+                  (pr.path, pr.env)
+                else:
+                  (s.program, s.env)
+              var envSeq: seq[string]
+              var ei = 0
+              while progEnv[ei] != nil:
+                envSeq.add($progEnv[ei])
+                inc ei
+              var groupArgs = @[ParentFlag & $getCurrentProcessId(), GroupFlag]
+              if s.allowCoreDumps:
+                groupArgs.add(AllowCoreDumpsFlag)
+              let spawned = winSpawnHostProc(
+                $path,
+                envSeq,
+                g.hostCtlFd,
+                cint(-1),
+                p.lock,
+                Opt.some(groupArgs),
+                cint(-1),
+                job = job,
+              )
+              if spawned.isErr:
+                closeJob(job)
+                r = -1
+                errMsg = spawned.error
               else:
-                (s.program, s.env, false)
-            var dis = cint(if disclaim: 1 else: 0)
-            when defined(lcnTestHooks):
-              if disclaim and disclaimMissing.exchange(false):
-                dis = 2
-            lcnHostSpawn(
-              path,
-              cast[cstringArray](addr argv[0]),
-              env,
-              g.hostCtlFd,
-              cint(-1),
-              p.lock,
-              cint(-1),
-              addr pid,
-              dis,
-            )
-        if r == 0:
-          var late = false
-          withLock g.lock:
-            g.pid = pid
-            late = g.terminating
-          if late and signalGroup(pid, SIGKILL) == gsRefused:
-            refusedSignal(pid, "a group host ended before its spawn")
-          if s.closing.load:
-            terminateGroup(g, "the Runtime is closing")
-        withLock s.lock:
-          p.rc = r
-          p.done = true
-          broadcast(s.spawned)
+                let wp = spawned.get
+                var late = false
+                withLock g.lock:
+                  g.winProc = wp
+                  g.winJob = job
+                  g.pid = cint(wp.pid)
+                  late = g.terminating
+                if late:
+                  discard terminateJob(job, WinTerminatedExitCode)
+                if s.closing.load:
+                  terminateGroup(g, "the Runtime is closing")
+          withLock s.lock:
+            p.rc = r
+            if r != 0:
+              p.errText = clipText(errMsg)
+            p.done = true
+            broadcast(s.spawned)
         p = n
 
   proc runSpawns(s: HostSupervisor) =
@@ -4329,16 +4538,14 @@ when defined(posix) or defined(windows):
 
   proc superviseLoop(s: HostSupervisor) =
     var readers: Table[uint, FrameReader]
+    var groupReaders: Table[uint, FrameReader]
     when defined(posix):
-      var groupReaders: Table[uint, FrameReader]
       var buf: array[64, byte]
     while true:
       s.runSpawns()
-      when defined(posix):
-        s.runGroupSpawns()
+      s.runGroupSpawns()
       var live, watched: seq[Host]
-      when defined(posix):
-        var liveGroups, watchedGroups: seq[GroupHost]
+      var liveGroups, watchedGroups: seq[GroupHost]
       var stop: bool
       withLock s.lock:
         var p = s.hosts
@@ -4346,12 +4553,11 @@ when defined(posix) or defined(windows):
           retain(p)
           live.add(p)
           p = p.next
-        when defined(posix):
-          var gp = s.groups
-          while gp != nil:
-            retainGroup(gp)
-            liveGroups.add(gp)
-            gp = gp.next
+        var gp = s.groups
+        while gp != nil:
+          retainGroup(gp)
+          liveGroups.add(gp)
+          gp = gp.next
         # Under the lock: a spawn admitted before the close is run (refused).
         stop =
           s.closing.load and live.len == 0 and s.spawns == nil and s.groups == nil and
@@ -4364,21 +4570,19 @@ when defined(posix) or defined(windows):
           down = h.carrierDown
         if not down:
           watched.add(h)
-      when defined(posix):
-        for g in liveGroups:
-          if cast[uint](g) notin groupReaders:
-            groupReaders[cast[uint](g)] = newCarrierReader()
-          var watchCtl = false
-          withLock g.lock:
-            watchCtl = g.spawned and not g.ctlDown and g.daemonCtlFd >= 0
-          if watchCtl:
-            watchedGroups.add(g)
+      for g in liveGroups:
+        if cast[uint](g) notin groupReaders:
+          groupReaders[cast[uint](g)] = newCarrierReader()
+        var watchCtl = false
+        withLock g.lock:
+          watchCtl = g.spawned and not g.ctlDown and g.daemonCtlFd >= 0
+        if watchCtl:
+          watchedGroups.add(g)
       if stop:
         for h in live:
           dropHost(h)
-        when defined(posix):
-          for g in liveGroups:
-            dropGroup(g)
+        for g in liveGroups:
+          dropGroup(g)
         break
       when defined(posix):
         var fds = newSeq[TPollfd](1 + watched.len + watchedGroups.len)
@@ -4404,10 +4608,13 @@ when defined(posix) or defined(windows):
             except KeyError:
               discard
       elif defined(windows):
-        var fds = newSeq[cint](watched.len)
-        var ready = newSeq[uint8](watched.len)
+        let total = watched.len + watchedGroups.len
+        var fds = newSeq[cint](total)
+        var ready = newSeq[uint8](total)
         for i, h in watched:
           fds[i] = h.daemonFd
+        for j, g in watchedGroups:
+          fds[watched.len + j] = g.daemonCtlFd
         let fdPtr =
           if fds.len > 0:
             addr fds[0]
@@ -4421,6 +4628,12 @@ when defined(posix) or defined(windows):
         var woke: cint = 0
         discard
           winPollSockets(s.wakeEv, fdPtr, cint(fds.len), 0, TickMs, rdPtr, addr woke)
+        for j, g in watchedGroups:
+          if ready[watched.len + j] != 0'u8:
+            try:
+              s.readGroup(g, groupReaders[cast[uint](g)])
+            except KeyError:
+              discard
         for i, h in watched:
           if ready[i] != 0'u8:
             try:
@@ -4447,24 +4660,22 @@ when defined(posix) or defined(windows):
           readers.del(cast[uint](h))
           if s.unlistHost(h):
             dropHost(h) # the supervision list's
-      when defined(posix):
-        for g in liveGroups:
-          if s.reapGroupStep(g, readers):
-            groupReaders.del(cast[uint](g))
-            withLock s.lock:
-              var gp = addr s.groups
-              while gp[] != nil:
-                if gp[] == g:
-                  gp[] = g.next
-                  g.next = nil
-                  break
-                gp = addr gp[].next
-            dropGroup(g) # supervision list ref
+      for g in liveGroups:
+        if s.reapGroupStep(g, readers):
+          groupReaders.del(cast[uint](g))
+          withLock s.lock:
+            var gp = addr s.groups
+            while gp[] != nil:
+              if gp[] == g:
+                gp[] = g.next
+                g.next = nil
+                break
+              gp = addr gp[].next
+          dropGroup(g) # supervision list ref
       for h in live:
         dropHost(h)
-      when defined(posix):
-        for g in liveGroups:
-          dropGroup(g)
+      for g in liveGroups:
+        dropGroup(g)
 
   proc superviseMain(s: HostSupervisor) {.thread.} =
     superviseLoop(s)
