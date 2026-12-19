@@ -167,49 +167,6 @@ On macOS Seatbelt's default deny covers signals (to the host itself only) and me
 metadata reads, staged libraries and guard rails above hold there as well. The other items were not
 checked on macOS.
 
-## The view host (Basecamp's QML views; G1060–G1069)
-
-A view's QML can write any file its process can, so Basecamp runs an app's views in a separate
-process, its view host, and that process confines itself with core's entry before Qt starts:
-`lcn_view_host_confine` (`src/logos_core/host/view_host_sandbox.h`; the flake's `view-host-sandbox`
-output). The policy is core's and applies the backends' Linux sandbox above with no network and no
-process spawn. Linux only, at the same floor (Landlock ABI 3); elsewhere the probe answers 0, the entry
-refuses, and Basecamp opens only stated apps, in its own process (G1064).
-
-| Grant | Access |
-|---|---|
-| the host's own directory (from `/proc/self/exe`); `/nix/store` when the host is a store path; `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, `/etc/ld.so.cache` | read + execute |
-| the app's verified UI resource (the app root); Basecamp's vetted QML libraries | read only |
-| core's system paths: fonts (`/etc/fonts`, `/usr/share/fontconfig`, `/usr/share/fonts`, `/usr/local/share/fonts`, `/var/cache/fontconfig`) and the time zone (`/etc/localtime`, `/usr/share/zoneinfo`), each resolved and skipped when absent | read only |
-| a private writable directory, only if Basecamp passes one (none is: the real host needs none, measured) | read + write, no execute |
-| `/dev/null` | read + write |
-| `/dev/zero`, `/dev/urandom`, `/proc/self/{maps,stat,statm,exe}` | read |
-| its kept descriptors: connected local stream or sequenced-packet sockets (the Wayland connection, the control socket, the view connection, stdout and stderr) | already open |
-
-The entry refuses, changing nothing, unless the process has one thread, descriptor 0 is `/dev/null`,
-descriptors 1, 2 and the kept ones are connected `AF_UNIX` stream or sequenced-packet sockets that are
-not listening, every path is canonical and present, and the app root is a directory holding neither
-the host's own directory nor a `read_only` path; every other descriptor is closed, and if
-`close_range` is refused the entry refuses. A module cannot make a datagram pair: the backends'
-filter lets `socketpair` make `AF_UNIX` stream and sequenced-packet pairs only (G1070), so no datagram
-socket exists in a view host to send to a path-named socket outside.
-
-**What a confined view host still reaches** (G1068), besides what the list above names for backends:
-
-- **Its three sockets.** Native code in the host can write any byte on them: the shell's Wayland server
-  (in the shell's process: a fault there is the way out), the control socket's parser, and the view
-  connection. Clipboard, drag and drop and input methods are the shell's compositor's to grant.
-- **Loading a library is not execute.** A readable file can be mapped as code; the loaded code runs
-  under the same filter and grants (G1061).
-- **No GPU and no screen reader.** There is no `/dev/dri`, so views render in software, and no D-Bus,
-  so AT-SPI cannot see a confined view's controls.
-- **No icon or cursor theme, no system MIME database.** `/usr/share/icons` and `/usr/share/mime` are not
-  granted (the measured run, G1061): a view's theme icons and cursor shapes fall back, and Qt uses its
-  built-in MIME database. They stay off the list (Fable's view-host review).
-- **No fonts of a person's own.** The host has no home and nothing under a home is granted, so fonts a
-  person installed for themselves (`~/.local/share/fonts`, `~/.fonts`) do not show in a view; the
-  system's fonts do.
-
 ## A host program's sandbox entry (G1117–G1120)
 
 A host program of its own (docs/HOST-PROGRAM.md §9) confines itself with the kit's entry,
@@ -224,8 +181,7 @@ it brings itself, never a widening of network, process creation or limits:
   are not listening, above 2 and none of the member's own.
 
 The entry refuses, changing nothing, unless the process has one thread and made one member; every
-other descriptor is closed; a refusal ends the host. The view host's entry above stays until the
-refactor's step C2 maps it onto this one (G1120).
+other descriptor is closed; a refusal ends the host. [G1117–G1120, G1321]
 
 ## `logos-core-nim.host-ambient`
 

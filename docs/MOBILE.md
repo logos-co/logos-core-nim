@@ -117,3 +117,9 @@ Every Android and iOS embedding host **must** follow these rules (enforced in `l
 | Memory (idle -> after Step 3) | PSS `157.5 MiB` -> `179.4 MiB` (RSS `275.0` -> `297.9 MiB`) | RSS `290.3 MiB` -> `318.3 MiB` |
 | Open FDs / threads / `RLIMIT_NOFILE` | `153` fds, `60` threads, limit `32768` | `49` fds, `58 -> 53` threads, limit `256 -> 4096 -> 6400` |
 | `G106` isolation (all 6 libs, both ABIs/targets) & `G340` signals | 0 clashes, signals equal across all snapshots | 0 clashes, signals equal across all snapshots |
+
+## 8. Post-C3 / Phase 6 `direct_static` Verification & Scope Boundary (`G1320`)
+
+- **Core `-d:lcnDirectStaticOnly` & Android NDK API 33 verification:** Re-verified after Phase 3 (`C3` host groups) and Phase 6 (`WS6-1` Windows host groups, `WS6-6` Stage R-A cleanup): `test_direct_static`, `logos-runtime-android-x86_64`, `logos-runtime-android-arm64`, `no-test-hooks-android`, `mobile-list`, and `mobile-paths` all pass with zero forbidden `dlopen`/`dlsym`/`posix_spawn`/`fork`/`exec*` symbols in `liblogos_runtime.so`, and `DirectStaticOnly` refuses `host_groups`, `host_programs`, and `host_channels` at decode time (`host_config.nim`).
+- **`logos-core-mobile-demo` provenance:** `logos-core-mobile-demo` remains pinned to the pre-overlay `v0.6.x` line until the spec owner answers `logos-lips` `98328ef0` (rebuilding its remote client against `v0.7.0-rc` moves its Runtime Control contract root under `D32` / `Q-E` Option 1).
+- **Out-of-scope / unreviewed:** Mobile GUI host builds (Android/iOS) were not reviewed in Phase 6 and remain out of scope (`G1320`).

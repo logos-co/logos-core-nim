@@ -1,9 +1,9 @@
 # Host programs and the host kit
 
-**Draft 2 (2026-12-16), for one member per host.** Step C1 of the Basecamp refactor
-(`basecamp-refactor-plan.md` §3, phase 1). Specs at `6cac8335`; `l.N` is a line of the named spec at that
-revision. Host groups (several members in one host) are not in this revision of the document: a host program
-serves exactly one module instance (LOADER l.200). Rows: G1110–G1128. Draft 2 takes in Fable's review of draft 1.
+**Contract for custom host programs and shared host groups.** Specs at `6cac8335` plus provisional `[D32]`
+shared-module-host overlay (`98328ef0`); `l.N` is a line of the named spec at `6cac8335`.
+Rows: G1110–G1137 (single-member host kit, host channels, resource folders, display sandbox),
+G1300–G1306 (POSIX host groups), G1311–G1314 (Windows host groups and UCRT `lcn_member.dll`).
 
 A **host program** is the program the Module Loader starts for a `hosted_dynamic` realization. Core ships one,
 `logos-module-host` (the plain host). A deployment may name others in protected configuration and choose one per
@@ -50,9 +50,15 @@ The Runtime's supervision starts it (`runtime/hostsup.nim`, `runtime/hostspawn.c
 | process | a process group of its own; every signal unblocked; SIGPIPE, SIGTERM, SIGINT and SIGHUP at their defaults; started with `posix_spawn`, never `fork` |
 | macOS only | with `disclaim_responsibility` set for the program (§7), the spawn disclaims responsibility, so the system's privacy prompts name the program's own bundle whatever started the Runtime [G1101, G1123] |
 
-**On Windows** the plain host is the only host program in this revision: the kit's C library is not published
-there (§8). The arguments carry the handles (`--carrier=`, `--parent-handle=`, `--listener=`, `--lock=`,
-`--system=`), as `host/main.nim` reads them today.
+**On Windows** both the plain host (`logos-module-host.exe`) and custom host programs linking `lcn_member.dll`
+(`LCN_MEMBER_API_VERSION 3`, UCRT cross-built via `lib.mkLcnMember`; G1313–G1314) are supported for both solo
+(`process`) and `--group` shared-host realizations. The arguments carry the handles (`--parent=<pid>`,
+`--parent-handle=<h>`, `--carrier=<h>`, `--lock=<h>`, plus `--listener=<h>` and `--system=<h>` in solo mode, or
+`--group` in group mode). In `--group` mode, `lcn.carrier_group_add_member` transfers each joining member's
+connected `AF_UNIX` carrier (and optional provider listener) in-band via `WSADuplicateSocketW`
+(`win_carrier_proto` / `win_listener_proto`, TRN-0358 live target-process handle authentication, G1311), and
+the group host runs inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object (G1312). `lcn_member_sandbox`
+fails closed on Windows (G998), and `host_channels` remain POSIX-only (C2).
 
 ## 3. What a host program must do first: the process duties
 
@@ -102,8 +108,8 @@ the carrier itself. The kit does.
 - **The Runtime never loses the refusal.** It sends `hello` and goes on without waiting; when a later write fails
   because the host has already ended, it reads lane 0 before reporting the end, and `hello_refused` is an orderly
   end whose message the record keeps. [G1128]
-- **So the Runtime and every host program must come from one core revision.** Basecamp's flake follows the core
-  revision logosd is built with.
+- **So the Runtime and every host program must come from one core revision.** Downstream flakes follow the core
+  revision the Runtime is built with.
 - **Then**, for a `sandbox` placement, the `sandbox` message (§9); then `init`, and the instance's lane-0, lane-1
   and lane-2 traffic as `carrier.cddl` describes.
 - **`init` carries the accepted artifact's digest** (`artifact_hash`, 32 bytes, and `hash_suite`), the values the
@@ -343,17 +349,20 @@ const char *lcn_member_protocol(void);   /* §4's identifier */
   (`lcn_sandbox_extra_t` version 1; `lcn_member_hooks_t` version 2; `lcn_member_fds_t` and `lcn_group_hooks_t`
   version 3) is refused, and so is a
   larger one, which comes from a newer header than the library (§4: build both from one core revision).
-- **Host groups (`--group`, `lcn_group_run`, `LCN_MEMBER_API_VERSION 3`; [G1300–G1302]).** When the Runtime starts a
-  shared group host (`host_groups`, `placement: "process"` on POSIX), it passes `--group` (setting
-  `lcn_member_fds_t.group = 1`; never combined with `--sandbox`). The host program calls `lcn_group_run`, which
-  accepts member additions over the group control carrier (`group_add_member` carrying the Runtime-authenticated
-  `module` and `instance` identifiers plus transferred `carrier`/`listener` fds), invokes optional
-  `group_hooks->on_member_add` to customize per-member `out_hooks` (e.g., distinct `host_data`), runs each member
-  on its own thread with `LCN_MEMBER_RETURN | LCN_MEMBER_SHARED` (never unmapping loaded member code while the group
-  runs, `LDR-A013`), and invokes `group_hooks->on_member_remove` after each member thread finishes. Inside any
-  member-scoped callback (`before_load`, `run_on_main`, `on_channel`, or module lifecycle code invoked via
-  `run_on_main` on the main thread), `lcn_current_member_host_data()` returns the active member's `host_data`
-  (or `NULL` outside a member scope).
+- **Host groups (`--group`, `lcn_group_run`, `LCN_MEMBER_API_VERSION 3`; [G1300–G1302, G1311–G1314]).** When the
+  Runtime starts a shared group host (`host_groups`, `placement: "process"` on POSIX and Windows), it passes
+  `--group` (setting `lcn_member_fds_t.group = 1`; never combined with `--sandbox`). The host program calls
+  `lcn_group_run`, which accepts member additions over the group control carrier (`group_add_member` carrying the
+  Runtime-authenticated `module` and `instance` identifiers plus transferred `carrier`/`listener` descriptors via
+  `SCM_RIGHTS` on POSIX or `WSADuplicateSocketW` `win_carrier_proto`/`win_listener_proto` on Windows), invokes
+  optional `group_hooks->on_member_add` to customize per-member `out_hooks` (e.g., distinct `host_data`), runs each
+  member on its own thread with `LCN_MEMBER_RETURN | LCN_MEMBER_SHARED` (never unmapping loaded member code while
+  the group runs, `LDR-A013`), and invokes `group_hooks->on_member_remove` after each member thread finishes. On
+  Windows, `groupRun` always adopts duplicated handles upfront and closes them via `fdClose` on any `on_member_add`
+  refusal (`gaError`) so refused admissions never leak sockets (`P6-C4`). Inside any member-scoped callback
+  (`before_load`, `run_on_main`, `on_channel`, or module lifecycle code invoked via `run_on_main` on the main
+  thread), `lcn_current_member_host_data()` returns the active member's `host_data` (or `NULL` outside a member
+  scope).
 - **`lcn_member_new` refuses fd 0, 1 or 2** as `listener`, `lock` or `system`: none is -1, and only a struct left
   at zero names them.
 - **The library holds its own Nim runtime,** started when it is loaded, and installs no signal handler (built
@@ -364,7 +373,11 @@ const char *lcn_member_protocol(void);   /* §4's identifier */
 - **Nix:** `packages.<system>.lcn-member`, or `lib.mkLcnMember { pkgs }` to build it from another nixpkgs (common's
   Nim overlay applied to it; whether Nim and the locked dependencies build there is the caller's check).
 - **Build the host program and the Runtime from one core revision** (§4).
-- **Windows:** not published in this revision. The plain host there links the same member code.
+- **Windows (`G1313`–`G1314`):** `lib.mkLcnMember { pkgs }` cross-builds UCRT `bin/lcn_member.dll` +
+  `lib/liblcn_member.dll.a` (verified by `checks.x86_64-linux.lcn-member-windows-ucrt`: UCRT `api-ms-win-crt-*`
+  only, zero `msvcrt.dll`, exact 8 `lcn_*` exports, zero test hooks). `LCN_MEMBER_API_VERSION 3` stays ABI-identical
+  across Linux, macOS, and Windows by holding Windows `parentHandle`/`lockHandle` process-globally after
+  `lcn_host_start`; `lcn_member_sandbox` fails closed with `-1` (`G998`).
 
 ## 9. The sandbox entry
 
@@ -406,10 +419,9 @@ process has one thread: before it starts a toolkit, a thread pool or anything el
   made another member, and `lcn_member_new` refuses after it. [G1118]
 - **One thread.** The entry refuses to run in a process with more than one thread: Landlock binds the calling
   thread, and a thread started before it would run unconfined. [G1119]
-- **What comes later (C2).** A module's resource folder in the `sandbox` message, from protected configuration
-  (PM l.1181-1183), since it arrives only in `init`, after the sandbox; and the display permission (one connected
-  local socket to a display provider, plus the system's font paths). With those two, this entry replaces
-  `host/view_host_sandbox.c`, which Basecamp's current view host calls until the refactor's end. [G1120]
+- **Resource folder & display integration (C2, G1133–G1136).** The `sandbox` message carries an optional
+  read-only `resource_dir` (from protected `resource_folders`) and optional `display: true` (Linux Landlock
+  ABI ≥ 3 font/timezone rules), replacing the retired legacy Linux sandbox C helper (G1321). [G1120, G1133–G1136]
 - **Off Linux and macOS** the entry refuses: Windows advertises no `sandbox` placement (G998).
 
 ## 10. What a host program must not do

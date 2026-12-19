@@ -15,7 +15,7 @@ We conclude with a short recipe for pointing the same standalone C++20 host appl
 
 ## Architecture Overview
 
-When you host Logos Core directly inside your own standalone application instead of running inside Logos Basecamp or `logosd`:
+When you host Logos Core directly inside your own standalone application instead of running inside a host application or `logosd`:
 
 1. **Bundle the runtime and modules with Nix:** A single `flake.nix` compiles `liblogos_runtime` (which exposes the 6-function C Host Embedding API in `logos_runtime.h`), builds and audits your Rust and C++20 module shared libraries (`mkLogosRustModule` and `mkLogosCppModule`), and compiles your C++20 `host_app` alongside a C++20 configuration generator (`gen_config`) that emits deterministic-CBOR `logos-core-nim.app-config.v1` bundles using header-only `logos-sdk-cpp`.
 2. **Start Logos Core at application startup:** Your C++20 host creates a Runtime handle (`logos_runtime_create`), registers static module symbol tables (`logos_runtime_register_binding`), and boots the Runtime (`logos_runtime_start`). Logos Core manages its own worker threads and leaves your application's main loop and signal handlers untouched.
