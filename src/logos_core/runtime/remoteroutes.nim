@@ -66,21 +66,22 @@ func listenerEndpoint*(key: openArray[byte]): string =
     result.add(hex[int(b shr 4)])
     result.add(hex[int(b and 15)])
 
-func profileOf*(a: LogosNSRuntimeControlRemoteListenerAddress): string =
-  ## [SPEC TRANSPORT l.1183-1184] The profile the address's transport selects.
-  if a.isQuic: RemoteQuic else: RemoteTlsTcp
+func profileOf*(a: LogosNSRuntimeRemoteListenerAddress): string =
+  ## [SPEC TRANSPORT l.1183-1184] The profile the address names.
+  rcaddress.profileOf(a)
 
 func withProfile*(
-    a: LogosNSRuntimeControlRemoteListenerAddress
-): LogosNSRuntimeControlRemoteListenerAddress =
-  ## [SPEC RUNTIME l.2886-2887] The descriptor's endpoint: `profile` present.
+    a: LogosNSRuntimeRemoteListenerAddress
+): LogosNSRuntimeRemoteListenerAddress =
+  ## [SPEC RUNTIME l.2886-2887] `profile` is required in `513c8faa`; preserve it
+  ## if non-empty, otherwise fill the Mutual profile for its transport.
   result = a
   if a.isQuic:
-    result.arm_logos_NS_runtime_control_Quic_runtime_address.profile =
-      Opt.some(RemoteQuic)
+    if result.arm_logos_NS_runtime_Quic_runtime_address.profile.len == 0:
+      result.arm_logos_NS_runtime_Quic_runtime_address.profile = RemoteQuic
   else:
-    result.arm_logos_NS_runtime_control_Tls_tcp_runtime_address.profile =
-      Opt.some(RemoteTlsTcp)
+    if result.arm_logos_NS_runtime_Tls_tcp_runtime_address.profile.len == 0:
+      result.arm_logos_NS_runtime_Tls_tcp_runtime_address.profile = RemoteTlsTcp
 
 func remoteBindingOf*(r: Route, key: openArray[byte], source: string): RouteBinding =
   ## [SPEC TRANSPORT l.1032-1034; RUNTIME l.2902-2904] What a remote ticket
@@ -101,7 +102,7 @@ func legBindingOf*(b: RouteBinding, endpoint, module, session: string): RouteBin
   result.leg = session
 
 func remoteDescriptor*(
-    address: LogosNSRuntimeControlRemoteListenerAddress,
+    address: LogosNSRuntimeRemoteListenerAddress,
     runtimeId, provider: string,
     t: RouteTicket,
 ): LogosNSRuntimeControlInvocationDescriptor =
@@ -117,7 +118,7 @@ func remoteDescriptor*(
 
 func liveRemote*(
     rec: LogosNSRuntimeControlRouteRecord,
-    address: LogosNSRuntimeControlRemoteListenerAddress,
+    address: LogosNSRuntimeRemoteListenerAddress,
     runtimeId: string,
     t: RouteTicket,
 ): LogosNSRuntimeControlRouteRecord =

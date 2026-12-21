@@ -324,16 +324,11 @@ func fromRc(p: LogosNSModuleConfigurationProvenance): Provenance =
   of LogosNSModuleConfigurationProvenanceKind.Runtime_control_update:
     pvRuntimeControlUpdate
 
-func valueCommitment(r: ValueRecord): LogosNSModuleConfigurationValueCommitment =
-  LogosNSModuleConfigurationValueCommitment(
-    schema_subtree_root: @(r.commitment.subtreeRoot), value_root: @(r.valueRoot)
-  )
-
 func metadata*(r: ValueRecord): LogosNSModuleConfigurationValueRecordMetadata =
   ## [SPEC CONFIG §9] A record without its value (CFG-0058, CFG-0108).
   LogosNSModuleConfigurationValueRecordMetadata(
     schema_commitment: toRc(r.commitment),
-    value_commitment: r.valueCommitment,
+    value_root: @(r.valueRoot),
     value_revision: r.valueRevision,
     provenance: toRc(r.provenance),
   )
@@ -343,7 +338,7 @@ proc toRc*(r: ValueRecord): LogosNSModuleConfigurationValueRecord =
   LogosNSModuleConfigurationValueRecord(
     value: r.value.toBytes,
     schema_commitment: toRc(r.commitment),
-    value_commitment: r.valueCommitment,
+    value_root: @(r.valueRoot),
     value_revision: r.valueRevision,
     provenance: toRc(r.provenance),
   )
@@ -422,7 +417,7 @@ proc placeholder(r: ValueRecord): LogosNSModuleConfigurationValueRecord =
   LogosNSModuleConfigurationValueRecord(
     value: @[0'u8],
     schema_commitment: toRc(r.commitment),
-    value_commitment: r.valueCommitment,
+    value_root: @(r.valueRoot),
     value_revision: high(uint64),
     provenance: toRc(r.provenance),
   )
@@ -481,9 +476,7 @@ proc encodeStored*(s: ConfigState): (seq[byte], seq[byte]) =
 
 proc fromRc(r: LogosNSModuleConfigurationValueRecord): Result[ValueRecord, string] =
   let commitment = ?fromRc(r.schema_commitment)
-  if r.value_commitment.schema_subtree_root != @(commitment.subtreeRoot):
-    return err("a value record's two subtree roots differ")
-  let valueRoot = ?digestOf(r.value_commitment.value_root)
+  let valueRoot = ?digestOf(r.value_root)
   # The blob last: nothing fails after it.
   ok(
     ValueRecord(

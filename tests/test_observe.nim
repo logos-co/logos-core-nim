@@ -542,7 +542,9 @@ suite "run.rc: list_routes (RUNTIME §9.3 l.3219-3223, l.3230-3271)":
     check got.routes.mapIt(it.route) == e.routes().mapIt(it.route).sorted()
     for r in got.routes:
       check r.invocation.isNone
-      check r.consumer == e.address("c")
+      check r.consumer.kind ==
+        LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address
+      check r.consumer.arm_logos_NS_runtime_Module_instance_address == e.address("c")
       check r.target_provider.runtime_instance_id == Opt.some(rt)
       check r.module == "meter_module"
       check r.instance == Opt.some("m")

@@ -176,22 +176,21 @@ when defined(posix) or defined(windows):
       if cfg.mode == smBadDescWrongRuntime: cfg.wrongRuntimeId else: cfg.serverId
     let endpoint =
       if cfg.mode == smBadDescQuic:
-        LogosNSRuntimeControlRemoteListenerAddress(
+        LogosNSRuntimeRemoteListenerAddress(
           kind:
-            LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Quic_runtime_address,
-          arm_logos_NS_runtime_control_Quic_runtime_address: LogosNSRuntimeControlQuicRuntimeAddress(
-            host: "127.0.0.1",
-            port: t.port,
-            profile: Opt.some("logos.remote.quic"),
-            alpn: Opt.some("logos.remote.quic"),
+            LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address,
+          arm_logos_NS_runtime_Quic_runtime_address: LogosNSRuntimeQuicRuntimeAddress(
+            host: "127.0.0.1", port: t.port, profile: "logos.remote.quic"
           ),
         )
       else:
-        LogosNSRuntimeControlRemoteListenerAddress(
+        LogosNSRuntimeRemoteListenerAddress(
           kind:
-            LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-          arm_logos_NS_runtime_control_Tls_tcp_runtime_address: LogosNSRuntimeControlTlsTcpRuntimeAddress(
-            host: "127.0.0.1", port: (if cfg.descPort > 0: cfg.descPort else: t.port)
+            LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+          arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
+            host: "127.0.0.1",
+            port: (if cfg.descPort > 0: cfg.descPort else: t.port),
+            profile: "logos.remote.tls-tcp",
           ),
         )
     var tk = newSeq[byte](32)
@@ -203,8 +202,12 @@ when defined(posix) or defined(windows):
     LogosNSRuntimeControlRouteRecord(
       route: routeId,
       module: cfg.providerName,
-      consumer: LogosNSRuntimeModuleInstanceAddress(
-        runtime_instance_id: cfg.clientId, module_instance_id: "c1"
+      consumer: LogosNSRuntimeConsumerReference(
+        kind:
+          LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address,
+        arm_logos_NS_runtime_Module_instance_address: LogosNSRuntimeModuleInstanceAddress(
+          runtime_instance_id: cfg.clientId, module_instance_id: "c1"
+        ),
       ),
       target_provider: LogosNSRuntimeModuleProviderAddress(
         runtime_instance_id: Opt.some(cfg.serverId), provider: "p-scripted"
@@ -502,20 +505,17 @@ when defined(posix) or defined(windows):
             if cfg.contQuic:
               LogosNSRuntimeControlRuntimeAddress(
                 kind:
-                  LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Quic_runtime_address,
-                arm_logos_NS_runtime_control_Quic_runtime_address: LogosNSRuntimeControlQuicRuntimeAddress(
-                  host: "127.0.0.1",
-                  port: cfg.contPort,
-                  profile: Opt.some("logos.remote.quic"),
-                  alpn: Opt.some("logos.remote.quic"),
+                  LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Quic_runtime_address,
+                arm_logos_NS_runtime_Quic_runtime_address: LogosNSRuntimeQuicRuntimeAddress(
+                  host: "127.0.0.1", port: cfg.contPort, profile: "logos.remote.quic"
                 ),
               )
             else:
               LogosNSRuntimeControlRuntimeAddress(
                 kind:
-                  LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-                arm_logos_NS_runtime_control_Tls_tcp_runtime_address: LogosNSRuntimeControlTlsTcpRuntimeAddress(
-                  host: "127.0.0.1", port: cfg.contPort
+                  LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+                arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
+                  host: "127.0.0.1", port: cfg.contPort, profile: "logos.remote.tls-tcp"
                 ),
               )
           let cont = LogosNSRuntimeControlRouteContinuation(

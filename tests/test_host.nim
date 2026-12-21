@@ -18,6 +18,7 @@ from logos_sdk_common/contracts/rc_arms import accepted, refusal
 import
   ../src/logos_core/runtime/[engine, host, host_config, host_config_types],
   logos_sdk_common/contracts/rc_types
+import ../src/logos_core/authority/logos_capability_authority_types as ca_types
 from ../src/logos_core/runtime/authscopes import AuthorityModule, caRoots
 from ../src/logos_core/loader/contract import LoaderInstanceId, LoaderModuleName
 from ../src/logos_core/runtime/plumbing import
@@ -2215,18 +2216,20 @@ when not DirectStaticOnly and defined(posix):
     var root = ContractRoot(
       acceptContractSet(docs[0], docs[1], docs[2], AcceptOptions(system: true)).tryGet.primary.root
     )
-    let ep = encode(
-      LogosNSRuntimeControlRuntimeEndpoint(
-        runtime_instance_id: Opt.some(parties.peer.id),
-        address: LogosNSRuntimeControlRuntimeAddress(
+    let ep = ca_types.encode(
+      ca_types.LogosNSCapabilityAuthorityRemoteBindingInput(
+        runtime_instance_id: parties.peer.id,
+        address: ca_types.LogosNSRuntimeRemoteListenerAddress(
           kind:
-            LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-          arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
-            LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+            ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+          arm_logos_NS_runtime_Tls_tcp_runtime_address: ca_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+            host: "127.0.0.1", port: port, profile: "logos.remote.tls-tcp"
+          ),
         ),
       )
     ).tryGet
     var outB: LogosRuntimeControlBinding
+    var validUntil: uint64 = 0
     let t0 = getMonoTime()
     let r = rc.vtable.connectRemote(
       rc,
@@ -2234,6 +2237,7 @@ when not DirectStaticOnly and defined(posix):
       csize_t(ep.len),
       addr root,
       addr outB,
+      addr validUntil,
     )
     result.ms = (getMonoTime() - t0).inMilliseconds
     result.code = ErrorCode(r.code)
@@ -3241,34 +3245,39 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
     let bad = @[0xFF'u8]
     var root: ContractRoot
     var outBinding: LogosRuntimeControlBinding
+    var validUntil: uint64 = 0
     let rBad = rc.vtable.connectRemote(
       rc,
       cast[ptr UncheckedArray[uint8]](unsafeAddr bad[0]),
       csize_t(bad.len),
       addr root,
       addr outBinding,
+      addr validUntil,
     )
     check ErrorCode(rBad.code) == ecInvalidParams
     check rBad.detail != nil and rBad.detailLen > 0
     check outBinding.vtable == nil
     # Well-formed remote tls-tcp endpoint -> NOT_AUTHORISED (no remote hooks).
-    let ep = encode(
-      LogosNSRuntimeControlRuntimeEndpoint(
-        runtime_instance_id: Opt.some("5d2e8c71-3a4b-4e6f-9a1b-2c3d4e5f6a02"),
-        address: LogosNSRuntimeControlRuntimeAddress(
+    let ep = ca_types.encode(
+      ca_types.LogosNSCapabilityAuthorityRemoteBindingInput(
+        runtime_instance_id: "5d2e8c71-3a4b-4e6f-9a1b-2c3d4e5f6a02",
+        address: ca_types.LogosNSRuntimeRemoteListenerAddress(
           kind:
-            LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-          arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
-            LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: 4443),
+            ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+          arm_logos_NS_runtime_Tls_tcp_runtime_address: ca_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+            host: "127.0.0.1", port: 4443, profile: "logos.remote.tls-tcp"
+          ),
         ),
       )
     ).tryGet
+    validUntil = 0
     let rDenied = rc.vtable.connectRemote(
       rc,
       cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
       csize_t(ep.len),
       addr root,
       addr outBinding,
+      addr validUntil,
     )
     check ErrorCode(rDenied.code) == ecNotAuthorised
     check outBinding.vtable == nil

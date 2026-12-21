@@ -28,6 +28,7 @@ import logos_sdk_common/cbor/utf8
 import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/[accept, outcome, payload, surface]
 import logos_sdk_common/contracts/rc_types
+import ../authority/logos_capability_authority_types as ca_types
 import
   ./[
     asynccall, callside, events, hostsup, invoke, plumbing, rcaddress, rcevents,
@@ -103,45 +104,53 @@ proc rcConnectRemoteOp(
     endpointLen: csize_t,
     expectedRoot: ptr ContractRoot,
     outBinding: ptr LogosRuntimeControlBinding,
+    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.cdecl.} =
   bindingEnter()
   if outBinding != nil:
     outBinding.vtable = nil
     outBinding.state = nil
-  checkConnectRemoteInput(endpoint, endpointLen, expectedRoot).isOkOr:
+  checkConnectRemoteInput(endpoint, endpointLen, expectedRoot, outAdmissionValidUntil).isOkOr:
     return status(error)
-  # [SPEC INTERFACE l.3877; IFC-0940] Decoding and schema failures carry
-  # their validation detail.
+  # [SPEC INTERFACE §5.2] Decoding and schema failures carry validation detail.
   let v = decodePayload(view(endpoint, endpointLen)).valueOr:
     return status(toFailure(error))
-  rcSchema().checkPath("logos.runtime_control.runtime_endpoint", v).isOkOr:
+  ca_types
+    .caSchema()
+    .checkPath("logos.capability_authority.remote_binding_input", v).isOkOr:
     return status(
       InvocationFailure(
         code: ecInvalidParams,
         detail: Opt.some(invalidParamsDetail(iprSchemaMismatch, Opt.some(error))),
       )
     )
-  # [SPEC INTERFACE l.3874-3876; IFC-0939] A schema-valid endpoint that
-  # omits the Runtime identity, selects a non-remote address or names this
-  # Runtime is INVALID_PARAMS without validation detail, in that order; after
-  # those three, so is a remote address whose `profile` or `alpn`
-  # contradicts its transport [reading: RUNTIME l.2704, Fable synthesis
-  # §14.2]. All before anything that can answer NOT_AUTHORISED.
-  let ep = fromChecked(LogosNSRuntimeControlRuntimeEndpoint, v)
-  let remote = ep.address.remoteAddress
-  if ep.runtime_instance_id.isNone:
-    return status(ecInvalidParams, "the endpoint names no Runtime")
-  if remote.isNone:
-    return status(ecInvalidParams, "the endpoint's address is not remote")
   if outBinding == nil:
     return status(ecInvalidParams, "null binding output")
+  # [SPEC INTERFACE §5.2] For a schema-valid `remote_binding_input`, check in
+  # exact order before source authorization:
+  # 1. target == owning Runtime OR address.transport conflicts with a recognized
+  #    address.profile -> INVALID_PARAMS without validation detail.
+  # 2. address.profile is unknown or unsupported -> VERSION_MISMATCH.
+  # 3. input violates selected profile's requirements (RUNTIME §9.3.8) ->
+  #    INVALID_PARAMS without validation detail.
+  let inp =
+    ca_types.fromChecked(ca_types.LogosNSCapabilityAuthorityRemoteBindingInput, v)
   let s = servicesOf(binding)
-  if ep.runtime_instance_id.get == s.engine.call(Request(kind: rqIdentity)).id:
+  if inp.runtime_instance_id == s.engine.call(Request(kind: rqIdentity)).id:
     return status(ecInvalidParams, "the endpoint names this Runtime")
-  if remote.get.mismatching:
+  if inp.address.transportConflicts:
     return status(
       ecInvalidParams, "the address does not match the profile its transport selects"
     )
+  let profile = inp.address.profileOf
+  if not isRecognizedProfile(profile) or not isSupportedProfile(profile):
+    return status(ecVersionMismatch, "unsupported remote transport profile")
+  if not isOpenAdmissionProfile(profile) and inp.admission.isSome:
+    return status(
+      ecInvalidParams, "admission is not permitted under Mutual Runtime Enrollment"
+    )
+  if isOpenAdmissionProfile(profile) and inp.admission.isNone:
+    return status(ecInvalidParams, "admission is required under Open Admission")
   if s.engine.remoteSrc == nil or s.engine.remoteSrcHooks.connectRemote == nil:
     # [SPEC RUNTIME l.1682-1683] No remote source capability configured: no enrolled Runtimes.
     return status(ecNotAuthorised, "not authorised")
@@ -149,14 +158,14 @@ proc rcConnectRemoteOp(
     host: string
     port: uint16
     isQuic: bool
-  case remote.get.kind
-  of LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address:
-    let a = remote.get.arm_logos_NS_runtime_control_Tls_tcp_runtime_address
+  case inp.address.kind
+  of ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
+    let a = inp.address.arm_logos_NS_runtime_Tls_tcp_runtime_address
     host = a.host
     port = uint16(a.port)
     isQuic = false
-  of LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Quic_runtime_address:
-    let a = remote.get.arm_logos_NS_runtime_control_Quic_runtime_address
+  of ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address:
+    let a = inp.address.arm_logos_NS_runtime_Quic_runtime_address
     host = a.host
     port = uint16(a.port)
     isQuic = true
@@ -164,12 +173,13 @@ proc rcConnectRemoteOp(
     s.engine.remoteSrc,
     $s.instance,
     $s.attempt,
-    ep.runtime_instance_id.get,
+    inp.runtime_instance_id,
     host,
     port,
     isQuic,
     Digest(expectedRoot[]),
     outBinding,
+    outAdmissionValidUntil,
   )
 
 proc rcReleaseOp(
@@ -524,6 +534,7 @@ proc rcObserveSubscriptionEndOp(
 var rcVtable = LogosRuntimeControlVtable(
   abiVersion: RuntimeControlVtableAbiVersion,
   structSize: csize_t(sizeof(LogosRuntimeControlVtable)),
+  schemaRoot: rcSchema().root,
   call: rcCallOp,
   releaseResponse: rcReleaseResponseOp,
   subscribe: rcSubscribeOp,
@@ -785,6 +796,7 @@ proc remoteConnectRemoteOp(
     endpointLen: csize_t,
     expectedRoot: ptr ContractRoot,
     outBinding: ptr LogosRuntimeControlBinding,
+    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE l.3879-3881; IFC-0494] `connect_remote` is permitted only
   ## on the local Runtime Control binding; on an acquired remote binding it
@@ -871,6 +883,7 @@ proc remoteObserveSubscriptionEndOp(
 remoteRcVtable = LogosRuntimeControlVtable(
   abiVersion: RuntimeControlVtableAbiVersion,
   structSize: csize_t(sizeof(LogosRuntimeControlVtable)),
+  schemaRoot: rcSchema().root,
   call: remoteCallOp,
   releaseResponse: remoteReleaseResponseOp,
   subscribe: remoteSubscribeOp,
@@ -911,6 +924,7 @@ proc hookConnectRemote(
     isQuic: bool,
     expectedRoot: Digest,
     outBinding: ptr LogosRuntimeControlBinding,
+    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.nimcall, gcsafe, raises: [].} =
   let r = cast[RemoteSrc](src)
   let opened = r.acquireBinding(
@@ -927,6 +941,9 @@ proc hookConnectRemote(
   st.targetRuntime = fixed(targetRuntime)
   outBinding.vtable = addr remoteRcVtable
   outBinding.state = st
+  # Mutual Runtime Enrollment leaves `outAdmissionValidUntil` at 0.
+  if outAdmissionValidUntil != nil:
+    outAdmissionValidUntil[] = 0'u64
   LogosResult()
 
 proc hookMaterializeLocal(

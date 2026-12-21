@@ -1,63 +1,112 @@
-## M8 (re-pin P3b; RUNTIME §9.3.8 l.2703-2705; TRANSPORT §8.4 l.1183-1184,
-## l.1299): the remote profile a Runtime Control address names. `tls-tcp`
-## selects `logos.remote.tls-tcp` and `quic` selects `logos.remote.quic`; a
-## present `profile` must name the selected one, and a `quic` address's
-## present `alpn` must equal `logos.remote.quic`. The text selects no profile
-## for `unix-stream` (Fable synthesis §14.1): no request input here takes one
-## but `connect_remote`'s endpoint, which refuses every non-remote address
-## (INTERFACE l.3876), so no rule below reads its `profile`.
+## [SPEC RUNTIME §9.3.8; INTERFACE §5.2; TRANSPORT §8.4] Remote address
+## profiles and validation for `logos.runtime.remote_listener_address` and
+## `logos.capability_authority.remote_binding_input`.
+##
+## Recognized profiles in `513c8faa`:
+## - `logos.remote.tls-tcp` (transport: `tls-tcp`, Mutual Runtime Enrollment)
+## - `logos.remote.quic` (transport: `quic`, Mutual Runtime Enrollment)
+## - `logos.remote.open.tls-tcp` (transport: `tls-tcp`, Open Admission)
+## - `logos.remote.open.quic` (transport: `quic`, Open Admission)
+##
+## In Phase 3A, Open Admission profiles are recognized for transport-conflict
+## checks (step 1 -> INVALID_PARAMS) and reported as unsupported in step 2
+## (VERSION_MISMATCH) until Phase 3D enables `logos.remote.open.tls-tcp`.
 
 {.push raises: [].}
 
 import results
-import logos_sdk_common/contracts/rc_types
+import logos_sdk_common/contracts/rc_types as rc_types
+import ../authority/logos_capability_authority_types as ca_types
 
 const
-  RemoteTlsTcp* = "logos.remote.tls-tcp" ## the profile `tls-tcp` selects
-  RemoteQuic* = "logos.remote.quic" ## the profile `quic` selects, and its ALPN
+  RemoteTlsTcp* = "logos.remote.tls-tcp"
+  RemoteQuic* = "logos.remote.quic"
+  RemoteOpenTlsTcp* = "logos.remote.open.tls-tcp"
+  RemoteOpenQuic* = "logos.remote.open.quic"
 
-func mismatching*(a: LogosNSRuntimeControlTlsTcpRuntimeAddress): bool =
-  ## [SPEC RUNTIME l.2704] A present `profile` other than `logos.remote.tls-tcp`.
-  a.profile.isSome and a.profile.get != RemoteTlsTcp
+func isRecognizedProfile*(profile: string): bool =
+  profile in [RemoteTlsTcp, RemoteQuic, RemoteOpenTlsTcp, RemoteOpenQuic]
 
-func mismatching*(a: LogosNSRuntimeControlQuicRuntimeAddress): bool =
-  ## [SPEC RUNTIME l.2704-2705] A present `profile` other than
-  ## `logos.remote.quic`, or a present `alpn` other than that value.
-  (a.profile.isSome and a.profile.get != RemoteQuic) or
-    (a.alpn.isSome and a.alpn.get != RemoteQuic)
+func isSupportedProfile*(profile: string): bool =
+  ## Phase 3A supports Mutual Runtime Enrollment profiles; Phase 3D adds Open Admission.
+  profile in [RemoteTlsTcp, RemoteQuic]
 
-func mismatching*(a: LogosNSRuntimeControlRemoteListenerAddress): bool =
+func isOpenAdmissionProfile*(profile: string): bool =
+  profile in [RemoteOpenTlsTcp, RemoteOpenQuic]
+
+func transportMatchesProfile*(isQuic: bool, profile: string): bool =
+  ## True when `profile` is unrecognized (checked in step 2) OR matches `isQuic`.
+  case profile
+  of RemoteTlsTcp, RemoteOpenTlsTcp:
+    not isQuic
+  of RemoteQuic, RemoteOpenQuic:
+    isQuic
+  else:
+    true
+
+func profileOf*(a: rc_types.LogosNSRuntimeRemoteListenerAddress): string =
   case a.kind
-  of LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Quic_runtime_address:
-    a.arm_logos_NS_runtime_control_Quic_runtime_address.mismatching
-  of LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address:
-    a.arm_logos_NS_runtime_control_Tls_tcp_runtime_address.mismatching
+  of rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address:
+    a.arm_logos_NS_runtime_Quic_runtime_address.profile
+  of rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
+    a.arm_logos_NS_runtime_Tls_tcp_runtime_address.profile
+
+func profileOf*(a: ca_types.LogosNSRuntimeRemoteListenerAddress): string =
+  case a.kind
+  of ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address:
+    a.arm_logos_NS_runtime_Quic_runtime_address.profile
+  of ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
+    a.arm_logos_NS_runtime_Tls_tcp_runtime_address.profile
+
+func isQuic(a: ca_types.LogosNSRuntimeRemoteListenerAddress): bool =
+  a.kind ==
+    ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address
+
+func mismatching*(a: rc_types.LogosNSRuntimeTlsTcpRuntimeAddress): bool =
+  ## [SPEC RUNTIME §9.3.8] A `tls-tcp` address whose profile is not a valid `tls-tcp` profile.
+  not isRecognizedProfile(a.profile) or not transportMatchesProfile(false, a.profile)
+
+func mismatching*(a: rc_types.LogosNSRuntimeQuicRuntimeAddress): bool =
+  ## [SPEC RUNTIME §9.3.8] A `quic` address whose profile is not a valid `quic` profile.
+  not isRecognizedProfile(a.profile) or not transportMatchesProfile(true, a.profile)
+
+func mismatching*(a: rc_types.LogosNSRuntimeRemoteListenerAddress): bool =
+  case a.kind
+  of rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address:
+    a.arm_logos_NS_runtime_Quic_runtime_address.mismatching
+  of rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
+    a.arm_logos_NS_runtime_Tls_tcp_runtime_address.mismatching
+
+func transportConflicts*(a: ca_types.LogosNSRuntimeRemoteListenerAddress): bool =
+  ## [SPEC INTERFACE §5.2 step 1] True iff `a.profile` is recognized AND
+  ## contradicts `a.transport`.
+  let p = a.profileOf
+  isRecognizedProfile(p) and not transportMatchesProfile(a.isQuic, p)
 
 func remoteAddress*(
-    a: LogosNSRuntimeControlRuntimeAddress
-): Opt[LogosNSRuntimeControlRemoteListenerAddress] =
-  ## The address as a remote one; none for `unix-stream`, which selects no
-  ## remote profile (INTERFACE l.3874, l.3876).
+    a: rc_types.LogosNSRuntimeControlRuntimeAddress
+): Opt[rc_types.LogosNSRuntimeRemoteListenerAddress] =
+  ## The address as a remote one; none for `unix-stream`.
   case a.kind
-  of LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Quic_runtime_address:
+  of rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Quic_runtime_address:
     Opt.some(
-      LogosNSRuntimeControlRemoteListenerAddress(
+      rc_types.LogosNSRuntimeRemoteListenerAddress(
         kind:
-          LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Quic_runtime_address,
-        arm_logos_NS_runtime_control_Quic_runtime_address:
-          a.arm_logos_NS_runtime_control_Quic_runtime_address,
+          rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address,
+        arm_logos_NS_runtime_Quic_runtime_address:
+          a.arm_logos_NS_runtime_Quic_runtime_address,
       )
     )
-  of LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address:
+  of rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
     Opt.some(
-      LogosNSRuntimeControlRemoteListenerAddress(
+      rc_types.LogosNSRuntimeRemoteListenerAddress(
         kind:
-          LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-        arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
-          a.arm_logos_NS_runtime_control_Tls_tcp_runtime_address,
+          rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+        arm_logos_NS_runtime_Tls_tcp_runtime_address:
+          a.arm_logos_NS_runtime_Tls_tcp_runtime_address,
       )
     )
-  of LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Unix_stream_runtime_address:
-    Opt.none(LogosNSRuntimeControlRemoteListenerAddress)
+  of rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Unix_stream_runtime_address:
+    Opt.none(rc_types.LogosNSRuntimeRemoteListenerAddress)
 
 {.pop.}

@@ -269,6 +269,8 @@ type
     intent: Intent
     intentRevision: uint64
     intentOrigin: Origin
+    startReceipt: Opt[StartReceipt]
+      ## [SPEC RUNTIME §9.3] keyed start receipt atomically tied to `requested` intent
     attempt: Attempt ## the attempt in progress or being cleaned, if any
     realization: RealizationView ## the live realization, if any
     teardown: int ## the destroy job for `realization`, if any
@@ -319,6 +321,9 @@ type
     surfaceContracts: seq[Digest]
       ## the exact contracts of `surface`: the primary, its interfaces, then
       ## the earlier contracts it extends (`servedroots.servedRoots`)
+    acceptsAdmissionReference: bool
+      ## [SPEC INTERFACE §2.6; RUNTIME §9.3.9.1] true iff the validated call
+      ## surface declares `accepts_admission_reference: true`
     schemas: Table[Digest, seq[byte]]
       ## [SPEC RUNTIME §2.4 l.407-409] by contract root: the deterministic
       ## `logos.schema_response` of the primary and of each interface of
@@ -410,6 +415,7 @@ type
     intent: Intent
     intentRevision: uint64
     intentOrigin: Origin
+    startReceipt: Opt[StartReceipt]
     current: string
     provider: bool
     pending: bool
@@ -1236,6 +1242,7 @@ func view(x: Inst): InstanceView =
   if x.intent == inRequested:
     result.execution.intentRevision = Opt.some(x.intentRevision)
     result.intentOrigin = x.intentOrigin
+    result.startReceipt = x.startReceipt
 
 func exposed(x: Inst): InstanceView =
   ## [IMPL] What observers see: the last view written to the store while a
@@ -2385,6 +2392,7 @@ proc snapshot(st: State): Snapshot =
     if x.intent == inRequested:
       s.intentRevision = x.intentRevision
       s.origin = x.intentOrigin
+      s.startReceipt = x.startReceipt
     if x.state == msStopping:
       # [G357] so a stop completed at the next open keeps it (l.3613)
       s.enforced = x.enforced
@@ -2535,6 +2543,7 @@ func save(x: Inst): Saved =
     intent: x.intent,
     intentRevision: x.intentRevision,
     intentOrigin: x.intentOrigin,
+    startReceipt: x.startReceipt,
     current: x.current,
     provider: x.provider,
     pending: x.pending,
@@ -2548,6 +2557,7 @@ proc restore(x: Inst, s: Saved) =
   x.intent = s.intent
   x.intentRevision = s.intentRevision
   x.intentOrigin = s.intentOrigin
+  x.startReceipt = s.startReceipt
   x.current = s.current
   x.provider = s.provider
   x.pending = s.pending
@@ -3682,6 +3692,7 @@ proc adoptRealization(st: State, a: Attempt, r: RealizationView) =
   if r.provider:
     x.surface = r.callSurface
     x.surfaceContracts = r.contracts.servedRoots
+    x.acceptsAdmissionReference = r.contracts.acceptsAdmissionReference
     # [SPEC RUNTIME §2.4 l.407-409] `logos.schema` answers from these, never
     # from a consumer's construction input. [G394; synthesis §3] An earlier
     # contract's answer is not stored per entry: the realization keeps the
@@ -4788,6 +4799,7 @@ proc evaluated(st: State, id: int, res: EvalResult) =
     a.denialCode = res.denialCode
     if res.validUntil.isSome and st.wallNow >= res.validUntil.get:
       # [CAP-0260, CAP-0342] expired before it could be used
+      st.cache.expire(st.wallNow)
       a.outcome = azEvaluationFailed
       a.reason = "the decision expired before it was used"
     elif a.outcome == azAllow:
@@ -4795,7 +4807,9 @@ proc evaluated(st: State, id: int, res: EvalResult) =
   st.authorizer.retain(a)
   if a.outcome == azAllow and not a.narrowed and a.validUntil.isSome and e.cacheable:
     let left = int64(a.validUntil.get - st.wallNow)
-    st.cache.put(cacheKey(e.gen, e.bytes), a, st.monoNow + left * 1_000_000)
+    st.cache.put(
+      cacheKey(e.gen, e.bytes), a, st.monoNow + left * 1_000_000, Opt.some(st.wallNow)
+    )
   st.fill(p, e.index, a)
 
 proc checkEvaluations(st: State, now: MonoTime) =
@@ -5782,6 +5796,11 @@ proc start(st: State, q: Request) =
   x.intent = inRequested
   x.intentOrigin = q.origin
   x.intentRevision = x.revision + 1
+  if q.requestKey.isSome and not q.origin.host:
+    x.startReceipt =
+      Opt.some(StartReceipt(consumer: q.origin.instance, key: q.requestKey.get))
+  else:
+    x.startReceipt = Opt.none(StartReceipt)
   let refused = st.accept(x, saved)
   if refused.isSome:
     q.reply.answerError(refused.get.code, refused.get.message)
@@ -6297,6 +6316,7 @@ proc stopInstance(
   if not keepIntent and x.intent != inStopped:
     # [SPEC RUNTIME §9.1 l.1735] An explicit stop cancels retained intent.
     x.intent = inStopped
+    x.startReceipt = Opt.none(StartReceipt)
     st.commit(x)
   if not keepIntent and x.state == msUnloaded and x.failure.isSome:
     # [SPEC RUNTIME l.3611, l.3618; I85] It completes at once, so the
@@ -7131,6 +7151,18 @@ proc lifecycleCall(st: State, q: Request, x: Inst) =
       q.rc.start.expected_execution_revision
     else:
       q.rc.stop.expected_execution_revision
+  if start and q.rc.start.request_key.isSome:
+    # [SPEC RUNTIME §9.3 l.3816] A `start_module` carrying `request_key` MUST
+    # supply `instance` and `expected_execution_revision` and omit `provider`;
+    # otherwise return INVALID_PARAMS without structured detail.
+    if instance.isNone or expected.isNone or provider.isSome:
+      q.answerFailure(
+        engineError(
+          ecInvalidParams,
+          "a keyed start_module requires instance and expected_execution_revision and must omit provider",
+        )
+      )
+      return
   let target = st.selectLifecycle(x, operation, module, instance, provider, expected).valueOr:
     q.answerFailure(error)
     return
@@ -7140,6 +7172,7 @@ proc lifecycleCall(st: State, q: Request, x: Inst) =
     r.module = module
     r.expectedRevision = expected
     if start:
+      r.requestKey = q.rc.start.request_key
       st.start(r)
     else:
       st.stop(r)
@@ -7854,8 +7887,7 @@ proc issueTicket(
 proc issueRemoteTicket(
     st: State, r: Route
 ): Result[
-    tuple[address: LogosNSRuntimeControlRemoteListenerAddress, ticket: RouteTicket],
-    string,
+    tuple[address: LogosNSRuntimeRemoteListenerAddress, ticket: RouteTicket], string
 ] =
   ## [SPEC TRANSPORT §8.1.1, §8.4; RUNTIME l.2879-2904; G414] A fresh remote
   ## ticket for `r`: bound to its listener and to the consumer's Runtime,
@@ -9065,6 +9097,23 @@ proc localTarget(
     q.reply.answerError(ecNotAuthorised, "not authorised")
     return Opt.none(Inst)
   Opt.some(y)
+
+proc getStartReceipt(st: State, q: Request, x: Inst) =
+  ## [SPEC RUNTIME §9.3 get_start_receipt, l.3822-3825] Read-only observation
+  ## of an exact local instance requiring current method and target
+  ## authorization. Returns `intent_revision` from one committed snapshot iff
+  ## the currently retained intent was established by a keyed start from the
+  ## authenticated caller with the supplied key; otherwise an empty map.
+  let y = st.localTarget(q, x, q.rc.startReceipt.target, aaObserve, $rmGetStartReceipt).valueOr:
+    return
+  st.requireReady(q)
+  let v = y.exposed
+  var r = LogosNSRuntimeControlGetStartReceiptResponse()
+  if v.execution.intent == inRequested and v.startReceipt.isSome:
+    let sr = v.startReceipt.get
+    if sr.consumer == x.id and sr.key == q.rc.startReceipt.request_key:
+      r.intent_revision = v.execution.intentRevision
+  q.reply.answerEncoded(encode(r))
 
 proc summary(st: State, q: Request, x: Inst) =
   ## [SPEC RUNTIME §9.3 get_execution_summary, l.3378-3400] Authorized for
@@ -10449,6 +10498,8 @@ proc rc(st: State, q: Request) =
     st.listRoutes(q, x)
   of rmGetExecutionSummary:
     st.summary(q, x)
+  of rmGetStartReceipt:
+    st.getStartReceipt(q, x)
   of rmDescribeProvider:
     st.describeProvider(q, x)
   of rmGetPermissionSettings, rmUpdatePermissionSettings:
@@ -11463,6 +11514,7 @@ proc establishLoader(st: State) =
     x.intent = inRequested
     x.intentOrigin = hostOrigin()
     x.intentRevision = x.revision + 1
+    x.startReceipt = Opt.none(StartReceipt)
   st.ldr.deadline = getMonoTime() + st.cfg.loaderStartupDeadline
   let id = st.nextJobId()
   let at = Attempt(
@@ -12622,6 +12674,7 @@ proc admit(st: State, q: Request) =
         asyncApi: b.asyncApi,
         authority: st.isAuthorityContract(r.selected),
         capture: capture,
+        acceptsAdmissionReference: p.acceptsAdmissionReference,
       )
     )
   )
@@ -14043,11 +14096,13 @@ when defined(lcnTestHooks):
         inc f.configGen
         f.target.runtimeInstanceId = q.route
         if q.generation > 0:
-          f.target.address = LogosNSRuntimeControlRemoteListenerAddress(
+          f.target.address = LogosNSRuntimeRemoteListenerAddress(
             kind:
-              LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-            arm_logos_NS_runtime_control_Tls_tcp_runtime_address: LogosNSRuntimeControlTlsTcpRuntimeAddress(
-              host: "127.0.0.1", port: uint16(q.generation)
+              LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+            arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
+              host: "127.0.0.1",
+              port: uint16(q.generation),
+              profile: "logos.remote.tls-tcp",
             ),
           )
         f.reflected = ReflectedState()
@@ -15088,23 +15143,6 @@ proc realized(st: State, a: Attempt, reply: LoaderReply) =
         rec.callSurface.get, x.record.module, st.systemBinding(x.id, x.record)
       ).valueOr:
         invalid("the call surface of " & x.id & " is not acceptable: " & error)
-    # [SPEC LOADER §5.3, l.479-480] A hosted provider's record names the
-    # endpoint the Runtime made for it; every other record names none. The
-    # path is the one made: a shutdown that began while `realize` ran has
-    # stopped the endpoint already (RUNTIME l.3713-3716), which is no fault
-    # of the Loader's, and `adoptRealization` then fails the attempt.
-    let expected =
-      if a.hostedEndpoint != 0:
-        Opt.some(a.hostedPath)
-      else:
-        Opt.none(string)
-    if rec.providerEndpoint != expected:
-      invalid(
-        if expected.isNone:
-          "a realization that serves no endpoint names one"
-        else:
-          "a hosted provider's record does not name its endpoint"
-      )
     st.ldr.issued.incl(rec.realization)
     let h = handoff.get
     let v = RealizationView(
@@ -16142,6 +16180,7 @@ proc sysAdmit(st: State, q: Request) =
         ticket: ticket,
         runtimeId: st.runtimeId,
         asyncApi: r.asyncApi,
+        acceptsAdmissionReference: p.acceptsAdmissionReference,
       )
     )
   )
@@ -16905,6 +16944,7 @@ proc restore(st: State, snap: Snapshot) =
     if s.intent == inRequested:
       x.intentRevision = s.intentRevision
       x.intentOrigin = s.origin
+      x.startReceipt = s.startReceipt
     let soloHeld =
       s.record.strategy == stHostedDynamic and (not s.groupHosted or s.soloHosted) and
       not lockFree(st.cfg.workDir, x.id)

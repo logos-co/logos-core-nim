@@ -63,14 +63,25 @@ proc callerOp(
   if s.system:
     outCaller[] = LogosCallerView(
       kind: CallerSystemService,
-      runtimeInstanceId: s.runtimeId.utf8View,
-      moduleInstanceId: LogosUtf8View(data: nil, len: 0),
+      value: LogosCallerValue(systemService: s.runtimeId.utf8View),
+    )
+  elif s.hasAdmission:
+    outCaller[] = LogosCallerView(
+      kind: CallerAdmission,
+      value: LogosCallerValue(
+        admission: LogosCallerAdmission(
+          targetRuntime: s.admissionTargetRuntime.utf8View, admissionId: s.admissionId
+        )
+      ),
     )
   else:
     outCaller[] = LogosCallerView(
       kind: CallerModule,
-      runtimeInstanceId: s.runtimeId.utf8View,
-      moduleInstanceId: s.consumer.utf8View,
+      value: LogosCallerValue(
+        module: LogosCallerModule(
+          runtimeInstanceId: s.runtimeId.utf8View, moduleInstanceId: s.consumer.utf8View
+        )
+      ),
     )
   s.leaveGuard()
   LogosResult()
@@ -176,6 +187,9 @@ proc invocationFor*(
     route: route,
     generation: generation,
     blob: blob,
+    hasAdmission: adm.hasAdmission,
+    admissionTargetRuntime: fixed(adm.admissionTargetRuntime),
+    admissionId: adm.admissionId,
   )
 
 func sameAddress(v: CborValue, runtimeId, instance: string): bool =
@@ -234,6 +248,15 @@ proc callProvider*(
   ## in-flight count. `conn`, `requestId`: a served invocation's session.
   let sel = selectedOf(blob).valueOr:
     return err(failure(ecModule, "the selected contract cannot be loaded"))
+  # [SPEC RUNTIME §9.3.9.1; INTERFACE §2.6] Never dispatch an admission-scoped
+  # caller reference to a provider that lacks `accepts_admission_reference: true`.
+  if adm.hasAdmission and not adm.acceptsAdmissionReference:
+    return err(
+      failure(
+        ecNotAuthorised,
+        "the provider does not accept admission-scoped caller references",
+      )
+    )
   let marked = sel.marked(bare)
   block:
     # [IMPL] The decoded tree serves the authority check only: it goes at the
@@ -530,6 +553,10 @@ proc rcRequest(
   of $rmGetExecutionSummary:
     var c = call(rmGetExecutionSummary)
     c.summary = fromChecked(LogosNSRuntimeControlGetExecutionSummaryRequest, v)
+    ok(c)
+  of $rmGetStartReceipt:
+    var c = call(rmGetStartReceipt)
+    c.startReceipt = fromChecked(LogosNSRuntimeControlGetStartReceiptRequest, v)
     ok(c)
   of $rmGetPermissionSettings:
     var c = call(rmGetPermissionSettings)

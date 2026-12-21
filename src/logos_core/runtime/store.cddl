@@ -51,6 +51,15 @@ lcn.rs_instance = {
   ? group_locks: [* tstr .size (1..128)],
   ? group_hosted: true,
   ? solo_hosted: true,
+  ; [SPEC RUNTIME §9.3] Keyed start_module receipt retained atomically with the
+  ; currently retained requested intent; cleared when the intent is replaced.
+  ? start_receipt: lcn.rs_start_receipt,
+}
+
+lcn.rs_start_receipt = {
+  consumer: tstr .size (1..128),
+  ? consumer_runtime: tstr .size (1..128),
+  key: tstr .size (1..128),
 }
 
 ; a classification as RUNTIME l.3605 spells it, loader-<code> included (l.3607).

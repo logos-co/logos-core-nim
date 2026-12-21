@@ -602,7 +602,7 @@ proc decodeExposure(bytes: openArray[byte]): Result[seq[ExposureEntry], string] 
         oV.get.kind != ckArray or oV.get.items.len == 0 or bV.isNone or
         bV.get.kind != ckText or tV.isNone or tV.get.kind != ckUint:
       return err(RemoteExposureName & ": malformed entry")
-    if LogosNSRuntimeControlRemoteListenerAddress.decode(lV.get.bytes).isErr:
+    if LogosNSRuntimeRemoteListenerAddress.decode(lV.get.bytes).isErr:
       return err(RemoteExposureName & ": invalid listener address bytes")
     var prov = Opt.none(string)
     let pV = item.lookup("provider")

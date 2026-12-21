@@ -57,8 +57,8 @@ import std/tables
 import results
 import logos_sdk_common/cbor
 from logos_sdk_common/base/logtext import oneLine
-import ../package/records
-import ./[linelimit, logos_package_manager_kit, requests, shell]
+import ../package/[errors, records]
+import ./[linelimit, listing, logos_package_manager_kit, requests, responses, shell]
 
 export logos_package_manager_kit
 
@@ -113,11 +113,27 @@ func cancelled(): InvocationFailure =
   ## operation was cancelled in the engine, and the call ends CANCELLED.
   failure(ecCancelled, "the operation was cancelled")
 
-func refused(): InvocationFailure =
-  ## [G495; Q6 (b)] A refused observation: MODULE_ERROR with no message and no detail,
-  ## the only refusal a provider may answer (INTERFACE l.3308-3311). The reason is the
-  ## operator's (`refuse`).
-  InvocationFailure(code: ecModule)
+func deniedEncoded(): PreEncoded =
+  ## [SPEC PM §14, §15] Authorization/visibility refusal after dispatch:
+  ## `{ error: { code: "denied" } }` with `message` omitted (retires [G498] MODULE_ERROR).
+  preEncoded(encodeCbor(errorResult(pecDenied)))
+
+func invalidRequestEncoded(msg = ""): PreEncoded =
+  preEncoded(encodeCbor(errorResult(pecInvalidRequest, msg)))
+
+func watchDenied(): LogosNSPackageManagerWatchInstalledPackagesResponse =
+  ## [SPEC PM §14, §15.1] Watch authorization/visibility refusal: `{ error: { code: "denied" } }`
+  ## with `message` omitted.
+  LogosNSPackageManagerWatchInstalledPackagesResponse(
+    kind: LogosNSPackageManagerWatchInstalledPackagesResponseKind.Map_error,
+    arm_Map_error: LogosNSPackageManagerWatchInstalledPackagesResponseARMapErrorMap(
+      error: LogosNSPackageManagerPackageError(
+        code: LogosNSPackageManagerPackageErrorCode(
+          kind: LogosNSPackageManagerPackageErrorCodeKind.Denied
+        )
+      )
+    ),
+  )
 
 proc answered(a: OperationAnswer): Result[PreEncoded, InvocationFailure] =
   ## [G494] An engine answer as the handler's response.
@@ -143,6 +159,8 @@ func describe(c: Result[Caller, InvocationFailure]): string =
     "module instance " & k.moduleInstance.get("?") & " of Runtime " & k.runtimeInstance
   of ckSystemService:
     "the system service of Runtime " & k.runtimeInstance
+  of ckAdmission:
+    "an Open Admission caller of Runtime " & k.runtimeInstance
 
 proc readerOf(m: PackageManager, inv: Invocation): Opt[Origin] =
   ## [G498; C4; PKG-0529] The caller as an origin, when it is a reader: an ordinary
@@ -173,12 +191,27 @@ proc noteCaller(m: PackageManager, inv: Invocation, meth, what, rest: string) =
   m.shell.note(head, head & rest, ReaderLineBurst)
 
 proc refuse(m: PackageManager, inv: Invocation, meth, why: string): InvocationFailure =
-  ## [G495] One operator log line naming the caller, the method and why, limited for
-  ## each caller and line (`linelimit.nim`); the caller gets MODULE_ERROR with nothing
-  ## more. `why` is fixed text, never request data: the line is its own kind.
+  ## [G495; PM §14] Capacity/bound refusal: one operator log line naming the caller, the
+  ## method and why, limited per caller and line (`linelimit.nim`); the caller gets
+  ## MODULE_ERROR with nothing more.
   let line = "package-manager: " & meth & " refused for " & inv.callerText & ": " & why
   m.shell.note(line, line, RefusalBurst)
-  refused()
+  responses.moduleError()
+
+proc deny(m: PackageManager, inv: Invocation, meth, why: string): PreEncoded =
+  ## [SPEC PM §14, §15] Authorization/visibility refusal after dispatch: log one limited
+  ## operator line and return `{ error: { code: "denied" } }` without `message`.
+  let line = "package-manager: " & meth & " denied for " & inv.callerText & ": " & why
+  m.shell.note(line, line, RefusalBurst)
+  deniedEncoded()
+
+proc watchDeny(
+    m: PackageManager, inv: Invocation, meth, why: string
+): LogosNSPackageManagerWatchInstalledPackagesResponse =
+  ## [SPEC PM §14, §15.1] Watch authorization/visibility refusal without `message`.
+  let line = "package-manager: " & meth & " denied for " & inv.callerText & ": " & why
+  m.shell.note(line, line, RefusalBurst)
+  watchDenied()
 
 proc queried(
     m: PackageManager, inv: Invocation, meth: string, a: OperationAnswer
@@ -297,8 +330,18 @@ proc `inspect_package`*(
     request: LogosNSPackageManagerInspectPackageRequest,
     inv: Invocation,
 ): Future[Result[PreEncoded, InvocationFailure]] {.async: (raises: []).} =
-  ## [SPEC PM §15] `inspect_package`, through the engine's slots (G449).
+  ## [SPEC PM §15] Strict check order:
+  ## 1. Schema conformance (kit -> INVALID_PARAMS before dispatch).
+  ## 2. Request-only semantic constraints (`package` or `source` required; `version`
+  ##    requires `package`) -> `invalid-request` BEFORE auth.
+  ## 3. Observation authority -> `denied` (no `message`) BEFORE resolution or existence.
   let op = ?inspectOp(request)
+  if request.package.isNone and request.source.isNone:
+    return ok(invalidRequestEncoded("inspect_package requires package or source"))
+  if request.version.isSome and request.package.isNone:
+    return ok(invalidRequestEncoded("version requires package"))
+  if m.readerOf(inv).isNone:
+    return ok(m.deny(inv, "inspect_package", "not a reader"))
   await m.operate("inspect_package", op)
 
 proc `install_package`*(
@@ -332,13 +375,14 @@ proc `get_runtime_handoff`*(
     request: LogosNSPackageManagerGetRuntimeHandoffRequest,
     inv: Invocation,
 ): Future[Result[PreEncoded, InvocationFailure]] {.async: (raises: []).} =
-  ## [SPEC PM §12; G493, G495, G500] Served to the Runtime's system-service binding on
-  ## the first worker, and to a reader as a page job on the read-only worker (Q7 (b),
-  ## ruling A); anyone else is refused.
+  ## [SPEC PM §12, §15; G493, G500] Served to the Runtime's system-service binding on
+  ## the first worker, and to a reader as a page job on the read-only worker; anyone else
+  ## receives `denied` (no `message`) before checking installation state, module
+  ## declaration, or artifact integrity.
   let c = inv.caller()
   if c.isOk and c.get.kind == ckModule:
     let o = m.readerOf(inv).valueOr:
-      return err(m.refuse(inv, "get_runtime_handoff", "not a reader"))
+      return ok(m.deny(inv, "get_runtime_handoff", "not a reader"))
     let a =
       try:
         await m.shell.readerHandoff(o, identityOf(request.package), request.module)
@@ -347,7 +391,7 @@ proc `get_runtime_handoff`*(
         return err(cancelled())
     return m.queried(inv, "get_runtime_handoff", a)
   if c.isErr or c.get.kind != ckSystemService:
-    return err(m.refuse(inv, "get_runtime_handoff", "not a reader"))
+    return ok(m.deny(inv, "get_runtime_handoff", "not a reader"))
   let a =
     try:
       when defined(lcnTestHooks):
@@ -363,10 +407,12 @@ proc `list_packages`*(
     request: LogosNSPackageManagerListPackagesRequest,
     inv: Invocation,
 ): Future[Result[PreEncoded, InvocationFailure]] {.async: (raises: []).} =
-  ## [SPEC PM §15 l.1656-1657; G498, G499, G500] The catalog's listed entries, a page
-  ## at a time, for a reader.
+  ## [SPEC PM §15] Check request-only `limit` (`1..1000`) -> `invalid-request` BEFORE auth;
+  ## then check observation authority -> `denied` (no `message`) BEFORE cursor or catalog.
+  if limitOf(request.limit).isNone:
+    return ok(invalidRequestEncoded("limit must be from 1 through 1000"))
   let o = m.readerOf(inv).valueOr:
-    return err(m.refuse(inv, "list_packages", "not a reader"))
+    return ok(m.deny(inv, "list_packages", "not a reader"))
   let a =
     try:
       await m.shell.listPackages(o, request.package, request.cursor, request.limit)
@@ -379,11 +425,12 @@ proc `list_installed_packages`*(
     request: LogosNSPackageManagerListInstalledPackagesRequest,
     inv: Invocation,
 ): Future[Result[PreEncoded, InvocationFailure]] {.async: (raises: []).} =
-  ## [SPEC PM §15 l.1659-1660; G498, G499, G500] One internally consistent snapshot of
-  ## the installed set, a page at a time, for a reader: each page read on the read-only
-  ## worker.
+  ## [SPEC PM §15] Check request-only `limit` (`1..1000`) -> `invalid-request` BEFORE auth;
+  ## then check observation authority -> `denied` (no `message`) BEFORE cursor or store.
+  if limitOf(request.limit).isNone:
+    return ok(invalidRequestEncoded("limit must be from 1 through 1000"))
   let o = m.readerOf(inv).valueOr:
-    return err(m.refuse(inv, "list_installed_packages", "not a reader"))
+    return ok(m.deny(inv, "list_installed_packages", "not a reader"))
   let a =
     try:
       await m.shell.listInstalled(o, request.package, request.cursor, request.limit)
@@ -414,10 +461,11 @@ proc observe(
     if m.shell.closing:
       return ok(watchEnded())
     seen = m.shell.changes
-    # [PKG-0550] At publication admission the caller is still a reader; then every
-    # committed change is observable to it (PKG-0530), a removal included.
+    # [PKG-0550; PM §15.1] At publication admission the caller is still a reader; then
+    # every committed change is observable to it, a removal included. Loss ends with
+    # `denied` package error (no `message`).
     if m.readerOf(inv).isNone:
-      return err(m.refuse(inv, meth, "not a reader"))
+      return ok(m.watchDeny(inv, meth, "not a reader"))
     let hint = inv.publishScoped(LogosNSPackageManagerInstalledPackagesChangedEvent())
     try:
       discard await race(FutureBase(hint))
@@ -447,7 +495,7 @@ proc `watch_installed_packages`*(
   ## hint is not delivered or the Package Manager stops.
   const meth = "watch_installed_packages"
   let o = m.readerOf(inv).valueOr:
-    return err(m.refuse(inv, meth, "not a reader"))
+    return ok(m.watchDeny(inv, meth, "not a reader"))
   let k = keyOf(o)
   let mine = m.watches.getOrDefault(k)
   if mine >= WatchesPerOrigin:

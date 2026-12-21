@@ -29,8 +29,12 @@ type
     expiry*: HeapQueue[(uint64, string)] ## `(expires_at, id)` of unexpired grants
 
 func status*(g: Grant, now: uint64): GrantStatusKind =
+  ## [SPEC CA §6] Once expired (latched in `g.status` or reached at `now`),
+  ## stays expired even if the local wall clock subsequently moves backward.
   if g.status.kind == GrantStatusKind.Revoked:
     GrantStatusKind.Revoked
+  elif g.status.kind == GrantStatusKind.Expired:
+    GrantStatusKind.Expired
   elif g.expires_at.isSome and now >= g.expires_at.get:
     GrantStatusKind.Expired
   else:
@@ -48,6 +52,8 @@ func terminalAt*(e: GrantEntry, now: uint64): Opt[uint64] =
   ## When it became revoked or expired, if it has.
   if e.grant.revoked_at.isSome:
     Opt.some(e.grant.revoked_at.get)
+  elif e.grant.status.kind == GrantStatusKind.Expired and e.grant.expires_at.isSome:
+    Opt.some(e.grant.expires_at.get)
   elif e.grant.expires_at.isSome and now >= e.grant.expires_at.get:
     Opt.some(e.grant.expires_at.get)
   else:
@@ -71,7 +77,8 @@ proc put*(t: var GrantTable, e: sink GrantEntry) =
   if id notin t.byId:
     let at = t.ids.lowerBound(id, cmp)
     t.ids.insert(id, at)
-    if e.grant.expires_at.isSome and e.grant.status.kind == GrantStatusKind.Active:
+    if e.grant.expires_at.isSome and e.grant.status.kind != GrantStatusKind.Revoked and
+        not e.expiryRecorded:
       t.expiry.push((e.grant.expires_at.get, id))
   t.byId[id] = e
 

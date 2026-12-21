@@ -33,6 +33,8 @@ func pmErrorCodeText(k: pm_types.LogosNSPackageManagerPackageErrorCodeKind): str
   case k
   of pm_types.LogosNSPackageManagerPackageErrorCodeKind.Artifact_integrity_failed:
     "artifact-integrity-failed"
+  of pm_types.LogosNSPackageManagerPackageErrorCodeKind.Denied:
+    "denied"
   of pm_types.LogosNSPackageManagerPackageErrorCodeKind.Dependency_unavailable:
     "dependency-unavailable"
   of pm_types.LogosNSPackageManagerPackageErrorCodeKind.Incompatible_platform:

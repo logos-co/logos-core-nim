@@ -503,9 +503,15 @@ proc receive*(c: var CalleeConn, frame: openArray[byte]): seq[CalleeAction] =
   of mkProtocolError:
     # [SPEC TRANSPORT §2.3] Close without sending another ProtocolError.
     c.close(peerClosed(m.protocolError.code, "the caller reported an error"))
-  of mkResponse, mkEvent, mkSubscriptionResult, mkSubscriptionEnd:
+  of mkResponse, mkEvent, mkSubscriptionResult, mkSubscriptionEnd,
+      mkSessionRenewalResult:
     # [SPEC TRANSPORT §1.4, §2.3] A callee-to-caller kind from the caller.
     c.close(closing(ecInvalidParams, "a message in the wrong direction"))
+  of mkSessionRenewal:
+    # SessionRenewal is handled on remote provider sessions (Phase 3C).
+    c.close(
+      closing(ecInvalidParams, "session renewal is not permitted on this session")
+    )
 
 proc respond*(c: var CalleeConn, id: uint64, outcome: Outcome): Opt[seq[byte]] =
   ## [SPEC TRANSPORT §2.1, §4.1, §6] The one terminal Response of request `id`,
@@ -1179,6 +1185,8 @@ proc receive*(c: var CallerConn, frame: openArray[byte]): seq[CallerEvent] =
     # [SPEC TRANSPORT §2.3, §3.2, §8.1] Close without a reply; pending calls
     # get TRANSPORT_ERROR whatever the code.
     c.shut(peerClosed(m.protocolError.code, "the callee reported an error"))
-  of mkRequest, mkSubscribe, mkUnsubscribe, mkCancel:
+  of mkRequest, mkSubscribe, mkUnsubscribe, mkCancel, mkSessionRenewal:
     # [SPEC TRANSPORT §1.4, §2.3]
     c.shut(closing(ecInvalidParams, "a message in the wrong direction"))
+  of mkSessionRenewalResult:
+    c.shut(closing(ecInvalidParams, "unexpected session renewal result"))

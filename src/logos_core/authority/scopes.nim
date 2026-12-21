@@ -44,18 +44,29 @@ type
   ProviderAccessScope* = LogosNSCapabilityAuthorityProviderAccessScope
   RuntimeControlScope* = LogosNSCapabilityAuthorityRuntimeControlScope
   ModuleExecutionScope* = LogosNSCapabilityAuthorityModuleExecutionScope
-  RemoteEnrollmentScope* = LogosNSCapabilityAuthorityRemoteEnrollmentScope
+  RemoteTrustScope* = LogosNSCapabilityAuthorityRemoteTrustScope
+  RemoteBindingInput* = LogosNSCapabilityAuthorityRemoteBindingInput
+  RemoteUseScope* = LogosNSCapabilityAuthorityRemoteUseScope
+  AdmissionScope* = LogosNSCapabilityAuthorityAdmissionScope
   PermissionScope* = LogosNSCapabilityAuthorityPermissionScope
   RouteAccess* = LogosNSCapabilityAuthorityRouteAccess
   PaAction* = LogosNSCapabilityAuthorityProviderAccessScopeActionsLIChoice
   PaActionKind* = LogosNSCapabilityAuthorityProviderAccessScopeActionsLIChoiceKind
   MeAction* = LogosNSCapabilityAuthorityModuleExecutionScopeActionsLIChoice
   MeActionKind* = LogosNSCapabilityAuthorityModuleExecutionScopeActionsLIChoiceKind
+  RtAction* = LogosNSCapabilityAuthorityRemoteTrustScopeActionsLIChoice
+  RtActionKind* = LogosNSCapabilityAuthorityRemoteTrustScopeActionsLIChoiceKind
   ExecMode* = LogosNSCapabilityAuthorityExecutionMode
   ExecModeKind* = LogosNSCapabilityAuthorityExecutionModeKind
   Placement* = LogosNSCapabilityAuthorityHostedPlacement
   PlacementKind* = LogosNSCapabilityAuthorityHostedPlacementKind
   Address* = LogosNSRuntimeModuleInstanceAddress
+  AdmissionRef* = LogosNSRuntimeAdmissionReference
+  ConsumerRef* = LogosNSRuntimeConsumerReference
+  ConsumerRefKind* = LogosNSRuntimeConsumerReferenceKind
+  ExportRef* = LogosNSRuntimeExportReference
+  RemoteListenerAddress* = LogosNSRuntimeRemoteListenerAddress
+  RemoteListenerAddressKind* = LogosNSRuntimeRemoteListenerAddressKind
   ProviderAddress* = LogosNSRuntimeModuleProviderAddress
   Grant* = LogosNSCapabilityAuthorityGrant
   GrantStatusKind* = LogosNSCapabilityAuthorityGrantStatusKind
@@ -85,7 +96,9 @@ const
   skProvider* = ScopeKind.logos_NS_capability_authority_Provider_access_scope
   skControl* = ScopeKind.logos_NS_capability_authority_Runtime_control_scope
   skExecution* = ScopeKind.logos_NS_capability_authority_Module_execution_scope
-  skEnrollment* = ScopeKind.logos_NS_capability_authority_Remote_enrollment_scope
+  skRemoteTrust* = ScopeKind.logos_NS_capability_authority_Remote_trust_scope
+  skRemoteUse* = ScopeKind.logos_NS_capability_authority_Remote_use_scope
+  skAdmission* = ScopeKind.logos_NS_capability_authority_Admission_scope
   skPermission* = ScopeKind.logos_NS_capability_authority_Permission_scope
 
 template pa*(s: Scope): untyped =
@@ -97,11 +110,49 @@ template rc*(s: Scope): untyped =
 template me*(s: Scope): untyped =
   s.arm_logos_NS_capability_authority_Module_execution_scope
 
-template enr*(s: Scope): untyped =
-  s.arm_logos_NS_capability_authority_Remote_enrollment_scope
+template rt*(s: Scope): untyped =
+  s.arm_logos_NS_capability_authority_Remote_trust_scope
+
+template ru*(s: Scope): untyped =
+  s.arm_logos_NS_capability_authority_Remote_use_scope
+
+template adm*(s: Scope): untyped =
+  s.arm_logos_NS_capability_authority_Admission_scope
 
 template pm*(s: Scope): untyped =
   s.arm_logos_NS_capability_authority_Permission_scope
+
+func toConsumer*(a: Address): ConsumerRef =
+  ConsumerRef(
+    kind: ConsumerRefKind.logos_NS_runtime_Module_instance_address,
+    arm_logos_NS_runtime_Module_instance_address: a,
+  )
+
+func toConsumer*(a: AdmissionRef): ConsumerRef =
+  ConsumerRef(
+    kind: ConsumerRefKind.logos_NS_runtime_Admission_reference,
+    arm_logos_NS_runtime_Admission_reference: a,
+  )
+
+func isModule*(c: ConsumerRef): bool =
+  c.kind == ConsumerRefKind.logos_NS_runtime_Module_instance_address
+
+func isAdmission*(c: ConsumerRef): bool =
+  c.kind == ConsumerRefKind.logos_NS_runtime_Admission_reference
+
+template asModule*(c: ConsumerRef): untyped =
+  c.arm_logos_NS_runtime_Module_instance_address
+
+template asAdmission*(c: ConsumerRef): untyped =
+  c.arm_logos_NS_runtime_Admission_reference
+
+func sameConsumer*(a, b: ConsumerRef): bool =
+  if a.kind != b.kind:
+    return false
+  if a.isModule:
+    a.asModule == b.asModule
+  else:
+    a.asAdmission == b.asAdmission
 
 func toScope*(x: ProviderAccessScope): Scope =
   Scope(kind: skProvider, arm_logos_NS_capability_authority_Provider_access_scope: x)
@@ -112,10 +163,14 @@ func toScope*(x: RuntimeControlScope): Scope =
 func toScope*(x: ModuleExecutionScope): Scope =
   Scope(kind: skExecution, arm_logos_NS_capability_authority_Module_execution_scope: x)
 
-func toScope*(x: RemoteEnrollmentScope): Scope =
-  Scope(
-    kind: skEnrollment, arm_logos_NS_capability_authority_Remote_enrollment_scope: x
-  )
+func toScope*(x: RemoteTrustScope): Scope =
+  Scope(kind: skRemoteTrust, arm_logos_NS_capability_authority_Remote_trust_scope: x)
+
+func toScope*(x: RemoteUseScope): Scope =
+  Scope(kind: skRemoteUse, arm_logos_NS_capability_authority_Remote_use_scope: x)
+
+func toScope*(x: AdmissionScope): Scope =
+  Scope(kind: skAdmission, arm_logos_NS_capability_authority_Admission_scope: x)
 
 func toScope*(x: PermissionScope): Scope =
   Scope(kind: skPermission, arm_logos_NS_capability_authority_Permission_scope: x)
@@ -316,10 +371,9 @@ proc checkScope*(s: Scope): Result[void, CaError] =
       if s.me.placements.isNone or s.me.placements.get.len != 1 or
           s.me.placements.get[0].kind != PlacementKind.Process:
         return err(invalid("host_groups requires placements [\"process\"]"))
-  of skEnrollment:
-    ?checkList(s.enr.actions, true, "actions")
-    ?checkList(s.enr.uses, true, "uses")
-  of skPermission:
+  of skRemoteTrust:
+    ?checkList(s.rt.actions, true, "actions")
+  of skRemoteUse, skAdmission, skPermission:
     discard
   ok()
 
@@ -359,8 +413,54 @@ proc checkScopeSet*(
     ?checkScope(s)
   ok()
 
+func addressProfile*(a: RemoteListenerAddress): string =
+  case a.kind
+  of RemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
+    a.arm_logos_NS_runtime_Tls_tcp_runtime_address.profile
+  of RemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address:
+    a.arm_logos_NS_runtime_Quic_runtime_address.profile
+
+func addressTransportMatchesProfile*(a: RemoteListenerAddress): bool =
+  ## [SPEC RUNTIME §9.3.8; INTERFACE §2.5; PLAN-C1] A recognized profile must
+  ## match the address transport (`tls-tcp` vs `quic`).
+  let p = a.addressProfile
+  case a.kind
+  of RemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
+    p notin ["logos.remote.quic", "logos.remote.open.quic"]
+  of RemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address:
+    p notin ["logos.remote.tls-tcp", "logos.remote.open.tls-tcp"]
+
+func isOpenAdmissionProfile*(p: string): bool =
+  p in ["logos.remote.open.tls-tcp", "logos.remote.open.quic"]
+
+func isMutualEnrollmentProfile*(p: string): bool =
+  p in ["logos.remote.tls-tcp", "logos.remote.quic"]
+
+proc checkRemoteBinding*(b: RemoteBindingInput): Result[void, CaError] =
+  ## [SPEC CA §3.7; RUNTIME §9.3.8; PLAN-C1]
+  if not b.address.addressTransportMatchesProfile:
+    return err(invalid("address.transport conflicts with address.profile"))
+  let prof = b.address.addressProfile
+  if prof.isMutualEnrollmentProfile:
+    if b.admission.isSome:
+      return err(invalid("admission must be absent for Mutual Runtime Enrollment"))
+  elif prof.isOpenAdmissionProfile:
+    if b.admission.isNone:
+      return err(invalid("admission is required for Open Admission"))
+    let adm = b.admission.get
+    if not adm.listener.addressTransportMatchesProfile:
+      return err(invalid("admission.listener.transport conflicts with profile"))
+    if adm.listener.addressProfile != prof:
+      return err(invalid("admission.listener.profile must equal address.profile"))
+  elif b.admission.isSome:
+    let adm = b.admission.get
+    if not adm.listener.addressTransportMatchesProfile or
+        adm.listener.addressProfile != prof:
+      return err(invalid("admission.listener.profile must equal address.profile"))
+  ok()
+
 proc checkShape*(s: Scope): Result[void, CaError] =
-  ## [SPEC CA l.296, l.319-323] Rules within one scope.
+  ## [SPEC CA l.296, l.319-323, §3.6, §3.7] Rules within one scope.
   case s.kind
   of skExecution:
     let m = s.me
@@ -391,6 +491,11 @@ proc checkShape*(s: Scope): Result[void, CaError] =
     # remote Runtime Control (`checkLocality`) carries the caller's expected root.
     if s.rc.contract.schema_root.len != 32:
       return err(invalid("not a 32-byte contract root"))
+  of skRemoteUse:
+    ?checkRemoteBinding(s.ru.binding)
+  of skAdmission:
+    if not s.adm.export.listener.addressTransportMatchesProfile:
+      return err(invalid("export.listener.transport conflicts with profile"))
   else:
     discard
   ok()
@@ -401,13 +506,17 @@ func isForeign(p: ProviderAddress, local: string): bool =
 proc checkLocality*(
     s: Scope, localRuntime: string, enrolled: openArray[string] = @[]
 ): Result[void, CaError] =
-  ## [SPEC CA l.231-234; G205, G574] Remote enrollment and other Runtimes are
-  ## `unsupported-scope`, except a `runtime-control` scope naming an actively
-  ## enrolled remote Runtime (for outbound `connect_remote`, G574).
+  ## [SPEC CA l.231-234, §3.4, §3.6, §3.7; G205, G574]
   let unsupported = caError(CaCode.Unsupported_scope)
   case s.kind
-  of skEnrollment:
-    return err(unsupported)
+  of skRemoteTrust:
+    if s.rt.remote_runtime == localRuntime:
+      return err(invalid("remote_trust_scope cannot name owning Runtime"))
+  of skRemoteUse:
+    if s.ru.binding.runtime_instance_id == localRuntime:
+      return err(invalid("remote_use_scope cannot name owning Runtime"))
+  of skAdmission:
+    discard
   of skControl:
     if s.rc.runtime != localRuntime:
       if s.rc.runtime notin enrolled:
@@ -493,9 +602,12 @@ proc checkEvaluateShape*(
     of skExecution:
       if s.me.actions.len != 1:
         return err(invalid("not exactly one action"))
-    of skEnrollment:
-      if s.enr.actions.len != 1:
+    of skRemoteTrust:
+      if s.rt.actions.len != 1:
         return err(invalid("not exactly one action"))
+    of skAdmission:
+      if scopes.len != 1:
+        return err(invalid("admission_scope must be evaluated alone"))
     else:
       discard
   ok()
@@ -520,6 +632,9 @@ proc validateScopes*(
     return err(invalid("too many scopes"))
   ?checkScopeSet(scopes, MaxScopesBytes)
   for s in scopes:
+    if not evaluating and s.kind == skAdmission:
+      # [SPEC CA §3.6; PLAN-C1] An admission scope is not valid in a grant.
+      return err(invalid("admission_scope is not valid in a grant"))
     ?checkShape(s)
   if evaluating:
     ?checkEvaluateShape(scopes, maxScopes)
@@ -586,10 +701,9 @@ proc canonicalOrder*(scopes: var seq[Scope]) =
         var x = s.me.host_groups.get
         sortSet(x)
         s.me.host_groups = Opt.some(x)
-    of skEnrollment:
-      sortSet(s.enr.actions)
-      sortSet(s.enr.uses)
-    of skPermission:
+    of skRemoteTrust:
+      sortSet(s.rt.actions)
+    of skRemoteUse, skAdmission, skPermission:
       discard
   sortSet(scopes)
 
@@ -666,7 +780,7 @@ func hostGroupsCover*(broad, narrow: Opt[seq[string]]): bool =
   else:
     subsetOf(narrow.get, broad.get)
 
-func covers*(broader, narrower: Scope, localRuntime: string): bool =
+proc covers*(broader, narrower: Scope, localRuntime: string): bool =
   ## [SPEC CA l.122-130] Whether `narrower` is equal to or narrower than
   ## `broader`. A permission scope never covers here: its containment is its
   ## definition's, through a profile (the overload below).
@@ -702,11 +816,17 @@ func covers*(broader, narrower: Scope, localRuntime: string): bool =
       modesOk and placementsOk and hostGroupsCover(b.host_groups, n.host_groups) and
       identityCovers(b.package, n.package) and identityCovers(b.version, n.version) and
       identityCovers(b.artifact, n.artifact)
-  of skEnrollment:
-    let b = broader.enr
-    let n = narrower.enr
-    b.remote_runtime == n.remote_runtime and kindsSubset(n.actions, b.actions) and
-      kindsSubset(n.uses, b.uses)
+  of skRemoteTrust:
+    let b = broader.rt
+    let n = narrower.rt
+    b.remote_runtime == n.remote_runtime and b.profile == n.profile and
+      kindsSubset(n.actions, b.actions)
+  of skRemoteUse:
+    # [SPEC CA §3.7; PLAN-C1] Containment is exact deterministic-CBOR equality of `binding`.
+    encodeCbor(toCbor(broader.ru.binding)) == encodeCbor(toCbor(narrower.ru.binding))
+  of skAdmission:
+    # [SPEC CA §3.6; PLAN-C1] Exact export match.
+    encodeCbor(toCbor(broader.adm.export)) == encodeCbor(toCbor(narrower.adm.export))
   of skPermission:
     false
 
@@ -747,8 +867,14 @@ func coversAction*(held, requested: Scope): bool =
     held.rc.runtime == requested.rc.runtime and held.rc.contract == requested.rc.contract
   of skExecution:
     actionsMeet(requested.me.actions, held.me.actions)
-  of skEnrollment:
-    actionsMeet(requested.enr.actions, held.enr.actions)
+  of skRemoteTrust:
+    actionsMeet(requested.rt.actions, held.rt.actions)
+  of skRemoteUse:
+    # [SPEC CA §7 l.872] For remote-use scope, the action is remote use.
+    true
+  of skAdmission:
+    # [SPEC CA §7 l.873] For admission scope, the action is admission.
+    true
   of skPermission:
     held.pm.permission == requested.pm.permission
 
@@ -769,7 +895,7 @@ proc coversEach*(
       return false
   true
 
-func coversAlternatives*(
+proc coversAlternatives*(
     broader: openArray[Scope], narrower: Scope, localRuntime: string
 ): bool =
   ## [SPEC CA l.557-559] Runtime Control scopes that differ only in their

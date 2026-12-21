@@ -918,13 +918,16 @@ when defined(posix):
     for (name, bytes) in objs:
       writeFile(dir / name, textOf(bytes))
 
-  proc pmInput(trust, catalog: seq[byte]): seq[byte] =
-    pmValue(
+  proc pmInput(trust, catalog: seq[byte], runtimeId: string): seq[byte] =
+    var v = pmValue(
       trust,
       catalog,
       bindings = [("main", "hf")],
       catalogLocator = "fetch-fake/state/catalog",
-    ).encode.tryGet
+    )
+    v.readers = Opt.some(@["c", "c2"])
+    v.runtime_instance_id = Opt.some(runtimeId)
+    v.encode.tryGet
 
   proc fakeRecord(): ModuleRecord =
     ModuleRecord(
@@ -982,8 +985,12 @@ when defined(posix):
       else:
         Opt.some(result.workDir / "state")
     result.storeDir = storeDir
-    if runtimeId.len > 0:
-      result.runtimeInstanceId = runtimeId
+    let rid =
+      if runtimeId.len > 0:
+        runtimeId
+      else:
+        "00000000-0000-4000-8000-" & align($suiteIdx, 12, '0')
+    result.runtimeInstanceId = rid
     result.moduleHost = Opt.some(hostProgram)
     result.moduleHostEnv = @SanitizerEnv
     result.endpointDir = shortBase / ("e" & $suiteIdx)
@@ -993,7 +1000,7 @@ when defined(posix):
     t.writeStallTimeout = 10_000'i64 * 1_000_000'i64 * Slow
     result.transport = Opt.some(t)
     result.shutdownGrace = initDuration(seconds = 10 * Slow)
-    result.protectedInputs = @[("pm", pmInput(trust, catalog))]
+    result.protectedInputs = @[("pm", pmInput(trust, catalog, rid))]
     result.packageManager = Opt.some("pm")
     result.declarations = decls
 
@@ -2540,7 +2547,9 @@ when defined(posix):
         ),
         protected_inputs: Opt.some(
           @[
-            LcnAppProtectedInput(instance: "pm", input: pmInput(trustOnlyKey1, catMain))
+            LcnAppProtectedInput(
+              instance: "pm", input: pmInput(trustOnlyKey1, catMain, rtId)
+            )
           ]
         ),
         modules: @[
@@ -3305,7 +3314,8 @@ when defined(posix):
       var sawProbeAllow = false
       for rec in auditRecs:
         if rec.kind == LogosNSCapabilityAuthorityAuditRecordKind.Evaluate_allow:
-          let cid = rec.arm_Evaluate_allow.consumer.module_instance_id
+          let cid =
+            rec.arm_Evaluate_allow.consumer.arm_logos_NS_runtime_Module_instance_address.module_instance_id
           check cid in ["m_a", instB, "p_a"]
           if cid == "p_a":
             sawProbeAllow = true

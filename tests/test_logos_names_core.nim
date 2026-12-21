@@ -12,9 +12,21 @@ import ../src/logos_core/testing/core_mirrored_names as core_names
 import ../src/logos_core/testing/childbuild
 import ./support/coretree
 
-const Assigned =
-  [("logos.route-ticket.random-256", "TRANSPORT l.1004, outside a CDDL block")]
-  ## Names a specification assigns outside any mirrored block, with where.
+const Assigned = [
+  ("logos.route-ticket.random-256", "TRANSPORT l.1004, outside a CDDL block"),
+  (
+    "logos.remote.quic",
+    "BCP §4 / RUNTIME §9.3.8 / TRANSPORT §8.4, outside a CDDL block",
+  ),
+  (
+    "logos.remote.open.tls-tcp",
+    "BCP §4 / RUNTIME §9.3.8 / TRANSPORT §8.4, outside a CDDL block",
+  ),
+  (
+    "logos.remote.open.quic",
+    "BCP §4 / RUNTIME §9.3.8 / TRANSPORT §8.4, outside a CDDL block",
+  ),
+] ## Names a specification assigns outside any mirrored block, with where.
 
 suite "core.names: the `logos.` identifiers of core's sources (BCP §5.5)":
   test "the mirrored names are core's mirrors' names, as this tokenizer reads them (run `spectrace pins --write` if not)":

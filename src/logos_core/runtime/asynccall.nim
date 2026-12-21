@@ -786,6 +786,22 @@ proc runRoute(c: ptr AsyncCall, bare: string, params: seq[byte]) =
     e.record(adm.capture, trail)
     leave(e, adm)
     return
+  # [SPEC RUNTIME §9.3.9.1; INTERFACE §2.6] Never dispatch an admission-scoped
+  # caller reference to a provider that lacks `accepts_admission_reference: true`.
+  if adm.hasAdmission and not adm.acceptsAdmissionReference:
+    c.offerCommitted(
+      adm.ticket,
+      failed(
+        failure(
+          ecNotAuthorised,
+          "the provider does not accept admission-scoped caller references",
+        )
+      ),
+      workEnded = true,
+    )
+    e.record(adm.capture, trail)
+    leave(e, adm)
+    return
   if adm.asyncApi == nil:
     # [SPEC INTERFACE l.1969-1973] Over the synchronous provider ABI.
     var r = callProvider(

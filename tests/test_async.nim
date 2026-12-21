@@ -1210,9 +1210,9 @@ suite "run.async: deferred providers (INTERFACE §2.9.2, §2.9.3)":
     for b in bytes[].mitems:
       b = 0xA5
     view.kind = 7
-    view.runtimeInstanceId =
+    view.value.module.runtimeInstanceId =
       LogosUtf8View(data: cast[ptr UncheckedArray[uint8]](addr marker[0]), len: 99)
-    view.moduleInstanceId = view.runtimeInstanceId
+    view.value.module.moduleInstanceId = view.value.module.runtimeInstanceId
     let before = bytes[]
     check toResult(ctx.vtable.caller(nil, addr view)).code == ecInvalidParams
     check bytes[] == before

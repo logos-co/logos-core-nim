@@ -9,11 +9,22 @@ logos.transport.hello = {
     schema:         logos.schema_commitment,
 }
 
-logos.transport.payload-commitment = {
-    schema_subtree_root: logos.transport.schema-subtree-root,
-    value_root:          logos.transport.value-root,
+; -- Open Admission on a separate provider connection --
+
+logos.transport.open-provider-token = {
+    ticket: logos.transport.session-ticket,
+    proof: bstr .size 32,
 }
 
+logos.transport.open-provider-proof-context = {
+    admission: logos.runtime.admission_reference,
+    export: logos.runtime.export_reference,
+    route: logos.runtime.route_id,
+    expected_contract: logos.schema_commitment,
+    access: logos.runtime_control.route_access,
+    ticket_digest: bstr .size 32,
+    provider_channel_binding: bstr .size 32,
+}
 
 ; -- Request --
 ; A method call. Params is a CBOR map whose concrete schema is defined
@@ -31,7 +42,7 @@ logos.transport.request = {
     id:         logos.transport.call-id,
     method:     logos.transport.method-name,
     params:     { * tstr => any },
-    commitment: logos.transport.payload-commitment,
+    commitment: logos.value_commitment,
 }
 
 
@@ -49,7 +60,7 @@ logos.transport.response-ok = {
     0:          logos.transport.message-kind-response,
     id:         logos.transport.call-id,
     result:     { * tstr => any },
-    commitment: logos.transport.payload-commitment,
+    commitment: logos.value_commitment,
 }
 
 logos.transport.response-err = {
@@ -122,7 +133,7 @@ logos.transport.event = {
     sub:        logos.transport.subscription-id,
     event:      logos.transport.event-name,
     data:       { * tstr => any },
-    commitment: logos.transport.payload-commitment,
+    commitment: logos.value_commitment,
 }
 
 
@@ -162,6 +173,37 @@ logos.transport.error-payload = {
 ;     0 / 1 / 2 / 3 / 4 / 5 / 6 / 7 / 8 / 9
 
 
+; -- Established remote provider session renewal --
+
+logos.transport.session-exchange = uint
+logos.transport.session-revision = uint
+logos.transport.session-ticket = bstr .size 32
+
+logos.transport.session-renewal = {
+    0:        logos.transport.message-kind-session-renewal,
+    exchange: logos.transport.session-exchange,
+    revision: logos.transport.session-revision,
+    ticket:   logos.transport.session-ticket,
+}
+
+logos.transport.session-renewal-result =
+      logos.transport.session-renewal-result-ok
+    / logos.transport.session-renewal-result-err
+
+logos.transport.session-renewal-result-ok = {
+    0:          logos.transport.message-kind-session-renewal-result,
+    exchange:   logos.transport.session-exchange,
+    revision:   logos.transport.session-revision,
+    expires_at: uint,
+}
+
+logos.transport.session-renewal-result-err = {
+    0:        logos.transport.message-kind-session-renewal-result,
+    exchange: logos.transport.session-exchange,
+    revision: logos.transport.session-revision,
+    error:    logos.transport.error-payload,
+}
+
 ; -- Top-level message union --
 
 logos.transport.message = logos.transport.hello
@@ -174,3 +216,5 @@ logos.transport.message = logos.transport.hello
         / logos.transport.event
         / logos.transport.protocol-error
         / logos.transport.cancel
+        / logos.transport.session-renewal
+        / logos.transport.session-renewal-result

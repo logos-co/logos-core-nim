@@ -1,52 +1,98 @@
-## Runtime Control addresses and `connect_remote` endpoints for the M8 and
-## IFC-0939 tests (re-pin P3b): `test_routes` (direct) and the boundary
-## invariance script (direct and hosted).
+## Runtime Control addresses and `connect_remote` endpoints (`remote_binding_input`)
+## for the M8 and IFC-0939 tests (`test_routes` direct and boundary invariance).
 
 import results
-import logos_sdk_common/contracts/rc_types
+import logos_sdk_common/contracts/rc_types as rc_types
+import ../../src/logos_core/authority/logos_capability_authority_types as ca_types
 import ../../src/logos_core/runtime/rcaddress
 
 export rcaddress
 
 const OtherRuntime* = "0b6f3c3e-9d0f-4c1a-8f43-7a8f2b9b1a01" ## not the fixture's
 
-proc tlsAddress*(profile = Opt.none(string)): LogosNSRuntimeControlRuntimeAddress =
-  LogosNSRuntimeControlRuntimeAddress(
+proc tlsAddress*(profile = RemoteTlsTcp): rc_types.LogosNSRuntimeControlRuntimeAddress =
+  rc_types.LogosNSRuntimeControlRuntimeAddress(
     kind:
-      LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-    arm_logos_NS_runtime_control_Tls_tcp_runtime_address: LogosNSRuntimeControlTlsTcpRuntimeAddress(
+      rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+    arm_logos_NS_runtime_Tls_tcp_runtime_address: rc_types.LogosNSRuntimeTlsTcpRuntimeAddress(
       host: "node-b.logos.example", port: 7443, profile: profile
     ),
   )
 
-proc quicAddress*(
-    alpn = Opt.none(string), profile = Opt.none(string)
-): LogosNSRuntimeControlRuntimeAddress =
-  LogosNSRuntimeControlRuntimeAddress(
+proc quicAddress*(profile = RemoteQuic): rc_types.LogosNSRuntimeControlRuntimeAddress =
+  rc_types.LogosNSRuntimeControlRuntimeAddress(
     kind:
-      LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Quic_runtime_address,
-    arm_logos_NS_runtime_control_Quic_runtime_address: LogosNSRuntimeControlQuicRuntimeAddress(
-      host: "node-b.logos.example", port: 7443, alpn: alpn, profile: profile
+      rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Quic_runtime_address,
+    arm_logos_NS_runtime_Quic_runtime_address: rc_types.LogosNSRuntimeQuicRuntimeAddress(
+      host: "node-b.logos.example", port: 7443, profile: profile
     ),
   )
 
-proc unixAddress*(profile = Opt.none(string)): LogosNSRuntimeControlRuntimeAddress =
-  LogosNSRuntimeControlRuntimeAddress(
+proc unixAddress*(
+    profile = Opt.none(string)
+): rc_types.LogosNSRuntimeControlRuntimeAddress =
+  rc_types.LogosNSRuntimeControlRuntimeAddress(
     kind:
-      LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Unix_stream_runtime_address,
-    arm_logos_NS_runtime_control_Unix_stream_runtime_address: LogosNSRuntimeControlUnixStreamRuntimeAddress(
+      rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Unix_stream_runtime_address,
+    arm_logos_NS_runtime_control_Unix_stream_runtime_address: rc_types.LogosNSRuntimeControlUnixStreamRuntimeAddress(
       path: "/run/logos.sock", profile: profile
     ),
   )
 
-proc endpointOf*(
-    id: Opt[string], address: LogosNSRuntimeControlRuntimeAddress
+proc caListenerOf*(
+    a: rc_types.LogosNSRuntimeControlRuntimeAddress
+): ca_types.LogosNSRuntimeRemoteListenerAddress =
+  case a.kind
+  of rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
+    let t = a.arm_logos_NS_runtime_Tls_tcp_runtime_address
+    ca_types.LogosNSRuntimeRemoteListenerAddress(
+      kind:
+        ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+      arm_logos_NS_runtime_Tls_tcp_runtime_address: ca_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+        host: t.host, port: t.port, server_name: t.server_name, profile: t.profile
+      ),
+    )
+  of rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Quic_runtime_address:
+    let q = a.arm_logos_NS_runtime_Quic_runtime_address
+    ca_types.LogosNSRuntimeRemoteListenerAddress(
+      kind:
+        ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address,
+      arm_logos_NS_runtime_Quic_runtime_address: ca_types.LogosNSRuntimeQuicRuntimeAddress(
+        host: q.host, port: q.port, server_name: q.server_name, profile: q.profile
+      ),
+    )
+  of rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Unix_stream_runtime_address:
+    ca_types.LogosNSRuntimeRemoteListenerAddress(
+      kind:
+        ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+      arm_logos_NS_runtime_Tls_tcp_runtime_address: ca_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+        host: "node-b.logos.example", port: 7443, profile: RemoteTlsTcp
+      ),
+    )
+
+proc bindingInputOf*(
+    id: string,
+    address: rc_types.LogosNSRuntimeControlRuntimeAddress,
+    admission = Opt.none(ca_types.LogosNSRuntimeExportReference),
 ): seq[byte] =
-  encode(
-    LogosNSRuntimeControlRuntimeEndpoint(runtime_instance_id: id, address: address)
+  ca_types.encode(
+    ca_types.LogosNSCapabilityAuthorityRemoteBindingInput(
+      runtime_instance_id: id, address: caListenerOf(address), admission: admission
+    )
+  ).tryGet
+
+proc endpointOf*(
+    id: Opt[string], address: rc_types.LogosNSRuntimeControlRuntimeAddress
+): seq[byte] =
+  if id.isSome and address.remoteAddress.isSome:
+    return bindingInputOf(id.get, address)
+  rc_types.encode(
+    rc_types.LogosNSRuntimeControlRuntimeEndpoint(
+      runtime_instance_id: id, address: address
+    )
   ).tryGet
 
 proc listenerAddress*(
-    a: LogosNSRuntimeControlRuntimeAddress
-): LogosNSRuntimeControlRemoteListenerAddress =
+    a: rc_types.LogosNSRuntimeControlRuntimeAddress
+): rc_types.LogosNSRuntimeRemoteListenerAddress =
   a.remoteAddress.get

@@ -81,12 +81,14 @@ when defined(posix) or defined(windows):
       outB: var LogosRuntimeControlBinding,
   ): tuple[code: ErrorCode, msg: string] =
     var root = ContractRoot(rcRoot)
+    var validUntil: uint64 = 0
     let r = rc.vtable.connectRemote(
       rc,
       cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
       csize_t(ep.len),
       addr root,
       addr outB,
+      addr validUntil,
     )
     (ErrorCode(r.code), (if r.message == nil: "" else: $r.message))
 
@@ -286,8 +288,10 @@ when defined(posix) or defined(windows):
       check est.code == ecOk
       check est.routes.len == 1
       let routeId = est.routes[0].route
-      check est.routes[0].consumer.runtime_instance_id == partyA.id
-      check est.routes[0].consumer.module_instance_id == "c1"
+      check est.routes[0].consumer.arm_logos_NS_runtime_Module_instance_address.runtime_instance_id ==
+        partyA.id
+      check est.routes[0].consumer.arm_logos_NS_runtime_Module_instance_address.module_instance_id ==
+        "c1"
 
       # Materialize through remote binding
       var h: LogosRouteHandle

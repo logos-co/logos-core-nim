@@ -61,11 +61,27 @@ logos.capability_authority.module_execution_scope = {
     ? artifact: logos.capability_authority.artifact_id,
 }
 
-logos.capability_authority.remote_enrollment_scope = {
-    kind: "remote-enrollment",
+logos.capability_authority.remote_trust_scope = {
+    kind: "remote-trust",
     remote_runtime: logos.runtime.runtime_instance_id,
-    actions: [* ("enroll" / "refresh" / "remove")],
-    uses: [* ("runtime-control" / "provider-access")],
+    profile: logos.runtime.address_profile,
+    actions: [* ("provision" / "refresh" / "revoke")],
+}
+
+logos.capability_authority.remote_binding_input = {
+    runtime_instance_id: logos.runtime.runtime_instance_id,
+    address: logos.runtime.remote_listener_address,
+    ? admission: logos.runtime.export_reference,
+}
+
+logos.capability_authority.remote_use_scope = {
+    kind: "remote-use",
+    binding: logos.capability_authority.remote_binding_input,
+}
+
+logos.capability_authority.admission_scope = {
+    kind: "admission",
+    export: logos.runtime.export_reference,
 }
 
 logos.capability_authority.permission_scope = {
@@ -78,5 +94,7 @@ logos.capability_authority.scope =
     logos.capability_authority.provider_access_scope /
     logos.capability_authority.runtime_control_scope /
     logos.capability_authority.module_execution_scope /
-    logos.capability_authority.remote_enrollment_scope /
+    logos.capability_authority.remote_trust_scope /
+    logos.capability_authority.remote_use_scope /
+    logos.capability_authority.admission_scope /
     logos.capability_authority.permission_scope

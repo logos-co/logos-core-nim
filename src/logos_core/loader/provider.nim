@@ -327,16 +327,12 @@ func failedOf(x: RealizationRecord): LogosNSModuleLoaderFailedRealization =
   )
 
 func activeOf(x: RealizationRecord): LogosNSModuleLoaderActiveRealization =
-  ## [SPEC LOADER §5.3, §7] Only an active hosted provider realization has a
-  ## provider endpoint (l.320-321, l.479-480).
-  result = LogosNSModuleLoaderActiveRealization(
+  ## [SPEC LOADER §7] Active realization record (provider_endpoint removed in 513c8faa).
+  LogosNSModuleLoaderActiveRealization(
     realization: x.realization,
     module_instance: x.moduleInstance,
     call_surface: x.callSurface,
   )
-  if x.providerEndpoint.isSome:
-    result.provider_endpoint =
-      Opt.some(LogosNSModuleLoaderProviderEndpoint(address: x.providerEndpoint.get))
 
 func realizationOf(x: RealizationRecord): LogosNSModuleLoaderRealization =
   type K = LogosNSModuleLoaderRealizationKind

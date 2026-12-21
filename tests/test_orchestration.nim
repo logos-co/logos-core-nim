@@ -453,7 +453,13 @@ suite "orch: the reference orchestration module (RUNTIME §10.1) [IMPL-DECISION 
     check w.execution.intent == inUninitialized
     check flaky[1].inits.load == 0
     check LoaderInstanceId notin targetsForTests()
-    check entryOf(flakyInstance(1)).isNone # refused defaults are never written
+    # [SPEC RUNTIME §9.3, §10.1] Keyed `start_module` persists only an uncharged
+    # in-flight `pendingKey` while a start is on the wire, and removes it once
+    # answered; retry attempts/calls are never charged on a refused default.
+    let e1 = entryOf(flakyInstance(1))
+    if e1.isSome:
+      check e1.get.attempts == 0 and e1.get.calls == 0 and not e1.get.exhausted and
+        e1.get.pendingKey.isSome
     e.finish()
 
   test "[RUN-0025] startup defaults: start, stop, unlisted, already stopped":
@@ -963,9 +969,16 @@ suite "orch: the reference orchestration module (RUNTIME §10.1) [IMPL-DECISION 
     check e.view(flakyInstance(0)).tryGet.execution.intent == inUninitialized
     for x in gapsMs(callTimesForTests("start_module", flakyInstance(0))):
       check x >= ms(30) - 2
-    check entryOf(flakyInstance(0)).isNone
+    let e0 = entryOf(flakyInstance(0))
+    if e0.isSome:
+      check e0.get.attempts == 0 and e0.get.calls == 0 and not e0.get.exhausted and
+        e0.get.pendingKey.isSome
     setScript()
     check waitUntil(e.isReady(flakyInstance(0)))
+    check waitUntil(
+      proc(): bool =
+        entryOf(flakyInstance(0)).isNone
+    )
     e.finish()
 
   test "[RUN-0696] [RUN-1065] [RUN-1092] [IMPL-DECISION G291] an enforcement stop past its deadline completes `unloaded` with its classification when its cleanup ends, and is resumed by an uncharged probe, under disabled too":
@@ -1545,3 +1558,40 @@ stopper_marked.secret_response = {
     check not endPreparation("no-such-runtime").available
     cancelPreparation("no-such-runtime")
     check (getMonoTime() - t0).inMilliseconds < 1000
+
+suite "orch: keyed start_module persistence guard (RUNTIME §9.3.17; CORE3A-F2)":
+  setup:
+    resetFlaky()
+    clearOrchestratorFaultsForTests()
+    clearDiag()
+    resetFake()
+
+  teardown:
+    clearOrchestratorFaultsForTests()
+    leftover()
+
+  test "[SPEC RUNTIME §9.3.17] when open episode entries reach MaxEntries, orchestrator suppresses unpersisted keyed start_module and retries once capacity returns":
+    setMaxEntriesForTests(1)
+    # Hold flaky-0 inside init so its keyed start keeps 1 of 1 entry occupied in
+    # the accounting table continuously; flaky-1 MUST NOT receive an unpersisted
+    # keyed start_module while the table is at capacity.
+    flaky[0].initGate.store(true)
+    defer:
+      flaky[0].initGate.store(false)
+    let e = boot(value(defaults = starts(0, 1), resync = 80), slots = @[0, 1])
+    check waitUntil(
+      proc(): bool =
+        entryOf(flakyInstance(0)).isSome and
+          "more than 4096 open episodes: no keyed start is made" in diagText()
+    )
+    sleep(int(ms(200)))
+    check callsForTests("start_module", flakyInstance(1)) == 0
+    check e.state(flakyInstance(1)) == msUnloaded
+    # Once capacity returns (even while flaky-0's entry is still open), the
+    # scheduled resync persists flaky-1's request_key and starts it normally.
+    setMaxEntriesForTests(0)
+    check waitUntil(e.isReady(flakyInstance(1)))
+    check callsForTests("start_module", flakyInstance(1)) == 1
+    flaky[0].initGate.store(false)
+    check waitUntil(e.isReady(flakyInstance(0)))
+    e.finish()

@@ -334,10 +334,10 @@ suite "ldr.module: realize (LOADER §6, §7, §10)":
       Opt.some(@(cast[ptr UncheckedArray[uint8]](p).toOpenArray(0, int(n) - 1)))
     # [LDR-0061] The record names the requested instance, never the static
     # binding's id or the realization id.
-    check m.provider_endpoint.isNone and m.module_instance == "m1"
+    check m.module_instance == "m1"
     check m.realization != "m1" and m.realization != "meter"
     let c = h.realize("c1", "plain_consumer", "plain").response.get.active.get
-    check c.call_surface.isNone and c.provider_endpoint.isNone
+    check c.call_surface.isNone
     check c.module_instance == "c1"
 
   test "[LDR-0152] [IMPL-DECISION G250] the outbound handoff of an active realization is in the side table until its destroy has returned":
@@ -760,6 +760,16 @@ suite "ldr.module: live configuration (LOADER §8, §11)":
     let z = h.realizeAs(request("c2", live = false)).idOf
     check apply("c2", z).errorCode == lecInvalidRequest
     check applies.load == 2
+    # [SPEC LOADER §8; 513c8faa] A failed realization returns `realization-not-found`
+    # on `apply_configuration` (not `invalid-request`).
+    let c3Id = h.realizeAs(request("c3", live = true)).idOf
+    applyResult = LogosResult(message: "fine")
+    let failedApply = apply("c3", c3Id)
+    check failedApply.kind == LogosNSModuleLoaderApplyConfigurationResponseKind.Case2
+    check h.status("c3").found.get.kind ==
+      LogosNSModuleLoaderRealizationKind.logos_NS_module_loader_Failed_realization
+    applyResult = LogosResult()
+    check apply("c3", c3Id).errorCode == lecRealizationNotFound
 
   test "[LDR-0135] [LDR-0136] a release waits for an apply that is running on the same instance":
     h = open()

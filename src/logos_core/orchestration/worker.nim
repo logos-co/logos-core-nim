@@ -50,10 +50,11 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[algorithm, atomics, locks, monotimes, os, sets, strutils, tables, times]
+import
+  std/[algorithm, atomics, locks, monotimes, os, sets, strutils, sysrand, tables, times]
 import results
 import ../durable
-import logos_sdk_common/base/perthread
+import logos_sdk_common/base/[hex, perthread]
 import ../runtime/bell
 import logos_sdk_common/contracts/rc_arms, logos_sdk/kit/rcclient
 import ../loader/contract
@@ -248,6 +249,7 @@ type
       ## `endPreparation` or the next phase
     registered: bool
     closeRoutes: bool ## false while stopping: no Runtime Control call then
+    startKeySeq: uint64 ## [SPEC RUNTIME §10.1] sequence for keyed start_module
 
 var sinkPtr: Atomic[pointer]
 
@@ -575,6 +577,32 @@ proc readiness(
     LogosNSRuntimeControlGetReadinessResponse,
   )
 
+proc startReceipt(
+    w: var Worker, instance, key: string
+): Result[LogosNSRuntimeControlGetStartReceiptResponse, RcFailure] =
+  ## [SPEC RUNTIME §9.3, §10.1] Verify whether a keyed `start_module`
+  ## established the currently retained `requested` intent.
+  w.counted("get_start_receipt", instance)
+  call(
+    w.rc,
+    "get_start_receipt",
+    LogosNSRuntimeControlGetStartReceiptRequest(
+      target: LogosNSRuntimeModuleInstanceAddress(
+        runtime_instance_id: w.runtimeId, module_instance_id: instance
+      ),
+      request_key: key,
+    ),
+    LogosNSRuntimeControlGetStartReceiptResponse,
+  )
+
+proc nextStartKey(w: var Worker): string =
+  ## [SPEC RUNTIME §9.3, §10.1] Fresh unique `request_key` for each distinct
+  ## conditional `start_module`.
+  inc w.startKeySeq
+  var rnd: array[16, byte]
+  discard urandom(rnd)
+  "start-" & toHex(rnd) & "-" & $w.startKeySeq
+
 proc save(w: var Worker): bool =
   when defined(lcnTestHooks):
     if writesFail():
@@ -617,8 +645,43 @@ proc issue(w: var Worker, v: View, d: Decision, memo: var Memo): bool =
     w.blocked.incl(v.instance)
     return false
   let now = monoMs()
+  var startKey = Opt.none(string)
+  var beforeStartEntry = Opt.none(Entry)
+  var hadStartEntry = false
+  let maxEntries =
+    when defined(lcnTestHooks):
+      (let c = maxEntriesForTests(); if c > 0: c else: MaxEntries)
+    else:
+      MaxEntries
+  if d.step == stepStart:
+    # [SPEC RUNTIME §9.3, §10.1] Durably retain a fresh `request_key` before
+    # sending a conditional `start_module` so a lost response can be checked
+    # with `get_start_receipt` after restart. Never send an unpersisted keyed
+    # start when the accounting table is at its bound.
+    let key = w.nextStartKey()
+    startKey = Opt.some(key)
+    hadStartEntry = v.instance in w.acc.entries
+    if hadStartEntry:
+      beforeStartEntry = Opt.some(w.acc.entries.getOrDefault(v.instance))
+    elif w.acc.entries.len < maxEntries:
+      w.acc.entries[v.instance] =
+        Entry(module: v.module, instance: v.instance, intentRevision: v.intentRevision)
+    else:
+      w.notice("entries", "more than 4096 open episodes: no keyed start is made")
+      w.timers[v.instance] = now + w.s.resyncMs
+      return true
+    w.acc.entries.withValue(v.instance, pe):
+      pe[].pending = Opt.some(d.revision)
+      pe[].pendingKey = startKey
+    if not w.save():
+      if hadStartEntry:
+        w.acc.entries[v.instance] = beforeStartEntry.get
+      else:
+        w.acc.entries.del(v.instance)
+      w.timers[v.instance] = now + w.s.restartFor(v.instance).backoff.initialMs
+      return true
   if d.charged:
-    if v.instance notin w.acc.entries and w.acc.entries.len >= MaxEntries:
+    if v.instance notin w.acc.entries and w.acc.entries.len >= maxEntries:
       w.notice("entries", "more than 4096 open episodes: no new retry is made")
       w.timers[v.instance] = now + w.s.resyncMs
       return true
@@ -661,6 +724,7 @@ proc issue(w: var Worker, v: View, d: Decision, memo: var Memo): bool =
         module: v.module,
         instance: Opt.some(v.instance),
         expected_execution_revision: Opt.some(d.revision),
+        request_key: startKey,
       ),
       entered(onComplete),
       slot,
@@ -697,6 +761,12 @@ proc issue(w: var Worker, v: View, d: Decision, memo: var Memo): bool =
     diag(name & " " & v.instance & ": not prepared: " & $prepared.error)
     if d.charged:
       w.refund(v.instance)
+    if d.step == stepStart and startKey.isSome:
+      if hadStartEntry:
+        w.acc.entries[v.instance] = beforeStartEntry.get
+      else:
+        w.acc.entries.del(v.instance)
+      discard w.save()
     w.timers[v.instance] = now + w.s.restartFor(v.instance).backoff.initialMs
     return true
   slot.busy = true
@@ -741,6 +811,47 @@ proc decideOne(w: var Worker, view: View) =
   if v.intent == intentStopped and v.instance in w.lastStop:
     w.lastStop.del(v.instance)
     w.publishKept()
+  # [SPEC RUNTIME §10.1] Reconcile an unconfirmed conditional `start_module`
+  # using `get_start_receipt` rather than attributing solely from observed
+  # revision numbers. A nonmatch NEVER restores retry allowance or repeats the
+  # start solely on that basis.
+  if v.instance in w.acc.entries and
+      w.acc.entries.getOrDefault(v.instance).pendingKey.isSome:
+    let pKey = w.acc.entries.getOrDefault(v.instance).pendingKey.get
+    var clearKey = true
+    if v.intent == intentRequested:
+      let rr = w.startReceipt(v.instance, pKey)
+      if rr.isOk:
+        if rr.get.intent_revision.isSome:
+          diag(
+            v.instance & ": confirmed keyed start receipt at intent_revision " &
+              $rr.get.intent_revision.get
+          )
+        else:
+          diag(
+            v.instance &
+              ": keyed start receipt did not match retained intent; not attributing"
+          )
+      elif rr.error.code == ecNotAuthorised:
+        w.notice(
+          "receipt " & v.instance,
+          "get_start_receipt " & v.instance & ": not authorised; not attributing",
+        )
+      else:
+        w.notice(
+          "receipt " & v.instance, "get_start_receipt " & v.instance & ": " & $rr.error
+        )
+        clearKey = false
+        w.timers[v.instance] = monoMs() + w.s.restartFor(v.instance).backoff.initialMs
+        return
+    if clearKey:
+      w.acc.entries.withValue(v.instance, pe):
+        pe[].pendingKey = Opt.none(string)
+        pe[].pending = Opt.none(uint64)
+      let cur = w.acc.entries.getOrDefault(v.instance)
+      if cur.attempts == 0 and cur.calls == 0 and not cur.exhausted:
+        w.acc.entries.del(v.instance)
+      discard w.save()
   var entry =
     if v.instance in w.acc.entries:
       Opt.some(w.acc.entries.getOrDefault(v.instance))
@@ -1172,6 +1283,23 @@ proc takeAnswers(w: var Worker) =
         settled = true
       if settled:
         discard w.save()
+    elif c.step == stepStart:
+      # [SPEC RUNTIME §10.1] Clear `pendingKey` on a definitive response; leave
+      # it persisted on a lost/cancelled answer so recovery queries `get_start_receipt`.
+      let a = classifyRecover(code, typedRefusal)
+      if a in {answerAccepted, answerRefused}:
+        var changed = false
+        if c.instance in w.acc.entries:
+          w.acc.entries.withValue(c.instance, e):
+            if e[].pendingKey.isSome:
+              e[].pendingKey = Opt.none(string)
+              e[].pending = Opt.none(uint64)
+              changed = true
+          let cur = w.acc.entries.getOrDefault(c.instance)
+          if changed and cur.attempts == 0 and cur.calls == 0 and not cur.exhausted:
+            w.acc.entries.del(c.instance)
+        if changed:
+          discard w.save()
     diag(methodOf(c.step) & " " & c.instance & ": answered " & answered)
     w.queueRead(c.instance)
   if w.blocked.len > 0 and w.freeSlot() >= 0:

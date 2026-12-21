@@ -108,12 +108,14 @@ when defined(posix) or defined(windows):
   ): tuple[code: ErrorCode, msg: string] =
     let ep = endpointBytes(runtimeId, port)
     var root = ContractRoot(rcRoot)
+    var validUntil: uint64 = 0
     let r = rc.vtable.connectRemote(
       rc,
       cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
       csize_t(ep.len),
       addr root,
       addr outB,
+      addr validUntil,
     )
     (ErrorCode(r.code), (if r.message == nil: "" else: $r.message))
 

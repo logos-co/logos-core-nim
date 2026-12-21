@@ -363,7 +363,7 @@ suite "cap.module: the Capability Authority as a direct-mode module":
     discard h.authority.replacePolicy(policyBytes(clientRules() & @[evalRule])).get
     let d = r.ask("evaluate", q, EvaluateResponse)
     check d.kind == LogosNSCapabilityAuthorityEvaluateResponseKind.Map_decision
-    check d.arm_Map_decision.decision.consumer == address("c1")
+    check d.arm_Map_decision.decision.consumer.asModule == address("c1")
     check r.evaluations.mapIt(it.kind) ==
       @[LogosNSCapabilityAuthorityAuditRecordKind.Evaluate_deny]
     check r.raw("evaluate", encode(evalRequest("c2", q.scopes)).get).code ==

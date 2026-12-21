@@ -549,7 +549,15 @@ when defined(posix):
     driver = result.rc.open(fakeRoot, fakeSchema)
     pm = result.rc.open(pmRoot, pmSchema)
     check drive(FetchFakeSetReadinessRequestReadinessChoiceKind.Ready)
-    check acquired()
+    if readers:
+      check acquired()
+    else:
+      let logPath = result.log
+      check waitUntil(
+        proc(): bool =
+          fileExists(logPath) and "catalog is in use" in readFile(logPath),
+        Answer,
+      )
 
   proc install(package, version: string): CborValue =
     pm.call("install_package", identity(package, version)).valueOf
@@ -632,7 +640,8 @@ when defined(posix):
           check a.field("local_path") == art.field("local_path")
           check a.field("hash") == art.field("hash")
       check matched
-      # [G495] The same request on an ordinary route: MODULE_ERROR, with no message.
+      # [SPEC PM §14, §15] The same request on an ordinary non-reader route:
+      # `{ error: { code: "denied" } }` with no `message` (retiring [G498] MODULE_ERROR).
       let ordinary = pm.call(
         "get_runtime_handoff",
         cborMap(
@@ -640,8 +649,9 @@ when defined(posix):
           (cbor("package"), identity("logos.example", "1.0.0")),
         ),
       )
-      check ordinary.code == ecModule
-      check ordinary.message.len == 0
+      let ordVal = ordinary.valueOf
+      check ordVal.codeOf == "denied"
+      check ordVal.lookup("error").get.lookup("message").isNone
       check e.answered(e.ask(module = "no_such_module")).valueOf.codeOf ==
         "invalid-request"
       check e.answered(e.ask("app", "1.0.0")).valueOf.codeOf == "package-not-installed"
@@ -692,8 +702,9 @@ when defined(posix):
       let refused = other.call(
         "get_runtime_handoff", request("logos.example", "1.0.0", "alpha_module")
       )
-      check refused.code == ecModule
-      check refused.message.len == 0
+      let refVal = refused.valueOf
+      check refVal.codeOf == "denied"
+      check refVal.lookup("error").get.lookup("message").isNone
       other.release()
       releaseAll()
       e.finish()

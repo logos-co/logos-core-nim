@@ -394,7 +394,7 @@ when defined(posix) or defined(windows):
 
   type Kept = object ## One call record's outcome and commitments.
     success: bool
-    request, response: Opt[LogosNSCapabilityAuthorityAuditValueCommitment]
+    request, response: Opt[ValueCommitment]
 
   proc routeOf(e: Engine, route: string): Opt[LogosNSRuntimeControlRouteRecord] =
     for rec in e.routes():
@@ -2953,6 +2953,7 @@ when defined(posix) or defined(windows):
         stopScriptedTarget(st)
       # A direct consumer's handler stays inside while the host ends.
       var rb: LogosRuntimeControlBinding
+      var validUntil: uint64 = 0
       var ep = endpointBytes(pB.id, st.port)
       var root = ContractRoot(p.rcRoot)
       check ErrorCode(
@@ -2962,6 +2963,7 @@ when defined(posix) or defined(windows):
           csize_t(ep.len),
           addr root,
           addr rb,
+          addr validUntil,
         ).code
       ) == ecOk
       var held: Held

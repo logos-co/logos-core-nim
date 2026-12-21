@@ -445,7 +445,7 @@ suite "run.host-api: call records and call evidence (I85; CA §9, §9.1)":
     check v.get.producer == RtId
     check encode(v.get.record).tryGet == kept[1].bytes
     check v.get.record.kind == AuditKind.Call_success
-    check v.get.record.arm_Call_success.consumer == address(Orch, RtId)
+    check v.get.record.arm_Call_success.consumer.asModule == address(Orch, RtId)
     check v.get.proofs.isNone
     rt.shutDown()
     removeFile(keyFile)

@@ -99,6 +99,10 @@ type
     system: bool
       ## [G492; RUNTIME l.835] admitted on a system-service session: the
       ## caller view is LOGOS_CALLER_SYSTEM_SERVICE, with no module
+    hasAdmission: bool
+      ## [SPEC RUNTIME §4.1] admitted with an Open Admission caller reference
+    admissionTargetRuntime: FixedText
+    admissionId: array[32, byte]
     requestRoot, responseRoot: Opt[PayloadCommitment]
     cancelled: Atomic[bool]
     deferred: bool
@@ -414,17 +418,31 @@ proc callerOp(
   outCaller[] =
     if d.system:
       LogosCallerView(
-        kind: CallerSystemService, runtimeInstanceId: sv.runtimeId.utf8View
+        kind: CallerSystemService,
+        value: LogosCallerValue(systemService: sv.runtimeId.utf8View),
+      )
+    elif d.hasAdmission:
+      LogosCallerView(
+        kind: CallerAdmission,
+        value: LogosCallerValue(
+          admission: LogosCallerAdmission(
+            targetRuntime: d.admissionTargetRuntime.utf8View, admissionId: d.admissionId
+          )
+        ),
       )
     else:
       LogosCallerView(
         kind: CallerModule,
-        runtimeInstanceId:
-          if ($d.consumerRuntime).len > 0:
-            d.consumerRuntime.utf8View
-          else:
-            sv.runtimeId.utf8View,
-        moduleInstanceId: d.consumer.utf8View,
+        value: LogosCallerValue(
+          module: LogosCallerModule(
+            runtimeInstanceId:
+              if ($d.consumerRuntime).len > 0:
+                d.consumerRuntime.utf8View
+              else:
+                sv.runtimeId.utf8View,
+            moduleInstanceId: d.consumer.utf8View,
+          )
+        ),
       )
   if d.deferred:
     d.leave()
@@ -907,9 +925,20 @@ proc verdict(v: LcnCarrierAdmitVerdict) =
   ## dispatched Request.
   let root = digestOf(v.contract).valueOr:
     carrierLost("a verdict whose contract is not a digest")
-  if v.failure.isNone and (v.call.isNone or v.consumer.isSome == v.system.isSome):
-    # [G492] A system-service admission names no consumer.
-    carrierLost("an admission with no call, or not exactly one of consumer and system")
+  let hasAdmission = v.admission_target_runtime.isSome or v.admission_id.isSome
+  if hasAdmission and (
+    v.admission_target_runtime.isNone or v.admission_id.isNone or
+    v.admission_id.get.len != 32
+  ):
+    carrierLost("an admission verdict with incomplete admission_reference")
+  let callerKinds =
+    (if v.consumer.isSome: 1 else: 0) + (if v.system.isSome: 1 else: 0) +
+    (if hasAdmission: 1 else: 0)
+  if v.failure.isNone and (v.call.isNone or callerKinds != 1):
+    # [G492] Exactly one of consumer, system, or admission must be present.
+    carrierLost(
+      "an admission with no call, or not exactly one of consumer, system, and admission"
+    )
   if v.consumer_runtime.isSome and v.consumer.isNone:
     carrierLost("a consumer Runtime with no consumer") # [G414]
   var d: ptr HostInv
@@ -947,6 +976,22 @@ proc verdict(v: LcnCarrierAdmitVerdict) =
   d.root = root
   if v.system.isSome:
     d.system = true
+  elif hasAdmission:
+    # [SPEC RUNTIME §9.3.9.1; INTERFACE §2.6] Gate LOGOS_CALLER_ADMISSION
+    # delivery on the provider's validated `accepts_admission_reference: true`.
+    if not selected.acceptsAdmissionReference():
+      d.fail(
+        failure(
+          ecNotAuthorised,
+          "the provider does not accept admission-scoped caller references",
+        )
+      )
+      d.ended()
+      return
+    d.hasAdmission = true
+    d.admissionTargetRuntime = fixed(v.admission_target_runtime.get)
+    for i in 0 ..< 32:
+      d.admissionId[i] = v.admission_id.get[i]
   else:
     d.consumer = fixed(v.consumer.get)
     if v.consumer_runtime.isSome:

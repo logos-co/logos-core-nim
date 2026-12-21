@@ -725,41 +725,60 @@ when defined(posix) or defined(windows):
       releaseAll()
       leftover()
 
-    test "[PKG-0525] [PKG-0527] [PKG-0529] [PKG-0530] [PKG-0531] [PKG-0532] [PKG-0386] [IMPL-DECISION G498] [IMPL-DECISION G495] [IMPL-DECISION G501] a caller the protected input does not name as a reader: list_packages, list_installed_packages, get_runtime_handoff and watch_installed_packages end MODULE_ERROR with no message and no detail, one operator line each naming the caller; the readers are answered":
+    test "[PKG-0525] [PKG-0527] [PKG-0529] [PKG-0530] [PKG-0531] [PKG-0532] [PKG-0386] [SPEC PM §14, §15] [IMPL-DECISION G495] [IMPL-DECISION G501] a caller the protected input does not name as a reader: request-only semantic checks fail invalid-request before auth; otherwise list_packages, list_installed_packages, inspect_package, get_runtime_handoff and watch_installed_packages return denied without message before cursor or existence checks, one operator line each naming the caller; the readers are answered":
       let s = setup(hosted(), "nonreader")
       let handoff = cborMap(
         (cbor("module"), cbor("alpha_module")),
         (cbor("package"), rootRequest("logos.example", "1.0.0")),
       )
+      # [SPEC PM §15] Request-only semantic checks MUST run BEFORE authority checks:
+      # unauthorized `limit: 0` / `limit: 1001` and invalid `inspect_package` field
+      # combinations MUST return `invalid-request`, NOT `denied`.
+      for limit in [0, 1001]:
+        check pmX.pageOf("list_packages", limit = limit).codeOf == "invalid-request"
+        check pmX.pageOf("list_installed_packages", limit = limit).codeOf ==
+          "invalid-request"
+      check pmX.call("inspect_package", cborMap()).valueOf.codeOf == "invalid-request"
+      check pmX.call("inspect_package", cborMap((cbor("version"), cbor("1.0.0")))).valueOf.codeOf ==
+        "invalid-request"
+      # [SPEC PM §15] After request-only checks, observation authority MUST run BEFORE
+      # cursor validation or existence/installation checks, returning `denied` without
+      # `message` (retiring [G498] MODULE_ERROR).
+      let badCursorList = cborMap((cbor("cursor"), cbor("not-a-valid-cursor")))
       let methods = [
         "list_packages", "list_installed_packages", "get_runtime_handoff",
-        "watch_installed_packages",
+        "watch_installed_packages", "inspect_package",
       ]
-      let requests = [cborMap(), cborMap(), handoff, cborMap()]
+      let requests = [
+        badCursorList,
+        badCursorList,
+        handoff,
+        cborMap(),
+        rootRequest("no.such.package", "9.9.9"),
+      ]
       for i, meth in methods:
         checkpoint meth
         let r = pmX.call(meth, requests[i])
-        check r.code == ecModule
-        check r.message == ""
-        check r.detail.len == 0
-        check r.response.len == 0
+        let v = r.valueOf
+        check v.codeOf == "denied"
+        check v.lookup("error").get.lookup("message").isNone
       check waitUntil(
         proc(): bool =
-          s.log.linesWith("refused for").len == 4
+          s.log.linesWith("denied for").len == 5
       )
       for meth in methods:
         let lines = s.log.linesWith(
-          "package-manager: " & meth & " refused for module instance x of Runtime " &
+          "package-manager: " & meth & " denied for module instance x of Runtime " &
             RuntimeId & ": not a reader"
         )
-        checkpoint meth & ": " & $s.log.linesWith("refused for")
+        checkpoint meth & ": " & $s.log.linesWith("denied for")
         check lines.len == 1
-      # [Fable §17.3 point 3] The same refusal again within a minute is counted, not
+      # [Fable §17.3 point 3] The same denial again within a minute is counted, not
       # written: a caller cannot write the operator's log at its own call rate. Each
-      # line is written before its refusal is answered.
+      # line is written before its denial is answered.
       for _ in 0 ..< 5:
-        check pmX.call("list_packages", cborMap()).code == ecModule
-      check s.log.linesWith("refused for").len == 4
+        check pmX.call("list_packages", cborMap()).valueOf.codeOf == "denied"
+      check s.log.linesWith("denied for").len == 5
       # The readers: answered, and a reader's handoff of what is not installed is the
       # package error the binding's would be.
       check pm.pageOf("list_packages").packagesOf.len == 4

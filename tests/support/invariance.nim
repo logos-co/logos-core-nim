@@ -160,25 +160,19 @@ proc remoteAddressCases*(ownRuntime: string): seq[(string, RemoteOutcome)] =
         ).tryGet
       )
 
-  let mismatched = [
-    tlsAddress(Opt.some(RemoteQuic)),
-    quicAddress(profile = Opt.some(RemoteTlsTcp)),
-    quicAddress(alpn = Opt.some("h3")),
-  ]
+  let mismatched = [tlsAddress(RemoteQuic), quicAddress(RemoteTlsTcp)]
   result = @[
     ("connect-remote a0", roDetail),
-    (connect(Opt.none(string), tlsAddress()), roPlain),
-    (connect(Opt.none(string), tlsAddress(Opt.some(RemoteTlsTcp))), roPlain),
-    (connect(other, unixAddress()), roPlain),
-    (connect(other, unixAddress(Opt.some("logos.local.unix-stream"))), roPlain),
+    (connect(Opt.none(string), tlsAddress()), roDetail),
+    (connect(other, unixAddress()), roDetail),
     (connect(Opt.some(ownRuntime), tlsAddress()), roPlain),
-    (connect(Opt.some(ownRuntime), tlsAddress(Opt.some(RemoteTlsTcp))), roPlain),
-    (connect(other, tlsAddress(Opt.some(RemoteTlsTcp))), roDenied),
-    (connect(other, quicAddress(Opt.some(RemoteQuic), Opt.some(RemoteQuic))), roDenied),
+    (connect(Opt.some(ownRuntime), tlsAddress(RemoteTlsTcp)), roPlain),
+    (connect(other, tlsAddress(RemoteTlsTcp)), roDenied),
+    (connect(other, quicAddress(RemoteQuic)), roDenied),
     ("rc set_remote_listener a0", roDetail),
-    (listener(tlsAddress(Opt.some(RemoteTlsTcp))), roOk),
-    (exports(tlsAddress(Opt.some(RemoteTlsTcp))), roOk),
-    (exportLine(tlsAddress(Opt.some(RemoteTlsTcp))), roDenied),
+    (listener(tlsAddress(RemoteTlsTcp)), roOk),
+    (exports(tlsAddress(RemoteTlsTcp)), roOk),
+    (exportLine(tlsAddress(RemoteTlsTcp)), roDenied),
   ]
   for a in mismatched:
     result.add((connect(other, a), roPlain))

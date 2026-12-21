@@ -59,24 +59,23 @@ type
     listeners*: Table[seq[byte], ListenerEntry]
     exports*: Table[(seq[byte], string), ExportEntry]
 
-proc addressKey*(a: LogosNSRuntimeControlRemoteListenerAddress): seq[byte] =
+proc addressKey*(a: LogosNSRuntimeRemoteListenerAddress): seq[byte] =
   ## [SPEC RUNTIME l.2723-2724, l.3271] The complete address, as its
   ## deterministic-CBOR bytes.
   encode(a).get(newSeq[byte]())
 
-func isQuic*(a: LogosNSRuntimeControlRemoteListenerAddress): bool =
-  a.kind ==
-    LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Quic_runtime_address
+func isQuic*(a: LogosNSRuntimeRemoteListenerAddress): bool =
+  a.kind == LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address
 
 func tlsTcp*(
-    a: LogosNSRuntimeControlRemoteListenerAddress
-): LogosNSRuntimeControlTlsTcpRuntimeAddress =
-  a.arm_logos_NS_runtime_control_Tls_tcp_runtime_address
+    a: LogosNSRuntimeRemoteListenerAddress
+): LogosNSRuntimeTlsTcpRuntimeAddress =
+  a.arm_logos_NS_runtime_Tls_tcp_runtime_address
 
-func addressText*(a: LogosNSRuntimeControlRemoteListenerAddress): string =
+func addressText*(a: LogosNSRuntimeRemoteListenerAddress): string =
   ## For diagnostics: `tls-tcp host:port` or `quic host:port`.
   if a.isQuic:
-    let q = a.arm_logos_NS_runtime_control_Quic_runtime_address
+    let q = a.arm_logos_NS_runtime_Quic_runtime_address
     "quic " & q.host & ":" & $q.port
   else:
     let t = a.tlsTcp
@@ -86,7 +85,7 @@ func stateText*(r: LogosNSRuntimeControlRemoteListenerRecord): string =
   "enabled " & $r.enabled & ", runtime_control_enabled " & $r.runtime_control_enabled
 
 func defaultListener*(
-    a: LogosNSRuntimeControlRemoteListenerAddress
+    a: LogosNSRuntimeRemoteListenerAddress
 ): LogosNSRuntimeControlRemoteListenerRecord =
   ## [SPEC RUNTIME l.2769] Disabled by default.
   LogosNSRuntimeControlRemoteListenerRecord(
@@ -97,7 +96,7 @@ func sameListener*(a, b: LogosNSRuntimeControlRemoteListenerRecord): bool =
   a.enabled == b.enabled and a.runtime_control_enabled == b.runtime_control_enabled
 
 func enableRefusal*(
-    a: LogosNSRuntimeControlRemoteListenerAddress, available: bool
+    a: LogosNSRuntimeRemoteListenerAddress, available: bool
 ): Opt[string] =
   ## [G298, G412] Why enabling a listener at `a` cannot be served here.
   if not available or a.isQuic:
@@ -237,7 +236,7 @@ proc configRecords*(
   for e in exports:
     result.putExport(e, roConfig)
 
-func badAddress*(a: LogosNSRuntimeControlRemoteListenerAddress): bool =
+func badAddress*(a: LogosNSRuntimeRemoteListenerAddress): bool =
   ## [SPEC RUNTIME l.2704-2705] An address whose profile its transport does
   ## not select.
   a.mismatching

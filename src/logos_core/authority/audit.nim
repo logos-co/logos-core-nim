@@ -58,7 +58,7 @@ func timestamp*(r: AuditRecord): uint64 =
   of AuditKind.Revoke_grant_failure: r.arm_Revoke_grant_failure.timestamp
   of AuditKind.Revoke_grant_success: r.arm_Revoke_grant_success.timestamp
 
-func consumer*(r: AuditRecord): Opt[Address] =
+func consumer*(r: AuditRecord): Opt[ConsumerRef] =
   case r.kind
   of AuditKind.Call_failure:
     Opt.some(r.arm_Call_failure.consumer)
@@ -71,19 +71,25 @@ func consumer*(r: AuditRecord): Opt[Address] =
   of AuditKind.Evaluate_failure:
     Opt.some(r.arm_Evaluate_failure.consumer)
   of AuditKind.Grant_expired_success:
-    Opt.none(Address)
+    Opt.none(ConsumerRef)
   of AuditKind.Issue_grant_deny:
-    Opt.some(r.arm_Issue_grant_deny.consumer)
+    Opt.some(toConsumer(r.arm_Issue_grant_deny.consumer))
   of AuditKind.Issue_grant_failure:
-    Opt.some(r.arm_Issue_grant_failure.consumer)
+    Opt.some(toConsumer(r.arm_Issue_grant_failure.consumer))
   of AuditKind.Issue_grant_success:
-    r.arm_Issue_grant_success.consumer
+    if r.arm_Issue_grant_success.consumer.isSome:
+      Opt.some(toConsumer(r.arm_Issue_grant_success.consumer.get))
+    else:
+      Opt.none(ConsumerRef)
   of AuditKind.Policy_change_success:
-    Opt.none(Address)
+    Opt.none(ConsumerRef)
   of AuditKind.Revoke_grant_failure:
-    Opt.some(r.arm_Revoke_grant_failure.consumer)
+    Opt.some(toConsumer(r.arm_Revoke_grant_failure.consumer))
   of AuditKind.Revoke_grant_success:
-    r.arm_Revoke_grant_success.consumer
+    if r.arm_Revoke_grant_success.consumer.isSome:
+      Opt.some(toConsumer(r.arm_Revoke_grant_success.consumer.get))
+    else:
+      Opt.none(ConsumerRef)
 
 func target*(r: AuditRecord): Opt[Address] =
   case r.kind
@@ -160,7 +166,7 @@ func overBound*(log: AuditLog, bound: int): bool =
 # Queries ----------------------------------------------------------------------------
 
 type AuditQuery* = object
-  recordConsumer*: Opt[Address]
+  recordConsumer*: Opt[ConsumerRef]
   target*: Opt[Address]
   decisionId*: Opt[string]
   grantId*: Opt[string]
@@ -175,8 +181,10 @@ func selects*(q: AuditQuery, r: AuditRecord): bool =
     return false
   if q.until.isSome and ts >= q.until.get:
     return false
-  if q.recordConsumer.isSome and r.consumer != q.recordConsumer:
-    return false
+  if q.recordConsumer.isSome:
+    let rc = r.consumer
+    if rc.isNone or not sameConsumer(rc.get, q.recordConsumer.get):
+      return false
   if q.target.isSome and r.target != q.target:
     return false
   if q.decisionId.isSome and r.decisionId != q.decisionId:

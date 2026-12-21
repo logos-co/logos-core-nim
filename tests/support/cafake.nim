@@ -164,12 +164,20 @@ var
 proc callerOp(
     invocation: ptr LogosInvocationContext, outCaller: ptr LogosCallerView
 ): LogosResult {.cdecl, gcsafe, raises: [].} =
-  outCaller[] = LogosCallerView(
-    kind: (if callerSystem: CallerSystemService else: CallerModule),
-    runtimeInstanceId: callerRuntime.view,
-  )
-  if not callerSystem:
-    outCaller.moduleInstanceId = callerInstance.view
+  if callerSystem:
+    outCaller[] = LogosCallerView(
+      kind: CallerSystemService,
+      value: LogosCallerValue(systemService: callerRuntime.view),
+    )
+  else:
+    outCaller[] = LogosCallerView(
+      kind: CallerModule,
+      value: LogosCallerValue(
+        module: LogosCallerModule(
+          runtimeInstanceId: callerRuntime.view, moduleInstanceId: callerInstance.view
+        )
+      ),
+    )
   LogosResult()
 
 proc cancelledOp(
@@ -196,7 +204,7 @@ proc scopedPublishOp(
 
 var
   contextVtable = LogosInvocationContextVtable(
-    abiVersion: 1,
+    abiVersion: InvocationContextAbiVersion,
     structSize: csize_t(sizeof(LogosInvocationContextVtable)),
     caller: callerOp,
     isCancelled: cancelledOp,

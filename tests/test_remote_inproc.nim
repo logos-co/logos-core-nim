@@ -13,6 +13,8 @@ when defined(posix):
   import logos_sdk_common/abi/[host, types]
   import logos_sdk_common/cbor
   import logos_sdk_common/contracts/rc_types
+  from ../src/logos_core/authority/logos_capability_authority_types as ca_types import
+    nil
   import logos_sdk_common/iface/[accept, outcome, surface]
   import logos_sdk_common/testing/[kitruntime, repopaths, specdata]
   import logos_sdk/testing/fixtures/meter_impl
@@ -181,19 +183,21 @@ when defined(posix):
     result = dir / name
     writeFileMode(result, p.cert, mode)
 
-  proc rcTlsAddr(port: uint16): LogosNSRuntimeControlRemoteListenerAddress =
-    LogosNSRuntimeControlRemoteListenerAddress(
+  proc rcTlsAddr(port: uint16): LogosNSRuntimeRemoteListenerAddress =
+    LogosNSRuntimeRemoteListenerAddress(
       kind:
-        LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-      arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
-        LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+        LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+      arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
+        host: "127.0.0.1", port: port, profile: "logos.remote.tls-tcp"
+      ),
     )
 
-  proc cfgTlsAddr(port: uint16): LcnRcRemoteListenerAddress =
-    LcnRcRemoteListenerAddress(
-      kind: LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address,
-      arm_lcn_Rc_tls_tcp_runtime_address:
-        LcnRcTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+  proc cfgTlsAddr(port: uint16): LcnRtRemoteListenerAddress =
+    LcnRtRemoteListenerAddress(
+      kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+      arm_lcn_Rt_tls_tcp_runtime_address: LcnRtTlsTcpRuntimeAddress(
+        host: "127.0.0.1", port: port, profile: "logos.remote.tls-tcp"
+      ),
     )
 
   proc cfgListener(
@@ -213,14 +217,15 @@ when defined(posix):
     )
 
   proc endpointBytes(runtimeId: string, port: uint16): seq[byte] =
-    encode(
-      LogosNSRuntimeControlRuntimeEndpoint(
-        runtime_instance_id: Opt.some(runtimeId),
-        address: LogosNSRuntimeControlRuntimeAddress(
+    ca_types.encode(
+      ca_types.LogosNSCapabilityAuthorityRemoteBindingInput(
+        runtime_instance_id: runtimeId,
+        address: ca_types.LogosNSRuntimeRemoteListenerAddress(
           kind:
-            LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-          arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
-            LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+            ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+          arm_logos_NS_runtime_Tls_tcp_runtime_address: ca_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+            host: "127.0.0.1", port: port, profile: "logos.remote.tls-tcp"
+          ),
         ),
       )
     ).tryGet
@@ -630,12 +635,14 @@ when defined(posix):
   ): tuple[code: ErrorCode, msg: string] =
     let ep = endpointBytes(runtimeId, port)
     var root = ContractRoot(rcRoot)
+    var validUntil: uint64 = 0
     let r = rc.vtable.connectRemote(
       rc,
       cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
       csize_t(ep.len),
       addr root,
       addr outB,
+      addr validUntil,
     )
     (ErrorCode(r.code), (if r.message == nil: "" else: $r.message))
 
@@ -893,10 +900,10 @@ when defined(posix):
 
       # QUIC listener -> refused
       block:
-        let quicAddr = LcnRcRemoteListenerAddress(
-          kind: LcnRcRemoteListenerAddressKind.lcn_Rc_quic_runtime_address,
-          arm_lcn_Rc_quic_runtime_address: LcnRcQuicRuntimeAddress(
-            host: "127.0.0.1", port: 9443'u16, alpn: Opt.some("logos-remote")
+        let quicAddr = LcnRtRemoteListenerAddress(
+          kind: LcnRtRemoteListenerAddressKind.lcn_Rt_quic_runtime_address,
+          arm_lcn_Rt_quic_runtime_address: LcnRtQuicRuntimeAddress(
+            host: "127.0.0.1", port: 9443'u16, profile: "logos.remote.quic"
           ),
         )
         var cfg = makeRuntimeConfig(

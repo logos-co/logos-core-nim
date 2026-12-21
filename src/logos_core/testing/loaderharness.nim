@@ -14,6 +14,7 @@
 import std/[atomics, sets]
 import results
 import logos_sdk_common/abi/[checks, types]
+import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/iface/outcome
 import ../runtime/[callside, invoke, plumbing]
 import ../loader/[provider, logos_module_loader_types]
@@ -29,6 +30,7 @@ var
     LogosRuntimeControlVtable(
       abiVersion: RuntimeControlVtableAbiVersion,
       structSize: csize_t(sizeof(LogosRuntimeControlVtable)),
+      schemaRoot: rcSchema().root,
     )
   )
   loaderRcState: byte

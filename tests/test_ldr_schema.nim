@@ -19,11 +19,11 @@ const Rules = [
   "logos.module_loader.static_binding", "logos.module_loader.capabilities",
   "logos.module_loader.list_capabilities_request",
   "logos.module_loader.list_capabilities_response", "logos.module_loader.state_context",
-  "logos.module_loader.configuration_handoff", "logos.module_loader.provider_endpoint",
-  "logos.module_loader.realize_request", "logos.module_loader.realize_response",
-  "logos.module_loader.realization", "logos.module_loader.active_realization",
-  "logos.module_loader.failed_realization", "logos.module_loader.realization_id",
-  "logos.module_loader.get_status_request", "logos.module_loader.get_status_response",
+  "logos.module_loader.configuration_handoff", "logos.module_loader.realize_request",
+  "logos.module_loader.realize_response", "logos.module_loader.realization",
+  "logos.module_loader.active_realization", "logos.module_loader.failed_realization",
+  "logos.module_loader.realization_id", "logos.module_loader.get_status_request",
+  "logos.module_loader.get_status_response",
   "logos.module_loader.apply_configuration_request",
   "logos.module_loader.apply_configuration_response",
   "logos.module_loader.release_request", "logos.module_loader.release_response",
@@ -68,7 +68,7 @@ suite "ldr.schema: the Module Loader contract (LOADER §3-§10)":
     var body: seq[string]
     for part in [
       "0.module", "3.descriptors", "4.capabilities", "5.1.state", "5.2.configuration",
-      "5.3.endpoint", "6.realize", "7.records", "8.live", "9.release", "10.errors",
+      "6.realize", "7.records", "8.live", "9.release", "10.errors",
     ]:
       body.add lines(readFile(mirrors / (part & ".cddl")))
     check lines(appendix) == body
@@ -130,9 +130,6 @@ suite "ldr.schema: the Module Loader contract (LOADER §3-§10)":
 
   test "[LDR-0044] logos.module_loader.configuration_handoff (§5.2 l.294)":
     holds "logos.module_loader.configuration_handoff"
-
-  test "[LDR-0047] logos.module_loader.provider_endpoint (§5.3 l.312)":
-    holds "logos.module_loader.provider_endpoint"
 
   test "[LDR-0059] logos.module_loader.realize_request (§6 l.340)":
     holds "logos.module_loader.realize_request"

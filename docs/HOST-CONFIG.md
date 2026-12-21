@@ -313,7 +313,7 @@ lcn.app_remote_facade = {
 
 lcn.app_remote_facade_target = {
   runtime_instance_id: tstr .size 36,
-  address: lcn.rc_remote_listener_address,
+  address: lcn.rt_remote_listener_address,
   ? provider: tstr .size (1..128),
   ? module: tstr .size (1..64),
 }

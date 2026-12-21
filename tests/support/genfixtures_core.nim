@@ -291,10 +291,9 @@ const
   ldrParts* = [
     "spec/mirrors/LDR/0.module.cddl", "spec/mirrors/LDR/3.descriptors.cddl",
     "spec/mirrors/LDR/4.capabilities.cddl", "spec/mirrors/LDR/5.1.state.cddl",
-    "spec/mirrors/LDR/5.2.configuration.cddl", "spec/mirrors/LDR/5.3.endpoint.cddl",
-    "spec/mirrors/LDR/6.realize.cddl", "spec/mirrors/LDR/7.records.cddl",
-    "spec/mirrors/LDR/8.live.cddl", "spec/mirrors/LDR/9.release.cddl",
-    "spec/mirrors/LDR/10.errors.cddl",
+    "spec/mirrors/LDR/5.2.configuration.cddl", "spec/mirrors/LDR/6.realize.cddl",
+    "spec/mirrors/LDR/7.records.cddl", "spec/mirrors/LDR/8.live.cddl",
+    "spec/mirrors/LDR/9.release.cddl", "spec/mirrors/LDR/10.errors.cddl",
   ] ## LOADER's `_module` (Abstract) and §3 to §10, in spec order: one primary document
   ldrSupporting* = [runtimeTypesMirror, "CFG/9.configuration-types.cddl"]
     ## [SPEC LOADER l.45] Runtime Types and Module Configuration Types: the SDK's mirrors,

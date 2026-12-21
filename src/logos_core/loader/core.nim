@@ -461,6 +461,7 @@ proc start(c: var Core, q: sink Request) =
     q.slot.answer(Reply(kind: rkBeginRelease, teardown: t))
     c.finish(q.instance)
   of rkBeginApply:
+    c.r.failEndedHosts(c.hostEnded)
     let h = c.r.beginApply(q.applyId, q.instance)
     q.slot.answer(Reply(kind: rkBeginApply, hook: h))
     if h.isErr:

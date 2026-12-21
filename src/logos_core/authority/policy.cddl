@@ -14,6 +14,7 @@ lcn.authority_policy = {
   format: "logos-core-nim.authority-policy.v1",
   source: tstr .size (1..128),
   ? decision_validity_ms: uint64,
+  ? remote_use_decision_ttl_ms: uint64,
   ? audit: { ? records: uint64 },
   rules: [* lcn.ap_rule],
 }
@@ -71,6 +72,7 @@ lcn.ap_subject = {
   ? modules: [* tstr .size (1..64)],
   ? signers: [* bstr .size 48],
   ? packages: [* tstr .size (1..128)],
+  ? admission: true,
 }
 
 ; [G415] What provider selectors and the targets of runtime-control and
@@ -87,6 +89,7 @@ lcn.ap_target = lcn.ap_subject / "self" / "issued"
 
 lcn.ap_scope =
   lcn.ap_provider_access / lcn.ap_runtime_control / lcn.ap_module_execution /
+  lcn.ap_remote_trust / lcn.ap_remote_use / lcn.ap_admission /
   lcn.ap_permission
 
 lcn.ap_provider_access = {
@@ -142,6 +145,58 @@ lcn.ap_permission = {
   kind: "permission",
   permission: tstr .size (1..128),
   ? constraints: bstr .size (1..1048576),
+}
+
+; [SPEC CA §3.4] Remote Runtime trust record management scope.
+lcn.ap_remote_trust = {
+  kind: "remote-trust",
+  remote_runtime: tstr .size (1..128),
+  profile: tstr .size (1..128),
+  actions: [* ("provision" / "refresh" / "revoke")],
+}
+
+; [SPEC CA §3.6, §3.7; PLAN-C1; Owner A4] Exact remote listener address, export
+; reference, and remote binding input shapes matching logos.runtime / CA §3.
+lcn.ap_remote_address =
+  {
+    transport: "tls-tcp",
+    host: tstr .size (1..255),
+    port: uint16,
+    ? server_name: tstr .size (1..255),
+    profile: tstr .size (1..128),
+  } /
+  {
+    transport: "quic",
+    host: tstr .size (1..255),
+    port: uint16,
+    ? server_name: tstr .size (1..255),
+    profile: tstr .size (1..128),
+  }
+
+lcn.ap_export_reference = {
+  listener: lcn.ap_remote_address,
+  provider: tstr .size (1..128),
+}
+
+lcn.ap_remote_binding = {
+  runtime_instance_id: tstr .size (1..128),
+  address: lcn.ap_remote_address,
+  ? admission: lcn.ap_export_reference,
+}
+
+; [SPEC CA §3.7; Owner A4] Source-side remote binding acquisition and continued
+; use. Containment is exact deterministic-CBOR equality of `binding`.
+lcn.ap_remote_use = {
+  kind: "remote-use",
+  binding: lcn.ap_remote_binding,
+}
+
+; [SPEC CA §3.6] Target-side Open Admission scope (evaluate-only; prohibited in
+; issue rules and grants). `validity_ms` bounds the finite `valid_until` on allow.
+lcn.ap_admission = {
+  kind: "admission",
+  export: lcn.ap_export_reference,
+  ? validity_ms: uint64,
 }
 
 ; a declaration root, or a name the contract's pinned schema resolves (only with

@@ -371,9 +371,12 @@ func record*(r: Route, runtimeId: string): LogosNSRuntimeControlRouteRecord =
   ## (`remoteroutes.RemoteRouteValidityMs`).
   result = LogosNSRuntimeControlRouteRecord(
     route: r.id,
-    consumer: LogosNSRuntimeModuleInstanceAddress(
-      runtime_instance_id: consumerParts(runtimeId, r.consumer).runtime,
-      module_instance_id: consumerParts(runtimeId, r.consumer).instance,
+    consumer: LogosNSRuntimeConsumerReference(
+      kind: LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address,
+      arm_logos_NS_runtime_Module_instance_address: LogosNSRuntimeModuleInstanceAddress(
+        runtime_instance_id: consumerParts(runtimeId, r.consumer).runtime,
+        module_instance_id: consumerParts(runtimeId, r.consumer).instance,
+      ),
     ),
     target_provider: LogosNSRuntimeModuleProviderAddress(
       provider: r.provider, runtime_instance_id: Opt.some(runtimeId)

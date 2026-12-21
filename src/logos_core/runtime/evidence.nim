@@ -35,11 +35,13 @@
 import std/tables
 from std/os import isAbsolute
 import results
+import logos_sdk_common/base/hex
 import logos_sdk_common/cbor
 import logos_sdk_common/hash/[hashinput, view]
 import ../authority/scopes
 import ../crypto/[cose, slhdsa]
 from ../durable import createPrivateFile
+from ./callaudit import currentCommonSchema
 
 when defined(windows):
   from ../durable import checkPrivateFile
@@ -53,7 +55,6 @@ export
 type
   EvidenceClaim* = LogosNSCapabilityAuthorityCallEvidenceClaim
   EvidenceProofs* = LogosNSCapabilityAuthorityCallEvidenceProofs
-  ValueCommitment* = LogosNSCapabilityAuthorityAuditValueCommitment
 
   DefiningContract* = object
     ## [SPEC CA l.1244-1251] What a method's defining contract supplies to the
@@ -83,6 +84,8 @@ type
   VerifiedEvidence* = object
     kid*: seq[byte]
     producer*: string
+    commonSchema*: SchemaCommitment
+    authoritySchemaRoot*: seq[byte]
     record*: AuditRecord
     proofs*: Opt[EvidenceProofs]
 
@@ -224,17 +227,41 @@ proc checkProofs(
 # Producer -----------------------------------------------------------------------------
 
 proc buildClaim*(
-    producer: string, record: AuditRecord, proofs = Opt.none(EvidenceProofs)
+    producer: string,
+    record: AuditRecord,
+    proofs = Opt.none(EvidenceProofs),
+    commonSchema = currentCommonSchema(),
+    authoritySchemaRoot = caContract().schema_root,
 ): Result[EvidenceClaim, string] =
-  ## [SPEC CA l.1267-1288, l.1333-1344] The claim for one complete `call`
-  ## record produced by `producer`'s invocation boundary.
+  ## [SPEC CA §9.1] The claim for one complete `call` record produced by
+  ## `producer`'s invocation boundary, bound to its `common_schema` and
+  ## `authority_schema_root`.
   if producer.len == 0:
     return err("no producer")
+  if commonSchema.schema_root.len != DigestLen:
+    return err("common_schema.schema_root must be 32 bytes")
+  if authoritySchemaRoot.len != DigestLen:
+    return err("authority_schema_root must be 32 bytes")
   ?checkCallRecord(record)
+  let consumer =
+    case record.kind
+    of AuditKind.Call_success:
+      record.arm_Call_success.consumer
+    of AuditKind.Call_failure:
+      record.arm_Call_failure.consumer
+    else:
+      return err("the record is not a call record")
+  if consumer.isAdmission and consumer.asAdmission.target_runtime != producer:
+    return err("admission consumer target_runtime must equal producer")
   discard ?checkProofs(record, proofs)
   ok(
     EvidenceClaim(
-      profile: evidenceProfile(), producer: producer, record: record, proofs: proofs
+      profile: evidenceProfile(),
+      common_schema: commonSchema,
+      authority_schema_root: authoritySchemaRoot,
+      producer: producer,
+      record: record,
+      proofs: proofs,
     )
   )
 
@@ -280,19 +307,30 @@ proc exportEvidence*(
     record: AuditRecord,
     proofs = Opt.none(EvidenceProofs),
     random: RandomSource = osRandom,
+    commonSchema = currentCommonSchema(),
+    authoritySchemaRoot = caContract().schema_root,
 ): Result[seq[byte], string] =
   ## A signed container for `record`, produced by this signer's Runtime.
-  let claim = ?buildClaim(s.producer, record, proofs)
+  let claim = ?buildClaim(s.producer, record, proofs, commonSchema, authoritySchemaRoot)
   signEvidence(claim, s.kid, s.key, random)
 
 proc exportRecord*(
-    s: EvidenceSigner, recordBytes: openArray[byte], random: RandomSource = osRandom
+    s: EvidenceSigner,
+    recordBytes: openArray[byte],
+    random: RandomSource = osRandom,
+    commonSchema = currentCommonSchema(),
+    authoritySchemaRoot = caContract().schema_root,
 ): Result[seq[byte], string] =
   ## A container for one retained record, as its deterministic CBOR, with no
   ## proofs.
   let record = AuditRecord.decode(recordBytes).valueOr:
     return err("the retained record does not decode: " & error)
-  s.exportEvidence(record, random = random)
+  s.exportEvidence(
+    record,
+    random = random,
+    commonSchema = commonSchema,
+    authoritySchemaRoot = authoritySchemaRoot,
+  )
 
 # The key file -----------------------------------------------------------------------------
 
@@ -490,9 +528,23 @@ proc verifyEvidence*(
     return err("the claim is not a call_evidence_claim: " & error)
   if claim.profile != evidenceProfile():
     return err("the claim names another profile")
+  if claim.common_schema != currentCommonSchema():
+    return err("the claim names an unsupported common_schema")
+  if claim.authority_schema_root != caContract().schema_root:
+    return err("the claim names an unsupported authority_schema_root")
   if claim.producer != key.producer:
     return err("the producer is not the one authorized for the kid")
   ?checkCallRecord(claim.record)
+  let consumer =
+    case claim.record.kind
+    of AuditKind.Call_success:
+      claim.record.arm_Call_success.consumer
+    of AuditKind.Call_failure:
+      claim.record.arm_Call_failure.consumer
+    else:
+      return err("the record is not a call record")
+  if consumer.isAdmission and consumer.asAdmission.target_runtime != claim.producer:
+    return err("admission_reference consumer target_runtime does not equal producer")
   let (requestViews, responseViews) = ?checkProofs(claim.record, claim.proofs)
   if requestViews.len + responseViews.len > 0:
     if ctx.resolver.isNil:
@@ -508,6 +560,11 @@ proc verifyEvidence*(
       ?checkView(v, s.get, d)
   ok(
     VerifiedEvidence(
-      kid: c.kid, producer: claim.producer, record: claim.record, proofs: claim.proofs
+      kid: c.kid,
+      producer: claim.producer,
+      commonSchema: claim.common_schema,
+      authoritySchemaRoot: claim.authority_schema_root,
+      record: claim.record,
+      proofs: claim.proofs,
     )
   )

@@ -79,6 +79,7 @@ type
     code8*: uint8
     hasRemote*: bool ## an `rc_connect_remote`'s remote binding handle
     remote*: uint64
+    validUntil*: uint64 ## an Open Admission `rc_connect_remote` deadline (0 for Mutual)
     hasPath*: bool ## a remote `rc_materialize`'s target local-leg path
     path*: string
     hasTicket*: bool ## a remote `rc_materialize`'s one-time local ticket
@@ -422,6 +423,8 @@ func answerOf*(r: LcnCarrierRcReply): Answer =
     if r.remote.isSome:
       result.hasRemote = true
       result.remote = r.remote.get
+    if r.valid_until.isSome:
+      result.validUntil = r.valid_until.get
     if r.path.isSome:
       result.hasPath = true
       result.path = r.path.get

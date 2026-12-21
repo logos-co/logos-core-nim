@@ -236,11 +236,6 @@ proc startHosted*(
       outcome: Result[HostedInit, LoaderError].ok(
         HostedInit(
           surface: m.arm_lcn_Carrier_initialized.call_surface,
-          endpoint:
-            if ep.isSome:
-              Opt.some(ep.get.path)
-            else:
-              Opt.none(string),
           groupHost: cast[pointer](grp), # transfers caller ref from joinOrSpawnGroup
         )
       )

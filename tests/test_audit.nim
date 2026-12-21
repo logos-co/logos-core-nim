@@ -160,7 +160,7 @@ proc kept(e: Engine): seq[AuditRecord] =
   for r in e.audit.records:
     result.add(AuditRecord.decode(r.bytes).tryGet)
 
-type ValueCommitment = LogosNSCapabilityAuthorityAuditValueCommitment
+type ValueCommitment = common_types.ValueCommitment
 
 type CallView = object
   success: bool
@@ -179,7 +179,7 @@ proc view(r: AuditRecord): CallView =
     result = CallView(
       success: true,
       decision: x.decision_id,
-      consumer: x.consumer,
+      consumer: x.consumer.asModule,
       timestamp: x.timestamp,
       scope: x.scopes[0],
     )
@@ -188,7 +188,7 @@ proc view(r: AuditRecord): CallView =
     let x = r.arm_Call_failure
     result = CallView(
       decision: x.decision_id,
-      consumer: x.consumer,
+      consumer: x.consumer.asModule,
       timestamp: x.timestamp,
       scope: x.scopes[0],
     )

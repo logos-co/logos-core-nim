@@ -412,6 +412,7 @@ func toAs(f: FactsSnapshot): LcnAsFacts =
     else: Opt.none(string)),
     signer: f.signer,
     package: f.package,
+    admission: (if f.admission: Opt.some(true) else: Opt.none(bool)),
   )
 
 func fromAs(f: LcnAsFacts): FactsSnapshot =
@@ -421,6 +422,7 @@ func fromAs(f: LcnAsFacts): FactsSnapshot =
     module: f.module.get(""),
     signer: f.signer,
     package: f.package,
+    admission: f.admission.get(false),
   )
 
 func toAs(r: StoredRecord): LcnAsRecord =
@@ -473,13 +475,61 @@ type Ca = object
   auditFailing: bool
     ## [G376] the last flush left audit state unwritten: evaluation fails
     ## closed until a flush completes
+  highWaterNow: uint64
+    ## [SPEC CA §6] Last observed wall-clock timestamp; before moving on any
+    ## sample (including backward clock steps), `now()` latches every active
+    ## grant with `expires_at <= max(highWaterNow, raw)` to `Expired` permanently
+    ## and then updates `highWaterNow = raw` so fresh post-rollback grants are
+    ## not prematurely expired against a pre-rollback peak.
+  latchedExpiries: seq[string]
+    ## [SPEC CA §6] Grant ids latched to `Expired` by `now()` / `open()` that
+    ## still need `aeGrantChanged` notification and `grant_expired` audit
+    ## recording in `processTimers()`, independent of min-heap order after rollback.
 
-proc now(ca: Ca): uint64 =
+proc grantDoc(e: GrantEntry): Result[LcnAsGrant, string] =
+  let grant = ?encode(e.grant)
+  ok(LcnAsGrant(grant: grant, target: toAs(e.targetFacts), records: toAs(e.records)))
+
+proc writeGrantDoc(ca: var Ca, e: GrantEntry): Result[void, string] =
+  ca.store.writeGrant(e.grant.grant_id, ?grantDoc(e))
+
+proc latchExpiredGrants(ca: var Ca, mark: uint64) =
+  ## [SPEC CA §6] Once an active grant reaches `mark >= expires_at`, latch its
+  ## status to `Expired` permanently (in memory and on disk) and queue it for
+  ## `processTimers()` notification/audit so a subsequent backward wall-clock
+  ## adjustment can never resurrect it.
+  var expiredIds: seq[string]
+  for gid in ca.grants.ids:
+    let e = ca.grants.byId.getOrDefault(gid)
+    if e.grant.status.kind == GrantStatusKind.Active and e.grant.expires_at.isSome and
+        mark >= e.grant.expires_at.get:
+      expiredIds.add(gid)
+  for gid in expiredIds:
+    var e = ca.grants.byId.getOrDefault(gid)
+    e.grant.status = statusValue(GrantStatusKind.Expired)
+    ca.grants.byId[gid] = e
+    if not e.expiryRecorded and gid notin ca.latchedExpiries:
+      ca.latchedExpiries.add(gid)
+    if ca.writeGrantDoc(e).isErr:
+      ca.pendingGrants.incl gid
+      ca.degraded = true
+
+proc rawWallNow(ca: Ca): uint64 =
   let ms = ca.cfg.clock.wallMs
   if ms < 0:
     0'u64
   else:
     uint64(ms)
+
+proc now(ca: var Ca): uint64 =
+  ## [SPEC CA §6] Sample current wall clock, first latching any active grants
+  ## that reached `expires_at <= max(highWaterNow, raw)` so no call site can
+  ## open a pre-timer resurrection window, then updating `highWaterNow = raw`
+  ## so fresh post-rollback grants expire only at their own `expires_at`.
+  let raw = ca.rawWallNow()
+  ca.latchExpiredGrants(max(ca.highWaterNow, raw))
+  ca.highWaterNow = raw
+  raw
 
 func runtimeId(ca: Ca): string =
   ca.cfg.runtimeId
@@ -496,14 +546,8 @@ proc metaDoc(ca: Ca): LcnAsMeta =
     ),
     audit_floor: ca.auditFloor,
     policy_records: toAs(ca.policyRecords),
+    clock_hwm: Opt.some(ca.highWaterNow),
   )
-
-proc grantDoc(e: GrantEntry): Result[LcnAsGrant, string] =
-  let grant = ?encode(e.grant)
-  ok(LcnAsGrant(grant: grant, target: toAs(e.targetFacts), records: toAs(e.records)))
-
-proc writeGrantDoc(ca: var Ca, e: GrantEntry): Result[void, string] =
-  ca.store.writeGrant(e.grant.grant_id, ?grantDoc(e))
 
 proc newRecord(
     ca: var Ca, r: AuditRecord, subject: Opt[FactsSnapshot]
@@ -686,6 +730,29 @@ proc subjectOf(ca: var Ca, a: Address): Opt[FactsSnapshot] =
   else:
     Opt.none(FactsSnapshot)
 
+proc subjectOf(ca: var Ca, c: ConsumerRef): Opt[FactsSnapshot] =
+  if c.isAdmission:
+    let adm = c.asAdmission
+    if adm.admission_id.len == 32:
+      return Opt.some(admissionFacts(adm.target_runtime, adm.admission_id))
+    return Opt.none(FactsSnapshot)
+  ca.subjectOf(c.asModule)
+
+proc knownConsumer(ca: Ca, c: ConsumerRef): Known =
+  ## [SPEC CA §2, §3.6] Resolves a `consumer_reference`: module instance address
+  ## via `known(Address)`, or `admission_reference` when `target_runtime ==
+  ## ca.runtimeId` and `admission_id` is 32 bytes.
+  if c.isAdmission:
+    if not ca.view.available:
+      return Known(kind: flUnavailable)
+    let adm = c.asAdmission
+    if adm.target_runtime == ca.runtimeId and adm.admission_id.len == 32:
+      return Known(
+        kind: flFound, facts: admissionFacts(adm.target_runtime, adm.admission_id)
+      )
+    return Known(kind: flUnknown)
+  ca.known(c.asModule)
+
 proc resolveScopes(ca: Ca, scopes: openArray[Scope]): Result[void, CaError] =
   ## [SPEC CA l.76, l.453] Every referenced instance and provider is
   ## Runtime-known, and a module execution's module, package and version are
@@ -735,7 +802,7 @@ proc newDecisionId(ca: var Ca): Opt[string] =
 proc coversAnAction(
     ca: Ca,
     consumerFacts: FactsSnapshot,
-    consumer: Address,
+    consumer: ConsumerRef,
     scopes: openArray[Scope],
     now: uint64,
 ): bool =
@@ -746,14 +813,16 @@ proc coversAnAction(
     if r.kind == rkAllow and r.subject.matches(consumerFacts) and
         r.allow.coversAnAction(scopes, ca.runtimeId):
       return true
-  for gid in ca.grants.ids:
-    let e = ca.grants.byId.getOrDefault(gid)
-    if e.grant.target != consumer or e.grant.status(now) != GrantStatusKind.Active:
-      continue
-    for held in e.grant.scopes:
-      for s in scopes:
-        if held.coversAction(s):
-          return true
+  if consumer.isModule:
+    let mAddr = consumer.asModule
+    for gid in ca.grants.ids:
+      let e = ca.grants.byId.getOrDefault(gid)
+      if e.grant.target != mAddr or e.grant.status(now) != GrantStatusKind.Active:
+        continue
+      for held in e.grant.scopes:
+        for s in scopes:
+          if held.coversAction(s):
+            return true
   false
 
 # `evaluate` for an ordinary consumer (CA l.1416-1421; G378, G379) -------------------
@@ -890,11 +959,12 @@ proc doEvaluate(
   of ckSystem:
     discard
   of ckModule:
-    # [SPEC CA l.1421; G378] An ordinary consumer evaluates only for itself,
-    # never with `execution_renewal` (the Runtime's, RUNTIME §9), and only
-    # under a rule or grant naming `evaluate`. Not audited: refused before
-    # evaluation begins (CA l.94, l.1203).
-    if req.consumer != caller.address or req.execution_renewal.isSome:
+    # [SPEC CA §2, l.1421; G378] An ordinary consumer evaluates only for itself
+    # (never for an admission_reference or another instance), never with
+    # `execution_renewal` (the Runtime's, RUNTIME §9), and only under a rule or
+    # grant naming `evaluate`. Not audited: refused before evaluation begins.
+    if not req.consumer.isModule or req.consumer.asModule != caller.address or
+        req.execution_renewal.isSome:
       return evaluateError(CaCode.Not_authorised)
     ca.refreshFacts()
     let own = ca.lookupAddress(caller.address)
@@ -938,6 +1008,22 @@ proc doEvaluate(
   )
   if form.isErr:
     fail(form.error.code)
+  var op = req.scopes[0]
+  for s in req.scopes:
+    if s.kind != skPermission:
+      op = s
+  # [SPEC CA §3.6; PLAN-C1] admission_scope requires admission_reference consumer
+  # with target_runtime == owning Runtime (through Runtime's system-service binding).
+  if op.kind == skAdmission:
+    if not req.consumer.isAdmission or
+        req.consumer.asAdmission.target_runtime != ca.runtimeId or
+        req.consumer.asAdmission.admission_id.len != 32:
+      fail(CaCode.Invalid_request)
+  # [SPEC CA §3.7; PLAN-C1] When an evaluation covers only remote_use_scope,
+  # its request and decision MUST omit `commitment`.
+  let remoteUseOnly = req.scopes.len == 1 and op.kind == skRemoteUse
+  if remoteUseOnly and req.commitment.isSome:
+    fail(CaCode.Invalid_request)
   validated = true
   ca.refreshFacts()
   # [G376] No decision while the backlog is full or a write of audit state is
@@ -946,9 +1032,8 @@ proc doEvaluate(
   if not ca.view.available or ca.sinkLost or ca.auditFailing or
       ca.unwritten >= ca.limits.maxUnwritten:
     fail(CaCode.Authority_unavailable)
-  # [G415] A forwarded consumer is evaluated like a local one (B5), under the
-  # rules and grants that name its Runtime (O1).
-  let cf = ca.known(req.consumer)
+  # [G415; CA §2] Resolve local, forwarded, or admission consumer.
+  let cf = ca.knownConsumer(req.consumer)
   if cf.kind != flFound:
     fail(cf.failure)
   let consumerFacts = cf.facts
@@ -960,14 +1045,10 @@ proc doEvaluate(
     fail(CaCode.Invalid_request)
   if ca.resolveScopes(req.scopes).isErr:
     fail(CaCode.Invalid_request)
-  var op = req.scopes[0]
-  for s in req.scopes:
-    if s.kind != skPermission:
-      op = s
   if op.kind == skProvider and op.pa.actions[0].kind == PaActionKind.Publish_event:
     # [SPEC CA l.245; CAP-0288] The publisher is the consumer.
     let b = ca.view.backing(op.pa.providers.get[0].provider)
-    if b.kind != flFound or b.instance != cf.facts.instance:
+    if req.consumer.isAdmission or b.kind != flFound or b.instance != cf.facts.instance:
       fail(CaCode.Invalid_request)
   let id = ca.newDecisionId().valueOr:
     fail(CaCode.Authority_unavailable)
@@ -1062,44 +1143,71 @@ proc doEvaluate(
   let restricted = op.isRestrictedOperation
   var byRule = false
   var commitment = req.commitment
+  var admTtl = Opt.none(uint64)
   for r in ca.policy.rules:
     if not restricted and r.kind == rkAllow and r.subject.matches(consumerFacts) and
         r.allow.allowContainsEach(req.scopes, ca.view, ca.profile, ca.runtimeId):
       byRule = true
-      commitment = union(commitment, r.commitment)
+      if not remoteUseOnly:
+        commitment = union(commitment, r.commitment)
+      if op.kind == skAdmission:
+        for pat in r.allow:
+          if pat.kind == pkAdmission and
+              pat.patternContains(op, ca.view, ca.profile, ca.runtimeId):
+            let ttl = pat.admValidityMs.get(ca.policy.validityMs)
+            if admTtl.isNone or ttl > admTtl.get:
+              admTtl = Opt.some(ttl)
   if byRule:
-    allow(Opt.none(string), now + ca.policy.validityMs, commitment)
-  # [SPEC CA l.1436-1437] A grant whose target is the consumer.
+    let ttl =
+      if remoteUseOnly:
+        ca.policy.remoteUseValidityMs
+      elif op.kind == skAdmission:
+        admTtl.get(ca.policy.validityMs)
+      else:
+        ca.policy.validityMs
+    let finalCommit =
+      if remoteUseOnly:
+        Opt.none(CommitmentRequirements)
+      else:
+        commitment
+    allow(Opt.none(string), now + ttl, finalCommit)
+  # [SPEC CA l.1436-1437] A grant whose target is the consumer (never for admission).
   var best = Opt.none(string)
   var revoked, expired = false
-  for gid in ca.grants.ids:
-    if restricted:
-      break
-    let e = ca.grants.byId.getOrDefault(gid)
-    if e.grant.target != req.consumer:
-      continue
-    if not grantCoversEach(e.grant.scopes, req.scopes, ca.runtimeId, ca.profile):
-      continue
-    case e.grant.status(now)
-    of GrantStatusKind.Revoked:
-      revoked = true
-    of GrantStatusKind.Expired:
-      expired = true
-    of GrantStatusKind.Active:
-      if best.isNone:
-        best = Opt.some(gid)
-      else:
-        let b = ca.grants.byId.getOrDefault(best.get).grant.expires_at
-        let x = e.grant.expires_at
-        # no expiry first, else the latest; ids ascend, so ties keep the lower
-        if b.isSome and (x.isNone or x.get > b.get):
+  if req.consumer.isModule and not restricted:
+    let consumerAddr = req.consumer.asModule
+    for gid in ca.grants.ids:
+      let e = ca.grants.byId.getOrDefault(gid)
+      if e.grant.target != consumerAddr:
+        continue
+      if not grantCoversEach(e.grant.scopes, req.scopes, ca.runtimeId, ca.profile):
+        continue
+      case e.grant.status(now)
+      of GrantStatusKind.Revoked:
+        revoked = true
+      of GrantStatusKind.Expired:
+        expired = true
+      of GrantStatusKind.Active:
+        if best.isNone:
           best = Opt.some(gid)
+        else:
+          let b = ca.grants.byId.getOrDefault(best.get).grant.expires_at
+          let x = e.grant.expires_at
+          # no expiry first, else the latest; ids ascend, so ties keep the lower
+          if b.isSome and (x.isNone or x.get > b.get):
+            best = Opt.some(gid)
   if best.isSome:
     let g = ca.grants.byId.getOrDefault(best.get).grant
-    var until = now + ca.policy.validityMs
+    var until =
+      now + (if remoteUseOnly: ca.policy.remoteUseValidityMs else: ca.policy.validityMs)
     if g.expires_at.isSome:
       until = min(until, g.expires_at.get)
-    allow(best, until, union(commitment, g.commitment))
+    let finalCommit =
+      if remoteUseOnly:
+        Opt.none(CommitmentRequirements)
+      else:
+        union(commitment, g.commitment)
+    allow(best, until, finalCommit)
   # [SPEC CA l.109; CAP-0278; G727] Nor is the request denied while an allow
   # rule could contain it once a missing signer is known.
   for r in ca.policy.rules:
@@ -1635,12 +1743,13 @@ proc endWatches(ca: var Ca) =
 proc doGet(ca: var Ca, caller: CallerInfo, req: GetGrantRequest): GetGrantResponse =
   let cf = ca.readerFacts(caller, req.consumer).valueOr:
     return getError(error)
+  let now = ca.now
   if req.grant_id notin ca.grants:
     return getError(CaCode.Grant_not_found)
   let e = ca.grants.byId.getOrDefault(req.grant_id)
   if not ca.visible(caller.address, cf, e):
     return getError(CaCode.Grant_not_found)
-  getGrantValue(e.grant.current(ca.now))
+  getGrantValue(e.grant.current(now))
 
 proc doList(
     ca: var Ca, caller: CallerInfo, req: ListGrantsRequest
@@ -1802,49 +1911,69 @@ proc doReplacePolicy(ca: var Ca, bytes: seq[byte]): Result[uint64, string] =
 
 # Timers -----------------------------------------------------------------------------
 
+proc finalizeExpiry(ca: var Ca, gid: string, now: uint64) =
+  if gid notin ca.grants:
+    return
+  var e = ca.grants.byId.getOrDefault(gid)
+  if e.grant.status.kind == GrantStatusKind.Revoked or e.expiryRecorded or
+      e.grant.expires_at.isNone:
+    return
+  let at = e.grant.expires_at.get
+  e.grant.status = statusValue(GrantStatusKind.Expired)
+  if not e.expiryEmitted:
+    e.expiryEmitted = true
+    ca.grants.byId[gid] = e
+    ca.emit(AuthorityEvent(kind: aeGrantChanged, grant: e.grant.current(now)))
+  let rec = ca.newRecord(
+    auditOf(
+      LogosNSCapabilityAuthorityAuditRecordARGrantExpiredSuccessMap(
+        timestamp: at, target: e.grant.target, grant_id: gid
+      )
+    ),
+    Opt.some(e.targetFacts),
+  )
+  if rec.isOk:
+    e.records.add rec.get
+    e.expiryRecorded = true
+  ca.grants.byId[gid] = e
+  if ca.writeGrantDoc(e).isErr:
+    ca.pendingGrants.incl gid
+    ca.degraded = true
+
 proc processTimers(ca: var Ca) =
   ## Expiry transitions (§0.1 D8: the event does not wait for the write), the
   ## audit flush, and the retries of a degraded CA.
   let now = ca.now
+  if ca.latchedExpiries.len > 0:
+    let latched = move ca.latchedExpiries
+    for gid in latched:
+      ca.finalizeExpiry(gid, now)
   while ca.grants.expiry.len > 0 and ca.grants.expiry[0][0] <= now:
     let (at, gid) = ca.grants.expiry.pop()
     if gid notin ca.grants:
       continue
-    var e = ca.grants.byId.getOrDefault(gid)
-    if e.grant.status.kind == GrantStatusKind.Revoked or e.expiryRecorded or
-        e.grant.expires_at != Opt.some(at):
+    let e = ca.grants.byId.getOrDefault(gid)
+    if e.grant.expires_at != Opt.some(at):
       continue
-    if not e.expiryEmitted:
-      e.expiryEmitted = true
-      ca.grants.byId[gid] = e
-      ca.emit(AuthorityEvent(kind: aeGrantChanged, grant: e.grant.current(now)))
-    let rec = ca.newRecord(
-      auditOf(
-        LogosNSCapabilityAuthorityAuditRecordARGrantExpiredSuccessMap(
-          timestamp: at, target: e.grant.target, grant_id: gid
-        )
-      ),
-      Opt.some(e.targetFacts),
-    )
-    if rec.isOk:
-      e.records.add rec.get
-      e.expiryRecorded = true
-    ca.grants.byId[gid] = e
-    if ca.writeGrantDoc(e).isErr:
-      ca.pendingGrants.incl gid
-      ca.degraded = true
+    ca.finalizeExpiry(gid, now)
   if ca.flushDue.isSome and ca.cfg.clock.monoNs >= ca.flushDue.get:
     discard ca.flush()
   if ca.degraded:
     discard ca.retryPending()
 
-proc nextWake(ca: Ca): Opt[MonoTime] =
+proc nextWake(ca: var Ca): Opt[MonoTime] =
   ## At most a second away; sooner for a due expiry or flush.
   var ms = 1_000'i64
-  let ne = ca.grants.nextExpiry
-  if ne.isSome:
-    let now = int64(ca.now)
-    ms = min(ms, max(int64(ne.get) - now, 1))
+  if ca.latchedExpiries.len > 0:
+    ms = 1
+  else:
+    let ne = ca.grants.nextExpiry
+    if ne.isSome:
+      let now = int64(ca.now)
+      if ca.latchedExpiries.len > 0:
+        ms = 1
+      else:
+        ms = min(ms, max(int64(ne.get) - now, 1))
   if ca.flushDue.isSome:
     ms = min(ms, max((ca.flushDue.get - ca.cfg.clock.monoNs) div 1_000_000, 1))
   Opt.some(getMonoTime() + initDuration(milliseconds = ms))
@@ -1871,7 +2000,8 @@ proc open(
     ca.store.close()
     return err(msg)
 
-  let now = ca.now
+  let now = ca.rawWallNow()
+  var hwm = now
   var maxSeq = 0'u64
   var any = false
   template seen(s: uint64) =
@@ -1887,13 +2017,15 @@ proc open(
       refuse(
         "the authority state was written for another Capability Authority contract"
       )
+    if m.clock_hwm.isSome and m.clock_hwm.get > hwm:
+      hwm = m.clock_hwm.get
     ca.auditFloor = m.audit_floor
     for r in m.policy_records:
       let sr = fromAs(r).valueOr:
         refuse("meta.cbor: " & error)
       seen(sr.seq)
       ca.policyRecords.add sr
-  var docs: seq[GrantEntry]
+  var latchedOnOpen: seq[GrantEntry]
   for d in loaded.grants:
     let g = decode(Grant, d.grant).valueOr:
       refuse("a grant document: " & error)
@@ -1908,7 +2040,14 @@ proc open(
         e.expiryRecorded = true
         e.expiryEmitted = true
       e.records.add sr
-    if g.status(now) == GrantStatusKind.Active:
+    if e.grant.status.kind == GrantStatusKind.Active and e.grant.expires_at.isSome and
+        e.grant.issued_at <= hwm and hwm >= e.grant.expires_at.get:
+      e.grant.status = statusValue(GrantStatusKind.Expired)
+      latchedOnOpen.add(e)
+    if e.grant.status.kind == GrantStatusKind.Expired and not e.expiryRecorded:
+      if e.grant.grant_id notin ca.latchedExpiries:
+        ca.latchedExpiries.add(e.grant.grant_id)
+    if e.grant.status(now) == GrantStatusKind.Active:
       # [IMPL; I93] An active grant naming a permission the selected profile
       # does not define, or constraints that no longer conform, fails the open
       # closed: it could otherwise never be evaluated as issued. A terminal
@@ -1921,6 +2060,10 @@ proc open(
               ", which the selected profile does not define as it was issued"
           )
     ca.grants.put(e)
+  for e in latchedOnOpen:
+    if ca.writeGrantDoc(e).isErr:
+      refuse("grant " & e.grant.grant_id & ": cannot persist latched expiry")
+  ca.highWaterNow = now
   var segs = loaded.segments
   segs.sort(
     proc(a, b: LcnAsSegment): int =
@@ -2072,10 +2215,13 @@ proc run(ca: var Ca) =
     sh.bell.wait(ca.nextWake)
 
 proc shutdown(ca: var Ca) =
+  discard ca.now
   ca.endWatches()
   discard ca.flush()
   if ca.degraded:
     discard ca.retryPending()
+  if not ca.degraded and not ca.auditFailing:
+    discard ca.store.writeMeta(ca.metaDoc)
   ca.store.close()
 
 proc caMain(sh: ptr AuthorityShared) {.thread.} =

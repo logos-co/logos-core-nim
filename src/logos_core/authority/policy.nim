@@ -25,6 +25,7 @@
 
 import std/[sets, strutils, tables]
 import results
+import logos_sdk_common/base/hex
 import logos_sdk_common/cbor
 import logos_sdk_common/crypto/blake3
 import ./[facts, policy_types, scopes]
@@ -33,6 +34,7 @@ export results, facts, scopes
 
 const
   DefaultValidityMs* = 3_600_000'u64
+  DefaultRemoteUseValidityMs* = 300_000'u64 ## [IMPL; Owner A4] 5 minutes
   MinValidityMs* = 1_000'u64
   MaxValidityMs* = 86_400_000'u64
   DefaultAuditRecords* = 65_536'u64
@@ -49,6 +51,8 @@ type
     modules*: Opt[seq[string]]
     signers*: Opt[seq[seq[byte]]]
     packages*: Opt[seq[string]]
+    admission*: bool
+      ## [SPEC CA §2.1, §3.6] matches Open Admission `admission_reference` consumers only
 
   TargetKind* = enum
     tkSubject
@@ -63,6 +67,9 @@ type
     pkProvider
     pkControl
     pkExecution
+    pkRemoteTrust
+    pkRemoteUse
+    pkAdmission
     pkPermission
 
   Pattern* = object
@@ -83,6 +90,16 @@ type
       modes*: Opt[set[ExecModeKind]]
       placements*: Opt[set[PlacementKind]]
       hostGroups*: Opt[seq[string]]
+    of pkRemoteTrust:
+      rtRemoteRuntime*: string
+      rtProfile*: string
+      rtActions*: set[RtActionKind]
+    of pkRemoteUse:
+      ruBindingCbor*: seq[byte]
+      ruRuntimeId*: string
+    of pkAdmission:
+      admExportCbor*: seq[byte]
+      admValidityMs*: Opt[uint64]
     of pkPermission:
       permission*: string
       constraints*: Opt[seq[byte]] ## none: any conforming value
@@ -119,6 +136,7 @@ type
     digest*: seq[byte] ## BLAKE3-256 of `bytes`
     source*: string ## the protected-policy issuer source (CA l.688)
     validityMs*: uint64
+    remoteUseValidityMs*: uint64 ## [IMPL; Owner A4] default 300_000 ms
     auditRecords*: uint64
     rules*: seq[Rule]
 
@@ -133,6 +151,8 @@ type
     module*: string
     signer*: Opt[seq[byte]]
     package*: Opt[string]
+    admission*: bool
+      ## [SPEC CA §2.1, §3.6] true when snapshot represents an Open Admission consumer
     signerUnresolved*: bool
       ## [G727] `facts.signerUnresolved`, for the decision being made; not kept
       ## with a grant or a record, whose snapshot then has no signer
@@ -148,6 +168,7 @@ sameEnum(LcnApActionKind, PaActionKind)
 sameEnum(LcnApModuleExecutionActionsLIChoiceKind, MeActionKind)
 sameEnum(LcnApModuleExecutionModesLIChoiceKind, ExecModeKind)
 sameEnum(LcnApModuleExecutionPlacementsLIChoiceKind, PlacementKind)
+sameEnum(LcnApRemoteTrustActionsLIChoiceKind, RtActionKind)
 
 # Facts ------------------------------------------------------------------------------
 
@@ -164,6 +185,12 @@ func forwarded*(instance, runtime: string): FactsSnapshot =
   ## [G415] A forwarded consumer's facts: its instance id and its Runtime.
   FactsSnapshot(instance: instance, runtime: runtime)
 
+func admissionFacts*(
+    targetRuntime: string, admissionId: openArray[byte]
+): FactsSnapshot =
+  ## [SPEC CA §2.1, §3.6] Facts snapshot for an Open Admission consumer.
+  FactsSnapshot(instance: toHex(admissionId), runtime: targetRuntime, admission: true)
+
 func factsMatch(s: Subject, f: FactsSnapshot, possible = false): bool =
   ## [SPEC CA l.109; G727] `possible`: whether it could match once a missing
   ## signer is known.
@@ -179,9 +206,13 @@ func factsMatch(s: Subject, f: FactsSnapshot, possible = false): bool =
   true
 
 func matches*(s: Subject, f: FactsSnapshot, possible = false): bool =
-  ## [G47; G415, O1 (a)] A subject that names no Runtime matches local
-  ## instances only; one that names Runtimes matches only forwarded consumers
-  ## of those Runtimes.
+  ## [G47; G415, O1 (a); CA §2.1] A subject with `admission: true` matches
+  ## Open Admission consumers only; a subject naming no Runtime matches local
+  ## instances only; one naming Runtimes matches forwarded consumers only.
+  if s.admission:
+    return f.admission
+  if f.admission:
+    return false
   if s.runtimes.isSome:
     if f.runtime.len == 0 or f.runtime notin s.runtimes.get:
       return false
@@ -192,11 +223,17 @@ func matches*(s: Subject, f: FactsSnapshot, possible = false): bool =
 func covers*(s: Subject, f: FactsSnapshot): bool =
   ## [G415, O1 (x)] An `inspect` rule's `grants` or `audit` subject against
   ## the facts of a record's consumer or a grant's target: one that names no
-  ## Runtime covers every consumer, local and forwarded; one that names
-  ## Runtimes covers only their forwarded consumers.
+  ## Runtime or admission filter covers every consumer; `admission: true`
+  ## covers Open Admission consumers only; `runtimes` covers those forwarded
+  ## consumers only.
+  if s.admission:
+    return f.admission
   if s.runtimes.isSome:
-    if f.runtime.len == 0 or f.runtime notin s.runtimes.get:
+    if f.admission or f.runtime.len == 0 or f.runtime notin s.runtimes.get:
       return false
+  if f.admission:
+    return
+      s.instances.isNone and s.modules.isNone and s.signers.isNone and s.packages.isNone
   s.factsMatch(f)
 
 func modulesOnly(s: Subject): bool =
@@ -216,6 +253,8 @@ func namesTarget(p: Pattern): bool =
     p.targets.isSome and p.targets.get.named
   of pkExecution:
     p.execTargets.named
+  of pkRemoteTrust, pkRemoteUse, pkAdmission:
+    true
   of pkPermission:
     false
 
@@ -304,6 +343,16 @@ proc compileSubject(s: LcnApSubject, what, runtimeId: string): Result[Subject, s
     ),
     what,
   )
+  if s.admission.isSome:
+    if not s.admission.get:
+      return err(what & ": admission must be true when present")
+    if s.runtimes.isSome or s.instances.isSome or s.modules.isSome or s.signers.isSome or
+        s.packages.isSome:
+      return err(
+        what & ": admission cannot stand beside runtimes, instances, modules, " &
+          "signers or packages"
+      )
+    r.admission = true
   if s.runtimes.isSome:
     ?checkRuntimesList(s.runtimes, what, runtimeId)
     if s.modules.isSome or s.signers.isSome or s.packages.isSome:
@@ -460,6 +509,56 @@ proc compilePattern(
         return err(what & ": host_groups needs placements [\"process\"]")
       r.hostGroups = p.host_groups
     ok(r)
+  of LcnApScopeKind.lcn_Ap_remote_trust:
+    let p = s.arm_lcn_Ap_remote_trust
+    if not isRuntimeIdV4(p.remote_runtime):
+      return err(
+        what & ".remote_runtime: not a lowercase UUIDv4 Runtime id: " & p.remote_runtime
+      )
+    if runtimeId.len > 0 and p.remote_runtime == runtimeId:
+      return err(what & ".remote_runtime names this Runtime")
+    ?setOf(p.actions, true, what & ".actions")
+    var acts: set[RtActionKind]
+    for a in p.actions:
+      acts.incl RtActionKind(ord(a.kind))
+    ok(
+      Pattern(
+        kind: pkRemoteTrust,
+        rtRemoteRuntime: p.remote_runtime,
+        rtProfile: p.profile,
+        rtActions: acts,
+      )
+    )
+  of LcnApScopeKind.lcn_Ap_remote_use:
+    let p = s.arm_lcn_Ap_remote_use
+    let cborBytes = encodeCbor(toCbor(p.binding))
+    let decoded = RemoteBindingInput.decode(cborBytes).valueOr:
+      return err(what & ".binding: " & error)
+    let checked = checkRemoteBinding(decoded)
+    if checked.isErr:
+      return err(what & ".binding: " & checked.error.detail)
+    if runtimeId.len > 0 and decoded.runtime_instance_id == runtimeId:
+      return err(what & ".binding.runtime_instance_id names this Runtime")
+    ok(
+      Pattern(
+        kind: pkRemoteUse,
+        ruBindingCbor: cborBytes,
+        ruRuntimeId: decoded.runtime_instance_id,
+      )
+    )
+  of LcnApScopeKind.lcn_Ap_admission:
+    let p = s.arm_lcn_Ap_admission
+    let cborBytes = encodeCbor(toCbor(p.export))
+    let decoded = ExportRef.decode(cborBytes).valueOr:
+      return err(what & ".export: " & error)
+    if not decoded.listener.addressTransportMatchesProfile:
+      return err(what & ".export.listener.transport conflicts with profile")
+    if p.validity_ms.isSome and
+        (p.validity_ms.get < MinValidityMs or p.validity_ms.get > MaxValidityMs):
+      return err(what & ".validity_ms is outside 1000..86400000")
+    ok(
+      Pattern(kind: pkAdmission, admExportCbor: cborBytes, admValidityMs: p.validity_ms)
+    )
   of LcnApScopeKind.lcn_Ap_permission:
     let p = s.arm_lcn_Ap_permission
     # [SPEC CA l.384-388; I93] Checked as a requested permission scope is.
@@ -548,20 +647,33 @@ proc compileRule(
     ok(r)
   of LcnApRuleKind.lcn_Ap_issue:
     let a = x.arm_lcn_Ap_issue
+    if subject.admission:
+      return err(what & ".subject: admission is valid only in allow and deny rules")
     var r = Rule(kind: rkIssue, subject: subject)
     r.issueTargets = ?compileTarget(a.targets, false, what & ".targets", runtimeId)
+    if r.issueTargets.kind == tkSubject and r.issueTargets.subject.admission:
+      return err(what & ".targets: admission cannot be a grant target")
     r.issue = ?compilePatterns(a.scopes, what, profile, runtimeId)
+    for j, pat in r.issue:
+      if pat.kind == pkAdmission:
+        return err(what & ".scopes[" & $j & "]: admission_scope is not valid in grants")
     if a.max_validity_ms.isSome and a.max_validity_ms.get < MinValidityMs:
       return err(what & ".max_validity_ms is below 1000")
     r.maxValidityMs = a.max_validity_ms
     ok(r)
   of LcnApRuleKind.lcn_Ap_revoke:
     let a = x.arm_lcn_Ap_revoke
+    if subject.admission:
+      return err(what & ".subject: admission is valid only in allow and deny rules")
     var r = Rule(kind: rkRevoke, subject: subject)
     r.revokeTargets = ?compileTarget(a.targets, true, what & ".targets", runtimeId)
+    if r.revokeTargets.kind == tkSubject and r.revokeTargets.subject.admission:
+      return err(what & ".targets: admission cannot be a grant target")
     ok(r)
   of LcnApRuleKind.lcn_Ap_inspect:
     let a = x.arm_lcn_Ap_inspect
+    if subject.admission:
+      return err(what & ".subject: admission is valid only in allow and deny rules")
     var r = Rule(kind: rkInspect, subject: subject)
     if a.grants.isSome:
       r.grants =
@@ -586,10 +698,13 @@ proc loadPolicy*(
     digest: @(blake3(bytes)),
     source: p.source,
     validityMs: p.decision_validity_ms.get(DefaultValidityMs),
+    remoteUseValidityMs: p.remote_use_decision_ttl_ms.get(DefaultRemoteUseValidityMs),
     auditRecords: DefaultAuditRecords,
   )
   if r.validityMs < MinValidityMs or r.validityMs > MaxValidityMs:
     return err("policy: decision_validity_ms is outside 1000..86400000")
+  if r.remoteUseValidityMs < MinValidityMs or r.remoteUseValidityMs > MaxValidityMs:
+    return err("policy: remote_use_decision_ttl_ms is outside 1000..86400000")
   if p.audit.isSome and p.audit.get.records.isSome:
     r.auditRecords = p.audit.get.records.get
     if r.auditRecords < MinAuditRecords or r.auditRecords > MaxAuditRecords:
@@ -760,6 +875,26 @@ proc patternContains*(
         p.execTargets.matches(snapshot(x.instance.get, f.facts), possible)
     else:
       p.execTargets.modulesOnly and x.module in p.execTargets.modules.get
+  of pkRemoteTrust:
+    if r.kind != skRemoteTrust:
+      return false
+    let x = r.rt
+    if x.remote_runtime != p.rtRemoteRuntime or x.profile != p.rtProfile:
+      return false
+    for a in x.actions:
+      if a.kind notin p.rtActions:
+        return false
+    true
+  of pkRemoteUse:
+    if r.kind != skRemoteUse:
+      return false
+    # [SPEC CA §3.7; PLAN-C1] Exact deterministic-CBOR equality of `binding`.
+    encodeCbor(toCbor(r.ru.binding)) == p.ruBindingCbor
+  of pkAdmission:
+    if r.kind != skAdmission:
+      return false
+    # [SPEC CA §3.6; PLAN-C1] Exact export match.
+    encodeCbor(toCbor(r.adm.export)) == p.admExportCbor
   of pkPermission:
     if r.kind != skPermission or r.pm.permission != p.permission:
       return false
@@ -792,6 +927,16 @@ func patternCoversAction*(p: Pattern, r: Scope, localRuntime = ""): bool =
         if a.kind in p.meActions:
           return true
     false
+  of pkRemoteTrust:
+    if r.kind == skRemoteTrust:
+      for a in r.rt.actions:
+        if a.kind in p.rtActions:
+          return true
+    false
+  of pkRemoteUse:
+    r.kind == skRemoteUse
+  of pkAdmission:
+    r.kind == skAdmission
   of pkPermission:
     r.kind == skPermission and r.pm.permission == p.permission
 
@@ -896,7 +1041,8 @@ func canSeeRecord*(
     caller: Address,
     callerFacts: FactsSnapshot,
     subject: Opt[FactsSnapshot],
-    recordConsumer, recordTarget: Opt[Address],
+    recordConsumer: Opt[ConsumerRef],
+    recordTarget: Opt[Address],
     issuedByCaller: bool,
     policyChange: bool,
 ): bool =
@@ -916,8 +1062,10 @@ func canSeeRecord*(
     let t = r.audit.get
     case t.kind
     of tkSelf:
-      if (recordConsumer.isSome and recordConsumer.get == caller) or
-          (recordTarget.isSome and recordTarget.get == caller):
+      if (
+        recordConsumer.isSome and recordConsumer.get.isModule and
+        recordConsumer.get.asModule == caller
+      ) or (recordTarget.isSome and recordTarget.get == caller):
         return true
     of tkIssued:
       if issuedByCaller:

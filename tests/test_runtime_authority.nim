@@ -17,7 +17,7 @@ import std/[atomics, monotimes, os, sequtils, strutils, times, typedthreads]
 import unittest2
 import logos_sdk_common/testing/repopaths
 import ./support/requirelog
-import ../src/logos_core/runtime/engine
+import ../src/logos_core/runtime/[dcache, engine]
 import logos_sdk_common/abi/types
 import logos_sdk_common/cbor
 import logos_sdk_common/commitment
@@ -417,7 +417,7 @@ suite "run.authority: evaluation (CA §5, §7; RUNTIME l.1646-1653)":
       check w in seen
     for r in received():
       let req = LogosNSCapabilityAuthorityEvaluateRequest.decode(r.request).tryGet
-      check req.consumer.runtime_instance_id == id
+      check req.consumer.asModule.runtime_instance_id == id
       check req.scopes.len == 1
       check isSet(req.scopes)
       case req.scopes[0].kind
@@ -1580,8 +1580,9 @@ suite "run.authority: route re-authorization (CA l.895-944; S8b-2 interim)":
 proc evalReq(e: Engine, consumer: string, renewal = false): seq[byte] =
   encode(
     LogosNSCapabilityAuthorityEvaluateRequest(
-      consumer:
-        Address(runtime_instance_id: e.runtimeInstanceId, module_instance_id: consumer),
+      consumer: toConsumer(
+        Address(runtime_instance_id: e.runtimeInstanceId, module_instance_id: consumer)
+      ),
       scopes: @[],
       execution_renewal: (if renewal: Opt.some(true) else: Opt.none(bool)),
     )
@@ -1630,6 +1631,7 @@ proc tlsAddress(port = 443'u64): CborValue =
     (cbor("transport"), cbor("tls-tcp")),
     (cbor("host"), cbor("listener.example")),
     (cbor("port"), cbor(port)),
+    (cbor("profile"), cbor("logos.remote.tls-tcp")),
   )
 
 proc listenerReq(enabled = true, control = false, port = 443'u64): seq[byte] =
@@ -1747,7 +1749,7 @@ suite "run.authority: remote listener and export records without remote transpor
       check not r.listener.enabled
       check r.listener.runtime_control_enabled == control
       check r.listener.address.kind ==
-        LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address
+        rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address
       let after = listenersOf(orch).listeners
       check after.len == 1
       check after[0].runtime_control_enabled == control
@@ -1796,9 +1798,9 @@ suite "run.authority: remote listener and export records without remote transpor
     check first.listeners.len == 2
     check first.next_cursor.isSome
     # 23 encodes in one byte, 443 and 9000 in a two-byte head (0x19).
-    check first.listeners[0].address.arm_logos_NS_runtime_control_Tls_tcp_runtime_address.port ==
+    check first.listeners[0].address.arm_logos_NS_runtime_Tls_tcp_runtime_address.port ==
       23
-    check first.listeners[1].address.arm_logos_NS_runtime_control_Tls_tcp_runtime_address.port ==
+    check first.listeners[1].address.arm_logos_NS_runtime_Tls_tcp_runtime_address.port ==
       443
     # A record set after the snapshot does not join it.
     check rcCall(orch, "set_remote_listener", listenerReq(false, false, 1)).code == ecOk
@@ -1811,7 +1813,7 @@ suite "run.authority: remote listener and export records without remote transpor
       ),
     )
     check next.listeners.len == 1
-    check next.listeners[0].address.arm_logos_NS_runtime_control_Tls_tcp_runtime_address.port ==
+    check next.listeners[0].address.arm_logos_NS_runtime_Tls_tcp_runtime_address.port ==
       9000
     check next.next_cursor.isNone
     check listenersOf(orch).listeners.len == 4
@@ -1866,8 +1868,8 @@ suite "run.authority: outbound connect_remote (TXT-0360; IMPL-DECISION G574)":
     let got = received()
     check got.len == 1
     let req = LogosNSCapabilityAuthorityEvaluateRequest.decode(got[0].request).tryGet
-    check req.consumer.runtime_instance_id == e.runtimeInstanceId
-    check req.consumer.module_instance_id == Orch
+    check req.consumer.asModule.runtime_instance_id == e.runtimeInstanceId
+    check req.consumer.asModule.module_instance_id == Orch
     check req.scopes.len == 1
     check req.scopes[0].kind == skControl
     check req.scopes[0].rc.runtime == RemoteA
@@ -1904,3 +1906,191 @@ suite "run.authority: outbound connect_remote (TXT-0360; IMPL-DECISION G574)":
     check narrowed.isSome and narrowed.get.code == ecNotAuthorised
     check received().len == 1
     e.finish()
+
+suite "run.authority: Phase 3A clock-rollback dcache, keyed start_module and get_start_receipt (CA §5; RUNTIME §9.3)":
+  test "[SPEC CA §5] DecisionCache clock-rollback monotonicity: expired decision stays evicted on rollback while fresh post-rollback decisions cache normally":
+    var cache: DecisionCache
+    let k1 = cacheKey(1, @[1'u8, 2, 3])
+    let ans1 =
+      AuthzAnswer(outcome: azAllow, decisionId: "d-1", validUntil: Opt.some(5_000'u64))
+    cache.put(
+      k1, ans1, monoDeadline = 10_000_000_000'i64, wallNow = Opt.some(4_000'u64)
+    )
+    check cache.get(k1, wallNow = 4_000'u64, monoNow = 1_000'i64).isSome
+    # Advance wall clock past validUntil -> expire() MUST permanently evict k1 and
+    # retire "d-1" even if k1 is not read at 10_000 before wall clock steps backward to 3_000!
+    cache.expire(10_000'u64)
+    check cache.get(k1, wallNow = 3_000'u64, monoNow = 3_000'i64).isNone
+    # Re-putting the already-expired decision "d-1" at rolled-back wall time is refused.
+    cache.put(
+      k1, ans1, monoDeadline = 10_000_000_000'i64, wallNow = Opt.some(3_000'u64)
+    )
+    check cache.get(k1, wallNow = 3_000'u64, monoNow = 4_000'i64).isNone
+    # [CORE3A-F1A] A FRESH post-rollback decision ("d-2", validUntil = 6_000 < pre-rollback
+    # peak 10_000) MUST cache and hit normally at rolled-back wall time!
+    let k2 = cacheKey(1, @[4'u8, 5, 6])
+    let ans2 =
+      AuthzAnswer(outcome: azAllow, decisionId: "d-2", validUntil: Opt.some(6_000'u64))
+    cache.put(
+      k2, ans2, monoDeadline = 10_000_000_000'i64, wallNow = Opt.some(3_000'u64)
+    )
+    let hit = cache.get(k2, wallNow = 4_000'u64, monoNow = 4_000'i64)
+    check hit.isSome and hit.get.decisionId == "d-2"
+    # Once wall time reaches 6_000, k2 expires and stays evicted on a subsequent rollback.
+    cache.expire(6_000'u64)
+    check cache.get(k2, wallNow = 4_000'u64, monoNow = 5_000'i64).isNone
+
+  test "[SPEC RUNTIME §9.3] keyed start_module strict validation, get_start_receipt persistence across restart, non-disclosure, and replacement clearing":
+    let storeDir = work / "start-receipt-store"
+    removeDir(storeDir)
+    proc openWithStore(): (Engine, ptr LogosRuntimeControlBinding) =
+      var cfg = caConfig()
+      cfg.storeDir = Opt.some(storeDir)
+      cfg.runtimeInstanceId = ""
+      let e = openEngine(cfg).tryGet
+      if e.view(Orch).isErr:
+        let orch = e.boot()
+        e.startCa(orch)
+        return (e, orch)
+      if e.view(Orch).tryGet.state != msReady:
+        discard e.start(Orch).tryGet
+      let orch = latestClient()
+      if e.view(Ca).tryGet.state != msReady:
+        discard e.start(Ca).tryGet
+      check waitUntil(
+        proc(): bool =
+          e.bound
+      )
+      (e, orch)
+
+    setScript()
+    let (e1, orch1) = openWithStore()
+    let rid = e1.runtimeInstanceId
+    let mView0 = e1.view(Meter).tryGet
+    check mView0.state == msUnloaded
+    # 1. Keyed start_module missing instance -> INVALID_PARAMS without detail.
+    let noInst = rcCall(
+      orch1,
+      "start_module",
+      encode(
+        LogosNSRuntimeControlStartModuleRequest(
+          module: "meter_module",
+          expected_execution_revision: Opt.some(mView0.execution.revision),
+          request_key: Opt.some("key-missing-inst"),
+        )
+      ).tryGet,
+    )
+    check noInst.code == ecInvalidParams and noInst.detail.len == 0
+    # 2. Keyed start_module missing expected_execution_revision -> INVALID_PARAMS without detail.
+    let noRev = rcCall(
+      orch1,
+      "start_module",
+      encode(
+        LogosNSRuntimeControlStartModuleRequest(
+          module: "meter_module",
+          instance: Opt.some(Meter),
+          request_key: Opt.some("key-missing-rev"),
+        )
+      ).tryGet,
+    )
+    check noRev.code == ecInvalidParams and noRev.detail.len == 0
+    # 3. Keyed start_module with provider present -> INVALID_PARAMS without detail.
+    let withProv = rcCall(
+      orch1,
+      "start_module",
+      encode(
+        LogosNSRuntimeControlStartModuleRequest(
+          module: "meter_module",
+          instance: Opt.some(Meter),
+          provider: Opt.some(LogosNSRuntimeModuleProviderAddress(provider: "p-1")),
+          expected_execution_revision: Opt.some(mView0.execution.revision),
+          request_key: Opt.some("key-with-prov"),
+        )
+      ).tryGet,
+    )
+    check withProv.code == ecInvalidParams and withProv.detail.len == 0
+    # 4. Valid keyed start_module succeeds and records receipt atomically with intent.
+    let okStart = rcCall(
+      orch1,
+      "start_module",
+      encode(
+        LogosNSRuntimeControlStartModuleRequest(
+          module: "meter_module",
+          instance: Opt.some(Meter),
+          expected_execution_revision: Opt.some(mView0.execution.revision),
+          request_key: Opt.some("key-valid-1"),
+        )
+      ).tryGet,
+    )
+    check okStart.code == ecOk
+    let mView1 = e1.view(Meter).tryGet
+    check mView1.state == msReady and mView1.execution.intent == inRequested
+    let expectedIntentRev = mView1.execution.intentRevision.get
+    proc queryReceipt(rc: ptr LogosRuntimeControlBinding, key: string): RcResult =
+      rcCall(
+        rc,
+        "get_start_receipt",
+        encode(
+          LogosNSRuntimeControlGetStartReceiptRequest(
+            target: LogosNSRuntimeModuleInstanceAddress(
+              runtime_instance_id: rid, module_instance_id: Meter
+            ),
+            request_key: key,
+          )
+        ).tryGet,
+      )
+
+    let rHit = queryReceipt(orch1, "key-valid-1")
+    check rHit.code == ecOk
+    let decHit =
+      LogosNSRuntimeControlGetStartReceiptResponse.decode(rHit.response).tryGet
+    check decHit.intent_revision == Opt.some(expectedIntentRev)
+    # Wrong key returns empty map `{}` (no disclosure).
+    let rMiss = queryReceipt(orch1, "key-other")
+    check rMiss.code == ecOk
+    let decMiss =
+      LogosNSRuntimeControlGetStartReceiptResponse.decode(rMiss.response).tryGet
+    check decMiss.intent_revision.isNone
+    # Unauthorized get_start_receipt -> NOT_AUTHORISED (after policy change invalidates cache).
+    setScript(
+      rule(
+        vDeny,
+        "rc:get_start_receipt",
+        code = ord(LogosNSCapabilityAuthorityDenialCodeKind.Not_granted),
+      )
+    )
+    check publish(PolicyChangedName, policyChanged(1, 2))
+    check waitUntil(
+      proc(): bool =
+        queryReceipt(orch1, "key-valid-1").code == ecNotAuthorised
+    )
+    setScript()
+    check publish(PolicyChangedName, policyChanged(2, 3))
+    # 5. Restart Runtime with same storeDir -> receipt survives restart while intent lives!
+    e1.finish()
+    let (e2, orch2) = openWithStore()
+    let rAfterRestart = queryReceipt(orch2, "key-valid-1")
+    check rAfterRestart.code == ecOk
+    let decAfter =
+      LogosNSRuntimeControlGetStartReceiptResponse.decode(rAfterRestart.response).tryGet
+    check decAfter.intent_revision == Opt.some(expectedIntentRev)
+    # 6. Replacement intent (stop_module) clears the previous start receipt association!
+    let mView2 = e2.view(Meter).tryGet
+    let stopped = rcCall(
+      orch2,
+      "stop_module",
+      encode(
+        LogosNSRuntimeControlStopModuleRequest(
+          module: "meter_module",
+          instance: Opt.some(Meter),
+          expected_execution_revision: Opt.some(mView2.execution.revision),
+        )
+      ).tryGet,
+    )
+    check stopped.code == ecOk
+    let rAfterStop = queryReceipt(orch2, "key-valid-1")
+    check rAfterStop.code == ecOk
+    let decStop =
+      LogosNSRuntimeControlGetStartReceiptResponse.decode(rAfterStop.response).tryGet
+    check decStop.intent_revision.isNone
+    e2.finish()

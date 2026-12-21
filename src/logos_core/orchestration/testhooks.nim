@@ -60,6 +60,7 @@ when defined(lcnTestHooks):
     stalledCount: Atomic[int]
     quiesceLimit: Atomic[int64]
     handoffMs: Atomic[int64]
+    maxEntriesCap: Atomic[int]
     halted: Atomic[int]
     recordLock: Lock
     recorded: ptr array[MaxRecorded, Recorded]
@@ -84,6 +85,7 @@ when defined(lcnTestHooks):
     stalledCount.store(0)
     quiesceLimit.store(0)
     handoffMs.store(0)
+    maxEntriesCap.store(0)
     halted.store(0)
     withLock recordLock:
       recordedLen = 0
@@ -107,6 +109,15 @@ when defined(lcnTestHooks):
   proc handoffMsForTests*(): int64 =
     ## 0: the module's own `HandoffMs`.
     handoffMs.load
+
+  proc setMaxEntriesForTests*(cap: int) =
+    ## [IMPL; D27] A test build's episode table bound in place of `MaxEntries`
+    ## (4096); 0 restores `MaxEntries`.
+    maxEntriesCap.store(cap)
+
+  proc maxEntriesForTests*(): int =
+    ## 0: the module's own `MaxEntries`.
+    maxEntriesCap.load
 
   proc openStallForTests*() =
     stallGate.store(false)

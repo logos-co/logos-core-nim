@@ -149,6 +149,24 @@ proc samples(): seq[Message] =
       subscriptionEnd:
         SubscriptionEnd(id: 3, failure: InvocationFailure(code: ecNotAuthorised)),
     ),
+    Message(
+      kind: mkSessionRenewal,
+      sessionRenewal: SessionRenewal(exchange: 4, revision: 1, ticket: ticketBytes(2)),
+    ),
+    Message(
+      kind: mkSessionRenewalResult,
+      sessionRenewalResult:
+        SessionRenewalResult(exchange: 4, revision: 1, ok: true, expiresAt: 1_000'u64),
+    ),
+    Message(
+      kind: mkSessionRenewalResult,
+      sessionRenewalResult: SessionRenewalResult(
+        exchange: 4,
+        revision: 1,
+        ok: false,
+        failure: InvocationFailure(code: ecNotAuthorised),
+      ),
+    ),
   ]
 
 proc closeCode(acts: seq[CalleeAction]): Opt[ErrorCode] =
@@ -311,9 +329,9 @@ suite "trn.envelope: message kinds and fields (TRANSPORT §1, §1.1, §1.3)":
   test "[TRN-0016] [TRN-0017] [TRN-0018] [TRN-0019] [TRN-0020] [TRN-0021] [TRN-0022] [TRN-0023] [TRN-0024] [TRN-0025] [TRN-0045] [TRN-0388] [TXT-0115] the kind registry and the message union come from the mirrored CDDL":
     let s = envelopeSchema()
     let kinds = s.rule("logos.transport.message-kind").get
-    for n in 0'i64 .. 9:
+    for n in 0'i64 .. 11:
       check s.matches(kinds, cbor(n))
-    for n in [-1'i64, 10, 255]:
+    for n in [-1'i64, 12, 255]:
       check not s.matches(kinds, cbor(n))
     for k in MessageKind:
       let arms = messageArms(k)
@@ -344,10 +362,6 @@ suite "trn.envelope: message kinds and fields (TRANSPORT §1, §1.1, §1.3)":
     check not ok("subscription-id", cbor("1"))
     check ok("authorization-material", cbor(newSeq[byte]()))
     check not ok("authorization-material", cbor(""))
-    for name in ["schema-subtree-root", "value-root"]:
-      check ok(name, cbor(newSeq[byte](32)))
-      check not ok(name, cbor(newSeq[byte](31)))
-      check not ok(name, cbor(newSeq[byte](33)))
 
   test "[TRN-0029] [TRN-0030] [TRN-0031] [TRN-0032] [TRN-0033] [TRN-0034] [TRN-0035] [TRN-0036] [TRN-0037] [TRN-0038] [TRN-0039] [TRN-0040] [TRN-0041] [TRN-0042] [TRN-0043] [TRN-0044] every message form round-trips, key 0 first":
     for m in samples():
@@ -388,7 +402,7 @@ suite "trn.envelope: message kinds and fields (TRANSPORT §1, §1.1, §1.3)":
     check envelopeError(cancel).field == "method"
 
   test "[TRN-0201] [TRN-0251] an unknown or unallocated kind is rejected":
-    for k in [cbor(10'u64), cbor(255'u64), cbor(-1'i64), cbor("hello"), cbor(true)]:
+    for k in [cbor(12'u64), cbor(255'u64), cbor(-1'i64), cbor("hello"), cbor(true)]:
       check envelopeError(cborMap((cbor(0'u64), k), (cbor("id"), cbor(1'u64)))).kind ==
         eeUnknownKind
 
@@ -2630,7 +2644,13 @@ suite "trn.subscription-end: the callee ends one subscription (TRANSPORT §3.4, 
   test "[TRN-0391] [TXT-0120] a SubscriptionEnd must name an active subscription; an Event after it is invalid":
     # No such subscription.
     var (caller, callee) = pair()
-    let stray = encodeMessage(samples()[^1]).get # id 3
+    let stray = encodeMessage(
+      Message(
+        kind: mkSubscriptionEnd,
+        subscriptionEnd:
+          SubscriptionEnd(id: 3, failure: InvocationFailure(code: ecNotAuthorised)),
+      )
+    ).get # id 3
     check closeCode(caller.receive(stray)) == Opt.some(ecInvalidParams)
     # A Subscribe whose result is not received yet.
     var (caller2, callee2) = pair()

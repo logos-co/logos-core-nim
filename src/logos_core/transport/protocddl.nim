@@ -18,6 +18,7 @@ import std/[strutils, tables]
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/commitment
+import logos_sdk_common/contracts/rc_types
 
 export results
 
@@ -34,6 +35,7 @@ type
     pkTextMap ## `{ * tstr => any }`: an opaque schema payload map
     pkRef ## a rule of these documents
     pkCommon ## a declaration of the pinned common schema
+    pkRc ## a declaration of the pinned Runtime Control / Runtime schema
     pkChoice ## `a / b`
 
   PKey* = object
@@ -63,7 +65,7 @@ type
       text*: string
     of pkMap:
       members*: seq[PMember]
-    of pkRef, pkCommon:
+    of pkRef, pkCommon, pkRc:
       name*: string
     of pkChoice:
       arms*: seq[PType]
@@ -339,13 +341,16 @@ func parseRules(src: string, s: var ProtocolSchema): Result[void, string] =
     s.names.add(name.s)
   ok()
 
-func resolveRefs(s: var ProtocolSchema, t: PType): Result[void, string] =
+proc resolveRefs(s: var ProtocolSchema, t: PType): Result[void, string] =
   case t.kind
   of pkRef:
     if t.name notin s.rules:
-      if s.common.find(t.name).isNone:
+      if s.common.find(t.name).isSome:
+        t[] = PTypeObj(kind: pkCommon, name: t.name)
+      elif rcSchema().declares(t.name):
+        t[] = PTypeObj(kind: pkRc, name: t.name)
+      else:
         return err("unresolved name " & t.name)
-      t[] = PTypeObj(kind: pkCommon, name: t.name)
   of pkMap:
     for m in t.members:
       ?s.resolveRefs(m.typ)
@@ -475,6 +480,9 @@ func matches*(s: ProtocolSchema, t: PType, v: CborValue, depth = 0): bool =
   of pkCommon:
     let d = s.commonSet.schemaSet.docs[0].find(t.name)
     d.isSome and s.commonSet.validates(0, d.get.body, v)
+  of pkRc:
+    {.cast(noSideEffect).}:
+      rcSchema().check(t.name, v).isOk
   of pkChoice:
     for a in t.arms:
       if s.matches(a, v, depth + 1):

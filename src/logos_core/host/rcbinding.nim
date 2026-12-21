@@ -32,6 +32,7 @@ import std/[atomics, locks, tables]
 import results
 import logos_sdk_common/abi/[checks, cstatus, types]
 import logos_sdk_common/base/perthread
+import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/hash/hashinput
 import ../runtime/[entryframe, firstfresh, hostio, subend]
 import ../transport/io/api except decodeMessage
@@ -836,6 +837,7 @@ proc remoteConnectRemoteOp(
     endpointLen: csize_t,
     expectedRoot: ptr ContractRoot,
     outBinding: ptr LogosRuntimeControlBinding,
+    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE l.3879-3881; IFC-0494] Only permitted on the local binding.
   bindingEnter()
@@ -944,6 +946,7 @@ proc remoteObserveSubscriptionEndOp(
 remoteRcVtable = LogosRuntimeControlVtable(
   abiVersion: RuntimeControlVtableAbiVersion,
   structSize: csize_t(sizeof(LogosRuntimeControlVtable)),
+  schemaRoot: rcSchema().root,
   call: remoteCallOp,
   releaseResponse: rcReleaseResponseOp,
   subscribe: remoteSubscribeOp,
@@ -961,6 +964,7 @@ proc rcConnectRemoteOp(
     endpointLen: csize_t,
     expectedRoot: ptr ContractRoot,
     outBinding: ptr LogosRuntimeControlBinding,
+    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.cdecl.} =
   ## As `bindings.rcConnectRemoteOp`: the input checks here, the rest by the
   ## Runtime.
@@ -969,7 +973,7 @@ proc rcConnectRemoteOp(
   if outBinding != nil:
     outBinding.vtable = nil
     outBinding.state = nil
-  checkConnectRemoteInput(endpoint, endpointLen, expectedRoot).isOkOr:
+  checkConnectRemoteInput(endpoint, endpointLen, expectedRoot, outAdmissionValidUntil).isOkOr:
     return status(error)
   if outBinding == nil:
     return status(ecInvalidParams, "null binding output")
@@ -997,6 +1001,8 @@ proc rcConnectRemoteOp(
     remoteBindings = rb
   outBinding.vtable = addr remoteRcVtable
   outBinding.state = rb
+  if a.validUntil > 0'u64:
+    outAdmissionValidUntil[] = a.validUntil
   LogosResult()
 
 proc rcReleaseOp(
@@ -1081,6 +1087,7 @@ proc rcObserveSubscriptionEndOp(
 var rcVtable = LogosRuntimeControlVtable(
   abiVersion: RuntimeControlVtableAbiVersion,
   structSize: csize_t(sizeof(LogosRuntimeControlVtable)),
+  schemaRoot: rcSchema().root,
   call: rcCallOp,
   releaseResponse: rcReleaseResponseOp,
   subscribe: rcSubscribeOp,

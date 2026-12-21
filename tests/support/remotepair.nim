@@ -24,6 +24,8 @@ when defined(posix) or defined(windows):
   import logos_sdk/testing/generated/[meter_module_calls, meter_module_types]
   import ../../src/logos_core/remote/carrier
   import ../../src/logos_core/authority/[facts, policy_types, provider]
+  import ../../src/logos_core/authority/logos_capability_authority_types as ca_types
+  import ../../src/logos_core/runtime/rcaddress
   import
     ../../src/logos_core/runtime/
       [authscopes, authz, bindings, engine, plumbing, remoterc, remotesrc, remotesup]
@@ -422,23 +424,25 @@ when defined(posix) or defined(windows):
       meterRoot*, vaultRoot*, rcRoot*: Digest
       meterSchema*, vaultSchema*: seq[byte]
 
-  func tlsAt*(port: uint16): LogosNSRuntimeControlRemoteListenerAddress =
-    LogosNSRuntimeControlRemoteListenerAddress(
+  func tlsAt*(port: uint16): rc_types.LogosNSRuntimeRemoteListenerAddress =
+    rc_types.LogosNSRuntimeRemoteListenerAddress(
       kind:
-        LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-      arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
-        LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+        rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+      arm_logos_NS_runtime_Tls_tcp_runtime_address: rc_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+        host: "127.0.0.1", port: port, profile: RemoteTlsTcp
+      ),
     )
 
   proc endpointBytes*(runtimeId: string, port: uint16): seq[byte] =
-    encode(
-      LogosNSRuntimeControlRuntimeEndpoint(
-        runtime_instance_id: Opt.some(runtimeId),
-        address: LogosNSRuntimeControlRuntimeAddress(
+    ca_types.encode(
+      ca_types.LogosNSCapabilityAuthorityRemoteBindingInput(
+        runtime_instance_id: runtimeId,
+        address: ca_types.LogosNSRuntimeRemoteListenerAddress(
           kind:
-            LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-          arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
-            LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+            ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+          arm_logos_NS_runtime_Tls_tcp_runtime_address: ca_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+            host: "127.0.0.1", port: port, profile: RemoteTlsTcp
+          ),
         ),
       )
     ).tryGet

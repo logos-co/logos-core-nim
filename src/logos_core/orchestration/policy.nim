@@ -117,6 +117,8 @@ type
       ## the backoff's anchor on the monotonic clock: the write-ahead's
       ## moment, which the worker moves to the call itself once written
     pending*: Opt[uint64] ## the guarded revision of an unanswered call
+    pendingKey*: Opt[string]
+      ## [SPEC RUNTIME §10.1] request_key of an unconfirmed keyed start_module
     exhausted*: bool
 
   Waiting* = enum
@@ -238,8 +240,10 @@ proc settle*(entry: var Entry, a: Answer) =
   case a
   of answerAccepted, answerLost:
     entry.pending = Opt.none(uint64)
+    entry.pendingKey = Opt.none(string)
   of answerRefused:
     entry.pending = Opt.none(uint64)
+    entry.pendingKey = Opt.none(string)
     entry.attempts = max(entry.attempts - 1, 0)
   of answerCancelled:
     discard

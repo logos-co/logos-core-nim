@@ -1,13 +1,8 @@
-logos.capability_authority.audit_value_commitment = {
-    schema_subtree_root: bstr .size 32,
-    value_root: bstr .size 32,
-}
-
 logos.capability_authority.call_commitments = {
-    request: logos.capability_authority.audit_value_commitment,
-    ? response: logos.capability_authority.audit_value_commitment,
+    request: logos.value_commitment,
+    ? response: logos.value_commitment,
 } / {
-    response: logos.capability_authority.audit_value_commitment,
+    response: logos.value_commitment,
 }
 
 logos.capability_authority.audit_record =
@@ -15,7 +10,7 @@ logos.capability_authority.audit_record =
         timestamp: logos.capability_authority.timestamp,
         operation: "evaluate",
         outcome: "allow",
-        consumer: logos.runtime.module_instance_address,
+        consumer: logos.runtime.consumer_reference,
         decision_id: logos.capability_authority.decision_id,
         scopes: [* logos.capability_authority.scope],
     } /
@@ -23,7 +18,7 @@ logos.capability_authority.audit_record =
         timestamp: logos.capability_authority.timestamp,
         operation: "evaluate",
         outcome: "deny",
-        consumer: logos.runtime.module_instance_address,
+        consumer: logos.runtime.consumer_reference,
         decision_id: logos.capability_authority.decision_id,
         scopes: [* logos.capability_authority.scope],
         denial: logos.capability_authority.denial,
@@ -32,7 +27,7 @@ logos.capability_authority.audit_record =
         timestamp: logos.capability_authority.timestamp,
         operation: "evaluate",
         outcome: "failure",
-        consumer: logos.runtime.module_instance_address,
+        consumer: logos.runtime.consumer_reference,
         ? scopes: [* logos.capability_authority.scope],
         error: logos.capability_authority.error_code,
     } /
@@ -40,7 +35,7 @@ logos.capability_authority.audit_record =
         timestamp: logos.capability_authority.timestamp,
         operation: "call",
         outcome: "success",
-        consumer: logos.runtime.module_instance_address,
+        consumer: logos.runtime.consumer_reference,
         decision_id: logos.capability_authority.decision_id,
         scopes: [logos.capability_authority.scope],
         commitments: logos.capability_authority.call_commitments,
@@ -49,7 +44,7 @@ logos.capability_authority.audit_record =
         timestamp: logos.capability_authority.timestamp,
         operation: "call",
         outcome: "failure",
-        consumer: logos.runtime.module_instance_address,
+        consumer: logos.runtime.consumer_reference,
         decision_id: logos.capability_authority.decision_id,
         scopes: [logos.capability_authority.scope],
         ? commitments: logos.capability_authority.call_commitments,
@@ -113,7 +108,7 @@ logos.capability_authority.audit_record =
 
 logos.capability_authority.query_audit_request = {
     consumer: logos.runtime.module_instance_address,
-    ? record_consumer: logos.runtime.module_instance_address,
+    ? record_consumer: logos.runtime.consumer_reference,
     ? target: logos.runtime.module_instance_address,
     ? decision_id: logos.capability_authority.decision_id,
     ? grant_id: logos.capability_authority.grant_id,

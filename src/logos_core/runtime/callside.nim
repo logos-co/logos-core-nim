@@ -116,6 +116,11 @@ type
       ## [SPEC INTERFACE l.2142; RUNTIME l.1568-1583; G163] the caller is the
       ## Runtime's protected path (an engine `evaluate`): a SYSTEM_SERVICE
       ## caller view with the Runtime id and no module view (I85)
+    hasAdmission*: bool
+      ## [SPEC INTERFACE §2.9.3; RUNTIME §4.1] the caller is an Open Admission
+      ## caller (`LOGOS_CALLER_ADMISSION`)
+    admissionTargetRuntime*: FixedText
+    admissionId*: array[32, byte]
 
 # Results ---------------------------------------------------------------------------
 

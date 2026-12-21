@@ -56,6 +56,8 @@ type
     intent*: Intent
     intentRevision*: uint64 ## when `intent` is `requested`
     origin*: Origin ## when `intent` is `requested`
+    startReceipt*: Opt[StartReceipt]
+      ## [SPEC RUNTIME §9.3] keyed start receipt, present only when `intent` is `requested`
     enforced*: Opt[Failure]
       ## [G357] when `state` is `stopping`: the classification an enforcement
       ## stop leaves when it completes (RUNTIME l.3613)
@@ -549,6 +551,18 @@ func toRs(x: StoredInstance): LcnRsInstance =
       else:
         LcnRsOrigin(kind: LcnRsOriginKind.Instance, arm_Instance: originArm(x.origin))
     )
+    if x.startReceipt.isSome:
+      let sr = x.startReceipt.get
+      if sr.consumer.isForwarded:
+        let p = sr.consumer.forwardedParts
+        result.start_receipt = Opt.some(
+          LcnRsStartReceipt(
+            consumer: p.instance, consumer_runtime: Opt.some(p.runtime), key: sr.key
+          )
+        )
+      else:
+        result.start_receipt =
+          Opt.some(LcnRsStartReceipt(consumer: sr.consumer, key: sr.key))
 
 func consumerOf(instance: string, runtime: Opt[string]): Result[string, string] =
   ## [G413] The engine's id of a stored consumer: a forwarded one's from its
@@ -604,7 +618,13 @@ func fromRs(x: LcnRsInstance): Result[StoredInstance, string] =
       s.origin = moduleOrigin(c.get)
     if s.intentRevision > s.revision:
       return err("instance " & x.instance & ": an intent revision past the revision")
-  elif x.intent_revision.isSome or x.origin.isSome:
+    if x.start_receipt.isSome:
+      let sr = x.start_receipt.get
+      let c = consumerOf(sr.consumer, sr.consumer_runtime)
+      if c.isErr:
+        return err("instance " & x.instance & ": " & c.error)
+      s.startReceipt = Opt.some(StartReceipt(consumer: c.get, key: sr.key))
+  elif x.intent_revision.isSome or x.origin.isSome or x.start_receipt.isSome:
     return err("instance " & x.instance & ": intent fields without requested intent")
   if s.state == msError and s.failure.isNone:
     return err("instance " & x.instance & ": error without a failure") # l.3612

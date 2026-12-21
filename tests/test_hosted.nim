@@ -1120,7 +1120,10 @@ when defined(posix) or defined(windows):
         check after.execution.intent == inRequested
         check e.absentAgain(rc, "p")
         check e.releases("p") == 1
-        let mine = e.routes().filterIt(it.consumer.module_instance_id == "p")
+        let mine = e.routes().filterIt(
+            it.consumer.arm_logos_NS_runtime_Module_instance_address.module_instance_id ==
+              "p"
+          )
         check mine.len == 1
         if mine.len == 1:
           check mine[0].state.kind == LogosNSRuntimeControlRouteStateKind.Failed

@@ -368,36 +368,40 @@ suite "cap.scopes: form, locality and containment":
     check not covers(local, foreign, Rt)
     check checkLocality(foreign, Rt).error.code == CaCode.Unsupported_scope
 
-  test "[CAP-0054] [CAP-0056] [TXT-0385] Runtime Control: another contract is invalid-request, another runtime unsupported-scope; remote enrollment is unsupported-scope":
+  test "[CAP-0054] [CAP-0056] [TXT-0385] Runtime Control: another contract is invalid-request, another runtime unsupported-scope; remote_trust_scope naming owning runtime is invalid-request":
     let other = toScope(RuntimeControlScope(runtime: Rt, contract: testContract()))
     check validateScopes(@[other], Rt, 64, false).error.code == CaCode.Invalid_request
     let remote = toScope(RuntimeControlScope(runtime: "rt-9", contract: rcContract()))
     check validateScopes(@[remote], Rt, 64, false).error.code == CaCode.Unsupported_scope
     let fine = toScope(RuntimeControlScope(runtime: Rt, contract: rcContract()))
     check validateScopes(@[fine], Rt, 64, false).isOk
-    # [SPEC CA l.801; G205] A scope kind this provider does not support.
-    let enroll = toScope(
-      RemoteEnrollmentScope(
-        remote_runtime: "rt-9",
-        actions: @[
-          LogosNSCapabilityAuthorityRemoteEnrollmentScopeActionsLIChoice(
-            kind:
-              LogosNSCapabilityAuthorityRemoteEnrollmentScopeActionsLIChoiceKind.Enroll
-          )
-        ],
-        uses: @[
-          LogosNSCapabilityAuthorityRemoteEnrollmentScopeUsesLIChoice(
-            kind:
-              LogosNSCapabilityAuthorityRemoteEnrollmentScopeUsesLIChoiceKind.Runtime_control
-          )
-        ],
+    # [SPEC CA §3.4] `remote_trust_scope` is valid for a foreign runtime, and
+    # `invalid-request` if it names the owning Runtime.
+    let trustLocal = toScope(
+      RemoteTrustScope(
+        remote_runtime: Rt,
+        profile: "logos.remote.tls-tcp",
+        actions: @[RtAction(kind: RtActionKind.Provision)],
       )
     )
-    check validateScopes(@[enroll], Rt, 64, true).error.code == CaCode.Unsupported_scope
-    check validateScopes(@[enroll], Rt, 64, false).error.code == CaCode.Unsupported_scope
+    check validateScopes(@[trustLocal], Rt, 64, true).error.code ==
+      CaCode.Invalid_request
+    check validateScopes(@[trustLocal], Rt, 64, false).error.code ==
+      CaCode.Invalid_request
+    let trustRemote = toScope(
+      RemoteTrustScope(
+        remote_runtime: "rt-9",
+        profile: "logos.remote.tls-tcp",
+        actions: @[RtAction(kind: RtActionKind.Provision)],
+      )
+    )
+    check validateScopes(@[trustRemote], Rt, 64, true).isOk
+    check validateScopes(@[trustRemote], Rt, 64, false).isOk
     var e = open(policyBytes(everythingFor(@["beta"])))
-    check e.evaluate("m-b", @[enroll]).errorOf == CaCode.Unsupported_scope
-    check e.issue("m-b", "m-a", @[enroll]).issueErrorOf == CaCode.Unsupported_scope
+    check e.evaluate("m-b", @[trustLocal]).errorOf == CaCode.Invalid_request
+    check e.issue("m-b", "m-a", @[trustLocal]).issueErrorOf == CaCode.Invalid_request
+    check e.evaluate("m-b", @[trustRemote]).decisionOf.result.kind ==
+      LogosNSCapabilityAuthorityDecisionResultKind.Deny
     e.close()
 
   test "[CAP-0058] [CAP-0059] [CAP-0060] [CAP-0061] module-execution shape rules":
@@ -2522,7 +2526,7 @@ suite "cap.audit: query_audit":
     discard e.evaluate("m-c", @[callM1()])
     let rs = e.query("m-b")
     check rs.len == 1
-    check rs[0].consumer.get == address("m-a")
+    check rs[0].consumer.get.asModule == address("m-a")
     check e.query("m-c").len == 0
     for r in rs:
       check same(decode(AuditRecord, encode(r).get).get, r)
@@ -2565,8 +2569,9 @@ suite "cap.audit: query_audit":
     )
     discard e.evaluate("m-a", @[callM1()])
     check e.facts.removeInstance("m-a").isOk
-    check e.query("m-b", QueryAuditRequest(record_consumer: Opt.some(address("m-a")))).len ==
-      1
+    check e.query(
+      "m-b", QueryAuditRequest(record_consumer: Opt.some(toConsumer(address("m-a"))))
+    ).len == 1
     e.close()
 
   test "[CAP-0244] [CAP-0264] [CAP-0245] records carry only their schema fields, never the local subject detail":
@@ -3674,7 +3679,7 @@ proc remoteEval(
 ): EvaluateResponse =
   e.a.evaluate(
     systemCaller(),
-    EvaluateRequest(consumer: address(instance, runtime), scopes: scopes),
+    EvaluateRequest(consumer: toConsumer(address(instance, runtime)), scopes: scopes),
   )
 
 proc remoteIssue(
@@ -3855,4 +3860,244 @@ suite "cap.remote: forwarded consumers [IMPL-DECISION G415]":
     check narrow.len == 1 and narrow[0].mentions(R2)
     let wide = e.query("m-b")
     check wide.len == 2
+    e.close()
+
+var
+  rollbackClk: Atomic[pointer]
+  rollbackDone: Atomic[bool]
+
+proc rollbackOnSink(env: pointer) {.nimcall, gcsafe, raises: [].} =
+  if not rollbackDone.exchange(true):
+    let p = rollbackClk.load
+    if p != nil:
+      cast[Clock](p).advance(-5_000)
+
+suite "cap.phase3a: 513c8faa remote_use_scope, admission_scope, and clock-rollback monotonicity (CA §3.6, §3.7, §5, §6; PLAN-C1; Owner A4)":
+  const
+    R1 = Rt
+    R2 = "22222222-2222-4222-8222-222222222222"
+
+  proc tcpAddr(
+      host = "127.0.0.1", port = 4433'u16, profile = "logos.remote.tls-tcp"
+  ): RemoteListenerAddress =
+    RemoteListenerAddress(
+      kind: RemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+      arm_logos_NS_runtime_Tls_tcp_runtime_address:
+        LogosNSRuntimeTlsTcpRuntimeAddress(host: host, port: port, profile: profile),
+    )
+
+  proc apTcpAddr(
+      host = "127.0.0.1", port = 4433'u16, profile = "logos.remote.tls-tcp"
+  ): LcnApRemoteAddress =
+    LcnApRemoteAddress(
+      kind: LcnApRemoteAddressKind.Tls_tcp,
+      arm_Tls_tcp:
+        LcnApRemoteAddressARTlsTcpMap(host: host, port: port, profile: profile),
+    )
+
+  test "[SPEC CA §3.7; PLAN-C1; Owner A4] remote_use_scope: exact dCBOR binding equality, default 300_000 ms TTL, configurable remote_use_decision_ttl_ms, and commitment omitted":
+    let b1 = RemoteBindingInput(runtime_instance_id: R2, address: tcpAddr(port = 4433))
+    let b2 = RemoteBindingInput(runtime_instance_id: R2, address: tcpAddr(port = 4434))
+    let ruScope1 = toScope(RemoteUseScope(binding: b1))
+    let ruScope2 = toScope(RemoteUseScope(binding: b2))
+    let apRu = LcnApScope(
+      kind: LcnApScopeKind.lcn_Ap_remote_use,
+      arm_lcn_Ap_remote_use: LcnApRemoteUse(
+        binding:
+          LcnApRemoteBinding(runtime_instance_id: R2, address: apTcpAddr(port = 4433))
+      ),
+    )
+    let commit = Opt.some(LcnApCommitment(request: Opt.some("retain-root")))
+    let allowRu = LcnApRule(
+      kind: LcnApRuleKind.lcn_Ap_allow,
+      arm_lcn_Ap_allow:
+        LcnApAllow(subject: anyone(), scopes: @[apRu], commitment: commit),
+    )
+    # Default remote_use_decision_ttl_ms is 300_000 ms (Owner A4), distinct from
+    # decision_validity_ms (3_600_000 ms).
+    let defaultDoc = encode(LcnAuthorityPolicy(source: "test", rules: @[allowRu])).get
+    var e = open(defaultDoc)
+    let t0 = e.clock.wallMs.uint64
+    let d1 = e.evaluate("m-a", @[ruScope1]).decisionOf
+    check d1.allowed
+    check d1.valid_until.isSome
+    check d1.valid_until.get == t0 + 300_000'u64
+    # [PLAN-C1] evaluate omits commitment_requirements when evaluating remote_use_scope alone.
+    check d1.commitment.isNone
+    # Exact deterministic-CBOR equality of binding: different port must NOT match.
+    let d2 = e.evaluate("m-a", @[ruScope2]).decisionOf
+    check not d2.allowed
+    check d2.denialOf in {DenialKind.Not_granted, DenialKind.Scope_denied}
+    # Naming owning Runtime in remote_use_scope is invalid-request.
+    let ruSelf = toScope(
+      RemoteUseScope(
+        binding: RemoteBindingInput(runtime_instance_id: R1, address: tcpAddr())
+      )
+    )
+    check e.evaluate("m-a", @[ruSelf]).errorOf == CaCode.Invalid_request
+    e.close()
+    # Custom remote_use_decision_ttl_ms overrides the 300_000 ms default.
+    let customDoc = encode(
+      LcnAuthorityPolicy(
+        source: "test",
+        remote_use_decision_ttl_ms: Opt.some(12_000'u64),
+        rules: @[allowRu],
+      )
+    ).get
+    var e2 = open(customDoc)
+    let t1 = e2.clock.wallMs.uint64
+    let dCustom = e2.evaluate("m-a", @[ruScope1]).decisionOf
+    check dCustom.allowed and dCustom.valid_until == Opt.some(t1 + 12_000'u64)
+    e2.close()
+
+  test "[SPEC CA §3.6; PLAN-C1] admission_scope: evaluate-only for admission_reference targeting owning Runtime, finite valid_until, rejected in issue_grant and issueProtected":
+    let exp = ExportRef(
+      listener: tcpAddr(port = 4444, profile = "logos.remote.open.tls-tcp"),
+      provider: "p-open",
+    )
+    let admScope = toScope(AdmissionScope(`export`: exp))
+    let apAdm = LcnApScope(
+      kind: LcnApScopeKind.lcn_Ap_admission,
+      arm_lcn_Ap_admission: LcnApAdmission(
+        `export`: LcnApExportReference(
+          listener: apTcpAddr(port = 4444, profile = "logos.remote.open.tls-tcp"),
+          provider: "p-open",
+        ),
+        validity_ms: Opt.some(15_000'u64),
+      ),
+    )
+    let admSubject = LcnApSubject(admission: Opt.some(true))
+    let allowAdm = LcnApRule(
+      kind: LcnApRuleKind.lcn_Ap_allow,
+      arm_lcn_Ap_allow: LcnApAllow(subject: admSubject, scopes: @[apAdm]),
+    )
+    var e = open(policyBytes(@[allowAdm]))
+    let admId = newSeq[byte](32)
+    let admConsumer = toConsumer(AdmissionRef(target_runtime: R1, admission_id: admId))
+    let t0 = e.clock.wallMs.uint64
+    let resp = e.a.evaluate(
+      CallerInfo(kind: ckSystem),
+      EvaluateRequest(consumer: admConsumer, scopes: @[admScope]),
+    )
+    let d = resp.decisionOf
+    check d.allowed
+    check d.valid_until == Opt.some(t0 + 15_000'u64)
+    # Wrong target_runtime in admission_reference -> invalid-request.
+    let badTargetConsumer =
+      toConsumer(AdmissionRef(target_runtime: R2, admission_id: admId))
+    check e.a.evaluate(
+      CallerInfo(kind: ckSystem),
+      EvaluateRequest(consumer: badTargetConsumer, scopes: @[admScope]),
+    ).errorOf == CaCode.Invalid_request
+    # Module consumer evaluating admission_scope -> invalid-request.
+    check e.evaluate("m-a", @[admScope]).errorOf == CaCode.Invalid_request
+    # [SPEC CA §3.6; PLAN-C1] admission_scope is prohibited in issue_grant and issueProtected.
+    check e.issue("m-b", "m-a", @[admScope]).issueErrorOf == CaCode.Invalid_request
+    let prot = e.a.issueProtected("test-source", address("m-a"), @[admScope])
+    check prot.isErr and prot.error.code == CaCode.Invalid_request
+    e.close()
+
+  test "[SPEC CA §5, §6] clock-rollback monotonicity: expired grant stays permanently expired when wall clock moves backward (live and across restart)":
+    let dir = freshDir()
+    var e = open(policyBytes(everythingFor(@["beta"])), dir = dir)
+    let t0 = e.clock.wallMs.uint64
+    let g =
+      e.issue("m-b", "m-a", @[callM1()], expiresAt = Opt.some(t0 + 5_000'u64)).grantOf
+    check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    # Advance past expires_at -> grant expires and latches Expired.
+    e.clock.advance(6_000)
+    let afterExp = e.evaluate("m-a", @[callM1()]).decisionOf
+    check not afterExp.allowed and afterExp.denialOf == DenialKind.Grant_expired
+    let gotExp = e.a.getGrant(
+      moduleCaller("m-b"),
+      GetGrantRequest(consumer: address("m-b"), grant_id: g.grant_id),
+    )
+    check gotExp.kind == LogosNSCapabilityAuthorityGetGrantResponseKind.Map_grant
+    check gotExp.arm_Map_grant.grant.status.kind == GrantStatusKind.Expired
+    # Move wall clock BACKWARD before expires_at -> grant MUST stay Expired!
+    e.clock.advance(-4_000)
+    check e.clock.wallMs.uint64 < t0 + 5_000'u64
+    let afterRollback = e.evaluate("m-a", @[callM1()]).decisionOf
+    check not afterRollback.allowed and
+      afterRollback.denialOf == DenialKind.Grant_expired
+    let gotBack = e.a.getGrant(
+      moduleCaller("m-b"),
+      GetGrantRequest(consumer: address("m-b"), grant_id: g.grant_id),
+    )
+    check gotBack.arm_Map_grant.grant.status.kind == GrantStatusKind.Expired
+    # Restart CA with wall clock still rolled back -> MUST STILL stay Expired!
+    let backWall = e.clock.wallMs
+    e.close()
+    var e2 = open(policyBytes(everythingFor(@["beta"])), dir = dir)
+    e2.clock.advance(backWall - e2.clock.wallMs)
+    check e2.clock.wallMs.uint64 < t0 + 5_000'u64
+    let afterRestart = e2.evaluate("m-a", @[callM1()]).decisionOf
+    check not afterRestart.allowed and afterRestart.denialOf == DenialKind.Grant_expired
+    e2.close()
+
+  test "[SPEC CA §6] clock-rollback CORE3A-F1B: pre-timer rollback latches expiry with event/audit and fresh post-rollback grant stays Active until its own expires_at":
+    let dir = freshDir()
+    var e = open(policyBytes(everythingFor(@["beta"])), dir = dir)
+    let t0 = e.clock.wallMs.uint64
+    # Issue G1 expiring at t0 + 5_000.
+    let g1 =
+      e.issue("m-b", "m-a", @[callM1()], expiresAt = Opt.some(t0 + 5_000'u64)).grantOf
+    discard e.sink.drain()
+
+    # Advance wall clock past G1's expires_at to t0 + 6_000, then trigger a `ca.now`
+    # observation inside `doIssue` (for an unrelated grant G0) whose sink callback
+    # rolls the wall clock backward to t0 + 1_000 BEFORE `processTimers()` runs.
+    # G1 MUST be latched Expired during `ca.now` (no pre-timer resurrection window)
+    # and `processTimers()` MUST still emit `aeGrantChanged` and record
+    # `grant_expired` at t0 + 5_000 even though `now == t0 + 1_000 < t0 + 5_000`.
+    rollbackClk.store(cast[pointer](e.clock))
+    rollbackDone.store(false)
+    e.sink.hook = rollbackOnSink
+
+    e.clock.advance(6_000)
+    discard
+      e.issue("m-b", "m-c", @[callM1()], expiresAt = Opt.some(t0 + 20_000'u64)).grantOf
+    e.sink.hook = nil
+    rollbackClk.store(nil)
+    check rollbackDone.load
+    check e.clock.wallMs.uint64 == t0 + 1_000'u64
+
+    e.a.tick()
+    let evs = e.sink.drain()
+    check evs.anyIt(
+      it.kind == aeGrantChanged and it.grant.grant_id == g1.grant_id and
+        it.grant.status.kind == GrantStatusKind.Expired
+    )
+    let g1Records = e.query("m-a", QueryAuditRequest(grant_id: Opt.some(g1.grant_id)))
+    check g1Records.anyIt(
+      it.kind == AuditKind.Grant_expired_success and
+        it.arm_Grant_expired_success.timestamp == t0 + 5_000'u64
+    )
+    check e.get("m-b", g1.grant_id).grantOf.statusKind == GrantStatusKind.Expired
+    check e.evaluate("m-a", @[callM1()]).decisionOf.denialOf == DenialKind.Grant_expired
+
+    # Now issue a FRESH post-rollback grant G2 at t0 + 1_000 with expires_at = t0 + 3_000
+    # (< old pre-rollback peak t0 + 6_000). G2 MUST stay Active across `tick()` at
+    # t0 + 1_000 and t0 + 2_999, and expire only when wall time reaches t0 + 3_000.
+    let g2 =
+      e.issue("m-b", "m-a", @[callM1()], expiresAt = Opt.some(t0 + 3_000'u64)).grantOf
+    discard e.sink.drain()
+    e.a.tick()
+    check e.sink.drain().len == 0
+    check e.get("m-b", g2.grant_id).grantOf.statusKind == GrantStatusKind.Active
+    let allowG2 = e.evaluate("m-a", @[callM1()]).decisionOf
+    check allowG2.allowed and allowG2.grant_ids.get == @[g2.grant_id]
+
+    e.clock.advance(1_999) # t0 + 2_999
+    e.a.tick()
+    check e.sink.drain().len == 0
+    check e.get("m-b", g2.grant_id).grantOf.statusKind == GrantStatusKind.Active
+    check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+
+    e.clock.advance(1) # t0 + 3_000
+    e.a.tick()
+    let g2Evs = e.sink.drain()
+    check g2Evs.len == 1 and g2Evs[0].grant.grant_id == g2.grant_id and
+      g2Evs[0].grant.status.kind == GrantStatusKind.Expired
+    check e.evaluate("m-a", @[callM1()]).decisionOf.denialOf == DenialKind.Grant_expired
     e.close()

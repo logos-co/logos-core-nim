@@ -405,7 +405,9 @@ proc permPattern*(name: string, constraints = Opt.none(seq[byte])): LcnApScope =
 func evalRequest*(
     consumer: string, scopes: seq[Scope], commitment = Opt.none(CommitmentRequirements)
 ): EvaluateRequest =
-  EvaluateRequest(consumer: address(consumer), scopes: scopes, commitment: commitment)
+  EvaluateRequest(
+    consumer: toConsumer(address(consumer)), scopes: scopes, commitment: commitment
+  )
 
 # Opening ------------------------------------------------------------------------------
 

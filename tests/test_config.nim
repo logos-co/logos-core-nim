@@ -77,23 +77,19 @@ suite "cfg.types: CONFIG §9 and the Runtime Control configuration types":
     record = LogosNSModuleConfigurationValueRecord(
       value: tunerValue(),
       schema_commitment: tunerCommitment(),
-      value_commitment: LogosNSModuleConfigurationValueCommitment(
-        schema_subtree_root: tunerCommitment().schema_subtree_root,
-        value_root: newSeq[byte](32),
-      ),
+      value_root: newSeq[byte](32),
       value_revision: 3,
       provenance: toRc(pvRuntimeControlUpdate),
     )
     meta = LogosNSModuleConfigurationValueRecordMetadata(
       schema_commitment: record.schema_commitment,
-      value_commitment: record.value_commitment,
+      value_root: record.value_root,
       value_revision: 3,
       provenance: toRc(pvPackageDefault),
     )
 
   test "[CFG-0111] [CFG-0112] [CFG-0113] [CFG-0114] [CFG-0115] [CFG-0116] [CFG-0117] [CFG-0118] [CFG-0119] [CFG-0120] [CFG-0121] every configuration type round-trips through its mirror codec":
     rcRoundTrip(tunerCommitment(), "logos.module_configuration.schema_commitment")
-    rcRoundTrip(record.value_commitment, "logos.module_configuration.value_commitment")
     rcRoundTrip(tunerBinding(live = true), "logos.module_configuration.schema_binding")
     rcRoundTrip(
       tunerDecl(Opt.some(tunerValue())),
@@ -557,6 +553,32 @@ suite "cfg.state: configuration state and its transitions (CONFIG §3, §4, §6)
     other[0] = other[0] xor 1
     check decodeStored(b, st, other, Opt.none(Digest)).isErr
     back.release()
+    s.release()
+
+  test "[SPEC CONFIG §4; Owner A3] clean-start: pre-513c8faa durable config record using value_commitment instead of value_root fails closed":
+    var s = stateFor(acc)
+    discard s.stageValue(tunerValue(), pvPackageDefault)
+    let (b, st) = s.encodeStored
+    # Verify the new field is `value_root` (32-byte bstr), not `value_commitment`.
+    let decoded = decodeCbor(st).tryGet
+    let stagedVal = decoded.lookup("staged").get
+    check stagedVal.lookup("value_root").isSome
+    check stagedVal.lookup("value_commitment").isNone
+    # Mutate stored CBOR back to legacy `value_commitment` key and confirm clean-start fail-closed.
+    var legacyStagedEntries: seq[CborEntry]
+    for (k, v) in stagedVal.entries:
+      if k.kind == ckText and k.text == "value_root":
+        legacyStagedEntries.add((cbor("value_commitment"), v))
+      else:
+        legacyStagedEntries.add((k, v))
+    var legacyEntries: seq[CborEntry]
+    for (k, v) in decoded.entries:
+      if k.kind == ckText and k.text == "staged":
+        legacyEntries.add((k, cborMap(legacyStagedEntries)))
+      else:
+        legacyEntries.add((k, v))
+    let legacySt = encodeCbor(cborMap(legacyEntries))
+    check decodeStored(b, legacySt, s.binding.digest, Opt.none(Digest)).isErr
     s.release()
 
 # The tuner module ---------------------------------------------------------------------

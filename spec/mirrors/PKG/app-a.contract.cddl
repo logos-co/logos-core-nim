@@ -105,6 +105,7 @@ logos.package_manager.package_error = {
 }
 
 logos.package_manager.package_error_code =
+  "denied" /
   "invalid-request" /
   "unsupported-source" /
   "package-unavailable" /

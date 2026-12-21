@@ -266,6 +266,12 @@ type
     intent*: Intent
     intentRevision*: Opt[uint64] ## exactly when intent is `requested`
 
+  StartReceipt* = object
+    ## [SPEC RUNTIME §9.3] Recorded atomically with `requested` intent when
+    ## established by a keyed `start_module`.
+    consumer*: string
+    key*: string
+
   InstanceView* = object ## One committed snapshot of an instance (§9.1 l.1747-1748).
     instance*: string
     module*: string
@@ -273,6 +279,8 @@ type
     failure*: Opt[Failure]
     execution*: ExecutionState
     intentOrigin*: Origin ## the origin of `requested` intent
+    startReceipt*: Opt[StartReceipt]
+      ## [SPEC RUNTIME §9.3] keyed start receipt of the current `requested` intent
     stateAssignment*: Opt[string]
     primaryContract*: Opt[Digest]
     implements*: seq[Digest]
@@ -583,7 +591,7 @@ type
     configGen*: uint64
     module*: string
     targetRuntime*: string
-    targetAddress*: LogosNSRuntimeControlRemoteListenerAddress
+    targetAddress*: LogosNSRuntimeRemoteListenerAddress
     targetProvider*: Opt[string]
     mayForget*: bool
       ## `targetProvider` is an earlier answer's, not configuration, and this
@@ -660,6 +668,7 @@ type
       isQuic: bool,
       expectedRoot: Digest,
       outBinding: ptr LogosRuntimeControlBinding,
+      outAdmissionValidUntil: ptr uint64,
     ): LogosResult {.nimcall, gcsafe, raises: [].}
     materializeLocal*: proc(
       src: pointer,
@@ -735,7 +744,7 @@ type
     ## [5-7b; RUN-0286, RUN-0529, RUN-0530, RUN-1175] The remote target of a
     ## configured facade provider record.
     runtimeInstanceId*: string
-    address*: LogosNSRuntimeControlRemoteListenerAddress
+    address*: LogosNSRuntimeRemoteListenerAddress
     provider*: Opt[string]
     module*: Opt[string]
 
@@ -1198,6 +1207,7 @@ type
     rmListModules = "list_modules"
     rmListRoutes = "list_routes"
     rmGetExecutionSummary = "get_execution_summary"
+    rmGetStartReceipt = "get_start_receipt"
     rmGetPermissionSettings = "get_permission_settings"
     rmUpdatePermissionSettings = "update_permission_settings"
     rmGetConfigurationSchema = "get_configuration_schema"
@@ -1262,6 +1272,8 @@ type
       listRoutes*: LogosNSRuntimeControlListRoutesRequest
     of rmGetExecutionSummary:
       summary*: LogosNSRuntimeControlGetExecutionSummaryRequest
+    of rmGetStartReceipt:
+      startReceipt*: LogosNSRuntimeControlGetStartReceiptRequest
     of rmGetPermissionSettings:
       getSettings*: LogosNSRuntimeControlGetPermissionSettingsRequest
     of rmUpdatePermissionSettings:
@@ -1338,6 +1350,14 @@ type
     host*: pointer
       ## [G273] the provider's Module Host (a retained `hostsup.Host`), which
       ## runs the call (`hostcall.nim`); nil: the provider is in this process
+    acceptsAdmissionReference*: bool
+      ## [SPEC INTERFACE §2.6; RUNTIME §9.3.9.1] true iff the provider's
+      ## validated call surface declares `accepts_admission_reference: true`
+    hasAdmission*: bool
+      ## [SPEC RUNTIME §4.1] true when the route's consumer is an Open
+      ## Admission reference (`LOGOS_CALLER_ADMISSION`)
+    admissionTargetRuntime*: string
+    admissionId*: array[32, byte]
 
   Diagnostic* = object
     ## [SPEC RUNTIME l.1149; I95 amended 2026-11-16] One retained diagnostic.
@@ -1441,6 +1461,7 @@ type
     record*: ModuleRecord
     configuration*: Opt[AcceptedConfiguration] ## rqCreate: `record`'s declaration
     expectedRevision*: Opt[uint64]
+    requestKey*: Opt[string] ## [SPEC RUNTIME §9.3] keyed `start_module`
     attempt*: string ## the attempt token of the binding a module called through
     reason*: string
     config*: EngineConfig

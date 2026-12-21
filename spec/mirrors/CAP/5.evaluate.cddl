@@ -19,7 +19,7 @@ logos.capability_authority.denial = {
 }
 
 logos.capability_authority.evaluate_request = {
-    consumer: logos.runtime.module_instance_address,
+    consumer: logos.runtime.consumer_reference,
     scopes: [* logos.capability_authority.scope],
     ? execution_renewal: true,
     ? commitment: logos.capability_authority.commitment_requirements,
@@ -29,7 +29,7 @@ logos.capability_authority.decision = {
     decision_id: logos.capability_authority.decision_id,
     policy_revision: uint64,
     result: logos.capability_authority.decision_result,
-    consumer: logos.runtime.module_instance_address,
+    consumer: logos.runtime.consumer_reference,
     requested_scopes: [* logos.capability_authority.scope],
     ? allowed_scopes: [* logos.capability_authority.scope],
     issued_at: logos.capability_authority.timestamp,

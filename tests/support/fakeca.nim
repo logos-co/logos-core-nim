@@ -534,13 +534,13 @@ proc decision(
           s.pa.access = Opt.some(a)
         if r.narrowProviders.isSome:
           var ps: seq[ProviderAddress]
+          let rtId =
+            if req.consumer.isModule:
+              req.consumer.asModule.runtime_instance_id
+            else:
+              req.consumer.asAdmission.target_runtime
           for p in r.narrowProviders.get:
-            ps.add(
-              ProviderAddress(
-                provider: p,
-                runtime_instance_id: Opt.some(req.consumer.runtime_instance_id),
-              )
-            )
+            ps.add(ProviderAddress(provider: p, runtime_instance_id: Opt.some(rtId)))
           s.pa.providers = Opt.some(ps)
   if r.permName.len > 0:
     var kept: seq[Scope]
@@ -611,7 +611,8 @@ proc decision(
     result.commitment = Opt.some(c)
   case r.verdict
   of vWrongConsumer:
-    result.consumer.module_instance_id = "someone-else"
+    if result.consumer.isModule:
+      result.consumer.asModule.module_instance_id = "someone-else"
   of vOtherScopes:
     result.requested_scopes = @[]
   of vBroadened:
@@ -679,7 +680,24 @@ proc fakeDispatch(
       else:
         "?"
     let at = revision.load
-    let consumer = req.consumer.module_instance_id
+    let consumer =
+      if req.consumer.isModule:
+        req.consumer.asModule.module_instance_id
+      else:
+        req.consumer.asAdmission.target_runtime
+    let (rtLen, modLen) =
+      case view.kind
+      of CallerSystemService:
+        (view.value.systemService.len, csize_t(0))
+      of CallerModule:
+        (
+          view.value.module.runtimeInstanceId.len,
+          view.value.module.moduleInstanceId.len,
+        )
+      of CallerAdmission:
+        (view.value.admission.targetRuntime.len, csize_t(0))
+      else:
+        (csize_t(0), csize_t(0))
     var rules: seq[Rule]
     withLock lock:
       let text = script.getText()
@@ -691,8 +709,8 @@ proc fakeDispatch(
           $getThreadId(),
           $tick(),
           hexOf(bytes),
-          $view.runtimeInstanceId.len,
-          $view.moduleInstanceId.len,
+          $rtLen,
+          $modLen,
         ].join("\x1F") & "\x1E"
       )
       for part in text.split('\x1E'):

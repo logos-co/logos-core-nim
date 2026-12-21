@@ -8,12 +8,10 @@ logos.transport.event-name        = tstr .size (1..128)
 logos.transport.call-id           = uint
 logos.transport.subscription-id   = uint
 logos.transport.authorization-material = bstr
-logos.transport.schema-subtree-root = bstr .size 32
-logos.transport.value-root        = bstr .size 32
 
 ; This block is the owning registry for transport message-kind values.
 ; Other Logos specifications may cite these values but do not allocate them.
-logos.transport.message-kind      = 0..9
+logos.transport.message-kind      = 0..11
 
 logos.transport.message-kind-hello       = 0
 logos.transport.message-kind-request     = 1
@@ -25,3 +23,5 @@ logos.transport.message-kind-error       = 6
 logos.transport.message-kind-cancel      = 7
 logos.transport.message-kind-subscription-result = 8
 logos.transport.message-kind-subscription-end = 9
+logos.transport.message-kind-session-renewal = 10
+logos.transport.message-kind-session-renewal-result = 11

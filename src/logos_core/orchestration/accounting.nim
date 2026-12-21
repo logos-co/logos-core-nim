@@ -66,6 +66,7 @@ proc decodeState*(data: openArray[byte]): Result[Accounting, string] =
           Opt.none(int64)
       ),
       pending: e.pending,
+      pendingKey: e.pending_key,
       exhausted: e.exhausted.get(false),
     )
   ok(a)
@@ -93,6 +94,7 @@ proc encodeState*(a: Accounting): Result[seq[byte], string] =
             Opt.none(uint64)
         ),
         pending: e.pending,
+        pending_key: e.pendingKey,
         exhausted: (if e.exhausted: Opt.some(true) else: Opt.none(bool)),
       )
     )

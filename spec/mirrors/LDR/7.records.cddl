@@ -7,7 +7,6 @@ logos.module_loader.active_realization = {
   module_instance: logos.runtime.module_instance_id,
   status: "active",
   ? call_surface: bstr .size (1..8388608),
-  ? provider_endpoint: logos.module_loader.provider_endpoint,
 }
 
 logos.module_loader.failed_realization = {

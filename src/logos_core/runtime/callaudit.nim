@@ -42,12 +42,19 @@
 
 import std/locks
 import results
+import logos_sdk_common/base/hex
 import logos_sdk_common/cbor
+import logos_sdk_common/pins as sdk_pins
 import ../authority/scopes
 from ../transport/envelope import PayloadCommitment, wipe
 import ./forwarded
 
 export PayloadCommitment
+
+proc currentCommonSchema*(): SchemaCommitment =
+  ## [SPEC CA §9.1] The Logos common schema commitment, recomputed from pinned root.
+  let root = fromHex(sdk_pins.CommonSchemaRoot).expect("pinned CommonSchemaRoot hex")
+  SchemaCommitment(schema_root: root)
 
 const
   DefaultCallRecords* = 4096 ## [IMPL] `call_audit.call_records` when absent
@@ -61,7 +68,9 @@ type
     scope*: seq[byte] ## the enforced call scope, deterministic CBOR
     retainRequest*, retainResponse*: bool
     runtimeId*: string
-    consumer*: string ## the consumer instance
+    consumer*: string ## the consumer instance (empty when admission)
+    admissionTargetRuntime*: string
+    admissionId*: seq[byte]
 
   CallTrail* = object
     ## [SPEC RUNTIME l.785-792; RUN-0332] What the boundary committed for one
@@ -73,6 +82,10 @@ type
   RetainedRecord* = object
     index*: uint64 ## [IMPL] counts every record appended, from 0
     bytes*: seq[byte] ## the `audit_record`, deterministic CBOR
+    commonSchema*: SchemaCommitment
+      ## [SPEC CA §9.1] Logos common schema commitment active when recorded
+    authoritySchemaRoot*: seq[byte]
+      ## [SPEC CA §9.1] 32-byte Capability Authority schema root active when recorded
 
 proc wipe*(t: var CallTrail) =
   ## [DECISIONS G276] The value roots a call committed, once recorded: zeroed,
@@ -88,12 +101,8 @@ func retains*(c: CallCapture): bool =
 
 # The record ---------------------------------------------------------------------------
 
-func valueCommitment(
-    c: PayloadCommitment
-): LogosNSCapabilityAuthorityAuditValueCommitment =
-  LogosNSCapabilityAuthorityAuditValueCommitment(
-    schema_subtree_root: @(c.subtreeRoot), value_root: @(c.valueRoot)
-  )
+func valueCommitment(c: PayloadCommitment): ValueCommitment =
+  ValueCommitment(schema_subtree_root: @(c.subtreeRoot), value_root: @(c.valueRoot))
 
 func retained(
     c: CallCapture, t: CallTrail
@@ -111,7 +120,7 @@ func retained(
             if response:
               Opt.some(valueCommitment(t.response.get))
             else:
-              Opt.none(LogosNSCapabilityAuthorityAuditValueCommitment),
+              Opt.none(ValueCommitment),
         ),
       )
     )
@@ -140,9 +149,18 @@ proc callRecord*(
   let complete =
     (not c.retainRequest or t.request.isSome) and
     (not c.retainResponse or t.response.isSome)
-  let parts = consumerParts(c.runtimeId, c.consumer) # [G413] forwarded too
   let consumer =
-    Address(runtime_instance_id: parts.runtime, module_instance_id: parts.instance)
+    if c.admissionId.len == 32:
+      toConsumer(
+        AdmissionRef(
+          target_runtime: c.admissionTargetRuntime, admission_id: c.admissionId
+        )
+      )
+    else:
+      let parts = consumerParts(c.runtimeId, c.consumer) # [G413] forwarded too
+      toConsumer(
+        Address(runtime_instance_id: parts.runtime, module_instance_id: parts.instance)
+      )
   if t.succeeded and complete and commitments.isSome:
     ok(
       AuditRecord(
@@ -193,6 +211,8 @@ proc share*(c: CallCapture, t: CallTrail): ptr SharedCapture =
       cbor(c.retainResponse),
       cbor(c.runtimeId),
       cbor(c.consumer),
+      cbor(c.admissionTargetRuntime),
+      cbor(c.admissionId),
     )
   )
   result = createShared(SharedCapture)
@@ -219,7 +239,7 @@ proc unshare*(p: ptr SharedCapture): (CallCapture, CallTrail) =
   freeShared(p)
   let v = decodeCbor(bytes).valueOr:
     return
-  if v.kind != ckArray or v.items.len != 6:
+  if v.kind != ckArray or v.items.len != 8:
     return
   result[0] = CallCapture(
     decisionId: v.items[0].getText.get(""),
@@ -228,6 +248,8 @@ proc unshare*(p: ptr SharedCapture): (CallCapture, CallTrail) =
     retainResponse: v.items[3].getBool.get(false),
     runtimeId: v.items[4].getText.get(""),
     consumer: v.items[5].getText.get(""),
+    admissionTargetRuntime: v.items[6].getText.get(""),
+    admissionId: v.items[7].getBytes.get(@[]),
   )
 
 # Retention ----------------------------------------------------------------------------
@@ -237,6 +259,8 @@ type
     index: uint64
     data: ptr UncheckedArray[byte]
     len: int
+    commonSchemaRoot: array[32, byte]
+    authoritySchemaRoot: array[32, byte]
 
   AuditLogObj = object
     lock: Lock
@@ -285,11 +309,18 @@ proc freeAuditLog*(log: AuditLog) =
   freeShared(log)
 
 proc append*(log: AuditLog, bytes: openArray[byte]): uint64 =
-  ## Keeps `bytes` as the newest record, dropping the oldest when full; its
-  ## index. Then hands it to the sink, if one is set.
+  ## Keeps `bytes` as the newest record along with the active `(common_schema,
+  ## authority_schema_root)` (`CA §9.1`), dropping the oldest when full; returns
+  ## its index. Then hands it to the sink, if one is set.
   let data = cast[ptr UncheckedArray[byte]](allocShared0(max(bytes.len, 1)))
   for i, b in bytes:
     data[i] = b
+  let commonRoot = currentCommonSchema().schema_root
+  let authRoot = caContract().schema_root
+  var cArr, aArr: array[32, byte]
+  for i in 0 ..< 32:
+    cArr[i] = commonRoot[i]
+    aArr[i] = authRoot[i]
   var gone: ptr UncheckedArray[byte] = nil
   withLock log.lock:
     result = log.next
@@ -302,7 +333,13 @@ proc append*(log: AuditLog, bytes: openArray[byte]): uint64 =
       at = log.first
       gone = log.slots[at].data
       log.first = (log.first + 1) mod log.capacity
-    log.slots[at] = Slot(index: result, data: data, len: bytes.len)
+    log.slots[at] = Slot(
+      index: result,
+      data: data,
+      len: bytes.len,
+      commonSchemaRoot: cArr,
+      authoritySchemaRoot: aArr,
+    )
   if gone != nil:
     deallocShared(gone)
   if log.sink != nil:
@@ -313,6 +350,14 @@ proc copyOut(s: Slot): seq[byte] =
   for i in 0 ..< s.len:
     result[i] = s.data[i]
 
+proc toRetained(s: Slot): RetainedRecord =
+  RetainedRecord(
+    index: s.index,
+    bytes: copyOut(s),
+    commonSchema: SchemaCommitment(schema_root: @(s.commonSchemaRoot)),
+    authoritySchemaRoot: @(s.authoritySchemaRoot),
+  )
+
 proc records*(log: AuditLog): seq[RetainedRecord] =
   ## The retained records, oldest first.
   if log == nil:
@@ -320,7 +365,7 @@ proc records*(log: AuditLog): seq[RetainedRecord] =
   withLock log.lock:
     for k in 0 ..< log.count:
       let s = log.slots[(log.first + k) mod log.capacity]
-      result.add(RetainedRecord(index: s.index, bytes: copyOut(s)))
+      result.add(toRetained(s))
 
 proc recordAt*(log: AuditLog, index: uint64): Opt[seq[byte]] =
   ## The record appended as `index`, while it is retained.
@@ -334,6 +379,19 @@ proc recordAt*(log: AuditLog, index: uint64): Opt[seq[byte]] =
       return Opt.none(seq[byte])
     let s = log.slots[(log.first + int(index - oldest)) mod log.capacity]
     return Opt.some(copyOut(s))
+
+proc retainedAt*(log: AuditLog, index: uint64): Opt[RetainedRecord] =
+  ## [SPEC CA §9.1] The retained record and its bound schemas at `index`.
+  if log == nil:
+    return Opt.none(RetainedRecord)
+  withLock log.lock:
+    if log.count == 0:
+      return Opt.none(RetainedRecord)
+    let oldest = log.slots[log.first].index
+    if index < oldest or index >= log.next:
+      return Opt.none(RetainedRecord)
+    let s = log.slots[(log.first + int(index - oldest)) mod log.capacity]
+    return Opt.some(toRetained(s))
 
 proc keep*(
     log: AuditLog, c: CallCapture, t: CallTrail, timestamp: uint64

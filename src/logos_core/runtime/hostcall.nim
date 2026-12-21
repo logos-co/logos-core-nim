@@ -99,14 +99,26 @@ proc runHosted*(
     request: requestId,
     contract: @(blob.root),
     call: Opt.some(call),
-    consumer: (if system: Opt.none(string) else: Opt.some($consumer)),
+    consumer:
+      (if system or adm.hasAdmission: Opt.none(string)
+      else: Opt.some($consumer)),
     consumer_runtime:
       # [G414] A forwarded consumer's own Runtime, which its caller view names.
-      if not system and adm.consumer.isForwarded:
+      if not system and not adm.hasAdmission and adm.consumer.isForwarded:
         Opt.some(adm.runtimeId)
       else:
         Opt.none(string),
     system: (if system: Opt.some(true) else: Opt.none(bool)),
+    admission_target_runtime:
+      if not system and adm.hasAdmission:
+        Opt.some(adm.admissionTargetRuntime)
+      else:
+        Opt.none(string),
+    admission_id:
+      if not system and adm.hasAdmission:
+        Opt.some(@(adm.admissionId))
+      else:
+        Opt.none(seq[byte]),
     retain_request: adm.capture.retainRequest,
     retain_response: adm.capture.retainResponse,
   )

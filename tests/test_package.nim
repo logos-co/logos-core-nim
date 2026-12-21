@@ -842,6 +842,23 @@ suite "pkg.cose: the COSE_Sign1 SLH-DSA-SHA2-192s profile (PM §4, §4.3)":
     check outcome(again) == "ok"
     check outcome(deterministic) == "ok"
 
+  test "[SPEC PM §4.3; Owner A3] old-root manifest commitment (d517cf20...) is strictly rejected as unsupported-manifest; only 513c8faa root (ee02d7bf...) is accepted":
+    const OldManifestRootHex =
+      "d517cf20cb41c2498a6f4772094be784a54736c82112a9881726c318619b0b42"
+    check manifest.commitment.get.schemaRoot.toHex ==
+      "ee02d7bfffdef853237c34051dfa44647904c869e10e71769992802f0d5e4ae7"
+    var oldCommit = manifest.commitment.get
+    let oldBytes = hexBytes(OldManifestRootHex)
+    copyMem(addr oldCommit.schemaRoot[0], unsafeAddr oldBytes[0], 32)
+    let oldPayload = claimPayload(oldCommit).get
+    let (oldCose, oldTbs) = unsignedCose(kid, oldPayload)
+    var oldFull = oldCose
+    oldFull.signature = signDeterministic(key, oldTbs).get
+    let oldSigned = encodeCoseSign1(oldFull)
+    let vr = verifyPackage(manifest.encoded, oldSigned, trust)
+    check vr.isErr
+    check vr.error.code == pecUnsupportedManifest
+
   test "[PKG-0446] signing fails when no randomness can be obtained":
     proc broken(dest: var openArray[byte]): bool =
       false

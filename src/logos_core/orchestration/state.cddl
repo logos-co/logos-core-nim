@@ -17,5 +17,6 @@ lcn_orch.entry = {
   calls: uint64,
   ? last_call_at: uint64,
   ? pending: uint64,
+  ? pending_key: tstr .size (1..128),
   ? exhausted: true,
 }

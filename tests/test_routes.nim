@@ -182,6 +182,7 @@ suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)
     var acquired = LogosRuntimeControlBinding()
     var root: ContractRoot
     proc connect(bytes: seq[byte]): RcResult =
+      var validUntil: uint64 = 0
       toResult(
         rc.vtable.connectRemote(
           rc,
@@ -189,70 +190,46 @@ suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)
           csize_t(bytes.len),
           addr root,
           addr acquired,
+          addr validUntil,
         )
       )
 
     let schemaFailure = connect(@[0xA0'u8])
     check schemaFailure.code == ecInvalidParams
     check schemaFailure.detail.len > 0
+    # Under `513c8faa` (`remote_binding_input`), missing `runtime_instance_id` or
+    # `unix-stream` address is a schema failure with validation detail.
+    for badSchema in [
+      endpointOf(Opt.none(string), tlsAddress()),
+      endpointOf(Opt.some(OtherRuntime), unixAddress()),
+    ]:
+      let r = connect(badSchema)
+      check r.code == ecInvalidParams
+      check r.detail.len > 0
     let other = Opt.some(OtherRuntime)
     let own = Opt.some(e.runtimeInstanceId)
     const
-      noRuntime = "the endpoint names no Runtime"
-      notRemote = "the endpoint's address is not remote"
       thisRuntime = "the endpoint names this Runtime"
       mismatch = "the address does not match the profile its transport selects"
-    # Each IFC-0939 condition with no profile, with the profile its transport
-    # selects and with one it does not: the message names the first that
-    # applies, so the profile mismatch never hides one of the three.
+    # Step 1 (`INTERFACE §5.2`): target == owning Runtime OR transport conflicts
+    # with a recognized profile -> INVALID_PARAMS without validation detail.
     for (name, bytes, message) in [
-      ("no Runtime identity", endpointOf(Opt.none(string), tlsAddress()), noRuntime),
-      (
-        "no Runtime identity, tls-tcp's profile",
-        endpointOf(Opt.none(string), tlsAddress(Opt.some(RemoteTlsTcp))),
-        noRuntime,
-      ),
-      (
-        "no Runtime identity, quic's profile on tls-tcp",
-        endpointOf(Opt.none(string), tlsAddress(Opt.some(RemoteQuic))),
-        noRuntime,
-      ),
-      (
-        "no Runtime identity, unix-stream",
-        endpointOf(Opt.none(string), unixAddress()),
-        noRuntime,
-      ),
-      ("unix-stream", endpointOf(other, unixAddress()), notRemote),
-      (
-        "unix-stream with a profile",
-        endpointOf(other, unixAddress(Opt.some("logos.local.unix-stream"))),
-        notRemote,
-      ),
-      ("unix-stream naming this Runtime", endpointOf(own, unixAddress()), notRemote),
       ("this Runtime", endpointOf(own, tlsAddress()), thisRuntime),
       (
         "this Runtime, tls-tcp's profile",
-        endpointOf(own, tlsAddress(Opt.some(RemoteTlsTcp))),
+        endpointOf(own, tlsAddress(RemoteTlsTcp)),
         thisRuntime,
       ),
       (
         "this Runtime, tls-tcp's profile on quic",
-        endpointOf(own, quicAddress(profile = Opt.some(RemoteTlsTcp))),
+        endpointOf(own, quicAddress(RemoteTlsTcp)),
         thisRuntime,
       ),
+      ("tls-tcp naming quic", endpointOf(other, tlsAddress(RemoteQuic)), mismatch),
+      ("quic naming tls-tcp", endpointOf(other, quicAddress(RemoteTlsTcp)), mismatch),
       (
-        "tls-tcp naming quic",
-        endpointOf(other, tlsAddress(Opt.some(RemoteQuic))),
-        mismatch,
-      ),
-      (
-        "quic naming tls-tcp",
-        endpointOf(other, quicAddress(profile = Opt.some(RemoteTlsTcp))),
-        mismatch,
-      ),
-      (
-        "quic with another alpn",
-        endpointOf(other, quicAddress(alpn = Opt.some("h3"))),
+        "quic naming open tls-tcp",
+        endpointOf(other, quicAddress(RemoteOpenTlsTcp)),
         mismatch,
       ),
     ]:
@@ -261,16 +238,22 @@ suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)
       check r.code == ecInvalidParams
       check r.detail.len == 0
       check r.message == message
+    # Step 2 (`INTERFACE §5.2`): unknown or unsupported profile -> VERSION_MISMATCH.
+    for bytes in [
+      endpointOf(other, tlsAddress("logos.remote.unknown")),
+      endpointOf(other, tlsAddress(RemoteOpenTlsTcp)),
+    ]:
+      check connect(bytes).code == ecVersionMismatch
     for bytes in [
       endpointOf(other, tlsAddress()),
-      endpointOf(other, tlsAddress(Opt.some(RemoteTlsTcp))),
-      endpointOf(other, quicAddress(Opt.some(RemoteQuic), Opt.some(RemoteQuic))),
+      endpointOf(other, tlsAddress(RemoteTlsTcp)),
+      endpointOf(other, quicAddress(RemoteQuic)),
     ]:
       check connect(bytes).code == ecNotAuthorised
     check acquired.vtable == nil and acquired.state == nil
     e.finish()
 
-  test "[RUN-1152] [RUN-1153] [TXT-0106] [RUN-1117] [RUN-1118] M8: a listener address whose profile or alpn contradicts its transport is INVALID_PARAMS without detail, after what is authorized without the payload":
+  test "[RUN-1152] [RUN-1153] [TXT-0106] [RUN-1117] [RUN-1118] M8: a listener address whose profile contradicts its transport is INVALID_PARAMS without detail, after what is authorized without the payload":
     let e = fixtureEngine(
       config(
         denying(
@@ -289,15 +272,13 @@ suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)
     )
     let (_, rc) = e.startClient("c1")
     let (_, refused) = e.startClient("c2")
-    let good = listenerAddress(tlsAddress(Opt.some(RemoteTlsTcp)))
-    let goodQuic =
-      listenerAddress(quicAddress(Opt.some(RemoteQuic), Opt.some(RemoteQuic)))
+    let good = listenerAddress(tlsAddress(RemoteTlsTcp))
+    let goodQuic = listenerAddress(quicAddress(RemoteQuic))
     let bad = [
-      listenerAddress(tlsAddress(Opt.some(RemoteQuic))),
-      listenerAddress(quicAddress(profile = Opt.some(RemoteTlsTcp))),
-      listenerAddress(quicAddress(alpn = Opt.some("h3"))),
+      listenerAddress(tlsAddress(RemoteQuic)),
+      listenerAddress(quicAddress(RemoteTlsTcp)),
     ]
-    proc setListener(a: LogosNSRuntimeControlRemoteListenerAddress): seq[byte] =
+    proc setListener(a: LogosNSRuntimeRemoteListenerAddress): seq[byte] =
       encode(
         LogosNSRuntimeControlSetRemoteListenerRequest(
           listener: LogosNSRuntimeControlRemoteListenerRecord(
@@ -306,10 +287,10 @@ suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)
         )
       ).tryGet
 
-    proc listExports(a: LogosNSRuntimeControlRemoteListenerAddress): seq[byte] =
+    proc listExports(a: LogosNSRuntimeRemoteListenerAddress): seq[byte] =
       encode(LogosNSRuntimeControlListProviderExportsRequest(listener: Opt.some(a))).tryGet
 
-    proc setExport(a: LogosNSRuntimeControlRemoteListenerAddress): seq[byte] =
+    proc setExport(a: LogosNSRuntimeRemoteListenerAddress): seq[byte] =
       encode(
         LogosNSRuntimeControlSetProviderExportRequest(
           `export`: LogosNSRuntimeControlProviderExportRecord(
@@ -609,8 +590,10 @@ suite "run.routes: establish, renew and close (RUNTIME §4, §9.3)":
     check not resp.partial
     check resp.continuations.len == 0
     let rec = resp.routes[0]
-    check rec.consumer.module_instance_id == c.instance
-    check rec.consumer.runtime_instance_id == e.runtimeInstanceId
+    check rec.consumer.arm_logos_NS_runtime_Module_instance_address.module_instance_id ==
+      c.instance
+    check rec.consumer.arm_logos_NS_runtime_Module_instance_address.runtime_instance_id ==
+      e.runtimeInstanceId
     check rec.target_provider.provider == m.providerId
     check rec.target_provider.runtime_instance_id == Opt.some(e.runtimeInstanceId)
     check rec.module == "meter_module"

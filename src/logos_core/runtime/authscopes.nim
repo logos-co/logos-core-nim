@@ -252,7 +252,7 @@ proc evaluateRequest*(
   canonicalOrder(scopes)
   ok(
     EvaluateRequest(
-      consumer: consumerAddress(runtimeId, q.consumer),
+      consumer: toConsumer(consumerAddress(runtimeId, q.consumer)),
       scopes: scopes,
       execution_renewal:
         if q.renewal and q.action == aaExecute:
@@ -326,7 +326,7 @@ proc enforceable(s: Scope, profile: PermissionProfile, reqPlacement = ""): bool 
         @[PermissionSetting(permission: s.pm.permission, constraints: s.pm.constraints)]
       ).isOk
     true
-  of skEnrollment:
+  of skRemoteTrust, skRemoteUse, skAdmission:
     false
   of skExecution:
     # [plan §2.11; G272; Track B] `direct`, `local-transport` with `process`,
@@ -363,8 +363,7 @@ proc checkDecision*(
 ): Result[void, string] =
   ## [SPEC CA l.546-565; plan §2.6] The checks of one decision against the
   ## request it answers.
-  if d.consumer.runtime_instance_id != request.consumer.runtime_instance_id or
-      d.consumer.module_instance_id != request.consumer.module_instance_id:
+  if enc(d.consumer) != enc(request.consumer):
     return err("the decision names another consumer") # CAP-0112, RUN-0325
   if not sameScopes(d.requested_scopes, request.scopes):
     return err("the decision answers other scopes") # CAP-0112

@@ -1203,7 +1203,7 @@ proc checkRemote(
         return err(
           configError(what & ": target.runtime_instance_id must not be this Runtime")
         )
-      let tAddr = ?asRc(f.target.address, LogosNSRuntimeControlRemoteListenerAddress)
+      let tAddr = ?asRc(f.target.address, LogosNSRuntimeRemoteListenerAddress)
       if tAddr.mismatching:
         return err(
           configError(what & ": target.address profile does not match its transport")

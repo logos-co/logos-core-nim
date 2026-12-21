@@ -1226,13 +1226,17 @@ proc exportCallEvidence*(
   let e = engineOf(rt)
   if e == nil or h.producer == nil:
     return err("the Runtime has not started")
-  let bytes = e.audit.recordAt(recordIndex).valueOr:
+  let rec = e.audit.retainedAt(recordIndex).valueOr:
     return err("no retained call record has index " & $recordIndex)
   var signer = newEvidenceSigner(
     h.evidence.kid.toOpenArray(0, h.evidence.kidLen - 1), $h.producer, h.evidence.key
   ).valueOr:
     return err(error)
-  result = signer.exportRecord(bytes)
+  result = signer.exportRecord(
+    rec.bytes,
+    commonSchema = rec.commonSchema,
+    authoritySchemaRoot = rec.authoritySchemaRoot,
+  )
   clear(signer)
 
 # Package-backed selection & protected grants (in-process hosts) -------------------------

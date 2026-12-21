@@ -1423,6 +1423,7 @@ when defined(posix) or defined(windows):
       endpointCborLen: csize_t,
       expectedRoot: ptr ContractRoot,
       outBinding: ptr LogosRuntimeControlBinding,
+      outAdmissionValidUntil: ptr uint64,
   ): LogosResult {.cdecl, gcsafe, raises: [].} =
     {.cast(gcsafe).}:
       outBinding[] = LogosRuntimeControlBinding(vtable: addr guessedVtable)

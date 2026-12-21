@@ -90,12 +90,14 @@ when defined(posix) or defined(windows):
   ): tuple[code: ErrorCode, msg: string] =
     let ep = endpointBytes(runtimeId, port)
     var root = ContractRoot(rcRoot)
+    var validUntil: uint64 = 0
     let r = rc.vtable.connectRemote(
       rc,
       cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
       csize_t(ep.len),
       addr root,
       addr outB,
+      addr validUntil,
     )
     (ErrorCode(r.code), (if r.message == nil: "" else: $r.message))
 
@@ -462,10 +464,11 @@ when defined(posix) or defined(windows):
       primary_contract: host_config_types.SchemaCommitment(schema_root: @root),
       target: LcnAppRemoteFacadeTarget(
         runtime_instance_id: targetRt,
-        address: LcnRcRemoteListenerAddress(
-          kind: LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address,
-          arm_lcn_Rc_tls_tcp_runtime_address:
-            LcnRcTlsTcpRuntimeAddress(host: "127.0.0.1", port: 4433),
+        address: LcnRtRemoteListenerAddress(
+          kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+          arm_lcn_Rt_tls_tcp_runtime_address: LcnRtTlsTcpRuntimeAddress(
+            host: "127.0.0.1", port: 4433, profile: "logos.remote.tls-tcp"
+          ),
         ),
         provider: Opt.some("p-remote"),
       ),

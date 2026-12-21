@@ -201,20 +201,27 @@ when defined(posix) or defined(windows):
       ]
     )
 
-  proc pmInputBytes(limits = Opt.none(LcnPmLimits)): seq[byte] =
-    pmValue(
+  const RuntimeId = "3b7c1e94-6a2d-4f05-9c81-d2e4a7b05f36"
+
+  proc pmInputBytes(limits = Opt.none(LcnPmLimits), readers = @["c"]): seq[byte] =
+    var v = pmValue(
       trust,
       document,
       bindings = [("main", "hf")],
       limits = limits,
       catalogLocator = "fetch-fake/state/catalog",
-    ).encode.tryGet
+    )
+    if readers.len > 0:
+      v.readers = Opt.some(readers)
+      v.runtime_instance_id = Opt.some(RuntimeId)
+    v.encode.tryGet
 
   proc hosted(input = pmInputBytes(), mark = true): EngineConfig =
     ## `config` with a state root, the Module Host program, a short endpoint directory and
     ## the Package Manager's protected input; with `mark`, `pm` is the marked instance
     ## (G490).
     result = config()
+    result.runtimeInstanceId = RuntimeId
     result.stateRoot = Opt.some(result.workDir / "state")
     result.moduleHost = Opt.some(hostProgram)
     result.moduleHostEnv = @SanitizerEnv
@@ -445,8 +452,10 @@ when defined(posix) or defined(windows):
     if r.code != ecOk:
       return Opt.none(string)
     for rt in LogosNSRuntimeControlListRoutesResponse.decode(r.response).tryGet.routes:
-      if rt.consumer.module_instance_id == "pm" and
-          rt.state.kind == LogosNSRuntimeControlRouteStateKind.Ready:
+      if rt.consumer.kind ==
+          LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address and
+          rt.consumer.arm_logos_NS_runtime_Module_instance_address.module_instance_id ==
+          "pm" and rt.state.kind == LogosNSRuntimeControlRouteStateKind.Ready:
         return Opt.some(rt.route)
     Opt.none(string)
 
@@ -455,7 +464,7 @@ when defined(posix) or defined(windows):
     pmDir, log: string
     rc: ptr LogosRuntimeControlBinding
 
-  proc setup(cfg: EngineConfig, name: string): Setup =
+  proc setup(cfg: EngineConfig, name: string, waitCatalog = true): Setup =
     ## The fake and the marked Package Manager started, the fake ready, the catalog in use;
     ## the module's operator lines go to `<work>/<name>.log`.
     cfg.stock()
@@ -469,7 +478,15 @@ when defined(posix) or defined(windows):
     driver = result.rc.open(fakeRoot, fakeSchema)
     pm = result.rc.open(pmRoot, pmSchema)
     check drive(FetchFakeSetReadinessRequestReadinessChoiceKind.Ready)
-    check acquired()
+    if waitCatalog:
+      check acquired()
+    else:
+      let logPath = result.log
+      check waitUntil(
+        proc(): bool =
+          logPath.linesWith("catalog is in use").len > 0,
+        Answer,
+      )
 
   proc stopTimed(e: Engine): Duration =
     ## `pm` stopped, from the request to `unloaded`.
@@ -718,8 +735,8 @@ when defined(posix) or defined(windows):
       releaseAll()
       s.e.finish()
 
-    test "[IMPL-DECISION G495] list_packages, list_installed_packages, watch_installed_packages and an ordinary caller's get_runtime_handoff end MODULE_ERROR with no message and no detail; each writes one operator line naming the caller and the method":
-      let s = setup(hosted(), "refused")
+    test "[SPEC PM §14, §15] [IMPL-DECISION G495] list_packages, list_installed_packages, watch_installed_packages, inspect_package and an ordinary caller's get_runtime_handoff answer denied (no message) when not a reader; each writes one operator line naming the caller and the method":
+      let s = setup(hosted(pmInputBytes(readers = @[])), "refused", waitCatalog = false)
       let handoff = cborMap(
         (cbor("module"), cbor("alpha_module")),
         (cbor("package"), identity("logos.example", "1.0.0")),
@@ -729,26 +746,26 @@ when defined(posix) or defined(windows):
         ("list_installed_packages", cborMap()),
         ("watch_installed_packages", cborMap()),
         ("get_runtime_handoff", handoff),
+        ("inspect_package", rootRequest("no.such.package", "1.0.0")),
       ]:
         checkpoint meth
         let r = pm.call(meth, request)
-        check r.code == ecModule
-        check r.message == ""
-        check r.detail.len == 0
-        check r.response.len == 0
+        let v = r.valueOf
+        check v.codeOf == "denied"
+        check v.lookup("error").get.lookup("message").isNone
       check waitUntil(
         proc(): bool =
-          s.log.linesWith("refused for").len == 4
+          s.log.linesWith("denied for").len == 5
       )
       for meth in [
         "list_packages", "list_installed_packages", "watch_installed_packages",
-        "get_runtime_handoff",
+        "get_runtime_handoff", "inspect_package",
       ]:
-        let lines = s.log.linesWith("package-manager: " & meth & " refused for ")
+        let lines = s.log.linesWith("package-manager: " & meth & " denied for ")
         checkpoint meth & ": " & $lines
         check lines.len == 1
         if lines.len == 1:
-          check "refused for module instance c of Runtime " in lines[0]
+          check "denied for module instance c of Runtime " in lines[0]
           check lines[0].endsWith(": not a reader")
       releaseAll()
       s.e.finish()

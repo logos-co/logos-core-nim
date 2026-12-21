@@ -39,6 +39,8 @@ type
     mkCancel = 7
     mkSubscriptionResult = 8
     mkSubscriptionEnd = 9
+    mkSessionRenewal = 10
+    mkSessionRenewalResult = 11
 
   PayloadCommitment* = object ## [SPEC TRANSPORT §1.3, §4.1]
     subtreeRoot*: Digest ## `schema_subtree_root`
@@ -91,6 +93,22 @@ type
     id*: uint64
     failure*: InvocationFailure ## `error`
 
+  SessionRenewal* = object
+    ## [SPEC TRANSPORT §1.3, §3.5] Caller renews an established remote provider session.
+    exchange*: uint64
+    revision*: uint64
+    ticket*: seq[byte]
+
+  SessionRenewalResult* = object
+    ## [SPEC TRANSPORT §1.3, §3.5] Callee answers a SessionRenewal.
+    exchange*: uint64
+    revision*: uint64
+    case ok*: bool
+    of true:
+      expiresAt*: uint64
+    of false:
+      failure*: InvocationFailure
+
   Message* = object
     case kind*: MessageKind
     of mkHello:
@@ -113,6 +131,10 @@ type
       subscriptionResult*: SubscriptionResult
     of mkSubscriptionEnd:
       subscriptionEnd*: SubscriptionEnd
+    of mkSessionRenewal:
+      sessionRenewal*: SessionRenewal
+    of mkSessionRenewalResult:
+      sessionRenewalResult*: SessionRenewalResult
 
   EnvelopeErrorKind* = enum
     eeMalformed ## not one well-formed CBOR item
@@ -143,6 +165,7 @@ const KindRule*: array[MessageKind, string] = [
   "logos.transport.subscribe", "logos.transport.unsubscribe", "logos.transport.event",
   "logos.transport.protocol-error", "logos.transport.cancel",
   "logos.transport.subscription-result", "logos.transport.subscription-end",
+  "logos.transport.session-renewal", "logos.transport.session-renewal-result",
 ]
 
 type Envelope = object
@@ -409,6 +432,42 @@ proc typed(v: CborValue, mk: MessageKind): Result[Message, EnvelopeError] =
         subscriptionEnd: SubscriptionEnd(id: v.get("id").uint, failure: f),
       )
     )
+  of mkSessionRenewal:
+    ok(
+      Message(
+        kind: mkSessionRenewal,
+        sessionRenewal: SessionRenewal(
+          exchange: v.get("exchange").uint,
+          revision: v.get("revision").uint,
+          ticket: v.get("ticket").bytes,
+        ),
+      )
+    )
+  of mkSessionRenewalResult:
+    let exchange = v.get("exchange").uint
+    let revision = v.get("revision").uint
+    if v.lookup("error").isSome:
+      let f = ?failureOf(v.get("error"), mk, "error")
+      ok(
+        Message(
+          kind: mkSessionRenewalResult,
+          sessionRenewalResult: SessionRenewalResult(
+            exchange: exchange, revision: revision, ok: false, failure: f
+          ),
+        )
+      )
+    else:
+      ok(
+        Message(
+          kind: mkSessionRenewalResult,
+          sessionRenewalResult: SessionRenewalResult(
+            exchange: exchange,
+            revision: revision,
+            ok: true,
+            expiresAt: v.get("expires_at").uint,
+          ),
+        )
+      )
 
 proc checkMessage*(v: CborValue): Result[Message, EnvelopeError] =
   ## [SPEC TRANSPORT §1.3, §2.3, §8.3] A decoded message as its typed view, or
@@ -592,6 +651,18 @@ func toCbor*(m: Message): CborValue =
   of mkSubscriptionEnd:
     e.add(entry("id", cbor(m.subscriptionEnd.id)))
     e.add(entry("error", cborMap(failureEntries(m.subscriptionEnd.failure))))
+  of mkSessionRenewal:
+    e.add(entry("exchange", cbor(m.sessionRenewal.exchange)))
+    e.add(entry("revision", cbor(m.sessionRenewal.revision)))
+    e.add(entry("ticket", cbor(m.sessionRenewal.ticket)))
+  of mkSessionRenewalResult:
+    let r = m.sessionRenewalResult
+    e.add(entry("exchange", cbor(r.exchange)))
+    e.add(entry("revision", cbor(r.revision)))
+    if r.ok:
+      e.add(entry("expires_at", cbor(r.expiresAt)))
+    else:
+      e.add(entry("error", cborMap(failureEntries(r.failure))))
   cborMap(e)
 
 func payloadOf(m: Message): CborValue =

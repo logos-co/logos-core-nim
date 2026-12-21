@@ -20,7 +20,10 @@ const Rules = [
   "logos.capability_authority.provider_access_scope",
   "logos.capability_authority.runtime_control_scope",
   "logos.capability_authority.module_execution_scope",
-  "logos.capability_authority.remote_enrollment_scope",
+  "logos.capability_authority.remote_trust_scope",
+  "logos.capability_authority.remote_binding_input",
+  "logos.capability_authority.remote_use_scope",
+  "logos.capability_authority.admission_scope",
   "logos.capability_authority.permission_scope", "logos.capability_authority.scope",
   "logos.capability_authority.commitment_retention",
   "logos.capability_authority.commitment_requirements",
@@ -41,7 +44,6 @@ const Rules = [
   "logos.capability_authority.error_code", "logos.capability_authority.error",
   "logos.capability_authority.grant_changed_event",
   "logos.capability_authority.policy_changed_event",
-  "logos.capability_authority.audit_value_commitment",
   "logos.capability_authority.call_commitments",
   "logos.capability_authority.audit_record",
   "logos.capability_authority.query_audit_request",
@@ -140,8 +142,17 @@ suite "cap.schema: the Capability Authority contract (CAPABILITY AUTHORITY §3-�
   test "[CAP-0034] logos.capability_authority.module_execution_scope (§3 l.194)":
     holds "logos.capability_authority.module_execution_scope"
 
-  test "[CAP-0035] logos.capability_authority.remote_enrollment_scope (§3 l.207)":
-    holds "logos.capability_authority.remote_enrollment_scope"
+  test "[CAP-0035] logos.capability_authority.remote_trust_scope (§3.4)":
+    holds "logos.capability_authority.remote_trust_scope"
+
+  test "logos.capability_authority.remote_binding_input (§3.7)":
+    holds "logos.capability_authority.remote_binding_input"
+
+  test "logos.capability_authority.remote_use_scope (§3.7)":
+    holds "logos.capability_authority.remote_use_scope"
+
+  test "logos.capability_authority.admission_scope (§3.6)":
+    holds "logos.capability_authority.admission_scope"
 
   test "[CAP-0036] logos.capability_authority.permission_scope (§3 l.214)":
     holds "logos.capability_authority.permission_scope"
@@ -223,9 +234,6 @@ suite "cap.schema: the Capability Authority contract (CAPABILITY AUTHORITY §3-�
 
   test "[CAP-0159] logos.capability_authority.policy_changed_event (§8 l.830)":
     holds "logos.capability_authority.policy_changed_event"
-
-  test "[CAP-0197] logos.capability_authority.audit_value_commitment (§9 l.1029)":
-    holds "logos.capability_authority.audit_value_commitment"
 
   test "[CAP-0198] logos.capability_authority.call_commitments (§9 l.1034)":
     holds "logos.capability_authority.call_commitments"

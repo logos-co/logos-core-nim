@@ -3064,11 +3064,19 @@ when defined(posix) or defined(windows):
       for i in 0 ..< min(root.len, c.expected_root.len):
         root[i] = c.expected_root[i]
       var b: LogosRuntimeControlBinding
+      var validUntil: uint64 = 0
       let res = h.rc.vtable.connectRemote(
-        h.rc, bytesPtr(c.endpoint), csize_t(c.endpoint.len), addr root, addr b
+        h.rc,
+        bytesPtr(c.endpoint),
+        csize_t(c.endpoint.len),
+        addr root,
+        addr b,
+        addr validUntil,
       )
       var r = LcnCarrierRcReply(id: c.id, failure: failed(res))
       if r.failure.isNone:
+        if validUntil > 0'u64:
+          r.valid_until = Opt.some(validUntil)
         let pr = createShared(ProxyRemoteObj)
         pr.host = h
         pr.binding = b

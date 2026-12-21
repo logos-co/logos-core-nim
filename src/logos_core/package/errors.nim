@@ -6,6 +6,7 @@ type
   PackageErrorCode* = enum
     ## [SPEC PM §14] `logos.package_manager.package_error_code`, in CDDL order
     ## (a test checks it against the mirrored block).
+    pecDenied = "denied"
     pecInvalidRequest = "invalid-request"
     pecUnsupportedSource = "unsupported-source"
     pecPackageUnavailable = "package-unavailable"

@@ -56,6 +56,8 @@ type
     module: ptr UncheckedArray[byte]
     moduleLen: int
     opts: AcceptOptions ## what the binding was accepted with
+    acceptsAdmissionReference: bool
+      ## [SPEC INTERFACE §2.6; RUNTIME §9.3.9.1] from the provider call surface
 
 template inputs(): ptr Inputs =
   ## The current member's inputs, written once, before the endpoint serves.
@@ -93,6 +95,7 @@ proc keepContracts*(
   p.depth = depth
   p.system = system
   p.opts = opts
+  p.acceptsAdmissionReference = binding.acceptsAdmissionReference
   initLock(p.lock)
   p.surface = copyShared(surface)
   p.surfaceLen = surface.len
@@ -150,6 +153,11 @@ proc built(x: ptr Input): bool =
         x.answer = x.schema # its own answer (INTERFACE l.203); never freed
         x.answerLen = x.schemaLen
     result = x.schema != nil
+
+proc acceptsAdmissionReference*(): bool =
+  ## [SPEC INTERFACE §2.6; RUNTIME §9.3.9.1] Whether the current hosted member's
+  ## validated call surface declares `accepts_admission_reference: true`.
+  inputs != nil and inputs.acceptsAdmissionReference
 
 proc inputOf(root: Digest): ptr Input =
   ## The kept input under `root`, built if it is an earlier contract's; nil

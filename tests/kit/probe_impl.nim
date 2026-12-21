@@ -268,8 +268,14 @@ proc command(p: ptr Probe, line: string): string =
       let endpoint = unhex(w[1])
       var root: ContractRoot
       var acquired = LogosRuntimeControlBinding()
+      var validUntil: uint64 = 0
       let r = p.rc.vtable.connectRemote(
-        p.rc, ptrOf(endpoint), csize_t(endpoint.len), addr root, addr acquired
+        p.rc,
+        ptrOf(endpoint),
+        csize_t(endpoint.len),
+        addr root,
+        addr acquired,
+        addr validUntil,
       )
       return fullLine(r) & (if acquired.vtable == nil: "" else: " acquired")
     of "connect-remote-keep":
@@ -279,8 +285,14 @@ proc command(p: ptr Probe, line: string): string =
       var root: ContractRoot
       for i in 0 ..< min(root.len, rootBytes.len):
         root[i] = rootBytes[i]
+      var validUntil: uint64 = 0
       let r = p.rc.vtable.connectRemote(
-        p.rc, ptrOf(endpoint), csize_t(endpoint.len), addr root, addr p.remotes[slot]
+        p.rc,
+        ptrOf(endpoint),
+        csize_t(endpoint.len),
+        addr root,
+        addr p.remotes[slot],
+        addr validUntil,
       )
       return fullLine(r)
     of "rrc":
@@ -338,8 +350,14 @@ proc command(p: ptr Probe, line: string): string =
       let endpoint = unhex(w[2])
       var root: ContractRoot
       var acquired = LogosRuntimeControlBinding()
+      var validUntil: uint64 = 0
       let r = rb.vtable.connectRemote(
-        rb, ptrOf(endpoint), csize_t(endpoint.len), addr root, addr acquired
+        rb,
+        ptrOf(endpoint),
+        csize_t(endpoint.len),
+        addr root,
+        addr acquired,
+        addr validUntil,
       )
       return fullLine(r)
     of "materialize":

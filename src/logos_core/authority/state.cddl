@@ -12,6 +12,7 @@ lcn.as_meta = {
   policy: lcn.as_policy,
   audit_floor: uint64,
   policy_records: [* lcn.as_record],
+  ? clock_hwm: uint64,
 }
 
 ; the active policy: its digest, revision and when it became active
@@ -38,6 +39,7 @@ lcn.as_facts = {
   ? module: tstr .size (1..64),
   ? signer: bstr .size 48,
   ? package: tstr .size (1..128),
+  ? admission: true,
 }
 
 ; a grant as issued or as its last transition left it, the facts of its target

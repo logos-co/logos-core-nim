@@ -104,21 +104,21 @@ func facadeAllContracts*(f: Facade): seq[Digest] =
     result.add(d)
 
 func toRuntimeAddress*(
-    a: LogosNSRuntimeControlRemoteListenerAddress
+    a: LogosNSRuntimeRemoteListenerAddress
 ): LogosNSRuntimeControlRuntimeAddress =
   let w = withProfile(a)
   if w.isQuic:
     LogosNSRuntimeControlRuntimeAddress(
       kind:
-        LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Quic_runtime_address,
-      arm_logos_NS_runtime_control_Quic_runtime_address:
-        w.arm_logos_NS_runtime_control_Quic_runtime_address,
+        LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Quic_runtime_address,
+      arm_logos_NS_runtime_Quic_runtime_address:
+        w.arm_logos_NS_runtime_Quic_runtime_address,
     )
   else:
     LogosNSRuntimeControlRuntimeAddress(
       kind:
-        LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-      arm_logos_NS_runtime_control_Tls_tcp_runtime_address: w.tlsTcp,
+        LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+      arm_logos_NS_runtime_Tls_tcp_runtime_address: w.tlsTcp,
     )
 
 func facadeRemoteProvider*(f: Facade): Opt[string] =

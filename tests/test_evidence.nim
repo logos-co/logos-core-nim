@@ -12,7 +12,7 @@ import logos_sdk_common/[cbor, commitment, hash]
 import logos_sdk_common/iface/accept
 import ../src/logos_core/crypto/[cose, slhdsa]
 import ../src/logos_core/authority/scopes
-import ../src/logos_core/runtime/evidence
+import ../src/logos_core/runtime/[callaudit, evidence]
 from ../src/logos_core/package/signing import nil
 import logos_sdk_common/testing/specdata, logos_sdk/testing/kitbuild
 when defined(windows):
@@ -91,7 +91,8 @@ proc callRecord(
     kind: AuditKind.Call_success,
     arm_Call_success: LogosNSCapabilityAuthorityAuditRecordARCallSuccessMap(
       commitments: c,
-      consumer: Address(runtime_instance_id: Producer, module_instance_id: "orch"),
+      consumer:
+        toConsumer(Address(runtime_instance_id: Producer, module_instance_id: "orch")),
       decision_id: "d-1",
       scopes: (scope,),
       timestamp: 1_000,
@@ -346,6 +347,46 @@ suite "run.evidence: the container (CA §9.1 l.1264-1331)":
     check verifyEvidence(plain, context(publicKey = otherPub)).isErr
     let other = verifyEvidence(plain, context(producer = "runtime-b"))
     check other.isErr and "producer" in other.error
+
+  test "[SPEC CA §9.1; 513c8faa] claim carries common_schema and authority_schema_root; tampered or missing schema roots and mismatched admission_reference.target_runtime are rejected":
+    # 1. Valid claim exposes exact common_schema and authority_schema_root.
+    let s = decodeCoseSign1Structure(plain).tryGet
+    let claim = EvidenceClaim.decode(s.payload).tryGet
+    check claim.common_schema == currentCommonSchema()
+    check claim.authority_schema_root == caContract().schema_root
+    # 2. Tampering common_schema or authority_schema_root fails verification.
+    var badCommon = claim
+    badCommon.common_schema.schema_root[0] =
+      badCommon.common_schema.schema_root[0] xor 1
+    check verifyEvidence(signedDeterministic(encode(badCommon).tryGet), context()).isErr
+    var badAuth = claim
+    badAuth.authority_schema_root[0] = badAuth.authority_schema_root[0] xor 1
+    check verifyEvidence(signedDeterministic(encode(badAuth).tryGet), context()).isErr
+    # 3. Pre-513c8faa claim omitting common_schema / authority_schema_root fails closed.
+    var rawClaim = decodeCbor(s.payload).tryGet
+    var stripped: seq[CborEntry]
+    for (k, v) in rawClaim.entries:
+      if k.kind == ckText and k.text in ["common_schema", "authority_schema_root"]:
+        continue
+      stripped.add((k, v))
+    check verifyEvidence(signedDeterministic(encodeCbor(cborMap(stripped))), context()).isErr
+    # 4. admission_reference consumer: accepted when target_runtime == producer, rejected otherwise.
+    var admRec = callRecord()
+    admRec.arm_Call_success.consumer =
+      toConsumer(AdmissionRef(target_runtime: Producer, admission_id: newSeq[byte](32)))
+    let admGood =
+      signedDeterministic(encode(buildClaim(Producer, admRec).tryGet).tryGet)
+    check verifyEvidence(admGood, context()).isOk
+    var admWrongRec = callRecord()
+    admWrongRec.arm_Call_success.consumer = toConsumer(
+      AdmissionRef(target_runtime: "runtime-other", admission_id: newSeq[byte](32))
+    )
+    check buildClaim(Producer, admWrongRec).isErr
+    var admBadClaim = buildClaim(Producer, admRec).tryGet
+    admBadClaim.record = admWrongRec
+    let admBad = signedDeterministic(encode(admBadClaim).tryGet)
+    let admBadRes = verifyEvidence(admBad, context())
+    check admBadRes.isErr and "target_runtime" in admBadRes.error
 
 # E5-E6 -------------------------------------------------------------------------------
 

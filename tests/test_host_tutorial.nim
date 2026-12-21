@@ -525,10 +525,11 @@ when defined(linux) or defined(macosx):
       callAndSub =
         [A.Call, A.Discover, A.Establish_route, A.Renew_route, A.Subscribe_event]
       callOnly = [A.Call, A.Discover, A.Establish_route, A.Renew_route]
-      tlsAddr = LcnRcRemoteListenerAddress(
-        kind: LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address,
-        arm_lcn_Rc_tls_tcp_runtime_address:
-          LcnRcTlsTcpRuntimeAddress(host: host, port: port),
+      tlsAddr = LcnRtRemoteListenerAddress(
+        kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+        arm_lcn_Rt_tls_tcp_runtime_address: LcnRtTlsTcpRuntimeAddress(
+          host: host, port: port, profile: "logos.remote.tls-tcp"
+        ),
       )
 
     let srvOrch = OrchestratorSettings(
@@ -1185,12 +1186,14 @@ proc app_bridge_export_counter(
               LogosNSRuntimeControlSetProviderExportRequest(
                 `export`: LogosNSRuntimeControlProviderExportRecord(
                   enabled: true,
-                  listener: LogosNSRuntimeControlRemoteListenerAddress(
-                    kind: LogosNSRuntimeControlRemoteListenerAddressKind
-                      .logos_NS_runtime_control_Tls_tcp_runtime_address,
-                    arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
-                      LogosNSRuntimeControlTlsTcpRuntimeAddress(
-                        host: $listen_host, port: port
+                  listener: LogosNSRuntimeRemoteListenerAddress(
+                    kind: LogosNSRuntimeRemoteListenerAddressKind
+                      .logos_NS_runtime_Tls_tcp_runtime_address,
+                    arm_logos_NS_runtime_Tls_tcp_runtime_address:
+                      LogosNSRuntimeTlsTcpRuntimeAddress(
+                        host: $listen_host,
+                        port: port,
+                        profile: "logos.remote.tls-tcp",
                       ),
                   ),
                   provider: LogosNSRuntimeModuleProviderAddress(provider: pid),

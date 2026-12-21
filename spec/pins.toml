@@ -21,7 +21,7 @@ file = "spec-module-package-manager.md"
 section = "§4"
 code = "PackageManifestSchemaRoot"
 package = "core"
-value = "d517cf20219ced88528df307c1631b2785abf04157a8b3caa9ac351e95a705f6"
+value = "ee02d7bfffdef853237c34051dfa44647904c869e10e71769992802f0d5e4ae7"
 
 [pkg-manifest-subtree-root]
 file = "spec-module-package-manager.md"

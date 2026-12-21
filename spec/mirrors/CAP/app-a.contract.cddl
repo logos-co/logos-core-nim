@@ -61,11 +61,27 @@ logos.capability_authority.module_execution_scope = {
     ? artifact: logos.capability_authority.artifact_id,
 }
 
-logos.capability_authority.remote_enrollment_scope = {
-    kind: "remote-enrollment",
+logos.capability_authority.remote_trust_scope = {
+    kind: "remote-trust",
     remote_runtime: logos.runtime.runtime_instance_id,
-    actions: [* ("enroll" / "refresh" / "remove")],
-    uses: [* ("runtime-control" / "provider-access")],
+    profile: logos.runtime.address_profile,
+    actions: [* ("provision" / "refresh" / "revoke")],
+}
+
+logos.capability_authority.remote_binding_input = {
+    runtime_instance_id: logos.runtime.runtime_instance_id,
+    address: logos.runtime.remote_listener_address,
+    ? admission: logos.runtime.export_reference,
+}
+
+logos.capability_authority.remote_use_scope = {
+    kind: "remote-use",
+    binding: logos.capability_authority.remote_binding_input,
+}
+
+logos.capability_authority.admission_scope = {
+    kind: "admission",
+    export: logos.runtime.export_reference,
 }
 
 logos.capability_authority.permission_scope = {
@@ -78,7 +94,9 @@ logos.capability_authority.scope =
     logos.capability_authority.provider_access_scope /
     logos.capability_authority.runtime_control_scope /
     logos.capability_authority.module_execution_scope /
-    logos.capability_authority.remote_enrollment_scope /
+    logos.capability_authority.remote_trust_scope /
+    logos.capability_authority.remote_use_scope /
+    logos.capability_authority.admission_scope /
     logos.capability_authority.permission_scope
 
 logos.capability_authority.commitment_retention = "retain-root"
@@ -109,7 +127,7 @@ logos.capability_authority.denial = {
 }
 
 logos.capability_authority.evaluate_request = {
-    consumer: logos.runtime.module_instance_address,
+    consumer: logos.runtime.consumer_reference,
     scopes: [* logos.capability_authority.scope],
     ? execution_renewal: true,
     ? commitment: logos.capability_authority.commitment_requirements,
@@ -119,7 +137,7 @@ logos.capability_authority.decision = {
     decision_id: logos.capability_authority.decision_id,
     policy_revision: uint64,
     result: logos.capability_authority.decision_result,
-    consumer: logos.runtime.module_instance_address,
+    consumer: logos.runtime.consumer_reference,
     requested_scopes: [* logos.capability_authority.scope],
     ? allowed_scopes: [* logos.capability_authority.scope],
     issued_at: logos.capability_authority.timestamp,
@@ -249,16 +267,11 @@ logos.capability_authority.observed_change_event =
         ? affected_executions: [* logos.runtime.module_instance_address],
     }
 
-logos.capability_authority.audit_value_commitment = {
-    schema_subtree_root: bstr .size 32,
-    value_root: bstr .size 32,
-}
-
 logos.capability_authority.call_commitments = {
-    request: logos.capability_authority.audit_value_commitment,
-    ? response: logos.capability_authority.audit_value_commitment,
+    request: logos.value_commitment,
+    ? response: logos.value_commitment,
 } / {
-    response: logos.capability_authority.audit_value_commitment,
+    response: logos.value_commitment,
 }
 
 logos.capability_authority.audit_record =
@@ -266,7 +279,7 @@ logos.capability_authority.audit_record =
         timestamp: logos.capability_authority.timestamp,
         operation: "evaluate",
         outcome: "allow",
-        consumer: logos.runtime.module_instance_address,
+        consumer: logos.runtime.consumer_reference,
         decision_id: logos.capability_authority.decision_id,
         scopes: [* logos.capability_authority.scope],
     } /
@@ -274,7 +287,7 @@ logos.capability_authority.audit_record =
         timestamp: logos.capability_authority.timestamp,
         operation: "evaluate",
         outcome: "deny",
-        consumer: logos.runtime.module_instance_address,
+        consumer: logos.runtime.consumer_reference,
         decision_id: logos.capability_authority.decision_id,
         scopes: [* logos.capability_authority.scope],
         denial: logos.capability_authority.denial,
@@ -283,7 +296,7 @@ logos.capability_authority.audit_record =
         timestamp: logos.capability_authority.timestamp,
         operation: "evaluate",
         outcome: "failure",
-        consumer: logos.runtime.module_instance_address,
+        consumer: logos.runtime.consumer_reference,
         ? scopes: [* logos.capability_authority.scope],
         error: logos.capability_authority.error_code,
     } /
@@ -291,7 +304,7 @@ logos.capability_authority.audit_record =
         timestamp: logos.capability_authority.timestamp,
         operation: "call",
         outcome: "success",
-        consumer: logos.runtime.module_instance_address,
+        consumer: logos.runtime.consumer_reference,
         decision_id: logos.capability_authority.decision_id,
         scopes: [logos.capability_authority.scope],
         commitments: logos.capability_authority.call_commitments,
@@ -300,7 +313,7 @@ logos.capability_authority.audit_record =
         timestamp: logos.capability_authority.timestamp,
         operation: "call",
         outcome: "failure",
-        consumer: logos.runtime.module_instance_address,
+        consumer: logos.runtime.consumer_reference,
         decision_id: logos.capability_authority.decision_id,
         scopes: [logos.capability_authority.scope],
         ? commitments: logos.capability_authority.call_commitments,
@@ -364,7 +377,7 @@ logos.capability_authority.audit_record =
 
 logos.capability_authority.query_audit_request = {
     consumer: logos.runtime.module_instance_address,
-    ? record_consumer: logos.runtime.module_instance_address,
+    ? record_consumer: logos.runtime.consumer_reference,
     ? target: logos.runtime.module_instance_address,
     ? decision_id: logos.capability_authority.decision_id,
     ? grant_id: logos.capability_authority.grant_id,
@@ -390,6 +403,8 @@ logos.capability_authority.call_evidence_proofs = {
 
 logos.capability_authority.call_evidence_claim = {
     profile: logos.capability_authority.call_evidence_profile,
+    common_schema: logos.schema_commitment,
+    authority_schema_root: bstr .size 32,
     producer: logos.runtime.runtime_instance_id,
     record: logos.capability_authority.audit_record,
     ? proofs: logos.capability_authority.call_evidence_proofs,

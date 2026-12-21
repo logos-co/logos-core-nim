@@ -174,9 +174,6 @@ type
     groupHost*: pointer ## [AMEND LOADER §6.1] `hostsup.GroupHost`
     pendingForce*: bool ## [AMEND LOADER §9] force release recorded as pending
     surface*: Opt[seq[byte]] ## a hosted provider's exact call surface
-    endpoint*: Opt[string]
-      ## [SPEC LOADER §5.3] a hosted provider's endpoint address: the
-      ## Runtime-created listener's
     key: string
     releasing: bool ## `_MODULE_destroy` has been handed out
     applying: bool
@@ -189,8 +186,6 @@ type
     moduleInstance*: string
     status*: RealizationStatus
     callSurface*: Opt[seq[byte]] ## an active provider realization only
-    providerEndpoint*: Opt[string]
-      ## [SPEC LOADER §5.3, l.486] an active hosted provider realization only
     failure*: Opt[LoaderError]
 
   Capabilities* = object ## [SPEC LOADER §4] `logos.module_loader.capabilities`
@@ -264,7 +259,6 @@ type
 
   HostedInit* = object ## [plan §2.5 step 8] A Module Host's successful initialization.
     surface*: Opt[seq[byte]] ## a provider's exact call surface
-    endpoint*: Opt[string] ## [SPEC LOADER §5.3] the address it serves
     groupHost*: pointer ## [AMEND LOADER §6.1] `hostsup.GroupHost` (retained ref)
 
   Step* = object
@@ -918,7 +912,6 @@ proc completeHosted*(
     host: host,
     groupHost: init.groupHost,
     surface: init.surface,
-    endpoint: init.endpoint,
     key: keyOf(req),
   )
   if req.hostGroup.isSome:
@@ -1123,14 +1116,16 @@ proc beginApply*(
     r: Realizer, realization, moduleInstance: string
 ): Result[ApplyHook, LoaderError] =
   ## [SPEC LOADER §8, §11] Live application, first phase: the hook to call
-  ## once on the retained context. An unknown or nonmatching realization is
-  ## `realization-not-found`; one whose startup handoff declared no live
-  ## reconfiguration, or one not active, releasing or already applying, is
-  ## `invalid-request` [IMPL for the last three]. Neither invokes module
+  ## once on the retained context. An unknown, nonmatching, or failed
+  ## realization is `realization-not-found`; a matching active realization
+  ## whose startup handoff declared no live reconfiguration, or one releasing
+  ## or already applying, is `invalid-request`. Neither invokes module
   ## behavior (LDR-0113). Release is refused until `completeApply`.
   let x = r.live.getOrDefault(moduleInstance)
   if x.isNil or x.id != realization:
     return fail(lecRealizationNotFound, "no realization matches both identifiers")
+  if x.status == rsFailed:
+    return fail(lecRealizationNotFound, "the realization has already failed")
   if x.hosted:
     # [plan §2.10] The host checked the hook at initialization (`checkLive`).
     if not x.live:
@@ -1215,7 +1210,6 @@ func record*(x: Realization): RealizationRecord =
   of rsActive:
     if x.hosted:
       result.callSurface = x.surface
-      result.providerEndpoint = x.endpoint
     elif x.binding.provider:
       result.callSurface = Opt.some(x.binding.callSurface)
   of rsFailed:

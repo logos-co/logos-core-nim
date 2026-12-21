@@ -203,12 +203,13 @@ when defined(posix) or defined(windows):
       result = port
       discard fdClose(fd)
 
-  func tlsAt(port: uint16): LogosNSRuntimeControlRemoteListenerAddress =
-    LogosNSRuntimeControlRemoteListenerAddress(
+  func tlsAt(port: uint16): LogosNSRuntimeRemoteListenerAddress =
+    LogosNSRuntimeRemoteListenerAddress(
       kind:
-        LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-      arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
-        LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+        LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+      arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
+        host: "127.0.0.1", port: port, profile: "logos.remote.tls-tcp"
+      ),
     )
 
   func exportOf(
@@ -744,8 +745,10 @@ when defined(posix) or defined(windows):
       let routes = rc.established("k1")
       check routes.len == 1
       let rec = routes[0]
-      check rec.consumer.runtime_instance_id == a.id
-      check rec.consumer.module_instance_id == Consumer
+      check rec.consumer.arm_logos_NS_runtime_Module_instance_address.runtime_instance_id ==
+        a.id
+      check rec.consumer.arm_logos_NS_runtime_Module_instance_address.module_instance_id ==
+        Consumer
       check rec.target_provider.provider == f.meterP
       check rec.expires_at.isSome
       check rec.invocation.isSome
@@ -756,9 +759,9 @@ when defined(posix) or defined(windows):
       check d.runtime == srv.id
       check d.provider == f.meterP
       check d.ticket.len == 32
-      let ep = d.endpoint.arm_logos_NS_runtime_control_Tls_tcp_runtime_address
+      let ep = d.endpoint.arm_logos_NS_runtime_Tls_tcp_runtime_address
       check ep.port == f.port
-      check ep.profile == Opt.some("logos.remote.tls-tcp")
+      check ep.profile == "logos.remote.tls-tcp"
       # [RUN-0545] The engine's records, as list_routes, carry no ticket.
       let listed = f.e.routeOf(rec.route)
       check listed.isSome and listed.get.invocation.isNone
@@ -837,8 +840,10 @@ when defined(posix) or defined(windows):
       check rs.len == 1
       if rs.len == 1:
         check rs[0].route == route
-        check rs[0].consumer.runtime_instance_id == a.id
-        check rs[0].consumer.module_instance_id == Consumer
+        check rs[0].consumer.arm_logos_NS_runtime_Module_instance_address.runtime_instance_id ==
+          a.id
+        check rs[0].consumer.arm_logos_NS_runtime_Module_instance_address.module_instance_id ==
+          Consumer
         check rs[0].target_provider.provider == f.meterP
         check rs[0].expires_at.isSome
         check rs[0].invocation.isNone
@@ -922,7 +927,7 @@ when defined(posix) or defined(windows):
       let routes = rc.established("k1")
       let t = routes[0].ticketOf
       let ep = routes[0].invocation.get.arm_1.endpoint
-      check ep.arm_logos_NS_runtime_control_Tls_tcp_runtime_address.port == f.port
+      check ep.arm_logos_NS_runtime_Tls_tcp_runtime_address.port == f.port
       let (there, s) = f.session(t, port = f.other)
       check there == ecNotAuthorised
       var k = s
@@ -1747,44 +1752,41 @@ when defined(posix) or defined(windows):
   # records with their errors.
 
   func rcAddress(
-      port: uint16, profile = "", serverName = ""
-  ): LogosNSRuntimeControlRemoteListenerAddress =
-    var t = LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: port)
-    if profile.len > 0:
-      t.profile = Opt.some(profile)
+      port: uint16, profile = RemoteTlsTcp, serverName = ""
+  ): LogosNSRuntimeRemoteListenerAddress =
+    var t = LogosNSRuntimeTlsTcpRuntimeAddress(
+      host: "127.0.0.1", port: port, profile: profile
+    )
     if serverName.len > 0:
       t.server_name = Opt.some(serverName)
-    LogosNSRuntimeControlRemoteListenerAddress(
+    LogosNSRuntimeRemoteListenerAddress(
       kind:
-        LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-      arm_logos_NS_runtime_control_Tls_tcp_runtime_address: t,
+        LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+      arm_logos_NS_runtime_Tls_tcp_runtime_address: t,
     )
 
   func quicAddress(
-      port: uint16, profile = "", alpn = "", serverName = ""
-  ): LogosNSRuntimeControlRemoteListenerAddress =
-    var q = LogosNSRuntimeControlQuicRuntimeAddress(host: "127.0.0.1", port: port)
-    if profile.len > 0:
-      q.profile = Opt.some(profile)
-    if alpn.len > 0:
-      q.alpn = Opt.some(alpn)
+      port: uint16, profile = RemoteQuic, serverName = ""
+  ): LogosNSRuntimeRemoteListenerAddress =
+    var q =
+      LogosNSRuntimeQuicRuntimeAddress(host: "127.0.0.1", port: port, profile: profile)
     if serverName.len > 0:
       q.server_name = Opt.some(serverName)
-    LogosNSRuntimeControlRemoteListenerAddress(
+    LogosNSRuntimeRemoteListenerAddress(
       kind:
-        LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Quic_runtime_address,
-      arm_logos_NS_runtime_control_Quic_runtime_address: q,
+        LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address,
+      arm_logos_NS_runtime_Quic_runtime_address: q,
     )
 
   func tlsOf(
-      a: LogosNSRuntimeControlRemoteListenerAddress
-  ): LogosNSRuntimeControlTlsTcpRuntimeAddress =
-    a.arm_logos_NS_runtime_control_Tls_tcp_runtime_address
+      a: LogosNSRuntimeRemoteListenerAddress
+  ): LogosNSRuntimeTlsTcpRuntimeAddress =
+    a.arm_logos_NS_runtime_Tls_tcp_runtime_address
 
   func quicOf(
-      a: LogosNSRuntimeControlRemoteListenerAddress
-  ): LogosNSRuntimeControlQuicRuntimeAddress =
-    a.arm_logos_NS_runtime_control_Quic_runtime_address
+      a: LogosNSRuntimeRemoteListenerAddress
+  ): LogosNSRuntimeQuicRuntimeAddress =
+    a.arm_logos_NS_runtime_Quic_runtime_address
 
   proc boundListener(): (cint, uint16) =
     ## A listening loopback socket and its port: what a bind at it then meets.
@@ -1883,7 +1885,7 @@ when defined(posix) or defined(windows):
     cborMap()
 
   proc recordRequest(
-      address: LogosNSRuntimeControlRemoteListenerAddress, enabled = false, rcOn = false
+      address: LogosNSRuntimeRemoteListenerAddress, enabled = false, rcOn = false
   ): CborValue =
     toCbor(
       LogosNSRuntimeControlSetRemoteListenerRequest(
@@ -2030,7 +2032,7 @@ when defined(posix) or defined(windows):
 
   proc setRecord(
       k: var Conn,
-      address: LogosNSRuntimeControlRemoteListenerAddress,
+      address: LogosNSRuntimeRemoteListenerAddress,
       enabled: bool,
       rcOn = false,
   ): RcOutcome =
@@ -2038,7 +2040,7 @@ when defined(posix) or defined(windows):
 
   proc exportTo(
       k: var Conn,
-      address: LogosNSRuntimeControlRemoteListenerAddress,
+      address: LogosNSRuntimeRemoteListenerAddress,
       provider: string,
       enabled: bool,
       runtime = "",
@@ -2511,7 +2513,6 @@ when defined(posix) or defined(windows):
         rcAddress(freePort(), profile = RemoteQuic),
         rcAddress(freePort(), profile = "logos.remote.unknown"),
         quicAddress(freePort(), profile = RemoteTlsTcp),
-        quicAddress(freePort(), alpn = "h3"),
       ]:
         let bad = r.setRecord(address, false)
         check bad.code == ecInvalidParams
@@ -2556,9 +2557,9 @@ when defined(posix) or defined(windows):
       let kept = r.listenerAt(np)
       check kept.isSome and
         kept.get.address.tlsOf.server_name == Opt.some("peer.example")
-      # [RUN-0503] `server_name` and `alpn` on a quic one: kept, disabled.
+      # [RUN-0503] `server_name` on a quic one: kept, disabled.
       let qp = freePort()
-      let q = quicAddress(qp, alpn = RemoteQuic, serverName = "peer.example")
+      let q = quicAddress(qp, serverName = "peer.example")
       check r.setRecord(q, false).code == ecOk
       # [TRN-0206] Its enable: MODULE_ERROR, and nothing serves in its place.
       check r.setRecord(q, true).code == ecModule
@@ -2568,7 +2569,7 @@ when defined(posix) or defined(windows):
           inc quics
           check not l.enabled
           check l.address.quicOf.server_name == Opt.some("peer.example")
-          check l.address.quicOf.alpn == Opt.some(RemoteQuic)
+          check l.address.quicOf.profile == RemoteQuic
       check quics == 1
       check not f.serves(qp)
       let beforeBind = r.listeners

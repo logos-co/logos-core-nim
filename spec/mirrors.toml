@@ -203,12 +203,6 @@ file = "spec-module-loader.md"
 section = "§5.2"
 
 [[mirror]]
-out = "LDR/5.3.endpoint.cddl"
-package = "core"
-file = "spec-module-loader.md"
-section = "§5.3"
-
-[[mirror]]
 out = "LDR/6.realize.cddl"
 package = "core"
 file = "spec-module-loader.md"

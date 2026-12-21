@@ -10,6 +10,8 @@ logos.capability_authority.call_evidence_proofs = {
 
 logos.capability_authority.call_evidence_claim = {
     profile: logos.capability_authority.call_evidence_profile,
+    common_schema: logos.schema_commitment,
+    authority_schema_root: bstr .size 32,
     producer: logos.runtime.runtime_instance_id,
     record: logos.capability_authority.audit_record,
     ? proofs: logos.capability_authority.call_evidence_proofs,

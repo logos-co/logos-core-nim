@@ -551,6 +551,7 @@ lcn.carrier_rc_reply = {
   ? path: tstr .size (1..1024),
   ? ticket: bstr .size 32,
   ? remote: uint64,
+  ? valid_until: uint64,
   ? code: uint8,
   ? failure: lcn.carrier_failure,
 }
@@ -853,6 +854,8 @@ lcn.carrier_admit_verdict = {
   ? consumer: tstr .size (1..256),
   ? consumer_runtime: tstr .size (1..128),
   ? system: true,
+  ? admission_target_runtime: tstr .size (1..128),
+  ? admission_id: bstr .size 32,
   retain_request: bool,
   retain_response: bool,
 }

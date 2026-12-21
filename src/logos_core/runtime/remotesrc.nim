@@ -627,7 +627,7 @@ func checkRemoteDescriptor(
       )
     )
   let t = d.endpoint.tlsTcp
-  if t.profile.isSome and t.profile.get != RemoteTlsTcp:
+  if t.profile != RemoteTlsTcp:
     return err(
       InvocationFailure(
         code: ecInvalidParams,

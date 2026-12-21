@@ -4,7 +4,7 @@
 #!fmt: off
 const
   # spec-module-package-manager.md §4
-  PackageManifestSchemaRoot* = "d517cf20219ced88528df307c1631b2785abf04157a8b3caa9ac351e95a705f6"
+  PackageManifestSchemaRoot* = "ee02d7bfffdef853237c34051dfa44647904c869e10e71769992802f0d5e4ae7"
   # spec-module-package-manager.md §4
   PackageManifestSubtreeRoot* = "23de138c1edb5437388a419928f73901ad7ada309b9a357c35ff6690c06f6d78"
   # spec-module-transport.md §1.1, spec/mirrors/TRN/1.1.envelope-primitives.cddl
@@ -19,12 +19,10 @@ logos.transport.event-name        = tstr .size (1..128)
 logos.transport.call-id           = uint
 logos.transport.subscription-id   = uint
 logos.transport.authorization-material = bstr
-logos.transport.schema-subtree-root = bstr .size 32
-logos.transport.value-root        = bstr .size 32
 
 ; This block is the owning registry for transport message-kind values.
 ; Other Logos specifications may cite these values but do not allocate them.
-logos.transport.message-kind      = 0..9
+logos.transport.message-kind      = 0..11
 
 logos.transport.message-kind-hello       = 0
 logos.transport.message-kind-request     = 1
@@ -36,6 +34,8 @@ logos.transport.message-kind-error       = 6
 logos.transport.message-kind-cancel      = 7
 logos.transport.message-kind-subscription-result = 8
 logos.transport.message-kind-subscription-end = 9
+logos.transport.message-kind-session-renewal = 10
+logos.transport.message-kind-session-renewal-result = 11
 """
   # spec-module-transport.md §1.3, spec/mirrors/TRN/1.3.envelopes.cddl
   TransportEnvelopesDocument* = """
@@ -50,11 +50,22 @@ logos.transport.hello = {
     schema:         logos.schema_commitment,
 }
 
-logos.transport.payload-commitment = {
-    schema_subtree_root: logos.transport.schema-subtree-root,
-    value_root:          logos.transport.value-root,
+; -- Open Admission on a separate provider connection --
+
+logos.transport.open-provider-token = {
+    ticket: logos.transport.session-ticket,
+    proof: bstr .size 32,
 }
 
+logos.transport.open-provider-proof-context = {
+    admission: logos.runtime.admission_reference,
+    export: logos.runtime.export_reference,
+    route: logos.runtime.route_id,
+    expected_contract: logos.schema_commitment,
+    access: logos.runtime_control.route_access,
+    ticket_digest: bstr .size 32,
+    provider_channel_binding: bstr .size 32,
+}
 
 ; -- Request --
 ; A method call. Params is a CBOR map whose concrete schema is defined
@@ -72,7 +83,7 @@ logos.transport.request = {
     id:         logos.transport.call-id,
     method:     logos.transport.method-name,
     params:     { * tstr => any },
-    commitment: logos.transport.payload-commitment,
+    commitment: logos.value_commitment,
 }
 
 
@@ -90,7 +101,7 @@ logos.transport.response-ok = {
     0:          logos.transport.message-kind-response,
     id:         logos.transport.call-id,
     result:     { * tstr => any },
-    commitment: logos.transport.payload-commitment,
+    commitment: logos.value_commitment,
 }
 
 logos.transport.response-err = {
@@ -163,7 +174,7 @@ logos.transport.event = {
     sub:        logos.transport.subscription-id,
     event:      logos.transport.event-name,
     data:       { * tstr => any },
-    commitment: logos.transport.payload-commitment,
+    commitment: logos.value_commitment,
 }
 
 
@@ -203,6 +214,37 @@ logos.transport.error-payload = {
 ;     0 / 1 / 2 / 3 / 4 / 5 / 6 / 7 / 8 / 9
 
 
+; -- Established remote provider session renewal --
+
+logos.transport.session-exchange = uint
+logos.transport.session-revision = uint
+logos.transport.session-ticket = bstr .size 32
+
+logos.transport.session-renewal = {
+    0:        logos.transport.message-kind-session-renewal,
+    exchange: logos.transport.session-exchange,
+    revision: logos.transport.session-revision,
+    ticket:   logos.transport.session-ticket,
+}
+
+logos.transport.session-renewal-result =
+      logos.transport.session-renewal-result-ok
+    / logos.transport.session-renewal-result-err
+
+logos.transport.session-renewal-result-ok = {
+    0:          logos.transport.message-kind-session-renewal-result,
+    exchange:   logos.transport.session-exchange,
+    revision:   logos.transport.session-revision,
+    expires_at: uint,
+}
+
+logos.transport.session-renewal-result-err = {
+    0:        logos.transport.message-kind-session-renewal-result,
+    exchange: logos.transport.session-exchange,
+    revision: logos.transport.session-revision,
+    error:    logos.transport.error-payload,
+}
+
 ; -- Top-level message union --
 
 logos.transport.message = logos.transport.hello
@@ -215,6 +257,8 @@ logos.transport.message = logos.transport.hello
         / logos.transport.event
         / logos.transport.protocol-error
         / logos.transport.cancel
+        / logos.transport.session-renewal
+        / logos.transport.session-renewal-result
 """
   # spec-module-package-manager.md §4, spec/mirrors/PKG/4.manifest.cddl
   PackageManifestDocument* = """
@@ -620,6 +664,7 @@ logos.package_manager.package_error = {
 }
 
 logos.package_manager.package_error_code =
+  "denied" /
   "invalid-request" /
   "unsupported-source" /
   "package-unavailable" /
@@ -737,6 +782,7 @@ logos.package_manager.package_error = {
 }
 
 logos.package_manager.package_error_code =
+  "denied" /
   "invalid-request" /
   "unsupported-source" /
   "package-unavailable" /

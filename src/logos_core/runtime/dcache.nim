@@ -17,11 +17,15 @@
 
 {.push raises: [].}
 
-import std/tables
+import std/[deques, sets, tables]
 import results
 import ./authz
 
-const MaxCachedDecisions* = 4096 ## [IMPL]
+const
+  MaxCachedDecisions* = 4096 ## [IMPL]
+  MaxRetiredDecisionIds = MaxCachedDecisions * 2
+    ## [IMPL] Bounded FIFO of expired decision ids so an in-flight `put` racing
+    ## a wall-clock rollback cannot re-insert an already-expired decision.
 
 type
   CacheEntry = object
@@ -33,27 +37,77 @@ type
   DecisionCache* = object
     entries: Table[seq[byte], CacheEntry]
     tick: uint64
+    lastWallSeen: uint64
+      ## [SPEC CA §5] Last wall-clock timestamp observed by this cache. Before
+      ## moving `lastWallSeen` on any sample (including backward NTP steps),
+      ## every cached decision whose `validUntil <= max(lastWallSeen, wallNow)`
+      ## is permanently evicted and its `decisionId` retired so rollback never
+      ## resurrects expired decisions, while fresh post-rollback decisions
+      ## (`validUntil > wallNow`) continue to cache normally.
+    retiredIds: HashSet[string]
+    retiredOrder: Deque[string]
 
 func cacheKey*(generation: uint64, request: openArray[byte]): seq[byte] =
   for i in 0 ..< 8:
     result.add(byte((generation shr (8 * i)) and 0xFF))
   result.add(request)
 
+proc retire(c: var DecisionCache, id: string) {.inline.} =
+  if id.len > 0 and id notin c.retiredIds:
+    if c.retiredOrder.len >= MaxRetiredDecisionIds:
+      c.retiredIds.excl(c.retiredOrder.popFirst())
+    c.retiredIds.incl(id)
+    c.retiredOrder.addLast(id)
+
+proc dropExpired(c: var DecisionCache, wallMark: uint64) {.inline.} =
+  ## [SPEC CA §5] Permanently evict any cached decisions expired at `wallMark`
+  ## and retire their decision ids.
+  var gone: seq[(seq[byte], string)]
+  for k, e in c.entries:
+    if wallMark >= e.validUntil:
+      gone.add((k, e.answer.decisionId))
+  for (k, id) in gone:
+    c.retire(id)
+    c.entries.del(k)
+
+proc observeWall(c: var DecisionCache, wallNow: uint64) {.inline.} =
+  ## [SPEC CA §5] Evict everything expired at `max(lastWallSeen, wallNow)` and
+  ## then track current `wallNow` so fresh post-rollback decisions cache cleanly.
+  c.dropExpired(max(c.lastWallSeen, wallNow))
+  c.lastWallSeen = wallNow
+
+proc expire*(c: var DecisionCache, wallNow: uint64) =
+  ## [SPEC CA §5] Latch expiry on wall clock sample so backward clock steps
+  ## never resurrect previously expired decisions.
+  c.observeWall(wallNow)
+
 proc get*(
     c: var DecisionCache, key: seq[byte], wallNow: uint64, monoNow: int64
 ): Opt[AuthzAnswer] =
+  c.observeWall(wallNow)
   c.entries.withValue(key, e):
     if wallNow < e.validUntil and monoNow < e.monoDeadline:
       inc c.tick
       e.used = c.tick
       return Opt.some(e.answer)
+    c.retire(e.answer.decisionId)
   c.entries.del(key)
   Opt.none(AuthzAnswer)
 
 proc put*(
-    c: var DecisionCache, key: seq[byte], answer: AuthzAnswer, monoDeadline: int64
+    c: var DecisionCache,
+    key: seq[byte],
+    answer: AuthzAnswer,
+    monoDeadline: int64,
+    wallNow = Opt.none(uint64),
 ) =
-  if answer.validUntil.isNone:
+  if wallNow.isSome:
+    c.observeWall(wallNow.get)
+  let currentWall = wallNow.get(c.lastWallSeen)
+  if answer.validUntil.isNone or answer.validUntil.get <= currentWall:
+    c.retire(answer.decisionId)
+    return
+  if answer.decisionId.len > 0 and answer.decisionId in c.retiredIds:
     return
   if key notin c.entries and c.entries.len >= MaxCachedDecisions:
     var oldest: seq[byte]
