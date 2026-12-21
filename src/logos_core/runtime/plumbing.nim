@@ -576,9 +576,11 @@ type
     inProcess*: bool ## [G125 (b)] true when realized in-process (`remoteinproc`)
 
   HostedRemoteMaterialize* = object
-    ## [G573] Outcome of materializing a remote route for a hosted consumer:
-    ## the host connects directly to `path` with `ticket`.
+    ## [G573; RUNTIME §4.1] Outcome of materializing a remote route for a hosted
+    ## consumer: either connects directly to `path` with `ticket`, or attaches
+    ## to an existing live shared remote provider connection `sharedConn` (non-zero).
     conn*: uint64
+    sharedConn*: uint64
     uid*: uint32
     module*: string
     path*: string
@@ -659,6 +661,12 @@ type
       proc(src: pointer, consumer, routeId: string) {.nimcall, gcsafe, raises: [].}
       ## [SPEC RUNTIME §9.3.8] Tells `remotesrc` to close session legs and mark
       ## a route `rtRevoked` after `engine.nim` already committed `rtRevoked`.
+    linkClosed*: proc(
+      src: pointer, consumer, routeId: string, conn: uint64, closeRemote: bool
+    ) {.nimcall, gcsafe, raises: [].}
+      ## [SPEC RUNTIME §4.1, §9.3.16; CORE3C-F2] Synchronously fences `sr.live`
+      ## when the local link of a shared remote provider session is closing or
+      ## released.
     hasRoute*: proc(src: pointer, consumer, routeId: string): bool {.
       nimcall, gcsafe, raises: []
     .}
@@ -1113,6 +1121,10 @@ type
       ## authenticated (`instance`), on a connection whose `tls-exporter`
       ## value is `channel`: admitted with its leg (`Reply.id`, `bytes`,
       ## `legPath`), or refused with the Hello's code
+    rqRemoteRouteRenew
+      ## [SPEC TRANSPORT §3.5; RUNTIME §9.3.16] target-side SessionRenewal on an
+      ## established remote provider session (`attempt` = session token,
+      ## `payload` = listener key, `hello` = raw 32-byte renewal ticket)
     rqConnectRemoteAuth
       ## [G574] source-side `connect_remote` (or G572 once-only forward):
       ## checks consumer liveness and evaluates one unconstrained remote
@@ -1121,6 +1133,9 @@ type
       ## [G416, G573] source-side `materialize_route` for a remote route:
       ## records the source-side route & connects a local leg (direct) or
       ## returns `(conn, uid, module)` (hosted)
+    rqUpdateSrcRoute
+      ## [SPEC RUNTIME §9.3.16] updates a source-side remote route's wall expiry
+      ## and `remote_use_scope` bounds after SessionRenewal installation
     rqCloseRemoteRoute ## [G416] ends source-side links for a closed remote route
     rqSysAdmit
       ## [G492; TRN-0344, RUN-0853] the binding's own worker asks for the
@@ -1508,6 +1523,17 @@ type
       ## rqRcDeliver: the worker holds the subscription's gate, so an entry
       ## may be admitted
     conn*: uint64 ## [I90] rqLinkCall: the handle's link
+    sharedConn*: uint64
+      ## [SPEC RUNTIME §4.1] rqMaterializeRemote: non-zero when attaching a new
+      ## handle to an existing live shared remote provider connection
+    certDeadlineMs*: Opt[uint64]
+      ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.16] rqRemoteRouteHello: TLS cert `notAfter` ms
+    sessionExpiresAt*: Opt[uint64]
+      ## [SPEC RUNTIME §9.3.16; CORE3C-F1] verified session wall expiry (ms)
+    sessionValidForMs*: Opt[uint64]
+      ## [SPEC RUNTIME §9.3.16; CORE3C-F1] verified session monotonic validity (ms)
+    sessionContinued*: bool
+      ## [SPEC RUNTIME §9.3.16; CORE3C-F1] true ONLY when SessionRenewal installed `continued`
     hosted*: bool ## [plan §2.8] rqMaterialize: a hosted consumer's, whose host connects
     material*: bool
       ## [plan §2.8] rqMaterialize: the host holds unused invocation material

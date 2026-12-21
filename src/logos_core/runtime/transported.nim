@@ -76,11 +76,18 @@ type
     ## [plan §2.7] One subscription made through a transported handle.
     id*: uint64 ## its subscription id, on the wire and for the consumer
     sub*: pointer ## its `events.SubState`, with one reference held here
+    ownerHandle*: pointer
+      ## [SPEC RUNTIME §4.1] owning `HandleState` when multiple handles share one Link
+    generation*: uint64 ## owning handle's invocation-path generation
     event*: string
     active*: bool ## the successful SubscriptionResult came; not unsubscribed
     ended*: bool
       ## [SPEC TRANSPORT l.752-756; DECISIONS G225] the provider ended it:
       ## `unsubscribe` answers LOGOS_OK once
+    pathEnded*: bool
+      ## [SPEC INTERFACE §2.5 l.1435, l.1486-1487] deactivated solely because
+      ## its handle's invocation path ended while the route remained ready:
+      ## `unsubscribe` on the unreleased handle returns LOGOS_OK locally once
     paused*: bool ## [IF l.1416-1419] an Unsubscribe is pending: no handler begins
     subscribing*: ReplyChannel ## the subscriber, until the SubscriptionResult
     outId*: ptr LogosSubscriptionId ## written before the subscriber returns
@@ -92,8 +99,12 @@ type
   Link* = ref object
     ## One transported route handle's connection, on the Runtime thread.
     conn*: ConnId
+    sharedConn*: uint64
+      ## [SPEC RUNTIME §4.1] hosted remote handle attached to an existing host `ioConn`
     route*, consumer*, attempt*: string
     handle*: pointer ## its `HandleState`
+    handles*: seq[pointer]
+      ## [SPEC RUNTIME §4.1] all live direct `HandleState`s sharing this remote Link
     generation*: uint64 ## [G177] the handle's own invocation-path generation
     state*: LinkState
     observed*: Opt[ErrorCode] ## [Rev R4] the first terminal cause
@@ -127,6 +138,12 @@ type
     remoteSrc*: bool
       ## [G416] a source-side remote route handle: its Route lives in
       ## `State.srcRoutes`, never `State.routes`
+    sessionExpiresAt*: Opt[uint64]
+      ## [SPEC RUNTIME §9.3.16; TRANSPORT §3.5; CORE3C-F1] This remote session's
+      ## own verified wall expiry (ms); advanced ONLY on SessionRenewal `continued`.
+    sessionMonoDeadline*: Opt[int64]
+      ## [SPEC RUNTIME §9.3.16; CORE3C-F1] This remote session's own monotonic
+      ## expiry (ns); advanced ONLY on SessionRenewal `continued`.
     legAdopted*: bool
       ## [G125 (b); G1000] the materialization's in-process leg descriptor
       ## went to the transport I/O thread (`cmdAdoptCaller`), which closes it:
@@ -193,10 +210,10 @@ proc takeTag*(l: Link): uint64 =
   l.nextTag
 
 func idle*(l: Link): bool =
-  ## [Rev R5] Nothing keeps the connection: the handle is released and no
-  ## asynchronous call awaits a Response.
-  not l.held and l.connecting.isNil and l.prepared == 0 and l.asyncs.len == 0 and
-    l.calls.len == 0
+  ## [Rev R5; RUNTIME §4.1] Nothing keeps the connection: every handle sharing
+  ## it is released and no asynchronous call awaits a Response.
+  not l.held and l.handles.len == 0 and l.connecting.isNil and l.prepared == 0 and
+    l.asyncs.len == 0 and l.calls.len == 0
 
 func failureOf*(o: CallOutcome): InvocationFailure =
   o.failure

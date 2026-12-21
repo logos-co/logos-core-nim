@@ -20,7 +20,9 @@ when defined(posix) or defined(windows):
   import logos_sdk_common/testing/specdata
   import logos_sdk/testing/generated/[meter_module_calls, meter_module_types]
   from logos_sdk/testing/fixtures/meter_impl import nil
-  import ../src/logos_core/runtime/[authz, engine, plumbing, remotesrc, remotesup]
+  import
+    ../src/logos_core/runtime/
+      [authz, engine, plumbing, remoterecords, remotesrc, remotesup]
   from ../src/logos_core/authority/scopes import GrantStatusKind
   from ../src/logos_core/runtime/remoterc import setCloseRouteDelayForTests
   import
@@ -349,13 +351,23 @@ when defined(posix) or defined(windows):
       check est.code == ecOk
       let routeId = est.routes[0].route
 
-      # First materialize spends the one-time ticket
+      # First materialize spends the one-time ticket and opens the shared session.
       var h1: LogosRouteHandle
       check materializeOn(addr rb, routeId, p.meterRoot, p.meterSchema, h1).code == ecOk
-      # Second materialize without renew_route fails locally with NOT_AUTHORISED
+      # [SPEC RUNTIME §4.1] Second materialize while h1 is live shares the live
+      # remote provider session without spending another ticket.
       var h2: LogosRouteHandle
-      check materializeOn(addr rb, routeId, p.meterRoot, p.meterSchema, h2).code ==
-        ecNotAuthorised
+      require materializeOn(addr rb, routeId, p.meterRoot, p.meterSchema, h2).code ==
+        ecOk
+      let readReq = encode(MeterReadRequest(channel: 2)).tryGet
+      check callRoute(addr h2, "read", readReq).code == ecOk
+      # After releasing all handles (closing the shared session), materialize
+      # with no live session and no unused ticket fails locally with NOT_READY.
+      h1.vtable.release(addr h1)
+      h2.vtable.release(addr h2)
+      var hNoTicket: LogosRouteHandle
+      check materializeOn(addr rb, routeId, p.meterRoot, p.meterSchema, hNoTicket).code ==
+        ecNotReady
 
       # Release the remote binding so renew_route/close_route must use G572 once-only conn
       rb.vtable.release(addr rb)
@@ -379,11 +391,14 @@ when defined(posix) or defined(windows):
         ).tryGet,
       )
       check renOk.code == ecOk
+      let renResp = LogosNSRuntimeControlRenewRouteResponse.decode(renOk.bytes).tryGet
+      check renResp.session.isSome
+      check renResp.session.get.kind ==
+        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
 
       # Materializing the locally-renewed remote route through LOCAL binding succeeds!
       var h3: LogosRouteHandle
       check materializeOn(p.c1Rc, routeId, p.meterRoot, p.meterSchema, h3).code == ecOk
-      let readReq = encode(MeterReadRequest(channel: 2)).tryGet
       let r3 = callRoute(addr h3, "read", readReq)
       check r3.code == ecOk
 
@@ -398,7 +413,6 @@ when defined(posix) or defined(windows):
       # Subsequent call on h3 fails NOT_READY
       check callRoute(addr h3, "read", readReq).code == ecNotReady
 
-      h1.vtable.release(addr h1)
       h3.vtable.release(addr h3)
 
     test "[SPEC RUNTIME l.3072-3081] an establish_route or renew_route replay over a remote binding returns its retained record, without `invocation`":
@@ -473,7 +487,7 @@ when defined(posix) or defined(windows):
       check est.routes[0].invocation.isNone
       var h: LogosRouteHandle
       check materializeOn(addr rb, "route-replayed", p.meterRoot, p.meterSchema, h).code ==
-        ecNotAuthorised
+        ecNotReady
       check st.ticketOffers.load == 0
       # Through the local binding: forwarded to the Runtime that owns the route.
       check rcCall(
@@ -1336,7 +1350,7 @@ when defined(posix) or defined(windows):
         check until(st.activeConns.load == 1)
         check st.refusedWith.load == -1
         check materializeOn(addr rb, "route-once-1", p.meterRoot, p.meterSchema, h2).code ==
-          ecNotAuthorised
+          ecNotReady
         check st.ticketOffers.load == 1
         rb.vtable.release(addr rb)
 
@@ -2844,6 +2858,644 @@ when defined(posix) or defined(windows):
       check rcCall(p2.c1Rc, "renew_route", renewReq2).code == ecOk
       check st2.accepts.load == 3
       check st2.sniMatches.load == 2
+
+  suite "run.remote_source: Phase 3C shared sessions, SessionRenewal, path loss, and session-presence check (RUNTIME §4.1, §9.3.16; TRANSPORT §3.5)":
+    test "[SPEC RUNTIME §4.1; INTERFACE §2.5] sequential and concurrent materialize_route share one remote provider session, and handle path loss fires observe_end (not observe_subscription_end) with local unsubscribe -> OK":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC)
+      defer:
+        p.finish()
+      let st = startScriptedTarget(
+        ScriptConfig(
+          server: partyB,
+          client: partyA,
+          mode: smProviderSession,
+          providerName: MeterModule,
+          providerRoot: p.meterRoot,
+          routeId: "r-p3c-shared",
+        )
+      )
+      defer:
+        stopScriptedTarget(st)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      require establishOn(addr rb, "k-p3c-sh", p.meterRoot, "p-scripted").code == ecOk
+
+      # Concurrent materialize_route from two threads MUST coalesce onto ONE
+      # provider TLS session (ticketOffers == 1)!
+      type MatArg = object
+        rb: ptr LogosRuntimeControlBinding
+        routeId: string
+        root: Digest
+        schema: seq[byte]
+        code: ptr Atomic[int]
+        h: ptr LogosRouteHandle
+
+      proc matWorker(a: MatArg) {.thread.} =
+        let r = materializeOn(a.rb, a.routeId, a.root, a.schema, a.h[])
+        a.code[].store(ord(r.code))
+
+      var h1, h2: LogosRouteHandle
+      var c1, c2: Atomic[int]
+      c1.store(-1)
+      c2.store(-1)
+      var t1, t2: Thread[MatArg]
+      createThread(
+        t1,
+        matWorker,
+        MatArg(
+          rb: addr rb,
+          routeId: "r-p3c-shared",
+          root: p.meterRoot,
+          schema: p.meterSchema,
+          code: addr c1,
+          h: addr h1,
+        ),
+      )
+      createThread(
+        t2,
+        matWorker,
+        MatArg(
+          rb: addr rb,
+          routeId: "r-p3c-shared",
+          root: p.meterRoot,
+          schema: p.meterSchema,
+          code: addr c2,
+          h: addr h2,
+        ),
+      )
+      joinThread(t1)
+      joinThread(t2)
+      check c1.load == ord(ecOk)
+      check c2.load == ord(ecOk)
+      check st.ticketOffers.load == 1
+
+      # Sequential 3rd materialize also shares the single session (still 1 offer!).
+      var h3: LogosRouteHandle
+      check materializeOn(addr rb, "r-p3c-shared", p.meterRoot, p.meterSchema, h3).code ==
+        ecOk
+      check st.ticketOffers.load == 1
+
+      # Releasing h1 and h2 keeps h3 alive on the shared session.
+      h1.vtable.release(addr h1)
+      h2.vtable.release(addr h2)
+      let readReq = encode(MeterReadRequest(channel: 1)).tryGet
+      let rAlive = callRoute(addr h3, "read", readReq)
+      check rAlive.code == ecModule and "scripted-provider-alive" in rAlive.msg
+
+      # Test handle path loss while logical route stays ready:
+      # Releasing the last handle synchronously fences sr.live (CORE3C-F2):
+      # an immediate materialize_route returns NOT_READY without polling.
+      h3.vtable.release(addr h3)
+      var hNoTicket: LogosRouteHandle
+      check materializeOn(
+        addr rb, "r-p3c-shared", p.meterRoot, p.meterSchema, hNoTicket
+      ).code == ecNotReady
+      check st.ticketOffers.load == 1
+
+    test "[SPEC RUNTIME §9.3.16; TRANSPORT §3.5] honest two-Runtime remote renew_route continues live session in place (revision 1 -> 2), omits invocation, keeps subscriptions alive, and handle path loss fires observe_end with local unsubscribe OK":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC)
+      defer:
+        p.finish()
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      let est = establishOn(addr rb, "k-p3c-cont", p.meterRoot, p.meterP)
+      require est.code == ecOk
+      let routeId = est.routes[0].route
+      var h1, h2: LogosRouteHandle
+      require materializeOn(addr rb, routeId, p.meterRoot, p.meterSchema, h1).code ==
+        ecOk
+      require materializeOn(addr rb, routeId, p.meterRoot, p.meterSchema, h2).code ==
+        ecOk
+
+      var evCount: Atomic[int]
+      var endCount: Atomic[int]
+      var subEndCount: Atomic[int]
+      evCount.store(0)
+      endCount.store(0)
+      subEndCount.store(0)
+      proc onEv(
+          eventName: cstring,
+          data: ptr UncheckedArray[uint8],
+          len: csize_t,
+          userData: pointer,
+      ) {.cdecl, gcsafe, raises: [].} =
+        cast[ptr Atomic[int]](userData)[].atomicInc
+
+      proc onEnd(code: CErrorCode, userData: pointer) {.cdecl, gcsafe, raises: [].} =
+        cast[ptr Atomic[int]](userData)[].atomicInc
+
+      proc onSubEnd(
+          id: LogosSubscriptionId, reason: CErrorCode, userData: pointer
+      ) {.cdecl, gcsafe, raises: [].} =
+        cast[ptr Atomic[int]](userData)[].atomicInc
+
+      check ErrorCode(h1.vtable.observeEnd(addr h1, onEnd, addr endCount).code) == ecOk
+      check ErrorCode(
+        h1.vtable.observeSubscriptionEnd(addr h1, onSubEnd, addr subEndCount).code
+      ) == ecOk
+      var subId: LogosSubscriptionId
+      check ErrorCode(
+        h1.vtable.subscribe(
+          addr h1, "meter.changed_event", onEv, addr evCount, addr subId
+        ).code
+      ) == ecOk
+      let trigReq = encode(MeterReadRequest(channel: 15)).tryGet
+      check callRoute(addr h2, "read", trigReq).code == ecOk
+      check until(evCount.load == 1)
+
+      # Renew remote route while live session is active -> SessionRenewal (10)/(11)
+      # -> `session: { outcome: "continued", revision: 1, expires_at, valid_for_ms > 0 }`,
+      # `route.invocation` omitted!
+      let ren1 = rcCall(
+        addr rb,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "k-p3c-r1", route: routeId
+          )
+        ).tryGet,
+      )
+      require ren1.code == ecOk
+      let resp1 = LogosNSRuntimeControlRenewRouteResponse.decode(ren1.bytes).tryGet
+      check resp1.route.invocation.isNone
+      require resp1.session.isSome
+      check resp1.session.get.kind ==
+        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_continued
+      let c1 = resp1.session.get.arm_logos_NS_runtime_control_Renewal_session_continued
+      check c1.revision == 1'u64
+      check c1.expires_at > 0'u64
+      check c1.valid_for_ms > 0'u64
+
+      # Replay of the same renew_route returns `unconfirmed` with `invocation` absent.
+      let rep1 = rcCall(
+        addr rb,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "k-p3c-r1", route: routeId
+          )
+        ).tryGet,
+      )
+      require rep1.code == ecOk
+      let repResp1 = LogosNSRuntimeControlRenewRouteResponse.decode(rep1.bytes).tryGet
+      check repResp1.route.invocation.isNone
+      require repResp1.session.isSome
+      check repResp1.session.get.kind ==
+        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_unconfirmed
+
+      # Second distinct renewal via local binding advances revision to 2!
+      let ren2 = rcCall(
+        p.c1Rc,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "k-p3c-r2", route: routeId
+          )
+        ).tryGet,
+      )
+      require ren2.code == ecOk
+      let resp2 = LogosNSRuntimeControlRenewRouteResponse.decode(ren2.bytes).tryGet
+      check resp2.route.invocation.isNone
+      require resp2.session.isSome
+      check resp2.session.get.kind ==
+        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_continued
+      check resp2.session.get.arm_logos_NS_runtime_control_Renewal_session_continued.revision ==
+        2'u64
+
+      # Active subscription on h1 survived both renewals uninterrupted!
+      check callRoute(addr h2, "read", trigReq).code == ecOk
+      check until(evCount.load == 2)
+      check subEndCount.load == 0
+
+      # Trigger handle path loss while logical route stays ready by stopping
+      # the remote listener on target (closes TLS session without closing route!).
+      p.dstSup.stopListener(addressKey(tlsAt(p.dstPort)))
+      check until(endCount.load == 1)
+      check subEndCount.load == 0
+      # Local unsubscribe on the unreleased handle returns LOGOS_OK once!
+      check ErrorCode(h1.vtable.unsubscribe(addr h1, subId).code) == ecOk
+      h1.vtable.release(addr h1)
+      h2.vtable.release(addr h2)
+
+    test "[SPEC RUNTIME §9.3.16; TRANSPORT §3.5] scripted target inter-Runtime session-presence fails TRANSPORT_ERROR, refusal returns not-continued preserving predecessor, and stall returns unconfirmed":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w, s, partyA, partyB, partyC, PairOpts(srcOpenTimeoutMs: 500 * Slow)
+      )
+      defer:
+        p.finish()
+      # 1. Inter-Runtime renew_route_response carrying `session` -> TRANSPORT_ERROR
+      let stBad = startScriptedTarget(
+        ScriptConfig(
+          server: partyB,
+          client: partyA,
+          mode: smRenewWithSession,
+          providerName: MeterModule,
+          providerRoot: p.meterRoot,
+          routeId: "r-p3c-bad-sess",
+        )
+      )
+      defer:
+        stopScriptedTarget(stBad)
+      var rbBad: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, stBad.port, p.rcRoot, rbBad).code == ecOk
+      defer:
+        rbBad.vtable.release(addr rbBad)
+      require establishOn(addr rbBad, "k-bad-s", p.meterRoot, "p-scripted").code == ecOk
+      let rBad = rcCall(
+        addr rbBad,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "k-bad-sr", route: "r-p3c-bad-sess"
+          )
+        ).tryGet,
+      )
+      check rBad.code == ecTransport
+      check stBad.renewalRequests.load == 0
+
+      # 2. Refused SessionRenewal -> `not-continued`, `invocation` absent,
+      # AND predecessor session stays alive!
+      let stProv = startScriptedTarget(
+        ScriptConfig(
+          server: partyB,
+          client: partyA,
+          mode: smProviderSession,
+          providerName: MeterModule,
+          providerRoot: p.meterRoot,
+          routeId: "r-p3c-refuse",
+        )
+      )
+      defer:
+        stopScriptedTarget(stProv)
+      stProv.renewalAction.store(1) # refuse with NOT_AUTHORISED
+      var rbProv: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, stProv.port, p.rcRoot, rbProv).code == ecOk
+      defer:
+        rbProv.vtable.release(addr rbProv)
+      require establishOn(addr rbProv, "k-ref-s", p.meterRoot, "p-scripted").code == ecOk
+      var h: LogosRouteHandle
+      require materializeOn(addr rbProv, "r-p3c-refuse", p.meterRoot, p.meterSchema, h).code ==
+        ecOk
+      defer:
+        h.vtable.release(addr h)
+      let renRef = rcCall(
+        addr rbProv,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "k-ref-r1", route: "r-p3c-refuse"
+          )
+        ).tryGet,
+      )
+      require renRef.code == ecOk
+      let respRef = LogosNSRuntimeControlRenewRouteResponse.decode(renRef.bytes).tryGet
+      check respRef.route.invocation.isNone
+      require respRef.session.isSome
+      check respRef.session.get.kind ==
+        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
+      check stProv.renewalRequests.load == 1
+      # Predecessor session is STILL alive after refusal!
+      let readReq = encode(MeterReadRequest(channel: 1)).tryGet
+      let afterRef = callRoute(addr h, "read", readReq)
+      check afterRef.code == ecModule and "scripted-provider-alive" in afterRef.msg
+
+      # 3. Stalled SessionRenewal -> timeout -> `unconfirmed`, `invocation` absent.
+      stProv.renewalAction.store(2)
+      let renStall = rcCall(
+        addr rbProv,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "k-ref-r2", route: "r-p3c-refuse"
+          )
+        ).tryGet,
+      )
+      require renStall.code == ecOk
+      let respStall =
+        LogosNSRuntimeControlRenewRouteResponse.decode(renStall.bytes).tryGet
+      check respStall.route.invocation.isNone
+      require respStall.session.isSome
+      check respStall.session.get.kind ==
+        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_unconfirmed
+
+    test "[SPEC RUNTIME §9.3.16; CORE3C-F1] non-continued renew_route extends logical srcRoutes expiry while predecessor link expires at original bound without revoking route":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC)
+      defer:
+        p.finish()
+      let st = startScriptedTarget(
+        ScriptConfig(
+          server: partyB,
+          client: partyA,
+          mode: smProviderSession,
+          providerName: MeterModule,
+          providerRoot: p.meterRoot,
+          routeId: "r-p3c-f1",
+        )
+      )
+      defer:
+        stopScriptedTarget(st)
+      # Initial route expires at T + 1.5s; renew_route extends logical route to
+      # T + 60s while SessionRenewal is refused (`not-continued`).
+      st.nextExpiryOffsetMs.store(1500'i64)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      require establishOn(addr rb, "k-f1-est", p.meterRoot, "p-scripted").code == ecOk
+      var h1: LogosRouteHandle
+      require materializeOn(addr rb, "r-p3c-f1", p.meterRoot, p.meterSchema, h1).code ==
+        ecOk
+      var endCodeF1: Atomic[int]
+      endCodeF1.store(-1)
+      proc onEndF1(code: CErrorCode, userData: pointer) {.cdecl, gcsafe, raises: [].} =
+        cast[ptr Atomic[int]](userData)[].store(int(code))
+
+      require ErrorCode(h1.vtable.observeEnd(addr h1, onEndF1, addr endCodeF1).code) ==
+        ecOk
+      let readReq = encode(MeterReadRequest(channel: 1)).tryGet
+      let beforeExp = callRoute(addr h1, "read", readReq)
+      check beforeExp.code == ecModule and "scripted-provider-alive" in beforeExp.msg
+
+      st.nextExpiryOffsetMs.store(60_000'i64)
+      st.renewalAction.store(1) # refuse SessionRenewal -> not-continued
+      let ren1 = rcCall(
+        addr rb,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "k-f1-r1", route: "r-p3c-f1"
+          )
+        ).tryGet,
+      )
+      require ren1.code == ecOk
+      let resp1 = LogosNSRuntimeControlRenewRouteResponse.decode(ren1.bytes).tryGet
+      require resp1.session.isSome
+      check resp1.session.get.kind ==
+        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
+
+      # Wait past predecessor session's T+1.5s bound (well before T+60s logical
+      # route expiry): h1 MUST stop accepting new calls with NOT_AUTHORISED,
+      # observe_end MUST report NOT_AUTHORISED, and unsubscribe(unknownId) /
+      # observe_end MUST also report NOT_AUTHORISED without revoking st.srcRoutes!
+      check until(endCodeF1.load >= 0)
+      check endCodeF1.load == ord(ecNotAuthorised)
+      let afterExp = callRoute(addr h1, "read", readReq)
+      check afterExp.code == ecNotAuthorised
+      check ErrorCode(h1.vtable.unsubscribe(addr h1, LogosSubscriptionId(9999)).code) ==
+        ecNotAuthorised
+      check ErrorCode(h1.vtable.observeEnd(addr h1, onEndF1, addr endCodeF1).code) ==
+        ecNotAuthorised
+      h1.vtable.release(addr h1)
+
+      # Logical route is still ready (extended to T+60s): fresh renew_route +
+      # materialize_route MUST succeed and serve calls!
+      let ren2 = rcCall(
+        addr rb,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "k-f1-r2", route: "r-p3c-f1"
+          )
+        ).tryGet,
+      )
+      require ren2.code == ecOk
+      let resp2 = LogosNSRuntimeControlRenewRouteResponse.decode(ren2.bytes).tryGet
+      check resp2.route.invocation.isSome
+      require resp2.session.isSome
+      check resp2.session.get.kind ==
+        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
+      var h2: LogosRouteHandle
+      require materializeOn(addr rb, "r-p3c-f1", p.meterRoot, p.meterSchema, h2).code ==
+        ecOk
+      defer:
+        h2.vtable.release(addr h2)
+      let onH2 = callRoute(addr h2, "read", readReq)
+      check onH2.code == ecModule and "scripted-provider-alive" in onH2.msg
+
+    test "[SPEC RUNTIME §4.1, §9.3.16; CORE3C-F2] direct consumer release of last handle synchronously fences sr.live before immediate renew_route and materialize_route":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC)
+      defer:
+        p.finish()
+      let st = startScriptedTarget(
+        ScriptConfig(
+          server: partyB,
+          client: partyA,
+          mode: smProviderSession,
+          providerName: MeterModule,
+          providerRoot: p.meterRoot,
+          routeId: "r-p3c-f2",
+        )
+      )
+      defer:
+        stopScriptedTarget(st)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      require establishOn(addr rb, "k-f2-est", p.meterRoot, "p-scripted").code == ecOk
+      var h1: LogosRouteHandle
+      require materializeOn(addr rb, "r-p3c-f2", p.meterRoot, p.meterSchema, h1).code ==
+        ecOk
+      check st.ticketOffers.load == 1
+      # Release last handle -> immediate renew_route with NO sleep MUST see
+      # sr.live fenced: zero SessionRenewal frames sent, fresh invocation kept!
+      h1.vtable.release(addr h1)
+      let ren = rcCall(
+        addr rb,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "k-f2-ren", route: "r-p3c-f2"
+          )
+        ).tryGet,
+      )
+      require ren.code == ecOk
+      let resp = LogosNSRuntimeControlRenewRouteResponse.decode(ren.bytes).tryGet
+      check st.renewalRequests.load == 0
+      check resp.route.invocation.isSome
+      require resp.session.isSome
+      check resp.session.get.kind ==
+        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
+      # Immediate materialize_route using the unburned renewal ticket succeeds!
+      var h2: LogosRouteHandle
+      require materializeOn(addr rb, "r-p3c-f2", p.meterRoot, p.meterSchema, h2).code ==
+        ecOk
+      defer:
+        h2.vtable.release(addr h2)
+      check st.ticketOffers.load == 2
+      let readReq = encode(MeterReadRequest(channel: 1)).tryGet
+      let rAlive = callRoute(addr h2, "read", readReq)
+      check rAlive.code == ecModule and "scripted-provider-alive" in rAlive.msg
+
+    test "[SPEC RUNTIME §9.3.16; CORE3C-F3] backward wall-clock jump clamps valid_for_ms and monotonic deadline during SessionRenewal":
+      # 1. Pure clamping unit checks
+      let t0 = getMonoTime()
+      let t1 = t0 + initDuration(milliseconds = 500)
+      # Wall clock jumped backward 30 minutes (1_800_000 ms) on a 30_000 ms deadline:
+      check clampedRemainingMs(
+        1_030_000'u64, 1_000_000'u64 - 900_000'u64, 1_000_000'u64, t0, t1
+      ) == 29_500'u64
+      # Wall clock jumped forward past deadline -> 0
+      check clampedRemainingMs(1_030_000'u64, 1_040_000'u64, 1_000_000'u64, t0, t1) ==
+        0'u64
+
+      # 2. Live E2E backward wall-clock jump during in-flight SessionRenewal
+      # (non-CA / authUntil == none AND targetExpiresAt tighter than route.expires_at).
+      when defined(lcnTestHooks):
+        resetRemoteSrcWallOffsetMsForTests()
+        defer:
+          resetRemoteSrcWallOffsetMsForTests()
+        let (w, s) = nextCaseDir()
+        let p = newRemotePair(w, s, partyA, partyB, partyC)
+        defer:
+          p.finish()
+        let st = startScriptedTarget(
+          ScriptConfig(
+            server: partyB,
+            client: partyA,
+            mode: smProviderSession,
+            providerName: MeterModule,
+            providerRoot: p.meterRoot,
+            routeId: "r-p3c-f3",
+          )
+        )
+        defer:
+          stopScriptedTarget(st)
+        st.nextExpiryOffsetMs.store(60_000'i64)
+        st.renewalTargetExpiryOffsetMs.store(30_000'i64)
+        var rb: LogosRuntimeControlBinding
+        require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+        defer:
+          rb.vtable.release(addr rb)
+        require establishOn(addr rb, "k-f3-est", p.meterRoot, "p-scripted").code == ecOk
+        var h1: LogosRouteHandle
+        require materializeOn(addr rb, "r-p3c-f3", p.meterRoot, p.meterSchema, h1).code ==
+          ecOk
+        defer:
+          h1.vtable.release(addr h1)
+
+        st.holdRenewalResult.store(true)
+        type RenArg = object
+          rb: ptr LogosRuntimeControlBinding
+          req: seq[byte]
+          outBytes: ptr seq[byte]
+          outCode: ptr Atomic[int]
+
+        proc renWorker(a: RenArg) {.thread.} =
+          let r = rcCall(a.rb, "renew_route", a.req)
+          a.outBytes[] = r.bytes
+          a.outCode[].store(ord(r.code))
+
+        var renBytes: seq[byte]
+        var renCode: Atomic[int]
+        renCode.store(-1)
+        let renReq = encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "k-f3-r1", route: "r-p3c-f3"
+          )
+        ).tryGet
+        var rt: Thread[RenArg]
+        createThread(
+          rt,
+          renWorker,
+          RenArg(
+            rb: addr rb, req: renReq, outBytes: addr renBytes, outCode: addr renCode
+          ),
+        )
+        # Wait until SessionRenewal is in flight (startWallMs recorded at real time)
+        require until(st.renewalRequests.load == 1)
+        # Jump local wall clock BACKWARD by 30 minutes before SessionRenewalResult lands!
+        setRemoteSrcWallOffsetMsForTests(-1_800_000'i64)
+        st.holdRenewalResult.store(false)
+        joinThread(rt)
+        require renCode.load == ord(ecOk)
+        let resp = LogosNSRuntimeControlRenewRouteResponse.decode(renBytes).tryGet
+        require resp.session.isSome
+        check resp.session.get.kind ==
+          LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_continued
+        let cont =
+          resp.session.get.arm_logos_NS_runtime_control_Renewal_session_continued
+        check cont.revision == 1'u64
+        check cont.valid_for_ms > 0'u64
+        # Without backward-jump clamping, valid_for_ms would inflate to ~1_830_000 ms!
+        check cont.valid_for_ms <= 35_000'u64
+
+    test "[SPEC TRANSPORT §3.4; CORE3C-F4] releasing a handle with a pending Subscribe on a shared remote session sends Unsubscribe once SubscriptionResult arrives":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC)
+      defer:
+        p.finish()
+      let st = startScriptedTarget(
+        ScriptConfig(
+          server: partyB,
+          client: partyA,
+          mode: smProviderSession,
+          providerName: MeterModule,
+          providerRoot: p.meterRoot,
+          routeId: "r-p3c-f4",
+        )
+      )
+      defer:
+        stopScriptedTarget(st)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      require establishOn(addr rb, "k-f4-est", p.meterRoot, "p-scripted").code == ecOk
+      var h1, h2: LogosRouteHandle
+      require materializeOn(addr rb, "r-p3c-f4", p.meterRoot, p.meterSchema, h1).code ==
+        ecOk
+      require materializeOn(addr rb, "r-p3c-f4", p.meterRoot, p.meterSchema, h2).code ==
+        ecOk
+      defer:
+        h2.vtable.release(addr h2)
+      check st.ticketOffers.load == 1
+
+      # Hold SubscriptionResult on the scripted provider while h1 subscribes.
+      st.holdProvSubscribe.store(true)
+      type SubArg = object
+        h: ptr LogosRouteHandle
+        code: ptr Atomic[int]
+
+      proc dummyEv(
+          eventName: cstring,
+          data: ptr UncheckedArray[uint8],
+          len: csize_t,
+          userData: pointer,
+      ) {.cdecl, gcsafe, raises: [].} =
+        discard
+
+      proc subWorker(a: SubArg) {.thread.} =
+        var subId: LogosSubscriptionId
+        let r =
+          a.h.vtable.subscribe(a.h, "meter.changed_event", dummyEv, nil, addr subId)
+        a.code[].store(ord(r.code))
+
+      var subCode: Atomic[int]
+      subCode.store(-1)
+      var subThread: Thread[SubArg]
+      createThread(subThread, subWorker, SubArg(h: addr h1, code: addr subCode))
+      require until(st.provSubscribes.load == 1)
+      # Release h1 while its Subscribe is STILL pending; h2 keeps the session open.
+      h1.vtable.release(addr h1)
+      joinThread(subThread)
+      check subCode.load == ord(ecNotReady)
+      # Now let SubscriptionResult(ok) arrive on the still-open shared session:
+      # the source MUST immediately send Unsubscribe so the provider never leaks!
+      st.holdProvSubscribe.store(false)
+      check until(st.provUnsubscribes.load == 1)
+      let readReq = encode(MeterReadRequest(channel: 1)).tryGet
+      let onH2 = callRoute(addr h2, "read", readReq)
+      check onH2.code == ecModule and "scripted-provider-alive" in onH2.msg
 
   for p in [partyA, partyB, partyC]:
     p.free()

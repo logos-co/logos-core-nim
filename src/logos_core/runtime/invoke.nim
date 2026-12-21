@@ -918,7 +918,11 @@ type RouteSessionAdmit* = object ## [G414] An admitted remote provider session.
   hello*: seq[byte] ## the leg's Hello frame body, which carries the local ticket
 
 proc remoteRouteAdmit*(
-    e: Engine, listener: seq[byte], runtime: string, channel, hello: seq[byte]
+    e: Engine,
+    listener: seq[byte],
+    runtime: string,
+    channel, hello: seq[byte],
+    certDeadlineMs = Opt.none(uint64),
 ): Result[RouteSessionAdmit, EngineError] =
   ## [G414] Judges a provider session's Hello `hello` at the listener whose
   ## address bytes are `listener`, from the Runtime `runtime` the handshake
@@ -931,11 +935,26 @@ proc remoteRouteAdmit*(
       instance: runtime,
       channel: channel,
       hello: hello,
+      certDeadlineMs: certDeadlineMs,
     )
   )
   if r.error.isSome:
     return err(r.error.get)
   ok(RouteSessionAdmit(token: r.id, path: r.legPath, hello: r.bytes))
+
+proc remoteRouteRenew*(
+    e: Engine, listener: seq[byte], token: string, ticket: seq[byte]
+): Result[uint64, InvocationFailure] =
+  ## [SPEC TRANSPORT §3.5; RUNTIME §9.3.16] Evaluates and atomically applies a
+  ## SessionRenewal ticket on established remote provider session `token`.
+  ## Returns the effective successor wall expiry (`expires_at`, Unix ms) on
+  ## acceptance, or a §3.5 refusal (`NOT_AUTHORISED`, `NOT_READY`, `MODULE_ERROR`).
+  let r = e.call(
+    Request(kind: rqRemoteRouteRenew, payload: listener, attempt: token, hello: ticket)
+  )
+  if r.error.isSome:
+    return err(failureOf(r.error.get))
+  ok(r.generation)
 
 proc stopFacadeIfDue(e: Engine, instance, attempt, provider: string) =
   ## [G697, review B7 (c)] Stops the facade's process, unless a start

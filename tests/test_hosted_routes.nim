@@ -3050,3 +3050,238 @@ when defined(posix) or defined(windows):
       check codeIn(c.run("rrelease 0")) == Opt.some(ecOk)
       check c.linesOf("subends").len == 1
       check p.src.stop("hp4").tryGet.state == msUnloaded
+
+    test "[SPEC RUNTIME §4.1, §9.3.16] Phase 3C hosted consumer shares one live remote provider session across multiple materialize_route handles, with independent subscriptions and release":
+      let (pA, pB, pC) = (newParty(IdA), newParty(IdB), newParty(IdC))
+      defer:
+        pA.free()
+        pB.free()
+        pC.free()
+      let rw = work / "remote-hosted-5"
+      let rs = shortBase / "rh5"
+      createDir(rw)
+      createDir(rs)
+      let p = newRemotePair(
+        rw, rs, pA, pB, pC, PairOpts(dstAllowVault: true, withModuleHost: true)
+      )
+      defer:
+        p.finish()
+      var c = remoteProbe(p, rw, "hp5")
+      let ep = hexOf(endpointBytes(pB.id, p.dstPort))
+      require codeIn(c.run("connect-remote-keep 0 " & ep & " " & hexOf(p.rcRoot))) ==
+        Opt.some(ecOk)
+      let estReq = encode(
+        LogosNSRuntimeControlEstablishRouteRequest(
+          request_key: "hp5-shared",
+          contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+          cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+            kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+          ),
+          provider:
+            Opt.some(rc_types.LogosNSRuntimeModuleProviderAddress(provider: p.meterP)),
+          access: LogosNSRuntimeControlRouteAccess(),
+        )
+      ).tryGet
+      let estOut = c.run("rrc 0 establish_route " & hexOf(estReq))
+      require codeIn(estOut) == Opt.some(ecOk)
+      let estResp = LogosNSRuntimeControlEstablishRouteResponse.decode(
+        unhexOf(valueIn(estOut))
+      ).tryGet
+      let routeId = estResp.routes[0].route
+      # Materialize TWO handles on the same remote route without renew_route:
+      # handle 1 attaches to handle 0's live remote provider session.
+      require codeIn(
+        c.run(
+          "rmaterialize 0 0 " & routeId & " " & hexOf(p.meterRoot) & " " &
+            hexOf(p.meterSchema)
+        )
+      ) == Opt.some(ecOk)
+      require codeIn(
+        c.run(
+          "rmaterialize 0 1 " & routeId & " " & hexOf(p.meterRoot) & " " &
+            hexOf(p.meterSchema)
+        )
+      ) == Opt.some(ecOk)
+      let sub0 = c.run("subscribe 0 meter.changed_event s0")
+      let sub1 = c.run("subscribe 1 meter.changed_event s1")
+      require codeIn(sub0) == Opt.some(ecOk)
+      require codeIn(sub1) == Opt.some(ecOk)
+      check readingOf(c.readVia(0, 15)).isSome
+      check c.noted("deliveries", "s0 meter.changed_event ", 1)
+      check c.noted("deliveries", "s1 meter.changed_event ", 1)
+      # Releasing handle 0 keeps handle 1 and its subscription alive!
+      check codeIn(c.run("release 0")) == Opt.some(ecOk)
+      let r4 = readingOf(c.readVia(1, 4))
+      check r4.isSome and r4.get.reading.value == 40
+      check readingOf(c.readVia(1, 15)).isSome
+      check c.noted("deliveries", "s1 meter.changed_event ", 2)
+      check c.linesOf("deliveries").filterIt(it.startsWith("s0 ")).len == 1
+      # Releasing the last handle synchronously fences the shared remote session
+      # before `release` returns (CORE3C-F2): an immediate `materialize_route`
+      # deterministically fails NOT_READY (no polling needed), and an immediate
+      # `renew_route` returns `not-continued` WITH a fresh `invocation` (ticket
+      # NOT burned), allowing an immediate subsequent `materialize_route` to OK!
+      check codeIn(c.run("release 1")) == Opt.some(ecOk)
+      check codeIn(
+        c.run(
+          "rmaterialize 0 2 " & routeId & " " & hexOf(p.meterRoot) & " " &
+            hexOf(p.meterSchema)
+        )
+      ) == Opt.some(ecNotReady)
+      let renReq = encode(
+        LogosNSRuntimeControlRenewRouteRequest(
+          request_key: "k-hp5-post-rel", route: routeId
+        )
+      ).tryGet
+      let renOut = c.run("rrc 0 renew_route " & hexOf(renReq))
+      require codeIn(renOut) == Opt.some(ecOk)
+      let renResp =
+        LogosNSRuntimeControlRenewRouteResponse.decode(unhexOf(valueIn(renOut))).tryGet
+      check renResp.route.invocation.isSome
+      require renResp.session.isSome
+      check renResp.session.get.kind ==
+        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
+      require codeIn(
+        c.run(
+          "rmaterialize 0 2 " & routeId & " " & hexOf(p.meterRoot) & " " &
+            hexOf(p.meterSchema)
+        )
+      ) == Opt.some(ecOk)
+      let r4Again = readingOf(c.readVia(2, 4))
+      check r4Again.isSome and r4Again.get.reading.value == 40
+      check codeIn(c.run("release 2")) == Opt.some(ecOk)
+      check codeIn(c.run("rrelease 0")) == Opt.some(ecOk)
+      check p.src.stop("hp5").tryGet.state == msUnloaded
+
+    test "[SPEC RUNTIME §7.5, §9.3.16; CORE3C-R2-F1] hosted consumer unrenewed remote session expiry reports NOT_AUTHORISED on observe_end and unsubscribe(unknownId) while renewed logical route stays ready":
+      let (pA, pB, pC) = (newParty(IdA), newParty(IdB), newParty(IdC))
+      defer:
+        pA.free()
+        pB.free()
+        pC.free()
+      let rw = work / "remote-hosted-6"
+      let rs = shortBase / "rh6"
+      createDir(rw)
+      createDir(rs)
+      let p = newRemotePair(
+        rw, rs, pA, pB, pC, PairOpts(dstAllowVault: true, withModuleHost: true)
+      )
+      defer:
+        p.finish()
+      let st = startScriptedTarget(
+        ScriptConfig(
+          server: pB,
+          client: pA,
+          mode: smProviderSession,
+          providerName: MeterModule,
+          providerRoot: p.meterRoot,
+          routeId: "r-hp6-f1",
+        )
+      )
+      defer:
+        stopScriptedTarget(st)
+      st.nextExpiryOffsetMs.store(1500'i64)
+      var c = remoteProbe(p, rw, "hp6")
+      let ep = hexOf(endpointBytes(pB.id, st.port))
+      require codeIn(c.run("connect-remote-keep 0 " & ep & " " & hexOf(p.rcRoot))) ==
+        Opt.some(ecOk)
+      let estReq = encode(
+        LogosNSRuntimeControlEstablishRouteRequest(
+          request_key: "hp6-est",
+          contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+          cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+            kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+          ),
+          provider: Opt.some(
+            rc_types.LogosNSRuntimeModuleProviderAddress(provider: "p-scripted")
+          ),
+          access: LogosNSRuntimeControlRouteAccess(),
+        )
+      ).tryGet
+      require codeIn(c.run("rrc 0 establish_route " & hexOf(estReq))) == Opt.some(ecOk)
+      require codeIn(
+        c.run(
+          "rmaterialize 0 0 r-hp6-f1 " & hexOf(p.meterRoot) & " " & hexOf(p.meterSchema)
+        )
+      ) == Opt.some(ecOk)
+      require codeIn(c.run("observe-end 0 e1")) == Opt.some(ecOk)
+      # Extend logical route to T+60s while refusing SessionRenewal (`not-continued`):
+      # handle 0's predecessor session still expires at T+1.5s while the logical
+      # route remains ready.
+      st.nextExpiryOffsetMs.store(60_000'i64)
+      st.renewalAction.store(1)
+      let renReq1 = encode(
+        LogosNSRuntimeControlRenewRouteRequest(request_key: "hp6-r1", route: "r-hp6-f1")
+      ).tryGet
+      let renOut1 = c.run("rrc 0 renew_route " & hexOf(renReq1))
+      require codeIn(renOut1) == Opt.some(ecOk)
+      let renResp1 =
+        LogosNSRuntimeControlRenewRouteResponse.decode(unhexOf(valueIn(renOut1))).tryGet
+      require renResp1.session.isSome
+      check renResp1.session.get.kind ==
+        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
+      # Wait for the predecessor session to expire at T+1.5s: observe_end MUST
+      # report NOT_AUTHORISED (not TRANSPORT_ERROR), and unsubscribe(unknownId)
+      # / observe_end MUST also report NOT_AUTHORISED.
+      require c.noted("ends", "e1 ")
+      check c.linesOf("ends") == @[endLine("e1", ecNotAuthorised)]
+      check codeIn(c.run("unsubscribe 0 9999")) == Opt.some(ecNotAuthorised)
+      check codeIn(c.run("observe-end 0 e2")) == Opt.some(ecNotAuthorised)
+      check codeIn(c.run("release 0")) == Opt.some(ecOk)
+      # Logical route stayed ready: fresh renew_route + materialize_route succeeds!
+      let renReq2 = encode(
+        LogosNSRuntimeControlRenewRouteRequest(request_key: "hp6-r2", route: "r-hp6-f1")
+      ).tryGet
+      let renOut2 = c.run("rrc 0 renew_route " & hexOf(renReq2))
+      require codeIn(renOut2) == Opt.some(ecOk)
+      let renResp2 =
+        LogosNSRuntimeControlRenewRouteResponse.decode(unhexOf(valueIn(renOut2))).tryGet
+      check renResp2.route.invocation.isSome
+      require codeIn(
+        c.run(
+          "rmaterialize 0 1 r-hp6-f1 " & hexOf(p.meterRoot) & " " & hexOf(p.meterSchema)
+        )
+      ) == Opt.some(ecOk)
+      check codeIn(c.run("release 1")) == Opt.some(ecOk)
+      check codeIn(c.run("rrelease 0")) == Opt.some(ecOk)
+      check p.src.stop("hp6").tryGet.state == msUnloaded
+
+    test "[SPEC RUNTIME §9.3.16] Phase 3C same-Runtime local-transport materialize_route handle renews in place past predecessor expiry and omits session":
+      resetFake()
+      var clock = newTestClock()
+      useClock(clock)
+      defer:
+        useClock(systemClock())
+        clock.freeClock()
+      var cfg = hosted(clock = clock)
+      cfg.statics.add(fakeCaRegistration())
+      cfg.authority = Opt.some(
+        AuthorityPolicy(instance: "ca", evaluationDeadline: initDuration(seconds = 60))
+      )
+      let e = fixtureEngine(cfg)
+      defer:
+        e.finish()
+      discard e.create(fakeCaRecord(), "ca").tryGet
+      check e.start("ca").tryGet.state == msReady
+      check e.authorityBound()[0]
+      discard e.started(hostedMeter(), "hm")
+      let (_, rc) = e.startClient("c")
+      setScript(
+        allow("establish-route", validMs = 1000),
+        allow("renew-route", validMs = 10_000),
+        allow("call", validMs = 0),
+        allow("subscribe-event", validMs = 0),
+      )
+      let rec = rc.establish("k-p3c-local").recordOf
+      var h = rc.handle(rec.route)
+      defer:
+        h.release()
+      check h.read(3).isOk
+      let ren = rc.renew("r-p3c-local", rec.route)
+      check ren.code == ecOk
+      let renResp = LogosNSRuntimeControlRenewRouteResponse.decode(ren.response).tryGet
+      check renResp.session.isNone
+      # Advance past the original 1000 ms grant: the materialized handle & its
+      # provider session were updated in place (unlike raw P-11c sessions)!
+      clock.advance(1500)
+      check h.read(4).isOk

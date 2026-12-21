@@ -1608,3 +1608,53 @@ when declared(caParity):
       h2.release()
       setScript()
       e.finish()
+
+    test "[SPEC RUNTIME §9.3.16] Phase 3C same-Runtime in-place renew_route omits session, preserves allowed subscriptions, and immediately terminates newly-disallowed subscriptions with NOT_AUTHORISED":
+      let e = fixtureEngine(config())
+      defer:
+        setScript()
+        e.finish()
+      discard e.started(meter())
+      let (_, rc) = e.startClient()
+      setScript()
+      clear(seen[0])
+      clearEnds()
+      let rid = rc.routeId("p3c-inplace")
+      var h = rc.handle(rid)
+      defer:
+        h.release()
+      check h.observeSubEnd(addr ends[0]) == ecOk
+      var id: LogosSubscriptionId
+      check h.subscribe(addr seen[0], id) == ecOk
+      check h.read(15).isOk
+      check waitUntil(
+        proc(): bool =
+          seen[0].count.load == 1
+      )
+
+      # Renew while still allowed: response MUST omit `session`, subscription continues!
+      let ren1 = rc.renew("p3c-r1", rid)
+      check ren1.code == ecOk
+      let resp1 = LogosNSRuntimeControlRenewRouteResponse.decode(ren1.response).tryGet
+      check resp1.session.isNone
+      check h.read(15).isOk
+      check waitUntil(
+        proc(): bool =
+          seen[0].count.load == 2
+      )
+      check ends[0].count.load == 0
+
+      # Narrow authority: deny subscribe-event and call while allowing renew-route.
+      # Renewing in place MUST omit `session`, immediately terminate the active
+      # subscription with NOT_AUTHORISED (without publishing another event!),
+      # and reject subsequent `read` with NOT_AUTHORISED.
+      setScript(rule(vDeny, "subscribe-event"), rule(vDeny, "call"))
+      check publish(PolicyChangedName, policyChanged(0, 1))
+      let ren2 = rc.renew("p3c-r2", rid)
+      check ren2.code == ecOk
+      let resp2 = LogosNSRuntimeControlRenewRouteResponse.decode(ren2.response).tryGet
+      check resp2.session.isNone
+      check reported(addr ends[0], 1)
+      check ends[0].id.load == uint64(id)
+      check ends[0].reason.load == ord(ecNotAuthorised)
+      check h.read(1).error.code == ecNotAuthorised

@@ -632,8 +632,17 @@ proc materializeRemoteHandle(
 ): LogosResult =
   let src = cast[RemoteSrc](engine.remoteSrc)
   let set = acceptSchemaResponse(schema, AcceptOptions(system: true)).valueOr:
-    closeOwnLeg(opened)
-    src.closeSession(opened)
+    if not opened.reused:
+      closeOwnLeg(opened)
+      src.cancelOpenSession(
+        consumer,
+        routeId,
+        opened.run,
+        opened.connId,
+        ecInvalidParams,
+        "invalid construction input: " & error,
+      )
+      src.closeSession(opened)
     return status(ecInvalidParams, "invalid construction input: " & error)
   let schemaPtr =
     if schema.len == 0:
@@ -660,13 +669,16 @@ proc materializeRemoteHandle(
       root: root,
       rebuilt: set.primary.root == root,
       handle: h,
+      sharedConn: (if opened.reused: opened.sharedConn else: 0'u64),
       module: opened.provider,
       legPath: opened.legPath,
-      hasLegFd: opened.hasLegFd,
-      legFd: opened.legFd,
+      hasLegFd: (if opened.reused: false else: opened.hasLegFd),
+      legFd: (if opened.reused: cint(-1) else: opened.legFd),
       localTicket: opened.localTicket,
       accessBytes: opened.accessBytes,
       expiresAt: opened.expiresAt,
+      sessionExpiresAt: opened.sessionExpiresAt,
+      sessionValidForMs: opened.sessionValidForMs,
       payload: @schema,
       remoteUseTarget: opened.remoteUseTarget,
       remoteUseBinding: opened.remoteUseBinding,
@@ -676,11 +688,20 @@ proc materializeRemoteHandle(
     )
   )
   if reply.error.isSome:
-    if not reply.legFdAdopted:
-      closeOwnLeg(opened)
-    src.closeSession(opened)
+    if not opened.reused:
+      if not reply.legFdAdopted:
+        closeOwnLeg(opened)
+      src.cancelOpenSession(
+        consumer, routeId, opened.run, opened.connId, reply.error.get.code,
+        reply.error.get.message,
+      )
+      src.closeSession(opened)
     freeHandle(h)
     return status(reply.error.get)
+  if not opened.reused:
+    src.bindSessionConn(
+      consumer, routeId, opened.run, opened.connId, reply.conn, hosted = false
+    )
   h.conn = reply.conn
   if set.primary.root == root:
     cacheSelected(root, set, engine.payloadDepth)
@@ -1030,8 +1051,17 @@ proc hookMaterializeHosted(
       )
     )
   let set = acceptSchemaResponse(schema, AcceptOptions(system: true)).valueOr:
-    closeOwnLeg(opened)
-    r.closeSession(opened)
+    if not opened.reused:
+      closeOwnLeg(opened)
+      r.cancelOpenSession(
+        consumer,
+        routeId,
+        opened.run,
+        opened.connId,
+        ecInvalidParams,
+        "invalid construction input: " & error,
+      )
+      r.closeSession(opened)
     return Opt.some(
       Result[HostedRemoteMaterialize, EngineError].err(
         engineError(ecInvalidParams, "invalid construction input: " & error)
@@ -1046,13 +1076,16 @@ proc hookMaterializeHosted(
       root: expectedRoot,
       rebuilt: set.primary.root == expectedRoot,
       hosted: true,
+      sharedConn: (if opened.reused: opened.sharedConn else: 0'u64),
       module: opened.provider,
       legPath: opened.legPath,
-      hasLegFd: opened.hasLegFd,
-      legFd: opened.legFd,
+      hasLegFd: (if opened.reused: false else: opened.hasLegFd),
+      legFd: (if opened.reused: cint(-1) else: opened.legFd),
       localTicket: opened.localTicket,
       accessBytes: opened.accessBytes,
       expiresAt: opened.expiresAt,
+      sessionExpiresAt: opened.sessionExpiresAt,
+      sessionValidForMs: opened.sessionValidForMs,
       payload: schema,
       remoteUseTarget: opened.remoteUseTarget,
       remoteUseBinding: opened.remoteUseBinding,
@@ -1062,14 +1095,24 @@ proc hookMaterializeHosted(
     )
   )
   if reply.error.isSome:
-    if not reply.legFdAdopted:
-      closeOwnLeg(opened)
-    r.closeSession(opened)
+    if not opened.reused:
+      if not reply.legFdAdopted:
+        closeOwnLeg(opened)
+      r.cancelOpenSession(
+        consumer, routeId, opened.run, opened.connId, reply.error.get.code,
+        reply.error.get.message,
+      )
+      r.closeSession(opened)
     return Opt.some(Result[HostedRemoteMaterialize, EngineError].err(reply.error.get))
+  if not opened.reused:
+    r.bindSessionConn(
+      consumer, routeId, opened.run, opened.connId, reply.conn, hosted = true
+    )
   Opt.some(
     Result[HostedRemoteMaterialize, EngineError].ok(
       HostedRemoteMaterialize(
         conn: reply.conn,
+        sharedConn: (if opened.reused: opened.sharedConn else: 0'u64),
         uid: reply.uid,
         module: reply.module,
         path: opened.legPath,
@@ -1100,6 +1143,11 @@ proc hookRevokeRoute(
 ) {.nimcall, gcsafe, raises: [].} =
   cast[RemoteSrc](src).revokeRoute(consumer, routeId)
 
+proc hookLinkClosed(
+    src: pointer, consumer, routeId: string, conn: uint64, closeRemote: bool
+) {.nimcall, gcsafe, raises: [].} =
+  cast[RemoteSrc](src).notifyLinkClosed(consumer, routeId, conn, closeRemote)
+
 proc hookResolveFacades(
     src: pointer, work: FacadeEstablishWork
 ): FacadeResolveResult {.nimcall, gcsafe, raises: [].} =
@@ -1111,6 +1159,7 @@ proc makeRemoteSrcHooks*(): RemoteSrcHooks =
     onEndAttempt: hookEndAttempt,
     authorityChanged: hookAuthorityChanged,
     revokeRoute: hookRevokeRoute,
+    linkClosed: hookLinkClosed,
     hasRoute: hookHasRoute,
     forwardRouteOp: hookForwardRouteOp,
     connectRemote: hookConnectRemote,

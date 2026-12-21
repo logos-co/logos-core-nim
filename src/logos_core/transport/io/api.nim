@@ -321,7 +321,7 @@ type
     evSubscription ## caller: a Subscribe or Unsubscribe completed
     evSubscriptionEnd
       ## caller: the callee ended a subscription (§5.1): its failure is
-      ## NOT_AUTHORISED, or MODULE_ERROR for any other code received
+      ## strictly NOT_AUTHORISED
     evPublishResult
       ## callee: the outcome of one `cmdPublishScoped`, committed or not (E2,
       ## DECISIONS I90)

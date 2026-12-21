@@ -348,6 +348,14 @@ proc callerEvents(io: Io, c: Conn, events: sink seq[CallerEvent], size: int) =
           subscriptionFailure: ev.failure,
         )
       )
+    of ceSessionRenewalResult:
+      # Local unix-stream caller sessions never enable SessionRenewal.
+      if ev.renewalFailure.isSome:
+        var f = ev.renewalFailure.get
+        wipe(f)
+      io.closeConn(
+        c, ccProtocol, ecInvalidParams, Opt.some(protocolErrorBody(ecInvalidParams))
+      )
     of ceClose:
       # The responses before it in this batch are the synthetic TRANSPORT_ERRORs
       # of the closing (§3.2).

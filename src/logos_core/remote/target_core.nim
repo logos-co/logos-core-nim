@@ -393,7 +393,13 @@ proc serveLeg*(r: TargetCore, legConn: LegTransport) {.async: (raises: []).} =
   except CancelledError:
     sent = false
   if sent and not c.ended and not r.closing:
-    await relayStreams(p.s, legConn, r.legLimit)
+    let connId = p.id
+    let onCtrl: RelayControlFn = proc(body: seq[byte]) {.gcsafe, raises: [].} =
+      if not c.ended and not r.closing:
+        r.emit(toMessage(LcnRchRcIn(id: connId, frame: body)))
+    await relayStreams(
+      p.s, legConn, r.legLimit, onTlsControl = onCtrl, rejectLegControl = true
+    )
   else:
     await legConn.closeWait()
     await p.s.close()
@@ -454,7 +460,7 @@ proc openSession*(r: TargetCore, m: LcnRchOpenSession) {.async: (raises: []).} =
   r.conns[m.id] = c
   if legConn != nil:
     r.trackTask(r.serveLeg(legConn))
-  r.emit(toMessage(LcnRchSessionReady(id: m.id)))
+  r.emit(toMessage(LcnRchSessionReady(id: m.id, cert_deadline_ms: s.certDeadlineMs())))
 
 proc relayOut(s: TlsStream, frame: seq[byte]) {.async: (raises: []).} =
   try:
@@ -496,7 +502,7 @@ proc spawnOpenSession*(r: TargetCore, m: LcnRchOpenSession) =
 
 proc sendRcOut*(r: TargetCore, a: LcnRchRcOut) =
   let c = r.conns.getOrDefault(a.id)
-  if c != nil and not c.isSession and c.s != nil and not c.s.isClosed:
+  if c != nil and c.s != nil and not c.s.isClosed:
     asyncSpawn relayOut(c.s, a.frame)
 
 proc closeConn*(r: TargetCore, id: uint64) =

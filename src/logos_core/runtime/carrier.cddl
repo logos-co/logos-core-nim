@@ -546,6 +546,7 @@ lcn.carrier_rc_reply = {
   ? targets: [* lcn.carrier_target],
   ? admitted: [* uint64],
   ? link: uint64,
+  ? shared_conn: uint64,
   ? uid: uint32,
   ? module: tstr .size (1..64),
   ? path: tstr .size (1..1024),

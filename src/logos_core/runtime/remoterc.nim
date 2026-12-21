@@ -68,6 +68,7 @@ type
     ikClose ## the engine ended these connections
     ikAdmitted ## an admission's answer
     ikRouteAdmitted ## [G414] a provider session's admission
+    ikRouteRenewed ## [SPEC TRANSPORT §3.5] a provider session's SessionRenewal result
     ikDone ## an invocation's outcome
     ikSubResult ## [5-7b; G413 lifted] a subscribe's outcome
     ikUnsubResult ## [5-7b; G413 lifted] an unsubscribe's outcome
@@ -86,7 +87,9 @@ type
     name: string ## ikEvent: qualified event name
     code: ErrorCode ## ikAdmitted, ikRouteAdmitted, ikSubEnd: ecOk once admitted
     path: string ## ikRouteAdmitted: the leg's endpoint (`body`: its Hello)
-    ok: bool ## ikDone, ikSubResult: `response` holds the result; else `failure`
+    ok: bool
+      ## ikDone, ikSubResult, ikRouteRenewed: `response`/`expiresAt` holds the result; else `failure`
+    expiresAt: uint64 ## ikRouteRenewed: effective successor wall expiry (Unix ms)
     response: seq[byte] ## ikDone: the encoded response value
     failure: InvocationFailure ## ikDone, ikSubResult
     closeConn: bool ## ikDone: the payload check ends the connection
@@ -94,6 +97,8 @@ type
   JobKind = enum
     jbAdmit
     jbRouteAdmit ## [G414] `consumer` is the peer Runtime, `params` the Hello
+    jbRouteRenew
+      ## [SPEC TRANSPORT §3.5] `token` is remote session id, `params` the 32-byte ticket
     jbCall
     jbSubscribe ## [5-7b; G413 lifted] `id` = subId, `methodName` = event name
     jbUnsubscribe ## [5-7b; G413 lifted] `id` = subId
@@ -110,20 +115,23 @@ type
     params: seq[byte] ## jbCall: the Request's params, encoded (no ref crosses)
     commitment: PayloadCommitment
     channel: seq[byte] ## jbRouteAdmit: the connection's channel binding
+    certDeadlineMs: Opt[uint64] ## jbRouteAdmit: TLS certificate `notAfter` (Unix ms)
 
   ConnKey = (uint64, uint64) ## the process run, its connection number
 
   Conn = object
     key: seq[byte] ## the listener's address bytes
     route: bool
-      ## [G414] a provider session: its process relays it to the leg; no
-      ## session state here
+      ## [G414] a provider session: its process relays it to the leg; SessionRenewal
+      ## frames are intercepted by `listener_core` and judged here (§3.5)
     consumer: string ## the forwarded consumer (`forwardedId`)
     token: string ## the engine's admission; empty until admitted
     response: seq[byte] ## the Hello response, sent once admitted
     admitted: bool
     ending: bool ## close_conn sent: what it still relays is dropped
     session: CalleeConn
+    renewal: CalleeRenewal
+      ## [SPEC TRANSPORT §3.5] provider session renewal state machine
 
   RemoteRcObj = object
     engine: Engine
@@ -287,7 +295,9 @@ proc workerMain(r: RemoteRc) {.thread.} =
         )
       )
     of jbRouteAdmit:
-      let a = r.engine.remoteRouteAdmit(j.key, j.consumer, j.channel, j.params)
+      let a = r.engine.remoteRouteAdmit(
+        j.key, j.consumer, j.channel, j.params, j.certDeadlineMs
+      )
       wipe(j.channel)
       wipe(j.params) # its ticket, spent or refused
       r.inbox.send(
@@ -299,6 +309,19 @@ proc workerMain(r: RemoteRc) {.thread.} =
           path: (if a.isOk: a.get.path else: ""),
           body: (if a.isOk: a.get.hello else: newSeq[byte]()),
           code: (if a.isOk: ecOk else: a.error.code),
+        )
+      )
+    of jbRouteRenew:
+      let res = r.engine.remoteRouteRenew(j.key, j.token, j.params)
+      wipe(j.params) # [SPEC TRANSPORT §8.1.1] raw ticket never retained
+      r.inbox.send(
+        Inbox(
+          kind: ikRouteRenewed,
+          run: j.run,
+          conn: j.conn,
+          ok: res.isOk,
+          expiresAt: (if res.isOk: res.get else: 0'u64),
+          failure: (if res.isErr: res.error else: InvocationFailure()),
         )
       )
     of jbClosed:
@@ -411,6 +434,10 @@ proc act(r: RemoteRc, k: ConnKey, c: var Conn, acts: seq[CalleeAction]) =
           id: a.id,
         )
       )
+    of caSessionRenewal:
+      var t = a.renewalTicket
+      wipe(t)
+      r.endConn(k, c, protocolError(ecInvalidParams))
     of caClose:
       r.endConn(k, c, a.close.send.get(newSeq[byte]()))
 
@@ -448,6 +475,7 @@ proc onFrame(
           consumer: h.runtime,
           params: h.hello,
           channel: h.binding,
+          certDeadlineMs: h.cert_deadline_ms,
         )
       )
       return
@@ -465,13 +493,34 @@ proc onFrame(
     let x = msg.arm_lcn_Rch_rc_in
     let k = (m.run, x.id)
     conns.withValue(k, c):
-      if c.admitted and not c.ending and not c.route:
-        r.act(k, c[], c.session.receive(x.frame))
+      if c.admitted and not c.ending:
+        if c.route:
+          # [SPEC TRANSPORT §3.5] Intercepted SessionRenewal / wrong-direction
+          # SessionRenewalResult on an established remote provider session.
+          let act = c.renewal.receive(x.frame, r.limits)
+          case act.kind
+          of rcaClose:
+            r.endConn(k, c[], act.close.send.get(newSeq[byte]()))
+          of rcaEvaluate:
+            r.queue(
+              Job(
+                kind: jbRouteRenew,
+                key: c.key,
+                run: k[0],
+                conn: k[1],
+                token: c.token,
+                params: act.ticket,
+              )
+            )
+        else:
+          r.act(k, c[], c.session.receive(x.frame))
   of K.lcn_Rch_conn_closed:
     let k = (m.run, msg.arm_lcn_Rch_conn_closed.id)
     var c: Conn
     if conns.pop(k, c):
-      if not c.route:
+      if c.route:
+        c.renewal.close()
+      else:
         c.session.lose()
       if c.token.len > 0:
         r.queue(Job(kind: jbClosed, token: c.token))
@@ -542,6 +591,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
         if m.code == ecOk:
           c.token = m.token
           c.admitted = true
+          c.renewal = calleeRenewal(enabled = true)
           # [G414] `response` is what a leg that cannot be opened answers.
           r.send(
             k[0],
@@ -563,6 +613,18 @@ proc sessionMain(r: RemoteRc) {.thread.} =
         conns.del(k)
       elif not found and m.code == ecOk:
         r.queue(Job(kind: jbClosed, token: m.token))
+    of ikRouteRenewed:
+      dec r.busy
+      let k = (m.run, m.conn)
+      conns.withValue(k, c):
+        if not c.ending and c.route and c.admitted:
+          let bytes =
+            if m.ok:
+              c.renewal.commitOk(m.expiresAt)
+            else:
+              c.renewal.commitErr(m.failure)
+          if bytes.isSome:
+            r.send(k[0], toMessage(LcnRchRcOut(id: k[1], frame: bytes.get)))
     of ikDone:
       dec r.busy
       let k = (m.run, m.conn)

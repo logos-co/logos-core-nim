@@ -2706,6 +2706,145 @@ when defined(posix) or defined(windows):
       r.close()
       f.finish()
 
+  suite "run.remote-routes: Phase 3C established provider SessionRenewal (TRANSPORT §3.5; RUNTIME §9.3.16)":
+    teardown:
+      leftover()
+
+    test "[TRANSPORT §3.5] [RUNTIME §9.3.16] target SessionRenewal extends live session past predecessor expiry, rejects replayed ticket preserving predecessor, narrows active subscriptions with NOT_AUTHORISED, and closes on wrong counter":
+      let f = newFx()
+      defer:
+        f.finish()
+      setScript(
+        allow("establish-route", validMs = GrantMs),
+        allow("call", validMs = Everything),
+        allow("subscribe-event", validMs = Everything),
+      )
+      var rc = f.rcOpen()
+      defer:
+        rc.close()
+      let routes = rc.established("p3c-sr-1")
+      let route = routes[0].route
+      let (ok0, s0) = f.session(routes[0].ticketOf)
+      require ok0 == ecOk
+      var k = s0
+      defer:
+        k.close()
+
+      # Subscribe to meter.changed_event on the live provider session.
+      let subFrame = k.c.subscribe(1'u64, "meter.changed_event").tryGet
+      require (waitFor k.s.writeFrame(subFrame)).isOk
+      let subResRaw = k.s.readWithin(AnswerMs).tryGet
+      require subResRaw.isSome
+      let subEvs = k.c.receive(subResRaw.get)
+      check subEvs.len == 1 and subEvs[0].kind == ceSubscription and
+        subEvs[0].failure.isNone
+
+      # Renew route with a much longer expiry and drive SessionRenewal (exchange=0, revision=0).
+      setScript(
+        allow("renew-route", validMs = 600_000),
+        allow("call", validMs = Everything),
+        allow("subscribe-event", validMs = Everything),
+      )
+      let (rcode1, ren1) = rc.renew("p3c-sr-r1", route)
+      require rcode1 == ecOk
+      let tk1 = ren1.ticketOf
+      require tk1.len == 32
+      let sr0 = encodeMessage(
+        Message(
+          kind: mkSessionRenewal,
+          sessionRenewal: SessionRenewal(exchange: 0, revision: 0, ticket: tk1),
+        )
+      ).tryGet
+      require (waitFor k.s.writeFrame(sr0)).isOk
+      let res0Raw = k.s.readWithin(AnswerMs).tryGet
+      require res0Raw.isSome
+      let res0 = decodeMessage(res0Raw.get, defaultLimits().payloadDepth).tryGet
+      check res0.kind == mkSessionRenewalResult
+      check res0.sessionRenewalResult.ok
+      check res0.sessionRenewalResult.exchange == 0'u64
+      check res0.sessionRenewalResult.revision == 1'u64
+      check res0.sessionRenewalResult.expiresAt > routes[0].expires_at.get
+
+      # Replaying the consumed ticket at exchange=1, revision=1 MUST be refused
+      # with NOT_AUTHORISED (revision unchanged = 1) while preserving predecessor!
+      let srReplay = encodeMessage(
+        Message(
+          kind: mkSessionRenewal,
+          sessionRenewal: SessionRenewal(exchange: 1, revision: 1, ticket: tk1),
+        )
+      ).tryGet
+      require (waitFor k.s.writeFrame(srReplay)).isOk
+      let repRaw = k.s.readWithin(AnswerMs).tryGet
+      require repRaw.isSome
+      let repMsg = decodeMessage(repRaw.get, defaultLimits().payloadDepth).tryGet
+      check repMsg.kind == mkSessionRenewalResult
+      check not repMsg.sessionRenewalResult.ok
+      check repMsg.sessionRenewalResult.exchange == 1'u64
+      check repMsg.sessionRenewalResult.revision == 1'u64
+      check repMsg.sessionRenewalResult.failure.code == ecNotAuthorised
+      # Predecessor session is still alive after refusal!
+      let rAlive = k.read(3)
+      check rAlive.ok and rAlive.reading.reading.value == 30
+
+      # Narrow authority: drop subscribe-event and call while allowing renew-route,
+      # then send SessionRenewal (exchange=2, revision=1). Target MUST accept
+      # renewal and immediately emit SubscriptionEnd { code: NOT_AUTHORISED },
+      # and reject subsequent `read` with NOT_AUTHORISED!
+      setScript(
+        allow("renew-route", validMs = 600_000),
+        Rule(what: "subscribe-event", verdict: vDeny, validMs: Everything),
+        Rule(what: "call", verdict: vDeny, validMs: Everything),
+      )
+      check publish(PolicyChangedName, policyChanged(0, 1))
+      let (rcode2, ren2) = rc.renew("p3c-sr-r2", route)
+      require rcode2 == ecOk
+      let sr2 = encodeMessage(
+        Message(
+          kind: mkSessionRenewal,
+          sessionRenewal:
+            SessionRenewal(exchange: 2, revision: 1, ticket: ren2.ticketOf),
+        )
+      ).tryGet
+      require (waitFor k.s.writeFrame(sr2)).isOk
+      # Read both SessionRenewalResult-ok and SubscriptionEnd(NOT_AUTHORISED)
+      # (either ordering is valid since SubscriptionEnd is queued on the local leg).
+      var sawOk = false
+      var sawSubEnd = false
+      for _ in 0 ..< 4:
+        if sawOk and sawSubEnd:
+          break
+        let fRaw = k.s.readWithin(AnswerMs).tryGet
+        if fRaw.isNone:
+          break
+        let dm = decodeMessage(fRaw.get, defaultLimits().payloadDepth).tryGet
+        if dm.kind == mkSessionRenewalResult:
+          check dm.sessionRenewalResult.ok
+          check dm.sessionRenewalResult.exchange == 2'u64
+          check dm.sessionRenewalResult.revision == 2'u64
+          sawOk = true
+        elif dm.kind == mkSubscriptionEnd:
+          check dm.subscriptionEnd.id == 1'u64
+          check dm.subscriptionEnd.failure.code == ecNotAuthorised
+          sawSubEnd = true
+      check sawOk
+      check sawSubEnd
+      # Subsequent call to dropped method is rejected with NOT_AUTHORISED.
+      let rDropped = k.read(3)
+      check not rDropped.ok and rDropped.code == ecNotAuthorised
+
+      # Wrong exchange counter closes the session with ProtocolError(INVALID_PARAMS).
+      let srBad = encodeMessage(
+        Message(
+          kind: mkSessionRenewal,
+          sessionRenewal:
+            SessionRenewal(exchange: 99, revision: 2, ticket: ren2.ticketOf),
+        )
+      ).tryGet
+      require (waitFor k.s.writeFrame(srBad)).isOk
+      let ending = k.s.endOf(AnswerMs)
+      check ending.ended
+      check ending.code == Opt.some(ecInvalidParams)
+
   freeContexts()
   for p in [srv, a, c, expired, revoked, stranger]:
     p.free()

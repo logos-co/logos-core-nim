@@ -39,6 +39,7 @@
 import chronos
 import results
 from logos_sdk_common/iface/outcome import ErrorCode
+from ../transport/envelope import MessageKind, peekKind
 import ../transport/framing
 import ../transport/io/[api, peercred, sock]
 import ../transport/tls/stream
@@ -62,6 +63,16 @@ type
   LegFailure* = object
     mismatch*: bool ## the connected peer is not `LegPeer`: TRANSPORT_ERROR (TRN-0190)
     msg*: string
+
+  RelayControlFn* = proc(body: seq[byte]) {.gcsafe, raises: [].}
+    ## [SPEC TRANSPORT §3.5] Intercepts established remote provider session
+    ## renewal control frames (`SessionRenewal` / `SessionRenewalResult`) so
+    ## they go to the Runtime control plane rather than the local provider/module leg.
+
+func isRenewalControlFrame*(body: openArray[byte]): bool =
+  let k = peekKind(body)
+  k == Opt.some(uint64(ord(mkSessionRenewal))) or
+    k == Opt.some(uint64(ord(mkSessionRenewalResult)))
 
 const
   LegConnectMs* = 10_000
@@ -210,7 +221,9 @@ proc readLeg*(
       return Opt.none(seq[byte])
   return Opt.some(body)
 
-proc up(s: TlsStream, leg: LegTransport) {.async: (raises: []).} =
+proc up(
+    s: TlsStream, leg: LegTransport, onTlsControl: RelayControlFn = nil
+) {.async: (raises: []).} =
   ## The connection's frames to the leg, until either ends.
   while true:
     var f: Result[Opt[TlsFrame], string]
@@ -220,9 +233,13 @@ proc up(s: TlsStream, leg: LegTransport) {.async: (raises: []).} =
       break
     if f.isErr or f.get.isNone:
       break
+    let body = f.get.get.body
+    if onTlsControl != nil and isRenewalControlFrame(body):
+      onTlsControl(body)
+      continue
     var sent = false
     try:
-      sent = await leg.writeLeg(f.get.get.body)
+      sent = await leg.writeLeg(body)
     except CancelledError:
       discard
     if not sent:
@@ -230,7 +247,9 @@ proc up(s: TlsStream, leg: LegTransport) {.async: (raises: []).} =
   await leg.closeWait()
   await s.close()
 
-proc down(s: TlsStream, leg: LegTransport, limit: uint32) {.async: (raises: []).} =
+proc down(
+    s: TlsStream, leg: LegTransport, limit: uint32, rejectLegControl = false
+) {.async: (raises: []).} =
   ## The leg's frames to the connection, its Hello answer first, until either
   ## ends.
   while true:
@@ -240,6 +259,10 @@ proc down(s: TlsStream, leg: LegTransport, limit: uint32) {.async: (raises: []).
     except CancelledError:
       break
     if body.isNone:
+      break
+    if rejectLegControl and isRenewalControlFrame(body.get):
+      # [SPEC TRANSPORT §3.5] A local leg must never emit SessionRenewal or
+      # SessionRenewalResult onto the remote TLS stream.
       break
     var sent: Result[void, string]
     try:
@@ -252,17 +275,26 @@ proc down(s: TlsStream, leg: LegTransport, limit: uint32) {.async: (raises: []).
   await leg.closeWait()
 
 proc relayStreams*(
-    s: TlsStream, leg: LegTransport, limit: uint32
+    s: TlsStream,
+    leg: LegTransport,
+    limit: uint32,
+    onTlsControl: RelayControlFn = nil,
+    rejectLegControl = false,
 ) {.async: (raises: []).} =
   ## [G414, G416] Relays frames both ways between `s` and `leg` until either
   ## side ends; both are closed when this returns.
-  let u = up(s, leg)
-  let d = down(s, leg, limit)
+  let u = up(s, leg, onTlsControl)
+  let d = down(s, leg, limit, rejectLegControl)
   await u
   await d
 
 proc relay*(
-    s: TlsStream, leg: LegTransport, hello: seq[byte], limit: uint32
+    s: TlsStream,
+    leg: LegTransport,
+    hello: seq[byte],
+    limit: uint32,
+    onTlsControl: RelayControlFn = nil,
+    rejectLegControl = false,
 ) {.async: (raises: []).} =
   ## [G414] Sends `hello` on the leg, then relays both ways until either side
   ## ends; both are closed when this returns. `limit` bounds a frame read
@@ -276,6 +308,6 @@ proc relay*(
   if not sent:
     await leg.closeWait()
     return
-  await relayStreams(s, leg, limit)
+  await relayStreams(s, leg, limit, onTlsControl, rejectLegControl)
 
 {.pop.}

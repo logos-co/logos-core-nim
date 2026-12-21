@@ -435,6 +435,7 @@ when defined(posix) or defined(windows):
       srcEventBound*: int ## [G710] 0: `newRemoteSrc`'s own
       srcEnrolled*: seq[Party] ## default: @[dst]
       srcStopDeadlineMs*: int
+      srcOpenTimeoutMs*: int
       srcFacades*: seq[RemoteFacadeConfig]
       srcFacadeFreshnessMs*: uint32
       srcMaxContinuationHops*: uint8
@@ -526,7 +527,11 @@ when defined(posix) or defined(windows):
     # times `Slow`, never more than three times (four for the open; with
     # TSan's 10 an unanswered call would wait 30 s at the default freshness)
     let pairRefreshCapMs = 5_000 * min(Slow, 3)
-    let pairOpenTimeoutMs = 15_000 * min(Slow, 4)
+    let pairOpenTimeoutMs =
+      if opts.srcOpenTimeoutMs > 0:
+        opts.srcOpenTimeoutMs
+      else:
+        15_000 * min(Slow, 4)
     var pairTls = defaultTlsConfig()
     pairTls.handshakeTimeoutMs = 10_000 * min(Slow, 3)
     let rExe = remoteProgram()

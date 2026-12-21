@@ -59,6 +59,14 @@ when defined(lcnTestHooks):
 
   testHooksMarker("remotesrc")
 
+  var wallOffsetMsForTests: Atomic[int64]
+
+  proc setRemoteSrcWallOffsetMsForTests*(ms: int64) =
+    wallOffsetMsForTests.store(ms, moRelease)
+
+  proc resetRemoteSrcWallOffsetMsForTests*() =
+    wallOffsetMsForTests.store(0'i64, moRelease)
+
 type
   BindingPhase = enum
     bpOpen
@@ -89,6 +97,7 @@ type
     failure: InvocationFailure
     u64: uint64
     u64b: uint64
+    sharedConn: uint64
     flag: bool
     textA: string
     textB: string
@@ -100,6 +109,8 @@ type
     root: Digest
     access: LogosNSRuntimeControlRouteAccess
     expiresAt: Opt[uint64]
+    sessionExpiresAt: Opt[uint64]
+    sessionValidForMs: Opt[uint64]
     gate: ptr CbGate ## a reference the caller drops
 
   PendingCall = ref object
@@ -173,6 +184,40 @@ type
     cause: FailCause ## what its expiry shows
     reply: ptr Channel[SrcReply]
 
+  PendingSessionRenewal = ref object
+    route: RemoteSourceRoute
+    routeId: string
+    consumer: string
+    attempt: string
+    targetRuntime: string
+    exchange: uint64
+    baseResp: LogosNSRuntimeControlRenewRouteResponse
+    startWallMs: uint64
+    startMono: MonoTime
+    deadline: MonoTime
+    abandoned: bool
+    asyncId: Opt[uint64]
+    reply: ptr Channel[SrcReply]
+
+  LiveRemoteSession = ref object
+    run: uint64
+    connId: uint64
+    tportConn: uint64
+    hosted: bool
+    open: bool
+    renewal: CallerRenewal
+    invBindingBytes: seq[byte]
+    certDeadlineMs: Opt[uint64]
+    certObservedWallMs: uint64
+    certObservedMono: MonoTime
+    lastRenewStartWallMs: uint64
+    lastRenewStartMono: MonoTime
+    lastTargetObsWallMs: uint64
+    lastTargetObsMono: MonoTime
+    expiresAtWallMs: Opt[uint64]
+    expiresAtMono: Opt[MonoTime]
+    pendingRenewal: PendingSessionRenewal
+
   RemoteSourceRoute* = ref object
     routeId*: string
     consumer*: string
@@ -188,6 +233,8 @@ type
     selectedContract*: Digest
     access*: LogosNSRuntimeControlRouteAccess
     expiresAt*: Opt[uint64]
+    expiresObservedWallMs*: uint64
+    expiresObservedMono*: MonoTime
     descHost*: string
     descPort*: uint16
     descServerName*: string
@@ -206,8 +253,13 @@ type
       ## [5-7b] facade target process key; empty for continuation/connect_remote
     state*: RouteState
     sessions*: seq[tuple[run, connId: uint64]]
+    live*: LiveRemoteSession
+    opening*: bool
+    openWaiters*: seq[ptr Channel[SrcReply]]
 
   OpenedSession* = object
+    reused*: bool
+    sharedConn*: uint64
     legPath*: string
     hasLegFd*: bool
     legFd*: cint
@@ -215,6 +267,8 @@ type
     provider*: string
     accessBytes*: seq[byte]
     expiresAt*: Opt[uint64]
+    sessionExpiresAt*: Opt[uint64]
+    sessionValidForMs*: Opt[uint64]
     run*: uint64
     connId*: uint64
     remoteUseTarget*: string
@@ -249,15 +303,21 @@ type
 
   EngineJob = object
     ## What only another thread than the actor and the Runtime thread may ask
-    ## the engine: to close a route, or to evaluate a binding again.
+    ## the engine: to close a route, evaluate a binding again, update logical
+    ## route expiry, or install a confirmed async remote SessionRenewal.
     stop: bool
+    renewSession: bool
+    updateRouteExpiry: bool
     closeCode: ErrorCode
     consumer, attempt, route: string
     asyncId: uint64 ## the call whose completion waits for it; 0: none
     bid, authSeq: uint64
+    run, connId, revision, targetExpiresAt: uint64
+    expiresAt: Opt[uint64]
     target: string
     root: Digest
     bindingBytes: seq[byte]
+    respBytes: seq[byte]
 
   AuthVerdict = enum ## What an evaluation says of a binding's scope (G574).
     avFailed ## no decision
@@ -288,6 +348,11 @@ type
     smPeekRouteForSession
     smPopRouteForSession
     smRecordSession
+    smBindSessionConn
+    smCancelOpenSession
+    smLinkClosed
+    smInstallRenewal
+    smCompleteAsyncRenew
     smHasRoute
     smHasLocalRenewableRoute
     smLookupForward
@@ -307,6 +372,7 @@ type
     reply: ptr Channel[SrcReply]
     u64: uint64
     u64b: uint64
+    u64c: uint64
     port: uint16
     flag: bool
     textA: string
@@ -362,6 +428,7 @@ type
     lastCalls: Table[(uint64, uint64), LastCalls] ## connections without a binding
     openWaiters: Table[(uint64, uint64), OpenWaiter]
     sessionRunByConn: Table[(uint64, uint64), string] ## (run, connId) -> targetRuntime
+    sessionByConn: Table[(uint64, uint64), RemoteSourceRoute]
     routes: Table[(string, string), RemoteSourceRoute] ## (consumer, routeId)
     asyncs: Table[uint64, AsyncEntry]
     lanes: Table[(string, string), array[LaneKind, ptr CbLane]]
@@ -383,6 +450,11 @@ type
     nextFree: ptr SrcReplySlot
     nextAll: ptr SrcReplySlot
 
+  ClosedConnNode = object
+    conn: uint64
+    closeRemote: bool
+    next: ptr ClosedConnNode
+
   RemoteSrcObj = object
     engine: Engine
     sup: RemoteSupervisor
@@ -400,6 +472,8 @@ type
     slotLock: Lock
     freeSlots: ptr SrcReplySlot
     allSlots: ptr SrcReplySlot
+    closedLock: Lock
+    closedConns: ptr ClosedConnNode
     actorThread: Thread[ptr RemoteSrcObj]
     engineThread, closeThread: Thread[ptr RemoteSrcObj]
     actorStarted: bool
@@ -502,10 +576,54 @@ proc tell(r: RemoteSrc, m: sink SrcMsg) =
 
 proc postEngine(r: RemoteSrc, j: sink EngineJob) =
   if r.engineStarted:
-    if j.bid != 0:
+    if j.bid != 0 or j.renewSession or j.updateRouteExpiry:
       r.engineJobs.send(j)
     else:
       r.closeJobs.send(j)
+
+proc markConnClosed(r: RemoteSrc, conn: uint64, closeRemote: bool) =
+  if r == nil or conn == 0:
+    return
+  withLock r.closedLock:
+    var cur = r.closedConns
+    while cur != nil:
+      if cur.conn == conn:
+        cur.closeRemote = cur.closeRemote or closeRemote
+        return
+      cur = cur.next
+    let node = createShared(ClosedConnNode)
+    node.conn = conn
+    node.closeRemote = closeRemote
+    node.next = r.closedConns
+    r.closedConns = node
+
+proc takeClosedConn(r: RemoteSrc, conn: uint64, closeRemote: var bool): bool =
+  if r == nil or conn == 0:
+    return false
+  withLock r.closedLock:
+    var p = addr r.closedConns
+    while p[] != nil:
+      let cur = p[]
+      if cur.conn == conn:
+        closeRemote = cur.closeRemote
+        p[] = cur.next
+        freeShared(cur)
+        return true
+      p = addr cur.next
+  false
+
+proc forgetClosedConn(r: RemoteSrc, conn: uint64) =
+  var ignored = false
+  discard r.takeClosedConn(conn, ignored)
+
+proc freeClosedConns(r: RemoteSrc) =
+  withLock r.closedLock:
+    var cur = r.closedConns
+    while cur != nil:
+      let next = cur.next
+      freeShared(cur)
+      cur = next
+    r.closedConns = nil
 
 proc encodeBindingInput*(
     runtimeId, host: string, port: uint16, serverName = "", profile = RemoteTlsTcp
@@ -546,9 +664,50 @@ proc encodeBindingInput*(
 proc nowWallMs(): uint64 =
   let t = getTime()
   let s = t.toUnix()
-  if s <= 0:
+  let base =
+    if s <= 0:
+      0'i64
+    else:
+      s * 1000'i64 + int64(t.nanosecond div 1_000_000)
+  when defined(lcnTestHooks):
+    let shifted = base + wallOffsetMsForTests.load(moAcquire)
+    if shifted <= 0:
+      return 0'u64
+    uint64(shifted)
+  else:
+    if base <= 0:
+      return 0'u64
+    uint64(base)
+
+func clampedRemainingMs*(
+    deadlineWallMs, nowWallMs, observedWallMs: uint64, observedMono, nowMono: MonoTime
+): uint64 =
+  ## [SPEC RUNTIME §9.3.16; CORE3C-F3] Remaining validity in ms clamped
+  ## against both the current wall clock and monotonic elapsed time since
+  ## `deadlineWallMs` was observed at `(observedWallMs, observedMono)`.
+  if deadlineWallMs <= nowWallMs or deadlineWallMs <= observedWallMs:
     return 0'u64
-  uint64(s) * 1000'u64 + uint64(t.nanosecond div 1_000_000)
+  let wallRem = deadlineWallMs - nowWallMs
+  let initRem = deadlineWallMs - observedWallMs
+  let elapsedNs =
+    if nowMono > observedMono:
+      nowMono.ticks - observedMono.ticks
+    else:
+      0'i64
+  let elapsedMs = uint64(elapsedNs div 1_000_000'i64)
+  let monoRem =
+    if initRem > elapsedMs:
+      initRem - elapsedMs
+    else:
+      0'u64
+  min(wallRem, monoRem)
+
+func monoRemainingMs(deadline: Opt[MonoTime], nowMono: MonoTime): Opt[uint64] =
+  if deadline.isNone:
+    return Opt.none(uint64)
+  if deadline.get <= nowMono:
+    return Opt.some(0'u64)
+  Opt.some(uint64((deadline.get.ticks - nowMono.ticks) div 1_000_000'i64))
 
 proc authDeadlines(
     issuedAt: uint64, until: Opt[uint64]
@@ -666,6 +825,84 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
     let j = jobs.recv()
     if j.stop:
       return
+    if j.renewSession:
+      let a = r.authorize(
+        j.consumer, j.attempt, j.target, j.root, j.bindingBytes, fresh = true
+      )
+      let inst = r.ask(
+        SrcMsg(
+          kind: smInstallRenewal,
+          u64: j.run,
+          u64b: j.connId,
+          u64c: j.revision,
+          textA: j.consumer,
+          textB: j.route,
+          bytesA: j.respBytes,
+          authSeq: j.targetExpiresAt,
+          authIssuedAt: a.issuedAt,
+          authUntil: a.until,
+          verdict: a.verdict,
+        )
+      )
+      if inst.ok and inst.flag and r.engine != nil:
+        discard r.engine.call(
+          plumbing.Request(
+            kind: rqUpdateSrcRoute,
+            origin: moduleOrigin(j.consumer),
+            attempt: j.attempt,
+            route: j.route,
+            conn: inst.sharedConn,
+            expiresAt: inst.expiresAt,
+            sessionContinued: true,
+            sessionExpiresAt: inst.sessionExpiresAt,
+            sessionValidForMs: inst.sessionValidForMs,
+            remoteUseTarget: j.target,
+            remoteUseBinding: j.bindingBytes,
+            remoteUseIssuedAt: a.issuedAt,
+            remoteUseUntil: a.until,
+            remoteUseGrants: a.grants,
+          )
+        )
+      elif inst.ok and inst.expiresAt.isSome and r.engine != nil:
+        discard r.engine.call(
+          plumbing.Request(
+            kind: rqUpdateSrcRoute,
+            origin: moduleOrigin(j.consumer),
+            attempt: j.attempt,
+            route: j.route,
+            expiresAt: inst.expiresAt,
+            sessionContinued: false,
+          )
+        )
+      r.tell(
+        SrcMsg(
+          kind: smCompleteAsyncRenew,
+          u64: j.asyncId,
+          flag: inst.ok,
+          bytesA: inst.bytes,
+          textA: inst.msg,
+        )
+      )
+      continue
+    if j.updateRouteExpiry:
+      if j.expiresAt.isSome and r.engine != nil:
+        discard r.engine.call(
+          plumbing.Request(
+            kind: rqUpdateSrcRoute,
+            origin: moduleOrigin(j.consumer),
+            attempt: j.attempt,
+            route: j.route,
+            expiresAt: j.expiresAt,
+            sessionContinued: false,
+          )
+        )
+      if j.asyncId != 0:
+        r.tell(
+          SrcMsg(
+            kind: smCompleteAsyncRenew, u64: j.asyncId, flag: true, bytesA: j.respBytes
+          )
+        )
+      continue
     if j.bid != 0:
       let a = r.authorize(
         j.consumer, j.attempt, j.target, j.root, j.bindingBytes, fresh = true
@@ -1266,6 +1503,158 @@ proc failBinding(
       answer(ps.reply, refusal(code, msg))
   r.unhold(st, b)
 
+func endedFailure(sr: RemoteSourceRoute): InvocationFailure =
+  ## [SPEC RUNTIME §7.5, l.1810] A closed or failed route answers NOT_READY, a
+  ## revoked one NOT_AUTHORISED.
+  InvocationFailure(
+    code: (if sr.state == rtRevoked: ecNotAuthorised else: ecNotReady),
+    message: Opt.some("the remote route is " & $sr.state),
+  )
+
+func continuedOutcome(
+    revision, expiresAt, validForMs: uint64
+): LogosNSRuntimeControlRenewalSessionOutcome =
+  LogosNSRuntimeControlRenewalSessionOutcome(
+    kind:
+      LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_continued,
+    arm_logos_NS_runtime_control_Renewal_session_continued: LogosNSRuntimeControlRenewalSessionContinued(
+      outcome: "continued",
+      revision: revision,
+      expires_at: expiresAt,
+      valid_for_ms: validForMs,
+    ),
+  )
+
+func notContinuedOutcome(): LogosNSRuntimeControlRenewalSessionOutcome =
+  LogosNSRuntimeControlRenewalSessionOutcome(
+    kind:
+      LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued,
+    arm_logos_NS_runtime_control_Renewal_session_not_continued:
+      LogosNSRuntimeControlRenewalSessionNotContinued(outcome: "not-continued"),
+  )
+
+func unconfirmedOutcome(): LogosNSRuntimeControlRenewalSessionOutcome =
+  LogosNSRuntimeControlRenewalSessionOutcome(
+    kind:
+      LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_unconfirmed,
+    arm_logos_NS_runtime_control_Renewal_session_unconfirmed:
+      LogosNSRuntimeControlRenewalSessionUnconfirmed(outcome: "unconfirmed"),
+  )
+
+proc encodeRenewOutcome(
+    resp: LogosNSRuntimeControlRenewRouteResponse,
+    outcome: LogosNSRuntimeControlRenewalSessionOutcome,
+): Result[seq[byte], InvocationFailure] =
+  var copyResp = resp
+  copyResp.session = Opt.some(outcome)
+  let enc = encode(copyResp).valueOr:
+    return err(
+      InvocationFailure(
+        code: ecModule,
+        message: Opt.some("cannot encode renew_route response: " & error),
+      )
+    )
+  ok(enc)
+
+proc wakeOpenWaiters(sr: RemoteSourceRoute, ans: SrcReply) =
+  if sr == nil or sr.openWaiters.len == 0:
+    return
+  var waiters = move sr.openWaiters
+  sr.openWaiters.setLen(0)
+  for w in waiters.mitems:
+    answer(w, ans)
+
+proc completePendingRenewal(
+    r: RemoteSrc,
+    st: var ActorState,
+    p: PendingSessionRenewal,
+    outcome: LogosNSRuntimeControlRenewalSessionOutcome,
+) =
+  if p == nil or p.abandoned:
+    return
+  let enc = encodeRenewOutcome(p.baseResp, outcome)
+  if p.reply != nil:
+    if enc.isOk:
+      answer(
+        p.reply,
+        SrcReply(
+          ok: true,
+          bytes: enc.get,
+          textA: p.routeId,
+          expiresAt: p.baseResp.route.expires_at,
+        ),
+      )
+    else:
+      answer(p.reply, SrcReply(ok: false, failure: enc.error))
+  elif p.asyncId.isSome:
+    let a = st.asyncs.getOrDefault(p.asyncId.get)
+    if a != nil and not a.posted:
+      if enc.isOk and p.baseResp.route.expires_at.isSome and r.engineStarted:
+        r.postEngine(
+          EngineJob(
+            updateRouteExpiry: true,
+            consumer: p.consumer,
+            attempt: p.attempt,
+            route: p.routeId,
+            asyncId: p.asyncId.get,
+            expiresAt: p.baseResp.route.expires_at,
+            respBytes: enc.get,
+          )
+        )
+      else:
+        r.complete(st, a, enc)
+
+proc closeLiveSession(
+    r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute, closeRemote = true
+) =
+  if sr == nil:
+    return
+  let live = sr.live
+  if live != nil:
+    sr.live = nil
+    live.open = false
+    live.renewal.close()
+    st.sessionByConn.del((live.run, live.connId))
+    if closeRemote:
+      r.sup.post(live.run, [toMessage(LcnRchCloseConn(id: live.connId))])
+    let p = live.pendingRenewal
+    live.pendingRenewal = nil
+    if p != nil and not p.abandoned:
+      r.completePendingRenewal(st, p, unconfirmedOutcome())
+  if sr.opening:
+    sr.opening = false
+    let f =
+      if sr.state != rtReady:
+        sr.endedFailure
+      else:
+        InvocationFailure(
+          code: ecNotReady, message: Opt.some("the remote provider session closed")
+        )
+    wakeOpenWaiters(sr, SrcReply(ok: false, code: f.code, failure: f))
+
+proc fenceLiveIfClosed(r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute) =
+  ## [SPEC RUNTIME §4.1, §9.3.16; CORE3C-F2] Synchronously fences `sr.live` if
+  ## `engine.nim` has already released/closed `sr.live.tportConn` before the
+  ## async `smLinkClosed` message was dequeued by `actorMain`.
+  if sr == nil or sr.live == nil or sr.live.tportConn == 0:
+    return
+  var closeRem = false
+  if r.takeClosedConn(sr.live.tportConn, closeRem):
+    r.closeLiveSession(st, sr, closeRemote = closeRem)
+
+proc liveBoundsElapsed(live: LiveRemoteSession): bool =
+  if live == nil or not live.open:
+    return true
+  let wallNow = nowWallMs()
+  let monoNow = getMonoTime()
+  if live.expiresAtMono.isSome and monoNow >= live.expiresAtMono.get:
+    return true
+  if live.expiresAtWallMs.isSome and wallNow >= live.expiresAtWallMs.get:
+    return true
+  if live.certDeadlineMs.isSome and wallNow >= live.certDeadlineMs.get:
+    return true
+  false
+
 proc intercept(
   r: RemoteSrc,
   st: var ActorState,
@@ -1279,6 +1668,8 @@ proc intercept(
   bare: string,
   reqBytes, respBytes: seq[byte],
   viaLocalRenew: bool,
+  syncReply: var ptr Channel[SrcReply],
+  asyncId = Opt.none(uint64),
 ): SrcReply
 
 proc handleAsyncResponse(
@@ -1293,6 +1684,7 @@ proc handleAsyncResponse(
     r.complete(st, a, outcome)
     return
   let b = a.binding
+  var nilReply: ptr Channel[SrcReply] = nil
   let kept = r.intercept(
     st,
     (
@@ -1303,9 +1695,14 @@ proc handleAsyncResponse(
     a.params,
     outcome.get,
     viaLocalRenew = false,
+    syncReply = nilReply,
+    asyncId = Opt.some(a.id),
   )
   if not kept.ok:
     r.complete(st, a, Result[seq[byte], InvocationFailure].err(kept.failure))
+  elif kept.u64 == 1'u64:
+    # Deferred: SessionRenewal exchange in flight on live provider session.
+    discard
   elif kept.flag and r.engineStarted:
     # The engine closes its own record of the route before the completion.
     a.response = outcome.get
@@ -1314,6 +1711,21 @@ proc handleAsyncResponse(
         consumer: b.consumer, attempt: b.attempt, route: kept.textA, asyncId: a.id
       )
     )
+  elif a.bare == "renew_route" and kept.expiresAt.isSome and kept.textA.len > 0 and
+      r.engineStarted:
+    r.postEngine(
+      EngineJob(
+        updateRouteExpiry: true,
+        consumer: b.consumer,
+        attempt: b.attempt,
+        route: kept.textA,
+        asyncId: a.id,
+        expiresAt: kept.expiresAt,
+        respBytes: (if kept.bytes.len > 0: kept.bytes else: outcome.get),
+      )
+    )
+  elif kept.bytes.len > 0:
+    r.complete(st, a, Result[seq[byte], InvocationFailure].ok(kept.bytes))
   else:
     r.complete(st, a, outcome)
 
@@ -1422,16 +1834,10 @@ proc handleRcFrame(
         else:
           ecModule
       r.endSub(st, b, ev.id, code)
+    of ceSessionRenewalResult:
+      discard
     of ceClose:
       r.failBinding(st, b, ecTransport, "the remote Runtime Control connection closed")
-
-func endedFailure(sr: RemoteSourceRoute): InvocationFailure =
-  ## [SPEC RUNTIME §7.5, l.1810] A closed or failed route answers NOT_READY, a
-  ## revoked one NOT_AUTHORISED.
-  InvocationFailure(
-    code: (if sr.state == rtRevoked: ecNotAuthorised else: ecNotReady),
-    message: Opt.some("the remote route is " & $sr.state),
-  )
 
 proc closeAtTarget(r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute) =
   ## [SPEC RUNTIME l.3121-3123, l.3202-3204; G697] Asks the Runtime that owns
@@ -1474,6 +1880,7 @@ proc endAttemptRoutes(
       sr.state = state
       sr.ticketSpent = true
       wipe(sr.ticket)
+      r.closeLiveSession(st, sr, closeRemote = true)
       r.closeAtTarget(st, sr)
 
 func otherRuntimes(): InvocationFailure =
@@ -1511,6 +1918,8 @@ proc retainRoute(
     # stays ended, whatever the Runtime that owns it still answers.
     wipe(v.ticket)
     return err(existing.endedFailure)
+  let obsWall = nowWallMs()
+  let obsMono = getMonoTime()
   if existing != nil:
     wipe(existing.ticket)
     existing.targetRcHost = rcHost
@@ -1522,6 +1931,8 @@ proc retainRoute(
     existing.selectedContract = v.contract
     existing.access = rec.access
     existing.expiresAt = Opt.some(v.expiresAt)
+    existing.expiresObservedWallMs = obsWall
+    existing.expiresObservedMono = obsMono
     existing.descHost = v.host
     existing.descPort = v.port
     existing.descServerName = v.serverName
@@ -1549,6 +1960,8 @@ proc retainRoute(
       selectedContract: v.contract,
       access: rec.access,
       expiresAt: Opt.some(v.expiresAt),
+      expiresObservedWallMs: obsWall,
+      expiresObservedMono: obsMono,
       descHost: v.host,
       descPort: v.port,
       descServerName: v.serverName,
@@ -1603,6 +2016,8 @@ proc keepReplayed(
     selectedContract: root,
     access: rec.access,
     expiresAt: rec.expires_at,
+    expiresObservedWallMs: nowWallMs(),
+    expiresObservedMono: getMonoTime(),
     descProvider: rec.module,
     descRuntime: targetRuntime,
     ticketSpent: true,
@@ -1623,6 +2038,8 @@ proc intercept(
     bare: string,
     reqBytes, respBytes: seq[byte],
     viaLocalRenew: bool,
+    syncReply: var ptr Channel[SrcReply],
+    asyncId = Opt.none(uint64),
 ): SrcReply =
   ## What a response of `establish_route`, `renew_route` or `close_route` says
   ## of the consumer's routes is kept before the consumer gets it. `flag`: the
@@ -1639,7 +2056,96 @@ proc intercept(
   of "renew_route":
     var resp = LogosNSRuntimeControlRenewRouteResponse.decode(respBytes).valueOr:
       return SrcReply(ok: true)
-    routes.add(move resp.route)
+    # [SPEC RUNTIME §9.3.16] An inter-Runtime renew_route_response MUST omit
+    # `session`; receiving `session` fails with TRANSPORT_ERROR without
+    # starting a session-renewal exchange.
+    if resp.session.isSome:
+      resp.route.wipeTicket()
+      return SrcReply(
+        ok: false,
+        failure: InvocationFailure(
+          code: ecTransport,
+          message: Opt.some("inter-Runtime renew_route_response must omit session"),
+        ),
+      )
+    if resp.route.state.kind != LogosNSRuntimeControlRouteStateKind.Ready:
+      return SrcReply(ok: true)
+    if resp.route.invocation.isNone:
+      # Replay: retain/check route, return `session: { outcome: "unconfirmed" }`.
+      let kept = st.keepReplayed(
+        b.consumer, b.attempt, b.targetRuntime, b.host, b.serverName, b.port, b.root,
+        b.bindingBytes, resp.route,
+      )
+      if kept.isErr:
+        return SrcReply(ok: false, failure: kept.error)
+      let enc = encodeRenewOutcome(resp, unconfirmedOutcome()).valueOr:
+        return SrcReply(ok: false, failure: error)
+      return SrcReply(
+        ok: true, bytes: enc, textA: resp.route.route, expiresAt: resp.route.expires_at
+      )
+    let kept = st.retainRoute(
+      b.consumer, b.attempt, b.targetRuntime, b.host, b.serverName, b.port, b.root,
+      b.bindingBytes, resp.route, viaLocalRenew,
+    )
+    if kept.isErr:
+      resp.route.wipeTicket()
+      return SrcReply(ok: false, failure: kept.error)
+    let sr = st.routes.getOrDefault((b.consumer, resp.route.route))
+    r.fenceLiveIfClosed(st, sr)
+    if sr != nil and sr.live != nil and sr.live.open and sr.live.tportConn != 0 and
+        sr.live.pendingRenewal == nil and not sr.live.liveBoundsElapsed() and
+        sr.live.renewal.canStart() and sr.live.invBindingBytes == sr.invBindingBytes and
+        sr.ticket.len == 32 and not sr.ticketSpent:
+      # [SPEC RUNTIME §9.3.16; TRANSPORT §3.5] Reserve the fresh ticket for
+      # this live session, strip `invocation`, and drive SessionRenewal (10).
+      var tk = move sr.ticket
+      sr.ticket.setLen(0)
+      sr.ticketSpent = true
+      resp.route.wipeTicket()
+      resp.route.invocation = Opt.none(LogosNSRuntimeControlInvocationDescriptor)
+      let exch = sr.live.renewal.exchange
+      let started = sr.live.renewal.start(tk)
+      wipe(tk)
+      if started.isErr:
+        let enc = encodeRenewOutcome(resp, notContinuedOutcome()).valueOr:
+          return SrcReply(ok: false, failure: error)
+        return SrcReply(
+          ok: true,
+          bytes: enc,
+          textA: resp.route.route,
+          expiresAt: resp.route.expires_at,
+        )
+      let frame = started.get
+      let startMono = getMonoTime()
+      let pending = PendingSessionRenewal(
+        route: sr,
+        routeId: sr.routeId,
+        consumer: b.consumer,
+        attempt: b.attempt,
+        targetRuntime: b.targetRuntime,
+        exchange: exch,
+        baseResp: resp,
+        startWallMs: nowWallMs(),
+        startMono: startMono,
+        deadline: startMono + times.initDuration(milliseconds = r.openTimeoutMs),
+        asyncId: asyncId,
+        reply: syncReply,
+      )
+      syncReply = nil
+      sr.live.pendingRenewal = pending
+      r.sup.post(
+        sr.live.run, [toMessage(LcnRchRcOut(id: sr.live.connId, frame: frame))]
+      )
+      return SrcReply(ok: true, u64: 1'u64)
+    # No eligible live session (or exchange already pending / counter at max):
+    # return `not-continued` keeping fresh `invocation` in `resp.route`.
+    let enc = encodeRenewOutcome(resp, notContinuedOutcome()).valueOr:
+      resp.route.wipeTicket()
+      return SrcReply(ok: false, failure: error)
+    resp.route.wipeTicket()
+    return SrcReply(
+      ok: true, bytes: enc, textA: resp.route.route, expiresAt: resp.route.expires_at
+    )
   of "close_route":
     let req = LogosNSRuntimeControlCloseRouteRequest.decode(reqBytes).valueOr:
       return SrcReply(ok: true)
@@ -1649,6 +2155,7 @@ proc intercept(
       sr.state = rtClosed
       sr.ticketSpent = true
       wipe(sr.ticket)
+      r.closeLiveSession(st, sr, closeRemote = true)
       for (srun, sconn) in sr.sessions:
         r.sup.post(srun, [toMessage(LcnRchCloseConn(id: sconn))])
       sr.sessions.setLen(0)
@@ -1702,6 +2209,10 @@ proc hasActiveDeadlines(st: ActorState): bool =
         return true
   for a in st.asyncs.values:
     if a.deadline.isSome:
+      return true
+  for sr in st.routes.values:
+    if sr.live != nil and sr.live.open and
+        (sr.live.pendingRenewal != nil or sr.live.expiresAtMono.isSome):
       return true
   false
 
@@ -1791,6 +2302,21 @@ proc tickDeadlines(r: RemoteSrc, st: var ActorState) =
       st, b, ecTransport, "the remote call exceeded the instance stop deadline (G575)",
       flOwn,
     )
+  var expiredSessions: seq[RemoteSourceRoute]
+  for sr in st.routes.values:
+    if sr.live == nil or not sr.live.open:
+      continue
+    let p = sr.live.pendingRenewal
+    if p != nil and not p.abandoned and now >= p.deadline:
+      # [SPEC TRANSPORT §3.5 l.681-683; RUNTIME §9.3.16] Local caller stopped
+      # waiting; mark abandoned (keeping renewal.inFlight true) and report
+      # `unconfirmed`. Late success closes the session on arrival.
+      r.completePendingRenewal(st, p, unconfirmedOutcome())
+      p.abandoned = true
+    if sr.live.expiresAtMono.isSome and now >= sr.live.expiresAtMono.get:
+      expiredSessions.add(sr)
+  for sr in expiredSessions:
+    r.closeLiveSession(st, sr, closeRemote = true)
   r.reportRefused(st, st.refused.ended(nowMs()))
 
 proc notUsable(b: RemoteBindingObj): Opt[SrcReply] =
@@ -1864,8 +2390,18 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     r.closesOpen.store(0)
     for sr in st.routes.values:
       wipe(sr.ticket)
+      if sr.live != nil:
+        sr.live.open = false
+        sr.live.renewal.close()
+        if sr.live.pendingRenewal != nil and sr.live.pendingRenewal.reply != nil:
+          answer(sr.live.pendingRenewal.reply, closingRefusal())
+        sr.live.pendingRenewal = nil
+        sr.live = nil
+      sr.opening = false
+      wakeOpenWaiters(sr, closingRefusal())
     st.routes.clear()
     st.sessionRunByConn.clear()
+    st.sessionByConn.clear()
     r.reportRefused(st, st.refused.rest)
     return false
   of smOutboundFrame:
@@ -1895,11 +2431,14 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         SrcReply(ok: true, u64: b.id, gate: (if b.once: nil else: retain(b.gate))),
       )
     of K.lcn_Rch_session_ready:
-      let k = (run, decoded.arm_lcn_Rch_session_ready.id)
+      let sready = decoded.arm_lcn_Rch_session_ready
+      let k = (run, sready.id)
       if st.openWaiters.getOrDefault(k) == nil:
         r.lateOpen(k)
       else:
-        r.endWaiter(st, k, SrcReply(ok: true, u64: k[1]))
+        r.endWaiter(
+          st, k, SrcReply(ok: true, u64: k[1], expiresAt: sready.cert_deadline_ms)
+        )
     of K.lcn_Rch_open_failed:
       let f = decoded.arm_lcn_Rch_open_failed
       # The target process's TIMEOUT: the peer authenticated and did not
@@ -1921,6 +2460,80 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         r.handleRcFrame(st, b, x.frame)
       elif (run, x.id) in st.lastCalls:
         r.onLastFrame(st, (run, x.id), x.frame)
+      else:
+        let sr = st.sessionByConn.getOrDefault((run, x.id))
+        r.fenceLiveIfClosed(st, sr)
+        if sr != nil and sr.live != nil and sr.live.open and sr.live.run == run and
+            sr.live.connId == x.id:
+          let act = sr.live.renewal.receive(x.frame, defaultLimits())
+          case act.kind
+          of rceClose:
+            if act.close.send.isSome:
+              r.sup.post(
+                run, [toMessage(LcnRchRcOut(id: x.id, frame: act.close.send.get))]
+              )
+            r.closeLiveSession(st, sr, closeRemote = true)
+          of rceRefused:
+            # [SPEC TRANSPORT §3.5] Refusal preserves the predecessor session.
+            let p = sr.live.pendingRenewal
+            sr.live.pendingRenewal = nil
+            if p != nil and not p.abandoned:
+              r.completePendingRenewal(st, p, notContinuedOutcome())
+          of rceOk:
+            let p = sr.live.pendingRenewal
+            sr.live.pendingRenewal = nil
+            if p == nil or p.abandoned:
+              # [SPEC TRANSPORT §3.5 l.683] Late success after caller abandoned:
+              # MUST close session so caller and callee cannot diverge.
+              r.closeLiveSession(st, sr, closeRemote = true)
+            else:
+              sr.live.lastRenewStartWallMs = p.startWallMs
+              sr.live.lastRenewStartMono = p.startMono
+              sr.live.lastTargetObsWallMs = nowWallMs()
+              sr.live.lastTargetObsMono = getMonoTime()
+              let baseBytes = encode(p.baseResp).valueOr:
+                r.closeLiveSession(st, sr, closeRemote = true)
+                r.completePendingRenewal(st, p, notContinuedOutcome())
+                return true
+              if p.reply != nil:
+                answer(
+                  p.reply,
+                  SrcReply(
+                    ok: true,
+                    flag: true,
+                    u64: sr.live.run,
+                    u64b: sr.live.connId,
+                    sharedConn: act.revision,
+                    expiresAt: Opt.some(act.expiresAt),
+                    textA: sr.routeId,
+                    textB: sr.descRuntime,
+                    root: sr.targetRcRoot,
+                    bytes: baseBytes,
+                    bytesB: sr.live.invBindingBytes,
+                  ),
+                )
+              elif p.asyncId.isSome:
+                if r.engineStarted:
+                  r.postEngine(
+                    EngineJob(
+                      renewSession: true,
+                      consumer: p.consumer,
+                      attempt: p.attempt,
+                      route: p.routeId,
+                      asyncId: p.asyncId.get,
+                      target: sr.descRuntime,
+                      root: sr.targetRcRoot,
+                      bindingBytes: sr.live.invBindingBytes,
+                      run: sr.live.run,
+                      connId: sr.live.connId,
+                      revision: act.revision,
+                      targetExpiresAt: act.expiresAt,
+                      respBytes: baseBytes,
+                    )
+                  )
+                else:
+                  r.closeLiveSession(st, sr, closeRemote = true)
+                  r.completePendingRenewal(st, p, notContinuedOutcome())
     of K.lcn_Rch_conn_closed:
       let id = decoded.arm_lcn_Rch_conn_closed.id
       let k = (run, id)
@@ -1930,6 +2543,11 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       if b != nil:
         b.connOpen = false
         r.failBinding(st, b, ecTransport, "the remote Runtime Control connection ended")
+      let sr = st.sessionByConn.getOrDefault(k)
+      if sr != nil:
+        st.sessionByConn.del(k)
+        if sr.live != nil and sr.live.run == run and sr.live.connId == id:
+          r.closeLiveSession(st, sr, closeRemote = false)
       if k in st.sessionRunByConn:
         let relTarget = st.sessionRunByConn.getOrDefault(k)
         st.sessionRunByConn.del(k)
@@ -1964,6 +2582,13 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         skeys.add(k)
     for k in skeys:
       st.sessionRunByConn.del(k)
+    var liveVictims: seq[RemoteSourceRoute]
+    for k, sr in st.sessionByConn:
+      if k[0] == run:
+        liveVictims.add(sr)
+    for sr in liveVictims:
+      if sr.live != nil and sr.live.run == run:
+        r.closeLiveSession(st, sr, closeRemote = false)
   of smCheckEnroll:
     let okEnr = m.textA in st.enrolled
     answer(m.reply, SrcReply(ok: okEnr, textA: st.localRuntimeId, u64: st.authSeq))
@@ -2113,17 +2738,17 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     b.calls[reqId] = pc
     r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: frame))])
   of smIntercept:
-    answer(
-      m.reply,
-      r.intercept(
-        st,
-        (m.textA, m.textB, m.textC, m.textD, m.textF, m.port, m.root, m.bytesC),
-        m.textE,
-        m.bytesA,
-        m.bytesB,
-        m.flag,
-      ),
+    let res = r.intercept(
+      st,
+      (m.textA, m.textB, m.textC, m.textD, m.textF, m.port, m.root, m.bytesC),
+      m.textE,
+      m.bytesA,
+      m.bytesB,
+      m.flag,
+      syncReply = m.reply,
     )
+    if m.reply != nil:
+      answer(m.reply, res)
   of smPrepareAsync:
     let b = st.bindings.getOrDefault(m.u64)
     let no = b.notUsable
@@ -2412,16 +3037,22 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         ),
       )
       return true
-    # [SPEC RUNTIME l.2889; RUN-0535] Single-use ticket: spent descriptor is
-    # refused locally without opening a connection or offering the ticket again.
-    if sr.ticketSpent or sr.ticket.len == 0:
+    # [SPEC RUNTIME §4.1 l.741-752] Reuse an existing live remote provider
+    # session for `(consumer, route)`, coalesce concurrent opens, or fail with
+    # `NOT_READY` without sending a Hello if neither a live session nor an
+    # unused ticket is available.
+    r.fenceLiveIfClosed(st, sr)
+    let hasLive = sr.live != nil and sr.live.open and not sr.live.liveBoundsElapsed()
+    if not hasLive and not sr.opening and (sr.ticketSpent or sr.ticket.len == 0):
       answer(
         m.reply,
         SrcReply(
           ok: false,
           failure: InvocationFailure(
-            code: ecNotAuthorised,
-            message: Opt.some("the route has no unused ticket; renew_route issues one"),
+            code: ecNotReady,
+            message: Opt.some(
+              "the remote route has no live session and no unused ticket; renew_route issues one"
+            ),
           ),
         ),
       )
@@ -2430,7 +3061,9 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       # [SPEC RUNTIME §9.3.8] Return candidate invocation binding for per-address
       # `remote_use_scope` check BEFORE spending the ticket or dialing.
       let invBinding =
-        if sr.invBindingBytes.len > 0:
+        if hasLive and sr.live.invBindingBytes.len > 0:
+          sr.live.invBindingBytes
+        elif sr.invBindingBytes.len > 0:
           sr.invBindingBytes
         else:
           encodeBindingInput(
@@ -2451,6 +3084,30 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         ),
       )
       return true
+    if hasLive and sr.live.tportConn != 0:
+      answer(
+        m.reply,
+        SrcReply(
+          ok: true,
+          flag: true,
+          u64: sr.live.run,
+          u64b: sr.live.connId,
+          sharedConn: sr.live.tportConn,
+          textB: sr.descProvider,
+          access: sr.access,
+          expiresAt: sr.expiresAt,
+          sessionExpiresAt: sr.live.expiresAtWallMs,
+          sessionValidForMs: monoRemainingMs(sr.live.expiresAtMono, getMonoTime()),
+        ),
+      )
+      return true
+    if sr.opening or hasLive:
+      # Coalesce concurrent `materialize_route` calls onto the single live
+      # session once the first opener binds `tportConn`.
+      sr.openWaiters.add(m.reply)
+      m.reply = nil
+      return true
+    sr.opening = true
     var tk = move sr.ticket
     sr.ticket.setLen(0)
     sr.ticketSpent = true
@@ -2458,6 +3115,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       m.reply,
       SrcReply(
         ok: true,
+        flag: false,
         bytes: move tk,
         textA: sr.descHost,
         textB: sr.descProvider,
@@ -2475,12 +3133,296 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     if sr != nil and sr.state != rtReady:
       # [RUN-1049] The route ended while its session was being opened.
       r.sup.post(m.u64, [toMessage(LcnRchCloseConn(id: m.u64b))])
+      sr.opening = false
       let f = sr.endedFailure
+      wakeOpenWaiters(sr, SrcReply(ok: false, code: f.code, failure: f))
       answer(m.reply, SrcReply(ok: false, code: f.code, failure: f))
       return true
+    var sessWall = Opt.none(uint64)
+    var sessValid = Opt.none(uint64)
     if sr != nil:
+      let wNow = nowWallMs()
+      let mNow = getMonoTime()
+      let certDl =
+        if m.u64c != 0:
+          Opt.some(m.u64c)
+        else:
+          Opt.none(uint64)
+      var effWall = sr.expiresAt
+      if certDl.isSome:
+        effWall =
+          if effWall.isSome:
+            Opt.some(min(effWall.get, certDl.get))
+          else:
+            certDl
+      if m.authUntil.isSome:
+        effWall =
+          if effWall.isSome:
+            Opt.some(min(effWall.get, m.authUntil.get))
+          else:
+            m.authUntil
+      var effMono = Opt.none(MonoTime)
+      var remOpt = Opt.none(uint64)
+      if effWall.isSome:
+        # [SPEC RUNTIME §9.3.16; CORE3C-F3] Clamp remaining monotonic validity
+        # against every contributing wall-clock observation point so backward
+        # wall-clock jumps cannot extend session validity.
+        var rem =
+          if effWall.get > wNow:
+            effWall.get - wNow
+          else:
+            0'u64
+        if sr.expiresAt.isSome:
+          rem = min(
+            rem,
+            clampedRemainingMs(
+              sr.expiresAt.get, wNow, sr.expiresObservedWallMs, sr.expiresObservedMono,
+              mNow,
+            ),
+          )
+        if certDl.isSome:
+          rem = min(rem, clampedRemainingMs(certDl.get, wNow, wNow, mNow, mNow))
+        if m.authUntil.isSome:
+          let authMax =
+            if m.authUntil.get > m.authIssuedAt:
+              m.authUntil.get - m.authIssuedAt
+            else:
+              0'u64
+          rem = min(rem, authMax)
+        remOpt = Opt.some(rem)
+        let remMs = int64(min(rem, uint64(high(int64) div 2_000_000)))
+        effMono = Opt.some(mNow + initDuration(milliseconds = remMs))
+      if m.authUntil.isSome:
+        let (_, authDl) = authDeadlines(m.authIssuedAt, m.authUntil)
+        if authDl.isSome:
+          effMono =
+            if effMono.isSome:
+              Opt.some(min(effMono.get, authDl.get))
+            else:
+              authDl
+          let mRem = monoRemainingMs(effMono, mNow)
+          if mRem.isSome:
+            remOpt =
+              if remOpt.isSome:
+                Opt.some(min(remOpt.get, mRem.get))
+              else:
+                mRem
+      sessWall = effWall
+      sessValid = remOpt
+      let live = LiveRemoteSession(
+        run: m.u64,
+        connId: m.u64b,
+        open: true,
+        renewal: callerRenewal(enabled = true),
+        invBindingBytes: (if m.bytesA.len > 0: m.bytesA else: sr.invBindingBytes),
+        certDeadlineMs: certDl,
+        certObservedWallMs: wNow,
+        certObservedMono: mNow,
+        expiresAtWallMs: effWall,
+        expiresAtMono: effMono,
+      )
+      sr.live = live
+      st.sessionByConn[(m.u64, m.u64b)] = sr
       sr.sessions.add((m.u64, m.u64b))
+    answer(
+      m.reply,
+      SrcReply(ok: true, sessionExpiresAt: sessWall, sessionValidForMs: sessValid),
+    )
+  of smBindSessionConn:
+    let sr = st.routes.getOrDefault((m.textA, m.textB))
+    if sr != nil:
+      sr.opening = false
+      var closedEarlyRem = false
+      if r.takeClosedConn(m.u64c, closedEarlyRem):
+        if sr.live != nil and sr.live.run == m.u64 and sr.live.connId == m.u64b:
+          r.closeLiveSession(st, sr, closeRemote = closedEarlyRem)
+        let f = InvocationFailure(
+          code: ecNotReady,
+          message: Opt.some("the remote provider session closed before binding"),
+        )
+        wakeOpenWaiters(sr, SrcReply(ok: false, code: f.code, failure: f))
+      elif sr.live != nil and sr.live.open and sr.live.run == m.u64 and
+          sr.live.connId == m.u64b:
+        sr.live.tportConn = m.u64c
+        sr.live.hosted = m.flag
+        wakeOpenWaiters(
+          sr,
+          SrcReply(
+            ok: true,
+            flag: true,
+            u64: sr.live.run,
+            u64b: sr.live.connId,
+            sharedConn: m.u64c,
+            textB: sr.descProvider,
+            access: sr.access,
+            expiresAt: sr.expiresAt,
+            sessionExpiresAt: sr.live.expiresAtWallMs,
+            sessionValidForMs: monoRemainingMs(sr.live.expiresAtMono, getMonoTime()),
+          ),
+        )
+      else:
+        let f = InvocationFailure(
+          code: ecNotReady,
+          message: Opt.some("the remote provider session closed before binding"),
+        )
+        wakeOpenWaiters(sr, SrcReply(ok: false, code: f.code, failure: f))
     answer(m.reply, SrcReply(ok: true))
+  of smCancelOpenSession:
+    let sr = st.routes.getOrDefault((m.textA, m.textB))
+    if sr != nil:
+      sr.opening = false
+      if m.u64 != 0 and sr.live != nil and sr.live.run == m.u64 and
+          sr.live.connId == m.u64b:
+        r.closeLiveSession(st, sr, closeRemote = false)
+      let code =
+        if m.u64c != 0:
+          toErrorCode(uint8(m.u64c))
+        else:
+          ecNotReady
+      let msg = if m.textC.len > 0: m.textC else: "remote session open failed"
+      wakeOpenWaiters(
+        sr,
+        SrcReply(
+          ok: false,
+          code: code,
+          msg: msg,
+          failure: InvocationFailure(code: code, message: Opt.some(msg)),
+        ),
+      )
+    answer(m.reply, SrcReply(ok: true))
+  of smLinkClosed:
+    r.forgetClosedConn(m.u64)
+    let sr = st.routes.getOrDefault((m.textA, m.textB))
+    if sr != nil and sr.live != nil and sr.live.tportConn == m.u64:
+      r.closeLiveSession(st, sr, closeRemote = m.flag)
+  of smInstallRenewal:
+    # [SPEC RUNTIME §9.3.16; TRANSPORT §3.5; CORE3C-F3] Finalize local
+    # installation of a target-accepted SessionRenewalResult on
+    # `(consumer, route, run, connId)` with backward wall-clock rollback clamping.
+    let sr = st.routes.getOrDefault((m.textA, m.textB))
+    r.fenceLiveIfClosed(st, sr)
+    let baseResp = LogosNSRuntimeControlRenewRouteResponse.decode(m.bytesA).valueOr:
+      if sr != nil and sr.live != nil and sr.live.run == m.u64 and
+          sr.live.connId == m.u64b:
+        r.closeLiveSession(st, sr, closeRemote = true)
+      answer(m.reply, refusal(ecModule, "cannot decode renew_route base response"))
+      return true
+    let wallNow = nowWallMs()
+    let monoNow = getMonoTime()
+    let targetExpiresAt = m.authSeq
+    var canInstall =
+      sr != nil and sr.state == rtReady and sr.live != nil and sr.live.open and
+      sr.live.run == m.u64 and sr.live.connId == m.u64b and
+      not sr.live.liveBoundsElapsed() and m.verdict == avAllow
+    var effWallMs = targetExpiresAt
+    var validForMs = 0'u64
+    var effMono: MonoTime
+    if canInstall:
+      if sr.expiresAt.isSome:
+        effWallMs = min(effWallMs, sr.expiresAt.get)
+      if m.authUntil.isSome:
+        effWallMs = min(effWallMs, m.authUntil.get)
+      if sr.live.certDeadlineMs.isSome:
+        effWallMs = min(effWallMs, sr.live.certDeadlineMs.get)
+      if effWallMs <= wallNow:
+        canInstall = false
+      else:
+        validForMs = effWallMs - wallNow
+        validForMs = min(
+          validForMs,
+          clampedRemainingMs(
+            targetExpiresAt, wallNow, sr.live.lastTargetObsWallMs,
+            sr.live.lastTargetObsMono, monoNow,
+          ),
+        )
+        validForMs = min(
+          validForMs,
+          clampedRemainingMs(
+            targetExpiresAt, wallNow, sr.live.lastRenewStartWallMs,
+            sr.live.lastRenewStartMono, monoNow,
+          ),
+        )
+        if sr.expiresAt.isSome:
+          validForMs = min(
+            validForMs,
+            clampedRemainingMs(
+              sr.expiresAt.get, wallNow, sr.expiresObservedWallMs,
+              sr.expiresObservedMono, monoNow,
+            ),
+          )
+        if sr.live.certDeadlineMs.isSome:
+          validForMs = min(
+            validForMs,
+            clampedRemainingMs(
+              sr.live.certDeadlineMs.get, wallNow, sr.live.certObservedWallMs,
+              sr.live.certObservedMono, monoNow,
+            ),
+          )
+        if m.authUntil.isSome:
+          let maxTtl =
+            if m.authUntil.get > m.authIssuedAt:
+              m.authUntil.get - m.authIssuedAt
+            else:
+              0'u64
+          validForMs = min(validForMs, maxTtl)
+        if validForMs == 0'u64:
+          canInstall = false
+        else:
+          let remMs = int64(min(validForMs, uint64(high(int64) div 2_000_000)))
+          effMono = monoNow + initDuration(milliseconds = remMs)
+    if not canInstall:
+      # [SPEC RUNTIME §9.3.16; TRANSPORT §3.5] Installation failed after
+      # provider success: MUST close the provider session and report
+      # `not-continued` (`invocation` absent).
+      if sr != nil and sr.live != nil and sr.live.run == m.u64 and
+          sr.live.connId == m.u64b:
+        r.closeLiveSession(st, sr, closeRemote = true)
+      let enc = encodeRenewOutcome(baseResp, notContinuedOutcome()).valueOr:
+        answer(m.reply, SrcReply(ok: false, failure: error))
+        return true
+      answer(
+        m.reply,
+        SrcReply(
+          ok: true,
+          flag: false,
+          bytes: enc,
+          expiresAt: (if sr != nil: sr.expiresAt else: Opt.none(uint64)),
+        ),
+      )
+      return true
+    sr.live.expiresAtWallMs = Opt.some(effWallMs)
+    sr.live.expiresAtMono = Opt.some(effMono)
+    let enc = encodeRenewOutcome(
+      baseResp, continuedOutcome(m.u64c, effWallMs, validForMs)
+    ).valueOr:
+      r.closeLiveSession(st, sr, closeRemote = true)
+      answer(m.reply, SrcReply(ok: false, failure: error))
+      return true
+    answer(
+      m.reply,
+      SrcReply(
+        ok: true,
+        flag: true,
+        bytes: enc,
+        sharedConn: sr.live.tportConn,
+        expiresAt: sr.expiresAt,
+        sessionExpiresAt: Opt.some(effWallMs),
+        sessionValidForMs: Opt.some(validForMs),
+      ),
+    )
+  of smCompleteAsyncRenew:
+    let a = st.asyncs.getOrDefault(m.u64)
+    if a != nil and not a.posted:
+      if m.flag:
+        r.complete(st, a, Result[seq[byte], InvocationFailure].ok(m.bytesA))
+      else:
+        r.complete(
+          st,
+          a,
+          Result[seq[byte], InvocationFailure].err(
+            InvocationFailure(code: ecModule, message: Opt.some(m.textA))
+          ),
+        )
   of smHasRoute:
     answer(m.reply, SrcReply(ok: (m.textA, m.textB) in st.routes))
   of smHasLocalRenewableRoute:
@@ -2630,6 +3572,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       sr.state = rtRevoked
       sr.ticketSpent = true
       wipe(sr.ticket)
+      r.closeLiveSession(st, sr, closeRemote = true)
       for (srun, sconn) in sr.sessions:
         r.sup.post(srun, [toMessage(LcnRchCloseConn(id: sconn))])
       sr.sessions.setLen(0)
@@ -2655,6 +3598,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         sr.state = rtFailed
         sr.ticketSpent = true
         wipe(sr.ticket)
+        r.closeLiveSession(st, sr, closeRemote = true)
         for (srun, sconn) in sr.sessions:
           r.sup.post(srun, [toMessage(LcnRchCloseConn(id: sconn))])
         sr.sessions.setLen(0)
@@ -2729,6 +3673,8 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       selectedContract: v.contract,
       access: rec.access,
       expiresAt: Opt.some(v.expiresAt),
+      expiresObservedWallMs: nowWallMs(),
+      expiresObservedMono: getMonoTime(),
       descHost: v.host,
       descPort: v.port,
       descServerName: v.serverName,
@@ -2813,6 +3759,69 @@ proc interceptRcResponse(
   )
   if not ans.ok:
     return err(ans.failure)
+  if ans.flag and bare == "renew_route":
+    let auth =
+      r.authorize(consumer, attempt, ans.textB, ans.root, ans.bytesB, fresh = true)
+    let inst = r.ask(
+      SrcMsg(
+        kind: smInstallRenewal,
+        u64: ans.u64,
+        u64b: ans.u64b,
+        u64c: ans.sharedConn,
+        textA: consumer,
+        textB: ans.textA,
+        bytesA: ans.bytes,
+        authSeq: ans.expiresAt.get(0'u64),
+        authIssuedAt: auth.issuedAt,
+        authUntil: auth.until,
+        verdict: auth.verdict,
+      )
+    )
+    if not inst.ok:
+      return err(inst.failure)
+    if inst.flag and r.engine != nil:
+      discard r.engine.call(
+        plumbing.Request(
+          kind: rqUpdateSrcRoute,
+          origin: moduleOrigin(consumer),
+          attempt: attempt,
+          route: ans.textA,
+          conn: inst.sharedConn,
+          expiresAt: inst.expiresAt,
+          sessionContinued: true,
+          sessionExpiresAt: inst.sessionExpiresAt,
+          sessionValidForMs: inst.sessionValidForMs,
+          remoteUseTarget: ans.textB,
+          remoteUseBinding: ans.bytesB,
+          remoteUseIssuedAt: auth.issuedAt,
+          remoteUseUntil: auth.until,
+          remoteUseGrants: auth.grants,
+        )
+      )
+    elif inst.expiresAt.isSome and r.engine != nil:
+      discard r.engine.call(
+        plumbing.Request(
+          kind: rqUpdateSrcRoute,
+          origin: moduleOrigin(consumer),
+          attempt: attempt,
+          route: ans.textA,
+          expiresAt: inst.expiresAt,
+          sessionContinued: false,
+        )
+      )
+    return ok(inst.bytes)
+  if bare == "renew_route" and ans.expiresAt.isSome and ans.textA.len > 0 and
+      r.engine != nil:
+    discard r.engine.call(
+      plumbing.Request(
+        kind: rqUpdateSrcRoute,
+        origin: moduleOrigin(consumer),
+        attempt: attempt,
+        route: ans.textA,
+        expiresAt: ans.expiresAt,
+        sessionContinued: false,
+      )
+    )
   if ans.flag and bare == "close_route":
     discard r.engine.call(
       plumbing.Request(
@@ -2823,6 +3832,8 @@ proc interceptRcResponse(
         code: ecNotReady,
       )
     )
+  if ans.bytes.len > 0:
+    return ok(ans.bytes)
   ok(respBytes)
 
 func callError(code: ErrorCode, msg: string, cause = flRemote): CallError =
@@ -3157,6 +4168,46 @@ proc openRouteSession*(
   )
   if not pop.ok:
     return err(pop.failure)
+  if pop.flag:
+    # [SPEC RUNTIME §4.1 l.742-744] Reusing an existing live remote provider
+    # session for `(consumer, route)`: no second dial or Hello.
+    let accBytes = encode(pop.access).get(newSeq[byte]())
+    return ok(
+      OpenedSession(
+        reused: true,
+        sharedConn: pop.sharedConn,
+        provider: pop.textB,
+        accessBytes: accBytes,
+        expiresAt: pop.expiresAt,
+        sessionExpiresAt: pop.sessionExpiresAt,
+        sessionValidForMs: pop.sessionValidForMs,
+        run: pop.u64,
+        connId: pop.u64b,
+        remoteUseTarget: peek.textA,
+        remoteUseBinding: peek.bytes,
+        remoteUseIssuedAt: auth.issuedAt,
+        remoteUseUntil: auth.until,
+        remoteUseGrants: auth.grants,
+      )
+    )
+  var openingClaimed = true
+  var failCode = ecNotReady
+  var failMsg = "remote session open failed"
+  var openedRun = 0'u64
+  var openedConn = 0'u64
+  defer:
+    if openingClaimed:
+      discard r.ask(
+        SrcMsg(
+          kind: smCancelOpenSession,
+          u64: openedRun,
+          u64b: openedConn,
+          u64c: uint64(ord(failCode)),
+          textA: consumer,
+          textB: routeId,
+          textC: failMsg,
+        )
+      )
   var ticket = move pop.bytes
   defer:
     wipe(ticket)
@@ -3173,13 +4224,19 @@ proc openRouteSession*(
   let access = pop.access
   let expiresAt = pop.expiresAt
   let acq = r.sup.acquireTarget(rt, key = targetKey).valueOr:
+    failCode = error.code
+    failMsg = error.message
     return err(InvocationFailure(code: error.code, message: Opt.some(error.message)))
   let (run, legPath) = acq
   var localTicket = randomTicket32().valueOr:
     r.sup.releaseTarget(rt, run, key = targetKey)
+    failCode = ecModule
+    failMsg = error
     return err(InvocationFailure(code: ecModule, message: Opt.some(error)))
   var hello = helloRequest(provider, ticket, expectedRoot).valueOr:
     r.sup.releaseTarget(rt, run, key = targetKey)
+    failCode = ecModule
+    failMsg = "cannot encode remote Hello"
     return err(
       InvocationFailure(code: ecModule, message: Opt.some("cannot encode remote Hello"))
     )
@@ -3201,8 +4258,12 @@ proc openRouteSession*(
   if not opened.ok:
     wipe(localTicket)
     r.sup.releaseTarget(rt, run, key = targetKey)
+    failCode = opened.code
+    failMsg = opened.msg
     return err(InvocationFailure(code: opened.code, message: Opt.some(opened.msg)))
   let connId = opened.u64
+  openedRun = run
+  openedConn = connId
   var hasLegFd = false
   var legFd: cint = -1
   if r.sup.isInProcess:
@@ -3211,6 +4272,8 @@ proc openRouteSession*(
       wipe(localTicket)
       r.sup.post(run, [toMessage(LcnRchCloseConn(id: connId))])
       r.sup.releaseTarget(rt, run, key = targetKey)
+      failCode = ecTransport
+      failMsg = "in-process local leg descriptor unavailable"
       return err(
         InvocationFailure(
           code: ecTransport,
@@ -3223,20 +4286,28 @@ proc openRouteSession*(
       kind: smRecordSession,
       u64: run,
       u64b: connId,
+      u64c: opened.expiresAt.get(0'u64),
       textA: consumer,
       textB: routeId,
       textC: rt,
       textD: targetKey,
+      bytesA: peek.bytes,
+      authIssuedAt: auth.issuedAt,
+      authUntil: auth.until,
     )
   )
   if not recorded.ok:
     if hasLegFd and legFd >= 0:
       discard fdClose(legFd)
     wipe(localTicket)
+    openingClaimed = false # smRecordSession already cleared opening & woke waiters
     return err(recorded.failure)
   let accBytes = encode(access).get(newSeq[byte]())
+  openingClaimed = false
   ok(
     OpenedSession(
+      reused: false,
+      sharedConn: 0'u64,
       legPath: legPath,
       hasLegFd: hasLegFd,
       legFd: legFd,
@@ -3244,6 +4315,8 @@ proc openRouteSession*(
       provider: provider,
       accessBytes: accBytes,
       expiresAt: expiresAt,
+      sessionExpiresAt: recorded.sessionExpiresAt,
+      sessionValidForMs: recorded.sessionValidForMs,
       run: run,
       connId: connId,
       remoteUseTarget: peek.textA,
@@ -3254,8 +4327,56 @@ proc openRouteSession*(
     )
   )
 
+proc bindSessionConn*(
+    r: RemoteSrc,
+    consumer, routeId: string,
+    run, connId, tportConn: uint64,
+    hosted = false,
+) =
+  ## [SPEC RUNTIME §4.1 l.742-744] Publishes the local transport connection id
+  ## for the newly opened shared remote provider session and wakes any
+  ## concurrent `materialize_route` waiters.
+  if r != nil and r.enter():
+    discard r.ask(
+      SrcMsg(
+        kind: smBindSessionConn,
+        u64: run,
+        u64b: connId,
+        u64c: tportConn,
+        flag: hosted,
+        textA: consumer,
+        textB: routeId,
+      )
+    )
+    r.leave()
+
+proc cancelOpenSession*(
+    r: RemoteSrc,
+    consumer, routeId: string,
+    run, connId: uint64,
+    code = ecNotReady,
+    msg = "remote session open failed",
+) =
+  ## Clears `opening` state and wakes any coalesced `materialize_route` waiters
+  ## when the first opener fails before `bindSessionConn`.
+  if r != nil and r.enter():
+    discard r.ask(
+      SrcMsg(
+        kind: smCancelOpenSession,
+        u64: run,
+        u64b: connId,
+        u64c: uint64(ord(code)),
+        textA: consumer,
+        textB: routeId,
+        textC: msg,
+      )
+    )
+    r.leave()
+
 proc closeSession*(r: RemoteSrc, opened: OpenedSession) =
   ## The session gets no handle: it ends now, not when its local ticket expires.
+  if opened.reused:
+    return
   if r.enter():
     r.sup.post(opened.run, [toMessage(LcnRchCloseConn(id: opened.connId))])
     r.leave()
@@ -4117,6 +5238,25 @@ proc revokeRoute*(r: RemoteSrc, consumer, routeId: string) =
   if r != nil:
     r.tell(SrcMsg(kind: smRevokeRoute, textA: consumer, textB: routeId))
 
+proc notifyLinkClosed*(
+    r: RemoteSrc, consumer, routeId: string, conn: uint64, closeRemote = true
+) =
+  ## [SPEC RUNTIME §4.1, §9.3.16; CORE3C-F2] Called by `engine.nim` when a
+  ## direct or hosted remote link closes/releases so `sr.live` is fenced
+  ## synchronously BEFORE `release()` / `observe_end` returns, without blocking
+  ## the Runtime thread on `RemoteSrc`'s actor inbox.
+  if r != nil:
+    r.markConnClosed(conn, closeRemote)
+    r.tell(
+      SrcMsg(
+        kind: smLinkClosed,
+        u64: conn,
+        flag: closeRemote,
+        textA: consumer,
+        textB: routeId,
+      )
+    )
+
 proc updateTrust*(r: RemoteSrc, enrolled: seq[string]) =
   ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Updates the source actor's set of
   ## active enrolled remote Runtimes after a live trust update.
@@ -4161,6 +5301,7 @@ proc newRemoteSrc*(
   r.refreshCapMs = refreshCapMs
   r.openTimeoutMs = openTimeoutMs
   initLock(r.slotLock)
+  initLock(r.closedLock)
   r.inbox.open()
   r.engineJobs.open()
   r.closeJobs.open()
@@ -4232,6 +5373,8 @@ proc freeRemoteSrc*(r: RemoteSrc) =
   r.engineJobs.close()
   r.closeJobs.close()
   r.closeSlots()
+  r.freeClosedConns()
+  deinitLock(r.closedLock)
   deinitLock(r.slotLock)
   freeShared(r)
 

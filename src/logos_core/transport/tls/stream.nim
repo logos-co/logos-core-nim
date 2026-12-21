@@ -400,6 +400,14 @@ proc engine*(s: TlsStream): TlsEngine =
 proc isClosed*(s: TlsStream): bool =
   s.closed
 
+proc certDeadlineMs*(s: TlsStream): Opt[uint64] =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.16] Earliest verified peer
+  ## leaf/intermediate or own certificate `notAfter` in whole Unix milliseconds.
+  if s != nil and s.deadlineSec > 0:
+    Opt.some(uint64(s.deadlineSec) * 1000'u64)
+  else:
+    Opt.none(uint64)
+
 proc takeChannelBinding*(s: TlsStream): Result[seq[byte], string] =
   ## [SPEC TRANSPORT §8.4.1] l.1264-1275: the connection's 32-byte
   ## `tls-exporter` value, given once: to the provider's ticket redemption or

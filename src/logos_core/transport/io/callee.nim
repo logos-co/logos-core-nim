@@ -351,6 +351,13 @@ proc act(io: Io, c: Conn, acts: sink seq[CalleeAction]) =
         )
     of caUnsubscribe:
       io.emit(IoEvent(conn: c.id, kind: evUnsubscribe, subscribeId: a.id))
+    of caSessionRenewal:
+      # Local unix-stream callee sessions never enable SessionRenewal.
+      var t = a.renewalTicket
+      wipe(t)
+      io.closeConn(
+        c, ccProtocol, ecInvalidParams, Opt.some(protocolErrorBody(ecInvalidParams))
+      )
     of caClose:
       let cause = if a.close.send.isSome: ccProtocol else: ccPeerError
       io.closeConn(c, cause, a.close.code, a.close.send)

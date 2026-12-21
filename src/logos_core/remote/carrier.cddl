@@ -211,6 +211,7 @@ lcn.rch_open_session = {
 lcn.rch_session_ready = {
   kind: "session_ready",
   id: uint64,
+  ? cert_deadline_ms: uint64,
 }
 
 ; [5-7a-4; IFC-0941, RUN-0508] The target process's refusal of `open_rc` or
@@ -237,6 +238,7 @@ lcn.rch_hello_judge = {
   revision: uint64,
   binding: bstr .size 32,
   hello: bstr .size (0..16842752),
+  ? cert_deadline_ms: uint64,
 }
 
 ; Without leg (Runtime Control): response is the frame body to send (the Hello

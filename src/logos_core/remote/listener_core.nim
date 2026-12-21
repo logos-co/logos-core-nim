@@ -124,6 +124,7 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
           revision: peer.revision,
           binding: binding,
           hello: first.get.get.body,
+          cert_deadline_ms: s.certDeadlineMs(),
         )
       )
     )
@@ -166,7 +167,13 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
         await t.get.closeWait()
         break serve
       c.legConn = t.get
-      await relay(s, t.get, l.hello, core.legLimit)
+      let connId = c.id
+      let onCtrl: RelayControlFn = proc(body: seq[byte]) {.gcsafe, raises: [].} =
+        if not c.ended and not core.closing:
+          core.emit(toMessage(LcnRchRcIn(id: connId, frame: body)))
+      await relay(
+        s, t.get, l.hello, core.legLimit, onTlsControl = onCtrl, rejectLegControl = true
+      )
       break serve
     var sent: Result[void, string]
     try:

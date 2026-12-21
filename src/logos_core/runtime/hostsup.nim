@@ -3288,18 +3288,29 @@ when defined(posix) or defined(windows):
             )
           else:
             let rm = rem.get.get
-            if h.sandboxed:
-              h.putRemoteBrokerPath(rm.conn, rm.path)
-            h.reply(
-              LcnCarrierRcReply(
-                id: c.id,
-                link: Opt.some(rm.conn),
-                uid: Opt.some(rm.uid),
-                module: Opt.some(rm.module),
-                path: Opt.some(rm.path),
-                ticket: Opt.some(rm.ticket),
+            if rm.sharedConn != 0:
+              h.reply(
+                LcnCarrierRcReply(
+                  id: c.id,
+                  link: Opt.some(rm.conn),
+                  shared_conn: Opt.some(rm.sharedConn),
+                  uid: Opt.some(rm.uid),
+                  module: Opt.some(rm.module),
+                )
               )
-            )
+            else:
+              if h.sandboxed:
+                h.putRemoteBrokerPath(rm.conn, rm.path)
+              h.reply(
+                LcnCarrierRcReply(
+                  id: c.id,
+                  link: Opt.some(rm.conn),
+                  uid: Opt.some(rm.uid),
+                  module: Opt.some(rm.module),
+                  path: Opt.some(rm.path),
+                  ticket: Opt.some(rm.ticket),
+                )
+              )
           return
         elif c.remote.isSome:
           h.reply(

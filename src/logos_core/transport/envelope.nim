@@ -1,4 +1,4 @@
-## TRANSPORT §1, §2.3, §8.3, §10: the ten message kinds as typed values, a
+## TRANSPORT §1, §2.3, §8.3, §10: the twelve message kinds as typed values, a
 ## strict decoder, and an encoder that checks what it emits against the same
 ## rules.
 ##
@@ -42,7 +42,8 @@ type
     mkSessionRenewal = 10
     mkSessionRenewalResult = 11
 
-  PayloadCommitment* = object ## [SPEC TRANSPORT §1.3, §4.1]
+  PayloadCommitment* = object
+    ## [SPEC TRANSPORT §1.3, §4.1] `logos.value_commitment` from the Common Schema.
     subtreeRoot*: Digest ## `schema_subtree_root`
     valueRoot*: Digest ## `value_root`
 
@@ -425,11 +426,23 @@ proc typed(v: CborValue, mk: MessageKind): Result[Message, EnvelopeError] =
       r.failure = Opt.some(?failureOf(v.get("error"), mk, "error"))
     ok(Message(kind: mkSubscriptionResult, subscriptionResult: r))
   of mkSubscriptionEnd:
-    let f = ?failureOf(v.get("error"), mk, "error")
+    var f = ?failureOf(v.get("error"), mk, "error")
+    if f.code != ecNotAuthorised:
+      # [SPEC TRANSPORT §5.1 l.848-849] NOT_AUTHORISED is the only defined
+      # SubscriptionEnd error code; any other code is invalid on both sides.
+      wipe(f)
+      return err(
+        fail(
+          eeRule,
+          "SubscriptionEnd error code must be NOT_AUTHORISED",
+          Opt.some(mk),
+          "error",
+        )
+      )
     ok(
       Message(
         kind: mkSubscriptionEnd,
-        subscriptionEnd: SubscriptionEnd(id: v.get("id").uint, failure: f),
+        subscriptionEnd: SubscriptionEnd(id: v.get("id").uint, failure: move f),
       )
     )
   of mkSessionRenewal:

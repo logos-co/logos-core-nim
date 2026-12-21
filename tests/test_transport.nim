@@ -2671,28 +2671,49 @@ suite "trn.subscription-end: the callee ends one subscription (TRANSPORT §3.4, 
     discard callee
     discard callee2
 
-  test "[TRN-0391] an abandoned subscription's end updates the state only; a code other than NOT_AUTHORISED is reported as MODULE_ERROR":
+  test "[TRN-0391] [TRANSPORT §5.1] an abandoned subscription's NOT_AUTHORISED end updates state only; any non-NOT_AUTHORISED SubscriptionEnd is rejected on sender and closes receiver with INVALID_PARAMS":
     var (caller, callee) = pair()
     active(caller, callee, 1, "storage.started_event")
     check caller.abandonSubscription(1)
     check caller.receive(callee.endSubscription(1).get).len == 0
     check caller.unsubscribe(1).error.code == ecInvalidParams
-    for code in [ecNotReady, ecModule, ecTransport]:
-      var (caller2, callee2) = pair()
-      active(caller2, callee2, 1, "storage.started_event")
-      let other = encodeMessage(
-        Message(
-          kind: mkSubscriptionEnd,
-          subscriptionEnd: SubscriptionEnd(
-            id: 1, failure: InvocationFailure(code: code, message: Opt.some("why"))
+    for code in [ecNotReady, ecModule, ecTransport, ecInvalidParams]:
+      # Sender refuses to encode a SubscriptionEnd with a non-NOT_AUTHORISED code.
+      let badMsg = Message(
+        kind: mkSubscriptionEnd,
+        subscriptionEnd: SubscriptionEnd(
+          id: 1, failure: InvocationFailure(code: code, message: Opt.some("why"))
+        ),
+      )
+      check encodeMessage(badMsg).isErr
+      # Receiver rejects raw wire SubscriptionEnd carrying any non-NOT_AUTHORISED
+      # code as an invalid message under §2.3 (ProtocolError INVALID_PARAMS + close),
+      # both for active and abandoned subscriptions.
+      let rawBad = encodeCbor(
+        cborMap(
+          (cbor(0'u64), cbor(uint64(mkSubscriptionEnd))),
+          (cbor(1'u64), cbor(1'u64)),
+          (
+            cbor(2'u64),
+            cborMap(
+              (cbor("code"), cbor(uint64(ord(code)))), (cbor("message"), cbor("why"))
+            ),
           ),
         )
-      ).get
-      let got = caller2.receive(other)
-      check got[0].kind == ceSubscriptionEnd
-      check got[0].failure.get.code == ecModule
-      check got[0].failure.get.message.isNone
+      )
+      var (caller2, callee2) = pair()
+      active(caller2, callee2, 1, "storage.started_event")
+      let got = caller2.receive(rawBad)
+      check closeCode(got) == Opt.some(ecInvalidParams)
+      check caller2.state == csClosed
       discard callee2
+      var (caller3, callee3) = pair()
+      active(caller3, callee3, 1, "storage.started_event")
+      check caller3.abandonSubscription(1)
+      let gotAb = caller3.receive(rawBad)
+      check closeCode(gotAb) == Opt.some(ecInvalidParams)
+      check caller3.state == csClosed
+      discard callee3
 
 suite "trn.limits: per-connection resource limits (TRANSPORT §6, §8.6)":
   test "[TRN-0381] [TRN-0383] [TRN-0385] [TRN-0386] admission comes before the resource; at the cap a Request waits in a bounded queue; a full queue closes, and nothing accepted is dropped":
@@ -2895,6 +2916,114 @@ suite "trn.access: the route's access scope (TRANSPORT §8.1; RUNTIME §9.3)":
     check callee.publishScoped(a, "storage.started_event", cborMap()).error.kind ==
       peNotInContract
     check callee.publishScoped(a, "storage.upload_progress_event", progress).get.len == 1
+
+suite "trn.renewal: established remote provider session renewal and value_commitment (TRANSPORT §1.3, §3.5)":
+  test "[TRANSPORT §1.3, §4.1] envelope schema uses logos.value_commitment and not logos.transport.payload-commitment":
+    let s = envelopeSchema()
+    check s.rule("logos.transport.payload-commitment").isNone
+    check "logos.value_commitment" in mirror("TRN/1.3.envelopes.cddl")
+    check "logos.transport.payload-commitment" notin mirror("TRN/1.3.envelopes.cddl")
+
+  test "[TRANSPORT §3.5] CalleeRenewal and CallerRenewal enforce monotonic counters from 0, single in-flight exchange, refusal preservation, allowlist, and no uint64 wrap":
+    var cr = callerRenewal(enabled = true)
+    var sr = calleeRenewal(enabled = true)
+    check cr.exchange == 0'u64 and cr.revision == 0'u64 and cr.canStart()
+    var tk = newSeq[byte](32)
+    for i in 0 ..< 32:
+      tk[i] = byte(i + 1)
+
+    # Exchange 0 -> success (exchange 0 -> 1, revision 0 -> 1)
+    let f0 = cr.start(tk).tryGet
+    check cr.inFlight and not cr.canStart()
+    # Caller refuses overlapping start while exchange 0 is in flight.
+    check cr.start(tk).isErr
+    let a0 = sr.receive(f0, defaultLimits())
+    check a0.kind == rcaEvaluate and a0.exchange == 0'u64 and a0.revision == 0'u64 and
+      a0.ticket == tk
+    # Callee rejects overlapping second SessionRenewal before committing result.
+    var srOverlap = sr
+    let dup = srOverlap.receive(f0, defaultLimits())
+    check dup.kind == rcaClose and dup.close.code == ecInvalidParams and srOverlap.closed
+    let ok0 = sr.commitOk(1_700_000_000_000'u64).get
+    check sr.exchange == 1'u64 and sr.revision == 1'u64 and not sr.inFlight
+    let c0 = cr.receive(ok0, defaultLimits())
+    check c0.kind == rceOk and c0.exchange == 0'u64 and c0.revision == 1'u64 and
+      c0.expiresAt == 1_700_000_000_000'u64
+    check cr.exchange == 1'u64 and cr.revision == 1'u64 and not cr.inFlight and
+      cr.canStart()
+
+    # Duplicate/unsolicited result closes caller with INVALID_PARAMS.
+    var crDup = cr
+    let dupRes = crDup.receive(ok0, defaultLimits())
+    check dupRes.kind == rceClose and dupRes.close.code == ecInvalidParams and
+      crDup.closed
+
+    # Exchange 1 -> refusal (exchange 1 -> 2, revision stays 1, predecessor preserved!)
+    let f1 = cr.start(tk).tryGet
+    let a1 = sr.receive(f1, defaultLimits())
+    check a1.kind == rcaEvaluate and a1.exchange == 1'u64 and a1.revision == 1'u64
+    let err1 = sr.commitErr(InvocationFailure(code: ecNotAuthorised)).get
+    check sr.exchange == 2'u64 and sr.revision == 1'u64 and not sr.inFlight and
+      not sr.closed
+    let c1 = cr.receive(err1, defaultLimits())
+    check c1.kind == rceRefused and c1.refusedExchange == 1'u64 and
+      c1.refusedRevision == 1'u64 and c1.failure.code == ecNotAuthorised
+    check cr.exchange == 2'u64 and cr.revision == 1'u64 and not cr.inFlight and
+      not cr.closed
+
+    # Caller rejects disallowed refusal error code (e.g. TRANSPORT_ERROR) as §2.3 close.
+    var crBadRef = cr
+    discard crBadRef.start(tk).tryGet
+    let rawBadRef = encodeCbor(
+      cborMap(
+        (cbor(0'u64), cbor(uint64(mkSessionRenewalResult))),
+        (cbor(1'u64), cbor(2'u64)),
+        (cbor(2'u64), cbor(1'u64)),
+        (cbor(4'u64), cborMap((cbor("code"), cbor(uint64(ord(ecTransport)))))),
+      )
+    )
+    let badRefEv = crBadRef.receive(rawBadRef, defaultLimits())
+    check badRefEv.kind == rceClose and badRefEv.close.code == ecInvalidParams and
+      crBadRef.closed
+
+    # Wrong exchange or wrong revision closes callee with INVALID_PARAMS.
+    var srWrong = sr
+    let rawWrongEx = encodeMessage(
+      Message(
+        kind: mkSessionRenewal,
+        sessionRenewal: SessionRenewal(exchange: 99, revision: 1, ticket: tk),
+      )
+    ).tryGet
+    let wEx = srWrong.receive(rawWrongEx, defaultLimits())
+    check wEx.kind == rcaClose and wEx.close.code == ecInvalidParams and srWrong.closed
+
+    # Counter wrap protection: neither exchange nor revision may wrap past uint64.high.
+    var crWrapEx = callerRenewal(enabled = true)
+    crWrapEx.exchange = high(uint64)
+    check not crWrapEx.canStart()
+    check crWrapEx.start(tk).isErr
+    var crWrapRev = callerRenewal(enabled = true)
+    crWrapRev.revision = high(uint64)
+    check not crWrapRev.canStart()
+    check crWrapRev.start(tk).isErr
+    var srWrap = calleeRenewal(enabled = true)
+    srWrap.exchange = high(uint64)
+    let rawWrap = encodeMessage(
+      Message(
+        kind: mkSessionRenewal,
+        sessionRenewal: SessionRenewal(exchange: high(uint64), revision: 0, ticket: tk),
+      )
+    ).tryGet
+    let wWrap = srWrap.receive(rawWrap, defaultLimits())
+    check wWrap.kind == rcaClose and wWrap.close.code == ecInvalidParams and
+      srWrap.closed
+
+    # Local / non-renewal session rejects SessionRenewal immediately with INVALID_PARAMS.
+    var localCallee = calleeConn(storageBoundary)
+    let gotLocal = localCallee.receive(f0)
+    check gotLocal.len == 1 and gotLocal[0].kind == caClose and
+      gotLocal[0].close.code == ecInvalidParams
+    check localCallee.state == csClosed
 
 suite "trn.evolution: protocol evolution (TRANSPORT §10, §10.1)":
   test "[TRN-0251] unknown fields and kinds are INVALID_PARAMS, then close":

@@ -9,10 +9,11 @@
 
 import std/[algorithm, sets, tables]
 import results
+import logos_sdk_common/base/wipe
 import logos_sdk_common/cbor
-import ./[boundary, envelope, framing, limits]
+import ./[boundary, envelope, framing, limits, ticket]
 
-export results, boundary, envelope, framing, limits
+export results, boundary, envelope, framing, limits, ticket
 
 type
   ConnState* = enum
@@ -76,6 +77,302 @@ func subResult(id: uint64, op: MessageKind, f: Opt[InvocationFailure]): seq[byte
     )
   )
 
+# Established remote provider session renewal (TRANSPORT §3.5) ---------------------
+
+const AllowedRenewalRefusalCodes* = {ecNotAuthorised, ecNotReady, ecModule}
+  ## [SPEC TRANSPORT §3.5 l.678-679] The only refusal codes SessionRenewalResult
+  ## may carry; any other refusal code is an invalid message under §2.3.
+
+type
+  RenewalCalleeActionKind* = enum
+    rcaEvaluate ## well-formed current SessionRenewal: evaluate & atomically redeem
+    rcaClose ## protocol violation (§2.3, §3.5): ProtocolError INVALID_PARAMS + close
+
+  RenewalCalleeAction* = object
+    case kind*: RenewalCalleeActionKind
+    of rcaEvaluate:
+      exchange*: uint64
+      revision*: uint64
+      ticket*: seq[byte]
+    of rcaClose:
+      close*: CloseReason
+
+  CalleeRenewal* = object
+    ## [SPEC TRANSPORT §3.5] Callee-side state machine for established remote
+    ## provider session renewal (exchange and revision start at 0; at most one
+    ## exchange pending; no counter wrap past uint64.high).
+    enabled*: bool
+    exchange*: uint64
+    revision*: uint64
+    inFlight*: bool
+    closed*: bool
+
+  RenewalCallerEventKind* = enum
+    rceOk ## valid SessionRenewalResult-ok: exchange & revision advanced
+    rceRefused ## valid SessionRenewalResult-err: exchange advanced, revision unchanged
+    rceClose ## protocol violation (§2.3, §3.5): ProtocolError INVALID_PARAMS + close
+
+  RenewalCallerEvent* = object
+    case kind*: RenewalCallerEventKind
+    of rceOk:
+      exchange*: uint64
+      revision*: uint64
+      expiresAt*: uint64
+    of rceRefused:
+      refusedExchange*: uint64
+      refusedRevision*: uint64
+      failure*: InvocationFailure
+    of rceClose:
+      close*: CloseReason
+
+  CallerRenewal* = object
+    ## [SPEC TRANSPORT §3.5] Caller-side state machine for established remote
+    ## provider session renewal.
+    enabled*: bool
+    exchange*: uint64
+    revision*: uint64
+    inFlight*: bool
+    closed*: bool
+
+func calleeRenewal*(enabled = true): CalleeRenewal =
+  CalleeRenewal(enabled: enabled)
+
+func callerRenewal*(enabled = true): CallerRenewal =
+  CallerRenewal(enabled: enabled)
+
+proc close*(r: var CalleeRenewal) =
+  r.closed = true
+  r.inFlight = false
+
+proc close*(r: var CallerRenewal) =
+  r.closed = true
+  r.inFlight = false
+
+proc acceptMessage*(
+    r: var CalleeRenewal, req: var SessionRenewal
+): RenewalCalleeAction =
+  ## [SPEC TRANSPORT §3.5 l.663-672] Validates a decoded SessionRenewal against
+  ## the callee's current counters and pending state.
+  if r.closed or not r.enabled:
+    wipe(req.ticket)
+    r.closed = true
+    return RenewalCalleeAction(
+      kind: rcaClose,
+      close:
+        closing(ecInvalidParams, "session renewal is not permitted on this session"),
+    )
+  if r.inFlight:
+    wipe(req.ticket)
+    r.closed = true
+    return RenewalCalleeAction(
+      kind: rcaClose,
+      close: closing(ecInvalidParams, "overlapping SessionRenewal exchange"),
+    )
+  if req.exchange != r.exchange or req.revision != r.revision:
+    wipe(req.ticket)
+    r.closed = true
+    return RenewalCalleeAction(
+      kind: rcaClose,
+      close:
+        closing(ecInvalidParams, "SessionRenewal with mismatched exchange or revision"),
+    )
+  if r.exchange == high(uint64) or r.revision == high(uint64):
+    wipe(req.ticket)
+    r.closed = true
+    return RenewalCalleeAction(
+      kind: rcaClose,
+      close: closing(
+        ecInvalidParams, "SessionRenewal counter cannot advance without wrapping"
+      ),
+    )
+  r.inFlight = true
+  RenewalCalleeAction(
+    kind: rcaEvaluate,
+    exchange: r.exchange,
+    revision: r.revision,
+    ticket: move req.ticket,
+  )
+
+proc receive*(
+    r: var CalleeRenewal, frame: openArray[byte], limits = defaultLimits()
+): RenewalCalleeAction =
+  ## [SPEC TRANSPORT §2.3, §3.5] Decodes and checks a control frame received on
+  ## an established remote provider session's callee side.
+  var m = decodeMessage(frame, limits.payloadDepth).valueOr:
+    r.closed = true
+    return RenewalCalleeAction(kind: rcaClose, close: closing(ecInvalidParams, $error))
+  if m.kind == mkSessionRenewal:
+    return r.acceptMessage(m.sessionRenewal)
+  r.closed = true
+  RenewalCalleeAction(
+    kind: rcaClose, close: closing(ecInvalidParams, "a message in the wrong direction")
+  )
+
+proc commitOk*(r: var CalleeRenewal, expiresAt: uint64): Opt[seq[byte]] =
+  ## [SPEC TRANSPORT §3.5 l.669-676] Encodes SessionRenewalResult-ok and
+  ## advances both exchange and revision at ordered output commitment.
+  if r.closed or not r.inFlight:
+    return Opt.none(seq[byte])
+  let ex = r.exchange
+  let nextRev = r.revision + 1
+  inc r.exchange
+  r.revision = nextRev
+  r.inFlight = false
+  Opt.some(
+    encoded(
+      Message(
+        kind: mkSessionRenewalResult,
+        sessionRenewalResult: SessionRenewalResult(
+          exchange: ex, revision: nextRev, ok: true, expiresAt: expiresAt
+        ),
+      )
+    )
+  )
+
+proc commitErr*(r: var CalleeRenewal, failure: InvocationFailure): Opt[seq[byte]] =
+  ## [SPEC TRANSPORT §3.5 l.669-680] Encodes SessionRenewalResult-err (enforcing
+  ## the §3.5 refusal code set) and advances exchange while leaving revision and
+  ## predecessor authorization unchanged.
+  if r.closed or not r.inFlight:
+    return Opt.none(seq[byte])
+  var f = failure
+  if f.code notin AllowedRenewalRefusalCodes or checkFailure(f).isErr:
+    wipe(f)
+    f = failureOf(ecModule)
+  let ex = r.exchange
+  let rev = r.revision
+  inc r.exchange
+  r.inFlight = false
+  let bytes = encoded(
+    Message(
+      kind: mkSessionRenewalResult,
+      sessionRenewalResult:
+        SessionRenewalResult(exchange: ex, revision: rev, ok: false, failure: f),
+    )
+  )
+  wipe(f)
+  Opt.some(bytes)
+
+func canStart*(r: CallerRenewal): bool =
+  ## [SPEC TRANSPORT §3.5 l.667, l.671] Whether the caller may start a new
+  ## SessionRenewal exchange without overlapping or wrapping counters.
+  r.enabled and not r.closed and not r.inFlight and r.exchange < high(uint64) and
+    r.revision < high(uint64)
+
+proc start*(
+    r: var CallerRenewal, ticket: openArray[byte]
+): Result[seq[byte], LocalFailure] =
+  ## [SPEC TRANSPORT §3.5 l.664-671] Starts one SessionRenewal exchange carrying
+  ## the current (exchange, revision) and 32-byte raw route ticket.
+  if not r.enabled or r.closed:
+    return
+      err(localFailure(ecNotReady, "session renewal is unavailable on this session"))
+  if r.inFlight:
+    return
+      err(localFailure(ecInvalidParams, "a SessionRenewal exchange is already pending"))
+  if r.exchange == high(uint64) or r.revision == high(uint64):
+    return err(
+      localFailure(
+        ecNotReady, "session renewal counter cannot advance without wrapping"
+      )
+    )
+  if ticket.len != TicketBytes:
+    return err(localFailure(ecInvalidParams, "a route ticket must be 32 bytes"))
+  var msg = Message(
+    kind: mkSessionRenewal,
+    sessionRenewal:
+      SessionRenewal(exchange: r.exchange, revision: r.revision, ticket: @ticket),
+  )
+  let bytes = encoded(msg)
+  wipe(msg.sessionRenewal.ticket)
+  r.inFlight = true
+  ok(bytes)
+
+proc acceptMessage*(
+    r: var CallerRenewal, res: var SessionRenewalResult
+): RenewalCallerEvent =
+  ## [SPEC TRANSPORT §3.5 l.669-679] Correlates and validates a received
+  ## SessionRenewalResult against the caller's pending exchange and counters.
+  if r.closed or not r.enabled:
+    if not res.ok:
+      wipe(res.failure)
+    r.closed = true
+    return RenewalCallerEvent(
+      kind: rceClose, close: closing(ecInvalidParams, "unexpected SessionRenewalResult")
+    )
+  if not r.inFlight:
+    if not res.ok:
+      wipe(res.failure)
+    r.closed = true
+    return RenewalCallerEvent(
+      kind: rceClose,
+      close: closing(ecInvalidParams, "unsolicited or duplicate SessionRenewalResult"),
+    )
+  if res.exchange != r.exchange:
+    if not res.ok:
+      wipe(res.failure)
+    r.closed = true
+    return RenewalCallerEvent(
+      kind: rceClose,
+      close: closing(ecInvalidParams, "SessionRenewalResult with mismatched exchange"),
+    )
+  if res.ok:
+    if r.revision == high(uint64) or res.revision != r.revision + 1:
+      r.closed = true
+      return RenewalCallerEvent(
+        kind: rceClose,
+        close:
+          closing(ecInvalidParams, "SessionRenewalResult-ok with mismatched revision"),
+      )
+    let ex = r.exchange
+    inc r.exchange
+    r.revision = res.revision
+    r.inFlight = false
+    return RenewalCallerEvent(
+      kind: rceOk, exchange: ex, revision: r.revision, expiresAt: res.expiresAt
+    )
+  if res.revision != r.revision:
+    wipe(res.failure)
+    r.closed = true
+    return RenewalCallerEvent(
+      kind: rceClose,
+      close:
+        closing(ecInvalidParams, "SessionRenewalResult-err with mismatched revision"),
+    )
+  if res.failure.code notin AllowedRenewalRefusalCodes:
+    wipe(res.failure)
+    r.closed = true
+    return RenewalCallerEvent(
+      kind: rceClose,
+      close: closing(
+        ecInvalidParams, "SessionRenewalResult with disallowed refusal error code"
+      ),
+    )
+  let ex = r.exchange
+  inc r.exchange
+  r.inFlight = false
+  RenewalCallerEvent(
+    kind: rceRefused,
+    refusedExchange: ex,
+    refusedRevision: r.revision,
+    failure: move res.failure,
+  )
+
+proc receive*(
+    r: var CallerRenewal, frame: openArray[byte], limits = defaultLimits()
+): RenewalCallerEvent =
+  ## [SPEC TRANSPORT §2.3, §3.5] Decodes and validates a control frame received
+  ## on an established remote provider session's caller side.
+  var m = decodeMessage(frame, limits.payloadDepth).valueOr:
+    r.closed = true
+    return RenewalCallerEvent(kind: rceClose, close: closing(ecInvalidParams, $error))
+  if m.kind == mkSessionRenewalResult:
+    return r.acceptMessage(m.sessionRenewalResult)
+  r.closed = true
+  RenewalCallerEvent(
+    kind: rceClose, close: closing(ecInvalidParams, "a message in the wrong direction")
+  )
+
 # Callee ----------------------------------------------------------------------------
 
 type
@@ -85,6 +382,8 @@ type
     caStop ## try to stop request `id`: its CANCELLED Response is committed (§6)
     caSubscribe ## decide Subscribe `id` for `event`, then `subscriptionResult`
     caUnsubscribe ## decide Unsubscribe `id`, then `subscriptionResult`
+    caSessionRenewal
+      ## decide SessionRenewal (`renewalExchange`, `renewalRevision`, `renewalTicket`)
     caClose ## close, after sending `close.send` when writable
 
   CalleeAction* = object
@@ -99,6 +398,10 @@ type
     of caSubscribe:
       subId*: uint64
       event*: string
+    of caSessionRenewal:
+      renewalExchange*: uint64
+      renewalRevision*: uint64
+      renewalTicket*: seq[byte]
     of caClose:
       close*: CloseReason
 
@@ -167,6 +470,8 @@ type
       ## [SPEC RUNTIME l.1835; G413] a Request is dispatched once its method
       ## resolves and is in scope; its owner checks its payload
       ## (`checkRequestPayload`) after the method's authorization
+    renewal*: CalleeRenewal
+      ## [SPEC TRANSPORT §3.5] enabled only on established remote provider sessions
 
 func code*(e: PublishError): ErrorCode =
   ## [SPEC INTERFACE §2.9.3] The result of a publication boundary that has one;
@@ -195,10 +500,12 @@ func calleeConn*(
     publishScope = Opt.none(HashSet[string]),
     pool: SlotPool = nil,
     deferPayload = false,
+    allowRenewal = false,
 ): CalleeConn =
   ## `b` carries the route's method and subscription scope (`withAccess`),
   ## `publishScope` its publication scope; `pool` the loop's execution slots.
   ## `deferPayload`: the owner checks each Request's payload itself.
+  ## `allowRenewal`: true only on established remote provider sessions (§3.5).
   CalleeConn(
     boundary: b,
     state: csOpen,
@@ -206,6 +513,7 @@ func calleeConn*(
     publishScope: publishScope,
     pool: pool,
     deferPayload: deferPayload,
+    renewal: calleeRenewal(allowRenewal),
   )
 
 func limits*(c: CalleeConn): TransportLimits =
@@ -302,6 +610,7 @@ proc close(c: var CalleeConn, r: CloseReason): seq[CalleeAction] =
   ## queued requests are abandoned (their callers see TRANSPORT_ERROR). The
   ## execution slots stay held until `workEnded` (§6, §8.6).
   c.state = csClosed
+  c.renewal.close()
   c.inFlight.clear()
   c.subs.clear()
   c.ended.clear()
@@ -484,7 +793,7 @@ proc receive*(c: var CalleeConn, frame: openArray[byte]): seq[CalleeAction] =
   else:
     c.pastCapFrames = 0
     c.pastCapBytes = 0
-  let m = decodeMessage(frame, c.limits.payloadDepth).valueOr:
+  var m = decodeMessage(frame, c.limits.payloadDepth).valueOr:
     # [SPEC TRANSPORT §2.3, §8.3, §10] A float anywhere and a payload deeper
     # than P included; the ProtocolError carries no detail.
     return c.close(closing(ecInvalidParams, $error))
@@ -508,10 +817,29 @@ proc receive*(c: var CalleeConn, frame: openArray[byte]): seq[CalleeAction] =
     # [SPEC TRANSPORT §1.4, §2.3] A callee-to-caller kind from the caller.
     c.close(closing(ecInvalidParams, "a message in the wrong direction"))
   of mkSessionRenewal:
-    # SessionRenewal is handled on remote provider sessions (Phase 3C).
-    c.close(
-      closing(ecInvalidParams, "session renewal is not permitted on this session")
-    )
+    # [SPEC TRANSPORT §3.5] Valid only on established remote provider sessions.
+    let act = c.renewal.acceptMessage(m.sessionRenewal)
+    case act.kind
+    of rcaClose:
+      c.close(act.close)
+    of rcaEvaluate:
+      if c.state == csTerminating:
+        var t = act.ticket
+        wipe(t)
+        let bytes = c.renewal.commitErr(c.termFailure)
+        if bytes.isSome:
+          @[send(bytes.get)]
+        else:
+          @[]
+      else:
+        @[
+          CalleeAction(
+            kind: caSessionRenewal,
+            renewalExchange: act.exchange,
+            renewalRevision: act.revision,
+            renewalTicket: act.ticket,
+          )
+        ]
 
 proc respond*(c: var CalleeConn, id: uint64, outcome: Outcome): Opt[seq[byte]] =
   ## [SPEC TRANSPORT §2.1, §4.1, §6] The one terminal Response of request `id`,
@@ -567,6 +895,21 @@ proc respond*(c: var CalleeConn, id: uint64, outcome: Outcome): Opt[seq[byte]] =
     wipe(bytes)
     return Opt.some(responseErr(id, failureOf(ecModule)))
   Opt.some(move bytes)
+
+proc sessionRenewalResultOk*(c: var CalleeConn, expiresAt: uint64): Opt[seq[byte]] =
+  ## [SPEC TRANSPORT §3.5] Commits SessionRenewalResult-ok on an open session.
+  if c.state == csClosed:
+    return Opt.none(seq[byte])
+  c.renewal.commitOk(expiresAt)
+
+proc sessionRenewalResultErr*(
+    c: var CalleeConn, failure: InvocationFailure
+): Opt[seq[byte]] =
+  ## [SPEC TRANSPORT §3.5] Commits SessionRenewalResult-err, leaving predecessor
+  ## authorization unchanged.
+  if c.state == csClosed:
+    return Opt.none(seq[byte])
+  c.renewal.commitErr(failure)
 
 proc subscriptionResult*(
     c: var CalleeConn, id: uint64, failure = Opt.none(InvocationFailure)
@@ -823,7 +1166,8 @@ type
     ceSubscription ## the operation `op` on subscription `id` completed
     ceSubscriptionEnd
       ## the callee ended subscription `id` (§5.1): `op` is mkSubscriptionEnd,
-      ## `failure` NOT_AUTHORISED as received, any other code MODULE_ERROR
+      ## `failure` is strictly NOT_AUTHORISED
+    ceSessionRenewalResult ## the callee completed a SessionRenewal exchange (§3.5)
     ceClose ## the connection closed; pending calls are reported as ceResponse
 
   CallerEvent* = object
@@ -838,6 +1182,12 @@ type
     of ceSubscription, ceSubscriptionEnd:
       op*: MessageKind
       failure*: Opt[InvocationFailure]
+    of ceSessionRenewalResult:
+      renewalOk*: bool
+      renewalExchange*: uint64
+      renewalRevision*: uint64
+      renewalExpiresAt*: uint64
+      renewalFailure*: Opt[InvocationFailure]
     of ceClose:
       close*: CloseReason
 
@@ -858,10 +1208,16 @@ type
       ## Response received yet (§3.4)
     subs: Table[uint64, CallerSub]
     usedSubIds: HashSet[uint64] ## every id sent in a Subscribe (§5.1)
+    renewal*: CallerRenewal
+      ## [SPEC TRANSPORT §3.5] enabled only on established remote provider sessions
 
-func callerConn*(b: Boundary, firstId = 0'u64, limits = defaultLimits()): CallerConn =
+func callerConn*(
+    b: Boundary, firstId = 0'u64, limits = defaultLimits(), allowRenewal = false
+): CallerConn =
   ## `firstId` is the first Request id; later ones are each one larger.
-  var c = CallerConn(boundary: b, state: csOpen, limits: limits)
+  var c = CallerConn(
+    boundary: b, state: csOpen, limits: limits, renewal: callerRenewal(allowRenewal)
+  )
   if firstId > 0:
     c.lastId = Opt.some(firstId - 1)
   c
@@ -899,6 +1255,7 @@ proc shut(c: var CallerConn, r: CloseReason): seq[CallerEvent] =
       )
     )
   c.state = csClosed
+  c.renewal.close()
   c.pending.clear()
   c.abandoned.clear()
   c.subs.clear()
@@ -1029,6 +1386,15 @@ proc unsubscribe*(c: var CallerConn, id: uint64): Result[seq[byte], LocalFailure
     )
   ok(encoded(Message(kind: mkUnsubscribe, unsubscribe: Unsubscribe(id: id))))
 
+proc sessionRenewal*(
+    c: var CallerConn, ticket: openArray[byte]
+): Result[seq[byte], LocalFailure] =
+  ## [SPEC TRANSPORT §3.5] Starts one SessionRenewal exchange on an established
+  ## remote provider session.
+  if c.state == csClosed:
+    return err(localFailure(ecNotReady, "the connection is closed"))
+  c.renewal.start(ticket)
+
 proc onResponse(c: var CallerConn, r: var Response): seq[CallerEvent] =
   ## [SPEC TRANSPORT §3.4, §4.1] A Response must name a transmitted Request with
   ## no terminal Response received. One no longer awaited is still validated,
@@ -1094,14 +1460,19 @@ proc onEvent(c: var CallerConn, e: Event): seq[CallerEvent] =
   @[CallerEvent(id: e.sub, kind: ceEvent, event: e.event, data: e.data)]
 
 proc onSubscriptionEnd(c: var CallerConn, e: var SubscriptionEnd): seq[CallerEvent] =
-  ## [SPEC TRANSPORT §3.4, §5.1 l.752-756] A SubscriptionEnd must name an
-  ## active subscription; one that does not (a second end included) is a
-  ## correlation violation. The subscription is no longer active, so a later
-  ## Event for it is one too. With an Unsubscribe outstanding the end is valid
+  ## [SPEC TRANSPORT §3.4, §5.1 l.847-852] A SubscriptionEnd must carry error
+  ## code NOT_AUTHORISED and name an active subscription; any other error code
+  ## or inactive subscription is an invalid message under §2.3 (ProtocolError
+  ## INVALID_PARAMS + close). With an Unsubscribe outstanding the end is valid
   ## and that operation stays, so its result still matches. An abandoned
-  ## subscription's end updates the state only. NOT_AUTHORISED is reported as
-  ## it is; any other code, which this revision does not define, as
-  ## MODULE_ERROR [P3 §0].
+  ## subscription's valid end updates the state only.
+  if e.failure.code != ecNotAuthorised:
+    wipe(e.failure)
+    return c.shut(
+      closing(
+        ecInvalidParams, "a SubscriptionEnd with a code other than NOT_AUTHORISED"
+      )
+    )
   var active, abandoned, pending = false
   c.subs.withValue(e.id, s):
     active = s.active
@@ -1117,18 +1488,12 @@ proc onSubscriptionEnd(c: var CallerConn, e: var SubscriptionEnd): seq[CallerEve
   if abandoned:
     wipe(e.failure)
     return @[]
-  let failure =
-    if e.failure.code == ecNotAuthorised:
-      move e.failure
-    else:
-      wipe(e.failure)
-      failureOf(ecModule)
   @[
     CallerEvent(
       id: e.id,
       kind: ceSubscriptionEnd,
       op: mkSubscriptionEnd,
-      failure: Opt.some(failure),
+      failure: Opt.some(move e.failure),
     )
   ]
 
@@ -1189,4 +1554,29 @@ proc receive*(c: var CallerConn, frame: openArray[byte]): seq[CallerEvent] =
     # [SPEC TRANSPORT §1.4, §2.3]
     c.shut(closing(ecInvalidParams, "a message in the wrong direction"))
   of mkSessionRenewalResult:
-    c.shut(closing(ecInvalidParams, "unexpected session renewal result"))
+    let ev = c.renewal.acceptMessage(m.sessionRenewalResult)
+    case ev.kind
+    of rceClose:
+      c.shut(ev.close)
+    of rceOk:
+      @[
+        CallerEvent(
+          id: ev.exchange,
+          kind: ceSessionRenewalResult,
+          renewalOk: true,
+          renewalExchange: ev.exchange,
+          renewalRevision: ev.revision,
+          renewalExpiresAt: ev.expiresAt,
+        )
+      ]
+    of rceRefused:
+      @[
+        CallerEvent(
+          id: ev.refusedExchange,
+          kind: ceSessionRenewalResult,
+          renewalOk: false,
+          renewalExchange: ev.refusedExchange,
+          renewalRevision: ev.refusedRevision,
+          renewalFailure: Opt.some(ev.failure),
+        )
+      ]

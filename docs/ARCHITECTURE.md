@@ -240,7 +240,7 @@ A core invariant of Logos Core is never conflating transport corruption, infrast
 |---|---|---|---|
 | **Layer 0** | **Transport Protocol Error** | `ProtocolError` envelope (kind `6`; rules in `TRANSPORT` §1.3, §2.1, §2.3, §3.1–§3.3) followed by immediate connection termination | Malformed or non-deterministic CBOR framing, oversized frame, unknown message kind, invalid Hello or bad route ticket (`NOT_AUTHORISED`), post-establishment Hello. Never correlated to a single RPC. A peer-credential mismatch is not a ProtocolError: the caller closes the connection before Hello, without disclosing or consuming the ticket, and fails the call locally with `LOGOS_ERR_TRANSPORT` (`TRANSPORT` §8.2). |
 | **Layer 1** | **Correlated Invocation Failure** | Nonzero `logos.error_code` (`logos_result_t` in direct mode; `Response` with `error` arm in transport mode, `INTERFACE` §4.6, `TRANSPORT` §4.2) | `LOGOS_ERR_INVALID_PARAMS` (schema/CBOR validation failure), `LOGOS_ERR_NOT_AUTHORISED` (Capability Authority denial, or a revoked or expired route), `LOGOS_ERR_NOT_READY` (provider/route/prerequisite not ready), `LOGOS_ERR_METHOD_NOT_FOUND`, `LOGOS_ERR_CANCELLED`, `LOGOS_ERR_TIMEOUT`, `LOGOS_ERR_TRANSPORT` (peer dropped mid-call), `LOGOS_ERR_MODULE` (provider crash, ABI violation, or internal error). No contract response is constructed. |
-| **Layer 2** | **Contract Outcome** | `LOGOS_OK` with a schema-valid response payload (`Response` with `result` arm + `payload-commitment`) | Both application successes **and** expected domain failures (e.g., `"not-found"`, `"insufficient-funds"`, `"not-ready"` application state before login). Providers MUST return `LOGOS_OK` for expected domain outcomes (`RUNTIME` §3.4) and MUST NOT repurpose `LOGOS_ERR_NOT_READY` for application setup state. |
+| **Layer 2** | **Contract Outcome** | `LOGOS_OK` with a schema-valid response payload (`Response` with `result` arm + `logos.value_commitment`) | Both application successes **and** expected domain failures (e.g., `"not-found"`, `"insufficient-funds"`, `"not-ready"` application state before login). Providers MUST return `LOGOS_OK` for expected domain outcomes (`RUNTIME` §3.4) and MUST NOT repurpose `LOGOS_ERR_NOT_READY` for application setup state. |
 
 ---
 
@@ -354,7 +354,7 @@ sequenceDiagram
     RT-->>P: io_admit_established(HelloAck bytes, selected contract, roots, ends_in)
     P-->>C: HelloAck
     C->>RT: rc_link_admit(op, method): consumer-side admission, no payload
-    C->>P: Request(call_id, method, params, payload_commitment)
+    C->>P: Request(call_id, method, params, value_commitment)
     P->>RT: io_dispatch (per-call authority check, no params)
     RT-->>P: admit_verdict(allow, consumer, commitment_reqs)
     P->>P: Validate schema + commitment, invoke provider, compute response commitment

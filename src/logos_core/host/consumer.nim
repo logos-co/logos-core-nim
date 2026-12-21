@@ -175,6 +175,9 @@ type
     ended: bool
       ## [SPEC TRANSPORT l.752-756; DECISIONS G225] the provider ended it:
       ## `unsubscribe` answers LOGOS_OK once
+    pathEnded: bool
+      ## [SPEC INTERFACE §2.5 l.1435, l.1486-1487] deactivated solely because
+      ## the handle's invocation path ended while its route remained ready
     keep: bool ## gone, and its unsubscriber frees it, not its drain
     subscribing, unsubscribing: ptr Outcome
     head, tail: ptr QEvent
@@ -224,7 +227,10 @@ type
     next: ptr HAsync
 
   HLink = object
-    num: uint64 ## the Runtime's number for the handle, and the loop's ConnId
+    num: uint64 ## the Runtime's number for this handle
+    ioConn: uint64
+      ## the loop's ConnId (`== num` for 1-to-1 links; shared across handles
+      ## attached to the same live remote provider session, RUNTIME §4.1)
     route: cstring
     root: Digest
     schema: ptr UncheckedArray[uint8] ## the construction input, for rechecks
@@ -316,6 +322,7 @@ type
       ## instead of calling socket(AF_UNIX)/connect() inside the sandbox
     matLock: Lock
     materials: ptr MaterialObj ## under `matLock`
+    nextCallTag, nextSubId: uint64 ## under `cl`: unique across shared `ioConn`s
     route: RouteVtableOf ## this member's copy of the route-handle vtable
 
   RouteVtableOf = object
@@ -651,14 +658,30 @@ proc release(l: ptr HLink, credit: int) =
   ## [SPEC TRANSPORT l.790-801] An Event's bytes are done with.
   if credit > 0:
     var cmd =
-      IoCommand(conn: l.num, kind: IoCommandKind.cmdRelease, releaseBytes: credit)
+      IoCommand(conn: l.ioConn, kind: IoCommandKind.cmdRelease, releaseBytes: credit)
     discard loopSubmit(cmd)
 
+proc hasOtherActiveOnConnLocked(l: ptr HLink): bool =
+  ## Under `cl`: whether another live handle or in-flight async call still uses `l.ioConn`.
+  var p = links
+  while p != nil:
+    if p != l and p.ioConn == l.ioConn and (p.held or p.asyncs != nil):
+      return true
+    p = p.next
+  false
+
 proc closeLocked(l: ptr HLink) =
-  ## Under `cl`: the connection goes, once.
+  ## Under `cl`: the connection goes, once no live handle or async call still
+  ## shares `l.ioConn`.
+  if hasOtherActiveOnConnLocked(l):
+    return
   if l.phase != lpClosed and not l.closeSent and cloop != nil:
-    l.closeSent = true
-    var cmd = IoCommand(conn: l.num, kind: IoCommandKind.cmdClose)
+    var p = links
+    while p != nil:
+      if p.ioConn == l.ioConn:
+        p.closeSent = true
+      p = p.next
+    var cmd = IoCommand(conn: l.ioConn, kind: IoCommandKind.cmdClose)
     discard loopSubmit(cmd)
 
 # Outcomes ---------------------------------------------------------------------------------
@@ -843,14 +866,17 @@ proc jobDone(c: ptr HAsync) =
   if last:
     freeLink(l)
 
-proc endSubsLocked(l: ptr HLink, code: ErrorCode) =
-  ## [SPEC INTERFACE l.1431-1434; TRANSPORT l.582-585] The handle's path
-  ## ended: no handler begins from now on and undelivered Events go; a
-  ## subscribe still waiting fails with `code`, an unsubscribe still waiting
-  ## gets `code` and its subscription stays, inactive, until the release.
+proc endSubsLocked(l: ptr HLink, code: ErrorCode, pathLoss = false) =
+  ## [SPEC INTERFACE l.1431-1435, l.1486-1487; TRANSPORT l.582-585] The handle's
+  ## path ended: no handler begins from now on and undelivered Events go. When
+  ## `pathLoss` is true (invocation path ended while route remained ready),
+  ## active subscriptions are marked `pathEnded` so `unsubscribe` returns
+  ## LOGOS_OK locally without firing `observe_subscription_end`.
   var p = addr l.subs
   while p[] != nil:
     let s = p[]
+    if pathLoss and s.active:
+      s.pathEnded = true
     s.active = false
     while s.head != nil:
       let e = s.head
@@ -1123,10 +1149,41 @@ proc onClosed(l: ptr HLink, ev: IoEvent): seq[ptr HAsync] =
     if c.sent and c.decideLocked(ecTransport, "the connection closed"):
       result.add(c)
     c = c.next
-  endSubsLocked(l, (if l.hasRouteCause: l.routeCause else: l.closed))
+  endSubsLocked(
+    l, (if l.hasRouteCause: l.routeCause else: l.closed), pathLoss = not l.hasRouteCause
+  )
   if l.held:
     retainLocked(l)
     post(Job(kind: jkClosed, link: l))
+
+proc findForCallLocked(ioConn, tag: uint64): ptr HLink =
+  var p = links
+  while p != nil:
+    if p.ioConn == ioConn:
+      var w = p.calls
+      while w != nil:
+        if w.tag == tag:
+          return p
+        w = w.next
+      var c = p.asyncs
+      while c != nil:
+        if c.sent and c.tag == tag:
+          return p
+        c = c.next
+    p = p.next
+  nil
+
+proc findForSubLocked(ioConn, subId: uint64): ptr HLink =
+  var p = links
+  while p != nil:
+    if p.ioConn == ioConn:
+      var s = p.subs
+      while s != nil:
+        if s.id == subId:
+          return p
+        s = s.next
+    p = p.next
+  nil
 
 proc consumerEvent(ev: sink IoEvent, ctx: pointer) {.nimcall, gcsafe, raises: [].} =
   ## I/O thread: one event of a handle's connection; never blocks. `ctx` is
@@ -1139,37 +1196,71 @@ proc consumerEvent(ev: sink IoEvent, ctx: pointer) {.nimcall, gcsafe, raises: []
     wipe(ev)
   var done: seq[ptr HAsync]
   withLock cl:
-    let l = findLocked(ev.conn)
-    if l == nil:
-      if ev.kind == IoEventKind.evEvent:
+    case ev.kind
+    of IoEventKind.evConnected:
+      let l = findLocked(ev.conn)
+      if l != nil:
+        l.connected = true
+    of IoEventKind.evConnectFailed:
+      let l = findLocked(ev.conn)
+      if l != nil:
+        l.connectFailed = true
+        l.failCause = ev.failCause
+        l.failCode = ev.failCode
+        l.phase = lpClosed
+    of IoEventKind.evResponse:
+      let l = findForCallLocked(ev.conn, ev.tag)
+      if l != nil:
+        let c = l.onResponse(ev.tag, ev.outcome, false, ecOk, "")
+        if c != nil:
+          done.add(c)
+    of IoEventKind.evLocalFailure:
+      let l = findForCallLocked(ev.conn, ev.localTag)
+      if l != nil:
+        let c =
+          l.onResponse(ev.localTag, CallOutcome(), true, ev.localCode, ev.localMsg)
+        if c != nil:
+          done.add(c)
+    of IoEventKind.evClosed:
+      # [SPEC RUNTIME §4.1 l.744] Loss of a shared remote provider session
+      # terminates the invocation path of every bound handle sharing `ev.conn`.
+      var p = links
+      while p != nil:
+        if p.ioConn == ev.conn:
+          done.add(p.onClosed(ev))
+        p = p.next
+    of IoEventKind.evSubscription:
+      let l = findForSubLocked(ev.conn, ev.subscriptionId)
+      if l != nil:
+        l.onSubscription(ev)
+      elif ev.subscriptionOp == MessageKind.mkSubscribe and ev.subscriptionFailure.isNone:
+        # [SPEC TRANSPORT §3.4 l.654; CORE3C-F4] The handle that started this
+        # Subscribe was released before SubscriptionResult arrived while the
+        # shared connection stays open: unsubscribe immediately now that the
+        # Subscribe control operation has settled.
+        var p = links
+        while p != nil:
+          if p.ioConn == ev.conn and p.phase == lpOpen and not p.closeSent:
+            var ucmd = IoCommand(
+              conn: ev.conn,
+              kind: IoCommandKind.cmdUnsubscribe,
+              subId: ev.subscriptionId,
+            )
+            discard loopSubmit(ucmd)
+            break
+          p = p.next
+    of IoEventKind.evSubscriptionEnd:
+      let l = findForSubLocked(ev.conn, ev.subscriptionId)
+      if l != nil:
+        l.onSubscriptionEnd(ev)
+    of IoEventKind.evEvent:
+      let l = findForSubLocked(ev.conn, ev.eventSub)
+      if l == nil:
         var cmd = IoCommand(
           conn: ev.conn, kind: IoCommandKind.cmdRelease, releaseBytes: ev.credit
         )
         discard loopSubmit(cmd)
-      return
-    case ev.kind
-    of IoEventKind.evConnected:
-      l.connected = true
-    of IoEventKind.evConnectFailed:
-      l.connectFailed = true
-      l.failCause = ev.failCause
-      l.failCode = ev.failCode
-      l.phase = lpClosed
-    of IoEventKind.evResponse:
-      let c = l.onResponse(ev.tag, ev.outcome, false, ecOk, "")
-      if c != nil:
-        done.add(c)
-    of IoEventKind.evLocalFailure:
-      let c = l.onResponse(ev.localTag, CallOutcome(), true, ev.localCode, ev.localMsg)
-      if c != nil:
-        done.add(c)
-    of IoEventKind.evClosed:
-      done = l.onClosed(ev)
-    of IoEventKind.evSubscription:
-      l.onSubscription(ev)
-    of IoEventKind.evSubscriptionEnd:
-      l.onSubscriptionEnd(ev)
-    of IoEventKind.evEvent:
+        return
       l.onEvent(ev)
     else:
       discard
@@ -1386,11 +1477,11 @@ proc runSubmit(c: ptr HAsync) =
   withLock cl:
     if c.phase != apSubmitted:
       return
-    inc l.nextTag
-    c.tag = l.nextTag
+    inc cs.nextCallTag
+    c.tag = cs.nextCallTag
     c.sent = true
     cmd = IoCommand(
-      conn: l.num,
+      conn: l.ioConn,
       kind: IoCommandKind.cmdCall,
       tag: c.tag,
       methodName: bare,
@@ -1458,7 +1549,7 @@ proc timerMain(m: Member) {.thread.} =
               if c.decideLocked(ecTimeout, "the call timed out"):
                 done.add(c)
                 if c.sent and l.phase == lpOpen:
-                  cancels.add((l.num, c.tag))
+                  cancels.add((l.ioConn, c.tag))
             else:
               any = true
           c = c.next
@@ -1534,7 +1625,8 @@ proc cancelSent(c: ptr HAsync) =
   var go = false
   withLock cl:
     if c.sent and c.link.phase == lpOpen:
-      cmd = IoCommand(conn: c.link.num, kind: IoCommandKind.cmdCancel, callTag: c.tag)
+      cmd =
+        IoCommand(conn: c.link.ioConn, kind: IoCommandKind.cmdCancel, callTag: c.tag)
       go = true
   if go:
     discard submitCmd(cmd)
@@ -1702,12 +1794,12 @@ proc routeCallOp(
   w.o = o
   var cmd: IoCommand
   withLock cl:
-    inc l.nextTag
-    w.tag = l.nextTag
+    inc cs.nextCallTag
+    w.tag = cs.nextCallTag
     w.next = l.calls
     l.calls = w
     cmd = IoCommand(
-      conn: l.num,
+      conn: l.ioConn,
       kind: IoCommandKind.cmdCall,
       tag: w.tag,
       methodName: bare,
@@ -1817,12 +1909,12 @@ proc routeSubscribeOp(
       # nothing goes to the provider, which might never answer.
       o.failLocked(l.routeCause, "the handle's path ended")
     else:
-      inc l.nextSub
-      s.id = l.nextSub
+      inc cs.nextSubId
+      s.id = cs.nextSubId
       s.next = l.subs
       l.subs = s
       cmd = IoCommand(
-        conn: l.num, kind: IoCommandKind.cmdSubscribe, subId: s.id, subEvent: name
+        conn: l.ioConn, kind: IoCommandKind.cmdSubscribe, subId: s.id, subEvent: name
       )
       listed = true
   if not listed:
@@ -1878,8 +1970,10 @@ proc routeUnsubscribeOp(
       var p = addr l.subs
       while p[] != nil:
         let x = p[]
-        if x.id == uint64(id) and x.ended and x.unsubscribing == nil:
-          # [SPEC INTERFACE l.1482; G225] The provider ended it: LOGOS_OK once.
+        if x.id == uint64(id) and (x.ended or x.pathEnded) and x.unsubscribing == nil:
+          # [SPEC INTERFACE §2.5 l.1486-1487; G225] Binding-ended or deactivated
+          # solely because the handle's invocation path ended while its route
+          # remained ready: LOGOS_OK once locally without contacting provider.
           p[] = x.next
           x.gone = true
           x.keep = true
@@ -1890,6 +1984,8 @@ proc routeUnsubscribeOp(
           s = x
           break
         p = addr x.next
+      if s == nil and l.phase == lpClosed:
+        cause = Opt.some(if l.hasFirst: l.first else: l.closed)
       if s != nil and not ended:
         s.paused = true
         s.unsubscribing = o
@@ -1900,7 +1996,7 @@ proc routeUnsubscribeOp(
     freeOutcome(o)
     return status(ecInvalidParams, "no active subscription of this handle has that id")
   if not ended:
-    var cmd = IoCommand(conn: l.num, kind: IoCommandKind.cmdUnsubscribe, subId: s.id)
+    var cmd = IoCommand(conn: l.ioConn, kind: IoCommandKind.cmdUnsubscribe, subId: s.id)
     if submitCmd(cmd) != sbOk:
       withLock cl:
         if s.unsubscribing == o:
@@ -2027,7 +2123,7 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
     let num = l.num # the release's last line comes after the handle may be freed
   stepTrace("release link " & $l.num & " begins")
   let me = getThreadId()
-  var abandon: seq[uint64]
+  var abandon: seq[tuple[id: uint64, active: bool]]
   var gone: seq[ptr LSub]
   var selfEnd, selfSubEnd, selfEvent = false
   withLock cl:
@@ -2053,8 +2149,8 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
     while l.subs != nil:
       let s = l.subs
       l.subs = s.next
-      if s.active and l.phase == lpOpen:
-        abandon.add(s.id)
+      if (s.active or s.subscribing != nil) and l.phase == lpOpen:
+        abandon.add((s.id, s.active and not s.paused))
       s.active = false
       while s.head != nil:
         let e = s.head
@@ -2080,10 +2176,21 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
     writeDiagnostic(
       "[logos-core] route-handle misuse: route handle released from its own observe_subscription_end callback"
     )
-  for id in abandon:
-    var cmd =
-      IoCommand(conn: l.num, kind: IoCommandKind.cmdAbandonSubscription, subId: id)
+  var sharedAlive = false
+  withLock cl:
+    sharedAlive = hasOtherActiveOnConnLocked(l)
+  for item in abandon:
+    var cmd = IoCommand(
+      conn: l.ioConn, kind: IoCommandKind.cmdAbandonSubscription, subId: item.id
+    )
     discard submitCmd(cmd)
+    if sharedAlive and item.active:
+      # [SPEC TRANSPORT §3.4 l.654] Stop provider delivery for the released
+      # handle's active subscriptions while keeping the shared session open.
+      # Pending Subscribes are unsubscribed in `evSubscription` once settled.
+      var ucmd =
+        IoCommand(conn: l.ioConn, kind: IoCommandKind.cmdUnsubscribe, subId: item.id)
+      discard submitCmd(ucmd)
   withLock cl:
     for s in gone:
       if s.runner == me and me != 0:
@@ -2100,6 +2207,12 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
     writeDiagnostic(
       "[logos-core] route-handle misuse: route handle released from its own event handler"
     )
+  # [SPEC RUNTIME §4.1, §9.3.16; CORE3C-F2] Close `ioConn` (when no other
+  # handle or async call holds it) BEFORE sending `rc_link_released` so
+  # `hostedReleased` synchronously fences `sr.live` before `release()` returns.
+  withLock cl:
+    if l.asyncs == nil:
+      closeLocked(l)
   let id = nextId()
   when defined(lcnStepTrace):
     stepTrace("release link " & $l.num & ": rc_link_released wait begins")
@@ -2111,8 +2224,6 @@ proc routeReleaseOp(route: ptr LogosRouteHandle) {.cdecl.} =
     discard request(toMessage(LcnCarrierRcLinkReleased(id: id, link: l.num)), id)
   var last = false
   withLock cl:
-    if l.asyncs == nil:
-      closeLocked(l)
     last = dropLocked(l)
   if last:
     freeLink(l)
@@ -2238,11 +2349,69 @@ proc materialize*(
     if m != nil:
       putBack(m)
     return status(failureOf(a))
+  let remoteShared = a.hasSharedConn and a.sharedConn != 0
   let remoteLeg = a.hasPath and a.hasTicket
-  if (not remoteLeg and m == nil) or not a.hasLink:
+  if (not remoteShared and not remoteLeg and m == nil) or not a.hasLink:
     if m != nil:
       burn(m)
     carrierLost("a materialization the Runtime admitted without material")
+  if remoteShared:
+    if m != nil:
+      burn(m)
+    let l = createShared(HLink)
+    l.num = a.link
+    l.ioConn = a.sharedConn
+    l.route = sharedText(id)
+    l.root = root
+    l.schema = sharedBytes(input)
+    l.schemaLen = input.len
+    l.remoteSrc = true
+    l.refs = 1
+    var attached = false
+    withLock cl:
+      while true:
+        var connecting = false
+        var p = links
+        while p != nil:
+          if p.ioConn == a.sharedConn and not p.closeSent:
+            if p.phase == lpOpen:
+              attached = true
+              break
+            elif p.phase == lpConnecting:
+              connecting = true
+          p = p.next
+        if attached or not connecting:
+          break
+        wait(cc, cl)
+      if attached:
+        l.connected = true
+        l.phase = lpOpen
+        l.next = links
+        links = l
+        takeEarlyLocked(l)
+      else:
+        l.phase = lpClosed
+    var report = LcnCarrierRcLinkResult(id: nextId(), link: l.num)
+    if not attached:
+      report.cause = Opt.some(uint8(ord(cfConnect)))
+      report.code = Opt.some(uint8(ord(ecNotReady)))
+    let b = request(toMessage(report), report.id)
+    if b.failed:
+      var last = false
+      withLock cl:
+        last = dropLocked(l)
+      if last:
+        freeLink(l)
+      return status(failureOf(b))
+    withLock cl:
+      l.held = true
+      discard liveLinks.insert(cast[pointer](l))
+      if l.closedKnown:
+        retainLocked(l)
+        post(Job(kind: jkClosed, link: l))
+    outRoute.vtable = addr cs.route.vtable
+    outRoute.state = l
+    return LogosResult()
   var legPath: string
   var legTicket: RouteTicket
   if remoteLeg:
@@ -2258,6 +2427,7 @@ proc materialize*(
     burn(m)
   let l = createShared(HLink)
   l.num = a.link
+  l.ioConn = a.link
   l.route = sharedText(id)
   l.root = root
   l.schema = sharedBytes(input)

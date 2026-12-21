@@ -9,8 +9,9 @@
 ## misread [IMPL-DECISION G15].
 ##
 ## Names outside the documents resolve to declarations of the pinned common
-## schema (`logos.schema_commitment`, `logos.error_code`, `logos.error_detail`),
-## which are checked with the INTERFACE §5.1 schema model.
+## schema (`logos.schema_commitment`, `logos.value_commitment`,
+## `logos.error_code`, `logos.error_detail`), which are checked with the
+## INTERFACE §5.1 schema model.
 
 {.push raises: [].}
 

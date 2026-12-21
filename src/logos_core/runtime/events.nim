@@ -518,6 +518,7 @@ proc linkSubscribe*(
       conn: h.conn,
       bare: name,
       handle: s,
+      call: h,
       generation: h.generation,
       outId: outId,
     )

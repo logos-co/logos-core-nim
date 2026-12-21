@@ -42,6 +42,8 @@ when defined(posix) or defined(windows):
       smContinuation
         ## establish_route returns a route_continuation to `contRuntimeId`/`contPort`
       smNoResult ## establish_route returns neither a route nor a continuation
+      smRenewWithSession ## renew_route illegally carries `session` (RUNTIME §9.3.16)
+      smProviderSession ## accepts provider sessions and answers read + SessionRenewal
 
     EstablishSeen* = tuple[key, provider: string]
       ## one `establish_route` Request: its key and its provider selector, or ""
@@ -108,6 +110,16 @@ when defined(posix) or defined(windows):
       hellos*: Atomic[int]
       rcRequests*: Atomic[int]
       ticketOffers*: Atomic[int]
+      renewalRequests*: Atomic[int]
+      renewalAction*: Atomic[int]
+        ## for smProviderSession: 0=accept, 1=refuse(NOT_AUTHORISED), 2=stall, 3=bad refusal code
+      nextExpiryOffsetMs*: Atomic[int64]
+        ## if > 0, buildScriptedRecord uses nowPosix()*1000 + nextExpiryOffsetMs
+      renewalTargetExpiryOffsetMs*: Atomic[int64]
+        ## if > 0, smProviderSession SessionRenewalResult uses nowPosix()*1000 + this
+      holdRenewalResult*: Atomic[bool]
+      holdProvSubscribe*: Atomic[bool]
+      provSubscribes*, provUnsubscribes*: Atomic[int]
       activeConns*: Atomic[int]
       closeRequests*: Atomic[int]
       holdEstablish*: Atomic[bool] ## `establish_route` is answered once this is off
@@ -219,7 +231,12 @@ when defined(posix) or defined(windows):
         LogosNSRuntimeControlRouteState(kind: LogosNSRuntimeControlRouteStateKind.Ready),
       access: cfg.providerAccess,
       expected_contract: Opt.some(SchemaCommitment(schema_root: @(cfg.providerRoot))),
-      expires_at: Opt.some(uint64(nowPosix() * 1000 + 600_000)),
+      expires_at: Opt.some(
+        uint64(
+          nowPosix() * 1000 +
+            (if t.nextExpiryOffsetMs.load > 0: t.nextExpiryOffsetMs.load else: 600_000)
+        )
+      ),
       invocation: Opt.some(
         LogosNSRuntimeControlInvocationDescriptor(
           kind: LogosNSRuntimeControlInvocationDescriptorKind.Case1, arm_1: desc
@@ -357,6 +374,135 @@ when defined(posix) or defined(windows):
     if h.module != "logos_runtime_control":
       # Provider session Hello: count every ticket offer even when refused!
       discard t.ticketOffers.fetchAdd(1)
+      if cfg.mode == smProviderSession:
+        let okHello = helloRequest(h.module, @[], h.schema).valueOr:
+          return
+        if (await s.writeFrame(okHello)).isErr:
+          return
+        var nextRev = 0'u64
+        while not t.stopping.load:
+          let rf = await s.readFrame()
+          if rf.isErr or rf.get.isNone:
+            return
+          let dm = decodeMessage(rf.get.get.body, defaultLimits().payloadDepth).valueOr:
+            return
+          case dm.kind
+          of mkRequest:
+            # Answer requests with a recognizable MODULE_ERROR so callers can
+            # verify the provider session is alive before and after refusal.
+            let errResp = encodeCbor(
+              toCbor(
+                Message(
+                  kind: mkResponse,
+                  response: Response(
+                    id: dm.request.id,
+                    ok: false,
+                    failure: InvocationFailure(
+                      code: ecModule, message: Opt.some("scripted-provider-alive")
+                    ),
+                  ),
+                )
+              )
+            )
+            discard await s.writeFrame(errResp)
+          of mkSubscribe:
+            discard t.provSubscribes.fetchAdd(1)
+            await t.waitHeld(addr t.holdProvSubscribe)
+            discard await s.writeFrame(
+              encodeCbor(
+                toCbor(
+                  Message(
+                    kind: mkSubscriptionResult,
+                    subscriptionResult:
+                      SubscriptionResult(id: dm.subscribe.id, operation: mkSubscribe),
+                  )
+                )
+              )
+            )
+          of mkUnsubscribe:
+            discard t.provUnsubscribes.fetchAdd(1)
+            discard await s.writeFrame(
+              encodeCbor(
+                toCbor(
+                  Message(
+                    kind: mkSubscriptionResult,
+                    subscriptionResult: SubscriptionResult(
+                      id: dm.unsubscribe.id, operation: mkUnsubscribe
+                    ),
+                  )
+                )
+              )
+            )
+          of mkSessionRenewal:
+            discard t.renewalRequests.fetchAdd(1)
+            await t.waitHeld(addr t.holdRenewalResult)
+            let ex = dm.sessionRenewal.exchange
+            let act = t.renewalAction.load
+            if act == 0:
+              inc nextRev
+              let off =
+                if t.renewalTargetExpiryOffsetMs.load > 0:
+                  t.renewalTargetExpiryOffsetMs.load
+                elif t.nextExpiryOffsetMs.load > 0:
+                  t.nextExpiryOffsetMs.load
+                else:
+                  600_000'i64
+              let okFrame = encodeCbor(
+                toCbor(
+                  Message(
+                    kind: mkSessionRenewalResult,
+                    sessionRenewalResult: SessionRenewalResult(
+                      exchange: ex,
+                      revision: nextRev,
+                      ok: true,
+                      expiresAt: uint64(nowPosix() * 1000 + off),
+                    ),
+                  )
+                )
+              )
+              discard await s.writeFrame(okFrame)
+            elif act == 1:
+              let errFrame = encodeCbor(
+                toCbor(
+                  Message(
+                    kind: mkSessionRenewalResult,
+                    sessionRenewalResult: SessionRenewalResult(
+                      exchange: ex,
+                      revision: nextRev,
+                      ok: false,
+                      failure: InvocationFailure(
+                        code: ecNotAuthorised, message: Opt.some("scripted refusal")
+                      ),
+                    ),
+                  )
+                )
+              )
+              discard await s.writeFrame(errFrame)
+            elif act == 2:
+              # Stall intentionally so source times out and returns `unconfirmed`.
+              discard
+            elif act == 3:
+              let badFrame = encodeCbor(
+                toCbor(
+                  Message(
+                    kind: mkSessionRenewalResult,
+                    sessionRenewalResult: SessionRenewalResult(
+                      exchange: ex,
+                      revision: nextRev,
+                      ok: false,
+                      failure: InvocationFailure(
+                        code: ecTransport, message: Opt.some("illegal refusal code")
+                      ),
+                    ),
+                  )
+                )
+              )
+              discard await s.writeFrame(badFrame)
+          of mkProtocolError:
+            t.refusedWith.store(ord(dm.protocolError.code))
+          else:
+            discard
+        return
       let errFrame = encodeCbor(
         toCbor(
           Message(
@@ -551,16 +697,26 @@ when defined(posix) or defined(windows):
             rid = "route-scripted-" & $nth
           let resp = buildScriptedEstablishResp(t, cfg, rid)
           await sendOkResponse(s, rcB, req.id, "establish_route", resp)
-      elif req.methodName == "renew_route" and
-          (cfg.replayed or cfg.mode == smGoodDescRejectSession):
+      elif req.methodName == "renew_route" and (
+        cfg.replayed or
+        cfg.mode in {smGoodDescRejectSession, smRenewWithSession, smProviderSession}
+      ):
         let rr = LogosNSRuntimeControlRenewRouteRequest.decode(encodeCbor(req.params)).valueOr:
           return
-        let resp = encode(
-            LogosNSRuntimeControlRenewRouteResponse(
-              route: buildScriptedRecord(t, cfg, rr.route)
+        var renewResp = LogosNSRuntimeControlRenewRouteResponse(
+          route: buildScriptedRecord(t, cfg, rr.route)
+        )
+        if cfg.mode == smRenewWithSession:
+          renewResp.session = Opt.some(
+            LogosNSRuntimeControlRenewalSessionOutcome(
+              kind:
+                LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued,
+              arm_logos_NS_runtime_control_Renewal_session_not_continued: LogosNSRuntimeControlRenewalSessionNotContinued(
+                outcome: "not-continued"
+              ),
             )
           )
-          .get(@[])
+        let resp = encode(renewResp).get(@[])
         await sendOkResponse(s, rcB, req.id, "renew_route", resp)
       elif req.methodName == "close_route":
         discard t.closeRequests.fetchAdd(1)

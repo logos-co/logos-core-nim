@@ -56,6 +56,11 @@ type RemoteSession* = ref object
     ## [SPEC TRANSPORT l.1270-1272] the connection's `tls-exporter` value, to
     ## which the redemption bound the session; in memory only
   leg*: Opt[uint64] ## the local leg's session (`ConnId`) once admitted
+  certDeadlineMs*: Opt[uint64]
+    ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.16] earliest peer/own TLS cert `notAfter`
+    ## in whole Unix milliseconds, bounding session renewal expiry
+  expiresAtWallMs*: Opt[uint64]
+    ## [SPEC RUNTIME §9.3.16] effective wall-clock expiry in whole Unix ms
   ended*: bool
 
 func listenerEndpoint*(key: openArray[byte]): string =

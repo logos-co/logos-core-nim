@@ -73,6 +73,9 @@ type
     tag*: uint64
     hasLink*: bool ## an `rc_materialize`'s handle: `link`, `uid`, `module`
     link*: uint64
+    hasSharedConn*: bool
+      ## [SPEC RUNTIME §4.1] attach to existing live shared remote `ioConn`
+    sharedConn*: uint64
     uid*: uint32
     module*: string
     hasCode*: bool ## an `rc_link_closed`'s first terminal cause
@@ -417,6 +420,9 @@ func answerOf*(r: LcnCarrierRcReply): Answer =
       result.link = r.link.get
       result.uid = r.uid.get(0)
       result.module = r.module.get("")
+    if r.shared_conn.isSome:
+      result.hasSharedConn = true
+      result.sharedConn = r.shared_conn.get
     if r.code.isSome:
       result.hasCode = true
       result.code8 = r.code.get

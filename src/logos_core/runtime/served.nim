@@ -72,6 +72,9 @@ type
     draining*: bool ## [Rev R1] no new admission; closes once its calls end
     drainUntil*: Opt[MonoTime]
     ended*: bool ## terminate or close was ordered
+    materialized*: bool
+      ## [SPEC RUNTIME §9.3.16] true when this same-Runtime provider session was
+      ## established via `materialize_route` (updated in place on `renew_route`)
     calls*: OrderedTable[uint64, CallRef]
       ## dispatched Requests not yet ended, by id: the served invocations
     subs*: OrderedTable[uint64, string]

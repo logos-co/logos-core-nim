@@ -123,6 +123,7 @@ import logos_sdk_common/base/[entrymarks, perthread, ptrset, testhooks, wipe]
 from logos_sdk_common/base/logtext import oneLine, supplied
 import logos_sdk_common/cbor/[decode, utf8]
 import logos_sdk_common/commitment
+from logos_sdk_common/crypto/blake3 import blake3
 from ../durable import syncDir
 from ./protinput import removeProtectedInput, MaxProtectedInputBytes
 import logos_sdk_common/iface/[accept, names, outcome, surface]
@@ -138,11 +139,11 @@ from ../transport/io/api import
 from ../transport/envelope import MessageKind
 from ../transport/session import PublishErrorKind
 from ../transport/ticket import
-  MaxTicketLifetime, RouteTicket, TicketStore, issue, revoke
+  MaxTicketLifetime, RouteTicket, TicketStore, issue, revoke, validate, redeem
 from ../transport/hello import
   acceptHello, acceptRemoteHello, HelloCheck, HelloFailure, HelloReason, RouteBinding,
   NotAuthorisedMessage, acceptSystemHello, SystemBinding, SystemHelloCheck,
-  SystemPurpose, helloRequest
+  SystemPurpose, helloRequest, readHello
 from ../pm/contractset import pmContractSet
 from ../transport/io/endpoint import checkEndpointBase, protectEndpointBase
 from ../transport/io/sock import fdClose, unixStreamSupported
@@ -761,6 +762,13 @@ type
       ## [I90] the caller half: one link per transported handle, by `ConnId`
     material: Table[string, Material]
       ## [I90; plan §2.4] by route: the latest live answer's unused material
+    materializedTickets: HashSet[Digest]
+      ## [SPEC RUNTIME §9.3.16] digests of same-Runtime tickets presented by
+      ## direct `materialize_route` (`connectLink`), so `hello` marks those
+      ## provider sessions `materialized = true` for in-place `renew_route`
+    hostedMatPending: Table[string, int]
+      ## [SPEC RUNTIME §9.3.16] pending hosted `materialize_route` local-transport
+      ## connections per route, so `hello` marks them `materialized = true`
     linkSubs: Table[pointer, (ConnId, uint64)]
       ## [I90; plan §2.7] a transported subscription's `SubState`: its link and
       ## id, while the link holds it
@@ -1954,6 +1962,11 @@ proc records(st: State): seq[AsyncRec] =
 proc linksEnded(st: State, r: Route, remoteSrc = false) {.gcsafe.}
 proc keepMaterial(st: State, r: Route, path: string, t: RouteTicket) {.gcsafe.}
 proc linksOfAttemptEnded(st: State, token: string) {.gcsafe.}
+proc endDirect(
+  st: State, r: Route, s: ptr SubState, reason = ecNotAuthorised
+) {.gcsafe.}
+
+proc endServed(st: State, s: Session, event: string) {.gcsafe.}
 proc linkSubscribeRefusal(
   st: State, l: Link, r: Route, q: Request
 ): Opt[EngineError] {.gcsafe.}
@@ -8971,6 +8984,54 @@ proc renew(st: State, q: Request, x: Inst) =
     if l.isSome and refusesMarked(profileOf(l.get.record.address), r.access, r.selected):
       q.reply.answerError(ecInvalidParams, MarkedRemote)
       return
+  # [SPEC RUNTIME §9.3.16] For same-Runtime in-place renewal, evaluate active
+  # event subscriptions BEFORE committing/issuing tickets so `st.decide` can
+  # park cleanly without mutating state twice; any newly-disallowed
+  # subscription is terminated immediately with NOT_AUTHORISED while still-
+  # allowed subscriptions continue uninterrupted.
+  var activeEvents: seq[string]
+  var subAns: seq[AuthzAnswer]
+  if r.mode in {rmDirect, rmLocalTransport}:
+    var seenEvents: HashSet[string]
+    for p in r.subs:
+      let sub = subOf(p)
+      if sub != nil:
+        let evName = $sub.event
+        if evName notin seenEvents:
+          seenEvents.incl(evName)
+          activeEvents.add(evName)
+    for conn in r.sessions:
+      let s = st.sv.session(conn)
+      if s != nil and s.materialized and not s.ended and not s.draining:
+        for evName in s.subs.values:
+          if evName notin seenEvents:
+            seenEvents.incl(evName)
+            activeEvents.add(evName)
+    if activeEvents.len > 0:
+      var subReqs: seq[AuthzRequest]
+      for evName in activeEvents:
+        let decl = r.selected.eventRoot(evName)
+        let declBytes =
+          if decl.isSome:
+            @(decl.get)
+          else:
+            newSeq[byte]()
+        subReqs.add(
+          AuthzRequest(
+            action: aaSubscribeEvent,
+            operation: evName,
+            consumer: r.consumer,
+            target: r.provider,
+            provider: r.provider,
+            route: r.id,
+            module: r.selected.module,
+            contract: @(r.selected.root),
+            declaration: declBytes,
+            fresh: true,
+          )
+        )
+      subAns = st.decide(subReqs).valueOr:
+        return
   st.requireReady(q)
   if r.isTerminal:
     # [SPEC RUNTIME l.3342-3343] Revoked: by its cause (§7.5).
@@ -8985,6 +9046,37 @@ proc renew(st: State, q: Request, x: Inst) =
     inc r.reauthTry # a re-authorization still out no longer applies
     r.reauth = raNone
     st.releaseReauthWaiters(r)
+  if r.mode in {rmDirect, rmLocalTransport}:
+    # [SPEC RUNTIME §9.3.16 l.3586-3590] Apply renewed authorization in place to
+    # live `materialize_route` handles and their provider sessions whose
+    # currently bound authorization is still valid, without replacing either.
+    # Sessions established independently of `materialize_route` keep their
+    # predecessor bound (e.g. P-11c).
+    if r.mode == rmLocalTransport:
+      let mono = st.monoNow
+      for conn in r.sessions:
+        let s = st.sv.session(conn)
+        if s != nil and s.materialized and not s.ended and not s.draining and
+            (s.endsAt.isNone or mono < s.endsAt.get):
+          s.endsAt = r.monoDeadline
+    # Immediately enforce narrowed event authority on active subscriptions.
+    var disallowed: HashSet[string]
+    for i, evName in activeEvents:
+      if not r.allowsSubscribe(evName) or (i < subAns.len and not subAns[i].allows):
+        disallowed.incl(evName)
+    if disallowed.len > 0:
+      var dropDirect: seq[ptr SubState]
+      for p in r.subs:
+        let sub = subOf(p)
+        if sub != nil and $sub.event in disallowed:
+          dropDirect.add(sub)
+      for sub in dropDirect:
+        st.endDirect(r, sub, ecNotAuthorised)
+      for conn in r.sessions:
+        let s = st.sv.session(conn)
+        if s != nil and s.materialized and not s.ended and not s.draining:
+          for evName in disallowed:
+            st.endServed(s, evName)
   let rec = r.record(st.runtimeId)
   var answer = rec
   if r.mode == rmLocalTransport:
@@ -9969,14 +10061,203 @@ proc remoteRouteHello(st: State, q: Request) =
     st.diagnose("no local leg could be made for a session of route " & routeId)
     q.reply.answerError(ecModule, "the provider's endpoint cannot be reached")
     return
+  let wallExp =
+    if b.validUntil.isSome and b.validUntil.get > 0:
+      Opt.some(uint64(b.validUntil.get))
+    else:
+      Opt.none(uint64)
   st.remoteSessions[token] = RemoteSession(
-    token: token, route: routeId, key: key, binding: b, channel: q.channel
+    token: token,
+    route: routeId,
+    key: key,
+    binding: b,
+    channel: q.channel,
+    certDeadlineMs: q.certDeadlineMs,
+    expiresAtWallMs: wallExp,
   )
   st.diagnose(
     "remote session " & token & " of route " & routeId & " admitted for " &
       consumerLabel(st.runtimeId, b.consumer)
   )
   q.reply.answer(Reply(id: token, bytes: hello.get, legPath: target.ep.path))
+
+func validateRemoteRenewalBinding*(
+    rs: RemoteSession, tb: RouteBinding, key: openArray[byte]
+): bool =
+  ## [SPEC TRANSPORT §3.5, §8.1.1; RUNTIME §9.3.16] Parameterized binding check
+  ## for established remote provider SessionRenewal tickets. Phase 3D Open
+  ## Admission extends this single hook to verify admission/export binding.
+  if rs == nil or rs.key != key:
+    return false
+  if tb.route != rs.route or tb.consumer != rs.binding.consumer or
+      tb.provider != rs.binding.provider or tb.contract != rs.binding.contract or
+      tb.endpoint != listenerEndpoint(rs.key) or
+      tb.sourceRuntime != rs.binding.sourceRuntime or tb.access != rs.binding.access:
+    return false
+  true
+
+proc remoteRouteRenew(st: State, q: Request) =
+  ## [SPEC TRANSPORT §3.5, §8.1.1; RUNTIME §9.3.16] Target-side SessionRenewal
+  ## on an established remote provider session: validates predecessor bounds,
+  ## ticket constraints, route/listener/export/provider readiness, computes
+  ## capped wall + monotonic successor expiry, evaluates active subscriptions,
+  ## atomically consumes the ticket, replaces session authorization, and
+  ## immediately ends any newly-disallowed active subscriptions with
+  ## SubscriptionEnd(NOT_AUTHORISED). On refusal, preserves the predecessor
+  ## session intact up to its original bound.
+  if st.shuttingDown:
+    q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    return
+  let rs = st.remoteSessions.getOrDefault(q.attempt)
+  if rs == nil or rs.ended or rs.key != q.payload:
+    q.reply.answerError(ecNotReady, "the remote provider session is not active")
+    return
+  let s =
+    if rs.leg.isSome:
+      st.sv.session(ConnId(rs.leg.get))
+    else:
+      nil
+  if s == nil or s.ended or s.draining:
+    q.reply.answerError(ecNotReady, "the provider session is closing")
+    return
+  let monoNow = st.monoNow
+  let wallNow = st.wallNow
+  # [SPEC RUNTIME §9.3.16 l.3612] Must replace strictly before predecessor
+  # expiry on both wall and monotonic clocks, and before TLS cert deadline.
+  if (s.endsAt.isSome and monoNow >= s.endsAt.get) or
+      (rs.expiresAtWallMs.isSome and wallNow >= rs.expiresAtWallMs.get) or
+      (rs.certDeadlineMs.isSome and wallNow >= rs.certDeadlineMs.get):
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  # [SPEC TRANSPORT §8.1.1 l.1131] Look up ticket without consuming it first.
+  let validated = st.tickets.validate(q.hello, monoNow)
+  if validated.isErr:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let tb = validated.get
+  if not validateRemoteRenewalBinding(rs, tb, q.payload):
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let r = st.route(rs.route)
+  if r == nil or r.mode != rmRemoteTransport or r.listener != rs.key:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  st.expireIfDue(r)
+  if r.state != rtReady:
+    let code =
+      if r.state == rtRevoked and r.endCode == ecNotAuthorised:
+        ecNotAuthorised
+      else:
+        ecNotReady
+    q.reply.answerError(code, "the route is " & $r.state)
+    return
+  if r.reauth == raFailed:
+    q.reply.answerError(ecModule, "route authority is indeterminate")
+    return
+  if r.reauth != raNone:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let l = st.remote.listener(rs.key)
+  if l.isNone or not st.remote.enabledListener(rs.key) or
+      not st.remote.usableExport(rs.key, r.provider):
+    q.reply.answerError(ecNotReady, "the remote listener or export is not enabled")
+    return
+  if refusesMarked(profileOf(l.get.record.address), r.access, r.selected):
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let p = st.instances.getOrDefault(r.providerInstance)
+  let target = st.sv.endpoints.getOrDefault(r.endpoint.get(0))
+  if p == nil or p.state != msReady or target == nil or target.state != esServing or
+      p.id & "/" & p.current != target.realization:
+    q.reply.answerError(ecNotReady, "the provider is not serving")
+    return
+  if st.authorityMode and tb.decision != r.decisionId:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  # [SPEC RUNTIME §9.3.16 l.3612-3619] Effective successor wall expiry &
+  # monotonic bound (no overflow, no elapsed bound, capped by cert notAfter).
+  if tb.validUntil.isNone or tb.validUntil.get <= 0:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  var succWallMs = uint64(tb.validUntil.get)
+  if r.expiresAt.isSome:
+    succWallMs = min(succWallMs, r.expiresAt.get)
+  if rs.certDeadlineMs.isSome:
+    succWallMs = min(succWallMs, rs.certDeadlineMs.get)
+  if succWallMs <= wallNow:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let remWallMs = succWallMs - wallNow
+  let maxMs = uint64(high(int64) - monoNow) div 1_000_000'u64
+  if remWallMs > maxMs:
+    q.reply.answerError(ecModule, "successor validity interval overflows")
+    return
+  var succMono = monoNow + int64(remWallMs) * 1_000_000'i64
+  if tb.expires.isSome:
+    succMono = min(succMono, tb.expires.get)
+  if r.monoDeadline.isSome:
+    succMono = min(succMono, r.monoDeadline.get)
+  if succMono <= monoNow:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  # Evaluate active subscriptions BEFORE atomic ticket redemption so async CA
+  # evaluation can park `st.op` without double-consuming the ticket.
+  var activeEvents: seq[string]
+  var seenEvents: HashSet[string]
+  for evName in s.subs.values:
+    if evName notin seenEvents:
+      seenEvents.incl(evName)
+      activeEvents.add(evName)
+  var subAns: seq[AuthzAnswer]
+  if activeEvents.len > 0:
+    var subReqs: seq[AuthzRequest]
+    for evName in activeEvents:
+      let decl = r.selected.eventRoot(evName)
+      let declBytes =
+        if decl.isSome:
+          @(decl.get)
+        else:
+          newSeq[byte]()
+      subReqs.add(
+        AuthzRequest(
+          action: aaSubscribeEvent,
+          operation: evName,
+          consumer: r.consumer,
+          target: r.provider,
+          provider: r.provider,
+          route: r.id,
+          module: r.selected.module,
+          contract: @(r.selected.root),
+          declaration: declBytes,
+          fresh: true,
+        )
+      )
+    subAns = st.decide(subReqs).valueOr:
+      return
+  # [SPEC TRANSPORT §8.1.1 l.1139-1144] Atomic ticket consumption & replacement.
+  let nowMono2 = st.monoNow
+  let nowWall2 = st.wallNow
+  if rs.ended or s.ended or s.draining or r.state != rtReady:
+    q.reply.answerError(ecNotReady, "the session or route is no longer ready")
+    return
+  if (s.endsAt.isSome and nowMono2 >= s.endsAt.get) or
+      (rs.expiresAtWallMs.isSome and nowWall2 >= rs.expiresAtWallMs.get) or
+      (rs.certDeadlineMs.isSome and nowWall2 >= rs.certDeadlineMs.get) or
+      nowWall2 >= succWallMs or nowMono2 >= succMono:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let redeemed = st.tickets.redeem(q.hello, nowMono2)
+  if redeemed.isErr:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  rs.binding = redeemed.get
+  rs.expiresAtWallMs = Opt.some(succWallMs)
+  s.endsAt = Opt.some(succMono)
+  # Immediately enforce narrowed event authority on active subscriptions.
+  for i, evName in activeEvents:
+    if not r.allowsSubscribe(evName) or (i < subAns.len and not subAns[i].allows):
+      st.endServed(s, evName)
+  q.reply.answer(Reply(generation: succWallMs))
 
 proc describeProvider(st: State, q: Request, x: Inst) =
   ## [SPEC RUNTIME §2.4 l.422-432; CA l.251-255] The exact call surface
@@ -11894,16 +12175,22 @@ proc dropLinkSubs(st: State, l: Link) =
     st.dropLinkSub(l, ls)
   l.subs.clear()
 
-proc endLinkSubs(st: State, l: Link, code: ErrorCode) =
-  ## [SPEC INTERFACE l.1431-1434; TRANSPORT l.582-585; plan §2.7] The handle's
-  ## path ended (its route, its connection or its consumer): no handler begins
-  ## from now on and undelivered Events go. A Subscribe still waiting fails
-  ## with `code`; an Unsubscribe still waiting gets `code` and its
-  ## subscription stays, inactive, until the handle is released, which waits
-  ## for a handler still running (TRN-0290).
+proc endLinkSubs(st: State, l: Link, code: ErrorCode, pathLoss = false) =
+  ## [SPEC INTERFACE l.1431-1435, l.1486-1487; TRANSPORT l.582-585; plan §2.7]
+  ## The handle's path ended (its route, its connection or its consumer): no
+  ## handler begins from now on and undelivered Events go. When `pathLoss` is
+  ## true (the invocation path ended while the route remained ready), active
+  ## subscriptions are marked `pathEnded` so `unsubscribe` on the unreleased
+  ## handle returns LOGOS_OK locally without contacting the provider, and
+  ## `observe_subscription_end` does NOT fire. A Subscribe still waiting fails
+  ## with `code`; an Unsubscribe still waiting gets `code` and its subscription
+  ## stays, inactive, until the handle is released, which waits for a handler
+  ## still running (TRN-0290).
   var failed: seq[uint64]
   for ls in l.subs.values:
     deactivate(subOf(ls.sub))
+    if pathLoss and ls.active:
+      ls.pathEnded = true
     ls.active = false
     while ls.queue.len > 0:
       st.releaseCredit(l, ls.queue.popFirst().credit)
@@ -11926,6 +12213,11 @@ proc closeLink(st: State, l: Link) =
     return
   if l.state != lkClosed and not l.closeSent:
     l.closeSent = true
+    if l.remoteSrc and st.shared.remoteSrc != nil and
+        st.shared.remoteSrcHooks.linkClosed != nil:
+      st.shared.remoteSrcHooks.linkClosed(
+        st.shared.remoteSrc, l.consumer, l.route, uint64(l.conn), true
+      )
     discard
       st.shared.tport.submitOwner(IoCommand(conn: l.conn, kind: IoCommandKind.cmdClose))
 
@@ -11954,18 +12246,27 @@ proc hostedFired(st: State, l: Link) =
     st.endRegsGone(l.consumer, 1)
 
 proc linkObserved(st: State, l: Link) =
-  ## [Rev R4; INTERFACE l.1454-1458] The handle's path ended before its route:
-  ## its observer, if one is installed, gets the first cause once.
+  ## [Rev R4; INTERFACE l.1454-1458; RUNTIME §4.1] The handle's path ended
+  ## before its route: every live handle sharing `l` with an installed observer
+  ## gets the first cause once.
   let r = st.linkRoute(l)
   if r.isNil:
     return
-  let i = r.handles.find(l.handle)
-  if i < 0:
-    return
-  r.handles.del(i)
-  scheduleEnd(l.handle, l.observed.get)
-  st.dispatch(Job(id: st.nextJobId(), kind: jkObserveEnd, handle: l.handle))
-  st.endRegsGone(r.consumer, 1)
+  var targets: seq[pointer]
+  if l.handles.len > 0:
+    targets = l.handles
+  elif l.handle != nil:
+    targets = @[l.handle]
+  var fired = 0
+  for h in targets:
+    let i = r.handles.find(h)
+    if i >= 0:
+      r.handles.del(i)
+      scheduleEnd(h, l.observed.get)
+      st.dispatch(Job(id: st.nextJobId(), kind: jkObserveEnd, handle: h))
+      inc fired
+  if fired > 0:
+    st.endRegsGone(r.consumer, fired)
 
 proc linkConnectFailed(st: State, ev: IoEvent) =
   ## [plan §2.6 step 8; G259] No handle: the materialization's code, from the
@@ -12067,6 +12368,7 @@ proc connectLink(st: State, q: Request, r: Route) =
     selected: ContractInput(root: h.root, schema: schema, system: true),
     firstId: 0,
   )
+  let ticketDigest = blake3(m.ticket)
   m.burn()
   when defined(lcnTestHooks):
     if st.spoilTicket:
@@ -12077,6 +12379,8 @@ proc connectLink(st: State, q: Request, r: Route) =
   if sent != SubmitResult.sbOk:
     st.links.del(conn)
     q.reply.answerError(ecNotReady, "the transport is stopping")
+  else:
+    st.materializedTickets.incl(ticketDigest)
 
 proc linkConnected(st: State, conn: ConnId) =
   ## [plan §2.6 step 7; RUN-0800, RUN-0802] The provider holds the session
@@ -12101,6 +12405,47 @@ proc linkConnected(st: State, conn: ConnId) =
   l.connecting = nil
   reply.answer(Reply(conn: conn, legFdAdopted: l.legAdopted))
 
+proc monoDeadlineFromValidMs(st: State, validForMs: Opt[uint64]): Opt[int64] =
+  if validForMs.isNone:
+    return Opt.none(int64)
+  let maxMs = uint64(high(int64) - st.monoNow) div 1_000_000'u64
+  let ms = min(validForMs.get, maxMs)
+  Opt.some(st.monoNow + int64(ms) * 1_000_000'i64)
+
+proc expireSrcRouteWallIfDue(st: State, r: Route) =
+  ## [SPEC RUNTIME §9.3.16; CORE3C-F1] Expires a logical source-side remote
+  ## route via `revokeSrcRoute` (never local `endRoute`) when its own logical
+  ## `expiresAt` / `monoDeadline` has elapsed.
+  if r != nil and not r.isTerminal and st.expired(r):
+    st.revokeSrcRoute(r, rfAuthorityExpired)
+
+proc linkSessionExpired(st: State, l: Link): bool =
+  ## [SPEC RUNTIME §9.3.16; TRANSPORT §3.5; CORE3C-F1] Whether a remote link's
+  ## own verified session wall or monotonic bound has elapsed.
+  l != nil and l.remoteSrc and (
+    (l.sessionExpiresAt.isSome and st.wallNow >= l.sessionExpiresAt.get) or
+    (l.sessionMonoDeadline.isSome and st.monoNow >= l.sessionMonoDeadline.get)
+  )
+
+proc hostedClosed(st: State, l: Link, code: ErrorCode) {.gcsafe.}
+
+proc expireLinkSessionIfDue(st: State, l: Link): bool =
+  ## [SPEC RUNTIME §9.3.16; TRANSPORT §3.5; CORE3C-F1] Enforces an unrenewed
+  ## remote provider session's predecessor bound independently of the logical
+  ## route's `expiresAt`: closes/marks that session ended with NOT_AUTHORISED
+  ## without revoking `st.srcRoutes`.
+  if not st.linkSessionExpired(l):
+    return false
+  if l.hosted:
+    st.hostedClosed(l, ecNotAuthorised)
+  else:
+    if l.state != lkClosed:
+      st.endLinkSubs(l, ecNotAuthorised, pathLoss = l.routeCause.isNone)
+      if (l.held or l.handles.len > 0) and l.observe(ecNotAuthorised):
+        st.linkObserved(l)
+      st.closeLink(l)
+  true
+
 proc linkAdmits(
     st: State, l: Link, r: Route, consumer, attempt, bare: string
 ): Opt[EngineError] =
@@ -12114,13 +12459,18 @@ proc linkAdmits(
 
   if l.isNil or r.isNil or r.consumer != consumer or l.route != r.id:
     refuse(ecNotAuthorised, "not authorised")
-  st.expireIfDue(r)
+  if l.remoteSrc:
+    st.expireSrcRouteWallIfDue(r)
+  else:
+    st.expireIfDue(r)
   if r.selected.methodRoot(bare).isNone:
     refuse(ecMethodNotFound, "unknown method " & bare)
   if not r.allowsMethod(bare):
     refuse(ecNotAuthorised, "the method is outside the route's access")
   if r.isTerminal:
     refuse(r.endCode, "the route is " & $r.state)
+  if l.remoteSrc and st.expireLinkSessionIfDue(l):
+    refuse(ecNotAuthorised, "the remote provider session's authorization has expired")
   let code = l.newCallCode
   if code.isSome:
     refuse(code.get, "the handle's connection has ended")
@@ -12307,6 +12657,11 @@ proc linkClosed(st: State, ev: IoEvent) =
   if l.isNil:
     return
   l.state = lkClosed
+  if l.remoteSrc and st.shared.remoteSrc != nil and
+      st.shared.remoteSrcHooks.linkClosed != nil:
+    st.shared.remoteSrcHooks.linkClosed(
+      st.shared.remoteSrc, l.consumer, l.route, uint64(l.conn), true
+    )
   for reply in l.calls.values:
     reply.answer(Reply(failure: Opt.some(InvocationFailure(code: ecTransport))))
   l.calls.clear()
@@ -12321,9 +12676,17 @@ proc linkClosed(st: State, ev: IoEvent) =
         failure(ecTransport, "the connection closed")
       ),
     )
-  # [SPEC TRANSPORT l.582-585, §3.2] Its subscriptions end with it.
-  st.endLinkSubs(l, l.routeCause.get(closedCode(ev.cause, ev.code)))
-  if l.held and l.observe(closedCode(ev.cause, ev.code)):
+  # [SPEC TRANSPORT l.582-585, §3.2; INTERFACE §2.5 l.1435, l.1486-1487]
+  # Its subscriptions deactivate with it; if the route itself remains ready,
+  # `pathLoss = true` lets local `unsubscribe` return LOGOS_OK without firing
+  # `observe_subscription_end`.
+  let closeCode =
+    if l.remoteSrc and st.linkSessionExpired(l):
+      ecNotAuthorised
+    else:
+      closedCode(ev.cause, ev.code)
+  st.endLinkSubs(l, l.routeCause.get(closeCode), pathLoss = l.routeCause.isNone)
+  if (l.held or l.handles.len > 0) and l.observe(closeCode):
     st.linkObserved(l)
   st.settleLink(l)
 
@@ -12474,6 +12837,7 @@ proc hostedMaterialize(st: State, q: Request, r: Route) =
   )
   l.handle = cast[pointer](l) # its pin's identity, never dereferenced
   st.links[l.conn] = l
+  st.hostedMatPending[r.id] = st.hostedMatPending.getOrDefault(r.id) + 1
   var uid = st.shared.tport.euid
   when defined(lcnTestHooks):
     if st.connectFault == Opt.some(cfPeerMismatch):
@@ -12518,6 +12882,12 @@ proc hostedResult(st: State, q: Request) =
   if not q.connectFailed:
     st.linkConnected(l.conn)
     return
+  if not l.remoteSrc:
+    let pending = st.hostedMatPending.getOrDefault(l.route)
+    if pending > 1:
+      st.hostedMatPending[l.route] = pending - 1
+    elif pending == 1:
+      st.hostedMatPending.del(l.route)
   let cause =
     if q.failCause <= uint8(ord(high(ConnectFailure))):
       ConnectFailure(q.failCause)
@@ -12545,14 +12915,26 @@ proc hostedResult(st: State, q: Request) =
   )
 
 proc hostedClosed(st: State, l: Link, code: ErrorCode) =
-  ## [plan §2.6, §2.8 step 5; Rev R4] The host's connection for `l` ended
-  ## with `code` (TF-15, G256): unless the route ended first, that is the
-  ## handle's first cause.
+  ## [plan §2.6, §2.8 step 5; Rev R4; CORE3C-R2-F1] The host's connection for
+  ## `l` ended with `code` (TF-15, G256): unless the route ended first, that is
+  ## the handle's first cause (upgraded to NOT_AUTHORISED if a remote session's
+  ## verified bound elapsed).
   if l.state == lkClosed:
     return
+  let effCode = if l.remoteSrc and st.linkSessionExpired(l): ecNotAuthorised else: code
   l.state = lkClosed
+  if l.remoteSrc and st.shared.remoteSrc != nil and
+      st.shared.remoteSrcHooks.linkClosed != nil:
+    let ioConn =
+      if l.sharedConn != 0:
+        l.sharedConn
+      else:
+        uint64(l.conn)
+    st.shared.remoteSrcHooks.linkClosed(
+      st.shared.remoteSrc, l.consumer, l.route, ioConn, true
+    )
   if l.held:
-    discard l.observe(code)
+    discard l.observe(effCode)
   st.hostedFired(l)
 
 proc hostedAdmit(st: State, q: Request) =
@@ -12583,10 +12965,18 @@ proc hostedAdmit(st: State, q: Request) =
     if l.remoteSrc:
       st.requireSrcRouteOp(q, r)
   of 5:
-    # [SPEC RUNTIME §9.3.8; CORE3B-F2] Hosted remote event-delivery gate: blocks
-    # incoming provider event deliveries while `remote_use_scope` is invalidated.
+    # [SPEC RUNTIME §9.3.8; CORE3B-F2; CORE3C-F1] Hosted remote event-delivery
+    # gate: checks logical route expiry, per-session verified bound, and
+    # `remote_use_scope`.
+    if l.remoteSrc:
+      st.expireSrcRouteWallIfDue(r)
     if r.isTerminal:
       q.reply.answerError(r.endCode, "the route is " & $r.state)
+      return
+    if l.remoteSrc and st.expireLinkSessionIfDue(l):
+      q.reply.answerError(
+        ecNotAuthorised, "the remote provider session's authorization has expired"
+      )
       return
     let code = l.newCallCode
     if code.isSome:
@@ -12595,17 +12985,26 @@ proc hostedAdmit(st: State, q: Request) =
     if l.remoteSrc:
       st.requireSrcRouteOp(q, r)
   of 2:
+    if l.remoteSrc:
+      st.expireSrcRouteWallIfDue(r)
+      discard st.expireLinkSessionIfDue(l)
     if r.isTerminal:
       q.reply.answerError(r.endCode, "the route is " & $r.state)
       return
-    let code = l.newCallCode
-    if code.isSome:
-      q.reply.answerError(code.get, "the handle's connection has ended")
+    if l.routeCause.isSome:
+      q.reply.answerError(l.routeCause.get, "the route has ended")
       return
+    # [SPEC INTERFACE §2.5 l.1486-1487] When the handle's invocation path ended
+    # while the route remains ready (`l.state == lkClosed`), allow the host to
+    # answer LOGOS_OK locally for subscriptions deactivated by that path loss
+    # (and `l.first` / `l.closed` for unknown IDs).
   of 4:
     # [SPEC INTERFACE l.1459, l.1477; DECISIONS I105] A subscription-end
     # registration: refused as `observe_end` would be on a terminal handle;
     # the registration is the host's.
+    if l.remoteSrc:
+      st.expireSrcRouteWallIfDue(r)
+      discard st.expireLinkSessionIfDue(l)
     if l.observed.isSome:
       q.reply.answerError(l.observed.get, "the handle's path has ended")
       return
@@ -12613,6 +13012,9 @@ proc hostedAdmit(st: State, q: Request) =
       q.reply.answerError(r.endCode, "the route is " & $r.state)
       return
   of 3:
+    if l.remoteSrc:
+      st.expireSrcRouteWallIfDue(r)
+      discard st.expireLinkSessionIfDue(l)
     if l.observed.isSome:
       q.reply.answerError(l.observed.get, "the handle's path has ended")
       return
@@ -12642,8 +13044,10 @@ proc hostedClosedReport(st: State, q: Request) =
   if l.isNil:
     q.reply.answer(Reply(first: q.code))
     return
-  st.hostedClosed(l, q.code)
-  q.reply.answer(Reply(first: l.observed.get(l.routeCause.get(q.code))))
+  let effCode =
+    if l.remoteSrc and st.linkSessionExpired(l): ecNotAuthorised else: q.code
+  st.hostedClosed(l, effCode)
+  q.reply.answer(Reply(first: l.observed.get(l.routeCause.get(effCode))))
 
 proc hostedReleased(st: State, q: Request) =
   ## [SPEC INTERFACE §5.2 l.3926-3928] A hosted handle was released: its pin
@@ -12658,6 +13062,32 @@ proc hostedReleased(st: State, q: Request) =
     st.endRegsGone(l.consumer, 1)
   l.held = false
   st.dropHosted(l)
+  if l.remoteSrc and st.shared.remoteSrc != nil and
+      st.shared.remoteSrcHooks.linkClosed != nil:
+    let ioConn =
+      if l.sharedConn != 0:
+        l.sharedConn
+      else:
+        uint64(l.conn)
+    var stillShared = false
+    for p in st.links.values:
+      if p.hosted and p.remoteSrc and p.state != lkClosed:
+        let pIo =
+          if p.sharedConn != 0:
+            p.sharedConn
+          else:
+            uint64(p.conn)
+        if pIo == ioConn:
+          stillShared = true
+          break
+    if not stillShared:
+      # [SPEC RUNTIME §4.1, §9.3.16; CORE3C-F2] Synchronously fence `sr.live`
+      # before `release()` returns; `closeRemote = false` lets the host finish
+      # any lingering async call on `ioConn` while preventing new attachments
+      # or SessionRenewal ticket burn on the released session.
+      st.shared.remoteSrcHooks.linkClosed(
+        st.shared.remoteSrc, l.consumer, l.route, ioConn, false
+      )
   if r != nil:
     for j, p in r.pins:
       if p.handle == l.handle:
@@ -12775,8 +13205,18 @@ proc materializeRemote(st: State, q: Request) =
       failAdopted(ecNotReady, "the consumer's Module Host is gone")
       return
     retain(h)
+    var sessWall = if q.sessionExpiresAt.isSome: q.sessionExpiresAt else: q.expiresAt
+    var sessMono = st.monoDeadlineFromValidMs(q.sessionValidForMs)
+    if q.sharedConn != 0:
+      let ex = st.links.getOrDefault(ConnId(q.sharedConn))
+      if ex != nil and ex.remoteSrc and ex.hosted:
+        if ex.sessionExpiresAt.isSome:
+          sessWall = ex.sessionExpiresAt
+        if ex.sessionMonoDeadline.isSome:
+          sessMono = ex.sessionMonoDeadline
     let l = Link(
       conn: st.shared.tport.newConnId(),
+      sharedConn: q.sharedConn,
       route: r.id,
       consumer: r.consumer,
       attempt: q.attempt,
@@ -12785,6 +13225,8 @@ proc materializeRemote(st: State, q: Request) =
       hosted: true,
       host: h,
       remoteSrc: true,
+      sessionExpiresAt: sessWall,
+      sessionMonoDeadline: sessMono,
     )
     l.handle = cast[pointer](l)
     st.links[l.conn] = l
@@ -12798,6 +13240,22 @@ proc materializeRemote(st: State, q: Request) =
     )
     return
   let h = cast[ptr HandleState](q.handle)
+  if q.sharedConn != 0:
+    # [SPEC RUNTIME §4.1 l.742-744] Attach this handle to the existing live
+    # shared remote provider session without opening a second connection or
+    # consuming another ticket.
+    let existing = st.links.getOrDefault(q.sharedConn)
+    if existing.isNil or not existing.remoteSrc or existing.hosted or
+        existing.state != lkOpen or existing.closeSent or existing.route != r.id or
+        existing.consumer != r.consumer or existing.attempt != q.attempt or
+        existing.routeCause.isSome or st.linkSessionExpired(existing):
+      failAdopted(ecNotReady, "the shared remote provider session is no longer open")
+      return
+    existing.handles.add(q.handle)
+    existing.held = true
+    r.pins.add(Pin(handle: q.handle, attempt: q.attempt))
+    q.reply.answer(Reply(conn: existing.conn, legFdAdopted: q.hasLegFd))
+    return
   let conn = st.shared.tport.newConnId()
   let l = Link(
     conn: conn,
@@ -12805,10 +13263,14 @@ proc materializeRemote(st: State, q: Request) =
     consumer: r.consumer,
     attempt: q.attempt,
     handle: q.handle,
+    handles: @[q.handle],
     generation: h.generation,
     state: lkConnecting,
     connecting: q.reply,
     remoteSrc: true,
+    sessionExpiresAt:
+      (if q.sessionExpiresAt.isSome: q.sessionExpiresAt else: q.expiresAt),
+    sessionMonoDeadline: st.monoDeadlineFromValidMs(q.sessionValidForMs),
   )
   st.links[conn] = l
   if q.localTicket.len != sizeof(RouteTicket):
@@ -12858,6 +13320,39 @@ proc materializeRemote(st: State, q: Request) =
   if sent != SubmitResult.sbOk:
     st.links.del(conn)
     failAdopted(ecNotReady, "the transport is stopping")
+
+proc updateSrcRoute(st: State, q: Request) =
+  ## [SPEC RUNTIME §9.3.16; CORE3C-F1] Updates the source-side remote route's
+  ## logical wall expiry on every successful `renew_route`, while updating a
+  ## live `Link`'s own verified session bounds (`sessionExpiresAt`,
+  ## `sessionMonoDeadline`) ONLY when `SessionRenewal` installed `continued`.
+  let k = (q.origin.instance, q.route)
+  let r = st.srcRoutes.getOrDefault(k)
+  if r != nil and not r.isTerminal:
+    if q.expiresAt.isSome:
+      r.expiresAt = q.expiresAt
+    if q.remoteUseBinding.len > 0 and st.authorityMode:
+      r.authority = true
+      r.remoteUseTarget = q.remoteUseTarget
+      r.remoteUseBinding = q.remoteUseBinding
+      r.grants = q.remoteUseGrants
+      r.reauth = raNone
+      st.setSrcRemoteUseValidity(r, q.remoteUseIssuedAt, q.remoteUseUntil)
+      st.releaseSrcReauthWaiters(r)
+      st.resumeSrcLinkDrains(r)
+    if q.sessionContinued:
+      let newMono = st.monoDeadlineFromValidMs(q.sessionValidForMs)
+      for l in st.links.values:
+        if l.remoteSrc and l.consumer == q.origin.instance and l.route == q.route and
+            l.state != lkClosed and not l.closeSent:
+          let matchConn =
+            q.conn == 0 or uint64(l.conn) == q.conn or l.sharedConn == q.conn
+          if matchConn:
+            if q.sessionExpiresAt.isSome:
+              l.sessionExpiresAt = q.sessionExpiresAt
+            if newMono.isSome:
+              l.sessionMonoDeadline = newMono
+  q.reply.answer(Reply())
 
 proc closeRemoteRoute(st: State, q: Request) =
   ## [G416; RUNTIME §9.3.8; CORE3B-F1] Marks a source-side remote route closed
@@ -13086,6 +13581,9 @@ proc observeEnd(st: State, q: Request) =
   if r.isNil:
     q.reply.answerError(ecNotAuthorised, "not authorised")
     return
+  if l != nil and l.remoteSrc:
+    st.expireSrcRouteWallIfDue(r)
+    discard st.expireLinkSessionIfDue(l)
   if l != nil and l.observed.isSome:
     # [Rev R4] The first terminal cause, the connection's or the route's.
     q.reply.answerError(l.observed.get, "the handle's path has ended")
@@ -13118,6 +13616,9 @@ proc subEndAdmit(st: State, q: Request) =
   if r.isNil:
     q.reply.answerError(ecNotAuthorised, "not authorised")
     return
+  if l != nil and l.remoteSrc:
+    st.expireSrcRouteWallIfDue(r)
+    discard st.expireLinkSessionIfDue(l)
   if l != nil and l.observed.isSome:
     q.reply.answerError(l.observed.get, "the handle's path has ended")
     return
@@ -13153,32 +13654,79 @@ proc releaseHandle(st: State, q: Request) =
     if l.isNil or not l.remoteSrc:
       st.settle(r)
   if l != nil:
-    # [SPEC TRANSPORT l.582-585; TRN-0290] Its subscriptions are abandoned:
-    # their Events are no longer delivered, and they go back to the releasing
-    # thread, which waits for a handler still running.
-    for ls in l.subs.values:
-      deactivate(subOf(ls.sub))
-      while ls.queue.len > 0:
-        st.releaseCredit(l, ls.queue.popFirst().credit)
-      st.linkSubs.del(ls.sub)
-      if ls.active and l.state == lkOpen and not l.closeSent:
-        discard st.shared.tport.submitOwner(
-          IoCommand(
-            conn: l.conn, kind: IoCommandKind.cmdAbandonSubscription, subId: ls.id
+    if l.remoteSrc and l.handles.len > 0:
+      # [SPEC RUNTIME §4.1 l.742-744] Multiple handles may share one live remote
+      # provider session: release ONLY this handle's subscriptions and pin;
+      # close the shared connection only once the last handle is released.
+      let idx = l.handles.find(q.handle)
+      if idx >= 0:
+        l.handles.del(idx)
+      let stillShared = l.handles.len > 0
+      var dropIds: seq[uint64]
+      for id, ls in l.subs:
+        if ls.ownerHandle == q.handle or ls.generation == q.generation:
+          dropIds.add(id)
+      for id in dropIds:
+        var ls: LinkSub
+        if l.subs.pop(id, ls):
+          deactivate(subOf(ls.sub))
+          while ls.queue.len > 0:
+            st.releaseCredit(l, ls.queue.popFirst().credit)
+          st.linkSubs.del(ls.sub)
+          if (ls.active or ls.subscribing != nil) and l.state == lkOpen and
+              not l.closeSent:
+            discard st.shared.tport.submitOwner(
+              IoCommand(
+                conn: l.conn, kind: IoCommandKind.cmdAbandonSubscription, subId: ls.id
+              )
+            )
+            if stillShared and ls.active and not ls.paused:
+              # [SPEC TRANSPORT §3.4 l.654; CORE3C-F4] Stop provider delivery on
+              # the still-open shared session for the released handle's active
+              # subscription. Pending Subscribes are unsubscribed in
+              # `linkSubscription` once their Subscribe result settles.
+              discard st.shared.tport.submitOwner(
+                IoCommand(
+                  conn: l.conn, kind: IoCommandKind.cmdUnsubscribe, subId: ls.id
+                )
+              )
+          if ls.subscribing != nil:
+            ls.subscribing.answerError(ecNotReady, "the handle was released")
+            drop(subOf(ls.sub))
+            continue
+          if ls.unsubscribing != nil:
+            ls.unsubscribing.answerError(ecNotReady, "the handle was released")
+          gone.add(ls.sub)
+      if not stillShared:
+        l.held = false
+        st.settleLink(l)
+    else:
+      # [SPEC TRANSPORT l.582-585; TRN-0290] Its subscriptions are abandoned:
+      # their Events are no longer delivered, and they go back to the releasing
+      # thread, which waits for a handler still running.
+      for ls in l.subs.values:
+        deactivate(subOf(ls.sub))
+        while ls.queue.len > 0:
+          st.releaseCredit(l, ls.queue.popFirst().credit)
+        st.linkSubs.del(ls.sub)
+        if (ls.active or ls.subscribing != nil) and l.state == lkOpen and not l.closeSent:
+          discard st.shared.tport.submitOwner(
+            IoCommand(
+              conn: l.conn, kind: IoCommandKind.cmdAbandonSubscription, subId: ls.id
+            )
           )
-        )
-      if ls.subscribing != nil:
-        ls.subscribing.answerError(ecNotReady, "the handle was released")
-        drop(subOf(ls.sub))
-        continue
-      if ls.unsubscribing != nil:
-        ls.unsubscribing.answerError(ecNotReady, "the handle was released")
-      gone.add(ls.sub)
-    l.subs.clear()
-    # [Rev R5] The handle's reference goes; the connection closes once no
-    # asynchronous call prepared on it awaits its Response (IF l.1487).
-    l.held = false
-    st.settleLink(l)
+        if ls.subscribing != nil:
+          ls.subscribing.answerError(ecNotReady, "the handle was released")
+          drop(subOf(ls.sub))
+          continue
+        if ls.unsubscribing != nil:
+          ls.unsubscribing.answerError(ecNotReady, "the handle was released")
+        gone.add(ls.sub)
+      l.subs.clear()
+      # [Rev R5] The handle's reference goes; the connection closes once no
+      # asynchronous call prepared on it awaits its Response (IF l.1487).
+      l.held = false
+      st.settleLink(l)
   q.reply.answer(Reply(subs: gone))
 
 # Events -----------------------------------------------------------------------------
@@ -13514,7 +14062,10 @@ proc linkSubscribeRefusal(
 
   if l.isNil or r.isNil or r.consumer != q.origin.instance or l.route != r.id:
     refuse(ecNotAuthorised, "not authorised")
-  st.expireIfDue(r)
+  if l.remoteSrc:
+    st.expireSrcRouteWallIfDue(r)
+  else:
+    st.expireIfDue(r)
   if r.selected.eventRoot(q.bare).isNone:
     refuse(ecNotAuthorised, q.bare & " is not an event of the selected contract")
   if q.bare in [GrantChangedName, PolicyChangedName] and
@@ -13524,6 +14075,8 @@ proc linkSubscribeRefusal(
     refuse(ecNotAuthorised, "the event is outside the route's access")
   if r.isTerminal:
     refuse(r.endCode, "the route is " & $r.state)
+  if l.remoteSrc and st.expireLinkSessionIfDue(l):
+    refuse(ecNotAuthorised, "the remote provider session's authorization has expired")
   let code = l.newCallCode
   if code.isSome:
     refuse(code.get, "the handle's connection has ended")
@@ -13547,7 +14100,13 @@ proc linkSubscribe(st: State, q: Request) =
     st.requireSrcRouteOp(q, r)
   inc l.nextSub
   let ls = LinkSub(
-    id: l.nextSub, sub: q.handle, event: q.bare, subscribing: q.reply, outId: q.outId
+    id: l.nextSub,
+    sub: q.handle,
+    ownerHandle: (if q.call != nil: q.call else: l.handle),
+    generation: q.generation,
+    event: q.bare,
+    subscribing: q.reply,
+    outId: q.outId,
   )
   retain(subOf(q.handle))
   l.subs[ls.id] = ls
@@ -13576,22 +14135,27 @@ proc linkUnsubscribe(st: State, q: Request) =
   if l.isNil or r.isNil or r.consumer != q.origin.instance or l.route != r.id:
     q.reply.answerError(ecNotAuthorised, "not authorised")
     return
+  if l.remoteSrc:
+    st.expireSrcRouteWallIfDue(r)
+    discard st.expireLinkSessionIfDue(l)
   if r.isTerminal:
     q.reply.answerError(r.endCode, "the route is " & $r.state)
+    return
+  let ls = l.subs.getOrDefault(q.subId)
+  let owns = ls != nil and (ls.generation == 0 or ls.generation == q.generation)
+  if owns and (ls.ended or ls.pathEnded) and ls.unsubscribing.isNil:
+    # [SPEC INTERFACE §2.5 l.1486-1487; G225] Binding-ended or deactivated
+    # solely by handle path loss while route remains ready: LOGOS_OK once
+    # locally without contacting the provider, waiting for any active handler.
+    l.subs.del(ls.id)
+    st.linkSubs.del(ls.sub)
+    q.reply.answer(Reply(subs: @[ls.sub]))
     return
   let code = l.newCallCode
   if code.isSome:
     q.reply.answerError(code.get, "the handle's connection has ended")
     return
-  let ls = l.subs.getOrDefault(q.subId)
-  if ls != nil and ls.ended and ls.unsubscribing.isNil:
-    # [SPEC INTERFACE l.1482; G225] The provider ended it: LOGOS_OK once, and
-    # the caller waits for a handler still running on another thread.
-    l.subs.del(ls.id)
-    st.linkSubs.del(ls.sub)
-    q.reply.answer(Reply(subs: @[ls.sub]))
-    return
-  if ls.isNil or not ls.active or ls.paused:
+  if not owns or not ls.active or ls.paused:
     q.reply.answerError(
       ecInvalidParams, "no active subscription of this handle has that id"
     )
@@ -13614,6 +14178,17 @@ proc linkSubscription(st: State, ev: IoEvent) =
     return
   let ls = l.subs.getOrDefault(ev.subscriptionId)
   if ls.isNil:
+    if ev.subscriptionOp == MessageKind.mkSubscribe and ev.subscriptionFailure.isNone and
+        l.state == lkOpen and not l.closeSent:
+      # [SPEC TRANSPORT §3.4 l.654; CORE3C-F4] The handle that started this
+      # Subscribe was released before SubscriptionResult arrived while the
+      # shared connection stays open: unsubscribe immediately now that the
+      # Subscribe control operation has settled.
+      discard st.shared.tport.submitOwner(
+        IoCommand(
+          conn: l.conn, kind: IoCommandKind.cmdUnsubscribe, subId: ev.subscriptionId
+        )
+      )
     return
   let f = ev.subscriptionFailure
   if ev.subscriptionOp == MessageKind.mkSubscribe:
@@ -13676,8 +14251,12 @@ proc linkSubscriptionEnd(st: State, ev: IoEvent) =
   while ls.queue.len > 0:
     st.releaseCredit(l, ls.queue.popFirst().credit)
   let reason =
-    if ev.subscriptionFailure.isSome: ev.subscriptionFailure.get.code else: ecModule
-  st.reportOnHandle(l.consumer, l.handle, ls.id, reason)
+    if ev.subscriptionFailure.isSome:
+      ev.subscriptionFailure.get.code
+    else:
+      ecNotAuthorised
+  let targetHandle = if ls.ownerHandle != nil: ls.ownerHandle else: l.handle
+  st.reportOnHandle(l.consumer, targetHandle, ls.id, reason)
 
 proc linkEvent(st: State, ev: sink IoEvent) =
   ## [SPEC RUNTIME l.1105; TRANSPORT §5.2, l.790-801; plan §2.7] An Event for
@@ -13691,10 +14270,16 @@ proc linkEvent(st: State, ev: sink IoEvent) =
   if ls.isNil or not ls.active:
     st.releaseCredit(l, ev.credit)
     return
+  let r = st.linkRoute(l)
+  if l.remoteSrc:
+    if r != nil:
+      st.expireSrcRouteWallIfDue(r)
+    if (r != nil and r.isTerminal) or st.expireLinkSessionIfDue(l):
+      st.releaseCredit(l, ev.credit)
+      return
   ls.queue.addLast(
     QueuedEvent(name: move ev.eventName, data: move ev.eventData, credit: ev.credit)
   )
-  let r = st.linkRoute(l)
   let blocked = l.remoteSrc and r != nil and st.srcRouteBlocksEvent(r)
   if not ls.paused and not ls.draining and not blocked:
     st.dispatchLinkDrain(ls)
@@ -13714,7 +14299,15 @@ proc linkNext(st: State, q: Request) =
     st.releaseCredit(l, q.credit)
   let x = (if l.isNil: nil else: st.linkConsumer(l))
   let r = (if l.isNil: nil else: st.linkRoute(l))
-  let blocked = l != nil and l.remoteSrc and r != nil and st.srcRouteBlocksEvent(r)
+  var expiredRemote = false
+  if l != nil and l.remoteSrc:
+    if r != nil:
+      st.expireSrcRouteWallIfDue(r)
+    if (r != nil and r.isTerminal) or st.expireLinkSessionIfDue(l):
+      expiredRemote = true
+  let blocked =
+    expiredRemote or
+    (l != nil and l.remoteSrc and r != nil and st.srcRouteBlocksEvent(r))
   if ls.isNil or ls.sub != q.handle or not q.gated or not ls.deliverable or
       ls.served >= st.limits.rcDrainQuota or x.isNil or l.routeCause.isSome or blocked:
     dec st.rcBusy
@@ -15117,10 +15710,14 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     st.remoteClosed(q)
   of rqRemoteRouteHello:
     st.remoteRouteHello(q)
+  of rqRemoteRouteRenew:
+    st.remoteRouteRenew(q)
   of rqConnectRemoteAuth:
     st.connectRemoteAuth(q)
   of rqMaterializeRemote:
     st.materializeRemote(q)
+  of rqUpdateSrcRoute:
+    st.updateSrcRoute(q)
   of rqCloseRemoteRoute:
     st.closeRemoteRoute(q)
   of rqMaterialize:
@@ -16754,7 +17351,22 @@ proc hello(st: State, ev: IoEvent) {.gcsafe.} =
           system: systemModule(r.selected.module),
         )
       )
-  discard st.sv.admitted(ev.conn, e, est.get, attempt, earlier)
+  let sess = st.sv.admitted(ev.conn, e, est.get, attempt, earlier)
+  if r.mode == rmLocalTransport:
+    let parsedHello = readHello(ev.frame, st.sv.limits)
+    if parsedHello.isOk:
+      let d = blake3(parsedHello.get[0].token)
+      if d in st.materializedTickets:
+        st.materializedTickets.excl(d)
+        sess.materialized = true
+    if not sess.materialized:
+      let pending = st.hostedMatPending.getOrDefault(r.id)
+      if pending > 0:
+        if pending > 1:
+          st.hostedMatPending[r.id] = pending - 1
+        else:
+          st.hostedMatPending.del(r.id)
+        sess.materialized = true
   r.sessions.add(ev.conn)
   if r.mode == rmRemoteTransport:
     st.remoteSessions.getOrDefault(attempt).leg = Opt.some(uint64(ev.conn))
