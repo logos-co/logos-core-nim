@@ -21,7 +21,7 @@ type
     tlsServer = "server"
 
   SignStatus* = enum
-    ssSigned ## `signature` holds a DER ECDSA signature
+    ssSigned ## `signature` holds an ML-DSA-65 signature (3309 bytes)
     ssRefused ## the signer refused this input
     ssUnavailable ## no signer could answer (gone, busy)
 
@@ -57,16 +57,15 @@ func contextOf(role: TlsRole): string =
 func checkSignInput*(
     role: TlsRole, alg: uint16, input: openArray[byte]
 ): Result[void, string] =
-  ## [IMPL] G323: what a signer signs. The algorithm is
-  ## `ecdsa_secp256r1_sha256`, and the input is a TLS 1.3 CertificateVerify
+  ## [SPEC TRANSPORT §8.4; G323] What a signer signs. The algorithm is
+  ## `mldsa65` (`0x0905`), and the input is a TLS 1.3 CertificateVerify
   ## content for `role` (RFC 8446 §4.4.3): 64 octets of 0x20, the role's context
-  ## string, a zero octet, and a SHA-256 or SHA-384 transcript hash. `role` is
-  ## the one the signer was set up for (a facade process signs as a client, a
-  ## listener process as a server), never one the request names.
-  if alg != SigAlgEcdsaP256Sha256:
-    return err(
-      "signature algorithm 0x" & alg.int.toHex(4) & " is not ecdsa_secp256r1_sha256"
-    )
+  ## string, a zero octet, and a SHA-256 (32 B, ChaCha20-Poly1305) or SHA-384
+  ## (48 B, AES-256-GCM) transcript hash. `role` is the one the signer was set
+  ## up for (a facade/target process signs as a client, a listener process as a
+  ## server), never one the request names.
+  if alg != SigAlgMlDsa65:
+    return err("signature algorithm 0x" & alg.int.toHex(4) & " is not mldsa65 (0x0905)")
   let ctx = contextOf(role)
   let head = CertVerifyPad + ctx.len + 1
   if input.len != head + 32 and input.len != head + 48:

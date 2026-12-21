@@ -68,23 +68,24 @@ lcn.rch_anchor = {
   certificate: bstr .size (1..16384),
 }
 
-; status active: anchor and one or two keys; revoked: no key; conflicting:
-; every key the conflicting records name (G324).
+; status active: anchor and one or two ML-DSA-65 SPKIs (RFC 9881, ~1974 B);
+; revoked: no key; conflicting: every key the conflicting records name.
 lcn.rch_record = {
   runtime_instance_id: tstr .size 36,
+  ? profile: tstr .size (1..128),
   revision: uint64,
   status: "active" / "revoked" / "conflicting",
   ? anchor: tstr .size (1..128),
-  keys: [* bstr .size (1..1024)],
+  keys: [* bstr .size (1..8192)],
 }
 
 ; remote.signing = "process-copy" only, which a logosd accepts only when built
-; with -d:logosTestSigning: the TLS key for the process to sign with itself
-; (owner decision B1: tests only). A process built without that define takes
-; this message as the channel's end.
+; with -d:logosTestSigning: the ML-DSA-65 TLS key for the process to sign with
+; itself (owner decision B1: tests only). A process built without that define
+; takes this message as the channel's end.
 lcn.rch_test_key = {
   kind: "test_key",
-  pkcs8: bstr .size (1..1024),
+  pkcs8: bstr .size (1..8192),
 }
 
 ; One TLS 1.3 CertificateVerify input to sign with the Runtime's TLS key
@@ -106,11 +107,11 @@ lcn.rch_holder_sign = {
   input: bstr .size (1..256),
 }
 
-; A DER ECDSA signature.
+; An ML-DSA-65 signature (3309 bytes).
 lcn.rch_signed = {
   kind: "signed",
   id: uint64,
-  signature: bstr .size (1..128),
+  signature: bstr .size (1..4096),
 }
 
 ; refused: the signer will not sign this input (checkSignInput, the rate
@@ -177,6 +178,7 @@ lcn.rch_open_rc = {
   id: uint64,
   host: tstr .size (1..256),
   port: uint16,
+  ? server_name: tstr .size (1..255),
   expected_root: bstr .size 32,
   hello: bstr .size (1..65536),
   once: bool,
@@ -199,6 +201,7 @@ lcn.rch_open_session = {
   id: uint64,
   host: tstr .size (1..256),
   port: uint16,
+  ? server_name: tstr .size (1..255),
   provider: tstr .size (1..64),
   expected_root: bstr .size 32,
   hello: bstr .size (1..65536),
@@ -312,7 +315,7 @@ lcn.rch_conn_closed = {
 ; listening or stopping.
 lcn.rch_handshake_failed = {
   kind: "handshake_failed",
-  cause: "authentication" / "enrollment" / "timeout" / "tls" / "local" / "over_bound",
+  cause: "authentication" / "enrollment" / "version_mismatch" / "timeout" / "tls" / "local" / "over_bound",
   ? step: uint8,
   count: uint64,
 }

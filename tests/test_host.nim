@@ -52,7 +52,7 @@ when not DirectStaticOnly and defined(posix):
   from ../src/logos_core/runtime/remotesup import RemoteHooks
   from ../src/logos_core/transport/tls/signing import
     TlsRole, SignResult, signed, refused, unavailable, checkSignInput
-  from ../src/logos_core/transport/tls/p256 import P256Key, signP256
+  from ../src/logos_core/transport/tls/mldsa65 import MlDsa65Key, signMlDsa65
   from std/posix import SockAddr, Sockaddr_in, SockLen, SocketHandle, TSa_Family
 
 let work = scratchBase(repoRoot(1) / "build") / "host" / kitVariant
@@ -2135,8 +2135,8 @@ when not DirectStaticOnly and defined(posix):
     ## Signs with the key `data` is, as logosd's key holder would.
     if checkSignInput(role, alg, input).isErr:
       return refused()
-    let key {.cursor.} = cast[P256Key](data)
-    let sig = signP256(key, input)
+    let key {.cursor.} = cast[MlDsa65Key](data)
+    let sig = signMlDsa65(key, input)
     if sig.isErr:
       unavailable()
     else:
@@ -3270,12 +3270,31 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
         ),
       )
     ).tryGet
+    # Wrong expected_contract_root fails Step 5 (VERSION_MISMATCH) before Step 6.
+    validUntil = 0
+    let rWrongRoot = rc.vtable.connectRemote(
+      rc,
+      cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
+      csize_t(ep.len),
+      addr root,
+      addr outBinding,
+      addr validUntil,
+    )
+    check ErrorCode(rWrongRoot.code) == ecVersionMismatch
+    check outBinding.vtable == nil
+
+    # Well-formed remote tls-tcp endpoint + valid RC root -> NOT_AUTHORISED (no remote hooks).
+    let rcDocs = rcDocuments()
+    let rcRootDigest = acceptContractSet(
+      rcDocs[0], rcDocs[1], rcDocs[2], AcceptOptions(system: true)
+    ).tryGet.primary.root
+    var rcRootArr = ContractRoot(rcRootDigest)
     validUntil = 0
     let rDenied = rc.vtable.connectRemote(
       rc,
       cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
       csize_t(ep.len),
-      addr root,
+      addr rcRootArr,
       addr outBinding,
       addr validUntil,
     )

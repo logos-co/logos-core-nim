@@ -47,7 +47,7 @@ daemon_allowlist = [
   "runtime/store",
   "transport/io/peercred",
   "transport/io/sock",
-  "transport/tls/p256",
+  "transport/tls/mldsa65",
   "transport/tls/signing",
   "transport/tls/trustsnap",
   "transport/tls/x509",

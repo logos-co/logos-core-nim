@@ -1,47 +1,59 @@
-## TRANSPORT §8.4.1 l.1206-1209, l.1229-1238; RUNTIME l.2604-2627, l.2592-2678;
-## owner decisions B2, B3 (2026-11-17); I99: the trust snapshot the tls-tcp
-## verifier checks a peer against. It is built from protected input (5-7a loads
-## the remote trust anchors and the enrollment records at start, B3) and never
-## changes afterwards: nothing a peer presents adds an anchor or an enrollment
-## (T l.1206-1207). No BoringSSL here.
+## [SPEC TRANSPORT §8.4, §8.4.1; RUNTIME §9.3.7; Owner A3] The trust snapshot
+## (`logos.runtime_trust`) a remote profile verifier checks a peer against.
+## Built from protected deployment input or authorized provisioning; nothing a
+## peer presents adds an anchor or a trust record. Supports live trust updates
+## (`stillAuthorizes` + `TrustBox`) that terminate connections whose SPKI or
+## trust anchor is no longer accepted while preserving connections on pure
+## revision bumps. No BoringSSL here.
 
 {.push raises: [].}
 
 import std/[algorithm, tables]
 import results
+import ./params
 
 export results
 
 type
   RecordStatus* = enum
     rsActive ## the current record is `active`
-    rsRevoked ## the current record is `revoked`: no new or existing session (R l.2655)
-    rsConflicting ## two different records at the current revision (R l.2653-2654)
+    rsRevoked ## the current record is `revoked`: no new or existing session
+    rsConflicting ## two different records at the current revision
 
-  EnrollmentRecord* = object
-    ## The current `logos.remote.tls-tcp` record of one Runtime: the loader keeps
-    ## the highest revision (R l.2650-2652), so a stale record never gets here.
-    runtime*: string ## the enrolled Runtime's id (lowercase UUIDv4)
+  TrustRecord* = object
+    ## [SPEC RUNTIME §9.3.7] The current `logos.runtime_trust.trust_record` for
+    ## one `(runtime_instance_id, profile)` key: the loader keeps the highest
+    ## revision, so a stale record never gets here.
+    runtime*: string ## the Runtime's id (lowercase UUIDv4)
+    profile*: string ## transport profile (empty defaults to `TlsTcpProfile`)
     revision*: uint64
     status*: RecordStatus
     anchor*: string ## `active`: the trust anchor's identifier
     spkis*: seq[seq[byte]]
-      ## `active`: one or two DER `SubjectPublicKeyInfo` (R l.2618-2620);
+      ## `active`: one or two DER `SubjectPublicKeyInfo`;
       ## `conflicting`: every key either record names, so that an inbound key
-      ## held by a conflicting identity fails (T l.1237-1238)
+      ## held by a conflicting identity fails
 
   TrustSnapshot* = ref object
     ## The anchors of the remote trust-anchor set (identifier to certificate
-    ## DER, B2: each a direct anchor) at one set revision (R l.2673-2678), and
-    ## the current tls-tcp record of each enrolled Runtime. Immutable.
+    ## DER) at one set revision, and the current trust record of each
+    ## `(runtime, profile)` key. Immutable.
     anchorRevision: uint64
     anchors: Table[string, seq[byte]]
-    records: Table[string, EnrollmentRecord]
+    records: Table[(string, string), TrustRecord]
+
+  TrustBox* = ref object
+    ## Live mutable holder of the current `TrustSnapshot` so listeners and
+    ## targets can apply protected trust updates atomically to new handshakes
+    ## while sweeping open connections against the updated snapshot.
+    snap*: TrustSnapshot
+
+proc newTrustBox*(t: TrustSnapshot): TrustBox =
+  TrustBox(snap: t)
 
 func isRuntimeId*(s: string): bool =
-  ## [SPEC RUNTIME §9.3] l.2592-2593: for the remote profiles a Runtime id is a
-  ## lowercase canonical UUIDv4 (8-4-4-4-12 hex digits, version 4, the RFC 9562
-  ## variant).
+  ## [SPEC RUNTIME §9.3.7] For the remote profiles a Runtime id is a lowercase
+  ## canonical UUIDv4 (8-4-4-4-12 hex digits, version 4, RFC 9562 variant).
   if s.len != 36:
     return false
   for i, c in s:
@@ -55,13 +67,13 @@ func isRuntimeId*(s: string): bool =
 proc newTrustSnapshot*(
     anchorRevision: uint64,
     anchors: openArray[(string, seq[byte])],
-    records: openArray[EnrollmentRecord],
+    records: openArray[TrustRecord],
 ): Result[TrustSnapshot, string] =
   ## Checks and freezes protected input: anchor identifiers unique and
-  ## non-empty, each Runtime once, its id a lowercase UUIDv4, an `active` record
-  ## holding one or two distinct keys. An `active` record may name an anchor
-  ## outside the set, after a withdrawal (RUNTIME l.2677): it is kept, and the
-  ## verifier fails it at step 5, closed (G408, Tier 5 step 5-7a-1).
+  ## non-empty, each `(runtime, profile)` once, its id a lowercase UUIDv4, an
+  ## `active` record holding one or two distinct keys. An `active` record may
+  ## name an anchor outside the set after a withdrawal: it is kept, and the
+  ## verifier fails it closed at step 5.
   let snap = TrustSnapshot(anchorRevision: anchorRevision)
   for (id, der) in anchors:
     if id.len == 0 or id.len > 128:
@@ -71,11 +83,16 @@ proc newTrustSnapshot*(
     if id in snap.anchors:
       return err("trust anchor " & id & " is listed twice")
     snap.anchors[id] = der
-  for r in records:
+  for rawRec in records:
+    var r = rawRec
+    if r.profile.len == 0:
+      r.profile = TlsTcpProfile
     if not isRuntimeId(r.runtime):
       return err("not a lowercase UUIDv4 Runtime id: " & r.runtime)
-    if r.runtime in snap.records:
-      return err("Runtime " & r.runtime & " has two current records")
+    let key = (r.runtime, r.profile)
+    if key in snap.records:
+      return
+        err("Runtime " & r.runtime & " (" & r.profile & ") has two current records")
     case r.status
     of rsActive:
       if r.spkis.len notin 1 .. 2:
@@ -87,7 +104,7 @@ proc newTrustSnapshot*(
           return err("Runtime " & r.runtime & " holds an empty key")
     of rsRevoked, rsConflicting:
       discard
-    snap.records[r.runtime] = r
+    snap.records[key] = r
   ok(snap)
 
 func anchorRevision*(t: TrustSnapshot): uint64 =
@@ -106,33 +123,86 @@ func anchor*(t: TrustSnapshot, id: string): Opt[seq[byte]] =
   else:
     Opt.none(seq[byte])
 
-func record*(t: TrustSnapshot, runtime: string): Opt[EnrollmentRecord] =
-  ## The current record of `runtime`.
-  if runtime in t.records:
-    Opt.some(t.records.getOrDefault(runtime))
+func record*(
+    t: TrustSnapshot, runtime: string, profile = TlsTcpProfile
+): Opt[TrustRecord] =
+  ## The current trust record of `(runtime, profile)`.
+  let key = (runtime, profile)
+  if key in t.records:
+    Opt.some(t.records.getOrDefault(key))
   else:
-    Opt.none(EnrollmentRecord)
+    Opt.none(TrustRecord)
 
 func anchorIds*(t: TrustSnapshot): seq[string] =
-  ## Every anchor identifier, ascending (the control channel's snapshot
-  ## message, Tier 5 step 5-7a-1).
+  ## Every anchor identifier, ascending.
   for id in t.anchors.keys:
     result.add(id)
   result.sort()
 
-func runtimes*(t: TrustSnapshot): seq[string] =
-  ## Every Runtime holding a current record, ascending.
-  for id in t.records.keys:
-    result.add(id)
+func runtimes*(t: TrustSnapshot, profile = TlsTcpProfile): seq[string] =
+  ## Every Runtime holding a current record for `profile`, ascending.
+  for (rt, prof) in t.records.keys:
+    if prof == profile:
+      result.add(rt)
   result.sort()
 
-func holdersOf*(t: TrustSnapshot, spki: seq[byte]): seq[EnrollmentRecord] =
-  ## Every current record, of any status, that names the key `spki`.
+func allRecords*(t: TrustSnapshot): seq[TrustRecord] =
+  ## Every current trust record across all profiles, sorted by `(runtime, profile)`.
+  for r in t.records.values:
+    result.add(r)
+  result.sort(
+    proc(a, b: TrustRecord): int =
+      result = cmp(a.runtime, b.runtime)
+      if result == 0:
+        result = cmp(a.profile, b.profile)
+  )
+
+func holdersOf*(
+    t: TrustSnapshot, spki: seq[byte], profile = TlsTcpProfile
+): seq[TrustRecord] =
+  ## Every current record for `profile`, of any status, that names the key `spki`.
   result = @[]
   for r in t.records.values:
+    if r.profile != profile:
+      continue
     for k in r.spkis:
       if k == spki:
         result.add(r)
         break
+
+func stillAuthorizes*(
+    t: TrustSnapshot,
+    runtime, anchor: string,
+    spki, certDer: openArray[byte],
+    profile = TlsTcpProfile,
+    requireUniqueSpki = true,
+): bool =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Rechecks an already-authenticated
+  ## connection against an updated trust snapshot. True iff the peer's trust
+  ## record remains active for `profile`, still accepts the authenticated leaf
+  ## SPKI (uniquely under Mutual Enrollment), and still trusts the connection's
+  ## trust anchor (including exact direct-anchor DER when present). A pure
+  ## revision bump or key-overlap addition preserving these returns true.
+  if t == nil or runtime.len == 0 or spki.len == 0:
+    return false
+  let recOpt = t.record(runtime, profile)
+  if recOpt.isNone:
+    return false
+  let rec = recOpt.get
+  if rec.status != rsActive:
+    return false
+  let spkiSeq = @spki
+  if spkiSeq notin rec.spkis:
+    return false
+  if requireUniqueSpki and t.holdersOf(spkiSeq, profile).len != 1:
+    return false
+  if rec.anchor != anchor:
+    return false
+  let ancOpt = t.anchor(anchor)
+  if ancOpt.isNone:
+    return false
+  if certDer.len > 0 and ancOpt.get != @certDer:
+    return false
+  true
 
 {.pop.}

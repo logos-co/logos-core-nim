@@ -1,5 +1,5 @@
-## Fixtures for `test_remote_tls.nim` (step 5-2): parties with a P-256 key and a
-## self-signed certificate, the in-process test signer, and a fixture
+## Fixtures for `test_remote_tls.nim` (step 5-2): parties with an ML-DSA-65 key
+## and a self-signed certificate, the in-process test signer, and a fixture
 ## `PeerCheck` that pins one SPKI per Runtime id. The enrollment checks
 ## (TRANSPORT §8.4.1 l.1229-1252) are `verify.nim`'s (5-2a); the pinned check
 ## shows the carrier on its own. Trust snapshots, clocks and odd certificates
@@ -14,7 +14,7 @@ export tls, testsigner
 
 type Party* = object
   id*: string ## a Runtime id (lowercase UUIDv4)
-  key*: P256Key
+  key*: MlDsa65Key
   cert*: seq[byte]
   spki*: seq[byte]
 
@@ -34,7 +34,7 @@ proc newParty*(
     notBefore = nowPosix() - 3600,
     notAfter = nowPosix() + 365 * 86400,
 ): Party =
-  let key = newP256Key().get
+  let key = newMlDsa65Key().get
   let cert = key.selfSignedCertificate(
     CertificateOptions(
       commonName: id,
@@ -62,12 +62,21 @@ proc pinnedCheck*(parties: openArray[Party]): PeerCheck =
     if chain.len != 1:
       return
         err(PeerFailure(step: 2, reason: "expected one certificate, got " & $chain.len))
-    let spki = certificateSpki(chain[0]).valueOr:
+    let info = readCertificate(chain[0]).valueOr:
       return err(PeerFailure(step: 2, reason: error))
-    let id = pins.getOrDefault(spki, "")
+    let id = pins.getOrDefault(info.spki, "")
     if id.len == 0:
       return err(PeerFailure(step: EnrollmentStep, reason: "the key is not pinned"))
-    ok(PeerIdentity(runtime: id, revision: 1, anchor: "fixture"))
+    ok(
+      PeerIdentity(
+        runtime: id,
+        revision: 1,
+        anchor: "fixture",
+        spki: info.spki,
+        certDer: chain[0],
+        notAfter: info.notAfter,
+      )
+    )
 
 proc expectCheck*(p: Party): PeerCheck =
   ## A client's fixture check: the server must be `p`.
@@ -105,10 +114,11 @@ proc anchorId*(p: Party): string =
 
 proc activeRecord*(
     p: Party, revision = 1'u64, keys: seq[seq[byte]] = @[]
-): EnrollmentRecord =
+): TrustRecord =
   ## `p` enrolled with its own certificate as direct anchor.
-  EnrollmentRecord(
+  TrustRecord(
     runtime: p.id,
+    profile: TlsTcpProfile,
     revision: revision,
     status: rsActive,
     anchor: p.anchorId,
@@ -116,7 +126,7 @@ proc activeRecord*(
   )
 
 proc snapshotOf*(
-    anchored: openArray[Party], records: openArray[EnrollmentRecord]
+    anchored: openArray[Party], records: openArray[TrustRecord]
 ): TrustSnapshot =
   ## Every party of `anchored` as a direct anchor, and `records`.
   var anchors: seq[(string, seq[byte])] = @[]
@@ -126,7 +136,7 @@ proc snapshotOf*(
 
 proc enrolled*(parties: openArray[Party]): TrustSnapshot =
   ## Each party anchored and actively enrolled.
-  var records: seq[EnrollmentRecord] = @[]
+  var records: seq[TrustRecord] = @[]
   for p in parties:
     records.add(activeRecord(p))
   snapshotOf(parties, records)
@@ -149,7 +159,7 @@ proc withCriticalExtension*(p: Party): seq[byte] =
   var ext: ptr X509_EXTENSION = nil
   doAssert X509_EXTENSION_create_by_OBJ(addr ext, obj, 1, value) != nil
   doAssert X509_add_ext(x, ext, -1) == 1
-  doAssert X509_sign(x, p.key.raw, EVP_sha256()) > 0
+  doAssert X509_sign(x, p.key.raw, nil) > 0
   X509_EXTENSION_free(ext)
   ASN1_OCTET_STRING_free(value)
   ASN1_OBJECT_free(obj)

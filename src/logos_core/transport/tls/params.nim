@@ -11,17 +11,28 @@ export results
 
 const
   ExporterLabel* = "EXPORTER-Channel-Binding"
-    ## [SPEC TRANSPORT §8.4.1] RFC 9266's registered label (l.1266).
-  ChannelBindingLen* = 32 ## [SPEC TRANSPORT §8.4.1] the output length (l.1267)
-  SigAlgEcdsaP256Sha256* = 0x0403'u16
-    ## `ecdsa_secp256r1_sha256`, the only signature algorithm offered or accepted
-    ## (T l.1222-1223; G326).
-  GroupsList* = "X25519MLKEM768:X25519:P-256"
-    ## [IMPL] G326: the pinned default first, then RFC 8446 §9.1's recommended
-    ## X25519 and mandatory secp256r1, for other peers.
+    ## [SPEC TRANSPORT §8.4.1] RFC 9266's registered label.
+  ChannelBindingLen* = 32 ## [SPEC TRANSPORT §8.4.1] the output length
+  SigAlgMlDsa65* = 0x0905'u16
+    ## [SPEC TRANSPORT §8.4] `mldsa65` (draft-ietf-tls-mldsa-06 / FIPS 204): the
+    ## only TLS 1.3 handshake signature algorithm offered or accepted.
+  GroupX25519MlKem768* = 0x11EC'u16
+    ## [SPEC TRANSPORT §8.4] `X25519MLKEM768` (RFC 10024): the only TLS 1.3 key
+    ## exchange group offered or accepted on production remote profiles.
+  GroupsList* = "X25519MLKEM768"
+    ## [SPEC TRANSPORT §8.4] Strict PQ hybrid key exchange group list (no
+    ## classical fallback).
+  CipherAes128GcmSha256* = 0x1301'u16
+    ## `TLS_AES_128_GCM_SHA256` (PROHIBITED on production remote profiles).
+  CipherAes256GcmSha384* = 0x1302'u16
+    ## [SPEC TRANSPORT §8.4] `TLS_AES_256_GCM_SHA384` (permitted).
+  CipherChaCha20Poly1305Sha256* = 0x1303'u16
+    ## [SPEC TRANSPORT §8.4] `TLS_CHACHA20_POLY1305_SHA256` (permitted).
   MaxServerNameLen* = 253 ## a DNS name's longest text form, without the final dot
   TlsTcpProfile* = "logos.remote.tls-tcp"
-    ## [SPEC TRANSPORT §8.4] the profile `tls-tcp` selects (l.1183)
+    ## [SPEC TRANSPORT §8.4, §8.4.1] Mutual Runtime Enrollment over TLS/TCP.
+  TlsOpenTcpProfile* = "logos.remote.open.tls-tcp"
+    ## [SPEC TRANSPORT §8.4.3] Open Admission over TLS/TCP.
 
   NoCertificateStep* = 0
     ## [G571] the step of an authentication failure where the peer presented
@@ -41,6 +52,9 @@ type
       ## certificate (`NoCertificateStep`), or a failure after its certificate
       ## passed the check (`AfterCheckStep`)
     fcEnrollment = "enrollment" ## the verifier's step 3 (`EnrollmentStep`)
+    fcVersionMismatch = "version_mismatch"
+      ## [SPEC TRANSPORT §8.4] TLS version, ALPN, key-exchange group, cipher
+      ## suite, or signature scheme mismatch (or `handshake_failure` alert)
     fcTimeout = "timeout" ## no handshake within `handshakeTimeoutMs`
     fcTls = "tls" ## any other TLS failure, before the peer check
     fcLocal = "local"
@@ -77,6 +91,10 @@ type
     frameLimit*: uint32 ## the largest frame body accepted (TRANSPORT §2.1)
     peerFrameLimit*: uint32 ## the largest frame body sent (TRANSPORT §2.1)
     closeWaitMs*: int ## how long teardown waits for the reader to end
+    alpn*: string
+      ## [SPEC TRANSPORT §8.4.1, §8.4.3; PLAN-C5] Optional ALPN identifier.
+      ## MUST be empty for `logos.remote.tls-tcp`; set to
+      ## `"logos.remote.open.tls-tcp"` for Open Admission over TLS/TCP.
 
 func stepOk*(f: HandshakeFailure): bool =
   ## [G571] Whether `f`'s step fits its cause: authentication takes 0 to 10
@@ -86,7 +104,7 @@ func stepOk*(f: HandshakeFailure): bool =
     f.step.isSome and f.step.get in 0 .. MaxFailureStep and f.step.get != EnrollmentStep
   of fcEnrollment:
     f.step == Opt.some(EnrollmentStep)
-  of fcTimeout, fcTls, fcLocal, fcOverBound:
+  of fcVersionMismatch, fcTimeout, fcTls, fcLocal, fcOverBound:
     f.step.isNone
 
 const DefaultHandshakeTimeoutMs* = 10_000
@@ -125,6 +143,8 @@ func check*(c: TlsConfig): Result[void, string] =
     return err("peerFrameLimit below 16 MiB does not conform (TRANSPORT §2.1)")
   if c.closeWaitMs < 0 or c.closeWaitMs > 60_000:
     return err("closeWaitMs must be 0 to 60000")
+  if c.alpn.len > 255:
+    return err("alpn must be at most 255 octets")
   ok()
 
 func isLdhLabel(s: string): bool =

@@ -264,9 +264,13 @@ proc command(p: ptr Probe, line: string): string =
       return p.rcLine(w[1], (if w.len > 2: w[2] else: ""))
     of "connect-remote":
       # [IFC-0939, IFC-0940] The status of `connect_remote` for the endpoint
-      # `w[1]`, its validation detail included.
+      # `w[1]` (with optional expected contract root `w[2]`), its validation detail included.
       let endpoint = unhex(w[1])
       var root: ContractRoot
+      if w.len > 2:
+        let rootBytes = unhex(w[2])
+        for i in 0 ..< min(root.len, rootBytes.len):
+          root[i] = rootBytes[i]
       var acquired = LogosRuntimeControlBinding()
       var validUntil: uint64 = 0
       let r = p.rc.vtable.connectRemote(

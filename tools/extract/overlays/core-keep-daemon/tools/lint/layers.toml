@@ -9,7 +9,7 @@ daemon_tls_forbidden = [
   "src/logos_core/transport/tls/boring.nim",
   "src/logos_core/transport/tls/engine.nim",
 ]
-daemon_binding_importers = ["src/logos_core/transport/tls/p256.nim"]
+daemon_binding_importers = ["src/logos_core/transport/tls/mldsa65.nim"]
 
 daemon_allowlist = [
   "authority/scopes",
@@ -39,7 +39,7 @@ daemon_allowlist = [
   "runtime/store",
   "transport/io/peercred",
   "transport/io/sock",
-  "transport/tls/p256",
+  "transport/tls/mldsa65",
   "transport/tls/signing",
   "transport/tls/trustsnap",
   "transport/tls/x509",

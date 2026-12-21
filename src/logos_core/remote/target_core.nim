@@ -64,6 +64,7 @@ type
 
   TargetCore* = ref object
     trust*: TrustSnapshot
+    trustBox*: TrustBox
     runtime*: string ## the one target Runtime this core serves
     cfg*: TlsConfig
     ctx*: TlsContext
@@ -132,11 +133,17 @@ func clipErr(s: string): string =
     s[0 ..< 512]
 
 func dialErrorCode(f: Opt[HandshakeFailure]): ErrorCode =
-  ## [IFC-0941, RUN-0508, TRN-0222] Preserve authentication/enrollment vs transport.
-  if f.isSome and f.get.cause in {fcAuthentication, fcEnrollment}:
-    ecNotAuthorised
-  else:
-    ecTransport
+  ## [SPEC TRANSPORT §8.4; IFC-0941, RUN-0508, TRN-0222] Preserve version/PQ
+  ## negotiation mismatch, authentication/enrollment, and transport error classes.
+  if f.isSome:
+    case f.get.cause
+    of fcVersionMismatch:
+      return ecVersionMismatch
+    of fcAuthentication, fcEnrollment:
+      return ecNotAuthorised
+    else:
+      discard
+  ecTransport
 
 proc removeTask(r: TargetCore, f: Future[void].Raising([])) =
   for i in 0 ..< r.tasks.len:
@@ -188,6 +195,7 @@ proc dialAndHello(
     r: TargetCore,
     host: string,
     port: uint16,
+    serverName: string,
     moduleName: string,
     expectedRoot: Digest,
     hello: seq[byte],
@@ -202,11 +210,13 @@ proc dialAndHello(
     lastFail = Opt.some(f)
     if not r.closing:
       r.failed(f)
-  let addrObj = TlsTcpAddress(host: host, port: port)
+  let addrObj = TlsTcpAddress(
+    host: host, port: port, serverName: serverName, profile: TlsTcpProfile
+  )
   let sr = await connect(
     addrObj,
     r.ctx,
-    expectRuntime(r.trust, r.runtime),
+    expectRuntimeBox(r.trustBox, r.runtime),
     r.signer,
     r.cfg,
     r.streams,
@@ -263,7 +273,9 @@ proc openRc*(r: TargetCore, m: LcnRchOpenRc) {.async: (raises: []).} =
     tuple[code: ErrorCode, msg: string],
   ]
   try:
-    res = await r.dialAndHello(m.host, m.port, RuntimeControlModule, root, m.hello)
+    res = await r.dialAndHello(
+      m.host, m.port, m.server_name.get(""), RuntimeControlModule, root, m.hello
+    )
   except CancelledError:
     r.sendOpenFailed(m.id, ecTransport, "cancelled")
     return
@@ -396,7 +408,9 @@ proc openSession*(r: TargetCore, m: LcnRchOpenSession) {.async: (raises: []).} =
     tuple[code: ErrorCode, msg: string],
   ]
   try:
-    res = await r.dialAndHello(m.host, m.port, m.provider, root, m.hello)
+    res = await r.dialAndHello(
+      m.host, m.port, m.server_name.get(""), m.provider, root, m.hello
+    )
   except CancelledError:
     r.sendOpenFailed(m.id, ecTransport, "cancelled")
     return
@@ -461,6 +475,7 @@ proc newTargetCore*(
 ): TargetCore =
   TargetCore(
     trust: trust,
+    trustBox: newTrustBox(trust),
     runtime: runtime,
     cfg: cfg,
     ctx: ctx,
@@ -522,6 +537,33 @@ proc closePeer*(r: TargetCore, runtime: string): Future[int] {.async: (raises: [
   if r.streams != nil:
     discard await r.streams.closePeer(runtime)
   victims.len
+
+proc updateTrust*(
+    r: TargetCore, snap: TrustSnapshot
+): Future[int] {.async: (raises: []).} =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Applies a live protected trust
+  ## update: updates the verifier for new dials and immediately closes every
+  ## open connection whose authenticated peer SPKI or trust anchor is no longer
+  ## authorized, preserving unaffected connections (e.g., pure revision bumps).
+  if r == nil or snap == nil:
+    return 0
+  r.trust = snap
+  if r.trustBox != nil:
+    r.trustBox.snap = snap
+  var victims: seq[TargetConn]
+  for c in r.conns.values:
+    if c.s != nil:
+      let p = c.s.peer
+      if not snap.stillAuthorizes(p.runtime, p.anchor, p.spki, p.certDer):
+        victims.add(c)
+  for c in victims:
+    r.closeConn(c.id)
+  if r.streams != nil:
+    discard await r.streams.recheckTrust(snap)
+  victims.len
+
+proc applyTrust*(r: TargetCore, snap: TrustSnapshot) {.async: (raises: []).} =
+  discard await r.updateTrust(snap)
 
 proc stop*(r: TargetCore) {.async: (raises: []).} =
   if r == nil or r.closing:

@@ -183,11 +183,11 @@ func snapshotMessage*(t: TrustSnapshot): LcnRchMessage =
   var s = LcnRchSnapshot(revision: t.anchorRevision)
   for id in t.anchorIds:
     s.anchors.add(LcnRchAnchor(id: id, certificate: t.anchor(id).get))
-  for runtime in t.runtimes:
-    let r = t.record(runtime).get
+  for r in t.allRecords:
     s.records.add(
       LcnRchRecord(
         runtime_instance_id: r.runtime,
+        profile: Opt.some(r.profile),
         revision: r.revision,
         status: statusChoice(r.status),
         anchor:
@@ -207,7 +207,7 @@ proc snapshotOf*(m: LcnRchSnapshot): Result[TrustSnapshot, string] =
   var anchors: seq[(string, seq[byte])]
   for a in m.anchors:
     anchors.add((a.id, a.certificate))
-  var records: seq[EnrollmentRecord]
+  var records: seq[TrustRecord]
   for r in m.records:
     let status = statusOf(r.status)
     case status
@@ -224,8 +224,9 @@ proc snapshotOf*(m: LcnRchSnapshot): Result[TrustSnapshot, string] =
         return
           err("a conflicting record of " & r.runtime_instance_id & " names an anchor")
     records.add(
-      EnrollmentRecord(
+      TrustRecord(
         runtime: r.runtime_instance_id,
+        profile: r.profile.get(TlsTcpProfile),
         revision: r.revision,
         status: status,
         anchor: r.anchor.get(""),
@@ -281,6 +282,7 @@ func causeChoice(c: FailureCause): LcnRchHandshakeFailedCauseChoice =
     case c
     of fcAuthentication: K.Authentication
     of fcEnrollment: K.Enrollment
+    of fcVersionMismatch: K.Version_mismatch
     of fcTimeout: K.Timeout
     of fcTls: K.Tls
     of fcLocal: K.Local
@@ -292,6 +294,7 @@ func causeOf(c: LcnRchHandshakeFailedCauseChoice): FailureCause =
   case c.kind
   of K.Authentication: fcAuthentication
   of K.Enrollment: fcEnrollment
+  of K.Version_mismatch: fcVersionMismatch
   of K.Timeout: fcTimeout
   of K.Tls: fcTls
   of K.Local: fcLocal

@@ -13,7 +13,7 @@ import
   std/
     [algorithm, atomics, monotimes, os, sequtils, strutils, tables, times, typedthreads]
 import unittest2
-import logos_sdk_common/testing/repopaths
+import logos_sdk_common/testing/[repopaths, specdata]
 import ./support/requirelog
 import ../src/logos_core/runtime/engine
 import logos_sdk_common/abi/[checks, types]
@@ -180,15 +180,19 @@ suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)
     let e = fixtureEngine(config())
     let (_, rc) = e.startClient()
     var acquired = LogosRuntimeControlBinding()
-    var root: ContractRoot
-    proc connect(bytes: seq[byte]): RcResult =
+    let rcDocs = rcDocuments()
+    let rcRoot = ContractRoot(
+      acceptContractSet(rcDocs[0], rcDocs[1], rcDocs[2], AcceptOptions(system: true)).tryGet.primary.root
+    )
+    proc connect(bytes: seq[byte], useRoot = rcRoot): RcResult =
+      var expected = useRoot
       var validUntil: uint64 = 0
       toResult(
         rc.vtable.connectRemote(
           rc,
           cast[ptr UncheckedArray[uint8]](unsafeAddr bytes[0]),
           csize_t(bytes.len),
-          addr root,
+          addr expected,
           addr acquired,
           addr validUntil,
         )
@@ -242,12 +246,16 @@ suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)
     for bytes in [
       endpointOf(other, tlsAddress("logos.remote.unknown")),
       endpointOf(other, tlsAddress(RemoteOpenTlsTcp)),
+      endpointOf(other, quicAddress(RemoteQuic)),
     ]:
       check connect(bytes).code == ecVersionMismatch
+    # Step 5: wrong expected_contract_root -> VERSION_MISMATCH before enrollment.
+    var zeroRoot: ContractRoot
+    check connect(endpointOf(other, tlsAddress(RemoteTlsTcp)), zeroRoot).code ==
+      ecVersionMismatch
+    # Step 6: valid RC root + supported profile -> NOT_AUTHORISED (unenrolled / no remote).
     for bytes in [
-      endpointOf(other, tlsAddress()),
-      endpointOf(other, tlsAddress(RemoteTlsTcp)),
-      endpointOf(other, quicAddress(RemoteQuic)),
+      endpointOf(other, tlsAddress()), endpointOf(other, tlsAddress(RemoteTlsTcp))
     ]:
       check connect(bytes).code == ecNotAuthorised
     check acquired.vtable == nil and acquired.state == nil

@@ -654,6 +654,19 @@ type
       ## its listener was disabled or stopped serving Runtime Control: the
       ## connection is being closed, and a call still on it is NOT_READY
 
+  SrcWaiterKind = enum
+    swLinkCall
+    swLinkAsync
+    swOp
+
+  SrcWaiter = object
+    kind: SrcWaiterKind
+    waitedTry: int
+    req: Request
+    asyncRec: AsyncRec
+    asyncCall: ptr AsyncCall
+    op: OpCtx
+
   State = ref object
     shared: ptr Shared
     cfg: EngineConfig
@@ -837,6 +850,14 @@ type
     reauthBusy: int ## route re-authorizations being evaluated
     reauthWaiters: Table[string, seq[OpCtx]]
       ## by route: operations parked on its re-authorization
+    srcReauthQueue: Deque[(string, string)]
+      ## [RUNTIME §9.3.8; CORE3B-F2] materialized remote routes queued for re-auth
+    srcReauthWaiters: Table[(string, string), seq[SrcWaiter]]
+      ## by (consumer, routeId): operations parked on remote_use_scope re-auth
+    srcTimed: HashSet[(string, string)]
+      ## ready source-side remote routes with a `remote_use_scope` validity end
+    srcProactive: HashSet[(string, string)]
+      ## source-side remote routes with a proactive pre-expiry renewal in flight
     limits: EngineLimits ## [I86] `cfg.limits` with the defaults filled in
     snapshots: Snapshots ## [I86] the list snapshots (`inventory.nim`)
     endRegs: CountTable[string]
@@ -2269,6 +2290,8 @@ proc endRoute(st: State, r: Route, state: RouteState, failure: Opt[RouteFailureC
   r.handles.setLen(0)
   st.settle(r)
 
+proc releaseSrcReauthWaiters(st: State, r: Route) {.gcsafe.}
+
 proc endSrcRoute(
     st: State, r: Route, state: RouteState, failure: Opt[RouteFailureCode]
 ) =
@@ -2277,12 +2300,16 @@ proc endSrcRoute(
   if r.isNil or r.isTerminal:
     return
   r.terminate(state, failure)
+  let k = (r.consumer, r.id)
+  st.srcTimed.excl(k)
+  st.srcProactive.excl(k)
   st.linksEnded(r, remoteSrc = true)
   for h in r.handles:
     scheduleEnd(h, r.endCode)
     st.dispatch(Job(id: st.nextJobId(), kind: jkObserveEnd, handle: h))
   st.endRegsGone(r.consumer, r.handles.len)
   r.handles.setLen(0)
+  st.releaseSrcReauthWaiters(r)
 
 proc endFacadeRoutes(st: State, provider: string, failure: RouteFailureCode) =
   ## [SPEC RUNTIME l.3121-3122, l.2444; RUN-0580, RUN-0610; G697] The routes
@@ -4010,9 +4037,9 @@ proc immediate(st: State, q: AuthzRequest): Opt[AuthzAnswer] =
   Opt.none(AuthzAnswer)
 
 func bypassesCache(q: AuthzRequest): bool =
-  ## [SPEC CA l.883, l.885; RUNTIME l.3090, l.3404; I85] Each needs a new
+  ## [SPEC CA l.883, l.885; RUNTIME l.3090, l.3404, §9.3.8; I85] Each needs a new
   ## evaluation and is never stored.
-  q.action in {aaExecute, aaStop} or
+  q.fresh or q.action in {aaExecute, aaStop} or
     (q.action == aaRoute and q.operation == "renew_route")
 
 proc fill(st: State, p: Pending, i: int, answer: AuthzAnswer) =
@@ -4998,6 +5025,8 @@ proc expireIfDue(st: State, r: Route) =
   if r != nil and not r.isTerminal and st.expired(r):
     st.endRoute(r, rtRevoked, Opt.some(rfAuthorityExpired))
 
+proc srcExpireIfDue(st: State, r: Route) {.gcsafe.}
+
 proc expireRoutes(st: State) =
   var due: seq[Route]
   var gone: seq[string]
@@ -5012,6 +5041,22 @@ proc expireRoutes(st: State) =
     st.timed.excl(id)
   for r in due:
     st.endRoute(r, rtRevoked, Opt.some(rfAuthorityExpired))
+  var srcDue: seq[Route]
+  var srcGone: seq[(string, string)]
+  for k in st.srcTimed:
+    let r = st.srcRoutes.getOrDefault(k)
+    if r.isNil or r.isTerminal or
+        (r.remoteUseMono.isNone and r.remoteUseRenewMono.isNone):
+      srcGone.add(k)
+    elif (r.remoteUseRenewMono.isSome and st.monoNow >= r.remoteUseRenewMono.get) or (
+      r.remoteUseMono.isSome and st.monoNow >= r.remoteUseMono.get and
+      (not r.remoteUseExpired or r.reauth != raPending)
+    ):
+      srcDue.add(r)
+  for k in srcGone:
+    st.srcTimed.excl(k)
+  for r in srcDue:
+    st.srcExpireIfDue(r)
 
 proc setValidity(st: State, r: Route, a: AuthzAnswer) =
   ## [SPEC RUNTIME l.3066-3070; RUN-0938] A Capability Authority route allow
@@ -5050,6 +5095,21 @@ proc nextExpiry(st: State): Opt[MonoTime] =
         initDuration(nanoseconds = max(r.monoDeadline.get - st.monoNow, 0))
       if t.isNone or d < t.get:
         t = Opt.some(d)
+  for k in st.srcTimed:
+    let r = st.srcRoutes.getOrDefault(k)
+    if r != nil and not r.isTerminal:
+      if r.remoteUseRenewMono.isSome:
+        let d =
+          getMonoTime() +
+          initDuration(nanoseconds = max(r.remoteUseRenewMono.get - st.monoNow, 0))
+        if t.isNone or d < t.get:
+          t = Opt.some(d)
+      if r.remoteUseMono.isSome and (not r.remoteUseExpired or r.reauth != raPending):
+        let d =
+          getMonoTime() +
+          initDuration(nanoseconds = max(r.remoteUseMono.get - st.monoNow, 0))
+        if t.isNone or d < t.get:
+          t = Opt.some(d)
   t
 
 # Execution authorization (RUNTIME §3.6 step 3; plan §2.9) ------------------------------
@@ -8487,11 +8547,261 @@ proc startReauth(st: State, r: Route) =
     ,
   )
 
+proc linkCall(st: State, q: var Request, waitedTry = -1) {.gcsafe.}
+proc linkSubmit(st: State, a: AsyncRec, c: ptr AsyncCall, waitedTry = -1) {.gcsafe.}
+proc dispatchLinkDrain(st: State, ls: LinkSub) {.gcsafe.}
+
+proc setSrcRemoteUseValidity(
+    st: State, r: Route, issuedAt: uint64, until: Opt[uint64]
+) =
+  ## [SPEC RUNTIME §9.3.8; Owner A4] Sets monotonic renewal and expiry deadlines
+  ## for a materialized remote route's `remote_use_scope` decision.
+  let k = (r.consumer, r.id)
+  r.remoteUseExpired = false
+  if until.isNone:
+    r.remoteUseMono = Opt.none(int64)
+    r.remoteUseRenewMono = Opt.none(int64)
+    st.srcTimed.excl(k)
+    return
+  let maxTtl =
+    if until.get > issuedAt:
+      until.get - issuedAt
+    else:
+      0'u64
+  let remU =
+    if until.get > st.wallNow:
+      min(until.get - st.wallNow, maxTtl)
+    else:
+      0'u64
+  let remMs = int64(min(remU, uint64(high(int64) div 2_000_000)))
+  r.remoteUseMono = Opt.some(st.monoNow + remMs * 1_000_000)
+  if remMs <= 0:
+    r.remoteUseRenewMono = Opt.none(int64)
+  else:
+    let margin = min(remMs div 5, 5_000'i64)
+    r.remoteUseRenewMono = Opt.some(st.monoNow + max(remMs - margin, 1'i64) * 1_000_000)
+  st.srcTimed.incl(k)
+
+func srcReauthRequest(r: Route): AuthzRequest =
+  AuthzRequest(
+    action: aaRemoteUse,
+    operation: "connect_remote",
+    consumer: r.consumer,
+    target: r.remoteUseTarget,
+    targetRuntime: r.remoteUseTarget,
+    binding: r.remoteUseBinding,
+    contract: @(r.selected.root),
+    fresh: true,
+  )
+
+proc releaseSrcReauthWaiters(st: State, r: Route) =
+  var waiting: seq[SrcWaiter]
+  if st.srcReauthWaiters.pop((r.consumer, r.id), waiting):
+    for w in waiting.mitems:
+      case w.kind
+      of swLinkCall:
+        st.linkCall(w.req, waitedTry = w.waitedTry)
+      of swLinkAsync:
+        if not w.asyncRec.terminal:
+          st.linkSubmit(w.asyncRec, w.asyncCall, waitedTry = w.waitedTry)
+        dropCall(w.asyncCall)
+      of swOp:
+        st.rerun(w.op)
+
+proc abortSrcReauthWaiters(st: State, r: Route) =
+  var waiting: seq[SrcWaiter]
+  if st.srcReauthWaiters.pop((r.consumer, r.id), waiting):
+    for w in waiting.mitems:
+      case w.kind
+      of swLinkCall:
+        shuttingDownReply(w.req)
+        wipe(w.req.payload)
+      of swLinkAsync:
+        if not w.asyncRec.terminal:
+          st.endCall(
+            w.asyncRec, failure(ecNotReady, "the Runtime is shutting down"), okResult
+          )
+        dropCall(w.asyncCall)
+      of swOp:
+        shuttingDownReply(w.op.q)
+
+proc revokeSrcRoute(st: State, r: Route, failure = rfAuthorityDenied) =
+  ## [SPEC RUNTIME §9.3.8; CORE3B-F1/F2] Commits `rtRevoked`/`NOT_AUTHORISED`
+  ## on the Runtime thread FIRST, then tells `remotesrc` to close remote TLS
+  ## session legs so `evClosed` can never latch `TRANSPORT_ERROR` first.
+  if r.isNil or r.isTerminal:
+    return
+  st.endSrcRoute(r, rtRevoked, Opt.some(failure))
+  if st.shared.remoteSrc != nil and st.shared.remoteSrcHooks.revokeRoute != nil:
+    st.shared.remoteSrcHooks.revokeRoute(st.shared.remoteSrc, r.consumer, r.id)
+
+proc resumeSrcLinkDrains(st: State, r: Route) =
+  ## Resumes direct transported event drains held during `remote_use_scope`
+  ## re-evaluation once a fresh allow arrives.
+  for l in st.links.values:
+    if l.remoteSrc and not l.hosted and l.route == r.id and l.consumer == r.consumer and
+        l.routeCause.isNone:
+      for ls in l.subs.values:
+        if ls.active and not ls.paused and ls.queue.len > 0 and not ls.draining:
+          st.dispatchLinkDrain(ls)
+
+proc srcReauthorized(st: State, r: Route, attempt: int, a: AuthzAnswer) =
+  ## [SPEC RUNTIME §9.3.8; CA l.937-941; CORE3B-F2] Settles one
+  ## `remote_use_scope` re-evaluation for a materialized remote route.
+  dec st.reauthBusy
+  let k = (r.consumer, r.id)
+  st.srcProactive.excl(k)
+  if r.reauthTry == attempt and not r.isTerminal and r.reauth in {raPending, raNone}:
+    if a.allows:
+      r.decisionId = a.decisionId
+      r.grants = a.grants
+      st.setSrcRemoteUseValidity(r, a.issuedAt, a.validUntil)
+      r.reauth = raNone
+    else:
+      case a.outcome
+      of azAllow, azDeny:
+        st.revokeSrcRoute(r, rfAuthorityDenied)
+      of azEvaluationFailed, azRefused:
+        if r.remoteUseExpired or
+            (r.remoteUseMono.isSome and st.monoNow >= r.remoteUseMono.get):
+          st.revokeSrcRoute(r, rfAuthorityExpired)
+        elif r.reauth == raPending:
+          # [SPEC RUNTIME §9.3.8] Temporary authority unavailability before
+          # `valid_until`: keep session & queued events alive; fail new ops
+          # with NOT_AUTHORISED; retry on next op/event.
+          r.reauth = raFailed
+  st.pumpReauth()
+  st.releaseSrcReauthWaiters(r)
+  if not r.isTerminal and r.reauth == raNone:
+    st.resumeSrcLinkDrains(r)
+
+proc startSrcReauth(st: State, r: Route, blockOps = true) =
+  inc r.reauthTry
+  if blockOps:
+    r.reauth = raPending
+    st.srcProactive.excl((r.consumer, r.id))
+  inc st.reauthBusy
+  let attempt = r.reauthTry
+  st.decideDetached(
+    @[srcReauthRequest(r)],
+    proc(got: seq[AuthzAnswer]) =
+      st.srcReauthorized(r, attempt, got[0]),
+    proc() =
+      dec st.reauthBusy
+      st.srcProactive.excl((r.consumer, r.id))
+      r.reauth = raNeeded
+      st.abortSrcReauthWaiters(r),
+  )
+
+proc srcExpireIfDue(st: State, r: Route) =
+  if r.isNil or r.isTerminal or not r.authority or r.remoteUseBinding.len == 0:
+    return
+  let k = (r.consumer, r.id)
+  if r.remoteUseMono.isSome and st.monoNow >= r.remoteUseMono.get:
+    r.remoteUseRenewMono = Opt.none(int64)
+    if not r.remoteUseExpired:
+      r.remoteUseExpired = true
+      if k in st.srcProactive:
+        r.reauth = raPending
+      elif r.reauth != raPending:
+        st.startSrcReauth(r, blockOps = true)
+    elif r.reauth != raPending:
+      st.revokeSrcRoute(r, rfAuthorityExpired)
+  elif r.reauth == raNone and k notin st.srcProactive and r.remoteUseRenewMono.isSome and
+      st.monoNow >= r.remoteUseRenewMono.get:
+    r.remoteUseRenewMono = Opt.none(int64)
+    st.srcProactive.incl(k)
+    st.startSrcReauth(r, blockOps = false)
+
+proc srcRouteCallGate(st: State, r: Route, waitedTry: int): Opt[EngineError] =
+  ## [SPEC RUNTIME §9.3.8; CORE3B-F2] Gates `linkCall` and `linkSubmit` on a
+  ## materialized remote route while `remote_use_scope` is invalidated or due.
+  if not r.authority or r.remoteUseBinding.len == 0 or r.isTerminal:
+    return Opt.none(EngineError)
+  st.srcExpireIfDue(r)
+  if r.isTerminal:
+    return Opt.some(engineError(r.endCode, "the route is " & $r.state))
+  if r.reauth == raNone:
+    return Opt.none(EngineError)
+  if r.reauth == raFailed and waitedTry == r.reauthTry:
+    return Opt.some(notAuthorised())
+  if r.reauth in {raNeeded, raFailed, raQueued}:
+    st.startSrcReauth(r, blockOps = true)
+  if r.isTerminal:
+    return Opt.some(engineError(r.endCode, "the route is " & $r.state))
+  case r.reauth
+  of raNone:
+    Opt.none(EngineError)
+  of raPending:
+    Opt.some(Parked)
+  else:
+    Opt.some(notAuthorised())
+
+proc srcRouteOpAuthorized(st: State, r: Route): Opt[EngineError] =
+  ## [SPEC RUNTIME §9.3.8; CORE3B-F2] Gates `OpCtx`-backed requests
+  ## (`linkSubscribe`, `hostedAdmit` call/subscribe/event-delivery) on a
+  ## materialized remote route.
+  if not r.authority or r.remoteUseBinding.len == 0 or r.isTerminal:
+    return Opt.none(EngineError)
+  st.srcExpireIfDue(r)
+  if r.isTerminal:
+    return Opt.some(engineError(r.endCode, "the route is " & $r.state))
+  if r.reauth == raNone:
+    return Opt.none(EngineError)
+  let op = st.op
+  let wk = "src:" & r.consumer & "\x1F" & r.id
+  if op.isNil or op.passes >= MaxPasses or
+      (r.reauth == raFailed and op.waited.getOrDefault(wk, -1) == r.reauthTry):
+    return Opt.some(notAuthorised())
+  if r.reauth in {raNeeded, raFailed, raQueued}:
+    st.startSrcReauth(r, blockOps = true)
+  if r.isTerminal:
+    return Opt.some(engineError(r.endCode, "the route is " & $r.state))
+  case r.reauth
+  of raNone:
+    Opt.none(EngineError)
+  of raPending:
+    op.waited[wk] = r.reauthTry
+    st.srcReauthWaiters.mgetOrPut((r.consumer, r.id), @[]).add(
+      SrcWaiter(kind: swOp, waitedTry: r.reauthTry, op: op)
+    )
+    Opt.some(Parked)
+  else:
+    Opt.some(notAuthorised())
+
+template requireSrcRouteOp(st: State, q: Request, r: Route) =
+  let srcRefused = st.srcRouteOpAuthorized(r)
+  if srcRefused.isSome:
+    q.answerFailure(srcRefused.get)
+    return
+
+proc srcRouteBlocksEvent(st: State, r: Route): bool =
+  ## [SPEC RUNTIME §9.3.8; CORE3B-F2] True while a materialized remote route
+  ## may not deliver queued events (`reauth` pending/needed/failed or revoked).
+  ## Triggers re-evaluation on arrival when `raNeeded`/`raFailed`/`raQueued`.
+  if r.isNil or not r.authority or r.remoteUseBinding.len == 0:
+    return false
+  if r.isTerminal:
+    return true
+  st.srcExpireIfDue(r)
+  if r.isTerminal:
+    return true
+  if r.reauth == raNone:
+    return false
+  if r.reauth in {raNeeded, raFailed, raQueued}:
+    st.startSrcReauth(r, blockOps = true)
+  r.isTerminal or r.reauth != raNone
+
 proc pumpReauth(st: State) =
   while st.reauthBusy < ReauthBatch and st.reauthQueue.len > 0:
     let r = st.routes.getOrDefault(st.reauthQueue.popFirst())
     if r != nil and r.reauth == raQueued and not r.isTerminal:
       st.startReauth(r)
+  while st.reauthBusy < ReauthBatch and st.srcReauthQueue.len > 0:
+    let k = st.srcReauthQueue.popFirst()
+    let r = st.srcRoutes.getOrDefault(k)
+    if r != nil and r.reauth == raQueued and not r.isTerminal:
+      st.startSrcReauth(r, blockOps = true)
 
 proc remoteAuthorityChanged(st: State) =
   ## [G574] The `connect_remote` bindings depend on the authority as routes do;
@@ -8511,6 +8821,14 @@ proc reauthRoutes(st: State, grant: string) =
         (grant.len == 0 or grant in r.grants):
       r.reauth = raQueued
       st.reauthQueue.addLast(r.id)
+  for k, r in st.srcRoutes:
+    if r.authority and r.remoteUseBinding.len > 0 and not r.isTerminal and
+        (grant.len == 0 or grant in r.grants):
+      if k in st.srcProactive:
+        r.reauth = raPending
+      elif r.reauth notin {raQueued, raPending}:
+        r.reauth = raQueued
+        st.srcReauthQueue.addLast(k)
   st.pumpReauth()
   st.remoteAuthorityChanged()
 
@@ -8519,8 +8837,13 @@ proc invalidateRoutes(st: State) =
   ## authority decided is unusable until it is re-authorized, at its next use
   ## under a new binding; nothing is evaluated now.
   st.reauthQueue.clear()
+  st.srcReauthQueue.clear()
+  st.srcProactive.clear()
   for r in st.routes.values:
     if r.authority and not r.isTerminal:
+      r.reauth = raNeeded
+  for r in st.srcRoutes.values:
+    if r.authority and r.remoteUseBinding.len > 0 and not r.isTerminal:
       r.reauth = raNeeded
   st.remoteAuthorityChanged()
 
@@ -11807,17 +12130,31 @@ proc linkAdmits(
     refuse(ecNotReady, "the consumer is not live")
   Opt.none(EngineError)
 
-proc linkCall(st: State, q: var Request) =
+proc linkCall(st: State, q: var Request, waitedTry = -1) =
   ## [plan §2.6; I90] A synchronous call through a transported handle: sent on
   ## its link once admitted; the reply waits for the Response.
   ## [DECISIONS G276] The payload moves into the command, or is wiped.
+  var parked = false
   defer:
-    wipe(q.payload)
+    if not parked:
+      wipe(q.payload)
   let l = st.links.getOrDefault(q.conn)
-  let refused = st.linkAdmits(l, st.linkRoute(l), q.origin.instance, q.attempt, q.bare)
+  let r = st.linkRoute(l)
+  let refused = st.linkAdmits(l, r, q.origin.instance, q.attempt, q.bare)
   if refused.isSome:
     q.reply.answerError(refused.get.code, refused.get.message)
     return
+  if l.remoteSrc:
+    let gate = st.srcRouteCallGate(r, waitedTry)
+    if gate.isSome:
+      if gate.get.parked:
+        parked = true
+        st.srcReauthWaiters.mgetOrPut((r.consumer, r.id), @[]).add(
+          SrcWaiter(kind: swLinkCall, waitedTry: r.reauthTry, req: move q)
+        )
+      else:
+        q.reply.answerError(gate.get.code, gate.get.message)
+      return
   let tag = l.takeTag()
   l.calls[tag] = q.reply
   let sent = st.shared.tport.submitOwner(
@@ -11833,14 +12170,15 @@ proc linkCall(st: State, q: var Request) =
     l.calls.del(tag)
     q.reply.answerError(ecNotReady, "the transport is stopping")
 
-proc linkSubmit(st: State, a: AsyncRec, c: ptr AsyncCall) =
+proc linkSubmit(st: State, a: AsyncRec, c: ptr AsyncCall, waitedTry = -1) =
   ## [plan §2.6; I90] An asynchronous call through a transported handle: the
   ## Runtime thread admits it as `linkCall` does and sends it itself; no call
   ## worker is involved. Its Response decides it (`linkResponse`); until then
   ## it holds its link (IF l.1487, l.2001-2004).
   let bare = c.methodOf
   let l = st.links.getOrDefault(c.link)
-  let refused = st.linkAdmits(l, st.linkRoute(l), a.consumer, a.attempt, bare)
+  let r = st.linkRoute(l)
+  let refused = st.linkAdmits(l, r, a.consumer, a.attempt, bare)
   if refused.isSome:
     var params = c.paramsOf
     st.endCall(a, notReadyAfter(c.blobOf, bare, params, refused.get), okResult)
@@ -11848,6 +12186,23 @@ proc linkSubmit(st: State, a: AsyncRec, c: ptr AsyncCall) =
     if l != nil:
       st.settleLink(l)
     return
+  if l.remoteSrc:
+    let gate = st.srcRouteCallGate(r, waitedTry)
+    if gate.isSome:
+      if gate.get.parked:
+        retainCall(c)
+        st.srcReauthWaiters.mgetOrPut((r.consumer, r.id), @[]).add(
+          SrcWaiter(
+            kind: swLinkAsync, waitedTry: r.reauthTry, asyncRec: a, asyncCall: c
+          )
+        )
+      else:
+        var params = c.paramsOf
+        st.endCall(a, notReadyAfter(c.blobOf, bare, params, gate.get), okResult)
+        wipe(params)
+        if l != nil:
+          st.settleLink(l)
+      return
   let tag = l.takeTag()
   retainCall(c)
   l.asyncs[tag] = a.call
@@ -12070,6 +12425,17 @@ proc linksStopped(st: State) =
   for m in st.material.mvalues:
     m.burn()
   st.material.clear()
+  for waiting in st.srcReauthWaiters.mvalues:
+    for w in waiting.mitems:
+      case w.kind
+      of swLinkCall:
+        w.req.reply.answerError(ecNotReady, "the Runtime stopped")
+        wipe(w.req.payload)
+      of swLinkAsync:
+        dropCall(w.asyncCall)
+      of swOp:
+        w.op.q.reply.answerError(ecNotReady, "the Runtime stopped")
+  st.srcReauthWaiters.clear()
 
 # A hosted consumer's route handles (4b-3.3) ------------------------------------
 
@@ -12207,11 +12573,27 @@ proc hostedAdmit(st: State, q: Request) =
     if refused.isSome:
       q.reply.answerError(refused.get.code, refused.get.message)
       return
+    if l.remoteSrc:
+      st.requireSrcRouteOp(q, r)
   of 1:
     let refused = st.linkSubscribeRefusal(l, r, q)
     if refused.isSome:
       q.reply.answerError(refused.get.code, refused.get.message)
       return
+    if l.remoteSrc:
+      st.requireSrcRouteOp(q, r)
+  of 5:
+    # [SPEC RUNTIME §9.3.8; CORE3B-F2] Hosted remote event-delivery gate: blocks
+    # incoming provider event deliveries while `remote_use_scope` is invalidated.
+    if r.isTerminal:
+      q.reply.answerError(r.endCode, "the route is " & $r.state)
+      return
+    let code = l.newCallCode
+    if code.isSome:
+      q.reply.answerError(code.get, "the handle's connection has ended")
+      return
+    if l.remoteSrc:
+      st.requireSrcRouteOp(q, r)
   of 2:
     if r.isTerminal:
       q.reply.answerError(r.endCode, "the route is " & $r.state)
@@ -12288,22 +12670,23 @@ proc hostedReleased(st: State, q: Request) =
 # Route handles ------------------------------------------------------------------
 
 proc connectRemoteAuth(st: State, q: Request) =
-  ## [G574] Checks the consumer's attempt and evaluates one unconstrained
-  ## remote `runtime-control` scope for `q.instance` (target Runtime) and
-  ## `q.root` (expected Runtime Control contract root). The decision is in
-  ## `answers`.
+  ## [SPEC CA §3.7; RUNTIME §9.3.8; PLAN-C1] Checks the consumer's attempt and
+  ## evaluates one exact `remote_use_scope` for `q.payload` (canonical
+  ## `remote_binding_input`) targeting `q.instance`. The decision is in `answers`.
   let x = st.caller(q).valueOr:
     q.reply.answerError(error.code, error.message)
     return
   let d = st.decide(
     [
       AuthzRequest(
-        action: aaRuntimeControl,
+        action: aaRemoteUse,
         operation: "connect_remote",
         consumer: x.id,
         target: q.instance,
         targetRuntime: q.instance,
+        binding: q.payload,
         contract: @(q.root),
+        fresh: q.rebuilt,
       )
     ]
   ).valueOr:
@@ -12374,6 +12757,13 @@ proc materializeRemote(st: State, q: Request) =
     r.access = access
     r.expiresAt = q.expiresAt
     r.consumerAttempt = q.attempt
+  if q.remoteUseBinding.len > 0 and st.authorityMode:
+    r.authority = true
+    r.remoteUseTarget = q.remoteUseTarget
+    r.remoteUseBinding = q.remoteUseBinding
+    r.grants = q.remoteUseGrants
+    r.reauth = raNone
+    st.setSrcRemoteUseValidity(r, q.remoteUseIssuedAt, q.remoteUseUntil)
   if q.hosted:
     if q.hasLegFd:
       failAdopted(
@@ -12470,9 +12860,19 @@ proc materializeRemote(st: State, q: Request) =
     failAdopted(ecNotReady, "the transport is stopping")
 
 proc closeRemoteRoute(st: State, q: Request) =
-  ## [G416] Marks a source-side remote route closed and ends its links.
-  let r = st.srcRoutes.getOrDefault((q.origin.instance, q.route))
-  if r != nil and not r.isTerminal:
+  ## [G416; RUNTIME §9.3.8; CORE3B-F1] Marks a source-side remote route closed
+  ## (or revoked when `q.code == ecNotAuthorised`) and ends its links.
+  let k = (q.origin.instance, q.route)
+  var r = st.srcRoutes.getOrDefault(k)
+  if q.code == ecNotAuthorised:
+    if r.isNil:
+      r = Route(
+        id: q.route, consumer: q.origin.instance, mode: rmLocalTransport, state: rtReady
+      )
+      st.srcRoutes[k] = r
+    if not r.isTerminal:
+      st.endSrcRoute(r, rtRevoked, Opt.some(rfAuthorityRevoked))
+  elif r != nil and not r.isTerminal:
     st.endSrcRoute(r, rtClosed, Opt.none(RouteFailureCode))
   q.reply.answer(Reply())
 
@@ -13143,6 +13543,8 @@ proc linkSubscribe(st: State, q: Request) =
   if refused.isSome:
     q.reply.answerError(refused.get.code, refused.get.message)
     return
+  if l.remoteSrc:
+    st.requireSrcRouteOp(q, r)
   inc l.nextSub
   let ls = LinkSub(
     id: l.nextSub, sub: q.handle, event: q.bare, subscribing: q.reply, outId: q.outId
@@ -13292,7 +13694,9 @@ proc linkEvent(st: State, ev: sink IoEvent) =
   ls.queue.addLast(
     QueuedEvent(name: move ev.eventName, data: move ev.eventData, credit: ev.credit)
   )
-  if not ls.paused and not ls.draining:
+  let r = st.linkRoute(l)
+  let blocked = l.remoteSrc and r != nil and st.srcRouteBlocksEvent(r)
+  if not ls.paused and not ls.draining and not blocked:
     st.dispatchLinkDrain(ls)
 
 proc linkNext(st: State, q: Request) =
@@ -13309,14 +13713,16 @@ proc linkNext(st: State, q: Request) =
   if l != nil:
     st.releaseCredit(l, q.credit)
   let x = (if l.isNil: nil else: st.linkConsumer(l))
+  let r = (if l.isNil: nil else: st.linkRoute(l))
+  let blocked = l != nil and l.remoteSrc and r != nil and st.srcRouteBlocksEvent(r)
   if ls.isNil or ls.sub != q.handle or not q.gated or not ls.deliverable or
-      ls.served >= st.limits.rcDrainQuota or x.isNil or l.routeCause.isSome:
+      ls.served >= st.limits.rcDrainQuota or x.isNil or l.routeCause.isSome or blocked:
     dec st.rcBusy
     q.reply.answer(Reply(drained: true))
     if ls != nil and ls.sub == q.handle:
       ls.draining = false
       ls.served = 0
-      if q.gated and ls.deliverable and x != nil and l.routeCause.isNone:
+      if q.gated and ls.deliverable and x != nil and l.routeCause.isNone and not blocked:
         st.dispatchLinkDrain(ls)
     if st.shuttingDown and not st.shutdownDone and st.shutdownComplete():
       st.finishShutdown()

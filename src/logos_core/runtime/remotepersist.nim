@@ -2,7 +2,7 @@
 ## transport (DECISIONS G125 (b), G408, G412 Q4; RUNTIME §9.3.7 l.2650-2675;
 ## Carbon review conditions A-C1 and A-C4).
 ##
-## Libssl-free and p256-free (pure deterministic CBOR + `durable.nim`):
+## Libssl-free and mldsa65-free (pure deterministic CBOR + `durable.nim`):
 ## - `readPrivateFile` / `readCertificateFile`: `O_NOFOLLOW` + `fstat` regular
 ##   file, owned by `geteuid()`, exact mode `0600` for secrets/snapshots (A-C4).
 ## - `<store_dir>/remote-trust-mark.cbor` (`G408`, A-C1): retains highest
@@ -33,9 +33,11 @@ export results
 
 const
   RemoteTrustMarkName* = "remote-trust-mark.cbor"
-  RemoteTrustMarkFormat* = "logos-core-nim.remote-trust-mark.v1"
+  RemoteTrustMarkFormat* = "logos-core-nim.remote-trust-mark.v2"
+    ## [SPEC TRANSPORT §8.4; Owner A3] v2 rejects pre-513c8faa P-256 v1 marks fail-closed.
   RemoteExposureName* = "remote-exposure.cbor"
-  RemoteExposureFormat* = "logos-core-nim.remote-exposure.v1"
+  RemoteExposureFormat* = "logos-core-nim.remote-exposure.v2"
+    ## [Owner A3] v2 rejects pre-513c8faa v1 exposure stores fail-closed.
   RemoteTlsTcpProfile* = "logos.remote.tls-tcp"
   MaxRemoteTrustBytes* = 16_842_752 ## matches lcn.app_remote snapshot max
   MaxExposureBytes* = 16 * 1024 * 1024
@@ -189,6 +191,7 @@ func sameAnchorList(a, b: seq[LcnRchAnchor]): bool =
 func sameRecord(a, b: LcnRchRecord): bool =
   a.runtime_instance_id == b.runtime_instance_id and a.revision == b.revision and
     a.status.kind == b.status.kind and a.anchor == b.anchor and
+    a.profile.get(RemoteTlsTcpProfile) == b.profile.get(RemoteTlsTcpProfile) and
     sortKeys(a.keys) == sortKeys(b.keys)
 
 # Remote trust mark (<store_dir>/remote-trust-mark.cbor; G408, A-C1) -----------------------
@@ -319,6 +322,7 @@ proc decodeTrustMark(bytes: openArray[byte]): Result[TrustMark, string] =
           status: st,
           anchor: anchorOpt,
           keys: sortKeys(keys),
+          profile: Opt.some(profV.get.text),
         ),
       )
     )
@@ -375,15 +379,17 @@ proc planTrustMark*(
   let canonAnchors = sortAnchors(snap.anchors)
   var incoming: seq[MarkRecord]
   for r in snap.records:
+    let prof = r.profile.get(RemoteTlsTcpProfile)
     incoming.add(
       MarkRecord(
-        profile: RemoteTlsTcpProfile,
+        profile: prof,
         rec: LcnRchRecord(
           runtime_instance_id: r.runtime_instance_id,
           revision: r.revision,
           status: r.status,
           anchor: r.anchor,
           keys: sortKeys(r.keys),
+          profile: Opt.some(prof),
         ),
       )
     )
@@ -465,6 +471,7 @@ proc planTrustMark*(
               LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Conflicting),
             anchor: Opt.none(string),
             keys: unionKeys(oldMr.rec.keys, newRec.keys),
+            profile: Opt.some(k[1]),
           )
           effectiveRecords.add(MarkRecord(profile: k[1], rec: merged))
       else:

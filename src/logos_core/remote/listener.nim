@@ -25,7 +25,7 @@ import ./[carrier, leg, listener_core]
 const TestKey = defined(logosTestSigning) and defined(lcnTestHooks)
 
 when TestKey:
-  import ../transport/tls/[p256, testsigner]
+  import ../transport/tls/[mldsa65, testsigner]
 
 testHooksMarker("remote_listener")
 
@@ -61,7 +61,7 @@ type
     lastWrite: Future[int].Raising([TransportError, CancelledError])
     closeWaitMs: int ## the served limits' (`listen`)
     when TestKey:
-      key: P256Key
+      key: MlDsa65Key
 
 when defined(posix):
   var watcher: Thread[ParentWatch]
@@ -213,6 +213,9 @@ proc handle(r: Remote, m: LcnRchMessage): bool =
         lost("a test key reached a build without test signing")
     of K.lcn_Rch_listen:
       r.listen(m.arm_lcn_Rch_listen)
+    of K.lcn_Rch_snapshot:
+      r.trust = snapshotOf(m.arm_lcn_Rch_snapshot).valueOr:
+        lost("a live trust snapshot update does not check: " & error)
     else:
       lost("a control message before listen that is not test_key")
   of phServing:
@@ -228,6 +231,11 @@ proc handle(r: Remote, m: LcnRchMessage): bool =
       r.core.sendRcOut(m.arm_lcn_Rch_rc_out)
     of K.lcn_Rch_close_conn:
       r.core.closeConn(m.arm_lcn_Rch_close_conn.id)
+    of K.lcn_Rch_snapshot:
+      let snap = snapshotOf(m.arm_lcn_Rch_snapshot).valueOr:
+        lost("a live trust snapshot update does not check: " & error)
+      r.trust = snap
+      asyncSpawn r.core.applyTrust(snap)
     of K.lcn_Rch_stop:
       return true
     else:

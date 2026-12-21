@@ -183,6 +183,7 @@ type
     jkFacadeStart
     jkFacadeStop
     jkFacadeKill
+    jkUpdateTrust
 
   StartReply = object
     ## A start's answer, which the supervision thread writes and the caller
@@ -206,6 +207,7 @@ type
     run: uint64
     host: string
     port: uint16
+    snapshot: seq[byte]
     reply: ptr StartReply
 
   SignJob = object
@@ -1260,6 +1262,18 @@ when defined(posix) or defined(windows):
             p.pinned = false
             if p.state != psStopping:
               p.beginTargetStop(closeNow = false)
+        of jkUpdateTrust:
+          s.snapshot = j.snapshot
+          let decoded = LcnRchMessage.decode(j.snapshot)
+          if decoded.isOk and decoded.get.kind == LcnRchMessageKind.lcn_Rch_snapshot:
+            let fr = frameOf(decoded.get)
+            if fr.isOk:
+              for p in procs.values:
+                if p.ctl >= 0 and p.state in {psStarting, psListening}:
+                  p.outq.add(fr.get)
+              for t in targets.values:
+                if t.ctl >= 0 and t.state in {psStarting, psListening}:
+                  t.outq.add(fr.get)
       if s.closing.load and not shutting:
         shutting = true
         for p in procs.values:
@@ -1727,6 +1741,19 @@ proc stopListener*(s: RemoteSupervisor, key: seq[byte]) =
         return
     s.jobs.send(Job(kind: jkStop, key: key))
     s.wake()
+
+proc updateTrust*(s: RemoteSupervisor, snapshot: seq[byte]) =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Applies a live protected trust
+  ## snapshot update to all running listeners and targets, immediately closing
+  ## any open connections whose peer SPKI or trust anchor is no longer trusted.
+  if s == nil:
+    return
+  when InProcessRemote:
+    if s.inproc != nil:
+      s.inproc.updateTrust(snapshot)
+      return
+  s.jobs.send(Job(kind: jkUpdateTrust, snapshot: snapshot))
+  s.wake()
 
 proc acquireTarget*(
     s: RemoteSupervisor, runtime: string, key = ""

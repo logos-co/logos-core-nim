@@ -139,6 +139,19 @@ type
     listener*: seq[byte]
       ## [G414] a remote-transport route's listener, as its address's bytes:
       ## the one its descriptor names; empty for any other route
+    remoteUseTarget*: string
+      ## [SPEC RUNTIME §9.3.8] For a source-side remote route (`st.srcRoutes`),
+      ## the target Runtime id governed by ongoing `remote_use_scope`.
+    remoteUseBinding*: seq[byte]
+      ## [SPEC CA §3.7; RUNTIME §9.3.8] Exact deterministic-CBOR
+      ## `remote_binding_input` for ongoing `remote_use_scope` verification.
+    remoteUseMono*: Opt[int64]
+      ## [SPEC RUNTIME §9.3.8; Owner A4] Monotonic nanoseconds deadline for the
+      ## current `remote_use_scope` decision's `valid_until`.
+    remoteUseRenewMono*: Opt[int64]
+      ## Proactive re-evaluation deadline before `remoteUseMono`.
+    remoteUseExpired*: bool
+      ## True once `remoteUseMono` elapsed without a replacement allow.
     droppable*: bool ## ended and reachable through nothing: its record may be dropped
     dropped*: bool ## [IMPL] dropped: its id is unknown from then on
 
@@ -343,11 +356,13 @@ func terminate*(r: Route, state: RouteState, failure: Opt[RouteFailureCode]) =
   r.state = state
   r.failure = failure
   r.endCode =
-    if failure.isSome and
-        failure.get in {
-          rfAuthorityDenied, rfAuthorityEvaluationFailed, rfAuthorityExpired,
-          rfAuthorityRevoked,
-        }: ecNotAuthorised else: ecNotReady
+    if state == rtRevoked or (
+      failure.isSome and
+      failure.get in {
+        rfAuthorityDenied, rfAuthorityEvaluationFailed, rfAuthorityExpired,
+        rfAuthorityRevoked,
+      }
+    ): ecNotAuthorised else: ecNotReady
 
 func routeState*(s: RouteState): LogosNSRuntimeControlRouteState =
   LogosNSRuntimeControlRouteState(

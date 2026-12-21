@@ -44,7 +44,7 @@ when defined(linux) or defined(macosx):
   import ../src/logos_core/runtime/host_config_types
   from ../src/logos_core/runtime/plumbing import newRuntimeInstanceId
   import ../src/logos_core/testing/[modulehostbuild, sanitizerenv, shortdir, slowdown]
-  import ../src/logos_core/transport/tls/p256
+  import ../src/logos_core/transport/tls/mldsa65
 
   const LibExt = (when defined(macosx): "dylib" else: "so")
 
@@ -357,7 +357,7 @@ when defined(linux) or defined(macosx):
 
   proc makeTutorialIdentity(): TutorialIdentity =
     let id = newRuntimeInstanceId()
-    let key = newP256Key().tryGet
+    let key = newMlDsa65Key().tryGet
     defer:
       key.free()
     let nowSec = getTime().toUnix()
@@ -650,6 +650,20 @@ when defined(linux) or defined(macosx):
         ]
       ),
     )
+    let remoteUseServer = LcnApScope(
+      kind: LcnApScopeKind.lcn_Ap_remote_use,
+      arm_lcn_Ap_remote_use: LcnApRemoteUse(
+        binding: LcnApRemoteBinding(
+          runtime_instance_id: serverId.id,
+          address: LcnApRemoteAddress(
+            kind: LcnApRemoteAddressKind.Tls_tcp,
+            arm_Tls_tcp: LcnApRemoteAddressARTlsTcpMap(
+              profile: "logos.remote.tls-tcp", host: host, port: port
+            ),
+          ),
+        )
+      ),
+    )
     var cliRules = baseCaAndOrchRules(cliOrch)
     cliRules.add(
       allowRule(
@@ -657,6 +671,7 @@ when defined(linux) or defined(macosx):
         [
           rcScope(methods = Opt.some(rcRoutes)),
           rcScope(runtimes = Opt.some(@[serverId.id])),
+          remoteUseServer,
           paScope(exactContract(counterRoot), callOnly),
         ],
       )
@@ -667,6 +682,7 @@ when defined(linux) or defined(macosx):
         [
           rcScope(methods = Opt.some(rcRoutes)),
           rcScope(runtimes = Opt.some(@[serverId.id])),
+          remoteUseServer,
           paScope(exactContract(counterRoot), callAndSub),
           paScope(exactContract(tallyRoot), callOnly),
         ],

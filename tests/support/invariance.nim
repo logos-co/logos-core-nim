@@ -14,6 +14,8 @@ import std/strutils
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/contracts/rc_types
+import logos_sdk_common/iface/accept
+import logos_sdk_common/testing/specdata
 import logos_sdk/testing/generated/[meter_module_types, shapes_module_types]
 import ./rcaddresses, ../../src/logos_core/testing/slowdown
 
@@ -111,6 +113,7 @@ type RemoteOutcome* = enum
   roDetail ## INVALID_PARAMS with validation detail
   roPlain ## INVALID_PARAMS without validation detail
   roDenied ## NOT_AUTHORISED
+  roVersionMismatch ## VERSION_MISMATCH
   roOk
 
 proc remoteAddressCases*(ownRuntime: string): seq[(string, RemoteOutcome)] =
@@ -160,6 +163,10 @@ proc remoteAddressCases*(ownRuntime: string): seq[(string, RemoteOutcome)] =
         ).tryGet
       )
 
+  let rcDocs = rcDocuments()
+  let rcRootHex = hexOf(
+    acceptContractSet(rcDocs[0], rcDocs[1], rcDocs[2], AcceptOptions(system: true)).tryGet.primary.root
+  )
   let mismatched = [tlsAddress(RemoteQuic), quicAddress(RemoteTlsTcp)]
   result = @[
     ("connect-remote a0", roDetail),
@@ -167,8 +174,9 @@ proc remoteAddressCases*(ownRuntime: string): seq[(string, RemoteOutcome)] =
     (connect(other, unixAddress()), roDetail),
     (connect(Opt.some(ownRuntime), tlsAddress()), roPlain),
     (connect(Opt.some(ownRuntime), tlsAddress(RemoteTlsTcp)), roPlain),
-    (connect(other, tlsAddress(RemoteTlsTcp)), roDenied),
-    (connect(other, quicAddress(RemoteQuic)), roDenied),
+    (connect(other, tlsAddress(RemoteTlsTcp)), roVersionMismatch),
+    (connect(other, tlsAddress(RemoteTlsTcp)) & " " & rcRootHex, roDenied),
+    (connect(other, quicAddress(RemoteQuic)), roVersionMismatch),
     ("rc set_remote_listener a0", roDetail),
     (listener(tlsAddress(RemoteTlsTcp)), roOk),
     (exports(tlsAddress(RemoteTlsTcp)), roOk),

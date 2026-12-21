@@ -1837,8 +1837,8 @@ suite "run.authority: remote listener and export records without remote transpor
       check r.detail.len > 0
     e.finish()
 
-suite "run.authority: outbound connect_remote (TXT-0360; IMPL-DECISION G574)":
-  test "[TXT-0360] [IMPL-DECISION G574] connectRemoteAuth asks one unconstrained remote runtime-control scope, refuses narrowed allows, and separates cache keys per target Runtime":
+suite "run.authority: outbound connect_remote remote_use_scope (CA §3.7; RUNTIME §9.3.8; PLAN-C1)":
+  test "[SPEC CA §3.7] [RUNTIME §9.3.8] [PLAN-C1] connectRemoteAuth asks one exact remote_use_scope, rejects mismatched binding or commitment, and separates cache keys per binding":
     const
       RemoteA = "5d2e8c71-3a4b-4e6f-9a1b-2c3d4e5f6a02"
       RemoteB = "9e8d7c6b-5a49-4382-b170-6f5e4d3c2b03"
@@ -1848,7 +1848,21 @@ suite "run.authority: outbound connect_remote (TXT-0360; IMPL-DECISION G574)":
     let root = rcContract().schema_root
     var rootDigest: Digest
     copyMem(addr rootDigest[0], unsafeAddr root[0], 32)
-    proc ask(target: string): Opt[EngineError] =
+    proc bindingOf(target: string, port: uint16): seq[byte] =
+      encode(
+        LogosNSCapabilityAuthorityRemoteBindingInput(
+          runtime_instance_id: target,
+          address: logos_capability_authority_types.LogosNSRuntimeRemoteListenerAddress(
+            kind:
+              logos_capability_authority_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+            arm_logos_NS_runtime_Tls_tcp_runtime_address: logos_capability_authority_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+              host: "127.0.0.1", port: port, profile: "logos.remote.tls-tcp"
+            ),
+          ),
+        )
+      ).tryGet
+
+    proc ask(target: string, port: uint16 = 9443'u16): Opt[EngineError] =
       e.call(
         Request(
           kind: rqConnectRemoteAuth,
@@ -1856,54 +1870,58 @@ suite "run.authority: outbound connect_remote (TXT-0360; IMPL-DECISION G574)":
           attempt: att,
           instance: target,
           root: rootDigest,
+          payload: bindingOf(target, port),
         )
       ).error
 
-    # Unconstrained allow succeeds and asks one unconstrained skControl scope
-    # naming the target Runtime and expected contract root.
+    # Exact allow succeeds and asks one skRemoteUse scope naming the exact
+    # `remote_binding_input`, omitting `commitment`.
     setScript()
     forget()
-    let allowed = ask(RemoteA)
+    let allowed = ask(RemoteA, 9443'u16)
     check allowed.isNone
     let got = received()
     check got.len == 1
     let req = LogosNSCapabilityAuthorityEvaluateRequest.decode(got[0].request).tryGet
     check req.consumer.asModule.runtime_instance_id == e.runtimeInstanceId
     check req.consumer.asModule.module_instance_id == Orch
+    check req.commitment.isNone
     check req.scopes.len == 1
-    check req.scopes[0].kind == skControl
-    check req.scopes[0].rc.runtime == RemoteA
-    check req.scopes[0].rc.contract.schema_root == root
-    check req.scopes[0].rc.methods.isNone
-    check req.scopes[0].rc.events.isNone
-    check req.scopes[0].rc.instances.isNone
-    check req.scopes[0].rc.providers.isNone
-    check req.scopes[0].rc.modules.isNone
-    check req.scopes[0].rc.routes.isNone
+    check req.scopes[0].kind == skRemoteUse
+    check req.scopes[0].ru.binding.runtime_instance_id == RemoteA
 
-    # A different target Runtime gets its own cache key and evaluates separately:
-    # denying RemoteB does not reuse RemoteA's cached allow.
+    # A different binding (even same target Runtime, different port) gets its
+    # own cache key and evaluates separately.
     setScript(
       rule(
-        vDeny, "rc:?", code = ord(LogosNSCapabilityAuthorityDenialCodeKind.Not_granted)
+        vDeny,
+        "remote-use",
+        code = ord(LogosNSCapabilityAuthorityDenialCodeKind.Not_granted),
       )
     )
     forget()
-    let denied = ask(RemoteB)
+    let denied = ask(RemoteB, 9443'u16)
     check denied.isSome and denied.get.code == ecNotAuthorised
     check received().len == 1
     let reqB =
       LogosNSCapabilityAuthorityEvaluateRequest.decode(received()[0].request).tryGet
-    check reqB.scopes[0].rc.runtime == RemoteB
+    check reqB.scopes[0].kind == skRemoteUse
+    check reqB.scopes[0].ru.binding.runtime_instance_id == RemoteB
 
-    # [G574] A narrowed allow on a remote runtime-control scope has no local
-    # per-call enforcement point and is treated as a refusal (NOT_AUTHORISED).
-    var narrowRule = allow("rc:?")
-    narrowRule.narrowControl = @[RcNarrow(modules: Opt.some(@["meter_module"]))]
-    setScript(narrowRule)
+    # [PLAN-C1] A remote_use_scope decision with a mismatched binding or with
+    # `commitment` present is rejected fail-closed (NOT_AUTHORISED).
+    setScript(rule(vBroadened, "remote-use"))
     forget()
-    let narrowed = ask(RemoteC)
-    check narrowed.isSome and narrowed.get.code == ecNotAuthorised
+    let mismatched = ask(RemoteC, 9443'u16)
+    check mismatched.isSome and mismatched.get.code == ecNotAuthorised
+    check received().len == 1
+
+    var withCommit = allow("remote-use")
+    withCommit.retainRequest = true
+    setScript(withCommit)
+    forget()
+    let committed = ask(RemoteC, 9444'u16)
+    check committed.isSome and committed.get.code == ecNotAuthorised
     check received().len == 1
     e.finish()
 

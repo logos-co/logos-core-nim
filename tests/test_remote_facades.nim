@@ -684,7 +684,10 @@ when defined(posix) or defined(windows):
           srcWithLocalMeter: true,
           srcCaPolicy: Opt.some(
             buildSourcePolicy(
-              partyB.id, allowRemoteRc = false, allowProviderRoots = @[root]
+              partyB.id,
+              allowRemoteRc = true,
+              allowProviderRoots = @[root],
+              targetPort = dstPort,
             )
           ),
         ),
@@ -1572,14 +1575,17 @@ when defined(posix) or defined(windows):
           dstPort: dstPort,
           dstAllowVault: true,
           srcFakeCa: true,
+          withSecondConsumer: true,
           srcFacades: @[mkFacadeCfg("fac-last", partyB.id, dstPort, root)],
         ),
       )
       defer:
         p.finish()
-      # An open binding: a policy change has its consumer evaluated again.
+      # An open binding for c2: a policy change has c2 evaluated again on runJobs,
+      # while c1's facade stop/refresh still evaluates c1's own remote_use_scope
+      # (RUNTIME §9.3.8) and must end c1's route without waiting on c2's hanging job.
       var rb: LogosRuntimeControlBinding
-      require connectRem(p.c1Rc, partyB.id, dstPort, p.rcRoot, rb).code == ecOk
+      require connectRem(p.c2Rc, partyB.id, dstPort, p.rcRoot, rb).code == ecOk
       defer:
         rb.vtable.release(addr rb)
       let read = encode(MeterReadRequest(channel: 4)).tryGet
@@ -1592,7 +1598,7 @@ when defined(posix) or defined(windows):
         require materializeOn(p.c1Rc, route, root, p.meterSchema, h).code == ecOk
         check callRoute(addr h, "read", read).code == ecOk
         hold()
-        setScript(rule(vHang, "rc:?", "c1"))
+        setScript(rule(vHang, "remote-use", "c2"))
         check publish(
           PolicyChangedName,
           policyChanged(uint64(n), uint64(n + 1), Opt.some(newSeq[(string, string)]())),

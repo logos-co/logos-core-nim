@@ -68,8 +68,8 @@ when defined(posix) or defined(windows):
   ): SignResult {.nimcall, gcsafe, raises: [].} =
     if role notin {tlsServer, tlsClient} or checkSignInput(role, alg, input).isErr:
       return refused()
-    let key {.cursor.} = cast[P256Key](data)
-    let sig = signP256(key, input)
+    let key {.cursor.} = cast[MlDsa65Key](data)
+    let sig = signMlDsa65(key, input)
     if sig.isErr:
       unavailable()
     else:

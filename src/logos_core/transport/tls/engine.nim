@@ -13,7 +13,7 @@
 
 import results
 import logos_sdk_common/base/[entrymarks, testhooks, wipe]
-import ./[boring, params, signing]
+import ./[boring, params, signing, x509]
 
 export results, signing
 
@@ -21,11 +21,15 @@ testHooksMarker("tls_engine")
 
 type
   PeerIdentity* = object
-    ## Who the peer authenticated as: its Runtime id, and the enrollment
-    ## revision and trust anchor that admitted it.
+    ## Who the peer authenticated as: its Runtime id, trust-record revision,
+    ## trust anchor, verified leaf SPKI, verified leaf DER (direct anchor),
+    ## and earliest peer-chain `notAfter` deadline (POSIX seconds).
     runtime*: string
     revision*: uint64
     anchor*: string
+    spki*: seq[byte]
+    certDer*: seq[byte]
+    notAfter*: int64
 
   PeerFailure* = object
     ## Why a `PeerCheck` refused the peer: `step`, the step of the verifier's
@@ -42,10 +46,14 @@ type
     ## handshake; a failure ends the handshake with a `bad_certificate` alert.
 
   TlsContext* = ref object
-    ## One side's settings (G326) and its certificate, shared by its engines.
-    ## The private key is not here: every signature comes from the `Signer`.
+    ## One side's settings and its certificate, shared by its engines. The
+    ## private key is not here: every signature comes from the `Signer`.
     ctx: ptr SSL_CTX
     role: TlsRole
+    alpn: string
+    ownNotAfter: int64
+    when defined(lcnTestHooks):
+      relaxPostChecks: bool
 
   Progress* = enum
     prNeedInput ## send `takeOutput`, then feed what the peer sends
@@ -74,7 +82,13 @@ type
     checkFailed: bool
     checkPassed: bool
     noCertificate: bool
+    versionMismatch: bool
     localFailure: bool ## the signer's failure, this side's own
+    expectedAlpn: string
+    expectedAlpnWire: seq[uint8]
+    ownNotAfter: int64
+    when defined(lcnTestHooks):
+      relaxPostChecks: bool
     signAlg: uint16
     signInput: seq[byte]
     signWanted: bool
@@ -196,51 +210,147 @@ proc cbNewSession(
     inc e.sessionsOffered
   0
 
+proc cbSelectCert(
+    ch: ptr SSL_CLIENT_HELLO
+): enum_ssl_select_cert_result_t {.
+    cdecl,
+    lcnOwnRuntime: "BoringSSL calls it inside the engine's own call, on that thread"
+.} =
+  ## [SPEC TRANSPORT §8.4.3; PLAN-C5] When the server requires an ALPN protocol,
+  ## reject a ClientHello that omits the ALPN extension before ServerHello so
+  ## both sides fail closed with `VERSION_MISMATCH`.
+  if ch == nil or ch.ssl == nil:
+    return enum_ssl_select_cert_result_t(-1)
+  let e = engineOf(ch.ssl)
+  if e == nil or e.expectedAlpn.len == 0:
+    return enum_ssl_select_cert_result_t(1)
+  var extData: ptr uint8 = nil
+  var extLen: csize_t = 0
+  if SSL_early_callback_ctx_extension_get(
+    ch,
+    TLSEXT_TYPE_application_layer_protocol_negotiation.uint16,
+    addr extData,
+    addr extLen,
+  ) != 1 or extLen == 0:
+    e.versionMismatch = true
+    return enum_ssl_select_cert_result_t(-1)
+  enum_ssl_select_cert_result_t(1)
+
+proc cbAlpnSelect(
+    ssl: ptr SSL,
+    outp: ptr ptr uint8,
+    outLen: ptr uint8,
+    inp: ptr uint8,
+    inLen: cuint,
+    arg: pointer,
+): cint {.
+    cdecl,
+    lcnOwnRuntime: "BoringSSL calls it inside the engine's own call, on that thread"
+.} =
+  ## [SPEC TRANSPORT §8.4.3; PLAN-C5] Selects exact expected ALPN when configured
+  ## (never installed when ALPN is empty, as on `logos.remote.tls-tcp`).
+  ## Uses `e.expectedAlpnWire` (owned by `TlsEngine`) so `*outp` remains valid.
+  let e = engineOf(ssl)
+  if e == nil or e.expectedAlpnWire.len == 0:
+    return SSL_TLSEXT_ERR_ALERT_FATAL.cint
+  var selected: ptr uint8 = nil
+  var selLen: uint8 = 0
+  if SSL_select_next_proto(
+    addr selected,
+    addr selLen,
+    addr e.expectedAlpnWire[0],
+    cuint(e.expectedAlpnWire.len),
+    inp,
+    inLen,
+  ) == OPENSSL_NPN_NEGOTIATED.cint:
+    outp[] = selected
+    outLen[] = selLen
+    return SSL_TLSEXT_ERR_OK.cint
+  e.versionMismatch = true
+  SSL_TLSEXT_ERR_ALERT_FATAL.cint
+
+proc wireAlpnList(proto: string): seq[uint8] =
+  result = newSeq[uint8](1 + proto.len)
+  result[0] = uint8(proto.len)
+  for i, ch in proto:
+    result[1 + i] = uint8(ch)
+
 proc makeContext(
-    role: TlsRole, certificate: openArray[byte], withCertificate: bool
+    role: TlsRole,
+    certificate: openArray[byte],
+    withCertificate: bool,
+    alpn = "",
+    requireClientCert = true,
 ): Result[TlsContext, string] =
+  if alpn.len > 255:
+    return err("ALPN protocol name exceeds 255 octets")
+  var ownNotAfter = 0'i64
+  if withCertificate:
+    if certificate.len == 0:
+      return err("cannot use an empty certificate")
+    let info = ?readCertificate(certificate)
+    if not info.keyIsMlDsa65 or not info.sigIsMlDsa65:
+      return err("certificate is not ML-DSA-65")
+    ownNotAfter = info.notAfter
   let ctx = SSL_CTX_new(TLS_method())
   if ctx == nil:
     return err("cannot make a TLS context: " & sslErrors())
-  let c = TlsContext(ctx: ctx, role: role)
-  var algs = [SigAlgEcdsaP256Sha256]
-  # [SPEC TRANSPORT §8.4.1] TLS 1.3 only (l.1219-1220); no resumption, no early
-  # data (l.1281); one signature algorithm both ways (l.1222-1223, G326).
+  let c = TlsContext(ctx: ctx, role: role, alpn: alpn, ownNotAfter: ownNotAfter)
+  var algs = [SigAlgMlDsa65]
+  var ciphers = [CipherAes256GcmSha384, CipherChaCha20Poly1305Sha256]
+  # [SPEC TRANSPORT §8.4, §8.4.1] TLS 1.3 only; X25519MLKEM768 only;
+  # TLS_AES_256_GCM_SHA384 / TLS_CHACHA20_POLY1305_SHA256 only;
+  # mldsa65 only; no resumption, no early data.
   let configured =
     SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION.uint16) == 1 and
     SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION.uint16) == 1 and
     SSL_CTX_set_num_tickets(ctx, 0) == 1 and
     SSL_CTX_set_signing_algorithm_prefs(ctx, addr algs[0], 1) == 1 and
     SSL_CTX_set_verify_algorithm_prefs(ctx, addr algs[0], 1) == 1 and
+    SSL_CTX_set1_tls13_ciphers(ctx, addr ciphers[0], nil, csize_t(ciphers.len)) == 1 and
     SSL_CTX_set1_groups_list(ctx, GroupsList) == 1
   if not configured:
     SSL_CTX_free(ctx)
     return err("cannot configure the TLS context: " & sslErrors())
+  # [SPEC TRANSPORT §8.4.1, §8.4.3; PLAN-C5] `logos.remote.tls-tcp` MUST NOT
+  # send, negotiate, or require ALPN (`alpn == ""`); Open Admission profiles
+  # require exact ALPN negotiation (`alpn != ""`).
+  if alpn.len > 0:
+    case role
+    of tlsClient:
+      var wire = wireAlpnList(alpn)
+      if SSL_CTX_set_alpn_protos(ctx, addr wire[0], csize_t(wire.len)) != 0:
+        SSL_CTX_free(ctx)
+        return err("cannot set client ALPN: " & sslErrors())
+    of tlsServer:
+      SSL_CTX_set_select_certificate_cb(ctx, cbSelectCert)
+      SSL_CTX_set_alpn_select_cb(ctx, cbAlpnSelect, nil)
   discard SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF.cint)
   discard SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET.uint32)
   SSL_CTX_set_early_data_enabled(ctx, 0)
   SSL_CTX_sess_set_new_cb(ctx, cbNewSession)
   if withCertificate:
-    if certificate.len == 0 or
-        SSL_CTX_use_certificate_ASN1(
-          ctx, csize_t(certificate.len), unsafeAddr certificate[0]
-        ) != 1:
+    if SSL_CTX_use_certificate_ASN1(
+      ctx, csize_t(certificate.len), unsafeAddr certificate[0]
+    ) != 1:
       SSL_CTX_free(ctx)
       return err("cannot use the certificate: " & sslErrors())
     SSL_CTX_set_private_key_method(ctx, addr keyMethod)
-  # [SPEC TRANSPORT §8.4.1] mutual authentication (l.1221): a client must
-  # present a certificate, and every peer's is checked by the `PeerCheck`.
-  SSL_CTX_set_custom_verify(
-    ctx, cint(SSL_VERIFY_PEER or SSL_VERIFY_FAIL_IF_NO_PEER_CERT), cbVerify
-  )
+  # [SPEC TRANSPORT §8.4.1] mutual authentication: a client must present a
+  # certificate, and every peer's is checked by the `PeerCheck`.
+  if role == tlsClient or requireClientCert:
+    SSL_CTX_set_custom_verify(
+      ctx, cint(SSL_VERIFY_PEER or SSL_VERIFY_FAIL_IF_NO_PEER_CERT), cbVerify
+    )
   ok(c)
 
 proc newTlsContext*(
-    role: TlsRole, certificate: openArray[byte]
+    role: TlsRole, certificate: openArray[byte], alpn = ""
 ): Result[TlsContext, string] =
-  ## Settings for `role` with `certificate` (DER), whose key the `Signer` of
-  ## each connection holds.
-  makeContext(role, certificate, true)
+  ## Settings for `role` with `certificate` (DER, ML-DSA-65), whose key the
+  ## `Signer` of each connection holds. `alpn` MUST be empty for
+  ## `logos.remote.tls-tcp` (`PLAN-C5`).
+  makeContext(role, certificate, true, alpn = alpn)
 
 proc free*(c: TlsContext) =
   ## Frees the settings; engines made from them keep what they need.
@@ -277,7 +387,18 @@ proc newEngine*(
   # A read from an empty input buffer means "wait" until the input ends.
   discard BIO_set_mem_eof_return(rbio, -1)
   SSL_set_bio(ssl, rbio, wbio)
-  let e = TlsEngine(ssl: ssl, rbio: rbio, wbio: wbio, role: c.role, check: check)
+  let e = TlsEngine(
+    ssl: ssl,
+    rbio: rbio,
+    wbio: wbio,
+    role: c.role,
+    check: check,
+    expectedAlpn: c.alpn,
+    expectedAlpnWire: (if c.alpn.len > 0: wireAlpnList(c.alpn) else: @[]),
+    ownNotAfter: c.ownNotAfter,
+  )
+  when defined(lcnTestHooks):
+    e.relaxPostChecks = c.relaxPostChecks
   if SSL_set_ex_data(ssl, exIndex, cast[pointer](e)) != 1:
     SSL_free(ssl)
     return err("cannot link the TLS connection: " & sslErrors())
@@ -306,6 +427,24 @@ proc free*(e: TlsEngine) =
 proc isFreed*(e: TlsEngine): bool =
   e.ssl == nil
 
+func isVersionMismatchReason(reason: int): bool =
+  ## [SPEC TRANSPORT §8.4] Negotiation/profile mismatch reasons and TLS
+  ## `handshake_failure` alerts map to `VERSION_MISMATCH`.
+  reason in [
+    SSL_R_UNSUPPORTED_PROTOCOL.int, SSL_R_WRONG_SSL_VERSION.int,
+    SSL_R_WRONG_VERSION_NUMBER.int, SSL_R_INAPPROPRIATE_FALLBACK.int,
+    SSL_R_NO_SHARED_CIPHER.int, SSL_R_NO_CIPHER_MATCH.int, SSL_R_UNSUPPORTED_CIPHER.int,
+    SSL_R_WRONG_CIPHER_RETURNED.int, SSL_R_NO_SHARED_GROUP.int,
+    SSL_R_UNSUPPORTED_ELLIPTIC_CURVE.int, SSL_R_NO_COMMON_SIGNATURE_ALGORITHMS.int,
+    SSL_R_WRONG_SIGNATURE_TYPE.int, SSL_R_INVALID_SIGNATURE_ALGORITHM.int,
+    SSL_R_NO_APPLICATION_PROTOCOL.int, SSL_R_INVALID_ALPN_PROTOCOL.int,
+    SSL_R_INVALID_ALPN_PROTOCOL_LIST.int, SSL_R_HANDSHAKE_FAILURE_ON_CLIENT_HELLO.int,
+    SSL_R_SSLV3_ALERT_HANDSHAKE_FAILURE.int, SSL_R_TLSV1_ALERT_PROTOCOL_VERSION.int,
+    SSL_R_TLSV1_ALERT_INSUFFICIENT_SECURITY.int,
+    SSL_R_TLSV1_ALERT_INAPPROPRIATE_FALLBACK.int,
+    SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL.int,
+  ]
+
 proc fail(e: TlsEngine, what: string, r: cint) =
   if e.failure.len > 0:
     discard sslErrors()
@@ -322,6 +461,9 @@ proc fail(e: TlsEngine, what: string, r: cint) =
     # check (`SSL_VERIFY_FAIL_IF_NO_PEER_CERT`, tls13_both.cc).
     if c.errLib == ErrLibSsl and c.errReason == SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE:
       e.noCertificate = true
+    elif c.errLib == ErrLibSsl and not e.checkPassed and
+        isVersionMismatchReason(c.errReason):
+      e.versionMismatch = true
   e.failure =
     if e.inputEnded and code in [SSL_ERROR_SYSCALL.cint, SSL_ERROR_ZERO_RETURN.cint] and
         detail.len == 0:
@@ -364,6 +506,52 @@ proc takeOutput*(e: TlsEngine, maxLen = 64 * 1024): seq[byte] =
   let got = BIO_read(e.wbio, addr result[0], cint(n))
   result.setLen(max(int(got), 0))
 
+proc cipherId*(e: TlsEngine): uint16 =
+  if e.ssl == nil:
+    return 0
+  let c = SSL_get_current_cipher(e.ssl)
+  if c == nil:
+    return 0
+  SSL_CIPHER_get_protocol_id(c)
+
+proc alpnSelected*(e: TlsEngine): string =
+  ## [SPEC TRANSPORT §8.4.1] l.1217: the ALPN protocol the handshake selected,
+  ## "" when none. `logos.remote.tls-tcp` sets no ALPN list and no selection
+  ## callback on either side, so it is always "".
+  if e.ssl == nil:
+    return ""
+  var data: ptr uint8
+  var n: cuint
+  SSL_get0_alpn_selected(e.ssl, addr data, addr n)
+  if data == nil or n == 0:
+    return ""
+  result = newString(int(n))
+  copyMem(addr result[0], data, int(n))
+
+proc verifyPostHandshake(e: TlsEngine): Result[void, string] =
+  ## [SPEC TRANSPORT §8.4, §8.4.1, §8.4.3; PLAN-C5] Defense-in-depth verification
+  ## before admitting any Logos message: TLS 1.3, X25519MLKEM768, PQ AEAD
+  ## cipher suite, ML-DSA-65 signature algorithm, and exact ALPN rule.
+  when defined(lcnTestHooks):
+    if e.relaxPostChecks:
+      return ok()
+  if SSL_version(e.ssl) != TLS1_3_VERSION.cint:
+    return err("negotiated TLS version is not TLS 1.3")
+  if SSL_get_group_id(e.ssl) != GroupX25519MlKem768:
+    return err("negotiated key exchange group is not X25519MLKEM768")
+  let cid = e.cipherId
+  if cid != CipherAes256GcmSha384 and cid != CipherChaCha20Poly1305Sha256:
+    return err(
+      "negotiated cipher suite is not TLS_AES_256_GCM_SHA384 or TLS_CHACHA20_POLY1305_SHA256"
+    )
+  if e.checkPassed and SSL_get_peer_signature_algorithm(e.ssl) != SigAlgMlDsa65:
+    return err("peer signature algorithm is not mldsa65")
+  let gotAlpn = e.alpnSelected
+  if gotAlpn != e.expectedAlpn:
+    return
+      err("ALPN mismatch: expected \"" & e.expectedAlpn & "\", got \"" & gotAlpn & "\"")
+  ok()
+
 proc advance*(e: TlsEngine): Progress =
   ## Runs the handshake as far as the input allows.
   if e.failure.len > 0 or e.ssl == nil:
@@ -375,6 +563,13 @@ proc advance*(e: TlsEngine): Progress =
   ERR_clear_error()
   let r = SSL_do_handshake(e.ssl)
   if r == 1:
+    let verified = e.verifyPostHandshake()
+    if verified.isErr:
+      e.versionMismatch = true
+      e.failure = "handshake: " & verified.error
+      discard SSL_shutdown(e.ssl)
+      discard sslErrors()
+      return prFailed
     e.established = true
     return prEstablished
   let code = SSL_get_error(e.ssl, r)
@@ -469,11 +664,12 @@ proc failure*(e: TlsEngine): string =
   e.failure
 
 proc failureCause*(e: TlsEngine): HandshakeFailure =
-  ## [G571] Why the handshake failed, once `advance` gave `prFailed`. The
-  ## engine knows the peer check's outcome and the signer's; a timeout, a
-  ## missing engine and the channel binding are the driver's (`stream.nim`).
+  ## [SPEC TRANSPORT §8.4; G571] Why the handshake failed, once `advance` gave
+  ## `prFailed`.
   if e.localFailure:
     HandshakeFailure(cause: fcLocal)
+  elif e.versionMismatch:
+    HandshakeFailure(cause: fcVersionMismatch)
   elif e.checkFailed:
     let step = e.checkFailure.step
     if step == EnrollmentStep:
@@ -492,6 +688,10 @@ proc failureCause*(e: TlsEngine): HandshakeFailure =
 proc peer*(e: TlsEngine): PeerIdentity =
   ## Set once the peer check passed.
   e.peer
+
+proc ownNotAfter*(e: TlsEngine): int64 =
+  ## Our own certificate's `notAfter` (POSIX seconds), or 0 when none.
+  e.ownNotAfter
 
 proc role*(e: TlsEngine): TlsRole =
   e.role
@@ -515,20 +715,6 @@ proc sessionsOffered*(e: TlsEngine): int =
   ## Sessions the peer offered for resumption (none with a conforming peer).
   e.sessionsOffered
 
-proc alpnSelected*(e: TlsEngine): string =
-  ## [SPEC TRANSPORT §8.4.1] l.1217: the ALPN protocol the handshake selected,
-  ## "" when none. `logos.remote.tls-tcp` sets no ALPN list and no selection
-  ## callback on either side, so it is always "".
-  if e.ssl == nil:
-    return ""
-  var data: ptr uint8
-  var n: cuint
-  SSL_get0_alpn_selected(e.ssl, addr data, addr n)
-  if data == nil or n == 0:
-    return ""
-  result = newString(int(n))
-  copyMem(addr result[0], data, int(n))
-
 proc serverNameSeen*(e: TlsEngine): string =
   ## A server's view of the client's SNI `host_name`, "" when none was sent.
   if e.ssl == nil:
@@ -551,16 +737,37 @@ when defined(lcnTestHooks):
       certificate: openArray[byte],
       maxVersion = TLS1_3_VERSION.uint16,
       withCertificate = true,
+      groupsList = GroupsList,
+      tls13Ciphers: openArray[uint16] = [],
+      sigAlgs: openArray[uint16] = [],
+      alpn = "",
   ): Result[TlsContext, string] =
-    ## Test hook (D27): settings a conforming peer never has, to show the
-    ## refusals: an earlier TLS version allowed, or no certificate.
-    let c = ?makeContext(role, certificate, withCertificate)
+    ## Test hook (D27): settings a conforming peer never has, to verify PQ TLS
+    ## refusals (`VERSION_MISMATCH`): earlier TLS version, no certificate,
+    ## classical key-exchange group, TLS_AES_128_GCM_SHA256, classical
+    ## signature algorithm, or unexpected ALPN.
+    let c = ?makeContext(role, certificate, withCertificate, alpn = alpn)
+    c.relaxPostChecks = true
     if SSL_CTX_set_min_proto_version(c.ctx, TLS1_2_VERSION.uint16) != 1 or
         SSL_CTX_set_max_proto_version(c.ctx, maxVersion) != 1:
       c.free()
       return err("cannot set the versions")
+    if groupsList != GroupsList:
+      if SSL_CTX_set1_groups_list(c.ctx, groupsList.cstring) != 1:
+        c.free()
+        return err("cannot set test groups: " & sslErrors())
+    if tls13Ciphers.len > 0:
+      var cs = @tls13Ciphers
+      if SSL_CTX_set1_tls13_ciphers(c.ctx, addr cs[0], nil, csize_t(cs.len)) != 1:
+        c.free()
+        return err("cannot set test TLS 1.3 ciphers: " & sslErrors())
+    if sigAlgs.len > 0:
+      var sa = @sigAlgs
+      if SSL_CTX_set_signing_algorithm_prefs(c.ctx, addr sa[0], csize_t(sa.len)) != 1 or
+          SSL_CTX_set_verify_algorithm_prefs(c.ctx, addr sa[0], csize_t(sa.len)) != 1:
+        c.free()
+        return err("cannot set test signature algorithms: " & sslErrors())
     if maxVersion < TLS1_3_VERSION.uint16:
-      # TLS 1.2 also signs with the context's one algorithm.
       discard SSL_CTX_set_strict_cipher_list(c.ctx, "ECDHE-ECDSA-AES128-GCM-SHA256")
     ok(c)
 

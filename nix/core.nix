@@ -982,6 +982,7 @@ let
             lib.optionalAttrs (baseNameOf file == "test_remote_tls.nim") {
               # The independent TLS peer (DECISIONS G128): test only.
               LCN_TLS_PEER_PYTHON = "${tlsPeerPython}/bin/python3";
+              LCN_TLS_PEER_OPENSSL = "${pkgs.openssl.bin}/bin/openssl";
             };
         }
         // t.lintChecks {

@@ -19,6 +19,7 @@ when defined(posix) or defined(windows):
   import logos_sdk_common/iface/[accept, outcome]
   import logos_sdk_common/testing/specdata
   import logos_sdk/testing/generated/[meter_module_calls, meter_module_types]
+  from logos_sdk/testing/fixtures/meter_impl import nil
   import ../src/logos_core/runtime/[authz, engine, plumbing, remotesrc, remotesup]
   from ../src/logos_core/authority/scopes import GrantStatusKind
   from ../src/logos_core/runtime/remoterc import setCloseRouteDelayForTests
@@ -745,12 +746,16 @@ when defined(posix) or defined(windows):
       check allowed.routes[0].decision_id.isSome
       rb2.vtable.release(addr rb2)
 
-    test "[IMPL-DECISION G574] source CA denies provider-access locally while allowing remote runtime-control; target allows -> succeeds; narrowed remote runtime-control is refused":
+    test "[SPEC RUNTIME §9.3.8] [PLAN-C1] source CA denies provider-access locally while allowing exact remote_use_scope; target allows -> succeeds; mismatched remote_use_scope binding is refused":
       let (w, s) = nextCaseDir()
+      let dstPort = freePort()
       let meterSet = acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet
       let meterRoot = meterSet.primary.root
       let srcPol = buildSourcePolicy(
-        partyB.id, allowRemoteRc = true, denyProviderRoot = Opt.some(meterRoot)
+        partyB.id,
+        allowRemoteRc = true,
+        denyProviderRoot = Opt.some(meterRoot),
+        targetPort = dstPort,
       )
       let p = newRemotePair(
         w,
@@ -758,7 +763,7 @@ when defined(posix) or defined(windows):
         partyA,
         partyB,
         partyC,
-        PairOpts(srcCaPolicy: Opt.some(srcPol), dstAllowVault: true),
+        PairOpts(dstPort: dstPort, srcCaPolicy: Opt.some(srcPol), dstAllowVault: true),
       )
       defer:
         p.finish()
@@ -776,17 +781,21 @@ when defined(posix) or defined(windows):
       h.vtable.release(addr h)
       rb.vtable.release(addr rb)
 
-      # Narrowed remote runtime-control allow is refused by source
+      # Mismatched remote_use_scope binding (wrong port in policy) is refused by source
       let (w2, s2) = nextCaseDir()
-      let narrowPol =
-        buildSourcePolicy(partyB.id, allowRemoteRc = true, narrowRemoteRc = true)
+      let dstPort2 = freePort()
+      let narrowPol = buildSourcePolicy(
+        partyB.id, allowRemoteRc = true, narrowRemoteRc = true, targetPort = dstPort2
+      )
       let p2 = newRemotePair(
         w2,
         s2,
         partyA,
         partyB,
         partyC,
-        PairOpts(srcCaPolicy: Opt.some(narrowPol), dstAllowVault: true),
+        PairOpts(
+          dstPort: dstPort2, srcCaPolicy: Opt.some(narrowPol), dstAllowVault: true
+        ),
       )
       defer:
         p2.finish()
@@ -844,7 +853,7 @@ when defined(posix) or defined(windows):
           srcEnrolled: @[partyB, partyC],
           srcPolicy: denying(
             deny(
-              action = Opt.some(aaRuntimeControl),
+              action = Opt.some(aaRemoteUse),
               operation = "connect_remote",
               target = partyC.id,
             )
@@ -953,7 +962,7 @@ when defined(posix) or defined(windows):
         To & partyB.id &
         ": no authority decision could be obtained or validated (<id>) for consumer c1"
 
-    test "[RUN-0589] a connect_remote refused for an allow narrower than its scope names that decision, and does not call it a deny":
+    test "[RUN-0589] a connect_remote refused for an invalid remote_use_scope decision names that decision":
       resetFake()
       defer:
         resetFake()
@@ -961,15 +970,7 @@ when defined(posix) or defined(windows):
       let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true))
       defer:
         p.finish()
-      setScript(
-        Rule(
-          what: "rc:?",
-          consumer: "c1",
-          verdict: vAllow,
-          validMs: Everything,
-          narrowControl: @[RcNarrow(modules: Opt.some(@["meter_module"]))],
-        )
-      )
+      setScript(rule(vDeny, "remote-use", "c1"))
       var rb: LogosRuntimeControlBinding
       check connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code ==
         ecNotAuthorised
@@ -2049,7 +2050,7 @@ when defined(posix) or defined(windows):
       defer:
         stopScriptedTarget(st)
       const
-        Connect = "rc:?"
+        Connect = "remote-use"
         ValidMs = max(2_000, 400 * Slow) ## the dial ends within it
       proc asked(): int =
         received().countIt(it.what == Connect and it.consumer == "c1")
@@ -2069,7 +2070,7 @@ when defined(posix) or defined(windows):
       template call(rb: LogosRuntimeControlBinding): ErrorCode =
         rcCall(addr rb, "get_self", @[0xA0'u8]).code
 
-      for refusal in ["deny", "narrower", "grant", "validity"]:
+      for refusal in ["deny", "grant", "validity"]:
         checkpoint refusal
         st.emit.store(0)
         setScript()
@@ -2185,7 +2186,7 @@ when defined(posix) or defined(windows):
       c.vtable.submit(addr c)
       check until(st.held.load == 1)
       # The change makes the source ask for its binding's next decision.
-      setScript(rule(vHang, "rc:?", "c1"))
+      setScript(rule(vHang, "remote-use", "c1"))
       hold()
       defer:
         release()
@@ -2231,6 +2232,618 @@ when defined(posix) or defined(windows):
       check connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, late).code == ecNotReady
       check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecNotReady
       rb.vtable.release(addr rb)
+
+  suite "run.remote_source: Phase 3B strict connect_remote order and ongoing remote_use_scope (RUNTIME §9.3.8, PLAN-C1, Owner A4)":
+    test "[SPEC RUNTIME §9.3.8] [SPEC INTERFACE §2.9.3] [PLAN-C1] 6-arg connect_remote enforces exact validation order 1..6 with zero network contact before Step 6":
+      resetFake()
+      defer:
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true))
+      defer:
+        p.finish()
+      let st =
+        startScriptedTarget(ScriptConfig(server: partyB, client: partyA, mode: smOkRc))
+      defer:
+        stopScriptedTarget(st)
+
+      let wrongRoot = p.meterRoot # not Runtime Control
+      let badCbor = @[0xFF'u8]
+      let ownEp = endpointBytes(partyA.id, st.port)
+      let quicEp = encodeCbor(
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(partyB.id)),
+          (
+            cbor("address"),
+            cborMap(
+              (cbor("transport"), cbor("quic")),
+              (cbor("profile"), cbor("logos.remote.quic")),
+              (cbor("host"), cbor("127.0.0.1")),
+              (cbor("port"), cbor(uint64(st.port))),
+            ),
+          ),
+        )
+      )
+      let openTlsEp = encodeCbor(
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(partyB.id)),
+          (
+            cbor("address"),
+            cborMap(
+              (cbor("transport"), cbor("tls-tcp")),
+              (cbor("profile"), cbor("logos.remote.open.tls-tcp")),
+              (cbor("host"), cbor("127.0.0.1")),
+              (cbor("port"), cbor(uint64(st.port))),
+            ),
+          ),
+        )
+      )
+      let port0Ep = encodeCbor(
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(partyB.id)),
+          (
+            cbor("address"),
+            cborMap(
+              (cbor("transport"), cbor("tls-tcp")),
+              (cbor("profile"), cbor("logos.remote.tls-tcp")),
+              (cbor("host"), cbor("127.0.0.1")),
+              (cbor("port"), cbor(0'u64)),
+            ),
+          ),
+        )
+      )
+      let badSniEp = encodeCbor(
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(partyB.id)),
+          (
+            cbor("address"),
+            cborMap(
+              (cbor("transport"), cbor("tls-tcp")),
+              (cbor("profile"), cbor("logos.remote.tls-tcp")),
+              (cbor("host"), cbor("127.0.0.1")),
+              (cbor("port"), cbor(uint64(st.port))),
+              (cbor("server_name"), cbor("127.0.0.1")),
+            ),
+          ),
+        )
+      )
+      let mreWithAdmissionEp = encodeCbor(
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(partyB.id)),
+          (
+            cbor("address"),
+            cborMap(
+              (cbor("transport"), cbor("tls-tcp")),
+              (cbor("profile"), cbor("logos.remote.tls-tcp")),
+              (cbor("host"), cbor("127.0.0.1")),
+              (cbor("port"), cbor(uint64(st.port))),
+            ),
+          ),
+          (cbor("admission"), cborMap()),
+        )
+      )
+      let validEp = endpointBytes(partyB.id, st.port)
+      const UnenrolledId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+      let unenrolledEp = endpointBytes(UnenrolledId, st.port)
+
+      # Deny remote_use_scope in CA so Steps 1-3 MUST beat Step 4 (NOT_AUTHORISED)
+      setScript(rule(vDeny, "remote-use", "c1"))
+      var rb: LogosRuntimeControlBinding
+      # Step 1 beats Step 4 & Step 5
+      check p.c1Rc.connectBytes(badCbor, wrongRoot, rb).code == ecInvalidParams
+      check p.c1Rc.connectBytes(ownEp, wrongRoot, rb).code == ecInvalidParams
+      # Step 2 (unsupported profile) beats Step 4 & Step 5
+      check p.c1Rc.connectBytes(quicEp, wrongRoot, rb).code == ecVersionMismatch
+      check p.c1Rc.connectBytes(openTlsEp, wrongRoot, rb).code == ecVersionMismatch
+      # Step 3 (profile-specific input checks) beats Step 4 & Step 5
+      check p.c1Rc.connectBytes(port0Ep, wrongRoot, rb).code == ecInvalidParams
+      check p.c1Rc.connectBytes(badSniEp, wrongRoot, rb).code == ecInvalidParams
+      check p.c1Rc.connectBytes(mreWithAdmissionEp, wrongRoot, rb).code ==
+        ecInvalidParams
+      # Step 4 (remote_use_scope deny) beats Step 5 (wrong expected_contract_root)
+      check p.c1Rc.connectBytes(validEp, wrongRoot, rb).code == ecNotAuthorised
+      check st.accepts.load == 0
+
+      # Allow remote_use_scope in CA -> Step 5 (expected_contract_root) MUST beat
+      # Step 6 (enrollment check AND network/DNS contact)!
+      setScript()
+      check p.c1Rc.connectBytes(unenrolledEp, wrongRoot, rb).code == ecVersionMismatch
+      check p.c1Rc.connectBytes(validEp, wrongRoot, rb).code == ecVersionMismatch
+      check st.accepts.load == 0
+
+      # Step 6: valid RC root + allowed remote_use_scope + enrolled target -> connects!
+      check p.c1Rc.connectBytes(validEp, p.rcRoot, rb).code == ecOk
+      check st.accepts.load == 1
+      rb.vtable.release(addr rb)
+
+    test "[SPEC RUNTIME §9.3.8] [Owner A4] per-candidate invocation address remote_use_scope check runs before dialing without spending ticket, and surviving provider routes tear down on policy_changed and valid_until expiry":
+      # Part A: per-candidate invocation address check before dialing
+      block:
+        let (w, s) = nextCaseDir()
+        let stInv = startScriptedTarget(
+          ScriptConfig(
+            server: partyB,
+            client: partyA,
+            mode: smGoodDescRejectSession,
+            providerName: "meter_module",
+            providerRoot:
+              acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet.primary.root,
+            routeId: "r-inv-check",
+          )
+        )
+        defer:
+          stopScriptedTarget(stInv)
+        let stRc = startScriptedTarget(
+          ScriptConfig(
+            server: partyB,
+            client: partyA,
+            mode: smGoodDescRejectSession,
+            providerName: "meter_module",
+            providerRoot:
+              acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet.primary.root,
+            routeId: "r-inv-check",
+            descPort: stInv.port,
+          )
+        )
+        defer:
+          stopScriptedTarget(stRc)
+        # Source CA policy allows RC binding (stRc.port) ONLY, NOT invocation binding (stInv.port)
+        let srcPol =
+          buildSourcePolicy(partyB.id, allowRemoteRc = true, targetPort = stRc.port)
+        let p = newRemotePair(
+          w,
+          s,
+          partyA,
+          partyB,
+          partyC,
+          PairOpts(srcCaPolicy: Opt.some(srcPol), dstAllowVault: true),
+        )
+        defer:
+          p.finish()
+        var rb: LogosRuntimeControlBinding
+        require connectRem(p.c1Rc, partyB.id, stRc.port, p.rcRoot, rb).code == ecOk
+        defer:
+          rb.vtable.release(addr rb)
+        let est = establishOn(addr rb, "k-inv", p.meterRoot, "p-scripted")
+        require est.code == ecOk
+        var h: LogosRouteHandle
+        # Invocation address stInv.port is denied by source CA -> NOT_AUTHORISED with ZERO accepts!
+        check materializeOn(addr rb, "r-inv-check", p.meterRoot, p.meterSchema, h).code ==
+          ecNotAuthorised
+        check stInv.accepts.load == 0
+
+      # Part B: surviving route after releasing RC binding is revoked with NOT_AUTHORISED
+      # on policy_changed AND on valid_until expiry [CORE3B-F1]
+      type EndBox = object
+        fired: Atomic[int]
+        code: Atomic[int]
+
+      proc onRouteEndF1(
+          code: CErrorCode, userData: pointer
+      ) {.cdecl, gcsafe, raises: [].} =
+        let b = cast[ptr EndBox](userData)
+        b.code.store(int(code))
+        discard b.fired.fetchAdd(1)
+
+      for mode in ["policy_changed", "valid_until"]:
+        checkpoint mode
+        resetFake()
+        let (w, s) = nextCaseDir()
+        let p = newRemotePair(
+          w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true, dstAllowVault: true)
+        )
+        defer:
+          p.finish()
+          resetFake()
+        const ShortValidMs = max(2_000, 400 * Slow)
+        if mode == "valid_until":
+          setScript(allow("remote-use", "c1", validMs = ShortValidMs))
+        var rb: LogosRuntimeControlBinding
+        require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+        let est = establishOn(addr rb, "k-surv-" & mode, p.meterRoot, p.meterP)
+        require est.code == ecOk
+        var h: LogosRouteHandle
+        require materializeOn(
+          addr rb, est.routes[0].route, p.meterRoot, p.meterSchema, h
+        ).code == ecOk
+        defer:
+          h.vtable.release(addr h)
+        var endBox: EndBox
+        require ErrorCode(h.vtable.observeEnd(addr h, onRouteEndF1, addr endBox).code) ==
+          ecOk
+        let readReq = encode(MeterReadRequest(channel: 1'u32)).tryGet
+        require callRoute(addr h, "read", readReq).code == ecOk
+        # Release the RC binding; route survives!
+        rb.vtable.release(addr rb)
+        require callRoute(addr h, "read", readReq).code == ecOk
+        # Now revoke remote_use_scope!
+        setScript(rule(vDeny, "remote-use", "c1"))
+        if mode == "policy_changed":
+          check publish(
+            PolicyChangedName, policyChanged(0, 1, Opt.some(newSeq[(string, string)]()))
+          )
+        else:
+          sleep(ShortValidMs + 200 * Slow)
+        check until(endBox.fired.load == 1)
+        check ErrorCode(endBox.code.load) == ecNotAuthorised
+        check callRoute(addr h, "read", readReq).code == ecNotAuthorised
+
+    test "[SPEC RUNTIME §9.3.8] [CORE3B-F2] surviving materialized remote route gates calls, subscriptions, and incoming provider event delivery during invalidation, temporary authority failure, and revocation":
+      type
+        EventLog = object
+          count: Atomic[int]
+          values: array[16, Atomic[uint64]]
+
+        EndWatch = object
+          fired: Atomic[int]
+          code: Atomic[int]
+
+        RouteCallArgs = object
+          h: ptr LogosRouteHandle
+          channel: uint32
+          done: ptr Atomic[bool]
+          code: ptr Atomic[int]
+
+      proc onLoggedEvent(
+          name: cstring,
+          data: ptr UncheckedArray[uint8],
+          len: csize_t,
+          userData: pointer,
+      ) {.cdecl, gcsafe, raises: [].} =
+        let log = cast[ptr EventLog](userData)
+        var bytes = newSeq[byte](int(len))
+        if len > 0:
+          copyMem(addr bytes[0], data, int(len))
+        let ev = MeterChangedEvent.decode(bytes)
+        let idx = log.count.fetchAdd(1)
+        if ev.isOk and idx < log.values.len:
+          log.values[idx].store(ev.get.value)
+
+      proc onRouteEndF2(
+          code: CErrorCode, userData: pointer
+      ) {.cdecl, gcsafe, raises: [].} =
+        let w = cast[ptr EndWatch](userData)
+        w.code.store(int(code))
+        discard w.fired.fetchAdd(1)
+
+      proc onSubEndF2(
+          id: LogosSubscriptionId, reason: CErrorCode, userData: pointer
+      ) {.cdecl, gcsafe, raises: [].} =
+        let w = cast[ptr EndWatch](userData)
+        w.code.store(int(reason))
+        discard w.fired.fetchAdd(1)
+
+      proc routeCallWorker(a: RouteCallArgs) {.thread.} =
+        let req = encode(MeterReadRequest(channel: a.channel)).tryGet
+        let res = callRoute(a.h, "read", req)
+        a.code[].store(ord(res.code))
+        a.done[].store(true)
+
+      resetFake()
+      meter_impl.gate.store(false)
+      defer:
+        meter_impl.gate.store(false)
+        release()
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(srcFakeCa: true, dstAllowVault: true, withSecondConsumer: true),
+      )
+      defer:
+        p.finish()
+
+      # Establish and materialize surviving provider routes for c1 and c2
+      var rb1, rb2: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb1).code == ecOk
+      let est1 = establishOn(addr rb1, "k-f2-c1", p.meterRoot, p.meterP)
+      require est1.code == ecOk
+      var h1: LogosRouteHandle
+      require materializeOn(
+        addr rb1, est1.routes[0].route, p.meterRoot, p.meterSchema, h1
+      ).code == ecOk
+      defer:
+        h1.vtable.release(addr h1)
+      rb1.vtable.release(addr rb1)
+
+      require connectRem(p.c2Rc, partyB.id, p.dstPort, p.rcRoot, rb2).code == ecOk
+      let est2 = establishOn(addr rb2, "k-f2-c2", p.meterRoot, p.meterP)
+      require est2.code == ecOk
+      var h2: LogosRouteHandle
+      require materializeOn(
+        addr rb2, est2.routes[0].route, p.meterRoot, p.meterSchema, h2
+      ).code == ecOk
+      defer:
+        h2.vtable.release(addr h2)
+      rb2.vtable.release(addr rb2)
+
+      var evLog: EventLog
+      var routeEnd, subEnd: EndWatch
+      var subId: LogosSubscriptionId
+      require ErrorCode(h1.vtable.observeEnd(addr h1, onRouteEndF2, addr routeEnd).code) ==
+        ecOk
+      require ErrorCode(
+        h1.vtable.observeSubscriptionEnd(addr h1, onSubEndF2, addr subEnd).code
+      ) == ecOk
+      require ErrorCode(
+        h1.vtable.subscribe(
+          addr h1, "meter.changed_event", onLoggedEvent, addr evLog, addr subId
+        ).code
+      ) == ecOk
+
+      let readReq = encode(MeterReadRequest(channel: 1'u32)).tryGet
+      let pub15 = encode(MeterReadRequest(channel: 15'u32)).tryGet
+      let pub21 = encode(MeterReadRequest(channel: 21'u32)).tryGet
+      # Baseline event delivery
+      require callRoute(addr h2, "read", pub15).code == ecOk
+      check until(evLog.count.load == 1)
+      check evLog.values[0].load == 150'u64
+
+      # 1) During async re-eval (vHang):
+      #    - already-admitted in-flight call completes (RUNTIME §9.3.8 l.2842)
+      #    - new calls park/block until fresh allow arrives
+      #    - incoming provider event deliveries are blocked and queued in order
+      meter_impl.gate.store(true)
+      var inflightDone: Atomic[bool]
+      var inflightCode: Atomic[int]
+      var tInflight: Thread[RouteCallArgs]
+      createThread(
+        tInflight,
+        routeCallWorker,
+        RouteCallArgs(
+          h: addr h1, channel: 19'u32, done: addr inflightDone, code: addr inflightCode
+        ),
+      )
+      check until(meter_impl.held.load == 1)
+
+      setScript(rule(vHang, "remote-use", "c1"))
+      hold()
+      check publish(
+        PolicyChangedName, policyChanged(0, 1, Opt.some(newSeq[(string, string)]()))
+      )
+      check until(hanging.load == 1)
+
+      # Release the provider gate: already-admitted in-flight call MUST complete!
+      meter_impl.gate.store(false)
+      joinThread(tInflight)
+      check inflightDone.load
+      check ErrorCode(inflightCode.load) == ecOk
+      check hanging.load == 1
+
+      # New call on h1 MUST park while vHang holds
+      var parkedDone: Atomic[bool]
+      var parkedCode: Atomic[int]
+      var tParked: Thread[RouteCallArgs]
+      createThread(
+        tParked,
+        routeCallWorker,
+        RouteCallArgs(
+          h: addr h1, channel: 1'u32, done: addr parkedDone, code: addr parkedCode
+        ),
+      )
+      # Provider emits two distinct events (150, 210) while c1 is invalidated
+      require callRoute(addr h2, "read", pub15).code == ecOk
+      require callRoute(addr h2, "read", pub21).code == ecOk
+      sleep(150 * Slow)
+      check not parkedDone.load
+      check evLog.count.load == 1 # zero deliveries while vHang holds!
+
+      # Release vHang -> allow: parked call succeeds AND queued events deliver in order!
+      release()
+      joinThread(tParked)
+      check parkedDone.load
+      check ErrorCode(parkedCode.load) == ecOk
+      check until(evLog.count.load == 3)
+      check evLog.values[1].load == 150'u64
+      check evLog.values[2].load == 210'u64
+
+      # 2) Temporary authority unavailability (vError / AUTHORITY_UNAVAILABLE) before valid_until:
+      #    - new ops fail NOT_AUTHORISED
+      #    - queued events are NOT delivered, session stays alive
+      #    - subsequent allow restores calls AND delivers held events in FIFO order
+      let askedBeforeErr =
+        received().countIt(it.what == "remote-use" and it.consumer == "c1")
+      setScript(rule(vError, "remote-use", "c1"))
+      check publish(
+        PolicyChangedName, policyChanged(1, 2, Opt.some(newSeq[(string, string)]()))
+      )
+      check until(
+        received().countIt(it.what == "remote-use" and it.consumer == "c1") >
+          askedBeforeErr
+      )
+      # Wait briefly for srcReauthorized(avFailed) to settle
+      check callRoute(addr h1, "read", readReq).code == ecNotAuthorised
+      var subId2: LogosSubscriptionId
+      check ErrorCode(
+        h1.vtable.subscribe(
+          addr h1, "meter.changed_event", onLoggedEvent, addr evLog, addr subId2
+        ).code
+      ) == ecNotAuthorised
+      require callRoute(addr h2, "read", pub15).code == ecOk
+      require callRoute(addr h2, "read", pub21).code == ecOk
+      sleep(150 * Slow)
+      check evLog.count.load == 3 # still held while authority unavailable!
+      check routeEnd.fired.load == 0
+      check subEnd.fired.load == 0
+
+      # Authority recovers -> allow: next call succeeds AND held events deliver in order!
+      setScript(allow("remote-use", "c1"))
+      check callRoute(addr h1, "read", readReq).code == ecOk
+      check until(evLog.count.load == 5)
+      check evLog.values[3].load == 150'u64
+      check evLog.values[4].load == 210'u64
+
+      # 3) Explicit deny -> revokes route with NOT_AUTHORISED and ends subscriptions with it
+      setScript(rule(vDeny, "remote-use", "c1"))
+      check publish(
+        PolicyChangedName, policyChanged(2, 3, Opt.some(newSeq[(string, string)]()))
+      )
+      check until(routeEnd.fired.load == 1)
+      check ErrorCode(routeEnd.code.load) == ecNotAuthorised
+      check callRoute(addr h1, "read", readReq).code == ecNotAuthorised
+      check ErrorCode(h1.vtable.unsubscribe(addr h1, subId).code) == ecNotAuthorised
+
+    test "[SPEC CA §3.7] [SPEC RUNTIME §9.3.8] [SPEC TRANSPORT §8.4.1] [CORE3B-F3] forwarded renew_route and close_route preserve address.server_name and exact remote_binding_input":
+      let (w, s) = nextCaseDir()
+      const SniName = "peer.example"
+      let st = startScriptedTarget(
+        ScriptConfig(
+          server: partyB,
+          client: partyA,
+          mode: smGoodDescRejectSession,
+          providerName: "meter_module",
+          providerRoot:
+            acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet.primary.root,
+          routeId: "r-sni-fwd",
+          expectSni: SniName,
+        )
+      )
+      defer:
+        stopScriptedTarget(st)
+      let srcPol = buildSourcePolicy(
+        partyB.id,
+        allowRemoteRc = true,
+        remoteUseBindings =
+          @[remoteUseBinding(partyB.id, st.port, serverName = Opt.some(SniName))],
+      )
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(srcCaPolicy: Opt.some(srcPol), dstAllowVault: true),
+      )
+      defer:
+        p.finish()
+
+      let sniEp = encodeCbor(
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(partyB.id)),
+          (
+            cbor("address"),
+            cborMap(
+              (cbor("transport"), cbor("tls-tcp")),
+              (cbor("profile"), cbor("logos.remote.tls-tcp")),
+              (cbor("host"), cbor("127.0.0.1")),
+              (cbor("port"), cbor(uint64(st.port))),
+              (cbor("server_name"), cbor(SniName)),
+            ),
+          ),
+        )
+      )
+      let noSniEp = endpointBytes(partyB.id, st.port)
+
+      # Policy only authorizes `server_name: "peer.example"`: without server_name is denied
+      var rbBad: LogosRuntimeControlBinding
+      check p.c1Rc.connectBytes(noSniEp, p.rcRoot, rbBad).code == ecNotAuthorised
+      check st.accepts.load == 0
+
+      # Connect WITH server_name -> allowed + SNI sent
+      var rb: LogosRuntimeControlBinding
+      require p.c1Rc.connectBytes(sniEp, p.rcRoot, rb).code == ecOk
+      check st.accepts.load == 1
+      check st.sniMatches.load == 1
+      let est = establishOn(addr rb, "k-sni", p.meterRoot, "p-scripted")
+      require est.code == ecOk
+      # Release RC binding so local renew_route/close_route MUST dial once-only RC conn
+      rb.vtable.release(addr rb)
+      check until(st.activeConns.load == 0)
+
+      # Forwarded renew_route over once-only RC conn MUST preserve server_name & exact binding
+      let renewReq = encode(
+        LogosNSRuntimeControlRenewRouteRequest(
+          route: "r-sni-fwd", request_key: "k-sni-renew"
+        )
+      ).tryGet
+      check rcCall(p.c1Rc, "renew_route", renewReq).code == ecOk
+      check st.accepts.load == 2
+      check st.sniMatches.load == 2
+
+      # Forwarded close_route over once-only RC conn MUST preserve server_name & exact binding
+      let closeReq =
+        encode(LogosNSRuntimeControlCloseRouteRequest(route: "r-sni-fwd")).tryGet
+      check rcCall(p.c1Rc, "close_route", closeReq).code == ecOk
+      check st.accepts.load == 3
+      check st.sniMatches.load == 3
+      check st.closeRequests.load == 1
+
+      # Binding-reuse exactness: open binding WITHOUT server_name MUST NOT be reused
+      # for a route established WITH server_name!
+      let (w2, s2) = nextCaseDir()
+      let st2 = startScriptedTarget(
+        ScriptConfig(
+          server: partyB,
+          client: partyA,
+          mode: smGoodDescRejectSession,
+          providerName: "meter_module",
+          providerRoot: p.meterRoot,
+          routeId: "r-sni-reuse",
+          expectSni: SniName,
+        )
+      )
+      defer:
+        stopScriptedTarget(st2)
+      let srcPol2 = buildSourcePolicy(
+        partyB.id,
+        allowRemoteRc = true,
+        remoteUseBindings = @[
+          remoteUseBinding(partyB.id, st2.port),
+          remoteUseBinding(partyB.id, st2.port, serverName = Opt.some(SniName)),
+        ],
+      )
+      let p2 = newRemotePair(
+        w2,
+        s2,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(srcCaPolicy: Opt.some(srcPol2), dstAllowVault: true),
+      )
+      defer:
+        p2.finish()
+      let sniEp2 = encodeCbor(
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(partyB.id)),
+          (
+            cbor("address"),
+            cborMap(
+              (cbor("transport"), cbor("tls-tcp")),
+              (cbor("profile"), cbor("logos.remote.tls-tcp")),
+              (cbor("host"), cbor("127.0.0.1")),
+              (cbor("port"), cbor(uint64(st2.port))),
+              (cbor("server_name"), cbor(SniName)),
+            ),
+          ),
+        )
+      )
+      let noSniEp2 = endpointBytes(partyB.id, st2.port)
+      var rbSni: LogosRuntimeControlBinding
+      require p2.c1Rc.connectBytes(sniEp2, p2.rcRoot, rbSni).code == ecOk
+      require establishOn(addr rbSni, "k-sni2", p2.meterRoot, "p-scripted").code == ecOk
+      rbSni.vtable.release(addr rbSni)
+      check until(st2.activeConns.load == 0)
+      check st2.sniMatches.load == 1
+      # Open an unrelated binding WITHOUT server_name to the same target/port
+      var rbPlain: LogosRuntimeControlBinding
+      require p2.c1Rc.connectBytes(noSniEp2, p2.rcRoot, rbPlain).code == ecOk
+      defer:
+        rbPlain.vtable.release(addr rbPlain)
+      check st2.accepts.load == 2
+      check st2.sniMatches.load == 1
+      # Forwarded renew_route MUST NOT reuse rbPlain; it must open a once-only SNI conn!
+      let renewReq2 = encode(
+        LogosNSRuntimeControlRenewRouteRequest(
+          route: "r-sni-reuse", request_key: "k-sni-reuse-renew"
+        )
+      ).tryGet
+      check rcCall(p2.c1Rc, "renew_route", renewReq2).code == ecOk
+      check st2.accepts.load == 3
+      check st2.sniMatches.load == 2
 
   for p in [partyA, partyB, partyC]:
     p.free()

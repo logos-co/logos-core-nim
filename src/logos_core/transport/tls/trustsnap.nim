@@ -51,12 +51,12 @@ func anchorName*(id: openArray[byte]): string =
 func conflicting*(k: HeldKey): bool =
   k.records.len > 1
 
-func currentRecord*(k: HeldKey): Result[EnrollmentRecord, string] =
+func currentRecord*(k: HeldKey): Result[TrustRecord, string] =
   ## [G324] What the verifier holds for one key: `active` with its anchor and
   ## keys, `revoked`, or `conflicting` with every key either record names, so
-  ## that an inbound key a conflicting identity holds fails (T l.1237-1238).
+  ## that an inbound key a conflicting identity holds fails.
   if k.records.len == 0:
-    return err("an enrollment key holds no record")
+    return err("a trust record key holds no record")
   let first = k.records[0]
   if k.conflicting:
     var keys: seq[seq[byte]]
@@ -68,8 +68,9 @@ func currentRecord*(k: HeldKey): Result[EnrollmentRecord, string] =
         if key notin keys:
           keys.add(key)
     return ok(
-      EnrollmentRecord(
+      TrustRecord(
         runtime: first.runtime,
+        profile: first.profile,
         revision: first.revision,
         status: rsConflicting,
         spkis: keys,
@@ -78,8 +79,9 @@ func currentRecord*(k: HeldKey): Result[EnrollmentRecord, string] =
   case first.status
   of hsActive:
     ok(
-      EnrollmentRecord(
+      TrustRecord(
         runtime: first.runtime,
+        profile: first.profile,
         revision: first.revision,
         status: rsActive,
         anchor: anchorName(first.anchor),
@@ -88,8 +90,11 @@ func currentRecord*(k: HeldKey): Result[EnrollmentRecord, string] =
     )
   of hsRevoked:
     ok(
-      EnrollmentRecord(
-        runtime: first.runtime, revision: first.revision, status: rsRevoked
+      TrustRecord(
+        runtime: first.runtime,
+        profile: first.profile,
+        revision: first.revision,
+        status: rsRevoked,
       )
     )
 
@@ -102,7 +107,7 @@ proc buildSnapshot*(
   var named: seq[(string, seq[byte])]
   for a in anchors:
     named.add((anchorName(a.id), a.certificate))
-  var records: seq[EnrollmentRecord]
+  var records: seq[TrustRecord]
   for k in held:
     if k.records.len > 0 and k.records[0].profile == TlsTcpProfile:
       records.add(?currentRecord(k))

@@ -3,6 +3,6 @@
 ## and listener processes, 5-7). Not exported by `transport.nim`: importing it
 ## compiles BoringSSL (D28), so only the TLS programs and their suite do.
 
-import ./tls/[engine, p256, params, signing, stream, trust, verify, x509]
+import ./tls/[engine, mldsa65, params, signing, stream, trust, verify, x509]
 
-export engine, p256, params, signing, stream, trust, verify, x509
+export engine, mldsa65, params, signing, stream, trust, verify, x509

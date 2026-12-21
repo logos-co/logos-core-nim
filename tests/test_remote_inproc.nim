@@ -30,7 +30,7 @@ when defined(posix):
     bindingLegClosesForTests, resetBindingLegClosesForTests
   import ../src/logos_core/testing/kit/vault_impl
   import ../src/logos_core/testing/generated/[vault_module_calls, vault_module_types]
-  from ../src/logos_core/transport/tls/p256 import toPkcs8
+  from ../src/logos_core/transport/tls/mldsa65 import toPkcs8
   import ./support/[requirelog, roomytransport]
   from logos_sdk_common/testing/hosttools import deviceTarget, skipWithout
   when not deviceTarget:
@@ -310,10 +310,24 @@ when defined(posix):
       sorted.add(rules[idx])
     rules = sorted
 
+  proc inprocRemoteUseBinding(
+      targetRuntimeId: string, port: uint16, host = "127.0.0.1"
+  ): LcnApRemoteBinding =
+    LcnApRemoteBinding(
+      runtime_instance_id: targetRuntimeId,
+      address: LcnApRemoteAddress(
+        kind: LcnApRemoteAddressKind.Tls_tcp,
+        arm_Tls_tcp: LcnApRemoteAddressARTlsTcpMap(
+          profile: RemoteTlsTcpProfile, host: host, port: port
+        ),
+      ),
+    )
+
   proc buildPolicy(
       peerRuntimes: seq[string],
       allowRemoteRcTargets: seq[string],
       providerRoots: seq[Digest],
+      remoteBindings: seq[tuple[runtimeId: string, port: uint16]] = @[],
   ): LcnAuthorityPolicy =
     var localScopes: seq[LcnApScope] = @[
       LcnApScope(
@@ -351,6 +365,14 @@ when defined(posix):
         LcnApScope(
           kind: LcnApScopeKind.lcn_Ap_runtime_control,
           arm_lcn_Ap_runtime_control: LcnApRuntimeControl(runtimes: Opt.some(rts)),
+        )
+      )
+    for rb in remoteBindings:
+      localScopes.add(
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_remote_use,
+          arm_lcn_Ap_remote_use:
+            LcnApRemoteUse(binding: inprocRemoteUseBinding(rb.runtimeId, rb.port)),
         )
       )
     sortScopes(localScopes)
@@ -1019,7 +1041,8 @@ when defined(posix):
       let snapA = buildSnapshot([partyB])
       let snapB = buildSnapshot([partyA])
 
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot, vaultRoot])
+      let polA =
+        buildPolicy(@[], @[partyB.id], @[meterRoot, vaultRoot], @[(partyB.id, portB)])
       let polB = buildPolicy(@[partyA.id], @[], @[meterRoot, vaultRoot])
 
       let cfgB = makeRuntimeConfig(
@@ -1250,7 +1273,7 @@ when defined(posix):
       let portB = freePort()
       let keyA = writeKeyFile(dir / "a", partyA)
       let keyB = writeKeyFile(dir / "b", partyB)
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
       let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
       let cfgB = makeRuntimeConfig(
         dir / "b",
@@ -1336,8 +1359,14 @@ when defined(posix):
       let snapB = buildSnapshot([partyA, partyC])
       let snapC = buildSnapshot([partyA, partyB])
 
-      let polA = buildPolicy(@[], @[partyB.id, partyC.id], @[meterRoot])
-      let polB = buildPolicy(@[partyA.id], @[partyC.id], @[meterRoot])
+      let polA = buildPolicy(
+        @[],
+        @[partyB.id, partyC.id],
+        @[meterRoot],
+        @[(partyB.id, portB), (partyC.id, portC)],
+      )
+      let polB =
+        buildPolicy(@[partyA.id], @[partyC.id], @[meterRoot], @[(partyC.id, portC)])
       let polC = buildPolicy(@[partyA.id, partyB.id], @[], @[meterRoot])
 
       # C: starts and exports meter-1
@@ -1509,7 +1538,8 @@ when defined(posix):
       defer:
         discard posix.close(silent.fd)
       let keyA = writeKeyFile(dir / "a", partyA)
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let polA =
+        buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, silent.port)])
       let cfgA = makeRuntimeConfig(
           dir / "a", partyA, buildSnapshot([partyB]), keyA, polA
         )
@@ -1537,7 +1567,8 @@ when defined(posix):
       defer:
         discard posix.close(silent.fd)
       let keyA = writeKeyFile(dir / "a", partyA)
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let polA =
+        buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, silent.port)])
       let cfgA = makeRuntimeConfig(
           dir / "a", partyA, buildSnapshot([partyB]), keyA, polA
         )
@@ -1597,7 +1628,7 @@ when defined(posix):
         defer:
           stopScriptedTarget(st)
         let keyA = writeKeyFile(dir / "a", partyA)
-        let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+        let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, st.port)])
         let fac = LcnAppRemoteFacade(
           provider: "fac-unresp",
           module: MeterModule,
@@ -1653,7 +1684,7 @@ when defined(posix):
       let keyB = writeKeyFile(bDir, partyB)
       let keyA = writeKeyFile(aDir, partyA)
       let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
 
       # 1) First start of B at snapshot revision 2 (enrolling partyA at recRev 2)
       let snapRev2 = buildSnapshot([partyA], snapshotRev = 2'u64, recRev = 2'u64)
@@ -1767,7 +1798,7 @@ when defined(posix):
       let keyB = writeKeyFile(bDir, partyB)
       let keyA = writeKeyFile(aDir, partyA)
       let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
       let rcBAddr = rcTlsAddr(portB)
 
       var meterProv = ""
@@ -2005,7 +2036,7 @@ when defined(posix):
       let portB = freePort()
       let keyA = writeKeyFile(dir / "a", partyA)
       let keyB = writeKeyFile(dir / "b", partyB)
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
       let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
       let rcBAddr = rcTlsAddr(portB)
 
@@ -2153,7 +2184,7 @@ when defined(posix):
       ]:
         let pDir = dir / tag
         let k = writeKeyFile(pDir, peer)
-        let polP = buildPolicy(@[], @[partyB.id], @[meterRoot])
+        let polP = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
         let (rtP, rcP) = startInProcRuntime(
           makeRuntimeConfig(pDir, peer, buildSnapshot([partyB]), k, polP)
         )
@@ -2161,7 +2192,12 @@ when defined(posix):
           stopAndDestroy(rtP)
         var remRc: LogosRuntimeControlBinding
         let conn = connectRem(rcP, partyB.id, portB, remRc)
-        check conn.code == ecTransport
+        # [SPEC TRANSPORT §8.4] Peer TLS alert maps to TRANSPORT_ERROR; own-cert
+        # notAfter expiry at handshake completion maps to NOT_AUTHORISED.
+        if tag == "expired":
+          check conn.code in {ecNotAuthorised, ecTransport}
+        else:
+          check conn.code == ecTransport
 
     test "[G125 (b)] [G1008] a revoked enrollment is refused, inbound at the handshake and outbound before it, and the same peer active is accepted":
       resetClients()
@@ -2170,7 +2206,7 @@ when defined(posix):
       let keyA = writeKeyFile(dir / "a", partyA)
       let keyB = writeKeyFile(dir / "b", partyB)
       let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
       proc revokedSnapshot(p: Party): seq[byte] =
         LcnRchMessage(
           kind: LcnRchMessageKind.lcn_Rch_snapshot,
@@ -2257,7 +2293,7 @@ when defined(posix):
         let portB = freePort()
         let keyA = writeKeyFile(cDir / "a", partyA)
         let keyB = writeKeyFile(cDir / "b", partyB)
-        let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+        let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
         let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
 
         let (rtB, rcB) = startInProcRuntime(
@@ -2320,7 +2356,7 @@ when defined(posix):
       let portB = freePort()
       let keyA = writeKeyFile(dir / "a", partyA)
       let keyB = writeKeyFile(dir / "b", partyB)
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot])
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
       let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
       let (rtB, rcB) = startInProcRuntime(
         makeRuntimeConfig(
@@ -2385,6 +2421,148 @@ when defined(posix):
       check dA.code == ecOk
       destroyedA = dA.code == ecOk
       check engineFreedBeforeRemoteForTests() == freedBefore
+
+  suite "run.remote_inproc.phase3b: v2 fail-closed stores and live trust revocation":
+    test "[SPEC TRANSPORT §8.4] [Owner A3] pre-513c8faa v1 remote-trust-mark and remote-exposure stores are rejected fail-closed":
+      let dir = caseDir("v1-fail-closed")
+      let storeDir = dir / "store"
+      createDir(storeDir)
+      let v1Mark = encodeCbor(
+        cborMap(
+          (cbor("format"), cbor("logos-core-nim.remote-trust-mark.v1")),
+          (cbor("snapshot_revision"), cbor(1'u64)),
+          (cbor("anchors"), cborArray()),
+          (cbor("records"), cborArray()),
+        )
+      )
+      writeFile(storeDir / RemoteTrustMarkName, v1Mark)
+      let loadedMark =
+        planTrustMark(storeDir, buildSnapshot([partyB]), storeNew = false)
+      check loadedMark.isErr
+      check "has unsupported format" in loadedMark.error
+
+      let v1Exp = encodeCbor(
+        cborMap(
+          (cbor("format"), cbor("logos-core-nim.remote-exposure.v1")),
+          (cbor("entries"), cborArray()),
+        )
+      )
+      writeFile(storeDir / RemoteExposureName, v1Exp)
+      let loadedExp = readExposureEntries(storeDir)
+      check loadedExp.isErr
+      check "has unsupported format" in loadedExp.error
+
+    test "[SPEC TRANSPORT §8.4] [SPEC RUNTIME §9.3.7] live runtimeUpdateRemoteTrust preserves open sessions on pure revision bump and immediately terminates them on SPKI revocation":
+      resetClients()
+      let dir = caseDir("live-trust-revoke")
+      let portB = freePort()
+      let keyA = writeKeyFile(dir / "a", partyA)
+      let keyB = writeKeyFile(dir / "b", partyB)
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
+      let polB = buildPolicy(@[partyA.id, partyC.id], @[], @[meterRoot])
+
+      let (rtB, rcB) = startInProcRuntime(
+        makeRuntimeConfig(
+          dir / "b",
+          partyB,
+          buildSnapshot([partyA, partyC], snapshotRev = 1, recRev = 1),
+          keyB,
+          polB,
+          listeners = @[cfgListener(portB)],
+          withMeter = true,
+        ),
+        withMeter = true,
+      )
+      defer:
+        stopAndDestroy(rtB)
+      require startMod(rcB, MeterModule) == ecOk
+      let meterProv = providerIdOf(rcB, MeterId)
+      require setExport(rcB, portB, meterProv, true) == ecOk
+
+      let (rtA, rcA) = startInProcRuntime(
+        makeRuntimeConfig(
+          dir / "a",
+          partyA,
+          buildSnapshot([partyB], snapshotRev = 1, recRev = 1),
+          keyA,
+          polA,
+        )
+      )
+      defer:
+        stopAndDestroy(rtA)
+
+      var remRc: LogosRuntimeControlBinding
+      require connectRem(rcA, partyB.id, portB, remRc).code == ecOk
+      defer:
+        remRc.vtable.release(addr remRc)
+      let est = establishOn(addr remRc, "live-k", meterRoot, Opt.some(meterProv))
+      require est.code == ecOk
+      var h: LogosRouteHandle
+      require materializeOn(
+        addr remRc, est.resp.routes[0].route, meterRoot, meterSchemaBytes, h
+      ).code == ecOk
+      defer:
+        h.vtable.release(addr h)
+      let readReq = encode(MeterReadRequest(channel: 1'u32)).tryGet
+      check callRoute(addr h, "read", readReq).code == ecOk
+
+      # 1. Pure revision bump (rev 1 -> rev 2, same SPKI & anchor): open RC + route survive!
+      check runtimeUpdateRemoteTrust(
+        rtB, buildSnapshot([partyA, partyC], snapshotRev = 2, recRev = 2)
+      ).isOk
+      check rcCall(addr remRc, "get_self", @[0xA0'u8]).code == ecOk
+      check callRoute(addr h, "read", readReq).code == ecOk
+
+      # 2. Revoke partyA's SPKI in live trust update (rev 2 -> rev 3):
+      #    open connections for partyA are terminated immediately!
+      let revokedSnap = LcnRchMessage(
+        kind: LcnRchMessageKind.lcn_Rch_snapshot,
+        arm_lcn_Rch_snapshot: LcnRchSnapshot(
+          revision: 3,
+          anchors: @[
+            LcnRchAnchor(id: partyA.anchorId, certificate: partyA.cert),
+            LcnRchAnchor(id: partyC.anchorId, certificate: partyC.cert),
+          ],
+          records: @[
+            LcnRchRecord(
+              runtime_instance_id: partyA.id,
+              revision: 3,
+              status:
+                LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Revoked),
+              keys: @[],
+            ),
+            LcnRchRecord(
+              runtime_instance_id: partyC.id,
+              revision: 2,
+              status:
+                LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Active),
+              anchor: Opt.some(partyC.anchorId),
+              keys: @[partyC.spki],
+            ),
+          ],
+        ),
+      ).encode().tryGet
+      check runtimeUpdateRemoteTrust(rtB, revokedSnap).isOk
+
+      # Wait for the closed TLS streams to propagate to A
+      var rcClosed = false
+      var routeClosed = false
+      let deadline = getMonoTime() + initDuration(seconds = 5 * Slow)
+      while getMonoTime() < deadline and (not rcClosed or not routeClosed):
+        if not rcClosed:
+          rcClosed = rcCall(addr remRc, "get_self", @[0xA0'u8]).code != ecOk
+        if not routeClosed:
+          routeClosed = callRoute(addr h, "read", readReq).code != ecOk
+        if not rcClosed or not routeClosed:
+          sleep(20)
+      check rcClosed
+      check routeClosed
+
+      # Fresh connect_remote from A is refused at B's TLS handshake (bad_certificate)
+      var remRc2: LogosRuntimeControlBinding
+      let again = connectRem(rcA, partyB.id, portB, remRc2)
+      check again.code in {ecNotAuthorised, ecTransport}
+      check remRc2.vtable == nil
 
   for p in [partyA, partyB, partyC, partyUnenrolled, partyExpired]:
     p.free()

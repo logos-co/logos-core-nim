@@ -60,6 +60,9 @@ type
     aaStop = "stop"
       ## [SPEC CA l.331] the `module_execution` `stop` constraint of a
       ## `stop_module`, decided with that request's `aaLifecycle`
+    aaRemoteUse = "remote-use"
+      ## [SPEC CA §3.7; RUNTIME §9.3.8; PLAN-C1] outbound remote acquisition
+      ## and ongoing use of a `remote_binding_input`
 
   PolicySource* = enum
     psInternal = "internal" ## host config `allow-all`, or the test rules
@@ -85,8 +88,11 @@ type
       ## observation, execution)
     provider*: string ## the provider record, when the request concerns one
     targetRuntime*: string
-      ## [G574] outbound `connect_remote` (and G572 once-only forward): the
-      ## remote Runtime id being connected to; empty for local Runtime Control
+      ## [SPEC RUNTIME §9.3.8] outbound `connect_remote` / remote-use target
+      ## Runtime id; empty for local Runtime Control
+    binding*: seq[byte]
+      ## [SPEC CA §3.7; PLAN-C1] canonical deterministic-CBOR
+      ## `logos.capability_authority.remote_binding_input` for `aaRemoteUse`
     contract*: seq[byte] ## the selected or requested contract root, when any
     declaration*: seq[byte] ## the method or event declaration root, when any
     access*: seq[byte]
@@ -127,6 +133,9 @@ type
       ## method, a Runtime Control event): it names no subject, and a
       ## narrowed allow filters the subjects it observes instead of excluding
       ## the operation (RUNTIME l.3231, CA l.557-559)
+    fresh*: bool
+      ## [SPEC RUNTIME §9.3.8; Owner A4] Bypass decision cache when proactively
+      ## renewing or re-evaluating an ongoing `remote_use_scope` decision.
 
   AuthzOutcome* = enum
     azAllow = "allow"
@@ -264,11 +273,12 @@ func key*(q: AuthzRequest): string =
   ## [IMPL] One operation's decisions are matched again by this key when its
   ## handler runs another pass (`engine.decide`).
   $q.action & "\x1F" & q.operation & "\x1F" & q.consumer & "\x1F" & q.target & "\x1F" &
-    q.targetRuntime & "\x1F" & q.module & "\x1F" & q.route & "\x1F" & q.instance & "\x1F" &
-    q.provider & "\x1F" & hexOf(q.contract) & "\x1F" & hexOf(q.declaration) & "\x1F" &
-    hexOf(q.access) & "\x1F" & $q.providerSelector & "\x1F" & $q.renewal & "\x1F" &
-    $q.filters & "\x1F" & q.package & "\x1F" & q.version & "\x1F" & q.artifact & "\x1F" &
-    q.placement & "\x1F" & q.hostGroup & "\x1F" & $q.groupDefRev
+    q.targetRuntime & "\x1F" & hexOf(q.binding) & "\x1F" & q.module & "\x1F" & q.route &
+    "\x1F" & q.instance & "\x1F" & q.provider & "\x1F" & hexOf(q.contract) & "\x1F" &
+    hexOf(q.declaration) & "\x1F" & hexOf(q.access) & "\x1F" & $q.providerSelector &
+    "\x1F" & $q.renewal & "\x1F" & $q.filters & "\x1F" & q.package & "\x1F" & q.version &
+    "\x1F" & q.artifact & "\x1F" & q.placement & "\x1F" & q.hostGroup & "\x1F" &
+    $q.groupDefRev
 
 proc retain*(a: var Authorizer, answer: AuthzAnswer) =
   ## Keeps one answer for observation, the oldest dropped first.

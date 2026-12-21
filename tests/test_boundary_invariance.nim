@@ -289,6 +289,8 @@ when defined(posix):
             check answer.startsWith("2 ") and "detail=" notin answer
           of roDenied:
             check answer.startsWith("4 ") and "acquired" notin answer
+          of roVersionMismatch:
+            check answer.startsWith("7 ") and "acquired" notin answer
           of roOk:
             check answer.startsWith("0 ")
 

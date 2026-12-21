@@ -41,6 +41,7 @@ type
 
   ListenerCore* = ref object
     listener*: TlsListener
+    trustBox*: TrustBox
     legLimit*: uint32 ## [G414] the largest frame a leg may relay: the peer's
     closeWaitMs*: int
     conns: Table[uint64, ListenerConn]
@@ -212,6 +213,7 @@ proc startAdopted*(
     say: ListenerSayFn = nil,
 ): Result[ListenerCore, string] =
   let core = ListenerCore(
+    trustBox: newTrustBox(trust),
     legLimit: cfg.peerFrameLimit,
     closeWaitMs: cfg.closeWaitMs,
     emit: emit,
@@ -220,7 +222,8 @@ proc startAdopted*(
   )
   let handler = proc(s: TlsStream): Future[void] {.async: (raises: []), gcsafe.} =
     await core.serveConn(s)
-  core.listener = ?serveAdopted(fd, ctx, anyEnrolled(trust), signer, cfg, handler)
+  core.listener =
+    ?serveAdopted(fd, ctx, anyEnrolledBox(core.trustBox), signer, cfg, handler)
   # Set before any accept: the acceptor runs only once this returns.
   core.listener.onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
     core.failed(f)
@@ -279,6 +282,40 @@ proc closePeer*(
     await c.s.close()
   discard await core.listener.registry.closePeer(runtime)
   victims.len
+
+proc updateTrust*(
+    core: ListenerCore, snap: TrustSnapshot
+): Future[int] {.async: (raises: []).} =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Applies a live protected trust
+  ## update: updates the verifier for new handshakes and immediately closes
+  ## every open TLS stream and local leg whose authenticated peer SPKI or trust
+  ## anchor is no longer authorized, preserving unaffected connections (e.g.,
+  ## pure revision bumps).
+  if core == nil or snap == nil:
+    return 0
+  if core.trustBox != nil:
+    core.trustBox.snap = snap
+  var victims: seq[ListenerConn]
+  for c in core.conns.values:
+    if c.s != nil:
+      let p = c.s.peer
+      if not snap.stillAuthorizes(p.runtime, p.anchor, p.spki, p.certDer):
+        victims.add(c)
+  for c in victims:
+    c.ended = true
+    if not c.verdict.finished:
+      c.verdict.complete(Opt.none(seq[byte]))
+    if c.legConn != nil:
+      let lc = c.legConn
+      c.legConn = nil
+      await lc.closeWait()
+    await c.s.close()
+  if core.listener != nil:
+    discard await core.listener.registry.recheckTrust(snap)
+  victims.len
+
+proc applyTrust*(core: ListenerCore, snap: TrustSnapshot) {.async: (raises: []).} =
+  discard await core.updateTrust(snap)
 
 proc stop*(core: ListenerCore) {.async: (raises: []).} =
   ## [plan §3.1 item 5; G571; A-C7] An orderly end: no new connection, all open

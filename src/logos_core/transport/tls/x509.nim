@@ -6,13 +6,15 @@
 {.push raises: [].}
 
 import results
-import ./p256
+import ./mldsa65
 
 export results
 
 type CertInfo* = object
   notBefore*: int64 ## POSIX seconds
   notAfter*: int64 ## POSIX seconds
+  keyIsMlDsa65*: bool ## [SPEC TRANSPORT §8.4] leaf public key is ML-DSA-65
+  sigIsMlDsa65*: bool ## [SPEC TRANSPORT §8.4] certificate signature is ML-DSA-65
   hasKeyUsage*: bool
   digitalSignature*: bool ## KU permits digital signatures (when present)
   hasExtKeyUsage*: bool
@@ -52,10 +54,15 @@ proc readCertificate*(der: openArray[byte]): Result[CertInfo, string] =
   var p = addr spki[0]
   if i2d_X509_PUBKEY(pk, addr p) != n:
     return err("cannot encode the certificate's public key")
+  let key = X509_get0_pubkey(x)
+  let keyIsMlDsa65 = isMlDsa65(key)
+  let sigIsMlDsa65 = X509_get_signature_nid(x) == NID_ML_DSA_65.cint
   ok(
     CertInfo(
       notBefore: notBefore,
       notAfter: notAfter,
+      keyIsMlDsa65: keyIsMlDsa65,
+      sigIsMlDsa65: sigIsMlDsa65,
       hasKeyUsage: hasKu,
       digitalSignature: hasKu and (X509_get_key_usage(x) and KuDigitalSignature) != 0,
       hasExtKeyUsage: hasEku,
@@ -66,11 +73,24 @@ proc readCertificate*(der: openArray[byte]): Result[CertInfo, string] =
     )
   )
 
+proc earliestNotAfter*(chain: openArray[seq[byte]]): Result[int64, string] =
+  ## [SPEC TRANSPORT §8.4] Earliest `notAfter` across all certificates in a
+  ## validated peer chain (leaf + intermediates, excluding any separate trust
+  ## anchor).
+  if chain.len == 0:
+    return err("empty certificate chain")
+  var earliest = high(int64)
+  for der in chain:
+    let info = ?readCertificate(der)
+    if info.notAfter < earliest:
+      earliest = info.notAfter
+  ok(earliest)
+
 proc directAnchorProblems*(der: openArray[byte]): seq[string] =
-  ## [G324; TRANSPORT l.1244-1248; Tier 5 step 5-7a-1, G408] Why `der` cannot
-  ## be a direct anchor of this implementation, which accepts only an anchor
-  ## that is the peer's own certificate: a P-256 key; self-issued and signed
-  ## by that key; not a CA; Key Usage, if present, permitting digital
+  ## [SPEC TRANSPORT §8.4, §8.4.1; G324, G408] Why `der` cannot be a direct
+  ## anchor of this implementation, which accepts only an anchor that is the
+  ## peer's own certificate: an ML-DSA-65 key; self-issued and signed with
+  ## ML-DSA-65 by that key; not a CA; Key Usage, if present, permitting digital
   ## signatures; Extended Key Usage, if present, naming both `serverAuth` and
   ## `clientAuth`, since a Runtime is a TLS server and a TLS client; no
   ## critical extension that validation would not process. Empty when it can.
@@ -83,8 +103,10 @@ proc directAnchorProblems*(der: openArray[byte]): seq[string] =
   if (flags and EXFLAG_INVALID.uint32) != 0:
     return @["its extensions do not parse"]
   let key = X509_get0_pubkey(x)
-  if not isP256(key):
-    problems.add("its key is not a P-256 key")
+  if not isMlDsa65(key):
+    problems.add("its key is not an ML-DSA-65 key")
+  if X509_get_signature_nid(x) != NID_ML_DSA_65.cint:
+    problems.add("it is not signed with ML-DSA-65")
   if X509_NAME_cmp(X509_get_subject_name(x), X509_get_issuer_name(x)) != 0 or key == nil or
       X509_verify(x, key) != 1:
     problems.add("it is not self-signed")

@@ -61,10 +61,10 @@ let
   c = newParty(IdC)
 
 suite "tls.credentials":
-  test "[IMPL-DECISION I99] a P-256 key, its PKCS#8 form, a self-signed certificate and the SPKI an enrollment holds":
-    let k = newP256Key().get
+  test "[SPEC TRANSPORT §8.4] [IMPL-DECISION I99] an ML-DSA-65 key, its PKCS#8 form, a self-signed certificate, CA-issued chain, CRL and SPKI":
+    let k = newMlDsa65Key().get
     let spki = k.spkiDer().get
-    check spki.len == 91 # SEQUENCE { id-ecPublicKey, prime256v1 }, 65-byte point
+    check spki.len > 1900 # ML-DSA-65 SPKI DER (~1974 bytes)
     var p8 = k.toPkcs8().get
     let k2 = fromPkcs8(p8).get
     check k2.spkiDer().get == spki
@@ -82,6 +82,9 @@ suite "tls.credentials":
     ).get
     check certificateSpki(cert).get == spki
     check certificateSpki(cert & @[0'u8]).isErr
+    let info = readCertificate(cert).get
+    check info.keyIsMlDsa65
+    check info.sigIsMlDsa65
     let x = parseCertificate(cert).get
     let flags = X509_get_extension_flags(x)
     check (flags and EXFLAG_KUSAGE.uint32) != 0
@@ -90,6 +93,37 @@ suite "tls.credentials":
     check (X509_get_extended_key_usage(x) and XKU_SSL_CLIENT.uint32) != 0
     check (X509_get_extended_key_usage(x) and XKU_SSL_SERVER.uint32) != 0
     X509_free(x)
+    # CA-issued ML-DSA-65 leaf certificate and CRL
+    let caKey = newMlDsa65Key().get
+    let caCert = caKey.selfSignedCertificate(
+      CertificateOptions(
+        commonName: "logos-test-ca",
+        notBefore: nowPosix() - 60,
+        notAfter: nowPosix() + 86400,
+        keyUsage: "critical,keyCertSign,cRLSign",
+        basicConstraints: "critical,CA:TRUE",
+      )
+    ).get
+    let leafCert = issueCertificate(
+      k,
+      caKey,
+      caCert,
+      CertificateOptions(
+        commonName: IdA,
+        notBefore: nowPosix() - 60,
+        notAfter: nowPosix() + 3600,
+        keyUsage: "critical,digitalSignature",
+        basicConstraints: "critical,CA:FALSE",
+      ),
+    ).get
+    let leafInfo = readCertificate(leafCert).get
+    check leafInfo.keyIsMlDsa65 and leafInfo.sigIsMlDsa65
+    check leafInfo.spki == spki
+    let crl =
+      caKey.issueCrl(caCert, nowPosix() - 60, nowPosix() + 3600, @[leafCert]).get
+    check verifyCrlMlDsa65(crl, caCert).isOk
+    check verifyCrlMlDsa65(crl, cert).isErr
+    caKey.free()
     let bad = k.selfSignedCertificate(
       CertificateOptions(commonName: "", notBefore: 0, notAfter: 1)
     )
@@ -97,9 +131,9 @@ suite "tls.credentials":
     k.free()
     k2.free()
 
-  test "[IMPL-DECISION I99] two keys differ; a key that is not P-256 is refused":
-    let k1 = newP256Key().get
-    let k2 = newP256Key().get
+  test "[SPEC TRANSPORT §8.4] [IMPL-DECISION I99] two ML-DSA-65 keys differ; classical Ed25519 and P-256 keys are refused":
+    let k1 = newMlDsa65Key().get
+    let k2 = newMlDsa65Key().get
     check k1.spkiDer().get != k2.spkiDer().get
     # An Ed25519 PKCS#8 key (RFC 8410 §10.3's example).
     let ed = @[
@@ -108,7 +142,23 @@ suite "tls.credentials":
       0xd8, 0xf1, 0xf7, 0x69, 0xf8, 0xad, 0x3a, 0xfe, 0x7c, 0x28, 0xcb, 0xf1, 0xd4,
       0xfb, 0xe0, 0x97, 0xa8, 0x8f, 0x44, 0x75, 0x58, 0x42,
     ]
-    check fromPkcs8(ed).error == "not a P-256 key"
+    check fromPkcs8(ed).error == "not an ML-DSA-65 key"
+    # A classical P-256 key is also rejected fail-closed (Owner A3).
+    let p256 = newClassicalP256ForTests(
+      CertificateOptions(
+        commonName: IdC,
+        notBefore: nowPosix() - 60,
+        notAfter: nowPosix() + 3600,
+        keyUsage: "critical,digitalSignature",
+      )
+    ).get
+    check fromPkcs8(p256.pkcs8).isErr
+    # [CORE3B-F4] Defense-in-depth: newTlsContext rejects non-ML-DSA-65 or
+    # malformed certificates fail-closed for both server and client roles.
+    check newTlsContext(tlsServer, p256.cert).isErr
+    check newTlsContext(tlsClient, p256.cert).isErr
+    check newTlsContext(tlsServer, @[0x01'u8, 0x02, 0x03]).isErr
+    check newTlsContext(tlsClient, @[0x01'u8, 0x02, 0x03]).isErr
     k1.free()
     k2.free()
 
@@ -120,31 +170,32 @@ suite "tls.signing":
     result.add(0)
     result.add(newSeqWith(hashLen, 0xab'u8))
 
-  test "[IMPL-DECISION G323] a signer signs a TLS 1.3 CertificateVerify input of its own role and nothing else":
+  test "[SPEC TRANSPORT §8.4] [IMPL-DECISION G323] a signer signs a TLS 1.3 ML-DSA-65 CertificateVerify input of its own role and nothing else":
     let cli = cvInput("TLS 1.3, client CertificateVerify")
     let srv = cvInput("TLS 1.3, server CertificateVerify", 48)
-    check checkSignInput(tlsClient, SigAlgEcdsaP256Sha256, cli).isOk
-    check checkSignInput(tlsServer, SigAlgEcdsaP256Sha256, srv).isOk
-    check checkSignInput(tlsClient, SigAlgEcdsaP256Sha256, srv).isErr
-    check checkSignInput(tlsServer, SigAlgEcdsaP256Sha256, cli).isErr
-    check checkSignInput(tlsClient, 0x0804, cli).isErr # rsa_pss_rsae_sha256
-    check checkSignInput(tlsClient, SigAlgEcdsaP256Sha256, cli[0 .. ^2]).isErr
+    check checkSignInput(tlsClient, SigAlgMlDsa65, cli).isOk
+    check checkSignInput(tlsServer, SigAlgMlDsa65, srv).isOk
+    check checkSignInput(tlsClient, SigAlgMlDsa65, srv).isErr
+    check checkSignInput(tlsServer, SigAlgMlDsa65, cli).isErr
+    check checkSignInput(tlsClient, 0x0403, cli).isErr # ecdsa_secp256r1_sha256 rejected
+    check checkSignInput(tlsClient, 0x0804, cli).isErr # rsa_pss_rsae_sha256 rejected
+    check checkSignInput(tlsClient, SigAlgMlDsa65, cli[0 .. ^2]).isErr
     var padded = cli
     padded[3] = 0x21
-    check checkSignInput(tlsClient, SigAlgEcdsaP256Sha256, padded).isErr
+    check checkSignInput(tlsClient, SigAlgMlDsa65, padded).isErr
     var sep = cli
     sep[64 + 33] = 1
-    check checkSignInput(tlsClient, SigAlgEcdsaP256Sha256, sep).isErr
-    check checkSignInput(tlsClient, SigAlgEcdsaP256Sha256, newSeq[byte](64)).isErr
+    check checkSignInput(tlsClient, SigAlgMlDsa65, sep).isErr
+    check checkSignInput(tlsClient, SigAlgMlDsa65, newSeq[byte](64)).isErr
 
-  test "[IMPL-DECISION G323] the test signer answers for its role only, with a signature its key verifies":
+  test "[SPEC TRANSPORT §8.4] [IMPL-DECISION G323] the test signer answers for its role only, with a 3309-byte ML-DSA-65 signature":
     let sig = keySigner(a.key, tlsClient)
     let cli = cvInput("TLS 1.3, client CertificateVerify")
-    let r = waitFor sig(tlsClient, SigAlgEcdsaP256Sha256, cli)
+    let r = waitFor sig(tlsClient, SigAlgMlDsa65, cli)
     check r.status == ssSigned
-    check r.signature.len in 64 .. 72
-    check (waitFor sig(tlsServer, SigAlgEcdsaP256Sha256, cli)).status == ssRefused
-    check (waitFor sig(tlsClient, SigAlgEcdsaP256Sha256, @[1'u8])).status == ssRefused
+    check r.signature.len == 3309
+    check (waitFor sig(tlsServer, SigAlgMlDsa65, cli)).status == ssRefused
+    check (waitFor sig(tlsClient, SigAlgMlDsa65, @[1'u8])).status == ssRefused
 
 suite "tls.params":
   test "[TRN-0376] a server_name must be a DNS name valid for SNI host_name, not an IP literal":
@@ -186,13 +237,16 @@ suite "tls.params":
       check wrong.check().isErr
 
 suite "tls.handshake":
-  test "[TRN-0219] [TRN-0220] [TRN-0228] [TRN-0233] [IMPL-DECISION G326] mutual TLS 1.3 with ecdsa_secp256r1_sha256 both ways; each side learns the other's Runtime; a 32-byte channel binding equal at both ends and new per connection":
+  test "[SPEC TRANSPORT §8.4] [TRN-0219] [TRN-0220] [TRN-0228] [TRN-0233] mutual PQ TLS 1.3 with X25519MLKEM768 + ML-DSA-65 + 256-bit AEAD both ways; each side learns the other's Runtime; 32-byte channel binding equal at both ends and new per connection":
     let seen = Seen()
     let l = listen(b, seen, [a])
     let s1 = l.dial(a, b).get
     check s1.peer.runtime == IdB
     check s1.engine.version == 0x0304
-    check s1.engine.peerSignatureAlgorithm == SigAlgEcdsaP256Sha256
+    check s1.engine.groupId == GroupX25519MlKem768
+    check s1.engine.cipherId in [CipherAes256GcmSha384, CipherChaCha20Poly1305Sha256]
+    check s1.engine.peerSignatureAlgorithm == SigAlgMlDsa65
+    check s1.engine.alpnSelected == ""
     check s1.roundTrip(@[1'u8, 2, 3]).get == @[1'u8, 2, 3]
     let b1 = s1.takeChannelBinding().get
     check b1.len == ChannelBindingLen
@@ -837,7 +891,12 @@ suite "tls.verify":
     let t = enrolled([a, b])
     let toB = verdict(t, b, tlsServer, IdB)
     check toB.isOk
-    check toB.get == PeerIdentity(runtime: IdB, revision: 1, anchor: b.anchorId)
+    check toB.get.runtime == IdB
+    check toB.get.revision == 1
+    check toB.get.anchor == b.anchorId
+    check toB.get.spki == b.spki
+    check toB.get.certDer == b.cert
+    check toB.get.notAfter > now
     let fromA = verdict(t, a, tlsClient, "")
     check fromA.isOk
     check fromA.get.runtime == IdA
@@ -888,7 +947,7 @@ suite "tls.verify":
       [a, b],
       [
         activeRecord(a),
-        EnrollmentRecord(
+        TrustRecord(
           runtime: IdB, revision: 4, status: rsConflicting, spkis: @[b.spki, c.spki]
         ),
       ],
@@ -900,7 +959,7 @@ suite "tls.verify":
     # revoked: outbound by name; inbound its key is held by no active record
     let revoked = snapshotOf(
       [a, b],
-      [activeRecord(a), EnrollmentRecord(runtime: IdB, revision: 5, status: rsRevoked)],
+      [activeRecord(a), TrustRecord(runtime: IdB, revision: 5, status: rsRevoked)],
     )
     check verdict(revoked, b, tlsServer, IdB).reason.contains("revoked")
     check verdict(revoked, b, tlsClient, "").reason.startsWith("3 enrollment: no")
@@ -919,17 +978,14 @@ suite "tls.verify":
       [a],
       [
         activeRecord(a),
-        EnrollmentRecord(
-          runtime: IdB, revision: 4, status: rsConflicting, spkis: @[a.spki]
-        ),
+        TrustRecord(runtime: IdB, revision: 4, status: rsConflicting, spkis: @[a.spki]),
       ],
     )
     check verdict(conflicting, a, tlsServer, IdA).reason ==
       "3 enrollment: 2 Runtimes hold this key"
     # a revoked record names no key, so it holds none
     let revoked = snapshotOf(
-      [a],
-      [activeRecord(a), EnrollmentRecord(runtime: IdB, revision: 5, status: rsRevoked)],
+      [a], [activeRecord(a), TrustRecord(runtime: IdB, revision: 5, status: rsRevoked)]
     )
     check verdict(revoked, a, tlsServer, IdA).isOk
 
@@ -981,7 +1037,12 @@ suite "tls.enrollment handshakes":
     let seen = Seen()
     let l = listen(b, seen, [], check = anyEnrolled(t, clock))
     let s = l.dial(a, b, check = expectRuntime(t, IdB, clock)).get
-    check s.peer == PeerIdentity(runtime: IdB, revision: 1, anchor: b.anchorId)
+    check s.peer.runtime == IdB
+    check s.peer.revision == 1
+    check s.peer.anchor == b.anchorId
+    check s.peer.spki == b.spki
+    check s.peer.certDer == b.cert
+    check s.peer.notAfter > nowPosix()
     check s.roundTrip(@[3'u8]).get == @[3'u8]
     check seen.peers == @[IdA]
     waitFor s.close()
@@ -1009,10 +1070,7 @@ suite "tls.enrollment handshakes":
         "revoked",
         snapshotOf(
           [a, b],
-          [
-            activeRecord(b),
-            EnrollmentRecord(runtime: IdA, revision: 2, status: rsRevoked),
-          ],
+          [activeRecord(b), TrustRecord(runtime: IdA, revision: 2, status: rsRevoked)],
         ),
       ),
       (
@@ -1021,7 +1079,7 @@ suite "tls.enrollment handshakes":
           [a, b],
           [
             activeRecord(b),
-            EnrollmentRecord(
+            TrustRecord(
               runtime: IdA, revision: 2, status: rsConflicting, spkis: @[a.spki]
             ),
           ],
@@ -1149,7 +1207,7 @@ suite "tls.failure causes [IMPL-DECISION G571]":
         w.got.len == 1,
       2000,
     )
-    check w.got == @[failure(fcTls)]
+    check w.got == @[failure(fcVersionMismatch)]
     waitFor l.close()
 
   test "[DECISIONS G571] a handshake the listener's close ended is not reported":
@@ -1176,8 +1234,9 @@ when (defined(linux) or defined(macosx)) and not defined(android) and not define
 
   proc peerTrust(own: Party, peerCert: seq[byte]): TrustSnapshot =
     ## `own` and the peer, each enrolled with its certificate as direct anchor.
-    let peerRecord = EnrollmentRecord(
+    let peerRecord = TrustRecord(
       runtime: PeerId,
+      profile: TlsTcpProfile,
       revision: 1,
       status: rsActive,
       anchor: "peer-anchor",
@@ -1233,6 +1292,8 @@ when (defined(linux) or defined(macosx)) and not defined(android) and not define
         check report.getOrDefault("handshake") == "ok"
         check report.getOrDefault("version") == "TLSv1.3"
         check report.getOrDefault("group") == "X25519MLKEM768"
+        check report.getOrDefault("cipher") in
+          ["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"]
         check report.getOrDefault("binding") == hexOf(binding)
         check report.getOrDefault("sni") == "peer.example"
         check report.getOrDefault("close") == "clean"
@@ -1258,6 +1319,8 @@ when (defined(linux) or defined(macosx)) and not defined(android) and not define
         check report.getOrDefault("handshake") == "ok"
         check report.getOrDefault("version") == "TLSv1.3"
         check report.getOrDefault("group") == "X25519MLKEM768"
+        check report.getOrDefault("cipher") in
+          ["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"]
         check report.getOrDefault("echo") == "ok"
         check report.getOrDefault("close") == "clean"
         check seen.peers == @[PeerId]
@@ -1335,30 +1398,70 @@ when (defined(linux) or defined(macosx)) and not defined(android) and not define
         waitFor l.close()
         bench.remove()
 
-    test "[TRN-0219] [IMPL-DECISION G326] [IMPL-DECISION G128] a pyOpenSSL server that has only P-256 is reached through HelloRetryRequest":
-      # Our first ClientHello carries no P-256 key share, so this group is only
-      # reachable after the server asks for one.
+    test "[SPEC TRANSPORT §8.4] [PLAN-C5] [IMPL-DECISION G128] a pyOpenSSL server offering only classical P-256, only TLS_AES_128_GCM_SHA256, or a classical P-256 ECDSA cert is refused fail-closed with fcVersionMismatch":
       if peerPython().len == 0:
         skip()
       else:
-        let bench = newPeerBench(a.cert)
-        var peer = bench.startServer(["--p256-only"])
-        let r = peer.dialPeer(a, peerTrust(a, bench.cert))
-        checkpoint(if r.isErr: r.error else: "connected")
-        check r.isOk
-        var binding: seq[byte]
-        if r.isOk:
-          let s = r.get
-          binding = s.takeChannelBinding().get
-          let echoed = s.roundTrip(@[7'u8])
-          check echoed.isOk and echoed.get == @[7'u8]
-          waitFor s.close()
-        let report = peer.finish()
-        checkpoint $report
-        check report.getOrDefault("exit") == "0"
-        check report.getOrDefault("group") == "secp256r1"
-        check report.getOrDefault("binding") == hexOf(binding)
-        bench.remove()
+        # 1. Classical P-256 key exchange group only -> rejected fail-closed
+        block:
+          let bench = newPeerBench(a.cert)
+          var peer = bench.startServer(["--p256-only"])
+          var lastCause = Opt.none(FailureCause)
+          let r = waitFor connect(
+            TlsTcpAddress(host: "127.0.0.1", port: peer.port),
+            clientContext(a),
+            expectRuntime(peerTrust(a, bench.cert), PeerId, fixedClock(nowPosix())),
+            keySigner(a.key, tlsClient),
+            fastConfig(10_000 * Slow),
+            onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
+              lastCause = Opt.some(f.cause),
+          )
+          check r.isErr
+          check lastCause == Opt.some(fcVersionMismatch)
+          let report = peer.finish()
+          checkpoint $report
+          check report.getOrDefault("handshake") == "failed"
+          bench.remove()
+        # 2. TLS_AES_128_GCM_SHA256 only -> rejected fail-closed
+        block:
+          let bench = newPeerBench(a.cert)
+          var peer = bench.startServer(["--aes128-only"])
+          var lastCause = Opt.none(FailureCause)
+          let r = waitFor connect(
+            TlsTcpAddress(host: "127.0.0.1", port: peer.port),
+            clientContext(a),
+            expectRuntime(peerTrust(a, bench.cert), PeerId, fixedClock(nowPosix())),
+            keySigner(a.key, tlsClient),
+            fastConfig(10_000 * Slow),
+            onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
+              lastCause = Opt.some(f.cause),
+          )
+          check r.isErr
+          check lastCause == Opt.some(fcVersionMismatch)
+          let report = peer.finish()
+          checkpoint $report
+          check report.getOrDefault("handshake") == "failed"
+          bench.remove()
+        # 3. Classical P-256 ECDSA certificate -> rejected fail-closed
+        block:
+          let bench = newPeerBench(a.cert, classical = true)
+          var peer = bench.startServer()
+          var lastCause = Opt.none(FailureCause)
+          let r = waitFor connect(
+            TlsTcpAddress(host: "127.0.0.1", port: peer.port),
+            clientContext(a),
+            expectRuntime(peerTrust(a, bench.cert), PeerId, fixedClock(nowPosix())),
+            keySigner(a.key, tlsClient),
+            fastConfig(10_000 * Slow),
+            onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
+              lastCause = Opt.some(f.cause),
+          )
+          check r.isErr
+          check lastCause == Opt.some(fcVersionMismatch)
+          let report = peer.finish()
+          checkpoint $report
+          check report.getOrDefault("handshake") == "failed"
+          bench.remove()
 
     test "[TRN-0399] [IMPL-DECISION G128] our client offers no ALPN to a pyOpenSSL server that would select one":
       if peerPython().len == 0:
@@ -1481,6 +1584,309 @@ suite "tls.erasure":
       disarmWipeAudit()
       wipe(data)
       wipe(marker)
+
+suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
+  test "[SPEC TRANSPORT §8.4] [PLAN-C5] BoringSSL refuses classical groups (X25519, P-256), TLS_AES_128_GCM_SHA256, and classical ECDSA P-256 signature algorithm with fcVersionMismatch":
+    let l = listen(b, Seen(), [a])
+    defer:
+      waitFor l.close()
+    for (tag, badCtx) in [
+      ("X25519", newTlsContextForTests(tlsClient, a.cert, groupsList = "X25519").get),
+      ("P-256", newTlsContextForTests(tlsClient, a.cert, groupsList = "P-256").get),
+      (
+        "AES128",
+        newTlsContextForTests(tlsClient, a.cert, tls13Ciphers = [CipherAes128GcmSha256]).get,
+      ),
+      (
+        "ECDSA-P256-sig",
+        newTlsContextForTests(tlsClient, a.cert, sigAlgs = [0x0403'u16]).get,
+      ),
+    ]:
+      checkpoint tag
+      let w = l.watched()
+      var clientCause = Opt.none(FailureCause)
+      let r = waitFor connect(
+        TlsTcpAddress(host: "127.0.0.1", port: l.localPort),
+        badCtx,
+        expectCheck(b),
+        keySigner(a.key, tlsClient),
+        fastConfig(),
+        onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
+          clientCause = Opt.some(f.cause),
+      )
+      badCtx.free()
+      check r.isErr
+      check clientCause == Opt.some(fcVersionMismatch)
+      check waitUntil(
+        proc(): bool =
+          w.got.len == 1,
+        2_000,
+      )
+      check w.got == @[failure(fcVersionMismatch)]
+
+  test "[SPEC TRANSPORT §8.4.1, §8.4.3] [PLAN-C5] logos.remote.tls-tcp sends/selects no ALPN; Open Admission profile requires exact ALPN and rejects missing or mismatched ALPN with fcVersionMismatch":
+    # 1. logos.remote.tls-tcp (alpn = "") selects no ALPN
+    block:
+      let seen = Seen()
+      let l = listen(b, seen, [a])
+      defer:
+        waitFor l.close()
+      let s = l.dial(a, b).get
+      check s.engine.alpnSelected == ""
+      let echoed = s.roundTrip(@[1'u8, 2, 3])
+      check echoed.isOk and echoed.get == @[1'u8, 2, 3]
+      waitFor s.close()
+      check waitUntil(
+        proc(): bool =
+          seen.alpn.len == 1,
+        2_000,
+      )
+      check seen.alpn == @[""]
+
+    # 2. Open Admission profile (alpn = TlsOpenTcpProfile) negotiates exact ALPN
+    let srvOpen = newTlsContext(tlsServer, b.cert, alpn = TlsOpenTcpProfile).get
+    let cliOpen = newTlsContext(tlsClient, a.cert, alpn = TlsOpenTcpProfile).get
+    let cliWrong = newTlsContextForTests(tlsClient, a.cert, alpn = "h2").get
+    defer:
+      srvOpen.free()
+      cliOpen.free()
+      cliWrong.free()
+
+    let seenOpen = Seen()
+    let lOpen = serve(
+      "127.0.0.1",
+      0,
+      srvOpen,
+      pinnedCheck([a]),
+      keySigner(b.key, tlsServer),
+      fastConfig(),
+      echoHandler(seenOpen),
+    ).get
+    defer:
+      waitFor lOpen.close()
+
+    # Exact match succeeds
+    block:
+      let s = waitFor connect(
+        TlsTcpAddress(host: "127.0.0.1", port: lOpen.localPort),
+        cliOpen,
+        expectCheck(b),
+        keySigner(a.key, tlsClient),
+        fastConfig(),
+      )
+      check s.isOk
+      if s.isOk:
+        check s.get.engine.alpnSelected == TlsOpenTcpProfile
+        let echoed = s.get.roundTrip(@[7'u8, 8])
+        check echoed.isOk and echoed.get == @[7'u8, 8]
+        waitFor s.get.close()
+      check waitUntil(
+        proc(): bool =
+          seenOpen.alpn.len == 1,
+        2_000,
+      )
+      check seenOpen.alpn == @[TlsOpenTcpProfile]
+
+    # Missing ALPN on client against Open Admission server -> fcVersionMismatch
+    block:
+      var cause = Opt.none(FailureCause)
+      let r = waitFor connect(
+        TlsTcpAddress(host: "127.0.0.1", port: lOpen.localPort),
+        clientContext(a),
+        expectCheck(b),
+        keySigner(a.key, tlsClient),
+        fastConfig(),
+        onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
+          cause = Opt.some(f.cause),
+      )
+      check r.isErr
+      check cause == Opt.some(fcVersionMismatch)
+
+    # Wrong ALPN on client against Open Admission server -> fcVersionMismatch
+    block:
+      var cause = Opt.none(FailureCause)
+      let r = waitFor connect(
+        TlsTcpAddress(host: "127.0.0.1", port: lOpen.localPort),
+        cliWrong,
+        expectCheck(b),
+        keySigner(a.key, tlsClient),
+        fastConfig(),
+        onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
+          cause = Opt.some(f.cause),
+      )
+      check r.isErr
+      check cause == Opt.some(fcVersionMismatch)
+
+    # Open Admission client against logos.remote.tls-tcp server (no ALPN) -> fcVersionMismatch
+    block:
+      let lNoAlpn = listen(b, Seen(), [a])
+      defer:
+        waitFor lNoAlpn.close()
+      var cause = Opt.none(FailureCause)
+      let r = waitFor connect(
+        TlsTcpAddress(host: "127.0.0.1", port: lNoAlpn.localPort),
+        cliOpen,
+        expectCheck(b),
+        keySigner(a.key, tlsClient),
+        fastConfig(),
+        onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
+          cause = Opt.some(f.cause),
+      )
+      check r.isErr
+      check cause == Opt.some(fcVersionMismatch)
+
+  test "[SPEC TRANSPORT §8.4] continuous notAfter enforcement terminates an idle open connection no later than peer or own certificate expiry":
+    # 1. Peer cert expires 2 seconds after issuance
+    block:
+      let now = nowPosix()
+      let shortClient = newParty(IdC, notBefore = now - 60, notAfter = now + 2)
+      defer:
+        shortClient.free()
+      let cCtx = newTlsContext(tlsClient, shortClient.cert).get
+      defer:
+        cCtx.free()
+      let t = enrolled([shortClient, b])
+      let seen = Seen()
+      let l = listen(b, seen, [], check = anyEnrolled(t, fixedClock(now)))
+      defer:
+        waitFor l.close()
+      let s = waitFor connect(
+        TlsTcpAddress(host: "127.0.0.1", port: l.localPort),
+        cCtx,
+        expectRuntime(t, b.id, fixedClock(now)),
+        keySigner(shortClient.key, tlsClient),
+        fastConfig(),
+      )
+      require s.isOk
+      let st = s.get
+      # Works before notAfter
+      let first = st.roundTrip(@[0x42'u8])
+      check first.isOk and first.get == @[0x42'u8]
+      # Stay idle across notAfter: continuous timer closes the stream automatically
+      check waitUntil(
+        proc(): bool =
+          st.isClosed and l.registry.len == 0,
+        5_000 * Slow,
+      )
+      check (waitFor st.writeFrame(@[0x43'u8])).isErr
+      waitFor st.close()
+
+    # 2. Server own cert expires 2 seconds after issuance
+    block:
+      let now = nowPosix()
+      let shortServer = newParty(IdC, notBefore = now - 60, notAfter = now + 2)
+      defer:
+        shortServer.free()
+      let sCtx = newTlsContext(tlsServer, shortServer.cert).get
+      defer:
+        sCtx.free()
+      let t = enrolled([a, shortServer])
+      let seen = Seen()
+      let l = serve(
+        "127.0.0.1",
+        0,
+        sCtx,
+        anyEnrolled(t, fixedClock(now)),
+        keySigner(shortServer.key, tlsServer),
+        fastConfig(),
+        echoHandler(seen),
+      ).get
+      defer:
+        waitFor l.close()
+      let s = waitFor connect(
+        TlsTcpAddress(host: "127.0.0.1", port: l.localPort),
+        clientContext(a),
+        expectRuntime(t, shortServer.id, fixedClock(now)),
+        keySigner(a.key, tlsClient),
+        fastConfig(),
+      )
+      require s.isOk
+      let st = s.get
+      check st.roundTrip(@[0x55'u8]).isOk
+      check waitUntil(
+        proc(): bool =
+          st.isClosed and l.registry.len == 0,
+        5_000 * Slow,
+      )
+      waitFor st.close()
+
+  test "[SPEC TRANSPORT §8.4] [SPEC RUNTIME §9.3.7] live SPKI and trust-anchor revocation closes affected open connections immediately while preserving unaffected ones and pure revision bumps":
+    let now = nowPosix()
+    let box = newTrustBox(enrolled([a, b, c]))
+    let seen = Seen()
+    let l = listen(b, seen, [], check = anyEnrolledBox(box, fixedClock(now)))
+    defer:
+      waitFor l.close()
+
+    let sa = waitFor connect(
+      TlsTcpAddress(host: "127.0.0.1", port: l.localPort),
+      clientContext(a),
+      expectRuntime(enrolled([a, b, c]), b.id, fixedClock(now)),
+      keySigner(a.key, tlsClient),
+      fastConfig(),
+    )
+    let sc = waitFor connect(
+      TlsTcpAddress(host: "127.0.0.1", port: l.localPort),
+      clientContext(c),
+      expectRuntime(enrolled([a, b, c]), b.id, fixedClock(now)),
+      keySigner(c.key, tlsClient),
+      fastConfig(),
+    )
+    require sa.isOk and sc.isOk
+    check sa.get.roundTrip(@[1'u8]).isOk
+    check sc.get.roundTrip(@[2'u8]).isOk
+    check l.registry.len == 2
+
+    # 1. Pure revision bump (rev 1 -> rev 2) with same SPKIs and anchors: both stay open!
+    let snapRev2 = snapshotOf(
+      [a, b, c],
+      [
+        activeRecord(a, revision = 2),
+        activeRecord(b, revision = 2),
+        activeRecord(c, revision = 2),
+      ],
+    )
+    box.snap = snapRev2
+    check (waitFor l.registry.recheckTrust(snapRev2)) == 0
+    check l.registry.len == 2
+    check sa.get.roundTrip(@[3'u8]).isOk
+    check sc.get.roundTrip(@[4'u8]).isOk
+
+    # 2. SPKI replacement/revocation for `a`: closes `a` immediately, keeps `c` open!
+    let aReplacement = newParty(a.id)
+    defer:
+      aReplacement.free()
+    let snapRevokeA = snapshotOf(
+      [aReplacement, b, c],
+      [
+        activeRecord(aReplacement, revision = 3),
+        activeRecord(b, revision = 2),
+        activeRecord(c, revision = 2),
+      ],
+    )
+    box.snap = snapRevokeA
+    check (waitFor l.registry.recheckTrust(snapRevokeA)) == 1
+    check l.registry.len == 1
+    let aReadFut = sa.get.readFrame()
+    check (waitFor aReadFut.withTimeout(milliseconds(1_000)))
+    if aReadFut.completed:
+      let aRead = aReadFut.read()
+      check aRead.isErr or aRead.get.isNone # close_notify or error
+    else:
+      waitFor aReadFut.cancelAndWait()
+    check sc.get.roundTrip(@[5'u8]).isOk
+
+    # 3. Anchor withdrawal for `c`: closes `c` immediately!
+    let snapDropC = snapshotOf(
+      [aReplacement, b],
+      [activeRecord(aReplacement, revision = 3), activeRecord(b, revision = 2)],
+    )
+    box.snap = snapDropC
+    check (waitFor l.registry.recheckTrust(snapDropC)) == 1
+    check l.registry.len == 0
+
+    waitFor sa.get.close()
+    waitFor sc.get.close()
 
 freeContexts()
 for p in [a, b, c]:

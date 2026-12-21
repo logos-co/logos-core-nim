@@ -43,11 +43,13 @@ from ../directstatic import InProcessRemote
 when InProcessRemote:
   import std/tables
   import logos_sdk_common/base/wipe
-  from ../transport/tls/p256 import P256Key, fromPkcs8, spkiDer, free
+  from ../transport/tls/mldsa65 import MlDsa65Key, fromPkcs8, spkiDer, free
   from ../transport/tls/signing import TlsRole, SignResult
   from ../transport/tls/signsvc import
     ProcessSigning, SignCount, newProcessSigning, signWith, monoNs
   from ../transport/tls/x509 import readCertificate
+from ../remote/carrier import LcnRchMessage, LcnRchMessageKind, decode, snapshotOf
+from ../transport/tls/trust import RecordStatus, rsActive, runtimes, record
 from ./remoterecords import addressKey, addressText, isQuic, tlsTcp
 from ../transport/tls/params import defaultTlsConfig
 from ../crypto/cose import MaxCoseKidBytes
@@ -113,14 +115,14 @@ type
     ## [G125 (b); CAP-0230, CAP-0401] In-process `logos.remote.tls-tcp`
     ## credential loaded and validated at `create`; key freed/wiped at `destroy`.
     when InProcessRemote:
-      key: P256Key
+      key: MlDsa65Key
       certificate: seq[byte]
 
   InProcSignBox = object
     ## [G125 (b) A-C5] Per-process signing rate-limit table owned by the
     ## in-process remote supervisor's `signThread` and cleared on `signEnd`.
     when InProcessRemote:
-      key: P256Key ## borrowed from `HostRuntime.inProcCred`
+      key: MlDsa65Key ## borrowed from `HostRuntime.inProcCred`
       limits: Table[uint64, ProcessSigning]
       count: SignCount
 
@@ -319,7 +321,7 @@ proc runtimeCreate*(
           clear(box.key)
           freeShared(box)
         return answer(ecInvalidParams, "remote.in_process certificate: " & error)
-      var keyBytes = readPrivateFile("remote.in_process.key_file", ip.keyFile, 1024).valueOr:
+      var keyBytes = readPrivateFile("remote.in_process.key_file", ip.keyFile, 8192).valueOr:
         if box != nil:
           clear(box.key)
           freeShared(box)
@@ -1478,3 +1480,47 @@ proc runtimeRevokeProtectedGrant*(
   if dir.len == 0:
     return err(caError(CaCode.Authority_unavailable))
   revokeProtectedFor(dir, source, grantId, reason)
+
+proc runtimeUpdateRemoteTrust*(
+    rt: ptr LogosRuntimeHandle, snapshot: openArray[byte]
+): Result[void, EngineError] =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] In-process hosts only: validates and
+  ## applies a live protected `lcn.rch_snapshot` trust update to the running
+  ## remote listeners, targets, inbound RC verifier, and outbound source actor,
+  ## immediately closing open connections whose peer SPKI or trust anchor is no
+  ## longer authorized while preserving unaffected connections.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let msg = LcnRchMessage.decode(snapshot).valueOr:
+    return
+      err(engineError(ecInvalidParams, "remote snapshot does not decode: " & error))
+  if msg.kind != LcnRchMessageKind.lcn_Rch_snapshot:
+    return
+      err(engineError(ecInvalidParams, "remote snapshot is not an lcn.rch_snapshot"))
+  let parsed = snapshotOf(msg.arm_lcn_Rch_snapshot).valueOr:
+    return err(engineError(ecInvalidParams, "remote snapshot does not check: " & error))
+  var enrolled: seq[string]
+  for id in parsed.runtimes:
+    let rec = parsed.record(id)
+    if rec.isSome and rec.get.status == rsActive:
+      enrolled.add(id)
+  let h = hostOf(rt)
+  var
+    sup: RemoteSupervisor = nil
+    rrc: RemoteRc = nil
+    rsrc: RemoteSrc = nil
+  withLock h.lock:
+    if h.engine == nil:
+      return err(engineError(ecNotReady, "the Runtime has not started"))
+    sup = h.remote
+    rrc = h.remoteRc
+    rsrc = h.remoteSrc
+  if sup == nil:
+    return err(engineError(ecNotReady, "remote transport is not active"))
+  let snapCopy = @snapshot
+  if rrc != nil:
+    rrc.updateTrust(snapCopy)
+  if rsrc != nil:
+    rsrc.updateTrust(enrolled)
+  sup.updateTrust(snapCopy)
+  ok()

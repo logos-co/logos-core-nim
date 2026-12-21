@@ -31,12 +31,15 @@ proc start(args: openArray[string]): Peer =
     captureStdout = true,
   )
 
-proc newPeerBench*(ownCert: seq[byte]): PeerBench =
+proc newPeerBench*(ownCert: seq[byte], classical = false): PeerBench =
   ## The peer makes its key and certificate; ours is left for it to pin.
   result.dir = createTempDir("lcn-tlspeer", "")
   result.ownCert = result.dir / "own.der"
   writeFile(result.ownCert, ownCert)
-  var keygen = start(["keygen", result.dir])
+  var kgArgs = @["keygen", result.dir]
+  if classical:
+    kgArgs.add("--classical")
+  var keygen = start(kgArgs)
   doAssert keygen.waitPeer(30_000 * Slow) == 0, "tlspeer.py keygen failed"
   let der = readFile(result.dir / "cert.der")
   result.cert = @(der.toOpenArrayByte(0, der.high))

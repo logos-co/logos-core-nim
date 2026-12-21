@@ -655,6 +655,10 @@ type
     authorityChanged*: proc(src: pointer) {.nimcall, gcsafe, raises: [].}
       ## [G574; CA l.929-943] What the authority decided may no longer hold.
       ## Runtime thread; it returns at once.
+    revokeRoute*:
+      proc(src: pointer, consumer, routeId: string) {.nimcall, gcsafe, raises: [].}
+      ## [SPEC RUNTIME §9.3.8] Tells `remotesrc` to close session legs and mark
+      ## a route `rtRevoked` after `engine.nim` already committed `rtRevoked`.
     hasRoute*: proc(src: pointer, consumer, routeId: string): bool {.
       nimcall, gcsafe, raises: []
     .}
@@ -665,7 +669,8 @@ type
       src: pointer,
       consumer, attempt, targetRuntime, host: string,
       port: uint16,
-      isQuic: bool,
+      serverName, profile: string,
+      bindingBytes: seq[byte],
       expectedRoot: Digest,
       outBinding: ptr LogosRuntimeControlBinding,
       outAdmissionValidUntil: ptr uint64,
@@ -1519,6 +1524,16 @@ type
     localTicket*: seq[byte] ## [G416] rqMaterializeRemote: 32-byte one-time local ticket
     accessBytes*: seq[byte] ## [G416] rqMaterializeRemote: encoded route_access
     expiresAt*: Opt[uint64] ## [G416] rqMaterializeRemote: remote route expiry
+    remoteUseTarget*: string
+      ## [SPEC RUNTIME §9.3.8] rqMaterializeRemote: target Runtime id
+    remoteUseBinding*: seq[byte]
+      ## [SPEC RUNTIME §9.3.8] rqMaterializeRemote: canonical invocation binding
+    remoteUseIssuedAt*: uint64
+      ## [SPEC RUNTIME §9.3.8] rqMaterializeRemote: remote_use_scope issued_at
+    remoteUseUntil*: Opt[uint64]
+      ## [SPEC RUNTIME §9.3.8] rqMaterializeRemote: remote_use_scope valid_until
+    remoteUseGrants*: seq[string]
+      ## [SPEC RUNTIME §9.3.8] rqMaterializeRemote: remote_use_scope grants
     packagePin*: PackagePin ## [5-8 D1(b)] rqSetPackagePin: exact package pin
     persistentState*: bool ## [5-8 D1(b)] rqSetPackagePin: fresh state assignment
     pinPlacement*: string ## [G1139; D1-C1] rqSetPackagePin: `"process"` or `"sandbox"`

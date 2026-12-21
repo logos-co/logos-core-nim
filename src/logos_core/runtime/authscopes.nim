@@ -226,6 +226,15 @@ proc accessScope(q: AuthzRequest, runtimeId: string): Result[Scope, string] =
     return err("no provider-access scope for " & $q.action)
   ok(toScope(s))
 
+proc remoteUseScope(q: AuthzRequest): Result[Scope, string] =
+  ## [SPEC CA §3.7; RUNTIME §9.3.8; PLAN-C1] Exact `remote_use_scope` built
+  ## from the canonical deterministic-CBOR `remote_binding_input`.
+  if q.binding.len == 0:
+    return err("a remote-use request carries no binding input")
+  let inp = LogosNSCapabilityAuthorityRemoteBindingInput.decode(q.binding).valueOr:
+    return err("the remote-use binding input does not decode: " & error)
+  ok(toScope(RemoteUseScope(binding: inp)))
+
 proc evaluateRequest*(
     q: AuthzRequest, runtimeId: string
 ): Result[EvaluateRequest, string] =
@@ -242,6 +251,8 @@ proc evaluateRequest*(
       ?executionScope(q, runtimeId, MeActionKind.Stop)
     of aaRoute, aaCall, aaPublishEvent, aaSubscribeEvent, aaDiscover:
       ?accessScope(q, runtimeId)
+    of aaRemoteUse:
+      ?remoteUseScope(q)
   var scopes = @[scope]
   if q.action == aaExecute:
     # [TF-32 interim; G217 amended] One permission scope per saved setting.
@@ -299,6 +310,9 @@ proc keepsRoute(scopes: openArray[Scope]): bool =
       return true
   false
 
+proc remoteUseOnly(scopes: openArray[Scope]): bool =
+  scopes.len > 0 and scopes.len == 1 and scopes[0].kind == skRemoteUse
+
 proc requestPlacement(scopes: openArray[Scope]): string =
   for s in scopes:
     if s.kind == skExecution and s.me.placements.isSome and s.me.placements.get.len == 1:
@@ -326,7 +340,9 @@ proc enforceable(s: Scope, profile: PermissionProfile, reqPlacement = ""): bool 
         @[PermissionSetting(permission: s.pm.permission, constraints: s.pm.constraints)]
       ).isOk
     true
-  of skRemoteTrust, skRemoteUse, skAdmission:
+  of skRemoteUse:
+    true
+  of skRemoteTrust, skAdmission:
     false
   of skExecution:
     # [plan §2.11; G272; Track B] `direct`, `local-transport` with `process`,
@@ -414,6 +430,13 @@ proc checkDecision*(
     if keepsRoute(request.scopes) and d.valid_until.isNone:
       # [SPEC CA l.284; RUNTIME l.3066-3070; S8b-2 interim (TF-33)]
       return err("a route allow without valid_until")
+    if remoteUseOnly(request.scopes):
+      # [SPEC CA §3.7; PLAN-C1; Owner A4] remote_use_scope-only decisions MUST
+      # omit commitment and MUST carry valid_until for ongoing enforcement.
+      if d.commitment.isSome:
+        return err("a remote_use_scope-only allow must omit commitment")
+      if d.valid_until.isNone:
+        return err("a remote_use_scope allow without valid_until")
   ok()
 
 proc readDecision*(

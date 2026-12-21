@@ -245,6 +245,7 @@ type
     subEnd: SubscriptionEndSlot ## [SPEC INTERFACE §2.5 l.1476] (`subend`)
     obsRunner: int
     held: bool ## returned to the module and not released
+    remoteSrc: bool ## [SPEC RUNTIME §9.3.8] source-side remote route handle
     closeSent: bool
     calls: ptr CallWait
     subs: ptr LSub
@@ -1179,9 +1180,48 @@ proc consumerEvent(ev: sink IoEvent, ctx: pointer) {.nimcall, gcsafe, raises: []
 # Jobs ------------------------------------------------------------------------------------
 
 proc runDrain(l: ptr HLink, s: ptr LSub) =
-  ## [G178] One subscription's Events, in order, one handler at a time.
+  ## [G178; SPEC RUNTIME §9.3.8] One subscription's Events, in order, one
+  ## handler at a time. On source-side remote routes (`l.remoteSrc`), each
+  ## delivery verifies current `remote_use_scope` authority via `admit(5)`
+  ## before popping `s.head`, holding events in order while invalidated or
+  ## temporarily unavailable and resuming on fresh allow.
   let me = getThreadId()
   while true:
+    var needGate = false
+    withLock cl:
+      if s.gone or not s.active or s.paused or l.hasRouteCause or s.head == nil:
+        s.draining = false
+        if s.gone and not s.keep:
+          freeShared(s)
+        broadcast(cc)
+        return
+      needGate = l.remoteSrc
+    if needGate:
+      let adm = l.admit(5'u8, "")
+      if adm.failed:
+        if adm.code == uint8(ord(ecNotAuthorised)):
+          var stopNow = false
+          withLock cl:
+            stopNow =
+              s.gone or not s.active or s.paused or l.hasRouteCause or s.head == nil or
+              calloutsClosed
+            if stopNow:
+              s.draining = false
+              if s.gone and not s.keep:
+                freeShared(s)
+              broadcast(cc)
+          if stopNow:
+            return
+          # Temporary CA evaluation failure before valid_until: keep queued events
+          # in order without popping and re-check until allow or route termination.
+          sleep(25)
+          continue
+        withLock cl:
+          s.draining = false
+          if s.gone and not s.keep:
+            freeShared(s)
+          broadcast(cc)
+        return
     var e: ptr QEvent
     var deliver = true
     withLock cl:
@@ -2222,6 +2262,7 @@ proc materialize*(
   l.root = root
   l.schema = sharedBytes(input)
   l.schemaLen = input.len
+  l.remoteSrc = remoteLeg
   l.refs = 1
   var cmd: IoCommand
   var started: Result[void, string]

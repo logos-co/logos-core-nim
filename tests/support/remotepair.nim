@@ -105,8 +105,8 @@ when defined(posix) or defined(windows):
   ): SignResult {.nimcall, gcsafe, raises: [].} =
     if role notin {tlsServer, tlsClient} or checkSignInput(role, alg, input).isErr:
       return refused()
-    let key {.cursor.} = cast[P256Key](data)
-    let sig = signP256(key, input)
+    let key {.cursor.} = cast[MlDsa65Key](data)
+    let sig = signMlDsa65(key, input)
     if sig.isErr:
       unavailable()
     else:
@@ -301,12 +301,32 @@ when defined(posix) or defined(windows):
     )
     encode(pol).tryGet
 
+  proc remoteUseBinding*(
+      targetRuntimeId: string,
+      port: uint16,
+      host = "127.0.0.1",
+      serverName = Opt.none(string),
+      profile = "logos.remote.tls-tcp",
+  ): LcnApRemoteBinding =
+    LcnApRemoteBinding(
+      runtime_instance_id: targetRuntimeId,
+      address: LcnApRemoteAddress(
+        kind: LcnApRemoteAddressKind.Tls_tcp,
+        arm_Tls_tcp: LcnApRemoteAddressARTlsTcpMap(
+          host: host, port: port, server_name: serverName, profile: profile
+        ),
+      ),
+    )
+
   proc buildSourcePolicy*(
       targetRuntimeId: string,
       allowRemoteRc = true,
       denyProviderRoot = Opt.none(Digest),
       narrowRemoteRc = false,
       allowProviderRoots: seq[Digest] = @[],
+      targetPort: uint16 = 0,
+      remoteUseBindings: seq[LcnApRemoteBinding] = @[],
+      remoteUseTtlMs = Opt.none(uint64),
   ): seq[byte] =
     var localScopes: seq[LcnApScope] = @[
       LcnApScope(
@@ -337,14 +357,35 @@ when defined(posix) or defined(windows):
           ),
         )
       )
-    if allowRemoteRc:
-      var rrc = LcnApRuntimeControl(runtimes: Opt.some(@[targetRuntimeId]))
-      if narrowRemoteRc:
-        rrc.methods =
-          Opt.some(@[LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: "get_self")])
+    if allowRemoteRc and not narrowRemoteRc:
+      if remoteUseBindings.len > 0:
+        for b in remoteUseBindings:
+          localScopes.add(
+            LcnApScope(
+              kind: LcnApScopeKind.lcn_Ap_remote_use,
+              arm_lcn_Ap_remote_use: LcnApRemoteUse(binding: b),
+            )
+          )
+      elif targetPort > 0:
+        localScopes.add(
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_remote_use,
+            arm_lcn_Ap_remote_use:
+              LcnApRemoteUse(binding: remoteUseBinding(targetRuntimeId, targetPort)),
+          )
+        )
+    elif allowRemoteRc and narrowRemoteRc and targetPort > 0:
+      # Different port than the target: exact binding mismatch denies remote_use_scope.
+      let wrongPort =
+        if targetPort == 65535'u16:
+          65534'u16
+        else:
+          targetPort + 1'u16
       localScopes.add(
         LcnApScope(
-          kind: LcnApScopeKind.lcn_Ap_runtime_control, arm_lcn_Ap_runtime_control: rrc
+          kind: LcnApScopeKind.lcn_Ap_remote_use,
+          arm_lcn_Ap_remote_use:
+            LcnApRemoteUse(binding: remoteUseBinding(targetRuntimeId, wrongPort)),
         )
       )
     sortScopes(localScopes)
@@ -377,7 +418,10 @@ when defined(posix) or defined(windows):
       )
     sortRules(rules)
     let pol = LcnAuthorityPolicy(
-      source: "test-source", decision_validity_ms: Opt.some(600_000'u64), rules: rules
+      source: "test-source",
+      decision_validity_ms: Opt.some(600_000'u64),
+      remote_use_decision_ttl_ms: remoteUseTtlMs,
+      rules: rules,
     )
     encode(pol).tryGet
 

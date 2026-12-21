@@ -447,6 +447,8 @@ proc whatOf(s: Scope): string =
       "stop"
     else:
       "execute"
+  of skRemoteUse:
+    "remote-use"
   else:
     "?"
 
@@ -510,6 +512,8 @@ proc broadened(s: Scope): Scope =
     result.rc.methods = Opt.none(seq[seq[byte]])
   of skExecution:
     result.me.instance = Opt.none(string)
+  of skRemoteUse:
+    result.ru.binding.runtime_instance_id = "00000000-0000-4000-8000-000000000000"
   else:
     discard
 

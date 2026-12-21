@@ -22,11 +22,9 @@
 ##   stops is not awaited, so its descriptor can stay until the process ends
 ##   (G1006).
 ## - Immediate close of active TLS streams and `socketpair` legs on
-##   listener/export disable, route revocation and stop-deadline cancellation
-##   (A-C7). Remote trust is read at start and does not change while the
-##   Runtime runs, so an enrollment's revocation or conflict takes effect at
-##   the next start; nothing closes sessions for it at run time (G1007).
-## - What the form gives up (G1003; owner decision B1 on mobile): the P-256
+##   listener/export disable, route revocation, live trust updates (SPKI /
+##   trust-anchor revocation), and stop-deadline cancellation (A-C7).
+## - What the form gives up (G1003; owner decision B1 on mobile): the ML-DSA-65
 ##   key, the signer, the TLS record parser and every `direct_static` module
 ##   share one address space, so a memory error in any of them reaches the
 ##   key (SECURITY l.203-204). Desktop keeps G410: no TLS process holds it.
@@ -106,6 +104,7 @@ type
     icFacadeStop
     icTargetDrop
     icPost
+    icUpdateTrust
 
   InProcCmd = object
     case kind: InProcCmdKind
@@ -136,6 +135,8 @@ type
     of icPost:
       postRun: uint64
       postBodies: seq[seq[byte]]
+    of icUpdateTrust:
+      uSnap: seq[byte]
 
   InProcSignJob = object
     stop: bool
@@ -840,6 +841,20 @@ proc drainCmds(st: LoopState) =
     of icPost:
       if not st.shutting:
         st.handlePost(cmd.postRun, cmd.postBodies)
+    of icUpdateTrust:
+      if not st.shutting:
+        let snapMsg = LcnRchMessage.decode(cmd.uSnap)
+        if snapMsg.isOk and snapMsg.get.kind == LcnRchMessageKind.lcn_Rch_snapshot:
+          let parsed = snapshotOf(snapMsg.get.arm_lcn_Rch_snapshot)
+          if parsed.isOk:
+            let snap = parsed.get
+            st.trust = snap
+            for lst in st.listeners.values:
+              if lst.core != nil and not lst.stopping:
+                asyncSpawn lst.core.applyTrust(snap)
+            for tgt in st.targets.values:
+              if tgt.core != nil and not tgt.stopping:
+                asyncSpawn tgt.core.applyTrust(snap)
 
 proc onStopTick(arg: pointer) {.gcsafe, raises: [].} =
   let st = curLoopState
@@ -1036,6 +1051,10 @@ proc startListener*(
 proc stopListener*(s: InProcSupervisor, key: seq[byte]) =
   if s != nil:
     discard s.sendCmd(InProcCmd(kind: icStopListener, stopKey: key))
+
+proc updateTrust*(s: InProcSupervisor, snapshot: seq[byte]) =
+  if s != nil:
+    discard s.sendCmd(InProcCmd(kind: icUpdateTrust, uSnap: snapshot))
 
 proc acquireTarget*(
     s: InProcSupervisor, runtime: string, key = ""

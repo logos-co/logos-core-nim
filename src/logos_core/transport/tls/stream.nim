@@ -14,6 +14,7 @@
 {.push raises: [].}
 
 import std/deques
+from std/times import getTime, toUnix, nanosecond
 import chronos
 import results
 import ../framing
@@ -21,7 +22,7 @@ from ../envelope import Message, MessageKind, toCbor
 import logos_sdk_common/base/[testhooks, wipe]
 import logos_sdk_common/cbor
 from logos_sdk_common/iface/outcome import ErrorCode, InvocationFailure
-import ./[engine, params, signing]
+import ./[engine, params, signing, trust]
 when defined(windows):
   import ../io/[sock, watch, winasync]
 
@@ -66,6 +67,11 @@ type
     closed: bool
     registry: StreamRegistry
     failedAs: HandshakeFailure ## [G571] why `establish` failed
+    expiryTimer: TimerCallback ## [SPEC TRANSPORT §8.4] continuous `notAfter` timer
+    expiresMono: Moment ## monotonic deadline immune to wall-clock rollback
+    hasExpiryMono: bool
+    deadlineSec: int64 ## earliest `notAfter` (POSIX seconds), 0 if none
+    certExpired: bool
 
   TlsFrame* = ref object
     ## One TRANSPORT §2.1 frame body read from a stream. It is handed over by
@@ -172,8 +178,9 @@ proc pump(s: TlsStream) {.async: (raises: []).} =
   s.inEvent.fire()
 
 proc waitIn(s: TlsStream, seen: int) {.async: (raises: [CancelledError]).} =
-  ## Until input fed after `seen`, or the end of the input.
-  while s.fed == seen and not s.eof:
+  ## Until input fed after `seen`, the end of the input, certificate expiry, or close.
+  while s.fed == seen and not s.eof and not s.certExpired and not s.closed and
+      not s.closing:
     s.inEvent.clear()
     await s.inEvent.wait()
 
@@ -213,6 +220,8 @@ proc flush(s: TlsStream, wait = false) {.async: (raises: [CancelledError, TlsErr
 
 proc handshake(s: TlsStream) {.async: (raises: [CancelledError, TlsError]).} =
   while true:
+    if s.closed or s.closing:
+      raise newException(TlsError, "handshake: closed")
     let seen = s.fed
     case s.engine.advance()
     of prEstablished:
@@ -256,7 +265,11 @@ proc release(s: TlsStream) {.async: (raises: []).} =
   if s.closed:
     return
   s.closed = true
+  if s.expiryTimer != nil:
+    clearTimer(s.expiryTimer)
+    s.expiryTimer = nil
   s.registry.remove(s)
+  s.inEvent.fire()
   s.spaceEvent.fire() # a reader held back by `readBound` has no input to end it
   when defined(windows):
     if s.winTr != nil:
@@ -277,6 +290,69 @@ proc release(s: TlsStream) {.async: (raises: []).} =
 proc startDriver(s: TlsStream) =
   s.reader = s.pump()
 
+proc close*(s: TlsStream) {.async: (raises: []).}
+
+const MaxCertTimerStepMs = 86_400_000'i64 ## 24 h step so timers never overflow
+
+proc nowWallMs(): int64 =
+  let t = getTime()
+  t.toUnix() * 1000 + int64(t.nanosecond div 1_000_000)
+
+proc armCertExpiry(s: TlsStream): bool {.gcsafe.} =
+  ## [SPEC TRANSPORT §8.4] Computes earliest `notAfter` across verified peer
+  ## cert chain + own certificate and arms a monotonic timer that terminates
+  ## the stream no later than `notAfter` (immune to wall-clock rollback).
+  var deadline = 0'i64
+  if s.engine.peer.notAfter > 0:
+    deadline = s.engine.peer.notAfter
+  if s.engine.ownNotAfter > 0 and (deadline == 0 or s.engine.ownNotAfter < deadline):
+    deadline = s.engine.ownNotAfter
+  if deadline <= 0:
+    return true
+  s.deadlineSec = deadline
+  let remMs = deadline * 1000 - nowWallMs()
+  if remMs <= 0:
+    s.certExpired = true
+    return false
+  let stepMs = min(remMs, MaxCertTimerStepMs)
+  if remMs <= MaxCertTimerStepMs:
+    s.expiresMono = Moment.fromNow(milliseconds(remMs))
+    s.hasExpiryMono = true
+  proc onTick(udata: pointer) {.gcsafe, raises: [].} =
+    s.expiryTimer = nil
+    if s.closed or s.closing:
+      return
+    if s.hasExpiryMono and Moment.now() >= s.expiresMono:
+      s.certExpired = true
+      s.inEvent.fire()
+      asyncSpawn s.close()
+      return
+    let left = s.deadlineSec * 1000 - nowWallMs()
+    if left <= 0:
+      s.certExpired = true
+      s.inEvent.fire()
+      asyncSpawn s.close()
+      return
+    let nextStep = min(left, MaxCertTimerStepMs)
+    if left <= MaxCertTimerStepMs and not s.hasExpiryMono:
+      s.expiresMono = Moment.fromNow(milliseconds(left))
+      s.hasExpiryMono = true
+    s.expiryTimer = setTimer(Moment.fromNow(milliseconds(nextStep)), onTick)
+
+  s.expiryTimer = setTimer(Moment.fromNow(milliseconds(stepMs)), onTick)
+  true
+
+proc certHasExpired(s: TlsStream): bool =
+  if s.certExpired:
+    return true
+  if s.hasExpiryMono and Moment.now() >= s.expiresMono:
+    s.certExpired = true
+    return true
+  if s.deadlineSec > 0 and nowWallMs() >= s.deadlineSec * 1000:
+    s.certExpired = true
+    return true
+  false
+
 proc establish(
     s: TlsStream
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
@@ -286,12 +362,16 @@ proc establish(
   var failure = ""
   try:
     await s.handshake().wait(milliseconds(s.cfg.handshakeTimeoutMs))
-    let b = s.engine.channelBinding()
-    if b.isErr:
-      failure = b.error
-      s.failedAs = HandshakeFailure(cause: fcLocal)
+    if not s.armCertExpiry():
+      failure = "certificate expired at handshake completion"
+      s.failedAs = HandshakeFailure(cause: fcAuthentication, step: Opt.some(6))
     else:
-      s.binding = b.get
+      let b = s.engine.channelBinding()
+      if b.isErr:
+        failure = b.error
+        s.failedAs = HandshakeFailure(cause: fcLocal)
+      else:
+        s.binding = b.get
   except AsyncTimeoutError:
     failure = "handshake: no answer within " & $s.cfg.handshakeTimeoutMs & " ms"
     s.failedAs = HandshakeFailure(cause: fcTimeout)
@@ -403,6 +483,9 @@ proc readFrame*(
   ## nothing is read but its prefix. ProtocolError INVALID_PARAMS is the last
   ## frame sealed, which `close` sends.
   while true:
+    if s.certHasExpired():
+      asyncSpawn s.close()
+      return err("certificate expired")
     if s.ready.len > 0:
       return ok(Opt.some(s.ready.popFirst()))
     if s.closed or s.closing:
@@ -439,6 +522,9 @@ proc sealFrame(s: TlsStream, body: openArray[byte]): Result[void, string] =
   ## Hands one frame to the engine, which seals it into records, and erases
   ## the framed copy. [SPEC TRANSPORT §8.6] A frame that would pass `writeBound`
   ## while earlier output waits is refused before anything is sealed.
+  if s.certHasExpired():
+    asyncSpawn s.close()
+    return err("certificate expired")
   if s.closed or s.closing:
     return err("closed")
   if s.framingError.len > 0:
@@ -942,13 +1028,36 @@ proc handshakesInProgress*(l: TlsListener): int =
 proc closePeer*(
     r: StreamRegistry, runtime: string
 ): Future[int] {.async: (raises: []).} =
-  ## [SPEC TRANSPORT §8.4.1] l.1261-1262: closes every open stream of
-  ## `runtime`; the number closed.
+  ## [SPEC TRANSPORT §8.4.1] Closes every open stream of `runtime`; returns
+  ## the number closed.
   if r == nil:
     return 0
   var victims: seq[TlsStream] = @[]
   for s in r.streams:
     if s.engine.peer.runtime == runtime:
+      victims.add(s)
+  for s in victims:
+    await s.close()
+  victims.len
+
+proc recheckTrust*(
+    r: StreamRegistry,
+    snap: TrustSnapshot,
+    profile = TlsTcpProfile,
+    requireUniqueSpki = true,
+): Future[int] {.async: (raises: []).} =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Sweeps every open stream against an
+  ## updated `TrustSnapshot`, immediately closing streams whose peer SPKI or
+  ## trust anchor is no longer authorized while leaving unaffected streams
+  ## (e.g., pure revision bump or key overlap) open.
+  if r == nil:
+    return 0
+  var victims: seq[TlsStream] = @[]
+  for s in r.streams:
+    let p = s.engine.peer
+    if not snap.stillAuthorizes(
+      p.runtime, p.anchor, p.spki, p.certDer, profile, requireUniqueSpki
+    ):
       victims.add(s)
   for s in victims:
     await s.close()

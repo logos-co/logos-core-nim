@@ -1,8 +1,8 @@
 ## Shared TLS CertificateVerify signing core (DECISIONS G323, G409, G410, G125 (b)).
 ##
-## Libcrypto-only (`p256.nim`, zero `libssl` symbols): enforces `checkSignInput`
+## Libcrypto-only (`mldsa65.nim`, zero `libssl` symbols): enforces `checkSignInput`
 ## for the fixed `TlsRole` and a per-process / per-worker token-bucket `RateLimit`
-## (100 signatures/s, burst 200) before signing with the Runtime's P-256 TLS key.
+## (100 signatures/s, burst 200) before signing with the Runtime's ML-DSA-65 TLS key.
 ## Shared by the in-process remote supervisor (`runtime/remoteinproc.nim`) and
 ## available to `logosd` / `logos_keyholder` without pulling `libssl`.
 
@@ -10,9 +10,9 @@
 
 import std/monotimes
 import results
-import ./[p256, signing]
+import ./[mldsa65, signing]
 
-export p256, signing, results
+export mldsa65, signing, results
 
 const
   HolderRate* = 100 ## [IMPL] key holder signatures per second
@@ -59,7 +59,7 @@ func newProcessSigning*(role: TlsRole): ProcessSigning =
   ProcessSigning(role: role, limit: newRateLimit(ProcessRate, ProcessBurst))
 
 proc signWith*(
-    key: P256Key,
+    key: MlDsa65Key,
     role: TlsRole,
     alg: uint16,
     input: openArray[byte],
@@ -67,12 +67,13 @@ proc signWith*(
     count: var SignCount,
     now: int64,
 ): SignResult =
-  ## [G323, G410] Refused over the rate limit or when `checkSignInput` refuses
-  ## `input` for `role`; otherwise signs with `key` (`ecdsa_secp256r1_sha256`).
+  ## [SPEC TRANSPORT §8.4; G323, G410] Refused over the rate limit or when
+  ## `checkSignInput` refuses `input` for `role`; otherwise signs with `key`
+  ## (`mldsa65`).
   if not limit.take(now) or checkSignInput(role, alg, input).isErr:
     inc count.refused
     return refused()
-  let sig = signP256(key, input).valueOr:
+  let sig = signMlDsa65(key, input).valueOr:
     return unavailable()
   inc count.signed
   signed(sig)

@@ -140,8 +140,8 @@ when defined(posix) or defined(windows):
     ## As a key holder: the server role's CertificateVerify inputs only.
     if role != tlsServer or checkSignInput(role, alg, input).isErr:
       return refused()
-    let key {.cursor.} = cast[P256Key](data)
-    let sig = signP256(key, input)
+    let key {.cursor.} = cast[MlDsa65Key](data)
+    let sig = signMlDsa65(key, input)
     if sig.isErr:
       unavailable()
     else:
@@ -1392,7 +1392,7 @@ when defined(posix) or defined(windows):
           activeRecord(a),
           activeRecord(c),
           activeRecord(expired),
-          EnrollmentRecord(runtime: revoked.id, revision: 2, status: rsRevoked),
+          TrustRecord(runtime: revoked.id, revision: 2, status: rsRevoked),
         ],
       )
     ).encode.get
@@ -1703,15 +1703,15 @@ when defined(posix) or defined(windows):
       check fold.flush().len == 0
 
     test "[DECISIONS G571] a handshake_failed report carries its key and count; a count of 0, or a step its cause does not take, lacks or allows, is malformed, which ends the process":
-      # The 15 keys of the bound: authentication with steps 0, 1, 2 and 4 to 10,
-      # enrollment with 3, and the four causes without a step.
+      # The 16 keys of the bound: authentication with steps 0, 1, 2 and 4 to 10,
+      # enrollment with 3, and the five causes without a step (including version_mismatch).
       var keys: seq[HandshakeFailure]
       for cause in FailureCause:
         for step in -1 .. 255:
           let k = failure(cause, step)
           if k.stepOk:
             keys.add(k)
-      check keys.len == 15
+      check keys.len == 16
       for k in keys:
         let back = carrier.decodeMessage(handshakeFailed(k, 7).encode.get).get
         check back.kind == LcnRchMessageKind.lcn_Rch_handshake_failed
@@ -2243,7 +2243,7 @@ when defined(posix) or defined(windows):
           snapshotOf(
             [a, c],
             [
-              EnrollmentRecord(runtime: a.id, revision: 1, status: rsRevoked),
+              TrustRecord(runtime: a.id, revision: 1, status: rsRevoked),
               activeRecord(c),
             ],
           ),

@@ -68,6 +68,7 @@ when defined(posix) or defined(windows):
       replayed*: bool
         ## `establish_route` answers as a replay, without `invocation`, and
         ## `renew_route` with it
+      expectSni*: string ## if non-empty, counts handshakes presenting this SNI
 
     WireConfig = object
       ## Value-only copy sent across `cfgChan` so no `P256Key` ref crosses
@@ -95,6 +96,7 @@ when defined(posix) or defined(windows):
       refusal: ErrorCode
       badSurface: bool
       replayed: bool
+      expectSni: string
 
     ScriptedTargetObj = object
       cfgChan: Channel[WireConfig]
@@ -102,6 +104,7 @@ when defined(posix) or defined(windows):
       stopping: Atomic[bool]
       ready: Atomic[bool]
       accepts*: Atomic[int]
+      sniMatches*: Atomic[int]
       hellos*: Atomic[int]
       rcRequests*: Atomic[int]
       ticketOffers*: Atomic[int]
@@ -340,6 +343,8 @@ when defined(posix) or defined(windows):
       t: ScriptedTarget, cfg: WireConfig, s: TlsStream, rcB: Boundary
   ): Future[void] {.async.} =
     discard t.activeConns.fetchAdd(1)
+    if cfg.expectSni.len > 0 and s.engine.serverNameSeen() == cfg.expectSni:
+      discard t.sniMatches.fetchAdd(1)
     defer:
       discard t.activeConns.fetchSub(1)
       asyncSpawn s.close()
@@ -546,7 +551,8 @@ when defined(posix) or defined(windows):
             rid = "route-scripted-" & $nth
           let resp = buildScriptedEstablishResp(t, cfg, rid)
           await sendOkResponse(s, rcB, req.id, "establish_route", resp)
-      elif req.methodName == "renew_route" and cfg.replayed:
+      elif req.methodName == "renew_route" and
+          (cfg.replayed or cfg.mode == smGoodDescRejectSession):
         let rr = LogosNSRuntimeControlRenewRouteRequest.decode(encodeCbor(req.params)).valueOr:
           return
         let resp = encode(
@@ -721,6 +727,7 @@ when defined(posix) or defined(windows):
       refusal: cfg.refusal,
       badSurface: cfg.badSurface,
       replayed: cfg.replayed,
+      expectSni: cfg.expectSni,
     )
     let t = createShared(ScriptedTargetObj)
     t.refusedWith.store(-1)

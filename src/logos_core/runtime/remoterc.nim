@@ -73,6 +73,7 @@ type
     ikUnsubResult ## [5-7b; G413 lifted] an unsubscribe's outcome
     ikEvent ## [5-7b; G413 lifted] an RC event for a remote subscription
     ikSubEnd ## [5-7b; G413 lifted] an RC subscription end for a remote subscription
+    ikUpdateTrust ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] live trust update
     ikStop
 
   Inbox = object
@@ -618,6 +619,12 @@ proc sessionMain(r: RemoteRc) {.thread.} =
           if ended.isSome:
             r.send(k[0], toMessage(LcnRchRcOut(id: k[1], frame: ended.get)))
           break
+    of ikUpdateTrust:
+      let upd = LcnRchMessage.decode(m.body)
+      if upd.isOk and upd.get.kind == LcnRchMessageKind.lcn_Rch_snapshot:
+        let parsed = snapshotOf(upd.get.arm_lcn_Rch_snapshot)
+        if parsed.isOk:
+          trust = parsed.get
 
 # Inbound hooks (the supervision thread, or the engine's caller) -------------------------------
 
@@ -696,6 +703,12 @@ proc drainClose[T](ch: var Channel[T]) =
     except Exception:
       break
   ch.close()
+
+proc updateTrust*(r: RemoteRc, snapshot: seq[byte]) =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Replaces the inbound Hello verifier's
+  ## trust snapshot on the session thread.
+  if r != nil:
+    r.inbox.send(Inbox(kind: ikUpdateTrust, body: snapshot))
 
 proc closeRemoteRc*(r: RemoteRc) =
   ## Every worker joined; after the supervisor's close, before the engine's.

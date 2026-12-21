@@ -36,6 +36,7 @@ import
   ]
 import ./transported
 from ../transport/io/sock import fdClose
+from ../transport/tls/params import checkServerName
 
 export callside.AttemptServices
 
@@ -151,24 +152,50 @@ proc rcConnectRemoteOp(
     )
   if isOpenAdmissionProfile(profile) and inp.admission.isNone:
     return status(ecInvalidParams, "admission is required under Open Admission")
-  if s.engine.remoteSrc == nil or s.engine.remoteSrcHooks.connectRemote == nil:
-    # [SPEC RUNTIME l.1682-1683] No remote source capability configured: no enrolled Runtimes.
-    return status(ecNotAuthorised, "not authorised")
+  if inp.admission.isSome and inp.admission.get.listener.profileOf != profile:
+    return status(
+      ecInvalidParams, "admission listener profile does not match address profile"
+    )
   var
     host: string
     port: uint16
-    isQuic: bool
+    serverName: string
   case inp.address.kind
   of ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
     let a = inp.address.arm_logos_NS_runtime_Tls_tcp_runtime_address
     host = a.host
     port = uint16(a.port)
-    isQuic = false
+    serverName = a.server_name.get("")
   of ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address:
     let a = inp.address.arm_logos_NS_runtime_Quic_runtime_address
     host = a.host
     port = uint16(a.port)
-    isQuic = true
+    serverName = a.server_name.get("")
+  if port == 0:
+    return status(ecInvalidParams, "port 0 names no listener")
+  if serverName.len > 0 and checkServerName(serverName).isErr:
+    return status(ecInvalidParams, "server_name is not a valid DNS host name")
+  let bindingBytes = view(endpoint, endpointLen)
+  let root = Digest(expectedRoot[])
+  if s.engine.remoteSrc == nil or s.engine.remoteSrcHooks.connectRemote == nil:
+    # [SPEC RUNTIME §9.3.8; INTERFACE §5.2] Step 4: source remote_use_scope,
+    # Step 5: expected_contract_root, Step 6: no enrolled Runtimes.
+    let authRep = s.engine.call(
+      Request(
+        kind: rqConnectRemoteAuth,
+        origin: moduleOrigin($s.instance),
+        attempt: $s.attempt,
+        instance: inp.runtime_instance_id,
+        root: root,
+        payload: bindingBytes,
+      )
+    )
+    if authRep.error.isSome:
+      return status(authRep.error.get)
+    if root != rcSchema().root:
+      return
+        status(ecVersionMismatch, "the expected contract root is not Runtime Control")
+    return status(ecNotAuthorised, "not authorised")
   s.engine.remoteSrcHooks.connectRemote(
     s.engine.remoteSrc,
     $s.instance,
@@ -176,8 +203,10 @@ proc rcConnectRemoteOp(
     inp.runtime_instance_id,
     host,
     port,
-    isQuic,
-    Digest(expectedRoot[]),
+    serverName,
+    profile,
+    bindingBytes,
+    root,
     outBinding,
     outAdmissionValidUntil,
   )
@@ -639,6 +668,11 @@ proc materializeRemoteHandle(
       accessBytes: opened.accessBytes,
       expiresAt: opened.expiresAt,
       payload: @schema,
+      remoteUseTarget: opened.remoteUseTarget,
+      remoteUseBinding: opened.remoteUseBinding,
+      remoteUseIssuedAt: opened.remoteUseIssuedAt,
+      remoteUseUntil: opened.remoteUseUntil,
+      remoteUseGrants: opened.remoteUseGrants,
     )
   )
   if reply.error.isSome:
@@ -921,14 +955,16 @@ proc hookConnectRemote(
     src: pointer,
     consumer, attempt, targetRuntime, host: string,
     port: uint16,
-    isQuic: bool,
+    serverName, profile: string,
+    bindingBytes: seq[byte],
     expectedRoot: Digest,
     outBinding: ptr LogosRuntimeControlBinding,
     outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.nimcall, gcsafe, raises: [].} =
   let r = cast[RemoteSrc](src)
   let opened = r.acquireBinding(
-    consumer, attempt, targetRuntime, host, port, isQuic, expectedRoot
+    consumer, attempt, targetRuntime, host, port, serverName, profile, bindingBytes,
+    expectedRoot,
   ).valueOr:
     return status(error)
   let st = createShared(RemoteBindingState)
@@ -1018,6 +1054,11 @@ proc hookMaterializeHosted(
       accessBytes: opened.accessBytes,
       expiresAt: opened.expiresAt,
       payload: schema,
+      remoteUseTarget: opened.remoteUseTarget,
+      remoteUseBinding: opened.remoteUseBinding,
+      remoteUseIssuedAt: opened.remoteUseIssuedAt,
+      remoteUseUntil: opened.remoteUseUntil,
+      remoteUseGrants: opened.remoteUseGrants,
     )
   )
   if reply.error.isSome:
@@ -1054,6 +1095,11 @@ proc hookEndFacadeRoutes(
 proc hookAuthorityChanged(src: pointer) {.nimcall, gcsafe, raises: [].} =
   cast[RemoteSrc](src).authorityChanged()
 
+proc hookRevokeRoute(
+    src: pointer, consumer, routeId: string
+) {.nimcall, gcsafe, raises: [].} =
+  cast[RemoteSrc](src).revokeRoute(consumer, routeId)
+
 proc hookResolveFacades(
     src: pointer, work: FacadeEstablishWork
 ): FacadeResolveResult {.nimcall, gcsafe, raises: [].} =
@@ -1064,6 +1110,7 @@ proc makeRemoteSrcHooks*(): RemoteSrcHooks =
     onBeginStop: hookBeginStop,
     onEndAttempt: hookEndAttempt,
     authorityChanged: hookAuthorityChanged,
+    revokeRoute: hookRevokeRoute,
     hasRoute: hookHasRoute,
     forwardRouteOp: hookForwardRouteOp,
     connectRemote: hookConnectRemote,
