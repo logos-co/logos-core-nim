@@ -1570,7 +1570,7 @@ suite "orch: keyed start_module persistence guard (RUNTIME §9.3.17; CORE3A-F2)"
     clearOrchestratorFaultsForTests()
     leftover()
 
-  test "[SPEC RUNTIME §9.3.17] when open episode entries reach MaxEntries, orchestrator suppresses unpersisted keyed start_module and retries once capacity returns":
+  test "[RUN-1350] [RUN-1355] [RUN-1357] [SPEC RUNTIME §9.3.17] when open episode entries reach MaxEntries, orchestrator suppresses unpersisted keyed start_module and retries once capacity returns":
     setMaxEntriesForTests(1)
     # Hold flaky-0 inside init so its keyed start keeps 1 of 1 entry occupied in
     # the accounting table continuously; flaky-1 MUST NOT receive an unpersisted

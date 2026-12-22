@@ -49,6 +49,8 @@ default = "claimed"
 "§8.3" = "claimed"
 "§8.4" = "claimed"
 "§8.4.2" = "out-of-scope:optional QUIC remote transport profile not implemented (tls-tcp implemented; DECISIONS G702)"
+"§8.4.3.2" = "out-of-scope:optional QUIC Open Admission profile not implemented (open.tls-tcp implemented; DECISIONS G702)"
+"§8.4.3.3" = "out-of-scope:optional QUIC Open Admission profile not implemented (open.tls-tcp implemented; DECISIONS G702)"
 # §8.5: the test hooks, by inspection (conformance/inspection/TRN.toml).
 "§8.5" = "claimed"
 # §8.6: per-connection and aggregate limits (DECISIONS I52, I83; docs/CONFORMANCE.md).
@@ -63,11 +65,11 @@ default = "claimed"
 # remains claimed below.
 "TRN-0401" = "out-of-scope:optional QUIC remote transport profile not implemented (tls-tcp implemented; DECISIONS G702)"
 "TRN-0402" = "out-of-scope:optional QUIC remote transport profile not implemented (tls-tcp implemented; DECISIONS G702)"
-"TRN-0403" = "out-of-scope:optional QUIC remote transport profile not implemented (tls-tcp implemented; DECISIONS G702)"
-# Re-pin P3b (DECISIONS I107): the tls-tcp carrier refuses an address whose `profile` is not the one
-# `tls-tcp` selects (TRN-0396) and sends, negotiates and requires no ALPN (TRN-0399). TRN-0400 is an
+"TRN-0466" = "out-of-scope:optional QUIC remote transport profile not implemented (tls-tcp implemented; DECISIONS G702)"
+"TRN-0467" = "out-of-scope:optional QUIC remote transport profile not implemented (tls-tcp implemented; DECISIONS G702)"
+"TRN-0468" = "out-of-scope:optional QUIC remote transport profile not implemented (tls-tcp implemented; DECISIONS G702)"
+# Re-pin P3b (DECISIONS I107): tls-tcp sends, negotiates and requires no ALPN (TRN-0399). TRN-0400 is an
 # inspection item: the direct-anchor case is supported, so its refusal never applies.
-"TRN-0396" = "claimed"
 "TRN-0399" = "claimed"
 "TRN-0400" = "claimed"
 # §3.2, §3.4: the native binding of a transported route. TRN-0278 (connection loss ends the
@@ -98,10 +100,6 @@ default = "claimed"
 # authentication, the channel binding, no resumption or early data before Transport data, SNI.
 # Step 5-2a: the trust snapshot and the enrollment checks (G324, G325). What needs routes,
 # tickets, provider sessions and the trust input stays tier 5 for 5-7a, as does QUIC (§8.4.2).
-"TRN-0216" = "claimed"
-# Step 5-7a-1 (DECISIONS G408): the anchors and enrollments come only from the protected remote trust
-# input, provisioned offline and accepted at logosd's start, before any connection.
-"TRN-0217" = "claimed"
 "TRN-0219" = "claimed"
 "TRN-0220" = "claimed"
 "TRN-0221" = "claimed"
@@ -120,7 +118,6 @@ default = "claimed"
 # the run that started it, so every connection of that run is closed and the revoked peer's
 # handshakes are refused from then on.
 "TRN-0206" = "claimed"
-"TRN-0227" = "claimed"
 # Step 5-7a-3 (DECISIONS G414): the target side of remote routes (tests/test_remote_routes.nim). A
 # provider session is admitted at the listener its ticket names, from the route consumer's Runtime,
 # for the route's contract, and bound to its connection's tls-exporter value; the connection closes
@@ -143,12 +140,6 @@ default = "claimed"
 "TRN-0231" = "claimed"
 "TRN-0232" = "claimed"
 "TRN-0368" = "claimed"
-"TRN-0397" = "claimed"
-"TRN-0398" = "claimed"
-# Step 5-7a-1 (DECISIONS G409): logosctl remote credential makes the one credential and
-# certificate-signature algorithm pair this implementation's tls-tcp offers and accepts (P-256,
-# ecdsa-with-SHA256), so every intended peer supports it.
-"TRN-0369" = "out-of-scope:daemon"
 "TRN-0370" = "claimed"
 "TRN-0371" = "claimed"
 "TRN-0372" = "claimed"

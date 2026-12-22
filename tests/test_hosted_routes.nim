@@ -486,7 +486,7 @@ when defined(posix) or defined(windows):
       leftover()
       check noHostLeft()
 
-    test "[RUN-0200] [TRN-0185] [RUN-0223] [RUN-0228] [LDR-0145] [LDR-0047] [LDR-0048] [LDR-0049] [LDR-0101] [LDR-0102] [IMPL-DECISION G272] P-1 P-3 the Runtime makes a hosted provider's endpoint, private, before the host serves it; a route with no rule is local-transport; consumer-only and direct realizations serve none":
+    test "[RUN-0200] [TRN-0185] [RUN-0223] [RUN-0228] [LDR-0145] [LDR-0048] [LDR-0192] [IMPL-DECISION G272] P-1 P-3 the Runtime makes a hosted provider's endpoint, private, before the host serves it; a route with no rule is local-transport; consumer-only and direct realizations serve none":
       let cfg = hosted()
       discard cfg.stateOf()
       discard cfg.stateOf("p")
@@ -684,7 +684,7 @@ when defined(posix) or defined(windows):
       discard two
       e.finish()
 
-    test "[RUN-0226] [RUN-0220] [RUN-0229] [RUN-0230] [RUN-0231] [RUN-0815] P-8 calls on two sessions run at once in the host and answer out of order; the caller is the ticket's consumer; logos.schema is served; a deferred provider completes":
+    test "[RUN-0226] [RUN-0220] [RUN-0229] [RUN-0230] [RUN-0231] [RUN-0815] [RUN-1217] P-8 calls on two sessions run at once in the host and answer out of order; the caller is the ticket's consumer; logos.schema is served; a deferred provider completes":
       let cfg = hosted()
       let dir = cfg.stateOf()
       discard cfg.stateOf("d")
@@ -1091,7 +1091,7 @@ when defined(posix) or defined(windows):
       check o.outcome(conn, o.send(conn, 4)).codeOf == Opt.some(ecOk)
       e.finish()
 
-    test "[RUN-0234] [RUN-0246] [IMPL-DECISION G175] P-10 a hosted provider's Event reaches transported subscribers on two connections; a per-delivery deny skips only one":
+    test "[RUN-0234] [IMPL-DECISION G175] P-10 a hosted provider's Event reaches transported subscribers on two connections; a per-delivery deny skips only one":
       let cfg =
         hosted(denying(deny(action = Opt.some(aaPublishEvent), target = "second")))
       discard cfg.stateOf()
@@ -3180,7 +3180,7 @@ when defined(posix) or defined(windows):
       )
       defer:
         stopScriptedTarget(st)
-      st.nextExpiryOffsetMs.store(1500'i64)
+      st.nextExpiryOffsetMs.store(int64(2_000 * Slow))
       var c = remoteProbe(p, rw, "hp6")
       let ep = hexOf(endpointBytes(pB.id, st.port))
       require codeIn(c.run("connect-remote-keep 0 " & ep & " " & hexOf(p.rcRoot))) ==

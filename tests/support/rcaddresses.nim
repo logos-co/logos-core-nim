@@ -15,7 +15,10 @@ proc tlsAddress*(profile = RemoteTlsTcp): rc_types.LogosNSRuntimeControlRuntimeA
     kind:
       rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
     arm_logos_NS_runtime_Tls_tcp_runtime_address: rc_types.LogosNSRuntimeTlsTcpRuntimeAddress(
-      host: "node-b.logos.example", port: 7443, profile: profile
+      host: "node-b.logos.example",
+      port: 7443,
+      server_name: Opt.none(string),
+      profile: profile,
     ),
   )
 
@@ -24,7 +27,10 @@ proc quicAddress*(profile = RemoteQuic): rc_types.LogosNSRuntimeControlRuntimeAd
     kind:
       rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Quic_runtime_address,
     arm_logos_NS_runtime_Quic_runtime_address: rc_types.LogosNSRuntimeQuicRuntimeAddress(
-      host: "node-b.logos.example", port: 7443, profile: profile
+      host: "node-b.logos.example",
+      port: 7443,
+      server_name: Opt.none(string),
+      profile: profile,
     ),
   )
 
@@ -44,29 +50,44 @@ proc caListenerOf*(
 ): ca_types.LogosNSRuntimeRemoteListenerAddress =
   case a.kind
   of rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
-    let t = a.arm_logos_NS_runtime_Tls_tcp_runtime_address
-    ca_types.LogosNSRuntimeRemoteListenerAddress(
+    var res = ca_types.LogosNSRuntimeRemoteListenerAddress(
       kind:
         ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
       arm_logos_NS_runtime_Tls_tcp_runtime_address: ca_types.LogosNSRuntimeTlsTcpRuntimeAddress(
-        host: t.host, port: t.port, server_name: t.server_name, profile: t.profile
+        host: a.arm_logos_NS_runtime_Tls_tcp_runtime_address.host,
+        port: a.arm_logos_NS_runtime_Tls_tcp_runtime_address.port,
+        server_name: Opt.none(string),
+        profile: a.arm_logos_NS_runtime_Tls_tcp_runtime_address.profile,
       ),
     )
+    if a.arm_logos_NS_runtime_Tls_tcp_runtime_address.server_name.isSome:
+      res.arm_logos_NS_runtime_Tls_tcp_runtime_address.server_name =
+        Opt.some(a.arm_logos_NS_runtime_Tls_tcp_runtime_address.server_name.get)
+    res
   of rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Quic_runtime_address:
-    let q = a.arm_logos_NS_runtime_Quic_runtime_address
-    ca_types.LogosNSRuntimeRemoteListenerAddress(
+    var res = ca_types.LogosNSRuntimeRemoteListenerAddress(
       kind:
         ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address,
       arm_logos_NS_runtime_Quic_runtime_address: ca_types.LogosNSRuntimeQuicRuntimeAddress(
-        host: q.host, port: q.port, server_name: q.server_name, profile: q.profile
+        host: a.arm_logos_NS_runtime_Quic_runtime_address.host,
+        port: a.arm_logos_NS_runtime_Quic_runtime_address.port,
+        server_name: Opt.none(string),
+        profile: a.arm_logos_NS_runtime_Quic_runtime_address.profile,
       ),
     )
+    if a.arm_logos_NS_runtime_Quic_runtime_address.server_name.isSome:
+      res.arm_logos_NS_runtime_Quic_runtime_address.server_name =
+        Opt.some(a.arm_logos_NS_runtime_Quic_runtime_address.server_name.get)
+    res
   of rc_types.LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Unix_stream_runtime_address:
     ca_types.LogosNSRuntimeRemoteListenerAddress(
       kind:
         ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
       arm_logos_NS_runtime_Tls_tcp_runtime_address: ca_types.LogosNSRuntimeTlsTcpRuntimeAddress(
-        host: "node-b.logos.example", port: 7443, profile: RemoteTlsTcp
+        host: "node-b.logos.example",
+        port: 7443,
+        server_name: Opt.none(string),
+        profile: RemoteTlsTcp,
       ),
     )
 

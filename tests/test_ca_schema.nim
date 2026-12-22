@@ -69,7 +69,7 @@ template holds(name: string) =
   check problems.len == 0
 
 suite "cap.schema: the Capability Authority contract (CAPABILITY AUTHORITY §3-§9)":
-  test "[CAP-0446] [CAP-0447] [CAP-0448] [CAP-0449] [CAP-0450] [CAP-0451] [CAP-0452] [CAP-0453] [CAP-0454] [CAP-0455] [CAP-0456] [CAP-0457] [CAP-0458] [CAP-0459] [CAP-0460] [CAP-0461] [CAP-0462] [CAP-0463] [CAP-0464] [CAP-0465] [CAP-0466] [CAP-0467] [CAP-0468] [CAP-0469] [CAP-0470] [CAP-0471] [CAP-0472] [CAP-0473] [CAP-0474] [CAP-0475] [CAP-0476] [CAP-0477] [CAP-0478] [CAP-0479] [CAP-0480] [CAP-0481] [CAP-0482] [CAP-0483] [CAP-0484] [CAP-0485] [CAP-0486] [CAP-0487] [CAP-0488] [CAP-0489] [CAP-0490] [CAP-0491] [CAP-0492] [CAP-0493] [CAP-0494] [CAP-0495] [TXT-0358] [TXT-0404] [TXT-0405] [TXT-0406] [TXT-0575] Appendix A is the contract: the section blocks are its excerpts, in order, and it accepts to the same root and rules":
+  test "[CAP-0446] [CAP-0447] [CAP-0448] [CAP-0449] [CAP-0450] [CAP-0451] [CAP-0452] [CAP-0453] [CAP-0454] [CAP-0539] [CAP-0540] [CAP-0541] [CAP-0542] [CAP-0456] [CAP-0457] [CAP-0458] [CAP-0459] [CAP-0460] [CAP-0461] [CAP-0462] [CAP-0463] [CAP-0464] [CAP-0465] [CAP-0466] [CAP-0467] [CAP-0468] [CAP-0469] [CAP-0470] [CAP-0471] [CAP-0472] [CAP-0473] [CAP-0474] [CAP-0475] [CAP-0476] [CAP-0477] [CAP-0478] [CAP-0479] [CAP-0480] [CAP-0481] [CAP-0482] [CAP-0483] [CAP-0484] [CAP-0485] [CAP-0486] [CAP-0488] [CAP-0489] [CAP-0490] [CAP-0491] [CAP-0492] [CAP-0493] [CAP-0494] [CAP-0495] [TXT-0358] [TXT-0404] [TXT-0405] [TXT-0406] [TXT-0575] Appendix A is the contract: the section blocks are its excerpts, in order, and it accepts to the same root and rules":
     # [SPEC CA l.1512-1514] The appendix governs; the nine section blocks,
     # from which the types are generated, are its excerpts in the same order.
     let mirrors = repoRoot(1) / "spec" / "mirrors" / "CAP"
@@ -142,16 +142,16 @@ suite "cap.schema: the Capability Authority contract (CAPABILITY AUTHORITY §3-�
   test "[CAP-0034] logos.capability_authority.module_execution_scope (§3 l.194)":
     holds "logos.capability_authority.module_execution_scope"
 
-  test "[CAP-0035] logos.capability_authority.remote_trust_scope (§3.4)":
+  test "[CAP-0504] logos.capability_authority.remote_trust_scope (§3.4)":
     holds "logos.capability_authority.remote_trust_scope"
 
-  test "logos.capability_authority.remote_binding_input (§3.7)":
+  test "[CAP-0505] logos.capability_authority.remote_binding_input (§3.7)":
     holds "logos.capability_authority.remote_binding_input"
 
-  test "logos.capability_authority.remote_use_scope (§3.7)":
+  test "[CAP-0506] logos.capability_authority.remote_use_scope (§3.7)":
     holds "logos.capability_authority.remote_use_scope"
 
-  test "logos.capability_authority.admission_scope (§3.6)":
+  test "[CAP-0507] logos.capability_authority.admission_scope (§3.6)":
     holds "logos.capability_authority.admission_scope"
 
   test "[CAP-0036] logos.capability_authority.permission_scope (§3 l.214)":

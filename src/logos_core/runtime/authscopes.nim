@@ -68,6 +68,18 @@ proc consumerAddress*(runtimeId, consumer: string): Address =
   let p = consumerParts(runtimeId, consumer)
   Address(runtime_instance_id: p.runtime, module_instance_id: p.instance)
 
+proc consumerRef*(runtimeId, consumer: string): ConsumerRef =
+  ## [SPEC CA §2; RUNTIME §9.3.9] Maps an engine consumer id to its exact
+  ## `logos.runtime.consumer_reference` (`admission_reference` for Open
+  ## Admission, `module_instance_address` otherwise).
+  if consumer.isAdmissionConsumer:
+    let p = admissionConsumerParts(consumer)
+    toConsumer(
+      AdmissionRef(target_runtime: p.targetRuntime, admission_id: p.admissionId)
+    )
+  else:
+    toConsumer(consumerAddress(runtimeId, consumer))
+
 proc providerAddress(runtimeId, provider: string): ProviderAddress =
   ProviderAddress(provider: provider, runtime_instance_id: Opt.some(runtimeId))
 
@@ -235,6 +247,15 @@ proc remoteUseScope(q: AuthzRequest): Result[Scope, string] =
     return err("the remote-use binding input does not decode: " & error)
   ok(toScope(RemoteUseScope(binding: inp)))
 
+proc admissionScope(q: AuthzRequest): Result[Scope, string] =
+  ## [SPEC CA §3.6; RUNTIME §9.3.9.1; PLAN-C1] Exact `admission_scope` built
+  ## from the canonical deterministic-CBOR `logos.runtime.export_reference`.
+  if q.binding.len == 0:
+    return err("an admission request carries no export_reference")
+  let exp = LogosNSRuntimeExportReference.decode(q.binding).valueOr:
+    return err("the admission export_reference does not decode: " & error)
+  ok(toScope(AdmissionScope(`export`: exp)))
+
 proc evaluateRequest*(
     q: AuthzRequest, runtimeId: string
 ): Result[EvaluateRequest, string] =
@@ -253,6 +274,8 @@ proc evaluateRequest*(
       ?accessScope(q, runtimeId)
     of aaRemoteUse:
       ?remoteUseScope(q)
+    of aaAdmission:
+      ?admissionScope(q)
   var scopes = @[scope]
   if q.action == aaExecute:
     # [TF-32 interim; G217 amended] One permission scope per saved setting.
@@ -263,7 +286,7 @@ proc evaluateRequest*(
   canonicalOrder(scopes)
   ok(
     EvaluateRequest(
-      consumer: toConsumer(consumerAddress(runtimeId, q.consumer)),
+      consumer: consumerRef(runtimeId, q.consumer),
       scopes: scopes,
       execution_renewal:
         if q.renewal and q.action == aaExecute:
@@ -313,6 +336,9 @@ proc keepsRoute(scopes: openArray[Scope]): bool =
 proc remoteUseOnly(scopes: openArray[Scope]): bool =
   scopes.len > 0 and scopes.len == 1 and scopes[0].kind == skRemoteUse
 
+proc admissionOnly(scopes: openArray[Scope]): bool =
+  scopes.len > 0 and scopes.len == 1 and scopes[0].kind == skAdmission
+
 proc requestPlacement(scopes: openArray[Scope]): string =
   for s in scopes:
     if s.kind == skExecution and s.me.placements.isSome and s.me.placements.get.len == 1:
@@ -340,9 +366,9 @@ proc enforceable(s: Scope, profile: PermissionProfile, reqPlacement = ""): bool 
         @[PermissionSetting(permission: s.pm.permission, constraints: s.pm.constraints)]
       ).isOk
     true
-  of skRemoteUse:
+  of skRemoteUse, skAdmission:
     true
-  of skRemoteTrust, skAdmission:
+  of skRemoteTrust:
     false
   of skExecution:
     # [plan §2.11; G272; Track B] `direct`, `local-transport` with `process`,
@@ -437,6 +463,10 @@ proc checkDecision*(
         return err("a remote_use_scope-only allow must omit commitment")
       if d.valid_until.isNone:
         return err("a remote_use_scope allow without valid_until")
+    if admissionOnly(request.scopes):
+      # [SPEC CA §3.6; PLAN-C1] admission_scope allow MUST carry finite valid_until.
+      if d.valid_until.isNone:
+        return err("an admission_scope allow without valid_until")
   ok()
 
 proc readDecision*(

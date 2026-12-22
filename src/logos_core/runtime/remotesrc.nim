@@ -36,7 +36,8 @@ import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/[accept, outcome, payload, provider, surface]
 from ../authority/logos_capability_authority_types as ca_types import nil
 import ../remote/[carrier, failfold]
-import ../transport/[boundary, envelope, hello, limits, session]
+import ../transport/[boundary, envelope, hello, limits, openproof, session]
+from ../transport/tls/params import OpenFirstFrameLimit
 from ../transport/tls/trust import isRuntimeId
 from ../transport/io/sock import fdClose
 import
@@ -94,9 +95,12 @@ type
     msg: string
     bytes: seq[byte]
     bytesB: seq[byte]
+    bytesC: seq[byte]
+    bytesD: seq[byte]
     failure: InvocationFailure
     u64: uint64
     u64b: uint64
+    u64c: uint64
     sharedConn: uint64
     flag: bool
     textA: string
@@ -104,6 +108,7 @@ type
     textC: string
     textD: string
     textE: string
+    textF: string
     list: seq[string]
     port: uint16
     root: Digest
@@ -116,6 +121,8 @@ type
   PendingCall = ref object
     id: uint64 ## Transport request id on `CallerConn`
     done: bool
+    binding: RemoteBindingObj
+      ## non-nil for binding calls; nil for direct OpenAssoc calls
     asyncId: Opt[uint64] ## a prepared call's entry; none: `reply` waits
     cancelled: bool
     closing: bool ## `closeAtTarget`'s: not cancelled at the consumer's stop
@@ -127,10 +134,57 @@ type
     id: uint64
     done: bool
     ok: bool
+    binding: RemoteBindingObj
     gate: ptr CbGate
     handler: LogosEventHandler
     userData: pointer
     reply: ptr Channel[SrcReply]
+
+  OpenAssocKey = tuple[consumer, attempt, targetRuntime: string, exportBytes: seq[byte]]
+
+  OpenAssoc = ref object
+    ## [SPEC RUNTIME §9.3.9.2; PLAN-C4] One live Open Admission Control
+    ## association shared across all `connect_remote` bindings and active routes
+    ## for `(consumer, attempt, targetRuntime, exportBytes)`.
+    id: uint64
+    key: OpenAssocKey
+    consumer: string
+    attempt: string
+    targetRuntime: string
+    targetKey: string
+    host: string
+    port: uint16
+    serverName: string
+    bindingBytes: seq[byte]
+    exportBytes: seq[byte]
+    exportRec: LogosNSRuntimeExportReference
+    admissionRefBytes: seq[byte]
+    admissionId: seq[byte]
+    validUntilWallMs: uint64
+    validUntilObservedWallMs: uint64
+    validUntilObservedMono: MonoTime
+    validUntilMono: MonoTime
+    certDeadlineMs: Opt[uint64]
+    expectedRoot: Digest
+    run: uint64
+    connId: uint64
+    conn: CallerConn
+    connOpen: bool
+    targetHeld: bool
+    closed: bool
+    exempt: bool
+      ## [CORE3D-F2] source `remote_use_scope` state while `bindingIds.len == 0`
+    authSeq: uint64
+    authUntil: Opt[uint64]
+    authRenewMono: Opt[MonoTime]
+    authDeadlineMono: Opt[MonoTime]
+    authExpired: bool
+    authAsked: bool
+    nextSubId: uint64
+    bindingIds: HashSet[uint64]
+    activeRouteIds: HashSet[string]
+    calls: Table[uint64, PendingCall]
+    subs: Table[uint64, PendingSub]
 
   RemoteBindingObj = ref object
     id: uint64
@@ -148,6 +202,7 @@ type
     run: uint64
     connId: uint64
     conn: CallerConn
+    openAssoc: OpenAssoc ## non-nil for `logos.remote.open.tls-tcp` bindings
     connOpen: bool ## the target process still has the connection
     targetHeld: bool ## one use of the target process
     phase: BindingPhase
@@ -180,6 +235,9 @@ type
   OpenWaiter = ref object
     consumer, attempt: string
     binding: RemoteBindingObj ## what `rc_opened` makes; nil for a session
+    openKey: Opt[OpenAssocKey]
+    exportBytes: seq[byte]
+    sharedWaiters: seq[tuple[binding: RemoteBindingObj, reply: ptr Channel[SrcReply]]]
     deadline: MonoTime
     cause: FailCause ## what its expiry shows
     reply: ptr Channel[SrcReply]
@@ -251,6 +309,9 @@ type
     facadeProvider*: string ## [5-7b] non-empty ONLY for directly-backed facade routes
     targetKey*: string
       ## [5-7b] facade target process key; empty for continuation/connect_remote
+    openAssocId*: uint64
+      ## [SPEC RUNTIME §9.3.9.2] non-zero for Open Admission routes: owning `OpenAssoc.id`
+    openExportBytes*: seq[byte]
     state*: RouteState
     sessions*: seq[tuple[run, connId: uint64]]
     live*: LiveRemoteSession
@@ -311,7 +372,7 @@ type
     closeCode: ErrorCode
     consumer, attempt, route: string
     asyncId: uint64 ## the call whose completion waits for it; 0: none
-    bid, authSeq: uint64
+    bid, openAssocId, authSeq: uint64
     run, connId, revision, targetExpiresAt: uint64
     expiresAt: Opt[uint64]
     target: string
@@ -330,6 +391,8 @@ type
     smOutboundFrame
     smOutboundEnded
     smCheckEnroll
+    smCheckOpenAssoc
+    smCallOpenAssoc
     smOpenRcWait
     smOpenSessionWait
     smRouteClosed
@@ -383,9 +446,13 @@ type
     textF: string
     textG: string
     list: seq[string]
+    listB: seq[string]
     bytesA: seq[byte]
     bytesB: seq[byte]
     bytesC: seq[byte]
+    bytesD: seq[byte]
+    bytesE: seq[byte]
+    bytesF: seq[byte]
     root: Digest
     deadline: MonoTime
     complete: LogosAsyncCompleteFn
@@ -420,11 +487,17 @@ type
   ActorState = object
     localRuntimeId: string
     enrolled: seq[string]
+    openTrusted: seq[string]
     nextBindingId: uint64
+    nextOpenAssocId: uint64
     nextConnId: uint64
     nextAsyncId: uint64
     bindings: Table[uint64, RemoteBindingObj]
     byConn: Table[(uint64, uint64), RemoteBindingObj]
+    openAssocs: Table[OpenAssocKey, OpenAssoc]
+    openAssocsById: Table[uint64, OpenAssoc]
+    openByConn: Table[(uint64, uint64), OpenAssoc]
+    openPending: Table[OpenAssocKey, (uint64, uint64)]
     lastCalls: Table[(uint64, uint64), LastCalls] ## connections without a binding
     openWaiters: Table[(uint64, uint64), OpenWaiter]
     sessionRunByConn: Table[(uint64, uint64), string] ## (run, connId) -> targetRuntime
@@ -458,7 +531,8 @@ type
   RemoteSrcObj = object
     engine: Engine
     sup: RemoteSupervisor
-    localRuntimeId: string
+    localRuntimeIdBuf: ptr UncheckedArray[char]
+    localRuntimeIdLen: int
     authSeqAtomic: Atomic[uint64]
     inbox: Channel[SrcMsg]
     engineJobs: Channel[EngineJob] ## evaluations, one after the other
@@ -903,7 +977,7 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
           )
         )
       continue
-    if j.bid != 0:
+    if j.bid != 0 or j.openAssocId != 0:
       let a = r.authorize(
         j.consumer, j.attempt, j.target, j.root, j.bindingBytes, fresh = true
       )
@@ -911,6 +985,7 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
         SrcMsg(
           kind: smReauthorized,
           u64: j.bid,
+          u64b: j.openAssocId,
           authSeq: j.authSeq,
           authIssuedAt: a.issuedAt,
           authUntil: a.until,
@@ -941,7 +1016,9 @@ proc closeMain(r: RemoteSrc) {.thread.} =
 # Route descriptor validation (pure) ---------------------------------------------------------
 
 func checkRemoteDescriptor(
-    rec: LogosNSRuntimeControlRouteRecord, expectedTargetRuntime: string
+    rec: LogosNSRuntimeControlRouteRecord,
+    expectedTargetRuntime: string,
+    expectedProfile = RemoteTlsTcp,
 ): Result[
     tuple[
       host: string,
@@ -990,7 +1067,7 @@ func checkRemoteDescriptor(
       )
     )
   let t = d.endpoint.tlsTcp
-  if t.profile != RemoteTlsTcp:
+  if t.profile != expectedProfile:
     return err(
       InvocationFailure(
         code: ecInvalidParams,
@@ -1050,9 +1127,77 @@ proc encodeCallFrame(
 ): Result[tuple[id: uint64, frame: seq[byte]], InvocationFailure] =
   let val = decodePayload(params).valueOr:
     return err(toFailure(error))
-  let sent = session.request(b.conn, bare, val).valueOr:
+  let sent =
+    if b.openAssoc != nil:
+      session.request(b.openAssoc.conn, bare, val)
+    else:
+      session.request(b.conn, bare, val)
+  if sent.isErr:
+    return
+      err(InvocationFailure(code: sent.error.code, message: Opt.some(sent.error.msg)))
+  ok((sent.get[0], sent.get[1]))
+
+proc encodeAssocCallFrame(
+    a: OpenAssoc, bare: string, params: openArray[byte]
+): Result[tuple[id: uint64, frame: seq[byte]], InvocationFailure] =
+  let val = decodePayload(params).valueOr:
+    return err(toFailure(error))
+  let sent = session.request(a.conn, bare, val).valueOr:
     return err(InvocationFailure(code: error.code, message: Opt.some(error.msg)))
   ok((sent[0], sent[1]))
+
+proc openAssocExpired(a: OpenAssoc): bool =
+  if a == nil or a.closed:
+    return true
+  let wallNow = nowWallMs()
+  let monoNow = getMonoTime()
+  if monoNow >= a.validUntilMono or wallNow >= a.validUntilWallMs:
+    return true
+  if a.certDeadlineMs.isSome and wallNow >= a.certDeadlineMs.get:
+    return true
+  false
+
+proc reauthorizeOpenAssoc(r: RemoteSrc, st: var ActorState, a: OpenAssoc)
+
+proc closeOpenAssoc(
+  r: RemoteSrc,
+  st: var ActorState,
+  a: OpenAssoc,
+  code: ErrorCode,
+  msg: string,
+  cause = flRemote,
+  closeRemote = true,
+  releaseTarget = true,
+)
+
+proc maybeCloseOpenAssoc(r: RemoteSrc, st: var ActorState, a: OpenAssoc) =
+  if a == nil or a.closed:
+    return
+  if a.bindingIds.len == 0 and a.activeRouteIds.len == 0 and a.calls.len == 0:
+    r.closeOpenAssoc(
+      st, a, ecNotReady, "the Open Admission Control association closed", flOwn
+    )
+
+proc attachOpenBinding(st: var ActorState, a: OpenAssoc, b: RemoteBindingObj): uint64 =
+  inc st.nextBindingId
+  b.id = st.nextBindingId
+  b.gate = newGate()
+  b.openAssoc = a
+  b.run = a.run
+  b.connId = a.connId
+  b.connOpen = true
+  b.targetHeld = false # owned by `OpenAssoc`
+  if not b.exempt:
+    a.exempt = false
+    if b.authSeq >= a.authSeq:
+      a.authSeq = b.authSeq
+      a.authUntil = b.authUntil
+      a.authRenewMono = b.authRenewMono
+      a.authDeadlineMono = b.authDeadlineMono
+      a.authExpired = false
+  st.bindings[b.id] = b
+  a.bindingIds.incl(b.id)
+  b.id
 
 # Actor-thread state operations (actorThread ONLY) -------------------------------------------
 
@@ -1246,14 +1391,25 @@ proc onLastFrame(
 
 proc dropBinding(r: RemoteSrc, st: var ActorState, b: RemoteBindingObj) =
   ## Nothing of the binding is left: its connection, its use of the target
-  ## process and its record go.
+  ## process and its record go. For Open Admission bindings, the shared Control
+  ## association stays alive while any sibling binding or active route remains.
   b.phase = bpReleased
-  st.keepForLast(b)
-  discard b.conn.close()
-  r.dropConn(st, b)
-  if b.targetHeld:
-    b.targetHeld = false
-    r.sup.releaseTarget(b.targetRuntime, b.run, key = b.targetKey)
+  let assoc = b.openAssoc
+  if assoc != nil:
+    b.openAssoc = nil
+    b.connOpen = false
+    assoc.bindingIds.excl(b.id)
+    for reqId in toSeq(b.calls.keys):
+      assoc.calls.del(reqId)
+    for subId in toSeq(b.subs.keys):
+      assoc.subs.del(subId)
+  else:
+    st.keepForLast(b)
+    discard b.conn.close()
+    r.dropConn(st, b)
+    if b.targetHeld:
+      b.targetHeld = false
+      r.sup.releaseTarget(b.targetRuntime, b.run, key = b.targetKey)
   for ps in b.subs.values:
     drop(ps.gate)
   b.subs.clear()
@@ -1263,6 +1419,13 @@ proc dropBinding(r: RemoteSrc, st: var ActorState, b: RemoteBindingObj) =
   drop(b.gate)
   b.gate = nil
   st.bindings.del(b.id)
+  if assoc != nil:
+    r.maybeCloseOpenAssoc(st, assoc)
+    if not assoc.closed and assoc.bindingIds.len == 0 and not assoc.exempt:
+      if assoc.authSeq != st.authSeq or (
+        assoc.authDeadlineMono.isSome and getMonoTime() >= assoc.authDeadlineMono.get
+      ):
+        r.reauthorizeOpenAssoc(st, assoc)
   r.settleLanes(st, b.consumer, b.attempt)
 
 proc unhold(r: RemoteSrc, st: var ActorState, b: RemoteBindingObj) =
@@ -1317,6 +1480,14 @@ proc complete(
 proc giveUp(r: RemoteSrc, b: RemoteBindingObj, reqId: uint64) =
   ## [SPEC TRANSPORT §3.4, §6; INTERFACE l.2031-2034] The target is asked to
   ## cancel, and its late answer is still correlated.
+  if b.openAssoc != nil:
+    let a = b.openAssoc
+    a.calls.del(reqId)
+    let frame = a.conn.cancel(reqId)
+    discard a.conn.abandon(reqId)
+    if frame.isSome and a.connOpen and not a.closed:
+      r.sup.post(a.run, [toMessage(LcnRchRcOut(id: a.connId, frame: frame.get))])
+    return
   let frame = b.conn.cancel(reqId)
   discard b.conn.abandon(reqId)
   if frame.isSome and b.connOpen:
@@ -1394,6 +1565,25 @@ proc current(st: ActorState, b: RemoteBindingObj): bool =
     (b.authDeadlineMono.isNone or getMonoTime() < b.authDeadlineMono.get)
   )
 
+proc reauthorizeOpenAssoc(r: RemoteSrc, st: var ActorState, a: OpenAssoc) =
+  ## [SPEC RUNTIME §9.3.8, §9.3.9.2; CA §8; CORE3D-F2] Re-evaluates source
+  ## `remote_use_scope` for a retained Open Admission Control association whose
+  ## `connect_remote` binding handles have all been released (`bindingIds.len == 0`).
+  if a.authAsked or a.closed or a.exempt or not r.engineStarted:
+    return
+  a.authAsked = true
+  r.postEngine(
+    EngineJob(
+      openAssocId: a.id,
+      authSeq: st.authSeq,
+      consumer: a.consumer,
+      attempt: a.attempt,
+      target: a.targetRuntime,
+      root: a.expectedRoot,
+      bindingBytes: a.bindingBytes,
+    )
+  )
+
 proc reauthorize(r: RemoteSrc, st: var ActorState, b: RemoteBindingObj) =
   ## [SPEC CA l.931-941; RUNTIME §9.3.8] Asks for a new `remote_use_scope`
   ## decision for `b.bindingBytes`; `smReauthorized` brings it. One at a time.
@@ -1468,8 +1658,15 @@ proc failBinding(
   b.failCode = code
   b.failMsg = msg
   b.failCause = cause
-  discard b.conn.close()
-  r.dropConn(st, b)
+  if b.openAssoc != nil:
+    for reqId in toSeq(b.calls.keys):
+      b.openAssoc.calls.del(reqId)
+    for subId in toSeq(b.subs.keys):
+      b.openAssoc.subs.del(subId)
+    b.connOpen = false
+  else:
+    discard b.conn.close()
+    r.dropConn(st, b)
   inc b.holds # it outlives the calls completed here
   b.heldEvents.setLen(0)
   r.settleHeld(st, b, Opt.some(refusal(code, msg, cause)))
@@ -1655,6 +1852,70 @@ proc liveBoundsElapsed(live: LiveRemoteSession): bool =
     return true
   false
 
+proc closeOpenAssoc(
+    r: RemoteSrc,
+    st: var ActorState,
+    a: OpenAssoc,
+    code: ErrorCode,
+    msg: string,
+    cause = flRemote,
+    closeRemote = true,
+    releaseTarget = true,
+) =
+  ## [SPEC RUNTIME §9.3.9.2; PLAN-C4] Tears down an Open Admission Control
+  ## association, failing all attached bindings and revoking/closing all
+  ## dependent routes and provider sessions.
+  if a == nil or a.closed:
+    return
+  a.closed = true
+  st.openAssocs.del(a.key)
+  st.openAssocsById.del(a.id)
+  st.openByConn.del((a.run, a.connId))
+  discard a.conn.close()
+  if a.connOpen:
+    a.connOpen = false
+    if closeRemote:
+      r.sup.post(a.run, [toMessage(LcnRchCloseConn(id: a.connId))])
+  if a.targetHeld:
+    a.targetHeld = false
+    if releaseTarget:
+      r.sup.releaseTarget(a.targetRuntime, a.run, key = a.targetKey)
+  var directCalls: seq[PendingCall]
+  for pc in a.calls.values:
+    if pc.binding == nil and not pc.done:
+      directCalls.add(pc)
+  for pc in directCalls:
+    pc.done = true
+    a.calls.del(pc.id)
+    if pc.closing:
+      r.closeEnded(st, (a.consumer, a.attempt, a.targetRuntime), pc.route, false)
+    else:
+      answer(pc.reply, refusal(code, msg, cause))
+  for bid in toSeq(a.bindingIds):
+    let b = st.bindings.getOrDefault(bid)
+    if b != nil:
+      r.failBinding(st, b, code, msg, cause)
+  for routeId in toSeq(a.activeRouteIds):
+    let sr = st.routes.getOrDefault((a.consumer, routeId))
+    if sr != nil and sr.state == rtReady:
+      sr.state = (if code == ecNotAuthorised: rtRevoked else: rtFailed)
+      sr.ticketSpent = true
+      wipe(sr.ticket)
+      r.closeLiveSession(st, sr, closeRemote = true)
+      for (srun, sconn) in sr.sessions:
+        r.sup.post(srun, [toMessage(LcnRchCloseConn(id: sconn))])
+      sr.sessions.setLen(0)
+      if r.engineStarted:
+        r.postEngine(
+          EngineJob(
+            consumer: a.consumer,
+            attempt: a.attempt,
+            route: routeId,
+            closeCode: (if code == ecNotAuthorised: ecNotAuthorised else: ecNotReady),
+          )
+        )
+  a.activeRouteIds.clear()
+
 proc intercept(
   r: RemoteSrc,
   st: var ActorState,
@@ -1664,6 +1925,7 @@ proc intercept(
       port: uint16,
       root: Digest,
       bindingBytes: seq[byte],
+      openAssocId: uint64,
     ],
   bare: string,
   reqBytes, respBytes: seq[byte],
@@ -1688,8 +1950,15 @@ proc handleAsyncResponse(
   let kept = r.intercept(
     st,
     (
-      b.consumer, b.attempt, b.targetRuntime, b.host, b.serverName, b.port,
-      b.expectedRoot, b.bindingBytes,
+      b.consumer,
+      b.attempt,
+      b.targetRuntime,
+      b.host,
+      b.serverName,
+      b.port,
+      b.expectedRoot,
+      b.bindingBytes,
+      (if b.openAssoc != nil: b.openAssoc.id else: 0'u64),
     ),
     a.bare,
     a.params,
@@ -1777,6 +2046,7 @@ proc handleRcFrame(
               textC: b.targetRuntime,
               textD: b.host,
               textE: b.serverName,
+              u64c: (if b.openAssoc != nil: b.openAssoc.id else: 0'u64),
               port: b.port,
               root: b.expectedRoot,
             ),
@@ -1839,12 +2109,142 @@ proc handleRcFrame(
     of ceClose:
       r.failBinding(st, b, ecTransport, "the remote Runtime Control connection closed")
 
+proc handleAssocFrame(
+    r: RemoteSrc, st: var ActorState, a: OpenAssoc, frame: seq[byte]
+) =
+  let events = a.conn.receive(frame)
+  for ev in events:
+    case ev.kind
+    of ceResponse:
+      let pc = a.calls.getOrDefault(ev.id)
+      if pc != nil and not pc.done:
+        pc.done = true
+        a.calls.del(ev.id)
+        let b = pc.binding
+        if b != nil:
+          b.calls.del(ev.id)
+        if pc.closing:
+          r.closeEnded(
+            st,
+            (a.consumer, a.attempt, a.targetRuntime),
+            pc.route,
+            ev.outcome.ok,
+            (
+              if ev.outcome.ok:
+                Opt.none(ErrorCode)
+              else:
+                Opt.some(ev.outcome.failure.code)
+            ),
+          )
+        elif pc.asyncId.isSome:
+          let ae = st.asyncs.getOrDefault(pc.asyncId.get)
+          if ae != nil:
+            r.handleAsyncResponse(
+              st,
+              ae,
+              if ev.outcome.ok:
+                Result[seq[byte], InvocationFailure].ok(encodeCbor(ev.outcome.response))
+              else:
+                Result[seq[byte], InvocationFailure].err(ev.outcome.failure),
+            )
+        elif ev.outcome.ok:
+          answer(
+            pc.reply,
+            SrcReply(
+              ok: true,
+              bytes: encodeCbor(ev.outcome.response),
+              bytesB: a.bindingBytes,
+              textA: a.consumer,
+              textB: a.attempt,
+              textC: a.targetRuntime,
+              textD: a.host,
+              textE: a.serverName,
+              u64c: a.id,
+              port: a.port,
+              root: a.expectedRoot,
+            ),
+          )
+        else:
+          let f = ev.outcome.failure
+          answer(
+            pc.reply,
+            SrcReply(
+              ok: false,
+              cause: (if pc.cancelled: flOwn else: flRemote),
+              code: f.code,
+              msg: f.message.get(""),
+              failure: f,
+            ),
+          )
+        r.maybeCloseOpenAssoc(st, a)
+    of ceSubscription:
+      let ps = a.subs.getOrDefault(ev.id)
+      if ps != nil and not ps.done:
+        ps.done = true
+        ps.ok = ev.failure.isNone
+        if ev.failure.isSome:
+          let f = ev.failure.get
+          a.subs.del(ev.id)
+          if ps.binding != nil:
+            ps.binding.subs.del(ev.id)
+          drop(ps.gate)
+          answer(
+            ps.reply,
+            SrcReply(ok: false, code: f.code, msg: f.message.get(""), failure: f),
+          )
+        else:
+          answer(ps.reply, SrcReply(ok: true, u64: ev.id))
+    of ceEvent:
+      let ps = a.subs.getOrDefault(ev.id)
+      if ps != nil and ps.done and ps.ok and ps.binding != nil:
+        let b = ps.binding
+        if ps.gate.admitEvent(r.eventBound):
+          let data = encodeCbor(ev.data)
+          if st.current(b):
+            r.postEvent(st, b, ps, ev.event, data)
+          else:
+            b.heldEvents.add((ev.id, ev.event, data))
+            r.reauthorize(st, b)
+        else:
+          let fr = a.conn.unsubscribe(ev.id)
+          if fr.isOk:
+            r.sup.post(a.run, [toMessage(LcnRchRcOut(id: a.connId, frame: fr.get))])
+          a.subs.del(ev.id)
+          r.endSub(st, b, ev.id, ecModule)
+    of ceSubscriptionEnd:
+      let ps = a.subs.getOrDefault(ev.id)
+      if ps != nil and ps.binding != nil:
+        let code =
+          if ev.failure.isSome and ev.failure.get.code == ecNotAuthorised:
+            ecNotAuthorised
+          else:
+            ecModule
+        a.subs.del(ev.id)
+        r.endSub(st, ps.binding, ev.id, code)
+    of ceSessionRenewalResult:
+      discard
+    of ceClose:
+      r.closeOpenAssoc(
+        st, a, ecNotAuthorised, "the remote Open Admission Control connection closed"
+      )
+
 proc closeAtTarget(r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute) =
   ## [SPEC RUNTIME l.3121-3123, l.3202-3204; G697] Asks the Runtime that owns
   ## `sr`, which ended here with its facade or its consumer's realization, to
   ## close it as well, over a connection this consumer already has there.
   ## [IMPL] No connection is opened for it and nobody waits: without one, the
   ## route ends there at its expiry or with the consumer's own `close_route`.
+  if sr.openAssocId != 0:
+    let a = st.openAssocsById.getOrDefault(sr.openAssocId)
+    if a != nil and not a.closed and a.connOpen:
+      let params = encode(LogosNSRuntimeControlCloseRouteRequest(route: sr.routeId)).valueOr:
+        return
+      let (id, frame) = encodeAssocCallFrame(a, "close_route", params).valueOr:
+        return
+      a.calls[id] = PendingCall(id: id, closing: true, route: sr.routeId)
+      r.closeSent(st, (a.consumer, a.attempt, a.targetRuntime))
+      r.sup.post(a.run, [toMessage(LcnRchRcOut(id: a.connId, frame: frame))])
+    return
   for b in st.bindings.values:
     if b.phase == bpOpen and not b.released and b.consumer == sr.consumer and
         b.attempt == sr.consumerAttempt and b.targetRuntime == sr.targetRuntime and
@@ -1853,7 +2253,7 @@ proc closeAtTarget(r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute) =
         return
       let (id, frame) = encodeCallFrame(b, "close_route", params).valueOr:
         return
-      b.calls[id] = PendingCall(id: id, closing: true, route: sr.routeId)
+      b.calls[id] = PendingCall(id: id, binding: b, closing: true, route: sr.routeId)
       r.closeSent(st, (b.consumer, b.attempt, b.targetRuntime))
       r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: frame))])
       return
@@ -1882,6 +2282,11 @@ proc endAttemptRoutes(
       wipe(sr.ticket)
       r.closeLiveSession(st, sr, closeRemote = true)
       r.closeAtTarget(st, sr)
+      if sr.openAssocId != 0:
+        let a = st.openAssocsById.getOrDefault(sr.openAssocId)
+        if a != nil:
+          a.activeRouteIds.excl(sr.routeId)
+          r.maybeCloseOpenAssoc(st, a)
 
 func otherRuntimes(): InvocationFailure =
   ## [RUN-1167] A route identifier this consumer holds at another Runtime: the
@@ -1899,15 +2304,53 @@ proc retainRoute(
     rcBindingBytes: seq[byte],
     rec: LogosNSRuntimeControlRouteRecord,
     viaLocalRenew: bool,
+    openAssoc: OpenAssoc = nil,
 ): Result[void, InvocationFailure] =
-  var v = ?checkRemoteDescriptor(rec, targetRuntime)
+  let expectedProfile = if openAssoc != nil: RemoteOpenTlsTcp else: RemoteTlsTcp
+  var v = ?checkRemoteDescriptor(rec, targetRuntime, expectedProfile)
+  if openAssoc != nil:
+    # [SPEC RUNTIME §9.3.9.3] Verify returned route matches admitted export
+    # (provider + invocation listener address).
+    if rec.target_provider.provider != openAssoc.exportRec.provider:
+      wipe(v.ticket)
+      return err(
+        InvocationFailure(
+          code: ecTransport,
+          message: Opt.some("Open Admission route names another provider"),
+        )
+      )
+    if rec.target_provider.runtime_instance_id.isSome and
+        rec.target_provider.runtime_instance_id.get != targetRuntime:
+      wipe(v.ticket)
+      return err(
+        InvocationFailure(
+          code: ecTransport,
+          message: Opt.some("Open Admission route names another Runtime"),
+        )
+      )
+    if rec.invocation.isNone or
+        rec.invocation.get.kind != LogosNSRuntimeControlInvocationDescriptorKind.Case1 or
+        addressKey(rec.invocation.get.arm_1.endpoint) !=
+        addressKey(openAssoc.exportRec.listener):
+      wipe(v.ticket)
+      return err(
+        InvocationFailure(
+          code: ecTransport,
+          message: Opt.some(
+            "Open Admission route invocation listener does not match admitted export"
+          ),
+        )
+      )
   let invBinding =
-    encodeBindingInput(v.runtime, v.host, v.port, v.serverName, v.profile)
+    if openAssoc != nil:
+      openAssoc.bindingBytes
+    else:
+      encodeBindingInput(v.runtime, v.host, v.port, v.serverName, v.profile)
   let rcBinding =
     if rcBindingBytes.len > 0:
       rcBindingBytes
     else:
-      encodeBindingInput(targetRuntime, rcHost, rcPort, rcServerName)
+      encodeBindingInput(targetRuntime, rcHost, rcPort, rcServerName, expectedProfile)
   let k = (consumer, rec.route)
   let existing = st.routes.getOrDefault(k)
   if existing != nil and existing.targetRuntime != targetRuntime:
@@ -1925,6 +2368,7 @@ proc retainRoute(
     existing.targetRcHost = rcHost
     existing.targetRcPort = rcPort
     existing.targetRcServerName = rcServerName
+    existing.targetRcProfile = expectedProfile
     existing.targetRcRoot = rcRoot
     existing.rcBindingBytes = rcBinding
     existing.provider = rec.target_provider.provider
@@ -1942,6 +2386,10 @@ proc retainRoute(
     existing.invBindingBytes = invBinding
     existing.ticket = move v.ticket
     existing.ticketSpent = false
+    if openAssoc != nil:
+      existing.openAssocId = openAssoc.id
+      existing.openExportBytes = openAssoc.exportBytes
+      openAssoc.activeRouteIds.incl(rec.route)
     if viaLocalRenew:
       existing.establishedViaLocalRenew = true
   else:
@@ -1953,7 +2401,7 @@ proc retainRoute(
       targetRcHost: rcHost,
       targetRcPort: rcPort,
       targetRcServerName: rcServerName,
-      targetRcProfile: RemoteTlsTcp,
+      targetRcProfile: expectedProfile,
       targetRcRoot: rcRoot,
       rcBindingBytes: rcBinding,
       provider: rec.target_provider.provider,
@@ -1972,8 +2420,13 @@ proc retainRoute(
       ticket: move v.ticket,
       ticketSpent: false,
       establishedViaLocalRenew: viaLocalRenew,
+      openAssocId: (if openAssoc != nil: openAssoc.id else: 0'u64),
+      openExportBytes: (if openAssoc != nil: openAssoc.exportBytes
+      else: @[]),
       state: rtReady,
     )
+    if openAssoc != nil:
+      openAssoc.activeRouteIds.incl(rec.route)
   ok()
 
 proc keepReplayed(
@@ -2034,6 +2487,7 @@ proc intercept(
         port: uint16,
         root: Digest,
         bindingBytes: seq[byte],
+        openAssocId: uint64,
       ],
     bare: string,
     reqBytes, respBytes: seq[byte],
@@ -2044,6 +2498,11 @@ proc intercept(
   ## What a response of `establish_route`, `renew_route` or `close_route` says
   ## of the consumer's routes is kept before the consumer gets it. `flag`: the
   ## engine's record of route `textA` closes too.
+  let openAssoc =
+    if b.openAssocId != 0:
+      st.openAssocsById.getOrDefault(b.openAssocId)
+    else:
+      nil
   var routes: seq[LogosNSRuntimeControlRouteRecord]
   defer:
     for rec in routes.mitems:
@@ -2052,6 +2511,28 @@ proc intercept(
   of "establish_route":
     var resp = LogosNSRuntimeControlEstablishRouteResponse.decode(respBytes).valueOr:
       return SrcReply(ok: true)
+    if b.openAssocId != 0:
+      if openAssoc == nil or openAssoc.openAssocExpired():
+        for rec in resp.routes.mitems:
+          rec.wipeTicket()
+        return SrcReply(
+          ok: false,
+          failure: InvocationFailure(
+            code: ecNotAuthorised,
+            message: Opt.some("Open Admission is no longer active"),
+          ),
+        )
+      if resp.continuations.len > 0:
+        for rec in resp.routes.mitems:
+          rec.wipeTicket()
+        return SrcReply(
+          ok: false,
+          failure: InvocationFailure(
+            code: ecTransport,
+            message:
+              Opt.some("Open Admission establish_route must not return continuations"),
+          ),
+        )
     routes = move resp.routes
   of "renew_route":
     var resp = LogosNSRuntimeControlRenewRouteResponse.decode(respBytes).valueOr:
@@ -2070,6 +2551,15 @@ proc intercept(
       )
     if resp.route.state.kind != LogosNSRuntimeControlRouteStateKind.Ready:
       return SrcReply(ok: true)
+    let renewAssoc =
+      if openAssoc != nil:
+        openAssoc
+      else:
+        let prev = st.routes.getOrDefault((b.consumer, resp.route.route))
+        if prev != nil and prev.openAssocId != 0:
+          st.openAssocsById.getOrDefault(prev.openAssocId)
+        else:
+          nil
     if resp.route.invocation.isNone:
       # Replay: retain/check route, return `session: { outcome: "unconfirmed" }`.
       let kept = st.keepReplayed(
@@ -2084,8 +2574,17 @@ proc intercept(
         ok: true, bytes: enc, textA: resp.route.route, expiresAt: resp.route.expires_at
       )
     let kept = st.retainRoute(
-      b.consumer, b.attempt, b.targetRuntime, b.host, b.serverName, b.port, b.root,
-      b.bindingBytes, resp.route, viaLocalRenew,
+      b.consumer,
+      b.attempt,
+      b.targetRuntime,
+      b.host,
+      b.serverName,
+      b.port,
+      b.root,
+      b.bindingBytes,
+      resp.route,
+      viaLocalRenew,
+      openAssoc = renewAssoc,
     )
     if kept.isErr:
       resp.route.wipeTicket()
@@ -2159,6 +2658,11 @@ proc intercept(
       for (srun, sconn) in sr.sessions:
         r.sup.post(srun, [toMessage(LcnRchCloseConn(id: sconn))])
       sr.sessions.setLen(0)
+      if sr.openAssocId != 0:
+        let a = st.openAssocsById.getOrDefault(sr.openAssocId)
+        if a != nil:
+          a.activeRouteIds.excl(req.route)
+          r.maybeCloseOpenAssoc(st, a)
     return SrcReply(ok: true, flag: true, textA: req.route)
   else:
     discard
@@ -2173,8 +2677,17 @@ proc intercept(
         )
       else:
         st.retainRoute(
-          b.consumer, b.attempt, b.targetRuntime, b.host, b.serverName, b.port, b.root,
-          b.bindingBytes, rec, viaLocalRenew,
+          b.consumer,
+          b.attempt,
+          b.targetRuntime,
+          b.host,
+          b.serverName,
+          b.port,
+          b.root,
+          b.bindingBytes,
+          rec,
+          viaLocalRenew,
+          openAssoc = openAssoc,
         )
     if kept.isErr:
       return SrcReply(ok: false, failure: kept.error)
@@ -2196,7 +2709,8 @@ proc reportRefused(
     )
 
 proc hasActiveDeadlines(st: ActorState): bool =
-  if st.openWaiters.len > 0 or st.lastCalls.len > 0 or st.refused.due.isSome:
+  if st.openWaiters.len > 0 or st.lastCalls.len > 0 or st.refused.due.isSome or
+      st.openAssocsById.len > 0:
     return true
   for b in st.bindings.values:
     if b.phase in {bpOpen, bpStopping} and b.stopDeadline.isSome:
@@ -2224,6 +2738,11 @@ proc endWaiter(
   let w = st.openWaiters.getOrDefault(k)
   if w != nil:
     st.openWaiters.del(k)
+    if w.openKey.isSome and st.openPending.getOrDefault(w.openKey.get) == k:
+      st.openPending.del(w.openKey.get)
+    for sw in w.sharedWaiters.mitems:
+      answer(sw.reply, ans)
+    w.sharedWaiters.setLen(0)
     answer(w.reply, ans)
 
 proc lateOpen(r: RemoteSrc, k: (uint64, uint64)) =
@@ -2317,6 +2836,27 @@ proc tickDeadlines(r: RemoteSrc, st: var ActorState) =
       expiredSessions.add(sr)
   for sr in expiredSessions:
     r.closeLiveSession(st, sr, closeRemote = true)
+  var expiredAssocs: seq[tuple[a: OpenAssoc, msg: string]]
+  for a in st.openAssocsById.values:
+    if a.openAssocExpired():
+      expiredAssocs.add((a, "the Open Admission association expired"))
+    elif not a.closed and a.bindingIds.len == 0 and not a.exempt:
+      # [SPEC RUNTIME §9.3.8, §9.3.9.2; CA §8; CORE3D-F2] Re-evaluate and tear
+      # down retained Open Admission associations when source `remote_use_scope`
+      # reaches its renew/expiry deadline after all binding handles are released.
+      if a.authDeadlineMono.isSome and now >= a.authDeadlineMono.get:
+        if not a.authExpired:
+          a.authExpired = true
+          a.authRenewMono = Opt.none(MonoTime)
+          if not a.authAsked:
+            r.reauthorizeOpenAssoc(st, a)
+        elif not a.authAsked:
+          expiredAssocs.add((a, "not authorised"))
+      elif a.authRenewMono.isSome and now >= a.authRenewMono.get and not a.authAsked:
+        a.authRenewMono = Opt.none(MonoTime)
+        r.reauthorizeOpenAssoc(st, a)
+  for item in expiredAssocs:
+    r.closeOpenAssoc(st, item.a, ecNotAuthorised, item.msg, flOwn)
   r.reportRefused(st, st.refused.ended(nowMs()))
 
 proc notUsable(b: RemoteBindingObj): Opt[SrcReply] =
@@ -2366,6 +2906,12 @@ proc endBindings(r: RemoteSrc, st: var ActorState, consumer, attempt, why: strin
     st.keepForLast(b)
     r.failBinding(st, b, ecNotReady, why, flOwn)
     r.dropBinding(st, b)
+  var assocs: seq[OpenAssoc]
+  for a in st.openAssocsById.values:
+    if a.consumer == consumer and a.attempt == attempt:
+      assocs.add(a)
+  for a in assocs:
+    r.closeOpenAssoc(st, a, ecNotReady, why, flOwn)
 
 proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
   ## Processes one `SrcMsg`. Returns `false` on `smStop`.
@@ -2373,11 +2919,18 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
   of smInit:
     st.localRuntimeId = m.textA
     st.enrolled = m.list
+    st.openTrusted = m.listB
   of smStop:
     st.closingDown = true # [IMPL; G573] the closes still open are not recorded
     for w in st.openWaiters.values:
+      for sw in w.sharedWaiters.mitems:
+        answer(sw.reply, closingRefusal())
+      w.sharedWaiters.setLen(0)
       answer(w.reply, closingRefusal())
     st.openWaiters.clear()
+    st.openPending.clear()
+    for a in toSeq(st.openAssocsById.values):
+      r.closeOpenAssoc(st, a, ecNotReady, "the Runtime is closing", flOwn)
     var ended: seq[(string, string)]
     for b in st.bindings.values:
       if (b.consumer, b.attempt) notin ended:
@@ -2411,14 +2964,124 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     type K = LcnRchMessageKind
     case decoded.kind
     of K.lcn_Rch_rc_opened:
-      let k = (run, decoded.arm_lcn_Rch_rc_opened.id)
+      let rcOpened = decoded.arm_lcn_Rch_rc_opened
+      let k = (run, rcOpened.id)
       let w = st.openWaiters.getOrDefault(k)
       if w == nil or w.binding == nil:
         r.lateOpen(k)
         return true
       # The binding is there before anything else of the connection is read.
       st.openWaiters.del(k)
+      if w.openKey.isSome and st.openPending.getOrDefault(w.openKey.get) == k:
+        st.openPending.del(w.openKey.get)
       let b = w.binding
+      if b.profile == RemoteOpenTlsTcp:
+        # [SPEC RUNTIME §9.3.9.2; PLAN-C2] Validate `open_admission_result`:
+        # exact target_runtime, exact export, valid_until > now, and
+        # `share_control_connection == false` on `logos.remote.open.tls-tcp`.
+        let wallNow = nowWallMs()
+        let monoNow = getMonoTime()
+        let admRes = validateOpenAdmissionResult(
+          rcOpened.token.get(@[]),
+          b.targetRuntime,
+          w.exportBytes,
+          RemoteOpenTlsTcp,
+          wallNow,
+        )
+        let expRecRes = LogosNSRuntimeExportReference.decode(w.exportBytes)
+        if admRes.isErr or expRecRes.isErr:
+          r.sup.post(run, [toMessage(LcnRchCloseConn(id: rcOpened.id))])
+          let errMsg =
+            if admRes.isErr: admRes.error else: "invalid Open Admission export reference"
+          let failAns = refusal(ecNotAuthorised, errMsg, flRemote)
+          for sw in w.sharedWaiters.mitems:
+            answer(sw.reply, failAns)
+          w.sharedWaiters.setLen(0)
+          answer(w.reply, failAns)
+          return true
+        let res = admRes.get
+        let admRefBytes = encode(res.admission).valueOr:
+          r.sup.post(run, [toMessage(LcnRchCloseConn(id: rcOpened.id))])
+          let failAns = refusal(ecModule, "cannot encode admission_reference", flOwn)
+          for sw in w.sharedWaiters.mitems:
+            answer(sw.reply, failAns)
+          w.sharedWaiters.setLen(0)
+          answer(w.reply, failAns)
+          return true
+        var remMsU = res.valid_until - wallNow
+        if rcOpened.cert_deadline_ms.isSome:
+          if rcOpened.cert_deadline_ms.get <= wallNow:
+            r.sup.post(run, [toMessage(LcnRchCloseConn(id: rcOpened.id))])
+            let failAns =
+              refusal(ecNotAuthorised, "server certificate expired", flRemote)
+            for sw in w.sharedWaiters.mitems:
+              answer(sw.reply, failAns)
+            w.sharedWaiters.setLen(0)
+            answer(w.reply, failAns)
+            return true
+          remMsU = min(remMsU, rcOpened.cert_deadline_ms.get - wallNow)
+        let remMs = int64(min(remMsU, uint64(high(int64) div 2_000_000)))
+        inc st.nextOpenAssocId
+        let assoc = OpenAssoc(
+          id: st.nextOpenAssocId,
+          key: w.openKey.get,
+          consumer: b.consumer,
+          attempt: b.attempt,
+          targetRuntime: b.targetRuntime,
+          targetKey: b.targetKey,
+          host: b.host,
+          port: b.port,
+          serverName: b.serverName,
+          bindingBytes: b.bindingBytes,
+          exportBytes: w.exportBytes,
+          exportRec: expRecRes.get,
+          admissionRefBytes: admRefBytes,
+          admissionId: res.admission.admission_id,
+          validUntilWallMs: res.valid_until,
+          validUntilObservedWallMs: wallNow,
+          validUntilObservedMono: monoNow,
+          validUntilMono: monoNow + initDuration(milliseconds = remMs),
+          certDeadlineMs: rcOpened.cert_deadline_ms,
+          expectedRoot: b.expectedRoot,
+          run: run,
+          connId: rcOpened.id,
+          conn: callerConn(srcRcBoundary()),
+          connOpen: true,
+          targetHeld: true,
+          exempt: b.exempt,
+          authSeq: b.authSeq,
+          authUntil: b.authUntil,
+          authRenewMono: b.authRenewMono,
+          authDeadlineMono: b.authDeadlineMono,
+        )
+        st.openAssocs[assoc.key] = assoc
+        st.openAssocsById[assoc.id] = assoc
+        st.openByConn[k] = assoc
+        let bid = st.attachOpenBinding(assoc, b)
+        answer(
+          w.reply,
+          SrcReply(
+            ok: true,
+            u64: bid,
+            u64b: res.valid_until,
+            gate: (if b.once: nil else: retain(b.gate)),
+          ),
+        )
+        for sw in w.sharedWaiters.mitems:
+          let sbid = st.attachOpenBinding(assoc, sw.binding)
+          answer(
+            sw.reply,
+            SrcReply(
+              ok: true,
+              flag: true,
+              u64: sbid,
+              u64b: res.valid_until,
+              u64c: 1'u64,
+              gate: retain(sw.binding.gate),
+            ),
+          )
+        w.sharedWaiters.setLen(0)
+        return true
       inc st.nextBindingId
       b.id = st.nextBindingId
       b.gate = newGate()
@@ -2458,6 +3121,8 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       let b = st.byConn.getOrDefault((run, x.id))
       if b != nil:
         r.handleRcFrame(st, b, x.frame)
+      elif (run, x.id) in st.openByConn:
+        r.handleAssocFrame(st, st.openByConn.getOrDefault((run, x.id)), x.frame)
       elif (run, x.id) in st.lastCalls:
         r.onLastFrame(st, (run, x.id), x.frame)
       else:
@@ -2543,6 +3208,16 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       if b != nil:
         b.connOpen = false
         r.failBinding(st, b, ecTransport, "the remote Runtime Control connection ended")
+      let a = st.openByConn.getOrDefault(k)
+      if a != nil:
+        a.connOpen = false
+        r.closeOpenAssoc(
+          st,
+          a,
+          ecNotAuthorised,
+          "the remote Open Admission Control connection ended",
+          closeRemote = false,
+        )
       let sr = st.sessionByConn.getOrDefault(k)
       if sr != nil:
         st.sessionByConn.del(k)
@@ -2570,6 +3245,20 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     for b in victims:
       b.connOpen = false
       r.failBinding(st, b, ecTransport, "the target process ended")
+    var assocVictims: seq[OpenAssoc]
+    for k, a in st.openByConn:
+      if k[0] == run:
+        assocVictims.add(a)
+    for a in assocVictims:
+      a.connOpen = false
+      r.closeOpenAssoc(
+        st,
+        a,
+        ecNotAuthorised,
+        "the target process ended",
+        closeRemote = false,
+        releaseTarget = false,
+      )
     var lasts: seq[(uint64, uint64)]
     for k in st.lastCalls.keys:
       if k[0] == run:
@@ -2590,8 +3279,148 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       if sr.live != nil and sr.live.run == run:
         r.closeLiveSession(st, sr, closeRemote = false)
   of smCheckEnroll:
-    let okEnr = m.textA in st.enrolled
+    let okEnr =
+      if m.textB == RemoteOpenTlsTcp:
+        m.textA in st.openTrusted
+      else:
+        m.textA in st.enrolled
     answer(m.reply, SrcReply(ok: okEnr, textA: st.localRuntimeId, u64: st.authSeq))
+  of smCheckOpenAssoc:
+    # [SPEC RUNTIME §9.3.9.2; PLAN-C4] Check for an active or pending Open
+    # Admission Control association for `(consumer, attempt, targetRuntime,
+    # exportBytes)` BEFORE any network contact:
+    # - Different Control address -> immediate `NOT_READY` without dialing!
+    # - Same Control address -> share the live association without a second dial!
+    let consumer = m.textA
+    let attempt = m.textB
+    let targetRuntime = m.textC
+    let key: OpenAssocKey = (consumer, attempt, targetRuntime, m.bytesA)
+    let stopping = (consumer, attempt) in st.stopping
+    if stopping:
+      answer(m.reply, refusal(ecNotReady, "the consumer is stopping", flOwn))
+      return true
+    if targetRuntime notin st.openTrusted:
+      # [SPEC RUNTIME §9.3.9.2; CORE3D-F3(c)] Trust authorization precedes
+      # conflicting-address `NOT_READY`.
+      answer(m.reply, refusal(ecNotAuthorised, "not authorised", flOwn))
+      return true
+    let existing = st.openAssocs.getOrDefault(key)
+    if existing != nil:
+      if existing.openAssocExpired():
+        r.closeOpenAssoc(
+          st, existing, ecNotAuthorised, "the Open Admission association expired", flOwn
+        )
+      elif existing.bindingBytes != m.bytesB:
+        answer(
+          m.reply,
+          refusal(
+            ecNotReady,
+            "an Open Admission association for this target and export is already active at another Control address",
+            flOwn,
+          ),
+        )
+        return true
+      else:
+        let (authRen, authDl) = authDeadlines(m.authIssuedAt, m.authUntil)
+        let b = RemoteBindingObj(
+          consumer: consumer,
+          attempt: attempt,
+          targetRuntime: targetRuntime,
+          targetKey: existing.targetKey,
+          host: existing.host,
+          port: existing.port,
+          serverName: existing.serverName,
+          profile: RemoteOpenTlsTcp,
+          bindingBytes: m.bytesB,
+          expectedRoot: m.root,
+          phase: bpOpen,
+          once: false,
+          exempt: m.exempt,
+          authSeq: m.authSeq,
+          authUntil: m.authUntil,
+          authRenewMono: authRen,
+          authDeadlineMono: authDl,
+        )
+        let bid = st.attachOpenBinding(existing, b)
+        answer(
+          m.reply,
+          SrcReply(
+            ok: true,
+            flag: true,
+            u64: bid,
+            u64b: existing.validUntilWallMs,
+            gate: retain(b.gate),
+          ),
+        )
+        return true
+    if key in st.openPending:
+      let pk = st.openPending.getOrDefault(key)
+      let pw = st.openWaiters.getOrDefault(pk)
+      if pw != nil and pw.binding != nil:
+        if pw.binding.bindingBytes != m.bytesB:
+          answer(
+            m.reply,
+            refusal(
+              ecNotReady,
+              "an Open Admission association for this target and export is already opening at another Control address",
+              flOwn,
+            ),
+          )
+          return true
+        let (authRen, authDl) = authDeadlines(m.authIssuedAt, m.authUntil)
+        let b = RemoteBindingObj(
+          consumer: consumer,
+          attempt: attempt,
+          targetRuntime: targetRuntime,
+          targetKey: pw.binding.targetKey,
+          host: m.textD,
+          port: m.port,
+          serverName: m.textF,
+          profile: RemoteOpenTlsTcp,
+          bindingBytes: m.bytesB,
+          expectedRoot: m.root,
+          phase: bpOpen,
+          once: false,
+          exempt: m.exempt,
+          authSeq: m.authSeq,
+          authUntil: m.authUntil,
+          authRenewMono: authRen,
+          authDeadlineMono: authDl,
+        )
+        pw.sharedWaiters.add((b, m.reply))
+        m.reply = nil
+        return true
+    answer(m.reply, SrcReply(ok: true, flag: false))
+  of smCallOpenAssoc:
+    # [SPEC RUNTIME §9.3.9.2] Forward `renew_route` / `close_route` directly over
+    # a live Open Admission Control association even if the consumer already
+    # released its `connect_remote` binding handle.
+    let a = st.openAssocsById.getOrDefault(m.u64)
+    if a == nil or a.closed or a.openAssocExpired():
+      if a != nil and not a.closed:
+        r.closeOpenAssoc(
+          st, a, ecNotAuthorised, "the Open Admission association expired", flOwn
+        )
+      answer(
+        m.reply,
+        refusal(
+          ecNotAuthorised, "the Open Admission Control association is no longer active",
+          flOwn,
+        ),
+      )
+      return true
+    let enc = encodeAssocCallFrame(a, m.textA, m.bytesA)
+    if enc.isErr:
+      let f = enc.error
+      answer(
+        m.reply, SrcReply(ok: false, code: f.code, msg: f.message.get(""), failure: f)
+      )
+      return true
+    let (reqId, frame) = enc.get
+    let pc = PendingCall(id: reqId, reply: m.reply)
+    m.reply = nil
+    a.calls[reqId] = pc
+    r.sup.post(a.run, [toMessage(LcnRchRcOut(id: a.connId, frame: frame))])
   of smRefused:
     let k: RefusalKey = (m.textA, m.textB)
     if st.refused.hold(k, nowMs()):
@@ -2605,13 +3434,107 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     if stopping and not m.flag:
       answer(m.reply, refusal(ecNotReady, "the consumer is stopping", flOwn))
       return true
+    let prof = if m.textG.len > 0: m.textG else: RemoteTlsTcp
+    let (authRen, authDl) = authDeadlines(m.authIssuedAt, m.authUntil)
+    var openKeyOpt = Opt.none(OpenAssocKey)
+    if prof == RemoteOpenTlsTcp:
+      # Atomic re-check on actor thread to close concurrent dial race.
+      let key: OpenAssocKey = (m.textB, m.textC, m.textD, m.bytesC)
+      let existing = st.openAssocs.getOrDefault(key)
+      if existing != nil:
+        if existing.openAssocExpired():
+          r.closeOpenAssoc(
+            st, existing, ecNotAuthorised, "the Open Admission association expired",
+            flOwn,
+          )
+        elif existing.bindingBytes != m.bytesB:
+          answer(
+            m.reply,
+            refusal(
+              ecNotReady,
+              "an Open Admission association for this target and export is already active at another Control address",
+              flOwn,
+            ),
+          )
+          return true
+        else:
+          let b = RemoteBindingObj(
+            consumer: m.textB,
+            attempt: m.textC,
+            targetRuntime: m.textD,
+            targetKey: existing.targetKey,
+            host: existing.host,
+            port: existing.port,
+            serverName: existing.serverName,
+            profile: RemoteOpenTlsTcp,
+            bindingBytes: m.bytesB,
+            expectedRoot: m.root,
+            phase: bpOpen,
+            once: m.flag,
+            exempt: m.exempt,
+            authSeq: m.authSeq,
+            authUntil: m.authUntil,
+            authRenewMono: authRen,
+            authDeadlineMono: authDl,
+          )
+          let bid = st.attachOpenBinding(existing, b)
+          answer(
+            m.reply,
+            SrcReply(
+              ok: true,
+              flag: true,
+              u64: bid,
+              u64b: existing.validUntilWallMs,
+              u64c: 1'u64,
+              gate: (if b.once: nil else: retain(b.gate)),
+            ),
+          )
+          return true
+      if key in st.openPending:
+        let pk = st.openPending.getOrDefault(key)
+        let pw = st.openWaiters.getOrDefault(pk)
+        if pw != nil and pw.binding != nil:
+          if pw.binding.bindingBytes != m.bytesB:
+            answer(
+              m.reply,
+              refusal(
+                ecNotReady,
+                "an Open Admission association for this target and export is already opening at another Control address",
+                flOwn,
+              ),
+            )
+            return true
+          let b = RemoteBindingObj(
+            consumer: m.textB,
+            attempt: m.textC,
+            targetRuntime: m.textD,
+            targetKey: pw.binding.targetKey,
+            host: m.textA,
+            port: m.port,
+            serverName: m.textF,
+            profile: RemoteOpenTlsTcp,
+            bindingBytes: m.bytesB,
+            expectedRoot: m.root,
+            phase: bpOpen,
+            once: m.flag,
+            exempt: m.exempt,
+            authSeq: m.authSeq,
+            authUntil: m.authUntil,
+            authRenewMono: authRen,
+            authDeadlineMono: authDl,
+          )
+          pw.sharedWaiters.add((b, m.reply))
+          m.reply = nil
+          return true
+      openKeyOpt = Opt.some(key)
     inc st.nextConnId
     let connId = st.nextConnId
     let deadline = getMonoTime() + times.initDuration(milliseconds = r.openTimeoutMs)
-    let (authRen, authDl) = authDeadlines(m.authIssuedAt, m.authUntil)
     st.openWaiters[(run, connId)] = OpenWaiter(
       consumer: m.textB,
       attempt: m.textC,
+      openKey: openKeyOpt,
+      exportBytes: m.bytesC,
       binding: RemoteBindingObj(
         consumer: m.textB,
         attempt: m.textC,
@@ -2620,7 +3543,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         host: m.textA,
         port: m.port,
         serverName: m.textF,
-        profile: (if m.textG.len > 0: m.textG else: RemoteTlsTcp),
+        profile: prof,
         bindingBytes: m.bytesB,
         expectedRoot: m.root,
         run: run,
@@ -2639,6 +3562,8 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       cause: (if stopping: flOwn else: flTimedOut),
       reply: m.reply,
     )
+    if openKeyOpt.isSome:
+      st.openPending[openKeyOpt.get] = (run, connId)
     m.reply = nil
     r.sup.post(
       run,
@@ -2653,6 +3578,13 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
             expected_root: @(m.root),
             hello: m.bytesA,
             once: m.flag,
+            profile:
+              (if prof == RemoteOpenTlsTcp: Opt.some(prof)
+              else: Opt.none(string)),
+            expected_export: (
+              if prof == RemoteOpenTlsTcp: Opt.some(m.bytesC)
+              else: Opt.none(seq[byte])
+            ),
           )
         )
       ],
@@ -2662,6 +3594,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     if (m.textC, m.textD) in st.stopping:
       wipe(m.bytesA)
       wipe(m.bytesB)
+      wipe(m.bytesF)
       answer(m.reply, refusal(ecNotReady, "the consumer is stopping", flOwn))
       return true
     inc st.nextConnId
@@ -2674,6 +3607,18 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       reply: m.reply,
     )
     m.reply = nil
+    let isOpen = m.textF == RemoteOpenTlsTcp
+    var openProofOpt = Opt.none(LcnRchOpenProof)
+    if isOpen:
+      openProofOpt = Opt.some(
+        LcnRchOpenProof(
+          admission: move m.bytesC,
+          export_ref: move m.bytesD,
+          route: m.textG,
+          access: move m.bytesE,
+          raw_ticket: move m.bytesF,
+        )
+      )
     var msgs = [
       toMessage(
         LcnRchOpenSession(
@@ -2686,6 +3631,9 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           expected_root: @(m.root),
           hello: move m.bytesA,
           local_ticket: move m.bytesB,
+          profile: (if isOpen: Opt.some(RemoteOpenTlsTcp) else: Opt.none(string)),
+          control_conn_id: (if isOpen: Opt.some(m.u64b) else: Opt.none(uint64)),
+          open_proof: move openProofOpt,
         )
       )
     ]
@@ -2693,6 +3641,8 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     # [G414] The frame holds its copy.
     wipe(msgs[0].arm_lcn_Rch_open_session.hello)
     wipe(msgs[0].arm_lcn_Rch_open_session.local_ticket)
+    if msgs[0].arm_lcn_Rch_open_session.open_proof.isSome:
+      wipe(msgs[0].arm_lcn_Rch_open_session.open_proof.get.raw_ticket)
   of smRouteClosed:
     let a = st.asyncs.getOrDefault(m.u64)
     if a != nil and not a.posted:
@@ -2733,14 +3683,20 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         Opt.some(m.deadline)
       else:
         Opt.none(MonoTime)
-    let pc = PendingCall(id: reqId, deadline: dl, reply: m.reply)
+    let pc = PendingCall(id: reqId, binding: b, deadline: dl, reply: m.reply)
     m.reply = nil
     b.calls[reqId] = pc
-    r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: frame))])
+    if b.openAssoc != nil:
+      b.openAssoc.calls[reqId] = pc
+      r.sup.post(
+        b.openAssoc.run, [toMessage(LcnRchRcOut(id: b.openAssoc.connId, frame: frame))]
+      )
+    else:
+      r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: frame))])
   of smIntercept:
     let res = r.intercept(
       st,
-      (m.textA, m.textB, m.textC, m.textD, m.textF, m.port, m.root, m.bytesC),
+      (m.textA, m.textB, m.textC, m.textD, m.textF, m.port, m.root, m.bytesC, m.u64c),
       m.textE,
       m.bytesA,
       m.bytesB,
@@ -2812,8 +3768,15 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       r.endCall(st, a, error.code, error.message.get(""))
       return true
     a.reqId = Opt.some(reqId)
-    b.calls[reqId] = PendingCall(id: reqId, asyncId: Opt.some(a.id))
-    r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: fr))])
+    let pc = PendingCall(id: reqId, binding: b, asyncId: Opt.some(a.id))
+    b.calls[reqId] = pc
+    if b.openAssoc != nil:
+      b.openAssoc.calls[reqId] = pc
+      r.sup.post(
+        b.openAssoc.run, [toMessage(LcnRchRcOut(id: b.openAssoc.connId, frame: fr))]
+      )
+    else:
+      r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: fr))])
   of smCancelAsync:
     let a = st.asyncs.getOrDefault(m.u64)
     if a != nil:
@@ -2847,21 +3810,43 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     if st.laneOf(b.consumer, b.attempt, lkEvents) == nil:
       answer(m.reply, refusal(ecModule, "no capacity for another subscription"))
       return true
-    inc b.nextSubId
-    let subId = b.nextSubId
-    let fr = b.conn.subscribe(subId, m.textA).valueOr:
-      let f = InvocationFailure(code: error.code, message: Opt.some(error.msg))
-      answer(m.reply, SrcReply(ok: false, failure: f))
-      return true
-    b.subs[subId] = PendingSub(
-      id: subId,
-      gate: newGate(),
-      handler: m.eventFn,
-      userData: m.userData,
-      reply: m.reply,
-    )
-    m.reply = nil
-    r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: fr))])
+    if b.openAssoc != nil:
+      let oa = b.openAssoc
+      inc oa.nextSubId
+      let subId = oa.nextSubId
+      let fr = oa.conn.subscribe(subId, m.textA).valueOr:
+        let f = InvocationFailure(code: error.code, message: Opt.some(error.msg))
+        answer(m.reply, SrcReply(ok: false, failure: f))
+        return true
+      let ps = PendingSub(
+        id: subId,
+        binding: b,
+        gate: newGate(),
+        handler: m.eventFn,
+        userData: m.userData,
+        reply: m.reply,
+      )
+      b.subs[subId] = ps
+      oa.subs[subId] = ps
+      m.reply = nil
+      r.sup.post(oa.run, [toMessage(LcnRchRcOut(id: oa.connId, frame: fr))])
+    else:
+      inc b.nextSubId
+      let subId = b.nextSubId
+      let fr = b.conn.subscribe(subId, m.textA).valueOr:
+        let f = InvocationFailure(code: error.code, message: Opt.some(error.msg))
+        answer(m.reply, SrcReply(ok: false, failure: f))
+        return true
+      b.subs[subId] = PendingSub(
+        id: subId,
+        binding: b,
+        gate: newGate(),
+        handler: m.eventFn,
+        userData: m.userData,
+        reply: m.reply,
+      )
+      m.reply = nil
+      r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: fr))])
   of smUnsubscribe:
     let b = st.bindings.getOrDefault(m.u64)
     if b == nil or b.released:
@@ -2875,11 +3860,22 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     if b.phase == bpFailed:
       answer(m.reply, refusal(b.failCode, b.failMsg, b.failCause))
       return true
-    let fr = b.conn.unsubscribe(m.u64b).valueOr:
-      let f = InvocationFailure(code: error.code, message: Opt.some(error.msg))
+    let fr =
+      if b.openAssoc != nil:
+        b.openAssoc.conn.unsubscribe(m.u64b)
+      else:
+        b.conn.unsubscribe(m.u64b)
+    if fr.isErr:
+      let f = InvocationFailure(code: fr.error.code, message: Opt.some(fr.error.msg))
       answer(m.reply, SrcReply(ok: false, failure: f))
       return true
-    r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: fr))])
+    if b.openAssoc != nil:
+      b.openAssoc.subs.del(m.u64b)
+      r.sup.post(
+        b.openAssoc.run, [toMessage(LcnRchRcOut(id: b.openAssoc.connId, frame: fr.get))]
+      )
+    else:
+      r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: fr.get))])
     # [SPEC INTERFACE l.1416-1420] No handler begins from now on; the caller
     # waits for a running one, and its reference is the actor's.
     var gate: ptr CbGate = nil
@@ -2932,7 +3928,11 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         answer(pc.reply, refusal(ecNotReady, "the remote binding was released", flOwn))
       for ps in b.subs.values:
         ps.gate.shut()
-        discard b.conn.abandonSubscription(ps.id)
+        if b.openAssoc != nil:
+          discard b.openAssoc.conn.abandonSubscription(ps.id)
+          b.openAssoc.subs.del(ps.id)
+        else:
+          discard b.conn.abandonSubscription(ps.id)
         if not ps.done:
           ps.done = true
           answer(
@@ -2989,6 +3989,24 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           ),
         )
         return true
+    # [SPEC RUNTIME §9.3.9.2; CORE3D-F3(b)] Check pre-tick Open Admission expiry
+    # BEFORE `sr.state != rtReady` / `expectedRoot` / `refusesMarked` so an
+    # expired Open Admission always revokes the route and returns
+    # `NOT_AUTHORISED` ahead of `VERSION_MISMATCH`.
+    var openAssoc: OpenAssoc = nil
+    if sr.openAssocId != 0:
+      openAssoc = st.openAssocsById.getOrDefault(sr.openAssocId)
+      if openAssoc != nil and openAssoc.openAssocExpired():
+        if not openAssoc.closed:
+          r.closeOpenAssoc(
+            st, openAssoc, ecNotAuthorised, "the Open Admission association expired",
+            flOwn,
+          )
+        openAssoc = nil
+      elif sr.state == rtReady and openAssoc == nil:
+        sr.state = rtRevoked
+        sr.ticketSpent = true
+        wipe(sr.ticket)
     if sr.state != rtReady:
       answer(
         m.reply,
@@ -3027,7 +4045,8 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         sel.methods[bare] = declarationRoot(iface.model, meth)
         if meth.sensitiveRequest or meth.sensitiveResponse:
           sel.sensitive[bare] = (meth.sensitiveRequest, meth.sensitiveResponse)
-    if refusesMarked(RemoteTlsTcp, sr.access, sel):
+    let routeProfile = if sr.descProfile.len > 0: sr.descProfile else: RemoteTlsTcp
+    if refusesMarked(routeProfile, sr.access, sel):
       answer(
         m.reply,
         SrcReply(
@@ -3117,10 +4136,16 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         ok: true,
         flag: false,
         bytes: move tk,
+        bytesC: (if openAssoc != nil: openAssoc.admissionRefBytes
+        else: @[]),
+        bytesD: (if openAssoc != nil: openAssoc.exportBytes else: @[]),
+        u64: (if openAssoc != nil: openAssoc.run else: 0'u64),
+        u64b: (if openAssoc != nil: openAssoc.connId else: 0'u64),
         textA: sr.descHost,
         textB: sr.descProvider,
         textC: sr.targetRuntime,
         textD: sr.targetKey,
+        textF: routeProfile,
         port: sr.descPort,
         access: sr.access,
         expiresAt: sr.expiresAt,
@@ -3161,6 +4186,17 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
             Opt.some(min(effWall.get, m.authUntil.get))
           else:
             m.authUntil
+      let srOpenAssoc =
+        if sr.openAssocId != 0:
+          st.openAssocsById.getOrDefault(sr.openAssocId)
+        else:
+          nil
+      if srOpenAssoc != nil:
+        effWall =
+          if effWall.isSome:
+            Opt.some(min(effWall.get, srOpenAssoc.validUntilWallMs))
+          else:
+            Opt.some(srOpenAssoc.validUntilWallMs)
       var effMono = Opt.none(MonoTime)
       var remOpt = Opt.none(uint64)
       if effWall.isSome:
@@ -3182,6 +4218,17 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           )
         if certDl.isSome:
           rem = min(rem, clampedRemainingMs(certDl.get, wNow, wNow, mNow, mNow))
+        if srOpenAssoc != nil:
+          rem = min(
+            rem,
+            clampedRemainingMs(
+              srOpenAssoc.validUntilWallMs, wNow, srOpenAssoc.validUntilObservedWallMs,
+              srOpenAssoc.validUntilObservedMono, mNow,
+            ),
+          )
+          let assocMonoRem = monoRemainingMs(Opt.some(srOpenAssoc.validUntilMono), mNow)
+          if assocMonoRem.isSome:
+            rem = min(rem, assocMonoRem.get)
         if m.authUntil.isSome:
           let authMax =
             if m.authUntil.get > m.authIssuedAt:
@@ -3314,6 +4361,14 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       sr != nil and sr.state == rtReady and sr.live != nil and sr.live.open and
       sr.live.run == m.u64 and sr.live.connId == m.u64b and
       not sr.live.liveBoundsElapsed() and m.verdict == avAllow
+    let instOpenAssoc =
+      if sr != nil and sr.openAssocId != 0:
+        st.openAssocsById.getOrDefault(sr.openAssocId)
+      else:
+        nil
+    if sr != nil and sr.openAssocId != 0 and
+        (instOpenAssoc == nil or instOpenAssoc.openAssocExpired()):
+      canInstall = false
     var effWallMs = targetExpiresAt
     var validForMs = 0'u64
     var effMono: MonoTime
@@ -3324,6 +4379,8 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         effWallMs = min(effWallMs, m.authUntil.get)
       if sr.live.certDeadlineMs.isSome:
         effWallMs = min(effWallMs, sr.live.certDeadlineMs.get)
+      if instOpenAssoc != nil:
+        effWallMs = min(effWallMs, instOpenAssoc.validUntilWallMs)
       if effWallMs <= wallNow:
         canInstall = false
       else:
@@ -3358,6 +4415,19 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
               sr.live.certObservedMono, monoNow,
             ),
           )
+        if instOpenAssoc != nil:
+          validForMs = min(
+            validForMs,
+            clampedRemainingMs(
+              instOpenAssoc.validUntilWallMs, wallNow,
+              instOpenAssoc.validUntilObservedWallMs,
+              instOpenAssoc.validUntilObservedMono, monoNow,
+            ),
+          )
+          let assocMonoRem =
+            monoRemainingMs(Opt.some(instOpenAssoc.validUntilMono), monoNow)
+          if assocMonoRem.isSome:
+            validForMs = min(validForMs, assocMonoRem.get)
         if m.authUntil.isSome:
           let maxTtl =
             if m.authUntil.get > m.authIssuedAt:
@@ -3463,17 +4533,53 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           (sr.rcBindingBytes.len == 0 or b.bindingBytes == sr.rcBindingBytes):
         openBid = bid
         break
+    var liveOpenAssocId = 0'u64
+    var openAssocDead = false
+    if sr.openAssocId != 0:
+      let oa = st.openAssocsById.getOrDefault(sr.openAssocId)
+      if oa != nil and not oa.openAssocExpired():
+        liveOpenAssocId = oa.id
+      else:
+        # [SPEC RUNTIME §7.5, §9.3.9.2, §9.3.16; CORE3D-F3(a)] Pre-tick expiry
+        # ends the association as authority revocation (`rtRevoked`), never
+        # overwriting with `rtClosed`.
+        if oa != nil and not oa.closed:
+          r.closeOpenAssoc(
+            st, oa, ecNotAuthorised, "the Open Admission association expired", flOwn
+          )
+        openAssocDead = true
+        if op == "renew_route":
+          answer(
+            m.reply,
+            SrcReply(
+              ok: false,
+              code: ecNotAuthorised,
+              failure: InvocationFailure(
+                code: ecNotAuthorised,
+                message: Opt.some("the Open Admission association is no longer active"),
+              ),
+            ),
+          )
+          return true
+        if op == "close_route" and sr.state == rtReady:
+          sr.state = rtRevoked
+          sr.ticketSpent = true
+          wipe(sr.ticket)
+          r.closeLiveSession(st, sr, closeRemote = true)
     answer(
       m.reply,
       SrcReply(
         ok: true,
         u64: openBid,
         u64b: uint64(ord(sr.state)),
+        u64c: (if openAssocDead: 1'u64 else: 0'u64),
+        sharedConn: liveOpenAssocId,
         textA: sr.targetRuntime,
         textB: sr.targetRcHost,
         textC: (if sr.state == rtReady: sr.targetKey else: ""),
           # an ended facade route's process may be gone with its facade
         textE: sr.targetRcServerName,
+        textF: sr.targetRcProfile,
         bytesB: sr.rcBindingBytes,
         flag: sr.localMaterializable,
         port: sr.targetRcPort,
@@ -3497,23 +4603,58 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         for reqId, pc in b.calls:
           if not pc.done and not pc.cancelled and not pc.closing:
             pc.cancelled = true
-            let fr = b.conn.cancel(reqId)
+            let fr =
+              if b.openAssoc != nil:
+                b.openAssoc.conn.cancel(reqId)
+              else:
+                b.conn.cancel(reqId)
             if fr.isSome:
-              r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: fr.get))])
+              if b.openAssoc != nil:
+                r.sup.post(
+                  b.openAssoc.run,
+                  [toMessage(LcnRchRcOut(id: b.openAssoc.connId, frame: fr.get))],
+                )
+              else:
+                r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: fr.get))])
     for b in stopping:
       r.settleHeld(
         st, b, Opt.some(refusal(ecNotReady, "the consumer is stopping", flOwn))
       )
     answer(m.reply, SrcReply(ok: true))
   of smAuthorityChanged:
-    # [SPEC CA l.920-922, l.931-943; RUNTIME §9.3.8; Owner A4] Re-evaluate all
-    # open RC bindings; materialized remote routes are re-evaluated and gated in
-    # `engine.nim` (`st.srcRoutes`) directly.
+    # [SPEC CA l.920-922, l.931-943; RUNTIME §9.3.8, §9.3.9.2; Owner A4; CORE3D-F2]
+    # Re-evaluate all open RC bindings AND retained Open Admission associations
+    # whose binding handles have been released; materialized remote routes are
+    # re-evaluated and gated in `engine.nim` (`st.srcRoutes`) directly.
     inc st.authSeq
     for b in st.bindings.values:
       if not b.exempt:
         r.reauthorize(st, b)
+    for a in st.openAssocsById.values:
+      if not a.closed and a.bindingIds.len == 0 and not a.exempt:
+        r.reauthorizeOpenAssoc(st, a)
   of smReauthorized:
+    if m.u64 == 0 and m.u64b != 0:
+      let a = st.openAssocsById.getOrDefault(m.u64b)
+      if a == nil or a.closed:
+        return true
+      a.authAsked = false
+      case m.verdict
+      of avAllow:
+        a.authSeq = m.authSeq
+        a.authUntil = m.authUntil
+        let (ren, dl) = authDeadlines(m.authIssuedAt, m.authUntil)
+        a.authRenewMono = ren
+        a.authDeadlineMono = dl
+        a.authExpired = false
+        if a.authSeq != st.authSeq and a.bindingIds.len == 0 and not a.exempt:
+          r.reauthorizeOpenAssoc(st, a)
+      of avRefuse:
+        r.closeOpenAssoc(st, a, ecNotAuthorised, "not authorised", flOwn)
+      of avFailed:
+        if a.authExpired:
+          r.closeOpenAssoc(st, a, ecNotAuthorised, "not authorised", flOwn)
+      return true
     let b = st.bindings.getOrDefault(m.u64)
     if b == nil or b.phase != bpOpen:
       return true
@@ -3526,6 +4667,13 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       b.authRenewMono = ren
       b.authDeadlineMono = dl
       b.authExpired = false
+      if b.openAssoc != nil and not b.openAssoc.closed and
+          b.authSeq >= b.openAssoc.authSeq:
+        b.openAssoc.authSeq = b.authSeq
+        b.openAssoc.authUntil = b.authUntil
+        b.openAssoc.authRenewMono = ren
+        b.openAssoc.authDeadlineMono = dl
+        b.openAssoc.authExpired = false
       if not st.current(b):
         r.reauthorize(st, b)
         return true
@@ -3539,18 +4687,9 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     of avRefuse:
       # [SPEC CA l.940, l.943; INTERFACE l.1474-1476] The calls in flight have
       # no outcome; the subscriptions end.
-      r.failBinding(
-        st,
-        b,
-        ecNotAuthorised,
-        "not authorised",
-        flOwn,
-        began = ecTransport,
-        ended = ecNotAuthorised,
-      )
-    of avFailed:
-      if b.authExpired:
-        # [SPEC RUNTIME §9.3.8] valid_until elapsed without replacement.
+      if b.openAssoc != nil:
+        r.closeOpenAssoc(st, b.openAssoc, ecNotAuthorised, "not authorised", flOwn)
+      else:
         r.failBinding(
           st,
           b,
@@ -3560,6 +4699,21 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           began = ecTransport,
           ended = ecNotAuthorised,
         )
+    of avFailed:
+      if b.authExpired:
+        # [SPEC RUNTIME §9.3.8] valid_until elapsed without replacement.
+        if b.openAssoc != nil:
+          r.closeOpenAssoc(st, b.openAssoc, ecNotAuthorised, "not authorised", flOwn)
+        else:
+          r.failBinding(
+            st,
+            b,
+            ecNotAuthorised,
+            "not authorised",
+            flOwn,
+            began = ecTransport,
+            ended = ecNotAuthorised,
+          )
       else:
         # [SPEC CA l.941] Unusable until a later evaluation allows it or
         # valid_until elapses: the next operation or event asks for one.
@@ -3576,9 +4730,25 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       for (srun, sconn) in sr.sessions:
         r.sup.post(srun, [toMessage(LcnRchCloseConn(id: sconn))])
       sr.sessions.setLen(0)
+      if sr.openAssocId != 0:
+        let oa = st.openAssocsById.getOrDefault(sr.openAssocId)
+        if oa != nil:
+          oa.activeRouteIds.excl(m.textB)
+          r.maybeCloseOpenAssoc(st, oa)
   of smUpdateTrust:
-    # [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Update active enrolled Runtime set.
+    # [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Update active enrolled & Open
+    # Admission trusted Runtime sets and close Open Admission associations
+    # whose target Runtime is no longer actively trusted.
     st.enrolled = m.list
+    st.openTrusted = m.listB
+    var untrusted: seq[OpenAssoc]
+    for a in st.openAssocsById.values:
+      if a.targetRuntime notin st.openTrusted:
+        untrusted.add(a)
+    for a in untrusted:
+      r.closeOpenAssoc(
+        st, a, ecNotAuthorised, "the target Runtime is no longer trusted", flOwn
+      )
   of smEndAttempt:
     let consumer = m.textA
     let attempt = m.textB
@@ -3737,12 +4907,14 @@ proc interceptRcResponse(
     viaLocalRenew = false,
     rcServerName = "",
     rcBindingBytes: seq[byte] = @[],
+    openAssocId = 0'u64,
 ): Result[seq[byte], InvocationFailure] =
   if bare notin ["establish_route", "renew_route", "close_route"]:
     return ok(respBytes)
   let ans = r.ask(
     SrcMsg(
       kind: smIntercept,
+      u64c: openAssocId,
       textA: consumer,
       textB: attempt,
       textC: targetRuntime,
@@ -3852,11 +5024,13 @@ proc openRcConn(
     bindingBytes: seq[byte] = @[],
     targetKey = "",
     skipLocalAuth = false,
-): Result[tuple[bid: uint64, gate: ptr CbGate], CallError] =
-  ## [SPEC RUNTIME §9.3.8; INTERFACE §5.2; PLAN-C1] Enforces strict order:
+): Result[tuple[bid: uint64, gate: ptr CbGate, validUntil: uint64], CallError] =
+  ## [SPEC RUNTIME §9.3.8, §9.3.9.2; INTERFACE §5.2; PLAN-C1..C5] Enforces strict order:
   ## Step 4: Source CA `remote_use_scope` (`NOT_AUTHORISED`)
   ## Step 5: `expected_contract_root` (`VERSION_MISMATCH`) BEFORE enrollment/DNS/network
-  ## Step 6: Enrollment (`NOT_AUTHORISED`) -> acquire target -> dial PQ TLS + Hello.
+  ## Step 5.5 (Open Admission): share live association or fail `NOT_READY` on conflict
+  ##          WITHOUT contacting any remote endpoint (`PLAN-C4`)
+  ## Step 6: Trust check (`NOT_AUTHORISED`) -> acquire target -> dial PQ TLS + Hello.
   let canonBinding =
     if bindingBytes.len > 0:
       bindingBytes
@@ -3890,19 +5064,58 @@ proc openRcConn(
         ecVersionMismatch, "the expected contract root is not Runtime Control", flOwn
       )
     )
-  # Step 6: enrollment check + acquire target + dial PQ TLS + Hello.
-  let enr = r.ask(SrcMsg(kind: smCheckEnroll, textA: targetRuntime))
-  if not enr.ok:
-    if enr.cause != flOwn and not skipLocalAuth:
-      r.noteRefused(consumer, targetRuntime, NotEnrolled, "not enrolled")
-    return err(callError(ecNotAuthorised, "not authorised", enr.cause))
-  let localRuntimeId = enr.textA
   if not isSupportedProfile(profile):
     return err(
       callError(
         ecVersionMismatch, "unsupported remote transport profile " & profile, flOwn
       )
     )
+  var exportBytes: seq[byte]
+  if profile == RemoteOpenTlsTcp:
+    let decInp = ca_types.decode(
+      ca_types.LogosNSCapabilityAuthorityRemoteBindingInput, canonBinding
+    ).valueOr:
+      return
+        err(callError(ecInvalidParams, "cannot decode remote_binding_input", flOwn))
+    if decInp.admission.isNone:
+      return err(
+        callError(ecInvalidParams, "admission is required under Open Admission", flOwn)
+      )
+    exportBytes = ca_types.encode(decInp.admission.get).valueOr:
+      return err(callError(ecModule, "cannot encode export_reference", flOwn))
+  # Step 6: trust check BEFORE Open Admission conflict check (`CORE3D-F3(c)`)
+  # and BEFORE target acquisition / dialing.
+  let enr = r.ask(SrcMsg(kind: smCheckEnroll, textA: targetRuntime, textB: profile))
+  if not enr.ok:
+    if enr.cause != flOwn and not skipLocalAuth:
+      r.noteRefused(consumer, targetRuntime, NotEnrolled, "not enrolled")
+    return err(callError(ecNotAuthorised, "not authorised", enr.cause))
+  if profile == RemoteOpenTlsTcp:
+    # [SPEC RUNTIME §9.3.9.2; PLAN-C4] Check association sharing / conflict
+    # BEFORE any network contact or target acquisition!
+    let pre = r.ask(
+      SrcMsg(
+        kind: smCheckOpenAssoc,
+        textA: consumer,
+        textB: attempt,
+        textC: targetRuntime,
+        textD: host,
+        textF: serverName,
+        port: port,
+        root: expectedRoot,
+        bytesA: exportBytes,
+        bytesB: canonBinding,
+        exempt: skipLocalAuth,
+        authSeq: seqBefore,
+        authIssuedAt: authIssuedAt,
+        authUntil: authUntil,
+      )
+    )
+    if not pre.ok:
+      return err(callError(pre.code, pre.msg, pre.cause))
+    if pre.flag:
+      return ok((pre.u64, pre.gate, pre.u64b))
+  let localRuntimeId = enr.textA
   let acq = r.sup.acquireTarget(targetRuntime, key = targetKey).valueOr:
     # NOT_READY is the supervisor's own close.
     return err(
@@ -3911,14 +5124,19 @@ proc openRcConn(
       )
     )
   let (run, _) = acq
-  let token = encode(
-    LogosNSRuntimeModuleInstanceAddress(
-      runtime_instance_id: localRuntimeId, module_instance_id: consumer
-    )
-  ).valueOr:
-    r.sup.releaseTarget(targetRuntime, run, key = targetKey)
-    return err(callError(ecModule, "cannot encode consumer token", flOwn))
-  let hello = helloRequest(RuntimeControlModule, token, expectedRoot).valueOr:
+  let token =
+    if profile == RemoteOpenTlsTcp:
+      exportBytes
+    else:
+      encode(
+        LogosNSRuntimeModuleInstanceAddress(
+          runtime_instance_id: localRuntimeId, module_instance_id: consumer
+        )
+      ).valueOr:
+        r.sup.releaseTarget(targetRuntime, run, key = targetKey)
+        return err(callError(ecModule, "cannot encode consumer token", flOwn))
+  let peerLim = if profile == RemoteOpenTlsTcp: OpenFirstFrameLimit else: MinFrameLimit
+  let hello = helloRequest(RuntimeControlModule, token, expectedRoot, peerLim).valueOr:
     r.sup.releaseTarget(targetRuntime, run, key = targetKey)
     return err(callError(ecModule, "cannot encode remote Hello", flOwn))
   let opened = r.ask(
@@ -3936,6 +5154,7 @@ proc openRcConn(
       root: expectedRoot,
       bytesA: hello,
       bytesB: canonBinding,
+      bytesC: exportBytes,
       flag: once,
       exempt: skipLocalAuth,
       authSeq: seqBefore,
@@ -3946,7 +5165,10 @@ proc openRcConn(
   if not opened.ok:
     r.sup.releaseTarget(targetRuntime, run, key = targetKey)
     return err(callError(opened.code, opened.msg, opened.cause))
-  ok((opened.u64, opened.gate))
+  if opened.u64c == 1'u64:
+    # Shared an already-open or concurrently-opened OpenAssoc: release extra handle.
+    r.sup.releaseTarget(targetRuntime, run, key = targetKey)
+  ok((opened.u64, opened.gate, opened.u64b))
 
 # Public API ---------------------------------------------------------------------------------
 
@@ -3957,7 +5179,7 @@ proc acquireBinding*(
     serverName, profile: string,
     bindingBytes: seq[byte],
     expectedRoot: Digest,
-): Result[tuple[bid: uint64, gate: ptr CbGate], InvocationFailure] =
+): Result[tuple[bid: uint64, gate: ptr CbGate, validUntil: uint64], InvocationFailure] =
   ## `gate` is the caller's, until `releaseBinding`.
   if not r.enter():
     return err(closingRefusal().failure)
@@ -4015,6 +5237,7 @@ proc callOnBinding(
     viaLocalRenew = viaLocalRenew,
     rcServerName = ans.textE,
     rcBindingBytes = ans.bytesB,
+    openAssocId = ans.u64c,
   )
 
 proc callSync*(
@@ -4223,36 +5446,69 @@ proc openRouteSession*(
   let port = pop.port
   let access = pop.access
   let expiresAt = pop.expiresAt
+  let routeProfile = if pop.textF.len > 0: pop.textF else: RemoteTlsTcp
+  let isOpen = routeProfile == RemoteOpenTlsTcp
+  let openControlRun = pop.u64
+  let openControlConnId = pop.u64b
+  let openAdmRefBytes = move pop.bytesC
+  let openExpBytes = move pop.bytesD
   let acq = r.sup.acquireTarget(rt, key = targetKey).valueOr:
     failCode = error.code
     failMsg = error.message
     return err(InvocationFailure(code: error.code, message: Opt.some(error.message)))
   let (run, legPath) = acq
+  if isOpen and run != openControlRun:
+    r.sup.releaseTarget(rt, run, key = targetKey)
+    failCode = ecNotAuthorised
+    failMsg = "the Open Admission Control association is no longer active"
+    return err(InvocationFailure(code: ecNotAuthorised, message: Opt.some(failMsg)))
   var localTicket = randomTicket32().valueOr:
     r.sup.releaseTarget(rt, run, key = targetKey)
     failCode = ecModule
     failMsg = error
     return err(InvocationFailure(code: ecModule, message: Opt.some(error)))
-  var hello = helloRequest(provider, ticket, expectedRoot).valueOr:
-    r.sup.releaseTarget(rt, run, key = targetKey)
-    failCode = ecModule
-    failMsg = "cannot encode remote Hello"
-    return err(
-      InvocationFailure(code: ecModule, message: Opt.some("cannot encode remote Hello"))
-    )
+  var hello: seq[byte]
+  var accessBytes: seq[byte]
+  var rawTicketCopy: seq[byte]
+  if isOpen:
+    accessBytes = encode(access).valueOr:
+      wipe(localTicket)
+      r.sup.releaseTarget(rt, run, key = targetKey)
+      failCode = ecModule
+      failMsg = "cannot encode route access"
+      return err(InvocationFailure(code: ecModule, message: Opt.some(failMsg)))
+    rawTicketCopy = @ticket
+  else:
+    hello = helloRequest(provider, ticket, expectedRoot).valueOr:
+      wipe(localTicket)
+      r.sup.releaseTarget(rt, run, key = targetKey)
+      failCode = ecModule
+      failMsg = "cannot encode remote Hello"
+      return err(
+        InvocationFailure(
+          code: ecModule, message: Opt.some("cannot encode remote Hello")
+        )
+      )
   let opened = r.ask(
     SrcMsg(
       kind: smOpenSessionWait,
       u64: run,
+      u64b: openControlConnId,
       textA: host,
       textB: provider,
       textC: consumer,
       textD: attempt,
       textE: serverName,
+      textF: routeProfile,
+      textG: routeId,
       port: port,
       root: expectedRoot,
       bytesA: move hello,
       bytesB: localTicket,
+      bytesC: openAdmRefBytes,
+      bytesD: openExpBytes,
+      bytesE: accessBytes,
+      bytesF: move rawTicketCopy,
     )
   )
   if not opened.ok:
@@ -4400,6 +5656,43 @@ proc forwardOver(
   let openBid = lu.u64
   if openBid != 0:
     return r.callOnBinding(openBid, op, params, viaLocalRenew = (op == "renew_route"))
+  if lu.sharedConn != 0:
+    # [SPEC RUNTIME §9.3.9.2] Open Admission route whose consumer already
+    # released its `connect_remote` binding handle: forward over the live
+    # Control association directly (re-checking `remote_use_scope` first).
+    let auth = r.authorize(consumer, attempt, lu.textA, lu.root, lu.bytesB)
+    if auth.verdict != avAllow:
+      return err(
+        InvocationFailure(
+          code: auth.error.code,
+          message: Opt.some(
+            if auth.error.message.len > 0: auth.error.message else: "not authorised"
+          ),
+        )
+      )
+    let ans = r.ask(
+      SrcMsg(kind: smCallOpenAssoc, u64: lu.sharedConn, textA: op, bytesA: params)
+    )
+    if not ans.ok:
+      return err(ans.failure)
+    return r.interceptRcResponse(
+      ans.textA,
+      ans.textB,
+      ans.textC,
+      ans.textD,
+      ans.port,
+      ans.root,
+      op,
+      params,
+      ans.bytes,
+      viaLocalRenew = (op == "renew_route"),
+      rcServerName = ans.textE,
+      rcBindingBytes = ans.bytesB,
+      openAssocId = ans.u64c,
+    )
+  if lu.u64c == 1'u64:
+    # Dead Open Admission association on `close_route`: route already closed locally.
+    return ok(newSeq[byte]())
   let targetRuntime = lu.textA
   let host = lu.textB
   let targetKey = lu.textC
@@ -4410,7 +5703,7 @@ proc forwardOver(
   # [SPEC RUNTIME §9.3.8; G572; CORE3B-F3] No open binding: open a once-only RC
   # connection for this consumer, preserving `server_name` and exact
   # `remote_binding_input` for `remote_use_scope` and TLS SNI.
-  let (bid, _) = r.openRcConn(
+  let opened = r.openRcConn(
     consumer,
     attempt,
     targetRuntime,
@@ -4424,6 +5717,7 @@ proc forwardOver(
     skipLocalAuth = false,
   ).valueOr:
     return err(error.failure)
+  let bid = opened.bid
   defer:
     r.releaseBinding(bid)
   r.callOnBinding(bid, op, params, viaLocalRenew = (op == "renew_route"))
@@ -4451,8 +5745,18 @@ proc forwardRouteOp*(
     return err(lu.failure)
   let forwarded = r.forwardOver(lu, consumer, attempt, op, params)
   let state = RouteState(lu.u64b)
-  if state == rtReady:
+  if state == rtReady and lu.u64c == 0'u64:
     return forwarded
+  if lu.u64c == 1'u64 and r.engine != nil:
+    discard r.engine.call(
+      plumbing.Request(
+        kind: rqCloseRemoteRoute,
+        origin: moduleOrigin(consumer),
+        attempt: attempt,
+        route: routeId,
+        code: (if state == rtRevoked: ecNotAuthorised else: ecNotReady),
+      )
+    )
   let closed = encode(
     LogosNSRuntimeControlCloseRouteResponse(route: routeId, state: routeState(state))
   ).valueOr:
@@ -4852,6 +6156,12 @@ proc retainResolved(
     )
   )
 
+proc localRuntimeIdStr(r: RemoteSrc): string =
+  if r.localRuntimeIdLen <= 0 or r.localRuntimeIdBuf == nil:
+    return ""
+  result = newString(r.localRuntimeIdLen)
+  copyMem(addr result[0], r.localRuntimeIdBuf, r.localRuntimeIdLen)
+
 proc resolveOneFacade(
     r: RemoteSrc, work: FacadeEstablishWork, t: FacadeEstablishTarget
 ): Result[LogosNSRuntimeControlRouteRecord, InvocationFailure] =
@@ -4863,7 +6173,7 @@ proc resolveOneFacade(
   # freshness.
   let refreshTimeoutMs = min(max(int(work.freshnessMs), 500), r.refreshCapMs)
   let rcRoot = srcRcBoundary().selected
-  let localRuntimeId = r.localRuntimeId
+  let localRuntimeId = r.localRuntimeIdStr()
   if t.targetAddress.isQuic:
     return err(
       r.unresolved(t, "remote-unreachable", "quic remote transport is not supported")
@@ -5257,11 +6567,11 @@ proc notifyLinkClosed*(
       )
     )
 
-proc updateTrust*(r: RemoteSrc, enrolled: seq[string]) =
-  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Updates the source actor's set of
-  ## active enrolled remote Runtimes after a live trust update.
+proc updateTrust*(r: RemoteSrc, enrolled: seq[string], openTrusted: seq[string] = @[]) =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Updates the source actor's sets of
+  ## active enrolled and Open Admission trusted remote Runtimes after a live trust update.
   if r != nil:
-    r.tell(SrcMsg(kind: smUpdateTrust, list: enrolled))
+    r.tell(SrcMsg(kind: smUpdateTrust, list: enrolled, listB: openTrusted))
 
 proc endAttempt*(r: RemoteSrc, consumer, attempt: string) =
   ## [SPEC RUNTIME l.585; RUN-0113] Destroy/detach invalidates every remote
@@ -5283,6 +6593,7 @@ proc newRemoteSrc*(
     sup: RemoteSupervisor,
     localRuntimeId: string,
     enrolled: seq[string],
+    openTrusted: seq[string] = @[],
     eventBound = 256,
     refreshCapMs = int(DefaultFacadeRefreshTimeoutMs),
     openTimeoutMs = int(DefaultOpenTimeoutMs),
@@ -5296,7 +6607,11 @@ proc newRemoteSrc*(
   let r = createShared(RemoteSrcObj)
   r.engine = e
   r.sup = sup
-  r.localRuntimeId = localRuntimeId
+  if localRuntimeId.len > 0:
+    r.localRuntimeIdBuf =
+      cast[ptr UncheckedArray[char]](allocShared(localRuntimeId.len))
+    copyMem(r.localRuntimeIdBuf, unsafeAddr localRuntimeId[0], localRuntimeId.len)
+    r.localRuntimeIdLen = localRuntimeId.len
   r.eventBound = max(eventBound, 2)
   r.refreshCapMs = refreshCapMs
   r.openTimeoutMs = openTimeoutMs
@@ -5305,7 +6620,9 @@ proc newRemoteSrc*(
   r.inbox.open()
   r.engineJobs.open()
   r.closeJobs.open()
-  r.inbox.send(SrcMsg(kind: smInit, textA: localRuntimeId, list: enrolled))
+  r.inbox.send(
+    SrcMsg(kind: smInit, textA: localRuntimeId, list: enrolled, listB: openTrusted)
+  )
   try:
     createThread(r.engineThread, engineMain, r)
     try:
@@ -5376,6 +6693,10 @@ proc freeRemoteSrc*(r: RemoteSrc) =
   r.freeClosedConns()
   deinitLock(r.closedLock)
   deinitLock(r.slotLock)
+  if r.localRuntimeIdBuf != nil:
+    deallocShared(r.localRuntimeIdBuf)
+    r.localRuntimeIdBuf = nil
+    r.localRuntimeIdLen = 0
   freeShared(r)
 
 {.pop.}

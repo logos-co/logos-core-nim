@@ -542,7 +542,7 @@ when defined(posix) or defined(windows):
     encodeCbor(v)
 
   suite "run.remote_facades: configuration and record validation (RUN-0286)":
-    test "[RUN-0286] facade host configuration accepts remote target only and rejects local realization fields and invalid bounds":
+    test "[RUN-0286] [RUN-1303] [RUN-1304] facade host configuration accepts remote target only and rejects local realization fields and invalid bounds":
       let root = meterContractRoot()
       let okRes = parseHostConfig(AppConfigFormat, toCborFacadeApp(root))
       require okRes.isOk

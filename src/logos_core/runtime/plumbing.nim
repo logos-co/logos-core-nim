@@ -426,6 +426,18 @@ type
     refuseDelay*: Duration
       ## [IMPL; I88] how long queued calls wait so with every call worker,
       ## overflow ones included, busy before the oldest is refused; default 1 s
+    openMaxEvalsPerListener*: int
+      ## [SPEC RUNTIME §9.3.9.1] max concurrent Open Admission CA evaluations per listener; default 16
+    openMaxEvalsTotal*: int
+      ## [SPEC RUNTIME §9.3.9.1] max concurrent Open Admission CA evaluations total; default 64
+    openEvalRatePerSecPerListener*: int
+      ## [SPEC RUNTIME §9.3.9.1] max Open Admission CA evaluations per second per listener; default 64
+    openEvalRatePerSecTotal*: int
+      ## [SPEC RUNTIME §9.3.9.1] max Open Admission CA evaluations per second total; default 256
+    openMaxAssociationsPerListener*: int
+      ## [SPEC RUNTIME §9.3.9.2] max live Open Admission Control associations per listener; default 256
+    openMaxAssociationsTotal*: int
+      ## [SPEC RUNTIME §9.3.9.2] max live Open Admission Control associations total; default 1024
 
   TerminationHook* =
     proc(data: pointer, unresolved: seq[string]) {.nimcall, gcsafe, raises: [].}
@@ -1125,6 +1137,21 @@ type
       ## [SPEC TRANSPORT §3.5; RUNTIME §9.3.16] target-side SessionRenewal on an
       ## established remote provider session (`attempt` = session token,
       ## `payload` = listener key, `hello` = raw 32-byte renewal ticket)
+    rqOpenAdmissionHello
+      ## [SPEC RUNTIME §9.3.9.1; TRANSPORT §3.1, §8.4.3] target-side Open
+      ## Admission Control Hello: export validation, rate/concurrency limits,
+      ## CSPRNG admission_id, CA admission_scope evaluation -> open_admission_result
+    rqOpenRoutePrep
+      ## [SPEC TRANSPORT §8.4.3.4; PLAN-C3] target-side Open Admission provider
+      ## Hello step 1 (before ticket redemption): validate ticket/route/admission
+      ## without consuming ticket, return (controlRun, controlConnId, ctxDigest)
+    rqOpenRouteAdmit
+      ## [SPEC TRANSPORT §8.4.3.4; PLAN-C3] target-side Open Admission provider
+      ## Hello step 2 (after constant-time exporter proof passed): verify schema,
+      ## recheck admission/route/provider, atomically redeem ticket & mint leg
+    rqSetOpenAdmissionEnabled
+      ## [SPEC RUNTIME §9.3.9] Runtime-wide Open Admission switch; turning off
+      ## blocks new admissions and withdraws existing ones (`authority-revoked`)
     rqConnectRemoteAuth
       ## [G574] source-side `connect_remote` (or G572 once-only forward):
       ## checks consumer liveness and evaluates one unconstrained remote
@@ -1463,6 +1490,10 @@ type
       ## [IMPL-DECISION G1248; D2-C2] rqForceStopHostGroup: true if a live GroupHost was terminated
     groupHostPtr*: pointer
       ## [IMPL-DECISION G1248; D2-C2] rqForceStopHostGroup: retained GroupHost to await outside Runtime thread
+    controlRun*: uint64
+      ## [SPEC TRANSPORT §8.4.3.4] rqOpenRoutePrep: Control listener run id
+    controlConnId*: uint64
+      ## [SPEC TRANSPORT §8.4.3.4] rqOpenRoutePrep: Control listener conn id
 
   PublishTarget* = object
     ## [I90; plan §2.7] One transported subscriber connection of an ordinary
@@ -1548,6 +1579,10 @@ type
     hasLegFd*: bool ## [G125 (b)] rqMaterializeRemote: adopt `legFd` instead of `legPath`
     legFd*: cint ## [G125 (b)] rqMaterializeRemote: pre-connected `socketpair` fd
     localTicket*: seq[byte] ## [G416] rqMaterializeRemote: 32-byte one-time local ticket
+    controlRun*: uint64
+      ## [SPEC TRANSPORT §8.4.3.4] rqOpenAdmissionHello: Control listener run id
+    controlConnId*: uint64
+      ## [SPEC TRANSPORT §8.4.3.4] rqOpenAdmissionHello: Control listener conn id
     accessBytes*: seq[byte] ## [G416] rqMaterializeRemote: encoded route_access
     expiresAt*: Opt[uint64] ## [G416] rqMaterializeRemote: remote route expiry
     remoteUseTarget*: string
@@ -2051,6 +2086,12 @@ func effective*(l: EngineLimits): EngineLimits =
   fill(rcDrainQuota, 16)
   fill(starvationDelay, initDuration(milliseconds = 50))
   fill(refuseDelay, initDuration(seconds = 1))
+  fill(openMaxEvalsPerListener, 16)
+  fill(openMaxEvalsTotal, 64)
+  fill(openEvalRatePerSecPerListener, 64)
+  fill(openEvalRatePerSecTotal, 256)
+  fill(openMaxAssociationsPerListener, 256)
+  fill(openMaxAssociationsTotal, 1024)
   # [G178 (D2)] Room for one pending hint of each collection: a stalled
   # `inventory_changed` handler never loses its subscription.
   result.rcQueue = max(result.rcQueue, 2)

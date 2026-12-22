@@ -142,10 +142,20 @@ proc send(r: Remote, m: LcnRchMessage) =
   )
 
 proc listen(r: Remote, m: LcnRchListen) =
-  let cfg = configOf(m.limits).valueOr:
+  var cfg = configOf(m.limits).valueOr:
     lost("listen: " & error)
-  let ctx = newTlsContext(tlsServer, m.certificate).valueOr:
-    lost("listen: " & error)
+  let profile = m.profile.get(TlsTcpProfile)
+  let isOpen = profile == TlsOpenTcpProfile
+  let ctx =
+    if isOpen:
+      cfg.alpn = TlsOpenTcpProfile
+      cfg.firstFrameLimit = OpenFirstFrameLimit
+      cfg.keepAlive = true
+      newOpenServerTlsContext(m.certificate, alpn = TlsOpenTcpProfile).valueOr:
+        lost("listen: " & error)
+    else:
+      newTlsContext(tlsServer, m.certificate).valueOr:
+        lost("listen: " & error)
   var sign: Signer
   when TestKey:
     if r.key != nil:
@@ -164,7 +174,17 @@ proc listen(r: Remote, m: LcnRchListen) =
     await openLeg(l.path, peer)
   let sayFn: ListenerSayFn = proc(msg: string) {.gcsafe, raises: [].} =
     say(msg)
-  r.core = startAdopted(r.listenFd, ctx, r.trust, sign, cfg, emitFn, openLegFn, sayFn).valueOr:
+  r.core = startAdopted(
+    r.listenFd,
+    ctx,
+    r.trust,
+    sign,
+    cfg,
+    emitFn,
+    openLegFn,
+    sayFn,
+    openAdmission = isOpen,
+  ).valueOr:
     lost("listen: " & error)
   r.send(toMessage(LcnRchListening()))
   when defined(lcnTestHooks):
@@ -231,6 +251,8 @@ proc handle(r: Remote, m: LcnRchMessage): bool =
       r.core.sendRcOut(m.arm_lcn_Rch_rc_out)
     of K.lcn_Rch_close_conn:
       r.core.closeConn(m.arm_lcn_Rch_close_conn.id)
+    of K.lcn_Rch_export_key:
+      r.core.exportKey(m.arm_lcn_Rch_export_key)
     of K.lcn_Rch_snapshot:
       let snap = snapshotOf(m.arm_lcn_Rch_snapshot).valueOr:
         lost("a live trust snapshot update does not check: " & error)

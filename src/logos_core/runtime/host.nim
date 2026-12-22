@@ -51,7 +51,7 @@ when InProcessRemote:
 from ../remote/carrier import LcnRchMessage, LcnRchMessageKind, decode, snapshotOf
 from ../transport/tls/trust import RecordStatus, rsActive, runtimes, record
 from ./remoterecords import addressKey, addressText, isQuic, tlsTcp
-from ../transport/tls/params import defaultTlsConfig
+from ../transport/tls/params import defaultTlsConfig, TlsTcpProfile, TlsOpenTcpProfile
 from ../crypto/cose import MaxCoseKidBytes
 from ../authority/facts import SharedFacts, newSharedFacts, freeSharedFacts
 from ../authority/provider import
@@ -786,6 +786,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
   var sup: RemoteSupervisor = nil
   var effectiveSnapshot: seq[byte]
   var effectiveEnrolled: seq[string]
+  var effectiveOpenTrusted: seq[string]
   var effectiveListeners: seq[LogosNSRuntimeControlRemoteListenerRecord]
   var effectiveExports: seq[LogosNSRuntimeControlProviderExportRecord]
   var hasInProcPersistence = false
@@ -802,6 +803,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
     remoteTls.handshakeTimeoutMs = int(rc.handshakeTimeoutMs)
     effectiveSnapshot = rc.snapshot
     effectiveEnrolled = rc.enrolled
+    effectiveOpenTrusted = rc.openTrusted
     effectiveListeners = rc.listeners
     effectiveExports = rc.exports
     when InProcessRemote:
@@ -822,6 +824,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
           return answer(ecModule, error)
         effectiveSnapshot = trustPlan.effectiveSnapshot
         effectiveEnrolled = trustPlan.effectiveEnrolled
+        effectiveOpenTrusted = trustPlan.effectiveOpenTrusted
         effectiveListeners = expPlan.listeners
         effectiveExports = expPlan.exports
         hasInProcPersistence = true
@@ -946,6 +949,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
       return answer(ecModule, error)
     if lockedTrust.effectiveSnapshot != effectiveSnapshot or
         lockedTrust.effectiveEnrolled != effectiveEnrolled or
+        lockedTrust.effectiveOpenTrusted != effectiveOpenTrusted or
         not sameListenerRecords(lockedExp.listeners, effectiveListeners) or
         not sameExportRecords(lockedExp.exports, effectiveExports):
       return answer(
@@ -969,6 +973,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
       sup,
       runtimeId,
       effectiveEnrolled,
+      openTrusted = effectiveOpenTrusted,
       refreshCapMs = int(c.remote.get.facadeRefreshTimeoutMs),
       openTimeoutMs = int(c.remote.get.openTimeoutMs),
     )
@@ -1500,10 +1505,15 @@ proc runtimeUpdateRemoteTrust*(
   let parsed = snapshotOf(msg.arm_lcn_Rch_snapshot).valueOr:
     return err(engineError(ecInvalidParams, "remote snapshot does not check: " & error))
   var enrolled: seq[string]
-  for id in parsed.runtimes:
-    let rec = parsed.record(id)
+  for id in parsed.runtimes(TlsTcpProfile):
+    let rec = parsed.record(id, TlsTcpProfile)
     if rec.isSome and rec.get.status == rsActive:
       enrolled.add(id)
+  var openTrusted: seq[string]
+  for id in parsed.runtimes(TlsOpenTcpProfile):
+    let rec = parsed.record(id, TlsOpenTcpProfile)
+    if rec.isSome and rec.get.status == rsActive:
+      openTrusted.add(id)
   let h = hostOf(rt)
   var
     sup: RemoteSupervisor = nil
@@ -1521,6 +1531,6 @@ proc runtimeUpdateRemoteTrust*(
   if rrc != nil:
     rrc.updateTrust(snapCopy)
   if rsrc != nil:
-    rsrc.updateTrust(enrolled)
+    rsrc.updateTrust(enrolled, openTrusted)
   sup.updateTrust(snapCopy)
   ok()

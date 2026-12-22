@@ -250,7 +250,7 @@ suite "run.transported: tickets and the Runtime-served endpoint (I90 part 4b-2a)
   teardown:
     leftover()
 
-  ltTest "[RUN-1161] [RUN-1179] [BCP-0028] [IMPL-DECISION G254] [IMPL-DECISION G257] a local-transport route's answer carries the invocation descriptor; the endpoint is private; renewal issues a fresh ticket":
+  ltTest "[RUN-1306] [RUN-1179] [BCP-0028] [IMPL-DECISION G254] [IMPL-DECISION G257] a local-transport route's answer carries the invocation descriptor; the endpoint is private; renewal issues a fresh ticket":
     let e = fixtureEngine(transported())
     let dir = shortBase / ("e" & $engines)
     discard e.started(meter())
@@ -280,7 +280,7 @@ suite "run.transported: tickets and the Runtime-served endpoint (I90 part 4b-2a)
     check again.get.ticket != inv.ticket
     e.finish()
 
-  ltTest "[RUN-1161] [RUN-1180] [IMPL-DECISION G254] a direct route, or one no rule selects, has no invocation descriptor":
+  ltTest "[RUN-1306] [RUN-1180] [IMPL-DECISION G254] a direct route, or one no rule selects, has no invocation descriptor":
     block:
       let e = fixtureEngine(config())
       discard e.started(meter())
@@ -906,7 +906,7 @@ suite "run.transported: the caller-side handle (I90 part 4b-2b)":
       checkpoint("step " & $i)
       check wire[i] == direct[i]
 
-  ltTest "[RUN-0800] [RUN-0802] [TRN-0187] materialize returns once the provider holds the session":
+  ltTest "[RUN-0800] [RUN-1213] [TRN-0187] materialize returns once the provider holds the session":
     let e = fixtureEngine(transported())
     discard e.started(meter())
     let (_, rc) = e.startClient()
@@ -921,7 +921,7 @@ suite "run.transported: the caller-side handle (I90 part 4b-2b)":
     h.release()
     e.finish()
 
-  ltTest "[RUN-0801] [RUN-0806] [IMPL-DECISION G164] [IMPL-DECISION G177] [IMPL-DECISION G258] [IMPL-DECISION G255] a ticket opens one handle: another materialization is NOT_AUTHORISED and connects nothing until renew_route; a replayed answer carries no ticket":
+  ltTest "[RUN-1212] [RUN-0806] [IMPL-DECISION G164] [IMPL-DECISION G177] [IMPL-DECISION G258] [IMPL-DECISION G255] a ticket opens one handle: another materialization is NOT_AUTHORISED and connects nothing until renew_route; a replayed answer carries no ticket":
     let e = fixtureEngine(transported())
     discard e.started(meter())
     let (_, rc) = e.startClient()
@@ -1580,7 +1580,7 @@ suite "run.transported: events (I90 part 4b-2c)":
     h.release()
     e.finish()
 
-  ltTest "[RUN-0246] [RUN-0234] [IMPL-DECISION G175] each connection gets its own Event for its subscriptions, in commitment order, one handler at a time per subscription and concurrently across them; a per-delivery deny skips only that subscriber":
+  ltTest "[RUN-0234] [IMPL-DECISION G175] each connection gets its own Event for its subscriptions, in commitment order, one handler at a time per subscription and concurrently across them; a per-delivery deny skips only that subscriber":
     let e = fixtureEngine(transported(extra = @[dmeterStatic]))
     discard e.started(dmeter())
     let (_, rc1) = e.startClient("c1")

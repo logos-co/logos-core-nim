@@ -9,13 +9,14 @@
 {.push raises: [].}
 
 import std/[monotimes, tables]
+from std/times import getTime, toUnix, nanosecond
 import chronos
 import results
 import logos_sdk_common/base/wipe
 import logos_sdk_common/cbor
 import logos_sdk_common/crypto/blake3
 import logos_sdk_common/iface/outcome
-import ../transport/[envelope, hello, limits]
+import ../transport/[envelope, hello, limits, openproof]
 import ../transport/tls/[engine, params, signing, stream, trust, verify]
 import ./[carrier, failfold, leg]
 
@@ -55,6 +56,9 @@ type
   TargetConn = ref object
     id: uint64
     s: TlsStream
+    profile: string
+    openControlConn: uint64
+      ## Non-zero for an Open Admission provider session bound to a live Control connection.
     isSession: bool
     once: bool
     pendingDigest: Opt[Digest]
@@ -68,6 +72,9 @@ type
     runtime*: string ## the one target Runtime this core serves
     cfg*: TlsConfig
     ctx*: TlsContext
+    openCtx*: TlsContext
+      ## [SPEC TRANSPORT §8.4.3] Client-cert-free PQ TLS 1.3 context for
+      ## `logos.remote.open.tls-tcp` (ALPN `"logos.remote.open.tls-tcp"`).
     signer*: Signer
     legLimit*: uint32
     closeWaitMs*: int
@@ -85,6 +92,13 @@ type
 
 proc nowMs(): int64 =
   getMonoTime().ticks div 1_000_000
+
+proc nowWallMsUint64(): uint64 =
+  let t = getTime()
+  let s = t.toUnix()
+  if s <= 0:
+    return 0'u64
+  uint64(s) * 1000'u64 + uint64(t.nanosecond div 1_000_000)
 
 proc sendReports(r: TargetCore, reports: openArray[FoldReport]) =
   for x in reports:
@@ -160,10 +174,13 @@ proc trackTask*(r: TargetCore, f: Future[void].Raising([])) =
       r.removeTask(f)
   )
 
+proc closeConn*(r: TargetCore, id: uint64) {.gcsafe.}
+
 proc finishConn(r: TargetCore, id: uint64) =
   let c = r.conns.getOrDefault(id)
   if c == nil:
     return
+  let closeDeps = not c.isSession and c.profile == TlsOpenTcpProfile
   if c.pendingDigest.isSome:
     let d = c.pendingDigest.get
     if d in r.pending:
@@ -181,6 +198,15 @@ proc finishConn(r: TargetCore, id: uint64) =
   r.conns.del(id)
   if not r.closing:
     r.emit(toMessage(LcnRchConnClosed(id: id)))
+  if closeDeps:
+    # [SPEC TRANSPORT §8.4.3.1; RUNTIME §9.3.9.2] Loss of the Open Admission
+    # Control connection immediately terminates all dependent provider sessions.
+    var deps: seq[uint64]
+    for otherId, oc in r.conns:
+      if oc.openControlConn == id:
+        deps.add(otherId)
+    for depId in deps:
+      r.closeConn(depId)
 
 proc sendOpenFailed(r: TargetCore, id: uint64, code: ErrorCode, msg: string) =
   if not r.closing:
@@ -199,26 +225,41 @@ proc dialAndHello(
     moduleName: string,
     expectedRoot: Digest,
     hello: seq[byte],
+    profile = TlsTcpProfile,
+    expectedExport = newSeq[byte](),
+    openControlConn = 0'u64,
+    openProof = Opt.none(LcnRchOpenProof),
 ): Future[
     Result[
-      tuple[s: TlsStream, cb: seq[byte], resp: seq[byte]],
+      tuple[s: TlsStream, cb: seq[byte], resp: seq[byte], respToken: seq[byte]],
       tuple[code: ErrorCode, msg: string],
     ]
 ] {.async: (raises: [CancelledError]).} =
+  let isOpen = profile == TlsOpenTcpProfile
+  var dialCfg = r.cfg
+  var dialCtx = r.ctx
+  var dialSigner = r.signer
+  if isOpen:
+    if r.openCtx == nil:
+      return err((ecModule, "Open Admission TLS client context unavailable"))
+    dialCtx = r.openCtx
+    dialSigner = nil
+    dialCfg.alpn = TlsOpenTcpProfile
+    dialCfg.firstFrameLimit = OpenFirstFrameLimit
+    dialCfg.keepAlive = (moduleName == RuntimeControlModule)
   var lastFail = Opt.none(HandshakeFailure)
   let onFail = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
     lastFail = Opt.some(f)
     if not r.closing:
       r.failed(f)
-  let addrObj = TlsTcpAddress(
-    host: host, port: port, serverName: serverName, profile: TlsTcpProfile
-  )
+  let addrObj =
+    TlsTcpAddress(host: host, port: port, serverName: serverName, profile: profile)
   let sr = await connect(
     addrObj,
-    r.ctx,
-    expectRuntimeBox(r.trustBox, r.runtime),
-    r.signer,
-    r.cfg,
+    dialCtx,
+    expectRuntimeBox(r.trustBox, r.runtime, profile = profile),
+    dialSigner,
+    dialCfg,
     r.streams,
     onFailure = onFail,
   )
@@ -228,7 +269,52 @@ proc dialAndHello(
   let cb = s.takeChannelBinding().valueOr:
     await s.close()
     return err((ecTransport, "missing tls-exporter channel binding"))
-  let sent = await s.writeFrame(hello)
+  var outboundHello = hello
+  if isOpen and openProof.isSome:
+    # [SPEC TRANSPORT §8.4.3.4; PLAN-C3] Derive 32-byte exporter proof from the
+    # live Control TLS connection bound to this provider connection's RFC 9266
+    # channel binding, and wrap in `logos.transport.open-provider-token`.
+    var op = openProof.get
+    defer:
+      wipe(op.raw_ticket)
+    let ctrl = r.conns.getOrDefault(openControlConn)
+    if ctrl == nil or ctrl.ended or ctrl.s == nil or ctrl.s.isClosed or
+        ctrl.profile != TlsOpenTcpProfile:
+      var tmpCb = cb
+      wipe(tmpCb)
+      await s.close()
+      return err((ecNotAuthorised, "Open Admission Control association is not active"))
+    let ticketDigest = blake3(op.raw_ticket)
+    let ctxDigest = openProviderProofContextDigest(
+      op.admission, op.export_ref, op.route, expectedRoot, op.access, ticketDigest, cb
+    ).valueOr:
+      var tmpCb = cb
+      wipe(tmpCb)
+      await s.close()
+      return
+        err((ecNotAuthorised, "cannot construct open-provider-proof-context: " & error))
+    let proof = ctrl.s.exportKeyingMaterial(
+      OpenProviderExporterLabel, ctxDigest, OpenProviderProofLen
+    ).valueOr:
+      var tmpCb = cb
+      wipe(tmpCb)
+      await s.close()
+      return
+        err((ecNotAuthorised, "cannot export Open Admission provider proof: " & error))
+    let tokenBytes = encodeOpenProviderToken(op.raw_ticket, proof).valueOr:
+      var tmpCb = cb
+      wipe(tmpCb)
+      await s.close()
+      return err((ecNotAuthorised, "cannot encode open-provider-token: " & error))
+    outboundHello = helloRequest(
+      moduleName, tokenBytes, expectedRoot, peerLimit = OpenFirstFrameLimit
+    ).valueOr:
+      var tmpCb = cb
+      wipe(tmpCb)
+      await s.close()
+      return err((ecModule, "cannot encode Open Admission provider Hello"))
+  let sent = await s.writeFrame(outboundHello)
+  wipe(outboundHello)
   if sent.isErr:
     var tmpCb = cb
     wipe(tmpCb)
@@ -249,32 +335,96 @@ proc dialAndHello(
     let why = if first.isErr: first.error else: "peer closed before Hello response"
     return err((ecTransport, why))
   let body = first.get.get.body
-  let check = acceptHelloResponse(
-    Hello(module: moduleName, schema: expectedRoot), body, r.tlsLimits()
-  )
-  if check.isErr:
-    var tmpCb = cb
-    wipe(tmpCb)
-    if not check.error.peer:
+  var respToken: seq[byte] = @[]
+  if isOpen and moduleName == RuntimeControlModule:
+    # [SPEC TRANSPORT §3.1 step 5; RUNTIME §9.3.9.1; PLAN-C2]
+    # Validate response in exact order: module -> token (open_admission_result) -> schema.
+    let parsed = readHello(body, r.tlsLimits())
+    if parsed.isErr:
+      var tmpCb = cb
+      wipe(tmpCb)
+      if not parsed.error.peer:
+        try:
+          discard await s.writeFrame(protocolError(parsed.error.code)).wait(
+            milliseconds(RefusalMs)
+          )
+        except AsyncTimeoutError:
+          discard
+      await s.close()
+      return err((parsed.error.code, parsed.error.msg))
+    let (rh, schemaOk) = parsed.get
+    if rh.module != moduleName:
+      var tmpCb = cb
+      wipe(tmpCb)
       try:
-        discard await s.writeFrame(protocolError(check.error.code)).wait(
+        discard await s.writeFrame(protocolError(ecInvalidParams)).wait(
           milliseconds(RefusalMs)
         )
       except AsyncTimeoutError:
         discard
-    await s.close()
-    return err((check.error.code, check.error.msg))
-  ok((s, cb, body))
+      await s.close()
+      return err((ecInvalidParams, "the response names another module"))
+    let admCheck = validateOpenAdmissionResult(
+      rh.token, r.runtime, expectedExport, TlsOpenTcpProfile, nowWallMsUint64()
+    )
+    if admCheck.isErr:
+      var tmpCb = cb
+      wipe(tmpCb)
+      try:
+        discard await s.writeFrame(protocolError(ecNotAuthorised)).wait(
+          milliseconds(RefusalMs)
+        )
+      except AsyncTimeoutError:
+        discard
+      await s.close()
+      return err((ecNotAuthorised, admCheck.error))
+    if not schemaOk or rh.schema != expectedRoot:
+      var tmpCb = cb
+      wipe(tmpCb)
+      try:
+        discard await s.writeFrame(protocolError(ecVersionMismatch)).wait(
+          milliseconds(RefusalMs)
+        )
+      except AsyncTimeoutError:
+        discard
+      await s.close()
+      return err((ecVersionMismatch, "the response names another contract"))
+    respToken = rh.token
+  else:
+    let check = acceptHelloResponse(
+      Hello(module: moduleName, schema: expectedRoot), body, r.tlsLimits()
+    )
+    if check.isErr:
+      var tmpCb = cb
+      wipe(tmpCb)
+      if not check.error.peer:
+        try:
+          discard await s.writeFrame(protocolError(check.error.code)).wait(
+            milliseconds(RefusalMs)
+          )
+        except AsyncTimeoutError:
+          discard
+      await s.close()
+      return err((check.error.code, check.error.msg))
+  ok((s, cb, body, respToken))
 
 proc openRc*(r: TargetCore, m: LcnRchOpenRc) {.async: (raises: []).} =
   let root = toDigest(m.expected_root)
+  let profile = m.profile.get(TlsTcpProfile)
   var res: Result[
-    tuple[s: TlsStream, cb: seq[byte], resp: seq[byte]],
+    tuple[s: TlsStream, cb: seq[byte], resp: seq[byte], respToken: seq[byte]],
     tuple[code: ErrorCode, msg: string],
   ]
   try:
     res = await r.dialAndHello(
-      m.host, m.port, m.server_name.get(""), RuntimeControlModule, root, m.hello
+      m.host,
+      m.port,
+      m.server_name.get(""),
+      RuntimeControlModule,
+      root,
+      m.hello,
+      profile = profile,
+      expectedExport = m.expected_export.get(@[]),
     )
   except CancelledError:
     r.sendOpenFailed(m.id, ecTransport, "cancelled")
@@ -282,15 +432,26 @@ proc openRc*(r: TargetCore, m: LcnRchOpenRc) {.async: (raises: []).} =
   if res.isErr:
     r.sendOpenFailed(m.id, res.error.code, res.error.msg)
     return
-  let (s, cb, _) = res.get
+  let (s, cb, _, respToken) = res.get
   if r.closing:
     var tmpCb = cb
     wipe(tmpCb)
     await s.close()
     return
-  let c = TargetConn(id: m.id, s: s, isSession: false, once: m.once, channelBinding: cb)
+  let c = TargetConn(
+    id: m.id, s: s, profile: profile, isSession: false, once: m.once, channelBinding: cb
+  )
   r.conns[m.id] = c
-  r.emit(toMessage(LcnRchRcOpened(id: m.id)))
+  let tokOpt =
+    if profile == TlsOpenTcpProfile:
+      Opt.some(respToken)
+    else:
+      Opt.none(seq[byte])
+  r.emit(
+    toMessage(
+      LcnRchRcOpened(id: m.id, token: tokOpt, cert_deadline_ms: s.certDeadlineMs())
+    )
+  )
   while not c.ended and not r.closing:
     var f: Result[Opt[TlsFrame], string]
     try:
@@ -409,13 +570,28 @@ proc serveLeg*(r: TargetCore, legConn: LegTransport) {.async: (raises: []).} =
 proc openSession*(r: TargetCore, m: LcnRchOpenSession) {.async: (raises: []).} =
   let root = toDigest(m.expected_root)
   let digest = blake3(m.local_ticket)
+  let profile = m.profile.get(TlsTcpProfile)
+  let isOpen = profile == TlsOpenTcpProfile
+  if isOpen and (m.control_conn_id.isNone or m.open_proof.isNone):
+    r.sendOpenFailed(
+      m.id, ecNotAuthorised, "Open Admission provider session requires exporter proof"
+    )
+    return
   var res: Result[
-    tuple[s: TlsStream, cb: seq[byte], resp: seq[byte]],
+    tuple[s: TlsStream, cb: seq[byte], resp: seq[byte], respToken: seq[byte]],
     tuple[code: ErrorCode, msg: string],
   ]
   try:
     res = await r.dialAndHello(
-      m.host, m.port, m.server_name.get(""), m.provider, root, m.hello
+      m.host,
+      m.port,
+      m.server_name.get(""),
+      m.provider,
+      root,
+      m.hello,
+      profile = profile,
+      openControlConn = m.control_conn_id.get(0'u64),
+      openProof = m.open_proof,
     )
   except CancelledError:
     r.sendOpenFailed(m.id, ecTransport, "cancelled")
@@ -423,7 +599,7 @@ proc openSession*(r: TargetCore, m: LcnRchOpenSession) {.async: (raises: []).} =
   if res.isErr:
     r.sendOpenFailed(m.id, res.error.code, res.error.msg)
     return
-  let (s, cb, resp) = res.get
+  let (s, cb, resp, _) = res.get
   if r.closing:
     var tmpCb = cb
     wipe(tmpCb)
@@ -455,7 +631,13 @@ proc openSession*(r: TargetCore, m: LcnRchOpenSession) {.async: (raises: []).} =
   )
   r.pending[digest] = p
   let c = TargetConn(
-    id: m.id, s: s, isSession: true, pendingDigest: Opt.some(digest), legConn: legConn
+    id: m.id,
+    s: s,
+    profile: profile,
+    openControlConn: (if isOpen: m.control_conn_id.get(0'u64) else: 0'u64),
+    isSession: true,
+    pendingDigest: Opt.some(digest),
+    legConn: legConn,
   )
   r.conns[m.id] = c
   if legConn != nil:
@@ -485,6 +667,7 @@ proc newTargetCore*(
     runtime: runtime,
     cfg: cfg,
     ctx: ctx,
+    openCtx: newOpenClientTlsContext(TlsOpenTcpProfile).get(nil),
     signer: signer,
     legLimit: cfg.peerFrameLimit,
     closeWaitMs: cfg.closeWaitMs,
@@ -505,7 +688,7 @@ proc sendRcOut*(r: TargetCore, a: LcnRchRcOut) =
   if c != nil and c.s != nil and not c.s.isClosed:
     asyncSpawn relayOut(c.s, a.frame)
 
-proc closeConn*(r: TargetCore, id: uint64) =
+proc closeConn*(r: TargetCore, id: uint64) {.gcsafe.} =
   ## [G125 (b) A-C7] Immediately closes both the TLS stream and local leg.
   let c = r.conns.getOrDefault(id)
   if c != nil:
@@ -529,6 +712,13 @@ proc closeConn*(r: TargetCore, id: uint64) =
       asyncSpawn lc.closeWait()
     if c.s != nil:
       asyncSpawn c.s.close()
+    if not c.isSession and c.profile == TlsOpenTcpProfile:
+      var deps: seq[uint64]
+      for otherId, oc in r.conns:
+        if oc.openControlConn == id and not oc.ended:
+          deps.add(otherId)
+      for depId in deps:
+        r.closeConn(depId)
 
 proc closePeer*(r: TargetCore, runtime: string): Future[int] {.async: (raises: []).} =
   ## [SPEC TRANSPORT §8.4.1 l.1261-1262; A-C7] Immediately closes every open
@@ -560,7 +750,8 @@ proc updateTrust*(
   for c in r.conns.values:
     if c.s != nil:
       let p = c.s.peer
-      if not snap.stillAuthorizes(p.runtime, p.anchor, p.spki, p.certDer):
+      let prof = if c.profile.len > 0: c.profile else: TlsTcpProfile
+      if not snap.stillAuthorizes(p.runtime, p.anchor, p.spki, p.certDer, prof):
         victims.add(c)
   for c in victims:
     r.closeConn(c.id)
@@ -611,6 +802,9 @@ proc stop*(r: TargetCore) {.async: (raises: []).} =
         await t.cancelAndWait()
       except CancelledError:
         discard
+  if r.openCtx != nil:
+    r.openCtx.free()
+    r.openCtx = nil
   if r.foldTimer != nil:
     clearTimer(r.foldTimer)
     r.foldTimer = nil

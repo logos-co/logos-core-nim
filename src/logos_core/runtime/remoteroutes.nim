@@ -34,6 +34,8 @@ import ../transport/[hello, ticket]
 import ./[rcaddress, routes, sessionauth]
 from ./remoterecords import isQuic, tlsTcp
 
+export rcaddress.profileOf
+
 const
   RemoteRouteValidityMs* = 3_600_000'u64
     ## [IMPL; G414; plan §3.10] A remote route's `expires_at` when its
@@ -71,10 +73,6 @@ func listenerEndpoint*(key: openArray[byte]): string =
     result.add(hex[int(b shr 4)])
     result.add(hex[int(b and 15)])
 
-func profileOf*(a: LogosNSRuntimeRemoteListenerAddress): string =
-  ## [SPEC TRANSPORT l.1183-1184] The profile the address names.
-  rcaddress.profileOf(a)
-
 func withProfile*(
     a: LogosNSRuntimeRemoteListenerAddress
 ): LogosNSRuntimeRemoteListenerAddress =
@@ -94,6 +92,17 @@ func remoteBindingOf*(r: Route, key: openArray[byte], source: string): RouteBind
   ## Runtime `source` that must present it (the route consumer's).
   result = bindingOf(r, listenerEndpoint(key), r.selected.module)
   result.sourceRuntime = Opt.some(source)
+
+func remoteOpenBindingOf*(
+    r: Route, key: openArray[byte], openAdmissionToken: string
+): RouteBinding =
+  ## [SPEC TRANSPORT §8.4.3.4; RUNTIME §9.3.9] What an Open Admission remote
+  ## ticket binds: the route's fields, the invocation listener at `key`, no
+  ## source Runtime (client is unauthenticated), and the live Open Admission
+  ## Control association token.
+  result = bindingOf(r, listenerEndpoint(key), r.selected.module)
+  result.sourceRuntime = Opt.none(string)
+  result.openAdmissionToken = openAdmissionToken
 
 func legBindingOf*(b: RouteBinding, endpoint, module, session: string): RouteBinding =
   ## [LDR §5.4; G414] The local leg's ticket of remote session `session`,

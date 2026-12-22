@@ -579,7 +579,7 @@ suite "trnio.peer: the peer's operating-system identity (TRANSPORT §8.2, §9.1)
     o.stop()
     check removeEndpoint(ep).isOk
 
-  test "[TRN-0069] [TRN-0247] only the exact path is used":
+  test "[TRN-0418] [TRN-0247] only the exact path is used":
     let derived = newEndpoint()
     let named = newEndpoint()
     let o = newOwner()
@@ -627,7 +627,7 @@ suite "trnio.hello: the Hello exchange over sockets (TRANSPORT §3.1, §8.1, §8
     o.stop()
     check removeEndpoint(ep).isOk
 
-  test "[TRN-0145] [TRN-0320] a ticket offered again on another connection is NOT_AUTHORISED":
+  test "[TRN-0437] [TRN-0320] a ticket offered again on another connection is NOT_AUTHORISED":
     let ep = newEndpoint()
     let o = newOwner()
     check o.serve(1, dupCloexec(ep.listener))

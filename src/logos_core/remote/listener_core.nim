@@ -42,6 +42,7 @@ type
   ListenerCore* = ref object
     listener*: TlsListener
     trustBox*: TrustBox
+    openAdmission*: bool
     legLimit*: uint32 ## [G414] the largest frame a leg may relay: the peer's
     closeWaitMs*: int
     conns: Table[uint64, ListenerConn]
@@ -218,9 +219,11 @@ proc startAdopted*(
     emit: ListenerEmitFn,
     openLeg: ListenerOpenLegFn,
     say: ListenerSayFn = nil,
+    openAdmission = false,
 ): Result[ListenerCore, string] =
   let core = ListenerCore(
     trustBox: newTrustBox(trust),
+    openAdmission: openAdmission,
     legLimit: cfg.peerFrameLimit,
     closeWaitMs: cfg.closeWaitMs,
     emit: emit,
@@ -229,12 +232,31 @@ proc startAdopted*(
   )
   let handler = proc(s: TlsStream): Future[void] {.async: (raises: []), gcsafe.} =
     await core.serveConn(s)
-  core.listener =
-    ?serveAdopted(fd, ctx, anyEnrolledBox(core.trustBox), signer, cfg, handler)
+  let check: PeerCheck =
+    if openAdmission:
+      nil
+    else:
+      anyEnrolledBox(core.trustBox)
+  core.listener = ?serveAdopted(fd, ctx, check, signer, cfg, handler)
   # Set before any accept: the acceptor runs only once this returns.
   core.listener.onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
     core.failed(f)
   ok(core)
+
+proc exportKey*(core: ListenerCore, req: LcnRchExportKey) =
+  ## [SPEC TRANSPORT §8.4.3.4; PLAN-C3] Derives RFC 8446 §7.5 TLS 1.3 exporter
+  ## bytes from a live Open Admission Control TLS stream on this listener.
+  let c = core.conns.getOrDefault(req.conn_id)
+  if c == nil or c.ended or c.s == nil or c.s.isClosed or req.context.len != 32:
+    core.emit(toMessage(LcnRchExportedKey(id: req.id, ok: false)))
+    return
+  let res = c.s.exportKeyingMaterial(
+    OpenProviderExporterLabel, req.context, OpenProviderProofLen
+  )
+  if res.isErr:
+    core.emit(toMessage(LcnRchExportedKey(id: req.id, ok: false)))
+    return
+  core.emit(toMessage(LcnRchExportedKey(id: req.id, ok: true, key: Opt.some(res.get))))
 
 proc admitHello*(core: ListenerCore, a: LcnRchHelloAdmit) =
   let c = core.conns.getOrDefault(a.id)
@@ -302,6 +324,8 @@ proc updateTrust*(
     return 0
   if core.trustBox != nil:
     core.trustBox.snap = snap
+  if core.openAdmission:
+    return 0
   var victims: seq[ListenerConn]
   for c in core.conns.values:
     if c.s != nil:

@@ -1884,7 +1884,7 @@ id = "TXT-0572"
 step = "P4"
 kind = "holds"
 site = "sdk/tests/test_rc_schema.nim"
-named = "the Runtime Control contract no longer defines or imports the enrollment records"
+named = "the Runtime Control contract does not define or import the trust records, so its introspection does not return them"
 reading = "Read sentence by sentence: §9.3.1 to §9.3.16 keep old §9.3's sentences in order, split at paragraph breaks (one exception, §9.3.1/§9.3.2, which TXT-0164's named subject resolves). Each subsection opening names its subject, and each 'below', 'above', 'these' and 'this section' resolves in its own subsection or the one it names, except 'the in-flight call policy of this section' at l.3317 (§9.3.15) and l.3351 (§9.3.16), whose policy is l.3123 in §9.3.14 (TXT-0193, TXT-0262; an editorial remark, I108). The split the code depends on, the enrollment CDDL moved out of the Runtime Control contract into §9.3.7, the test shows."
 compared = "RUNTIME §9.3 to §9.3.16 (l.1783-3355) at 6cac8335 against §9.3 (l.1888-3492) at 6a4dfa28, and the §9.3.2 and §9.3.7 entries of spec/mirrors.toml."
 

@@ -332,7 +332,7 @@ when defined(posix) or defined(windows):
 
       h.vtable.release(addr h)
 
-    test "[RUN-0535] [RUN-1125] [TXT-0163] single-use ticket local refusal, local renew_route/close_route forwarding via G572 once-only connection, and consumer isolation":
+    test "[TRN-0239] [TRN-0422] [TRN-0437] [RUN-1125] [TXT-0163] single-use ticket local refusal, local renew_route/close_route forwarding via G572 once-only connection, and consumer isolation":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(
         w,
@@ -725,7 +725,7 @@ when defined(posix) or defined(windows):
           p.dst.diagnostics.anyIt((" of route " & route & " ended: its ") in it)
         )
 
-    test "[RUN-0577] [RUN-0578] [IFC-0499] target denies meter while source allows -> refused with no route; target allow recorded":
+    test "[RUN-0577] [RUN-0578] [RUN-1259] [RUN-1260] target denies meter while source allows -> refused with no route; target allow recorded":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(
         w, s, partyA, partyB, partyC, PairOpts(dstDenyMeter: true, dstAllowVault: true)
@@ -829,8 +829,8 @@ when defined(posix) or defined(windows):
       check rcCall(addr rb, "list_routes", @[0xA0'u8]).code == ecNotReady
       rb.vtable.release(addr rb)
 
-  suite "run.remote_source: scripted TLS target (RUN-0508, RUN-0532, RUN-0535, RUN-0538, RUN-0587, TRN-0222, IFC-0497, IFC-0941, G575)":
-    test "[RUN-0508] [IFC-0497] [IFC-0502] [IFC-0941] [TRN-0277] a Hello response with another module, a token or another root fails connect_remote with Transport's own code, which goes back as a ProtocolError, with no binding and no open connection":
+  suite "run.remote_source: scripted TLS target (RUN-0508, RUN-0532, RUN-0538, RUN-0587, TRN-0222, IFC-0497, G575)":
+    test "[RUN-0508] [IFC-0497] [IFC-0502] [IFC-0994] [IFC-0995] [IFC-0996] [IFC-0997] [IFC-1000] [TRN-0277] a Hello response with another module, a token or another root fails connect_remote with Transport's own code, which goes back as a ProtocolError, with no binding and no open connection":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC)
       defer:
@@ -855,7 +855,7 @@ when defined(posix) or defined(windows):
         # [SPEC TRANSPORT l.513-517] The failure's code, then the close.
         check st.refusedWith.load == ord(code)
 
-    test "[RUN-0508] [TRN-0222] [RUN-0044] [RUN-0587] [IFC-0502] [IFC-0941] another enrolled peer fails the handshake as NOT_AUTHORISED, recorded as an authentication failure of the dial; a closed port, an unenrolled Runtime and a denied connect_remote keep their own codes and are none":
+    test "[RUN-0508] [TRN-0222] [TRN-0445] [TRN-0446] [TRN-0447] [RUN-0044] [RUN-0587] [IFC-0502] another enrolled peer fails the handshake as NOT_AUTHORISED, recorded as an authentication failure of the dial; a closed port, an unenrolled Runtime and a denied connect_remote keep their own codes and are none":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(
         w,
@@ -878,7 +878,7 @@ when defined(posix) or defined(windows):
         p.finish()
 
       # Scripted target presents partyC while endpoint names partyB -> TLS peer auth mismatch
-      # [IFC-0941] Authentication failure keeps NOT_AUTHORISED (not collapsed to TRANSPORT_ERROR).
+      # Authentication failure keeps NOT_AUTHORISED (not collapsed to TRANSPORT_ERROR).
       let stWrong =
         startScriptedTarget(ScriptConfig(server: partyC, client: partyA, mode: smOkRc))
       defer:
@@ -895,7 +895,7 @@ when defined(posix) or defined(windows):
       check until(p.targetLines == @[wrongPeer])
       check stWrong.hellos.load == 0
 
-      # [IFC-0941] Transport failure (unbound port) keeps TRANSPORT_ERROR.
+      # Transport failure (unbound port) keeps TRANSPORT_ERROR.
       let closedPort = freePort()
       var rbClosed: LogosRuntimeControlBinding
       check connectRem(p.c1Rc, partyB.id, closedPort, p.rcRoot, rbClosed).code ==
@@ -1061,7 +1061,7 @@ when defined(posix) or defined(windows):
         )
       )
 
-    test "[IFC-0495] [IFC-0496] [IFC-0502] an endpoint that is not one deterministic value naming another Runtime at a remote address is INVALID_PARAMS, with no binding and nothing dialed":
+    test "[IFC-0989] [IFC-0990] [IFC-0991] [IFC-0992] [IFC-0993] [IFC-0502] [RUN-1267] [RUN-1268] [RUN-1269] an endpoint that is not one deterministic value naming another Runtime at a remote address is INVALID_PARAMS, with no binding and nothing dialed":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC)
       defer:
@@ -1120,7 +1120,7 @@ when defined(posix) or defined(windows):
       r1.vtable.release(addr r1)
       r2.vtable.release(addr r2)
 
-    test "[IFC-0499] a target that does not enroll the source ends the connection; one whose policy allows its consumers nothing refuses what the acquired binding asks":
+    test "[RUN-1254] [RUN-1270] [RUN-1271] [RUN-1272] [CAP-0516] [CAP-0517] [CAP-0518] a target that does not enroll the source ends the connection; one whose policy allows its consumers nothing refuses what the acquired binding asks":
       block:
         # [DECISIONS G415] The enrollment is also the permission to forward.
         checkpoint "not enrolled"
@@ -1255,7 +1255,7 @@ when defined(posix) or defined(windows):
       check st.ticketOffers.load == 0
       rb.vtable.release(addr rb)
 
-    test "[RUN-0532] [RUN-0538] [RUN-0535] scripted bad descriptors (wrong runtime, unsupported quic profile), marked scope local refusal (0 offers), and single-use ticket offer counter":
+    test "[RUN-0532] [RUN-0538] [RUN-1311] [RUN-1312] [RUN-1313] [RUN-1314] [RUN-1315] [RUN-1316] [RUN-1318] [RUN-1319] [RUN-1320] [TRN-0437] scripted bad descriptors (wrong runtime, unsupported quic profile), marked scope local refusal (0 offers), and single-use ticket offer counter":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC)
       defer:
@@ -2278,6 +2278,20 @@ when defined(posix) or defined(windows):
           ),
         )
       )
+      let openQuicEp = encodeCbor(
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(partyB.id)),
+          (
+            cbor("address"),
+            cborMap(
+              (cbor("transport"), cbor("quic")),
+              (cbor("profile"), cbor("logos.remote.open.quic")),
+              (cbor("host"), cbor("127.0.0.1")),
+              (cbor("port"), cbor(uint64(st.port))),
+            ),
+          ),
+        )
+      )
       let openTlsEp = encodeCbor(
         cborMap(
           (cbor("runtime_instance_id"), cbor(partyB.id)),
@@ -2346,10 +2360,11 @@ when defined(posix) or defined(windows):
       # Step 1 beats Step 4 & Step 5
       check p.c1Rc.connectBytes(badCbor, wrongRoot, rb).code == ecInvalidParams
       check p.c1Rc.connectBytes(ownEp, wrongRoot, rb).code == ecInvalidParams
-      # Step 2 (unsupported profile) beats Step 4 & Step 5
+      # Step 2 (unsupported profiles: QUIC) beats Step 4 & Step 5
       check p.c1Rc.connectBytes(quicEp, wrongRoot, rb).code == ecVersionMismatch
-      check p.c1Rc.connectBytes(openTlsEp, wrongRoot, rb).code == ecVersionMismatch
+      check p.c1Rc.connectBytes(openQuicEp, wrongRoot, rb).code == ecVersionMismatch
       # Step 3 (profile-specific input checks) beats Step 4 & Step 5
+      check p.c1Rc.connectBytes(openTlsEp, wrongRoot, rb).code == ecInvalidParams
       check p.c1Rc.connectBytes(port0Ep, wrongRoot, rb).code == ecInvalidParams
       check p.c1Rc.connectBytes(badSniEp, wrongRoot, rb).code == ecInvalidParams
       check p.c1Rc.connectBytes(mreWithAdmissionEp, wrongRoot, rb).code ==
@@ -2449,7 +2464,7 @@ when defined(posix) or defined(windows):
         defer:
           p.finish()
           resetFake()
-        const ShortValidMs = max(2_000, 400 * Slow)
+        const ShortValidMs = max(2_000, 1_500 * Slow)
         if mode == "valid_until":
           setScript(allow("remote-use", "c1", validMs = ShortValidMs))
         var rb: LogosRuntimeControlBinding
@@ -2701,7 +2716,7 @@ when defined(posix) or defined(windows):
       check callRoute(addr h1, "read", readReq).code == ecNotAuthorised
       check ErrorCode(h1.vtable.unsubscribe(addr h1, subId).code) == ecNotAuthorised
 
-    test "[SPEC CA §3.7] [SPEC RUNTIME §9.3.8] [SPEC TRANSPORT §8.4.1] [CORE3B-F3] forwarded renew_route and close_route preserve address.server_name and exact remote_binding_input":
+    test "[RUN-1273] [RUN-1274] [RUN-1275] [RUN-1276] [SPEC CA §3.7] [SPEC RUNTIME §9.3.8] [SPEC TRANSPORT §8.4.1] [CORE3B-F3] forwarded renew_route and close_route preserve address.server_name and exact remote_binding_input":
       let (w, s) = nextCaseDir()
       const SniName = "peer.example"
       let st = startScriptedTarget(
@@ -2955,7 +2970,7 @@ when defined(posix) or defined(windows):
       ).code == ecNotReady
       check st.ticketOffers.load == 1
 
-    test "[SPEC RUNTIME §9.3.16; TRANSPORT §3.5] honest two-Runtime remote renew_route continues live session in place (revision 1 -> 2), omits invocation, keeps subscriptions alive, and handle path loss fires observe_end with local unsubscribe OK":
+    test "[IFC-0982] [IFC-0983] [TRN-0425] [TRN-0428] [TRN-0432] [TRN-0433] [TRN-0434] [TRN-0436] [RUN-1209] [RUN-1210] [RUN-1211] [RUN-1214] [RUN-1215] [RUN-1219] [RUN-1220] [RUN-1324] [RUN-1330] [RUN-1331] [RUN-1332] [RUN-1334] [RUN-1335] [RUN-1336] [RUN-1338] [RUN-1343] [RUN-1344] [RUN-1345] [RUN-1346] [RUN-1347] [RUN-1348] [SPEC RUNTIME §9.3.16; TRANSPORT §3.5] honest two-Runtime remote renew_route continues live session in place (revision 1 -> 2), omits invocation, keeps subscriptions alive, and handle path loss fires observe_end with local unsubscribe OK":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC)
       defer:
@@ -3202,9 +3217,9 @@ when defined(posix) or defined(windows):
       )
       defer:
         stopScriptedTarget(st)
-      # Initial route expires at T + 1.5s; renew_route extends logical route to
+      # Initial route expires at T + 1.5s * Slow; renew_route extends logical route to
       # T + 60s while SessionRenewal is refused (`not-continued`).
-      st.nextExpiryOffsetMs.store(1500'i64)
+      st.nextExpiryOffsetMs.store(int64(1500 * Slow))
       var rb: LogosRuntimeControlBinding
       require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
       defer:
@@ -3387,15 +3402,18 @@ when defined(posix) or defined(windows):
         type RenArg = object
           rb: ptr LogosRuntimeControlBinding
           req: seq[byte]
-          outBytes: ptr seq[byte]
+          outCh: ptr Channel[seq[byte]]
           outCode: ptr Atomic[int]
 
         proc renWorker(a: RenArg) {.thread.} =
           let r = rcCall(a.rb, "renew_route", a.req)
-          a.outBytes[] = r.bytes
+          a.outCh[].send(r.bytes)
           a.outCode[].store(ord(r.code))
 
-        var renBytes: seq[byte]
+        var renCh: Channel[seq[byte]]
+        renCh.open()
+        defer:
+          renCh.close()
         var renCode: Atomic[int]
         renCode.store(-1)
         let renReq = encode(
@@ -3407,9 +3425,7 @@ when defined(posix) or defined(windows):
         createThread(
           rt,
           renWorker,
-          RenArg(
-            rb: addr rb, req: renReq, outBytes: addr renBytes, outCode: addr renCode
-          ),
+          RenArg(rb: addr rb, req: renReq, outCh: addr renCh, outCode: addr renCode),
         )
         # Wait until SessionRenewal is in flight (startWallMs recorded at real time)
         require until(st.renewalRequests.load == 1)
@@ -3418,6 +3434,7 @@ when defined(posix) or defined(windows):
         st.holdRenewalResult.store(false)
         joinThread(rt)
         require renCode.load == ord(ecOk)
+        let renBytes = renCh.recv()
         let resp = LogosNSRuntimeControlRenewRouteResponse.decode(renBytes).tryGet
         require resp.session.isSome
         check resp.session.get.kind ==

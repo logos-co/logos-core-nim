@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.remote-carrier.v1: the private control channel between logosd\x0A; and one remote process (logos_remote, Tier 5 step 5-7a-2), and between logosd\x0A; and its key holder (logos_keyholder) (DECISIONS G410, G411; Tier 5 step\x0A; 5-7a-1). Never in a public record, a store or a configuration file. No module\x0A; payload crosses it: what it carries is control (5-7a plan \xC2\xA73.16).\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; lcn.rch_message (remote/carrier.nim). Its kind fixes its lane:\x0A;   lane 0, control:   snapshot, test_key, listen, target_init, hello_admit,\x0A;                      hello_refuse, open_rc, open_session, rc_out, close_conn,\x0A;                      stop (to the remote process) /\x0A;                      listening, target_ready, hello_judge, rc_opened,\x0A;                      session_ready, open_failed, rc_in, conn_closed,\x0A;                      handshake_failed\x0A;   lane 1, signing:   sign (from the remote process) / signed, sign_refused\x0A;   the key holder\'s:  holder_sign (from logosd) / signed, sign_refused\x0A; A provider session (step 5-7a-3; G414) uses the same messages: its\x0A; hello_admit names the local leg. Step 5-7a-4 adds the target-side messages\x0A; (target_init, target_ready, open_rc, rc_opened, open_session, session_ready,\x0A; open_failed; G416, G572).\x0A; A frame that does not decode to one message, or one a side does not expect,\x0A; ends the channel, and the process with it.\x0A;\x0A; Each side numbers its own requests (id); a reply names the request it\x0A; answers. A sign request names no role: the role is the one logosd fixed for\x0A; the process (a listener process signs as a TLS server, a target process as a\x0A; client), and logosd names it to the key holder.\x0A\x0Alcn.rch_message =\x0A  lcn.rch_snapshot /\x0A  lcn.rch_test_key /\x0A  lcn.rch_sign /\x0A  lcn.rch_holder_sign /\x0A  lcn.rch_signed /\x0A  lcn.rch_sign_refused /\x0A  lcn.rch_listen /\x0A  lcn.rch_listening /\x0A  lcn.rch_target_init /\x0A  lcn.rch_target_ready /\x0A  lcn.rch_open_rc /\x0A  lcn.rch_rc_opened /\x0A  lcn.rch_open_session /\x0A  lcn.rch_session_ready /\x0A  lcn.rch_open_failed /\x0A  lcn.rch_hello_judge /\x0A  lcn.rch_hello_admit /\x0A  lcn.rch_hello_refuse /\x0A  lcn.rch_rc_in /\x0A  lcn.rch_rc_out /\x0A  lcn.rch_close_conn /\x0A  lcn.rch_conn_closed /\x0A  lcn.rch_handshake_failed /\x0A  lcn.rch_stop\x0A\x0A; The trust snapshot of this logosd start (owner decision B3; DECISIONS G324,\x0A; G408): the remote trust-anchor set at its revision, each anchor named by its\x0A; identifier in lowercase hex, and the current logos.remote.tls-tcp record of\x0A; each enrolled Runtime. Sent once, first, and never changed afterwards.\x0Alcn.rch_snapshot = {\x0A  kind: \"snapshot\",\x0A  revision: uint64,\x0A  anchors: [* lcn.rch_anchor],\x0A  records: [* lcn.rch_record],\x0A}\x0A\x0Alcn.rch_anchor = {\x0A  id: tstr .size (1..128),\x0A  certificate: bstr .size (1..16384),\x0A}\x0A\x0A; status active: anchor and one or two ML-DSA-65 SPKIs (RFC 9881, ~1974 B);\x0A; revoked: no key; conflicting: every key the conflicting records name.\x0Alcn.rch_record = {\x0A  runtime_instance_id: tstr .size 36,\x0A  ? profile: tstr .size (1..128),\x0A  revision: uint64,\x0A  status: \"active\" / \"revoked\" / \"conflicting\",\x0A  ? anchor: tstr .size (1..128),\x0A  keys: [* bstr .size (1..8192)],\x0A}\x0A\x0A; remote.signing = \"process-copy\" only, which a logosd accepts only when built\x0A; with -d:logosTestSigning: the ML-DSA-65 TLS key for the process to sign with\x0A; itself (owner decision B1: tests only). A process built without that define\x0A; takes this message as the channel\'s end.\x0Alcn.rch_test_key = {\x0A  kind: \"test_key\",\x0A  pkcs8: bstr .size (1..8192),\x0A}\x0A\x0A; One TLS 1.3 CertificateVerify input to sign with the Runtime\'s TLS key\x0A; (transport/tls/signing.nim checkSignInput): alg is the TLS SignatureScheme.\x0Alcn.rch_sign = {\x0A  kind: \"sign\",\x0A  id: uint64,\x0A  alg: uint16,\x0A  input: bstr .size (1..256),\x0A}\x0A\x0A; logosd to its key holder: a sign request relayed unchanged, under logosd\'s own\x0A; id, with the role logosd fixed for the process that asked.\x0Alcn.rch_holder_sign = {\x0A  kind: \"holder_sign\",\x0A  id: uint64,\x0A  role: \"client\" / \"server\",\x0A  alg: uint16,\x0A  input: bstr .size (1..256),\x0A}\x0A\x0A; An ML-DSA-65 signature (3309 bytes).\x0Alcn.rch_signed = {\x0A  kind: \"signed\",\x0A  id: uint64,\x0A  signature: bstr .size (1..4096),\x0A}\x0A\x0A; refused: the signer will not sign this input (checkSignInput, the rate\x0A; limit); unavailable: no signer could answer.\x0Alcn.rch_sign_refused = {\x0A  kind: \"sign_refused\",\x0A  id: uint64,\x0A  reason: \"refused\" / \"unavailable\",\x0A}\x0A\x0A; [5-7a-2; G411] logosd to a listener process, once, after the snapshot (and\x0A; the test key): what it serves. Its TCP listener is fd 4, which logosd bound;\x0A; certificate is the Runtime\'s TLS certificate (DER), whose key the process\x0A; never holds unless the test copy gave it. The limits are the TLS carrier\'s\x0A; (transport/tls/params.nim), which the process checks as its own. It answers\x0A; listening once it accepts.\x0Alcn.rch_listen = {\x0A  kind: \"listen\",\x0A  certificate: bstr .size (1..16384),\x0A  limits: lcn.rch_tls_limits,\x0A}\x0A\x0Alcn.rch_tls_limits = {\x0A  handshake_timeout_ms: uint64,\x0A  max_handshakes: uint64,\x0A  max_connections: uint64,\x0A  read_bound: uint64,\x0A  write_bound: uint64,\x0A  frame_limit: uint64,\x0A  peer_frame_limit: uint64,\x0A  close_wait_ms: uint64,\x0A}\x0A\x0Alcn.rch_listening = {\x0A  kind: \"listening\",\x0A}\x0A\x0A; [5-7a-4; G416, G572] logosd to a target process, once, after the snapshot\x0A; (and the test key): the remote Runtime this process authenticates every\x0A; outbound TLS connection as (`runtime`), this Runtime\'s TLS certificate\x0A; (DER), and the TLS limits. Its local-leg unix-stream listener is fd 4,\x0A; which logosd created and validated (`createEndpoint`, `validateEndpoint`).\x0A; It answers `target_ready` once fd 4 is adopted and serving.\x0Alcn.rch_target_init = {\x0A  kind: \"target_init\",\x0A  runtime: tstr .size 36,\x0A  certificate: bstr .size (1..16384),\x0A  limits: lcn.rch_tls_limits,\x0A}\x0A\x0Alcn.rch_target_ready = {\x0A  kind: \"target_ready\",\x0A}\x0A\x0A; [5-7a-4; G416, G572; RUN-0339, RUN-0341, RUN-0508, IFC-0497] logosd to a\x0A; target process: open one outbound TLS connection to host:port, authenticate\x0A; the peer as this process\'s target Runtime, send `hello` (carrying the\x0A; consumer\'s module_instance_address token), and validate the Hello answer\x0A; (module logos_runtime_control, empty token, schema == expected_root).\x0A; `once` marks G572\'s once-only connection for a post-release forwarded\x0A; renew_route or close_route. Answers `rc_opened` or `open_failed`.\x0Alcn.rch_open_rc = {\x0A  kind: \"open_rc\",\x0A  id: uint64,\x0A  host: tstr .size (1..256),\x0A  port: uint16,\x0A  ? server_name: tstr .size (1..255),\x0A  expected_root: bstr .size 32,\x0A  hello: bstr .size (1..65536),\x0A  once: bool,\x0A}\x0A\x0Alcn.rch_rc_opened = {\x0A  kind: \"rc_opened\",\x0A  id: uint64,\x0A}\x0A\x0A; [5-7a-4; G416; RUN-0532, RUN-0535, TRN-0209, TRN-0222, TRN-0231] logosd to a\x0A; target process: open one outbound TLS connection to host:port, authenticate\x0A; the peer as this process\'s target Runtime, obtain RFC 9266 `tls-exporter`,\x0A; send `hello` (carrying the one-time remote route ticket), validate the Hello\x0A; answer (module == provider, empty token, schema == expected_root), and bind\x0A; `local_ticket` (one-time) on fd 4 to this TLS connection and its channel\x0A; binding. Answers `session_ready` or `open_failed`.\x0Alcn.rch_open_session = {\x0A  kind: \"open_session\",\x0A  id: uint64,\x0A  host: tstr .size (1..256),\x0A  port: uint16,\x0A  ? server_name: tstr .size (1..255),\x0A  provider: tstr .size (1..64),\x0A  expected_root: bstr .size 32,\x0A  hello: bstr .size (1..65536),\x0A  local_ticket: bstr .size 32,\x0A}\x0A\x0Alcn.rch_session_ready = {\x0A  kind: \"session_ready\",\x0A  id: uint64,\x0A  ? cert_deadline_ms: uint64,\x0A}\x0A\x0A; [5-7a-4; IFC-0941, RUN-0508] The target process\'s refusal of `open_rc` or\x0A; `open_session`: `code` is the ErrorCode ordinal (preserving authentication,\x0A; version-mismatch, protocol or transport failure class).\x0Alcn.rch_open_failed = {\x0A  kind: \"open_failed\",\x0A  id: uint64,\x0A  code: uint8,\x0A  message: tstr .size (0..512),\x0A}\x0A\x0A; [G413, G414] A listener process to logosd: the first frame of connection id\x0A; (the process\'s own number) from the peer the TLS handshake authenticated as\x0A; runtime, under revision, its 32-byte tls-exporter binding (RFC 9266), and\x0A; the frame\'s body: a Hello for Runtime Control or for a provider session.\x0A; logosd answers hello_admit or hello_refuse; until then the process reads\x0A; nothing more from that connection. The binding is never logged or kept past\x0A; the connection.\x0Alcn.rch_hello_judge = {\x0A  kind: \"hello_judge\",\x0A  id: uint64,\x0A  runtime: tstr .size 36,\x0A  revision: uint64,\x0A  binding: bstr .size 32,\x0A  hello: bstr .size (0..16842752),\x0A  ? cert_deadline_ms: uint64,\x0A}\x0A\x0A; Without leg (Runtime Control): response is the frame body to send (the Hello\x0A; response). From then on the process relays each frame of the connection as\x0A; rc_in.\x0A; [G414] With leg (a provider session, its ticket redeemed): the process\x0A; connects to the provider\'s local endpoint at path, sends hello there as the\x0A; first frame, and from then on relays every frame of the connection to the\x0A; leg and every frame of the leg back to the connection, the leg\'s answer to\x0A; hello first; neither reaches logosd. The end of either ends both, and the\x0A; process reports conn_closed. response is then the ProtocolError to send\x0A; when the leg cannot be opened. hello carries a one-time local ticket: it is\x0A; sent only on the leg and never logged.\x0Alcn.rch_hello_admit = {\x0A  kind: \"hello_admit\",\x0A  id: uint64,\x0A  response: bstr .size (1..16842752),\x0A  ? leg: lcn.rch_leg,\x0A}\x0A\x0Alcn.rch_leg = {\x0A  path: tstr .size (1..1024),\x0A  hello: bstr .size (1..65536),\x0A}\x0A\x0A; response: the ProtocolError frame body to send, or empty to send nothing (the\x0A; peer refused first); the process then closes the connection.\x0Alcn.rch_hello_refuse = {\x0A  kind: \"hello_refuse\",\x0A  id: uint64,\x0A  response: bstr .size (0..16842752),\x0A}\x0A\x0A; [G413] One frame of an admitted Runtime Control connection, relayed as it\x0A; came; logosd answers with zero or more rc_out frames for it, and close\x0A; when the connection must end (its listener disabled, Runtime Control off, a\x0A; framing fault).\x0Alcn.rch_rc_in = {\x0A  kind: \"rc_in\",\x0A  id: uint64,\x0A  frame: bstr .size (1..16842752),\x0A}\x0A\x0Alcn.rch_rc_out = {\x0A  kind: \"rc_out\",\x0A  id: uint64,\x0A  frame: bstr .size (1..16842752),\x0A}\x0A\x0A; logosd to the process: end connection id (no further frame is sent on it),\x0A; and its leg with it.\x0Alcn.rch_close_conn = {\x0A  kind: \"close_conn\",\x0A  id: uint64,\x0A}\x0A\x0A; The process to logosd: connection id ended.\x0Alcn.rch_conn_closed = {\x0A  kind: \"conn_closed\",\x0A  id: uint64,\x0A}\x0A\x0A; [RUN-0587; G571] A listener process to logosd: count handshakes that failed\x0A; for the fold key (cause, step) since its last report of that key; for\x0A; over_bound, count connections closed unread over max_handshakes or\x0A; max_connections, where no handshake began. step is the TLS verifier\'s\x0A; (transport/tls/verify.nim) and comes with authentication (0: no\x0A; certificate; 1, 2, 4 to 9; 10: a failure after the certificate passed the\x0A; check) and enrollment (3) only. The message names no peer: no handshake that\x0A; fails authenticates one, and an address is no identity (TRANSPORT l.1254).\x0A; The process sends a key\'s first failure at once, then folds later ones into\x0A; a window of 1 s that doubles to 60 s while the key keeps failing\x0A; (remote/failfold.nim). logosd ends the process on a count of 0, a step over\x0A; 10, or a step its cause does not take or lacks (an integer range has no\x0A; Logos mapping here); it records each report and changes nothing else, while\x0A; listening or stopping.\x0Alcn.rch_handshake_failed = {\x0A  kind: \"handshake_failed\",\x0A  cause: \"authentication\" / \"enrollment\" / \"version_mismatch\" / \"timeout\" / \"tls\" / \"local\" / \"over_bound\",\x0A  ? step: uint8,\x0A  count: uint64,\x0A}\x0A\x0A; logosd to the process: stop accepting, send what is queued, and exit.\x0Alcn.rch_stop = {\x0A  kind: \"stop\",\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.remote-carrier.v1: the private control channel between logosd\x0A; and one remote process (logos_remote, Tier 5 step 5-7a-2), and between logosd\x0A; and its key holder (logos_keyholder) (DECISIONS G410, G411; Tier 5 step\x0A; 5-7a-1). Never in a public record, a store or a configuration file. No module\x0A; payload crosses it: what it carries is control (5-7a plan \xC2\xA73.16).\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; lcn.rch_message (remote/carrier.nim). Its kind fixes its lane:\x0A;   lane 0, control:   snapshot, test_key, listen, target_init, hello_admit,\x0A;                      hello_refuse, open_rc, open_session, rc_out, close_conn,\x0A;                      stop (to the remote process) /\x0A;                      listening, target_ready, hello_judge, rc_opened,\x0A;                      session_ready, open_failed, rc_in, conn_closed,\x0A;                      handshake_failed\x0A;   lane 1, signing:   sign (from the remote process) / signed, sign_refused\x0A;   the key holder\'s:  holder_sign (from logosd) / signed, sign_refused\x0A; A provider session (step 5-7a-3; G414) uses the same messages: its\x0A; hello_admit names the local leg. Step 5-7a-4 adds the target-side messages\x0A; (target_init, target_ready, open_rc, rc_opened, open_session, session_ready,\x0A; open_failed; G416, G572).\x0A; A frame that does not decode to one message, or one a side does not expect,\x0A; ends the channel, and the process with it.\x0A;\x0A; Each side numbers its own requests (id); a reply names the request it\x0A; answers. A sign request names no role: the role is the one logosd fixed for\x0A; the process (a listener process signs as a TLS server, a target process as a\x0A; client), and logosd names it to the key holder.\x0A\x0Alcn.rch_message =\x0A  lcn.rch_snapshot /\x0A  lcn.rch_test_key /\x0A  lcn.rch_sign /\x0A  lcn.rch_holder_sign /\x0A  lcn.rch_signed /\x0A  lcn.rch_sign_refused /\x0A  lcn.rch_listen /\x0A  lcn.rch_listening /\x0A  lcn.rch_target_init /\x0A  lcn.rch_target_ready /\x0A  lcn.rch_open_rc /\x0A  lcn.rch_rc_opened /\x0A  lcn.rch_open_session /\x0A  lcn.rch_session_ready /\x0A  lcn.rch_open_failed /\x0A  lcn.rch_hello_judge /\x0A  lcn.rch_hello_admit /\x0A  lcn.rch_hello_refuse /\x0A  lcn.rch_rc_in /\x0A  lcn.rch_rc_out /\x0A  lcn.rch_close_conn /\x0A  lcn.rch_conn_closed /\x0A  lcn.rch_handshake_failed /\x0A  lcn.rch_export_key /\x0A  lcn.rch_exported_key /\x0A  lcn.rch_stop\x0A\x0A; The trust snapshot of this logosd start (owner decision B3; DECISIONS G324,\x0A; G408): the remote trust-anchor set at its revision, each anchor named by its\x0A; identifier in lowercase hex, and the current logos.remote.tls-tcp record of\x0A; each enrolled Runtime. Sent once, first, and never changed afterwards.\x0Alcn.rch_snapshot = {\x0A  kind: \"snapshot\",\x0A  revision: uint64,\x0A  anchors: [* lcn.rch_anchor],\x0A  records: [* lcn.rch_record],\x0A}\x0A\x0Alcn.rch_anchor = {\x0A  id: tstr .size (1..128),\x0A  certificate: bstr .size (1..16384),\x0A}\x0A\x0A; status active: anchor and one or two ML-DSA-65 SPKIs (RFC 9881, ~1974 B);\x0A; revoked: no key; conflicting: every key the conflicting records name.\x0Alcn.rch_record = {\x0A  runtime_instance_id: tstr .size 36,\x0A  ? profile: tstr .size (1..128),\x0A  revision: uint64,\x0A  status: \"active\" / \"revoked\" / \"conflicting\",\x0A  ? anchor: tstr .size (1..128),\x0A  keys: [* bstr .size (1..8192)],\x0A}\x0A\x0A; remote.signing = \"process-copy\" only, which a logosd accepts only when built\x0A; with -d:logosTestSigning: the ML-DSA-65 TLS key for the process to sign with\x0A; itself (owner decision B1: tests only). A process built without that define\x0A; takes this message as the channel\'s end.\x0Alcn.rch_test_key = {\x0A  kind: \"test_key\",\x0A  pkcs8: bstr .size (1..8192),\x0A}\x0A\x0A; One TLS 1.3 CertificateVerify input to sign with the Runtime\'s TLS key\x0A; (transport/tls/signing.nim checkSignInput): alg is the TLS SignatureScheme.\x0Alcn.rch_sign = {\x0A  kind: \"sign\",\x0A  id: uint64,\x0A  alg: uint16,\x0A  input: bstr .size (1..256),\x0A}\x0A\x0A; logosd to its key holder: a sign request relayed unchanged, under logosd\'s own\x0A; id, with the role logosd fixed for the process that asked.\x0Alcn.rch_holder_sign = {\x0A  kind: \"holder_sign\",\x0A  id: uint64,\x0A  role: \"client\" / \"server\",\x0A  alg: uint16,\x0A  input: bstr .size (1..256),\x0A}\x0A\x0A; An ML-DSA-65 signature (3309 bytes).\x0Alcn.rch_signed = {\x0A  kind: \"signed\",\x0A  id: uint64,\x0A  signature: bstr .size (1..4096),\x0A}\x0A\x0A; refused: the signer will not sign this input (checkSignInput, the rate\x0A; limit); unavailable: no signer could answer.\x0Alcn.rch_sign_refused = {\x0A  kind: \"sign_refused\",\x0A  id: uint64,\x0A  reason: \"refused\" / \"unavailable\",\x0A}\x0A\x0A; [5-7a-2; G411] logosd to a listener process, once, after the snapshot (and\x0A; the test key): what it serves. Its TCP listener is fd 4, which logosd bound;\x0A; certificate is the Runtime\'s TLS certificate (DER), whose key the process\x0A; never holds unless the test copy gave it. The limits are the TLS carrier\'s\x0A; (transport/tls/params.nim), which the process checks as its own. It answers\x0A; listening once it accepts.\x0Alcn.rch_listen = {\x0A  kind: \"listen\",\x0A  certificate: bstr .size (1..16384),\x0A  limits: lcn.rch_tls_limits,\x0A  ? profile: tstr .size (1..128),\x0A}\x0A\x0Alcn.rch_tls_limits = {\x0A  handshake_timeout_ms: uint64,\x0A  max_handshakes: uint64,\x0A  max_connections: uint64,\x0A  read_bound: uint64,\x0A  write_bound: uint64,\x0A  frame_limit: uint64,\x0A  peer_frame_limit: uint64,\x0A  close_wait_ms: uint64,\x0A}\x0A\x0Alcn.rch_listening = {\x0A  kind: \"listening\",\x0A}\x0A\x0A; [5-7a-4; G416, G572] logosd to a target process, once, after the snapshot\x0A; (and the test key): the remote Runtime this process authenticates every\x0A; outbound TLS connection as (`runtime`), this Runtime\'s TLS certificate\x0A; (DER), and the TLS limits. Its local-leg unix-stream listener is fd 4,\x0A; which logosd created and validated (`createEndpoint`, `validateEndpoint`).\x0A; It answers `target_ready` once fd 4 is adopted and serving.\x0Alcn.rch_target_init = {\x0A  kind: \"target_init\",\x0A  runtime: tstr .size 36,\x0A  certificate: bstr .size (1..16384),\x0A  limits: lcn.rch_tls_limits,\x0A}\x0A\x0Alcn.rch_target_ready = {\x0A  kind: \"target_ready\",\x0A}\x0A\x0A; [5-7a-4; G416, G572; RUN-0339, RUN-0341, RUN-0508, IFC-0497] logosd to a\x0A; target process: open one outbound TLS connection to host:port, authenticate\x0A; the peer as this process\'s target Runtime, send `hello` (carrying the\x0A; consumer\'s module_instance_address token), and validate the Hello answer\x0A; (module logos_runtime_control, empty token, schema == expected_root).\x0A; `once` marks G572\'s once-only connection for a post-release forwarded\x0A; renew_route or close_route. Answers `rc_opened` or `open_failed`.\x0Alcn.rch_open_rc = {\x0A  kind: \"open_rc\",\x0A  id: uint64,\x0A  host: tstr .size (1..256),\x0A  port: uint16,\x0A  ? server_name: tstr .size (1..255),\x0A  expected_root: bstr .size 32,\x0A  hello: bstr .size (1..65536),\x0A  once: bool,\x0A  ? profile: tstr .size (1..128),\x0A  ? expected_export: bstr .size (1..8192),\x0A}\x0A\x0Alcn.rch_rc_opened = {\x0A  kind: \"rc_opened\",\x0A  id: uint64,\x0A  ? token: bstr .size (0..8192),\x0A  ? cert_deadline_ms: uint64,\x0A}\x0A\x0A; [SPEC TRANSPORT \xC2\xA78.4.3.4; PLAN-C3] Inputs for TargetCore to build\x0A; `logos.transport.open-provider-proof-context` once the new provider TLS\x0A; connection yields its RFC 9266 `provider_channel_binding` and export the\x0A; 32-byte proof from `control_conn_id`.\x0Alcn.rch_open_proof = {\x0A  admission: bstr .size (1..1024),\x0A  export_ref: bstr .size (1..4096),\x0A  route: tstr .size (1..128),\x0A  access: bstr .size (1..65536),\x0A  raw_ticket: bstr .size 32,\x0A}\x0A\x0A; [5-7a-4; G416; RUN-0532, RUN-0535, TRN-0209, TRN-0222, TRN-0231] logosd to a\x0A; target process: open one outbound TLS connection to host:port, authenticate\x0A; the peer as this process\'s target Runtime, obtain RFC 9266 `tls-exporter`,\x0A; send `hello` (carrying the one-time remote route ticket, or built from\x0A; `open_proof` under Open Admission), validate the Hello answer (module ==\x0A; provider, empty token, schema == expected_root), and bind `local_ticket`\x0A; (one-time) on fd 4 to this TLS connection and its channel binding. Answers\x0A; `session_ready` or `open_failed`.\x0Alcn.rch_open_session = {\x0A  kind: \"open_session\",\x0A  id: uint64,\x0A  host: tstr .size (1..256),\x0A  port: uint16,\x0A  ? server_name: tstr .size (1..255),\x0A  provider: tstr .size (1..64),\x0A  expected_root: bstr .size 32,\x0A  hello: bstr .size (0..65536),\x0A  local_ticket: bstr .size 32,\x0A  ? profile: tstr .size (1..128),\x0A  ? control_conn_id: uint64,\x0A  ? open_proof: lcn.rch_open_proof,\x0A}\x0A\x0Alcn.rch_session_ready = {\x0A  kind: \"session_ready\",\x0A  id: uint64,\x0A  ? cert_deadline_ms: uint64,\x0A}\x0A\x0A; [5-7a-4; IFC-0941, RUN-0508] The target process\'s refusal of `open_rc` or\x0A; `open_session`: `code` is the ErrorCode ordinal (preserving authentication,\x0A; version-mismatch, protocol or transport failure class).\x0Alcn.rch_open_failed = {\x0A  kind: \"open_failed\",\x0A  id: uint64,\x0A  code: uint8,\x0A  message: tstr .size (0..512),\x0A}\x0A\x0A; [G413, G414] A listener process to logosd: the first frame of connection id\x0A; (the process\'s own number) from the peer the TLS handshake authenticated as\x0A; runtime, under revision, its 32-byte tls-exporter binding (RFC 9266), and\x0A; the frame\'s body: a Hello for Runtime Control or for a provider session.\x0A; logosd answers hello_admit or hello_refuse; until then the process reads\x0A; nothing more from that connection. The binding is never logged or kept past\x0A; the connection.\x0Alcn.rch_hello_judge = {\x0A  kind: \"hello_judge\",\x0A  id: uint64,\x0A  runtime: tstr .size (0..128),\x0A  revision: uint64,\x0A  binding: bstr .size 32,\x0A  hello: bstr .size (0..16842752),\x0A  ? cert_deadline_ms: uint64,\x0A}\x0A\x0A; Without leg (Runtime Control): response is the frame body to send (the Hello\x0A; response). From then on the process relays each frame of the connection as\x0A; rc_in.\x0A; [G414] With leg (a provider session, its ticket redeemed): the process\x0A; connects to the provider\'s local endpoint at path, sends hello there as the\x0A; first frame, and from then on relays every frame of the connection to the\x0A; leg and every frame of the leg back to the connection, the leg\'s answer to\x0A; hello first; neither reaches logosd. The end of either ends both, and the\x0A; process reports conn_closed. response is then the ProtocolError to send\x0A; when the leg cannot be opened. hello carries a one-time local ticket: it is\x0A; sent only on the leg and never logged.\x0Alcn.rch_hello_admit = {\x0A  kind: \"hello_admit\",\x0A  id: uint64,\x0A  response: bstr .size (1..16842752),\x0A  ? leg: lcn.rch_leg,\x0A}\x0A\x0Alcn.rch_leg = {\x0A  path: tstr .size (1..1024),\x0A  hello: bstr .size (1..65536),\x0A}\x0A\x0A; response: the ProtocolError frame body to send, or empty to send nothing (the\x0A; peer refused first); the process then closes the connection.\x0Alcn.rch_hello_refuse = {\x0A  kind: \"hello_refuse\",\x0A  id: uint64,\x0A  response: bstr .size (0..16842752),\x0A}\x0A\x0A; [G413] One frame of an admitted Runtime Control connection, relayed as it\x0A; came; logosd answers with zero or more rc_out frames for it, and close\x0A; when the connection must end (its listener disabled, Runtime Control off, a\x0A; framing fault).\x0Alcn.rch_rc_in = {\x0A  kind: \"rc_in\",\x0A  id: uint64,\x0A  frame: bstr .size (1..16842752),\x0A}\x0A\x0Alcn.rch_rc_out = {\x0A  kind: \"rc_out\",\x0A  id: uint64,\x0A  frame: bstr .size (1..16842752),\x0A}\x0A\x0A; logosd to the process: end connection id (no further frame is sent on it),\x0A; and its leg with it.\x0Alcn.rch_close_conn = {\x0A  kind: \"close_conn\",\x0A  id: uint64,\x0A}\x0A\x0A; The process to logosd: connection id ended.\x0Alcn.rch_conn_closed = {\x0A  kind: \"conn_closed\",\x0A  id: uint64,\x0A}\x0A\x0A; [RUN-0587; G571] A listener process to logosd: count handshakes that failed\x0A; for the fold key (cause, step) since its last report of that key; for\x0A; over_bound, count connections closed unread over max_handshakes or\x0A; max_connections, where no handshake began. step is the TLS verifier\'s\x0A; (transport/tls/verify.nim) and comes with authentication (0: no\x0A; certificate; 1, 2, 4 to 9; 10: a failure after the certificate passed the\x0A; check) and enrollment (3) only. The message names no peer: no handshake that\x0A; fails authenticates one, and an address is no identity (TRANSPORT l.1254).\x0A; The process sends a key\'s first failure at once, then folds later ones into\x0A; a window of 1 s that doubles to 60 s while the key keeps failing\x0A; (remote/failfold.nim). logosd ends the process on a count of 0, a step over\x0A; 10, or a step its cause does not take or lacks (an integer range has no\x0A; Logos mapping here); it records each report and changes nothing else, while\x0A; listening or stopping.\x0Alcn.rch_handshake_failed = {\x0A  kind: \"handshake_failed\",\x0A  cause: \"authentication\" / \"enrollment\" / \"version_mismatch\" / \"timeout\" / \"tls\" / \"local\" / \"over_bound\",\x0A  ? step: uint8,\x0A  count: uint64,\x0A}\x0A\x0A; [SPEC TRANSPORT \xC2\xA78.4.3.4; PLAN-C3] logosd to the listener process holding a\x0A; live Open Admission Control TLS connection: derive the 32-byte RFC 8446 \xC2\xA77.5\x0A; exporter proof (`EXPERIMENTAL-Logos-Open-Provider-v1`) using `context`\x0A; (BLAKE3-256 of deterministic-CBOR `open-provider-proof-context`).\x0Alcn.rch_export_key = {\x0A  kind: \"export_key\",\x0A  id: uint64,\x0A  conn_id: uint64,\x0A  context: bstr .size 32,\x0A}\x0A\x0Alcn.rch_exported_key = {\x0A  kind: \"exported_key\",\x0A  id: uint64,\x0A  ok: bool,\x0A  ? key: bstr .size 32,\x0A}\x0A\x0A; logosd to the process: stop accepting, send what is queued, and exit.\x0Alcn.rch_stop = {\x0A  kind: \"stop\",\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -37,6 +37,18 @@ type
   LcnRchConnClosed* = object
     id*: uint64
     kind*: string = "conn_closed"
+
+  LcnRchExportKey* = object
+    conn_id*: uint64
+    context*: seq[byte]
+    id*: uint64
+    kind*: string = "export_key"
+
+  LcnRchExportedKey* = object
+    id*: uint64
+    key*: Opt[seq[byte]]
+    kind*: string = "exported_key"
+    ok*: bool
 
   LcnRchHandshakeFailedCauseChoiceKind* {.pure.} = enum
     Authentication
@@ -116,6 +128,7 @@ type
     certificate*: seq[byte]
     kind*: string = "listen"
     limits*: LcnRchTlsLimits
+    profile*: Opt[string]
 
   LcnRchListening* = object
     kind*: string = "listening"
@@ -123,6 +136,8 @@ type
   LcnRchMessageKind* {.pure.} = enum
     lcn_Rch_close_conn
     lcn_Rch_conn_closed
+    lcn_Rch_export_key
+    lcn_Rch_exported_key
     lcn_Rch_handshake_failed
     lcn_Rch_hello_admit
     lcn_Rch_hello_judge
@@ -152,6 +167,10 @@ type
       arm_lcn_Rch_close_conn*: LcnRchCloseConn
     of LcnRchMessageKind.lcn_Rch_conn_closed:
       arm_lcn_Rch_conn_closed*: LcnRchConnClosed
+    of LcnRchMessageKind.lcn_Rch_export_key:
+      arm_lcn_Rch_export_key*: LcnRchExportKey
+    of LcnRchMessageKind.lcn_Rch_exported_key:
+      arm_lcn_Rch_exported_key*: LcnRchExportedKey
     of LcnRchMessageKind.lcn_Rch_handshake_failed:
       arm_lcn_Rch_handshake_failed*: LcnRchHandshakeFailed
     of LcnRchMessageKind.lcn_Rch_hello_admit:
@@ -203,7 +222,15 @@ type
     kind*: string = "open_failed"
     message*: string
 
+  LcnRchOpenProof* = object
+    access*: seq[byte]
+    admission*: seq[byte]
+    export_ref*: seq[byte]
+    raw_ticket*: seq[byte]
+    route*: string
+
   LcnRchOpenRc* = object
+    expected_export*: Opt[seq[byte]]
     expected_root*: seq[byte]
     hello*: seq[byte]
     host*: string
@@ -211,16 +238,20 @@ type
     kind*: string = "open_rc"
     once*: bool
     port*: uint16
+    profile*: Opt[string]
     server_name*: Opt[string]
 
   LcnRchOpenSession* = object
+    control_conn_id*: Opt[uint64]
     expected_root*: seq[byte]
     hello*: seq[byte]
     host*: string
     id*: uint64
     kind*: string = "open_session"
     local_ticket*: seq[byte]
+    open_proof*: Opt[LcnRchOpenProof]
     port*: uint16
+    profile*: Opt[string]
     provider*: string
     server_name*: Opt[string]
 
@@ -230,8 +261,10 @@ type
     kind*: string = "rc_in"
 
   LcnRchRcOpened* = object
+    cert_deadline_ms*: Opt[uint64]
     id*: uint64
     kind*: string = "rc_opened"
+    token*: Opt[seq[byte]]
 
   LcnRchRcOut* = object
     frame*: seq[byte]
@@ -336,6 +369,14 @@ proc toCbor*(x: LcnRchConnClosed): CborValue
 proc fromChecked*(T: type LcnRchConnClosed, v: CborValue): LcnRchConnClosed
 proc stepEncLcnRchConnClosed*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnRchConnClosed*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnRchExportKey): CborValue
+proc fromChecked*(T: type LcnRchExportKey, v: CborValue): LcnRchExportKey
+proc stepEncLcnRchExportKey*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnRchExportKey*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnRchExportedKey): CborValue
+proc fromChecked*(T: type LcnRchExportedKey, v: CborValue): LcnRchExportedKey
+proc stepEncLcnRchExportedKey*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnRchExportedKey*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnRchHandshakeFailed): CborValue
 proc fromChecked*(T: type LcnRchHandshakeFailed, v: CborValue): LcnRchHandshakeFailed
 proc toCbor*(x: LcnRchHandshakeFailedCauseChoice): CborValue
@@ -384,6 +425,10 @@ proc toCbor*(x: LcnRchOpenFailed): CborValue
 proc fromChecked*(T: type LcnRchOpenFailed, v: CborValue): LcnRchOpenFailed
 proc stepEncLcnRchOpenFailed*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnRchOpenFailed*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnRchOpenProof): CborValue
+proc fromChecked*(T: type LcnRchOpenProof, v: CborValue): LcnRchOpenProof
+proc stepEncLcnRchOpenProof*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnRchOpenProof*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnRchOpenRc): CborValue
 proc fromChecked*(T: type LcnRchOpenRc, v: CborValue): LcnRchOpenRc
 proc stepEncLcnRchOpenRc*(w: var EncWork, src: pointer, dst: ptr CborValue)
@@ -533,6 +578,78 @@ proc fromChecked*(T: type LcnRchConnClosed, v: CborValue): LcnRchConnClosed =
   runDec(stepDecLcnRchConnClosed, v, addr r)
   r
 
+proc stepEncLcnRchExportKey*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnRchExportKey](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](4))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("conn_id")
+  node.entries[k].value = cbor(uint64(x.conn_id))
+  inc k
+  node.entries[k].key = cbor("context")
+  node.entries[k].value = cbor(x.context)
+  inc k
+  node.entries[k].key = cbor("id")
+  node.entries[k].value = cbor(uint64(x.id))
+  inc k
+  node.entries[k].key = cbor("kind")
+  node.entries[k].value = cbor("export_key")
+  inc k
+
+proc stepDecLcnRchExportKey*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnRchExportKey](dst)
+  r[] = LcnRchExportKey()
+  r.conn_id = uint64(v.lookup("conn_id").get.uint)
+  r.context = v.lookup("context").get.bytes
+  r.id = uint64(v.lookup("id").get.uint)
+
+proc toCbor*(x: LcnRchExportKey): CborValue =
+  runEnc(stepEncLcnRchExportKey, addr x)
+
+proc fromChecked*(T: type LcnRchExportKey, v: CborValue): LcnRchExportKey =
+  var r: LcnRchExportKey
+  runDec(stepDecLcnRchExportKey, v, addr r)
+  r
+
+proc stepEncLcnRchExportedKey*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnRchExportedKey](src)
+  var n = 3
+  if x.key.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("id")
+  node.entries[k].value = cbor(uint64(x.id))
+  inc k
+  if x.key.isSome:
+    node.entries[k].key = cbor("key")
+    node.entries[k].value = cbor(x.key.get)
+    inc k
+  node.entries[k].key = cbor("kind")
+  node.entries[k].value = cbor("exported_key")
+  inc k
+  node.entries[k].key = cbor("ok")
+  node.entries[k].value = cbor(x.ok)
+  inc k
+
+proc stepDecLcnRchExportedKey*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnRchExportedKey](dst)
+  r[] = LcnRchExportedKey()
+  r.id = uint64(v.lookup("id").get.uint)
+  let f1 = v.lookup("key")
+  if f1.isSome:
+    r.key = Opt.some(f1.get.bytes)
+  r.ok = asBool(v.lookup("ok").get)
+
+proc toCbor*(x: LcnRchExportedKey): CborValue =
+  runEnc(stepEncLcnRchExportedKey, addr x)
+
+proc fromChecked*(T: type LcnRchExportedKey, v: CborValue): LcnRchExportedKey =
+  var r: LcnRchExportedKey
+  runDec(stepDecLcnRchExportedKey, v, addr r)
+  r
+
 proc stepEncLcnRchHandshakeFailedCauseChoice*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnRchHandshakeFailedCauseChoice](src)
   case x.kind
@@ -604,12 +721,12 @@ proc stepEncLcnRchHandshakeFailed*(w: var EncWork, src: pointer, dst: ptr CborVa
 proc stepDecLcnRchHandshakeFailed*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRchHandshakeFailed](dst)
   r[] = LcnRchHandshakeFailed()
-  let f1 = v.lookup("cause").get
-  w.later(stepDecLcnRchHandshakeFailedCauseChoice, f1, addr r.cause)
+  let f2 = v.lookup("cause").get
+  w.later(stepDecLcnRchHandshakeFailedCauseChoice, f2, addr r.cause)
   r.count = uint64(v.lookup("count").get.uint)
-  let f2 = v.lookup("step")
-  if f2.isSome:
-    r.step = Opt.some(uint8(f2.get.uint))
+  let f3 = v.lookup("step")
+  if f3.isSome:
+    r.step = Opt.some(uint8(f3.get.uint))
 
 proc toCbor*(x: LcnRchHandshakeFailed): CborValue =
   runEnc(stepEncLcnRchHandshakeFailed, addr x)
@@ -645,10 +762,10 @@ proc stepDecLcnRchHelloAdmit*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRchHelloAdmit](dst)
   r[] = LcnRchHelloAdmit()
   r.id = uint64(v.lookup("id").get.uint)
-  let f3 = v.lookup("leg")
-  if f3.isSome:
+  let f4 = v.lookup("leg")
+  if f4.isSome:
     r.leg = Opt.some(default(LcnRchLeg))
-    w.later(stepDecLcnRchLeg, f3.get, addr r.leg.get)
+    w.later(stepDecLcnRchLeg, f4.get, addr r.leg.get)
   r.response = v.lookup("response").get.bytes
 
 proc toCbor*(x: LcnRchHelloAdmit): CborValue =
@@ -694,9 +811,9 @@ proc stepDecLcnRchHelloJudge*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRchHelloJudge](dst)
   r[] = LcnRchHelloJudge()
   r.binding = v.lookup("binding").get.bytes
-  let f4 = v.lookup("cert_deadline_ms")
-  if f4.isSome:
-    r.cert_deadline_ms = Opt.some(uint64(f4.get.uint))
+  let f5 = v.lookup("cert_deadline_ms")
+  if f5.isSome:
+    r.cert_deadline_ms = Opt.some(uint64(f5.get.uint))
   r.hello = v.lookup("hello").get.bytes
   r.id = uint64(v.lookup("id").get.uint)
   r.revision = uint64(v.lookup("revision").get.uint)
@@ -792,8 +909,8 @@ proc stepDecLcnRchHolderSign*(w: var DecWork, v: CborValue, dst: pointer) =
   r.alg = uint16(v.lookup("alg").get.uint)
   r.id = uint64(v.lookup("id").get.uint)
   r.input = v.lookup("input").get.bytes
-  let f5 = v.lookup("role").get
-  w.later(stepDecLcnRchHolderSignRoleChoice, f5, addr r.role)
+  let f6 = v.lookup("role").get
+  w.later(stepDecLcnRchHolderSignRoleChoice, f6, addr r.role)
 
 proc toCbor*(x: LcnRchHolderSign): CborValue =
   runEnc(stepEncLcnRchHolderSign, addr x)
@@ -831,7 +948,10 @@ proc fromChecked*(T: type LcnRchLeg, v: CborValue): LcnRchLeg =
 
 proc stepEncLcnRchListen*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnRchListen](src)
-  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](3))
+  var n = 3
+  if x.profile.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("certificate")
@@ -843,13 +963,20 @@ proc stepEncLcnRchListen*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   node.entries[k].key = cbor("limits")
   w.later(stepEncLcnRchTlsLimits, addr x.limits, addr node.entries[k].value)
   inc k
+  if x.profile.isSome:
+    node.entries[k].key = cbor("profile")
+    node.entries[k].value = cbor(x.profile.get)
+    inc k
 
 proc stepDecLcnRchListen*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRchListen](dst)
   r[] = LcnRchListen()
   r.certificate = v.lookup("certificate").get.bytes
-  let f6 = v.lookup("limits").get
-  w.later(stepDecLcnRchTlsLimits, f6, addr r.limits)
+  let f7 = v.lookup("limits").get
+  w.later(stepDecLcnRchTlsLimits, f7, addr r.limits)
+  let f8 = v.lookup("profile")
+  if f8.isSome:
+    r.profile = Opt.some(f8.get.text)
 
 proc toCbor*(x: LcnRchListen): CborValue =
   runEnc(stepEncLcnRchListen, addr x)
@@ -887,6 +1014,10 @@ proc stepEncLcnRchMessage*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     w.later(stepEncLcnRchCloseConn, addr x.arm_lcn_Rch_close_conn, addr dst[])
   of LcnRchMessageKind.lcn_Rch_conn_closed:
     w.later(stepEncLcnRchConnClosed, addr x.arm_lcn_Rch_conn_closed, addr dst[])
+  of LcnRchMessageKind.lcn_Rch_export_key:
+    w.later(stepEncLcnRchExportKey, addr x.arm_lcn_Rch_export_key, addr dst[])
+  of LcnRchMessageKind.lcn_Rch_exported_key:
+    w.later(stepEncLcnRchExportedKey, addr x.arm_lcn_Rch_exported_key, addr dst[])
   of LcnRchMessageKind.lcn_Rch_handshake_failed:
     w.later(stepEncLcnRchHandshakeFailed, addr x.arm_lcn_Rch_handshake_failed, addr dst[])
   of LcnRchMessageKind.lcn_Rch_hello_admit:
@@ -972,39 +1103,45 @@ proc stepDecLcnRchMessage*(w: var DecWork, v: CborValue, dst: pointer) =
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_close_conn)
     w.later(stepDecLcnRchCloseConn, v, addr r.arm_lcn_Rch_close_conn)
   of 12:
+    r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_export_key)
+    w.later(stepDecLcnRchExportKey, v, addr r.arm_lcn_Rch_export_key)
+  of 13:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_conn_closed)
     w.later(stepDecLcnRchConnClosed, v, addr r.arm_lcn_Rch_conn_closed)
-  of 13:
+  of 14:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_hello_admit)
     w.later(stepDecLcnRchHelloAdmit, v, addr r.arm_lcn_Rch_hello_admit)
-  of 14:
+  of 15:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_hello_judge)
     w.later(stepDecLcnRchHelloJudge, v, addr r.arm_lcn_Rch_hello_judge)
-  of 15:
+  of 16:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_holder_sign)
     w.later(stepDecLcnRchHolderSign, v, addr r.arm_lcn_Rch_holder_sign)
-  of 16:
+  of 17:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_open_failed)
     w.later(stepDecLcnRchOpenFailed, v, addr r.arm_lcn_Rch_open_failed)
-  of 17:
+  of 18:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_target_init)
     w.later(stepDecLcnRchTargetInit, v, addr r.arm_lcn_Rch_target_init)
-  of 18:
+  of 19:
+    r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_exported_key)
+    w.later(stepDecLcnRchExportedKey, v, addr r.arm_lcn_Rch_exported_key)
+  of 20:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_hello_refuse)
     w.later(stepDecLcnRchHelloRefuse, v, addr r.arm_lcn_Rch_hello_refuse)
-  of 19:
+  of 21:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_open_session)
     w.later(stepDecLcnRchOpenSession, v, addr r.arm_lcn_Rch_open_session)
-  of 20:
+  of 22:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_sign_refused)
     w.later(stepDecLcnRchSignRefused, v, addr r.arm_lcn_Rch_sign_refused)
-  of 21:
+  of 23:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_target_ready)
     w.later(stepDecLcnRchTargetReady, v, addr r.arm_lcn_Rch_target_ready)
-  of 22:
+  of 24:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_session_ready)
     w.later(stepDecLcnRchSessionReady, v, addr r.arm_lcn_Rch_session_ready)
-  of 23:
+  of 25:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_handshake_failed)
     w.later(stepDecLcnRchHandshakeFailed, v, addr r.arm_lcn_Rch_handshake_failed)
   else:
@@ -1051,14 +1188,60 @@ proc fromChecked*(T: type LcnRchOpenFailed, v: CborValue): LcnRchOpenFailed =
   runDec(stepDecLcnRchOpenFailed, v, addr r)
   r
 
+proc stepEncLcnRchOpenProof*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnRchOpenProof](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](5))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("access")
+  node.entries[k].value = cbor(x.access)
+  inc k
+  node.entries[k].key = cbor("admission")
+  node.entries[k].value = cbor(x.admission)
+  inc k
+  node.entries[k].key = cbor("export_ref")
+  node.entries[k].value = cbor(x.export_ref)
+  inc k
+  node.entries[k].key = cbor("raw_ticket")
+  node.entries[k].value = cbor(x.raw_ticket)
+  inc k
+  node.entries[k].key = cbor("route")
+  node.entries[k].value = cbor(x.route)
+  inc k
+
+proc stepDecLcnRchOpenProof*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnRchOpenProof](dst)
+  r[] = LcnRchOpenProof()
+  r.access = v.lookup("access").get.bytes
+  r.admission = v.lookup("admission").get.bytes
+  r.export_ref = v.lookup("export_ref").get.bytes
+  r.raw_ticket = v.lookup("raw_ticket").get.bytes
+  r.route = v.lookup("route").get.text
+
+proc toCbor*(x: LcnRchOpenProof): CborValue =
+  runEnc(stepEncLcnRchOpenProof, addr x)
+
+proc fromChecked*(T: type LcnRchOpenProof, v: CborValue): LcnRchOpenProof =
+  var r: LcnRchOpenProof
+  runDec(stepDecLcnRchOpenProof, v, addr r)
+  r
+
 proc stepEncLcnRchOpenRc*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnRchOpenRc](src)
   var n = 7
+  if x.expected_export.isSome:
+    inc n
+  if x.profile.isSome:
+    inc n
   if x.server_name.isSome:
     inc n
   let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
+  if x.expected_export.isSome:
+    node.entries[k].key = cbor("expected_export")
+    node.entries[k].value = cbor(x.expected_export.get)
+    inc k
   node.entries[k].key = cbor("expected_root")
   node.entries[k].value = cbor(x.expected_root)
   inc k
@@ -1080,6 +1263,10 @@ proc stepEncLcnRchOpenRc*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   node.entries[k].key = cbor("port")
   node.entries[k].value = cbor(uint64(x.port))
   inc k
+  if x.profile.isSome:
+    node.entries[k].key = cbor("profile")
+    node.entries[k].value = cbor(x.profile.get)
+    inc k
   if x.server_name.isSome:
     node.entries[k].key = cbor("server_name")
     node.entries[k].value = cbor(x.server_name.get)
@@ -1088,15 +1275,21 @@ proc stepEncLcnRchOpenRc*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnRchOpenRc*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRchOpenRc](dst)
   r[] = LcnRchOpenRc()
+  let f9 = v.lookup("expected_export")
+  if f9.isSome:
+    r.expected_export = Opt.some(f9.get.bytes)
   r.expected_root = v.lookup("expected_root").get.bytes
   r.hello = v.lookup("hello").get.bytes
   r.host = v.lookup("host").get.text
   r.id = uint64(v.lookup("id").get.uint)
   r.once = asBool(v.lookup("once").get)
   r.port = uint16(v.lookup("port").get.uint)
-  let f7 = v.lookup("server_name")
-  if f7.isSome:
-    r.server_name = Opt.some(f7.get.text)
+  let f10 = v.lookup("profile")
+  if f10.isSome:
+    r.profile = Opt.some(f10.get.text)
+  let f11 = v.lookup("server_name")
+  if f11.isSome:
+    r.server_name = Opt.some(f11.get.text)
 
 proc toCbor*(x: LcnRchOpenRc): CborValue =
   runEnc(stepEncLcnRchOpenRc, addr x)
@@ -1109,11 +1302,21 @@ proc fromChecked*(T: type LcnRchOpenRc, v: CborValue): LcnRchOpenRc =
 proc stepEncLcnRchOpenSession*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnRchOpenSession](src)
   var n = 8
+  if x.control_conn_id.isSome:
+    inc n
+  if x.open_proof.isSome:
+    inc n
+  if x.profile.isSome:
+    inc n
   if x.server_name.isSome:
     inc n
   let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
+  if x.control_conn_id.isSome:
+    node.entries[k].key = cbor("control_conn_id")
+    node.entries[k].value = cbor(uint64(x.control_conn_id.get))
+    inc k
   node.entries[k].key = cbor("expected_root")
   node.entries[k].value = cbor(x.expected_root)
   inc k
@@ -1132,9 +1335,17 @@ proc stepEncLcnRchOpenSession*(w: var EncWork, src: pointer, dst: ptr CborValue)
   node.entries[k].key = cbor("local_ticket")
   node.entries[k].value = cbor(x.local_ticket)
   inc k
+  if x.open_proof.isSome:
+    node.entries[k].key = cbor("open_proof")
+    w.later(stepEncLcnRchOpenProof, addr x.open_proof.get, addr node.entries[k].value)
+    inc k
   node.entries[k].key = cbor("port")
   node.entries[k].value = cbor(uint64(x.port))
   inc k
+  if x.profile.isSome:
+    node.entries[k].key = cbor("profile")
+    node.entries[k].value = cbor(x.profile.get)
+    inc k
   node.entries[k].key = cbor("provider")
   node.entries[k].value = cbor(x.provider)
   inc k
@@ -1146,16 +1357,26 @@ proc stepEncLcnRchOpenSession*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnRchOpenSession*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRchOpenSession](dst)
   r[] = LcnRchOpenSession()
+  let f12 = v.lookup("control_conn_id")
+  if f12.isSome:
+    r.control_conn_id = Opt.some(uint64(f12.get.uint))
   r.expected_root = v.lookup("expected_root").get.bytes
   r.hello = v.lookup("hello").get.bytes
   r.host = v.lookup("host").get.text
   r.id = uint64(v.lookup("id").get.uint)
   r.local_ticket = v.lookup("local_ticket").get.bytes
+  let f13 = v.lookup("open_proof")
+  if f13.isSome:
+    r.open_proof = Opt.some(default(LcnRchOpenProof))
+    w.later(stepDecLcnRchOpenProof, f13.get, addr r.open_proof.get)
   r.port = uint16(v.lookup("port").get.uint)
+  let f14 = v.lookup("profile")
+  if f14.isSome:
+    r.profile = Opt.some(f14.get.text)
   r.provider = v.lookup("provider").get.text
-  let f8 = v.lookup("server_name")
-  if f8.isSome:
-    r.server_name = Opt.some(f8.get.text)
+  let f15 = v.lookup("server_name")
+  if f15.isSome:
+    r.server_name = Opt.some(f15.get.text)
 
 proc toCbor*(x: LcnRchOpenSession): CborValue =
   runEnc(stepEncLcnRchOpenSession, addr x)
@@ -1196,20 +1417,39 @@ proc fromChecked*(T: type LcnRchRcIn, v: CborValue): LcnRchRcIn =
 
 proc stepEncLcnRchRcOpened*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnRchRcOpened](src)
-  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](2))
+  var n = 2
+  if x.cert_deadline_ms.isSome:
+    inc n
+  if x.token.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
+  if x.cert_deadline_ms.isSome:
+    node.entries[k].key = cbor("cert_deadline_ms")
+    node.entries[k].value = cbor(uint64(x.cert_deadline_ms.get))
+    inc k
   node.entries[k].key = cbor("id")
   node.entries[k].value = cbor(uint64(x.id))
   inc k
   node.entries[k].key = cbor("kind")
   node.entries[k].value = cbor("rc_opened")
   inc k
+  if x.token.isSome:
+    node.entries[k].key = cbor("token")
+    node.entries[k].value = cbor(x.token.get)
+    inc k
 
 proc stepDecLcnRchRcOpened*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRchRcOpened](dst)
   r[] = LcnRchRcOpened()
+  let f16 = v.lookup("cert_deadline_ms")
+  if f16.isSome:
+    r.cert_deadline_ms = Opt.some(uint64(f16.get.uint))
   r.id = uint64(v.lookup("id").get.uint)
+  let f17 = v.lookup("token")
+  if f17.isSome:
+    r.token = Opt.some(f17.get.bytes)
 
 proc toCbor*(x: LcnRchRcOpened): CborValue =
   runEnc(stepEncLcnRchRcOpened, addr x)
@@ -1293,10 +1533,10 @@ proc stepEncLcnRchRecord*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     node.entries[k].value = cbor(x.anchor.get)
     inc k
   node.entries[k].key = cbor("keys")
-  let a10 = newCborArray(x.keys.len)
-  node.entries[k].value = a10
-  for i11 in 0 ..< x.keys.len:
-    a10.items[i11] = cbor(x.keys[i11])
+  let a19 = newCborArray(x.keys.len)
+  node.entries[k].value = a19
+  for i20 in 0 ..< x.keys.len:
+    a19.items[i20] = cbor(x.keys[i20])
   inc k
   if x.profile.isSome:
     node.entries[k].key = cbor("profile")
@@ -1315,20 +1555,20 @@ proc stepEncLcnRchRecord*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnRchRecord*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRchRecord](dst)
   r[] = LcnRchRecord()
-  let f9 = v.lookup("anchor")
-  if f9.isSome:
-    r.anchor = Opt.some(f9.get.text)
-  let f12 = v.lookup("keys").get
-  r.keys.setLen(f12.items.len)
-  for i13 in 0 ..< f12.items.len:
-    r.keys[i13] = f12.items[i13].bytes
-  let f14 = v.lookup("profile")
-  if f14.isSome:
-    r.profile = Opt.some(f14.get.text)
+  let f18 = v.lookup("anchor")
+  if f18.isSome:
+    r.anchor = Opt.some(f18.get.text)
+  let f21 = v.lookup("keys").get
+  r.keys.setLen(f21.items.len)
+  for i22 in 0 ..< f21.items.len:
+    r.keys[i22] = f21.items[i22].bytes
+  let f23 = v.lookup("profile")
+  if f23.isSome:
+    r.profile = Opt.some(f23.get.text)
   r.revision = uint64(v.lookup("revision").get.uint)
   r.runtime_instance_id = v.lookup("runtime_instance_id").get.text
-  let f15 = v.lookup("status").get
-  w.later(stepDecLcnRchRecordStatusChoice, f15, addr r.status)
+  let f24 = v.lookup("status").get
+  w.later(stepDecLcnRchRecordStatusChoice, f24, addr r.status)
 
 proc toCbor*(x: LcnRchRecord): CborValue =
   runEnc(stepEncLcnRchRecord, addr x)
@@ -1360,9 +1600,9 @@ proc stepEncLcnRchSessionReady*(w: var EncWork, src: pointer, dst: ptr CborValue
 proc stepDecLcnRchSessionReady*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRchSessionReady](dst)
   r[] = LcnRchSessionReady()
-  let f16 = v.lookup("cert_deadline_ms")
-  if f16.isSome:
-    r.cert_deadline_ms = Opt.some(uint64(f16.get.uint))
+  let f25 = v.lookup("cert_deadline_ms")
+  if f25.isSome:
+    r.cert_deadline_ms = Opt.some(uint64(f25.get.uint))
   r.id = uint64(v.lookup("id").get.uint)
 
 proc toCbor*(x: LcnRchSessionReady): CborValue =
@@ -1451,8 +1691,8 @@ proc stepDecLcnRchSignRefused*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRchSignRefused](dst)
   r[] = LcnRchSignRefused()
   r.id = uint64(v.lookup("id").get.uint)
-  let f17 = v.lookup("reason").get
-  w.later(stepDecLcnRchSignRefusedReasonChoice, f17, addr r.reason)
+  let f26 = v.lookup("reason").get
+  w.later(stepDecLcnRchSignRefusedReasonChoice, f26, addr r.reason)
 
 proc toCbor*(x: LcnRchSignRefused): CborValue =
   runEnc(stepEncLcnRchSignRefused, addr x)
@@ -1497,19 +1737,19 @@ proc stepEncLcnRchSnapshot*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("anchors")
-  let a18 = newCborArray(x.anchors.len)
-  node.entries[k].value = a18
-  for i19 in 0 ..< x.anchors.len:
-    w.later(stepEncLcnRchAnchor, addr x.anchors[i19], addr a18.items[i19])
+  let a27 = newCborArray(x.anchors.len)
+  node.entries[k].value = a27
+  for i28 in 0 ..< x.anchors.len:
+    w.later(stepEncLcnRchAnchor, addr x.anchors[i28], addr a27.items[i28])
   inc k
   node.entries[k].key = cbor("kind")
   node.entries[k].value = cbor("snapshot")
   inc k
   node.entries[k].key = cbor("records")
-  let a22 = newCborArray(x.records.len)
-  node.entries[k].value = a22
-  for i23 in 0 ..< x.records.len:
-    w.later(stepEncLcnRchRecord, addr x.records[i23], addr a22.items[i23])
+  let a31 = newCborArray(x.records.len)
+  node.entries[k].value = a31
+  for i32 in 0 ..< x.records.len:
+    w.later(stepEncLcnRchRecord, addr x.records[i32], addr a31.items[i32])
   inc k
   node.entries[k].key = cbor("revision")
   node.entries[k].value = cbor(uint64(x.revision))
@@ -1518,14 +1758,14 @@ proc stepEncLcnRchSnapshot*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnRchSnapshot*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRchSnapshot](dst)
   r[] = LcnRchSnapshot()
-  let f20 = v.lookup("anchors").get
-  r.anchors.setLen(f20.items.len)
-  for i21 in 0 ..< f20.items.len:
-    w.later(stepDecLcnRchAnchor, f20.items[i21], addr r.anchors[i21])
-  let f24 = v.lookup("records").get
-  r.records.setLen(f24.items.len)
-  for i25 in 0 ..< f24.items.len:
-    w.later(stepDecLcnRchRecord, f24.items[i25], addr r.records[i25])
+  let f29 = v.lookup("anchors").get
+  r.anchors.setLen(f29.items.len)
+  for i30 in 0 ..< f29.items.len:
+    w.later(stepDecLcnRchAnchor, f29.items[i30], addr r.anchors[i30])
+  let f33 = v.lookup("records").get
+  r.records.setLen(f33.items.len)
+  for i34 in 0 ..< f33.items.len:
+    w.later(stepDecLcnRchRecord, f33.items[i34], addr r.records[i34])
   r.revision = uint64(v.lookup("revision").get.uint)
 
 proc toCbor*(x: LcnRchSnapshot): CborValue =
@@ -1579,8 +1819,8 @@ proc stepDecLcnRchTargetInit*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRchTargetInit](dst)
   r[] = LcnRchTargetInit()
   r.certificate = v.lookup("certificate").get.bytes
-  let f26 = v.lookup("limits").get
-  w.later(stepDecLcnRchTlsLimits, f26, addr r.limits)
+  let f35 = v.lookup("limits").get
+  w.later(stepDecLcnRchTlsLimits, f35, addr r.limits)
   r.runtime = v.lookup("runtime").get.text
 
 proc toCbor*(x: LcnRchTargetInit): CborValue =
@@ -1729,6 +1969,34 @@ proc decode*(T: type LcnRchConnClosed, data: openArray[byte]): Result[LcnRchConn
   let v = ?generatedSchema().decodeChecked("lcn.rch_conn_closed", data)
   ok(fromChecked(T, v))
 
+proc fromCbor*(T: type LcnRchExportKey, v: CborValue): Result[LcnRchExportKey, string] =
+  ## A value checked against `lcn.rch_export_key`.
+  ?generatedSchema().check("lcn.rch_export_key", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnRchExportKey): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.rch_export_key`.
+  generatedSchema().encodeChecked("lcn.rch_export_key", toCbor(x))
+
+proc decode*(T: type LcnRchExportKey, data: openArray[byte]): Result[LcnRchExportKey, string] =
+  ## One deterministic-CBOR `lcn.rch_export_key` value.
+  let v = ?generatedSchema().decodeChecked("lcn.rch_export_key", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnRchExportedKey, v: CborValue): Result[LcnRchExportedKey, string] =
+  ## A value checked against `lcn.rch_exported_key`.
+  ?generatedSchema().check("lcn.rch_exported_key", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnRchExportedKey): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.rch_exported_key`.
+  generatedSchema().encodeChecked("lcn.rch_exported_key", toCbor(x))
+
+proc decode*(T: type LcnRchExportedKey, data: openArray[byte]): Result[LcnRchExportedKey, string] =
+  ## One deterministic-CBOR `lcn.rch_exported_key` value.
+  let v = ?generatedSchema().decodeChecked("lcn.rch_exported_key", data)
+  ok(fromChecked(T, v))
+
 proc fromCbor*(T: type LcnRchHandshakeFailed, v: CborValue): Result[LcnRchHandshakeFailed, string] =
   ## A value checked against `lcn.rch_handshake_failed`.
   ?generatedSchema().check("lcn.rch_handshake_failed", v)
@@ -1867,6 +2135,20 @@ proc encode*(x: LcnRchOpenFailed): Result[seq[byte], string] =
 proc decode*(T: type LcnRchOpenFailed, data: openArray[byte]): Result[LcnRchOpenFailed, string] =
   ## One deterministic-CBOR `lcn.rch_open_failed` value.
   let v = ?generatedSchema().decodeChecked("lcn.rch_open_failed", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnRchOpenProof, v: CborValue): Result[LcnRchOpenProof, string] =
+  ## A value checked against `lcn.rch_open_proof`.
+  ?generatedSchema().check("lcn.rch_open_proof", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnRchOpenProof): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.rch_open_proof`.
+  generatedSchema().encodeChecked("lcn.rch_open_proof", toCbor(x))
+
+proc decode*(T: type LcnRchOpenProof, data: openArray[byte]): Result[LcnRchOpenProof, string] =
+  ## One deterministic-CBOR `lcn.rch_open_proof` value.
+  let v = ?generatedSchema().decodeChecked("lcn.rch_open_proof", data)
   ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnRchOpenRc, v: CborValue): Result[LcnRchOpenRc, string] =

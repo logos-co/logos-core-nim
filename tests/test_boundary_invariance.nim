@@ -267,7 +267,7 @@ when defined(posix):
     test "[RUN-0181] [RUN-1096] [IFC-0013] [IFC-0014] [IFC-0923] the shapes kit: every C shape, a value outside the schema and the payload depth limit are the same in four placements":
       compare(shapesScript(Depth))
 
-    test "[IFC-0939] [IFC-0940] [RUN-1152] [RUN-1153] [TXT-0106] connect_remote's endpoint checks and M8 on the listener methods: the same answers from a direct and a hosted consumer, with validation detail only for a schema failure":
+    test "[IFC-0989] [IFC-0990] [IFC-0991] [IFC-0992] [IFC-0993] [RUN-1263] [RUN-1264] [RUN-1265] [TXT-0106] connect_remote's endpoint checks and M8 on the listener methods: the same answers from a direct and a hosted consumer, with validation detail only for a schema failure":
       # Only the consumer's placement carries `connect_remote` and Runtime
       # Control; the provider's adds nothing here.
       let cases = remoteAddressCases(RuntimeId)

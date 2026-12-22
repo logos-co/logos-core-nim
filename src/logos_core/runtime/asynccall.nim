@@ -98,8 +98,11 @@ type
     consumer*, attempt*, route*: FixedText
     source*: FixedText
       ## [G414] a served invocation's forwarded consumer: its Runtime, with
-      ## `consumer` its instance id (`forwarded.nim`); empty: a consumer of
-      ## this Runtime. The engine's id would not fit a `FixedText`.
+      ## `consumer` its instance id (`forwarded.nim`), or for Open Admission
+      ## (`hasAdmission == true`) the target Runtime id with `admissionId`.
+      ## Empty for a consumer of this Runtime. The engine's id would not fit a `FixedText`.
+    hasAdmission*: bool
+    admissionId*: array[32, byte]
     generation*: uint64
     blob: ptr SchemaBlob ## route calls: the selected contract, retained
     methodName: cstring
@@ -738,9 +741,11 @@ proc finishDeferred*(p: pointer): (string, string, ptr CallTicket) =
 # The call worker ----------------------------------------------------------------------------
 
 func origin(c: ptr AsyncCall): string =
-  ## The consumer as the engine names it: a forwarded one's id (G414).
+  ## The consumer as the engine names it: a forwarded or Open Admission id.
   let source = $c.source
-  if source.len == 0:
+  if c.hasAdmission:
+    admissionConsumerId(source, c.admissionId)
+  elif source.len == 0:
     $c.consumer
   else:
     forwardedId(source, $c.consumer)
@@ -1150,6 +1155,12 @@ proc newSessionCall*(
     let parts = consumer.forwardedParts
     c.source = fixed(parts.runtime)
     c.consumer = fixed(parts.instance)
+  elif consumer.isAdmissionConsumer:
+    let parts = consumer.admissionConsumerParts
+    c.hasAdmission = true
+    c.source = fixed(parts.targetRuntime)
+    for i in 0 ..< min(32, parts.admissionId.len):
+      c.admissionId[i] = parts.admissionId[i]
   else:
     c.consumer = fixed(consumer)
   c.attempt = attempt

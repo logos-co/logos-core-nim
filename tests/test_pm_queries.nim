@@ -725,7 +725,7 @@ when defined(posix) or defined(windows):
       releaseAll()
       leftover()
 
-    test "[PKG-0525] [PKG-0527] [PKG-0529] [PKG-0530] [PKG-0531] [PKG-0532] [PKG-0386] [SPEC PM §14, §15] [IMPL-DECISION G495] [IMPL-DECISION G501] a caller the protected input does not name as a reader: request-only semantic checks fail invalid-request before auth; otherwise list_packages, list_installed_packages, inspect_package, get_runtime_handoff and watch_installed_packages return denied without message before cursor or existence checks, one operator line each naming the caller; the readers are answered":
+    test "[PKG-0525] [PKG-0527] [PKG-0529] [PKG-0530] [PKG-0532] [PKG-0386] [PKG-0657] [PKG-0658] [PKG-0659] [PKG-0660] [PKG-0661] [PKG-0662] [PKG-0663] [PKG-0664] [PKG-0665] [PKG-0666] [PKG-0667] [PKG-0668] [SPEC PM §14, §15] [IMPL-DECISION G495] [IMPL-DECISION G501] a caller the protected input does not name as a reader: request-only semantic checks fail invalid-request before auth; otherwise list_packages, list_installed_packages, inspect_package, get_runtime_handoff and watch_installed_packages return denied without message before cursor or existence checks, one operator line each naming the caller; the readers are answered":
       let s = setup(hosted(), "nonreader")
       let handoff = cborMap(
         (cbor("module"), cbor("alpha_module")),

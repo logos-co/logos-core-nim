@@ -54,12 +54,14 @@ import std/[atomics, locks, monotimes, strutils, tables, times, typedthreads]
 import results
 import logos_sdk_common/base/parentwatch
 import logos_sdk_common/base/utf8clip
+import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/crypto/blake3
 import logos_sdk_common/iface/outcome
 from ../coredumps import AllowCoreDumpsFlag
 from ../directstatic import DirectStaticOnly, InProcessRemote
 import ../remote/carrier
 import ../transport/tls/params
+import ./rcaddress
 import ./plumbing except Request
 when InProcessRemote:
   import ./remoteinproc
@@ -279,6 +281,12 @@ type
     deadline: MonoTime
     killAt: MonoTime
 
+  SharedBytes = object
+    ## [refc] Plain C-heap buffer for strings/bytes held on `createShared`
+    ## `RemoteSupervisorObj` so no thread-local refc GC reference crosses threads.
+    data: ptr UncheckedArray[byte]
+    len: int
+
   RemoteSupervisorObj = object
     lock: Lock
     cond: Cond
@@ -289,15 +297,17 @@ type
       wakeR, wakeW: cint
     elif defined(windows):
       wakeEv: uint
-      carrierDir: string
+      carrierDirBuf: SharedBytes
     jobs: Channel[Job]
     signJobs: Channel[SignJob]
     signed: Channel[SignDone]
-    program: string
+    programBuf: SharedBytes
     allowCoreDumps: bool ## [G795] every process gets `AllowCoreDumpsFlag` (POSIX)
-    workDir: string
-    endpointDir: string
-    snapshot: seq[byte] ## one encoded `lcn.rch_snapshot`
+    workDirBuf: SharedBytes
+    endpointDirBuf: SharedBytes
+    snapshotBuf: SharedBytes ## one encoded `lcn.rch_snapshot`
+    certBuf: SharedBytes
+    testKeyBuf: SharedBytes
     tls: TlsConfig
     startTimeoutMs: int ## [IMPL; G1200] from the spawn to `listening` or `target_ready`
     hooks: RemoteHooks
@@ -309,6 +319,41 @@ type
       inproc: InProcSupervisor
 
   RemoteSupervisor* = ptr RemoteSupervisorObj
+
+proc freeSharedBuf(b: var SharedBytes, wipeSecret = false) =
+  if b.data != nil:
+    if wipeSecret and b.len > 0:
+      for i in 0 ..< b.len:
+        b.data[i] = 0'u8
+    deallocShared(b.data)
+    b.data = nil
+  b.len = 0
+
+proc setSharedBytes(b: var SharedBytes, src: openArray[byte], wipeSecret = false) =
+  freeSharedBuf(b, wipeSecret)
+  if src.len > 0:
+    b.data = cast[ptr UncheckedArray[byte]](allocShared(src.len))
+    copyMem(b.data, unsafeAddr src[0], src.len)
+    b.len = src.len
+
+proc setSharedText(b: var SharedBytes, src: string) =
+  freeSharedBuf(b)
+  if src.len > 0:
+    b.data = cast[ptr UncheckedArray[byte]](allocShared(src.len))
+    copyMem(b.data, unsafeAddr src[0], src.len)
+    b.len = src.len
+
+proc getSharedBytes(b: SharedBytes): seq[byte] =
+  if b.data == nil or b.len <= 0:
+    return @[]
+  result = newSeq[byte](b.len)
+  copyMem(addr result[0], b.data, b.len)
+
+proc getSharedText(b: SharedBytes): string =
+  if b.data == nil or b.len <= 0:
+    return ""
+  result = newString(b.len)
+  copyMem(addr result[0], b.data, b.len)
 
 func cutMessage*(message: string, max = ReplyMessageMax): string =
   ## [IMPL] A start's message as its reply holds it: at most `max` bytes, cut
@@ -466,7 +511,7 @@ when defined(posix) or defined(windows):
       err("cannot listen at " & host & ":" & $port & ": " & why)
 
     proc takeLock(s: RemoteSupervisor, key: openArray[byte]): Result[cint, string] =
-      let dir = remoteLockDir(s.workDir)
+      let dir = remoteLockDir(s.workDirBuf.getSharedText)
       try:
         createDir(dir)
         setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
@@ -491,13 +536,13 @@ when defined(posix) or defined(windows):
         discard fdClose(fd)
 
     proc ensureCarrierDir(s: RemoteSupervisor): Result[string, string] =
-      if s.carrierDir.len > 0:
-        return ok(s.carrierDir)
+      if s.carrierDirBuf.len > 0:
+        return ok(s.carrierDirBuf.getSharedText)
       let seqId = winCarrierSeq.fetchAdd(1)
       let dir = getTempDir() / ("lcn-rs-" & $getCurrentProcessId() & "-" & $seqId)
       ensurePrivateDir(dir).isOkOr:
         return err("cannot create carrier dir: " & error)
-      s.carrierDir = dir
+      s.carrierDirBuf.setSharedText(dir)
       ok(dir)
 
     proc bindListener(host: string, port: uint16): Result[cint, string] =
@@ -509,7 +554,7 @@ when defined(posix) or defined(windows):
       ok(fd)
 
     proc takeLockWin(s: RemoteSupervisor, fileName: string): Result[uint, string] =
-      let dir = remoteLockDir(s.workDir)
+      let dir = remoteLockDir(s.workDirBuf.getSharedText)
       ensurePrivateDir(dir).isOkOr:
         return err("cannot make " & dir & ": " & error)
       let path = dir / fileName
@@ -576,8 +621,9 @@ when defined(posix) or defined(windows):
       for i, v in env:
         envp[i] = cstring(v)
       var pid: cint = -1
+      let prog = s.programBuf.getSharedText
       let r = lcnHostSpawn(
-        cstring(s.program),
+        cstring(prog),
         cast[cstringArray](addr argv[0]),
         cast[cstringArray](addr envp[0]),
         pair[1],
@@ -590,7 +636,7 @@ when defined(posix) or defined(windows):
       discard posix.close(lockFd)
       if r != 0:
         discard posix.close(pair[0])
-        return err("cannot start " & s.program & ": " & spawnErrorText(r))
+        return err("cannot start " & prog & ": " & spawnErrorText(r))
       nonblocking(pair[0])
       p.ctl = pair[0]
       p.pid = pid
@@ -611,13 +657,14 @@ when defined(posix) or defined(windows):
         discard fdClose(pair[1])
         discard winCloseHandle(lockH)
         return err("cannot duplicate runtime handle: " & error)
+      let prog = s.programBuf.getSharedText
       let cmdline =
-        "\"" & s.program & "\" listener " & ParentFlag & $getCurrentProcessId() &
+        "\"" & prog & "\" listener " & ParentFlag & $getCurrentProcessId() &
         " --parent-handle=" & $rh & " --ctl=" & $uint64(pair[1]) & " --listen=" &
         $uint64(p.listenFd) & " --lock=" & $uint64(lockH)
       let inheritHandles = @[rh, uint64(pair[1]), uint64(p.listenFd), uint64(lockH)]
       let sp = spawnProcessEx(
-        s.program,
+        prog,
         cmdline,
         childEnv(),
         inheritEnv = false,
@@ -631,7 +678,7 @@ when defined(posix) or defined(windows):
       if sp.isErr:
         closeJob(job)
         discard fdClose(pair[0])
-        return err("cannot start " & s.program & ": " & sp.error)
+        return err("cannot start " & prog & ": " & sp.error)
       p.ctl = pair[0]
       p.pid = cint(sp.get.pid)
       p.winProc = sp.get
@@ -644,13 +691,23 @@ when defined(posix) or defined(windows):
     p.outq.setLen(0)
     p.state = psStarting
     p.deadline = getMonoTime() + times.initDuration(milliseconds = s.startTimeoutMs)
-    let snap = LcnRchMessage.decode(s.snapshot)
+    let snap = LcnRchMessage.decode(s.snapshotBuf.getSharedBytes)
     if snap.isOk:
       p.outq.add(frameOf(snap.get).get(newSeq[byte]()))
-    if s.hooks.testKey.len > 0:
-      p.queue(toMessage(LcnRchTestKey(pkcs8: s.hooks.testKey)))
+    if s.testKeyBuf.len > 0:
+      p.queue(toMessage(LcnRchTestKey(pkcs8: s.testKeyBuf.getSharedBytes)))
+    var listenerProfile = TlsTcpProfile
+    let decodedAddr = LogosNSRuntimeRemoteListenerAddress.decode(p.key)
+    if decodedAddr.isOk:
+      listenerProfile = profileOf(decodedAddr.get)
     p.queue(
-      toMessage(LcnRchListen(certificate: s.hooks.certificate, limits: limitsOf(s.tls)))
+      toMessage(
+        LcnRchListen(
+          certificate: s.certBuf.getSharedBytes,
+          limits: limitsOf(s.tls),
+          profile: Opt.some(listenerProfile),
+        )
+      )
     )
     ok()
 
@@ -720,7 +777,8 @@ when defined(posix) or defined(windows):
         return false
       if s.engine != nil:
         s.engine.diagnose(failedText(p.name, r.failure, r.count))
-    of K.lcn_Rch_hello_judge, K.lcn_Rch_rc_in, K.lcn_Rch_conn_closed:
+    of K.lcn_Rch_hello_judge, K.lcn_Rch_rc_in, K.lcn_Rch_conn_closed,
+        K.lcn_Rch_exported_key:
       if p.state != psListening:
         return true # stopping: what it still reports is moot
       if s.inbound.frame != nil:
@@ -817,7 +875,7 @@ when defined(posix) or defined(windows):
 
   when defined(posix):
     proc takeTargetLock(s: RemoteSupervisor, runtime: string): Result[cint, string] =
-      let dir = remoteLockDir(s.workDir)
+      let dir = remoteLockDir(s.workDirBuf.getSharedText)
       try:
         createDir(dir)
         setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
@@ -875,16 +933,17 @@ when defined(posix) or defined(windows):
   ): Result[void, string] =
     ## [G416, G572] One run of a target process for `p.runtime` with its own
     ## local-leg unix-stream endpoint on fd 4 and restart lock on fd 5.
+    let epDir = s.endpointDirBuf.getSharedText
     when defined(posix):
       try:
-        createDir(s.endpointDir)
-        setFilePermissions(s.endpointDir, {fpUserRead, fpUserWrite, fpUserExec})
+        createDir(epDir)
+        setFilePermissions(epDir, {fpUserRead, fpUserWrite, fpUserExec})
       except OSError, IOError:
-        return err("cannot create target local-leg endpoint dir: " & s.endpointDir)
+        return err("cannot create target local-leg endpoint dir: " & epDir)
     elif defined(windows):
-      ensurePrivateDir(s.endpointDir).isOkOr:
+      ensurePrivateDir(epDir).isOkOr:
         return err("cannot create target local-leg endpoint dir: " & error)
-    let epRes = createEndpoint(s.endpointDir, TargetModuleName)
+    let epRes = createEndpoint(epDir, TargetModuleName)
     if epRes.isErr:
       return err("cannot create target local-leg endpoint: " & epRes.error.msg)
     let ep = epRes.get
@@ -913,8 +972,9 @@ when defined(posix) or defined(windows):
       for i, v in env:
         envp[i] = cstring(v)
       var pid: cint = -1
+      let prog = s.programBuf.getSharedText
       let r = lcnHostSpawn(
-        cstring(s.program),
+        cstring(prog),
         cast[cstringArray](addr argv[0]),
         cast[cstringArray](addr envp[0]),
         pair[1],
@@ -928,7 +988,7 @@ when defined(posix) or defined(windows):
       if r != 0:
         discard posix.close(pair[0])
         discard removeEndpoint(ep)
-        return err("cannot start " & s.program & ": " & spawnErrorText(r))
+        return err("cannot start " & prog & ": " & spawnErrorText(r))
       nonblocking(pair[0])
       p.ctl = pair[0]
       p.pid = pid
@@ -956,13 +1016,14 @@ when defined(posix) or defined(windows):
         discard winCloseHandle(lockH)
         discard removeEndpoint(ep)
         return err("cannot duplicate runtime handle: " & error)
+      let prog = s.programBuf.getSharedText
       let cmdline =
-        "\"" & s.program & "\" target " & ParentFlag & $getCurrentProcessId() &
+        "\"" & prog & "\" target " & ParentFlag & $getCurrentProcessId() &
         " --parent-handle=" & $rh & " --ctl=" & $uint64(pair[1]) & " --listen=" &
         $uint64(ep.listener) & " --lock=" & $uint64(lockH)
       let inheritHandles = @[rh, uint64(pair[1]), uint64(ep.listener), uint64(lockH)]
       let sp = spawnProcessEx(
-        s.program,
+        prog,
         cmdline,
         childEnv(),
         inheritEnv = false,
@@ -977,7 +1038,7 @@ when defined(posix) or defined(windows):
         closeJob(job)
         discard fdClose(pair[0])
         discard removeEndpoint(ep)
-        return err("cannot start " & s.program & ": " & sp.error)
+        return err("cannot start " & prog & ": " & sp.error)
       p.ctl = pair[0]
       p.pid = cint(sp.get.pid)
       p.winProc = sp.get
@@ -992,15 +1053,17 @@ when defined(posix) or defined(windows):
     p.outq.setLen(0)
     p.state = psStarting
     p.deadline = getMonoTime() + times.initDuration(milliseconds = s.startTimeoutMs)
-    let snap = LcnRchMessage.decode(s.snapshot)
+    let snap = LcnRchMessage.decode(s.snapshotBuf.getSharedBytes)
     if snap.isOk:
       p.outq.add(frameOf(snap.get).get(newSeq[byte]()))
-    if s.hooks.testKey.len > 0:
-      p.queueTarget(toMessage(LcnRchTestKey(pkcs8: s.hooks.testKey)))
+    if s.testKeyBuf.len > 0:
+      p.queueTarget(toMessage(LcnRchTestKey(pkcs8: s.testKeyBuf.getSharedBytes)))
     p.queueTarget(
       toMessage(
         LcnRchTargetInit(
-          runtime: p.runtime, certificate: s.hooks.certificate, limits: limitsOf(s.tls)
+          runtime: p.runtime,
+          certificate: s.certBuf.getSharedBytes,
+          limits: limitsOf(s.tls),
         )
       )
     )
@@ -1263,7 +1326,7 @@ when defined(posix) or defined(windows):
             if p.state != psStopping:
               p.beginTargetStop(closeNow = false)
         of jkUpdateTrust:
-          s.snapshot = j.snapshot
+          s.snapshotBuf.setSharedBytes(j.snapshot)
           let decoded = LcnRchMessage.decode(j.snapshot)
           if decoded.isOk and decoded.get.kind == LcnRchMessageKind.lcn_Rch_snapshot:
             let fr = frameOf(decoded.get)
@@ -1600,18 +1663,24 @@ proc newRemoteSupervisor*(
     s.signJobs.open()
     s.signed.open()
     s.posts.open()
-    s.program = program
+    s.programBuf.setSharedText(program)
     s.allowCoreDumps = allowCoreDumps
-    s.workDir = workDir
-    s.endpointDir =
+    s.workDirBuf.setSharedText(workDir)
+    s.endpointDirBuf.setSharedText(
       if endpointDir.len > 0:
         endpointDir
       else:
         workDir / "ep"
-    s.snapshot = snapshot
+    )
+    s.snapshotBuf.setSharedBytes(snapshot)
+    s.certBuf.setSharedBytes(hooks.certificate)
+    s.testKeyBuf.setSharedBytes(hooks.testKey)
     s.tls = tls
     s.startTimeoutMs = startTimeoutMs
-    s.hooks = hooks
+    var plainHooks = hooks
+    plainHooks.certificate.setLen(0)
+    plainHooks.testKey.setLen(0)
+    s.hooks = plainHooks
     try:
       createThread(s.thread, superviseMain, s)
       createThread(s.signThread, signMain, s)
@@ -1982,11 +2051,12 @@ proc closeRemoteSupervisor*(s: RemoteSupervisor) =
     if s.wakeEv != 0:
       discard winCloseHandle(s.wakeEv)
       s.wakeEv = 0
-    if s.carrierDir.len > 0:
+    if s.carrierDirBuf.len > 0:
       try:
-        removeDir(s.carrierDir)
+        removeDir(s.carrierDirBuf.getSharedText)
       except CatchableError:
         discard
+      freeSharedBuf(s.carrierDirBuf)
   # [IMPL; G798] The sign thread answers every job queued before its stop
   # into `signed`, which nobody reads once the supervision thread is joined,
   # and a post can come after the loop's last drain.
@@ -1994,6 +2064,12 @@ proc closeRemoteSupervisor*(s: RemoteSupervisor) =
   s.signJobs.drainClose()
   s.signed.drainClose()
   s.posts.drainClose()
+  freeSharedBuf(s.programBuf)
+  freeSharedBuf(s.workDirBuf)
+  freeSharedBuf(s.endpointDirBuf)
+  freeSharedBuf(s.snapshotBuf)
+  freeSharedBuf(s.certBuf)
+  freeSharedBuf(s.testKeyBuf, wipeSecret = true)
   deinitCond(s.cond)
   deinitLock(s.lock)
   `=destroy`(s[])

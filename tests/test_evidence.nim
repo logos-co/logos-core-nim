@@ -348,7 +348,7 @@ suite "run.evidence: the container (CA §9.1 l.1264-1331)":
     let other = verifyEvidence(plain, context(producer = "runtime-b"))
     check other.isErr and "producer" in other.error
 
-  test "[SPEC CA §9.1; 513c8faa] claim carries common_schema and authority_schema_root; tampered or missing schema roots and mismatched admission_reference.target_runtime are rejected":
+  test "[CAP-0531] [CAP-0532] [CAP-0533] [CAP-0534] [CAP-0535] [CAP-0536] [SPEC CA §9.1; 513c8faa] claim carries common_schema and authority_schema_root; tampered or missing schema roots and mismatched admission_reference.target_runtime are rejected":
     # 1. Valid claim exposes exact common_schema and authority_schema_root.
     let s = decodeCoseSign1Structure(plain).tryGet
     let claim = EvidenceClaim.decode(s.payload).tryGet
@@ -434,7 +434,7 @@ suite "run.evidence: the claim and its proofs (CA §9.1 l.1333-1360)":
       proofs(Opt.some(@[proof(request, [])])),
     ).isErr
 
-  test "[CAP-0237] [CAP-0238] [CAP-0239] [CAP-0240] each proof is checked against the method's defining contract, found from the signed call scope, and against the signed commitment, then verified as a view":
+  test "[CAP-0237] [CAP-0238] [CAP-0537] [CAP-0538] [CAP-0240] each proof is checked against the method's defining contract, found from the signed call scope, and against the signed commitment, then verified as a view":
     asked = @[]
     check verifyEvidence(withProofs, context()).isOk
     check asked == @[(@meterRoot, declRoot("meter.read"))]
@@ -485,7 +485,7 @@ suite "run.evidence: the claim and its proofs (CA §9.1 l.1333-1360)":
       ),
     )
     check r.isErr and "does not verify" in r.error
-    # [CAP-0239] A proof of another value than the one committed.
+    # [CAP-0538] A proof of another value than the one committed.
     let mismatch = verifyEvidence(otherRoots, context())
     check mismatch.isErr and "roots" in mismatch.error
 

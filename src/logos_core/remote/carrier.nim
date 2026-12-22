@@ -64,6 +64,8 @@ arm(LcnRchRcOut, lcn_Rch_rc_out, arm_lcn_Rch_rc_out)
 arm(LcnRchCloseConn, lcn_Rch_close_conn, arm_lcn_Rch_close_conn)
 arm(LcnRchConnClosed, lcn_Rch_conn_closed, arm_lcn_Rch_conn_closed)
 arm(LcnRchHandshakeFailed, lcn_Rch_handshake_failed, arm_lcn_Rch_handshake_failed)
+arm(LcnRchExportKey, lcn_Rch_export_key, arm_lcn_Rch_export_key)
+arm(LcnRchExportedKey, lcn_Rch_exported_key, arm_lcn_Rch_exported_key)
 arm(LcnRchStop, lcn_Rch_stop, arm_lcn_Rch_stop)
 
 proc frameOf*(m: LcnRchMessage): Result[seq[byte], string] =

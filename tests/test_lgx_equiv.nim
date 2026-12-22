@@ -459,12 +459,15 @@ suite "pkg.lgx streaming: equivalence with the in-memory reader (step 5-5-2b, pl
     check agrees(bad) == agSame
     check streaming(bad).error.code == pecSignature
     let t = gunzip(bad, 1 shl 30).get
+    let badTarAndCrc = gzipCompress(t.flipped(148)).get
     for archive in [
       bad[0 ..< bad.len - 3], # a truncated trailer
       bad & @[0'u8], # data after the member
       bad.flipped(bad.len - 6), # the CRC-32
       gzipCompress(t[0 ..< t.len - 700]).get, # a truncated tar
-      gzipCompress(t.flipped(148)).get, # a header checksum
+      badTarAndCrc, # a header checksum
+      badTarAndCrc.flipped(badTarAndCrc.len - 6),
+        # header checksum + gzip CRC (agFormat)
       gzipCompress(t & @[7'u8]).get, # data after the end blocks
     ]:
       discard agrees(archive)

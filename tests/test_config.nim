@@ -88,7 +88,7 @@ suite "cfg.types: CONFIG §9 and the Runtime Control configuration types":
       provenance: toRc(pvPackageDefault),
     )
 
-  test "[CFG-0111] [CFG-0112] [CFG-0113] [CFG-0114] [CFG-0115] [CFG-0116] [CFG-0117] [CFG-0118] [CFG-0119] [CFG-0120] [CFG-0121] every configuration type round-trips through its mirror codec":
+  test "[CFG-0111] [CFG-0113] [CFG-0114] [CFG-0115] [CFG-0116] [CFG-0117] [CFG-0118] [CFG-0119] [CFG-0120] [CFG-0121] every configuration type round-trips through its mirror codec":
     rcRoundTrip(tunerCommitment(), "logos.module_configuration.schema_commitment")
     rcRoundTrip(tunerBinding(live = true), "logos.module_configuration.schema_binding")
     rcRoundTrip(
@@ -293,7 +293,7 @@ suite "cfg.declaration: accepting a configuration declaration (CONFIG §2; RUN-0
       d.schema.schema_commitment.schema_subtree_root[0] xor 1
     check acceptConfiguration(d).isErr
 
-  test "[CFG-0007] [CFG-0022] [CFG-0023] [CFG-0024] [CFG-0025] [CFG-0045] [CFG-0048] [CFG-0049] [CFG-0150] a default or provisioned value must be one complete deterministic value of the root":
+  test "[CFG-0007] [CFG-0022] [CFG-0023] [CFG-0024] [CFG-0025] [CFG-0045] [CFG-0048] [CFG-0049] a default or provisioned value must be one complete deterministic value of the root":
     # Not a value of the root.
     let missing = encodeCbor(cborMap((cbor("station"), cbor("radio-1"))))
     check acceptConfiguration(tunerDecl(Opt.some(missing))).isErr
@@ -432,7 +432,7 @@ suite "cfg.state: configuration state and its transitions (CONFIG §3, §4, §6)
     check s.revision == rev2
     s.release()
 
-  test "[CFG-0037] [CFG-0038] [CFG-0039] [CFG-0040] [CFG-0041] the frame-size arithmetic equals a real encoding and refuses an oversized state":
+  test "[CFG-0037] [CFG-0038] [CFG-0039] [CFG-0040] the frame-size arithmetic equals a real encoding and refuses an oversized state":
     var s = stateFor(acc)
     for n in [0, 1, 23, 24, 255, 256, 65535, 65536, 100_000]:
       var t = stateFor(acc)
@@ -513,7 +513,7 @@ suite "cfg.state: configuration state and its transitions (CONFIG §3, §4, §6)
     drop(b)
     s.release()
 
-  test "[CFG-0107] [CFG-0058] [CFG-0106] [CFG-0108] summaries carry metadata only; without a binding only the revision (G235)":
+  test "[CFG-0157] [CFG-0158] [CFG-0058] [CFG-0159] [CFG-0108] summaries carry metadata only; without a binding only the revision (G235)":
     let w = summaryWithout()
     check w.state_revision == 0
     check w.schema_commitment.isNone and w.current.isNone and w.staged.isNone
@@ -525,7 +525,7 @@ suite "cfg.state: configuration state and its transitions (CONFIG §3, §4, §6)
     check not encode(sm).tryGet.holds(tunerValue())
     s.release()
 
-  test "[CFG-0066] [CFG-0150] the startup input is one configuration_input with the record's commitment and revision":
+  test "[CFG-0066] the startup input is one configuration_input with the record's commitment and revision":
     var s = stateFor(acc)
     let r = s.stageValue(tunerValue())
     let input =
@@ -918,7 +918,7 @@ suite "cfg.operations: the configuration methods (CONFIG §5; RUNTIME §9.3 l.23
     leftover()
     check liveConfigBlobs() == blobs
 
-  test "[CFG-0006] [CFG-0058] [CFG-0107] [TXT-0411] an instance without a binding: a summary at revision 0, the other methods INVALID_PARAMS":
+  test "[CFG-0006] [CFG-0058] [CFG-0157] [CFG-0158] [TXT-0411] an instance without a binding: a summary at revision 0, the other methods INVALID_PARAMS":
     let e = tunerEngine()
     let (c, rc) = e.startClient("c")
     let t = e.target(c.instance)

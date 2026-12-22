@@ -368,7 +368,7 @@ suite "cap.scopes: form, locality and containment":
     check not covers(local, foreign, Rt)
     check checkLocality(foreign, Rt).error.code == CaCode.Unsupported_scope
 
-  test "[CAP-0054] [CAP-0056] [TXT-0385] Runtime Control: another contract is invalid-request, another runtime unsupported-scope; remote_trust_scope naming owning runtime is invalid-request":
+  test "[CAP-0054] [CAP-0056] [CAP-0509] [CAP-0510] [CAP-0511] [CAP-0512] [RUN-1224] [TXT-0385] Runtime Control: another contract is invalid-request, another runtime unsupported-scope; remote_trust_scope naming owning runtime is invalid-request":
     let other = toScope(RuntimeControlScope(runtime: Rt, contract: testContract()))
     check validateScopes(@[other], Rt, 64, false).error.code == CaCode.Invalid_request
     let remote = toScope(RuntimeControlScope(runtime: "rt-9", contract: rcContract()))
@@ -404,7 +404,7 @@ suite "cap.scopes: form, locality and containment":
       LogosNSCapabilityAuthorityDecisionResultKind.Deny
     e.close()
 
-  test "[CAP-0058] [CAP-0059] [CAP-0060] [CAP-0061] module-execution shape rules":
+  test "[CAP-0059] [CAP-0060] [CAP-0061] module-execution shape rules":
     var s = ModuleExecutionScope(
       runtime: Rt, module: "alpha", actions: @[MeAction(kind: MeActionKind.Start)]
     )
@@ -1965,7 +1965,7 @@ suite "cap.grants: issue, revoke, expiry, issuers":
       CaCode.Invalid_request
     e.close()
 
-  test "[CAP-0140] [CAP-0144] expiry is read before the timer runs; the timer records it at expires_at and emits once":
+  test "[CAP-0140] [CAP-0144] [CAP-0522] expiry is read before the timer runs; the timer records it at expires_at and emits once":
     var e = open(policyBytes(everythingFor(@["beta"])))
     let exp = e.now + 2_000
     let g = e.issue("m-b", "m-a", @[callM1()], Opt.some(exp)).grantOf
@@ -2301,7 +2301,7 @@ suite "cap.grants: giving up (D5)":
     )
     gate.store(false)
     inSink.store(false)
-    e.sink.hook = blockSink
+    e.sink.setHook(blockSink)
     var job = ProtectedJob(a: e.a)
     var th: Thread[ptr ProtectedJob]
     createThread(th, protectedIssue, addr job)
@@ -2313,7 +2313,7 @@ suite "cap.grants: giving up (D5)":
     check r.issueErrorOf == CaCode.Authority_unavailable
     gate.store(true)
     joinThread(th)
-    e.sink.hook = nil
+    e.sink.setHook(nil)
     let rs = e.query("m-c", QueryAuditRequest(target: Opt.some(address("m-c"))))
     check rs.len == 0
     e.close()
@@ -2650,7 +2650,7 @@ suite "cap.notify: the engine notification path":
     evalJob.a = e.a
     evalJob.go.store(false)
     evalJob.allowed.store(false)
-    e.sink.hook = startEval
+    e.sink.setHook(startEval)
     var th: Thread[ptr EvalJob]
     createThread(th, evalThread, addr evalJob)
     let g = e.issue("m-b", "m-a", @[callM1()], Opt.some(e.now + 1_000)).grantOf
@@ -2658,7 +2658,7 @@ suite "cap.notify: the engine notification path":
     check e.sink.notifiedAt.load < repliedAt
     joinThread(th)
     check evalJob.allowed.load
-    e.sink.hook = nil
+    e.sink.setHook(nil)
     check e.sink.drain().len == 1
     discard e.revoke("m-b", g.grant_id).grantOf
     check e.sink.drain().len == 1
@@ -3106,7 +3106,7 @@ suite "cap.watch: ordinary change observation on the CA thread":
     # The CA thread is held inside the sink of a protected issuance.
     gate.store(false)
     inSink.store(false)
-    e.sink.hook = blockSink
+    e.sink.setHook(blockSink)
     var pjob = ProtectedJob(a: e.a)
     var pth: Thread[ptr ProtectedJob]
     createThread(pth, protectedIssue, addr pjob)
@@ -3134,7 +3134,7 @@ suite "cap.watch: ordinary change observation on the CA thread":
     joinThread(eth)
     for t in mth.mitems:
       joinThread(t)
-    e.sink.hook = nil
+    e.sink.setHook(nil)
     # Newest first: the module issuances were recorded after the evaluation.
     var kinds: seq[LogosNSCapabilityAuthorityAuditRecordKind]
     for r in e.query("m-c"):
@@ -4052,12 +4052,12 @@ suite "cap.phase3a: 513c8faa remote_use_scope, admission_scope, and clock-rollba
     # `grant_expired` at t0 + 5_000 even though `now == t0 + 1_000 < t0 + 5_000`.
     rollbackClk.store(cast[pointer](e.clock))
     rollbackDone.store(false)
-    e.sink.hook = rollbackOnSink
+    e.sink.setHook(rollbackOnSink)
 
     e.clock.advance(6_000)
     discard
       e.issue("m-b", "m-c", @[callM1()], expiresAt = Opt.some(t0 + 20_000'u64)).grantOf
-    e.sink.hook = nil
+    e.sink.setHook(nil)
     rollbackClk.store(nil)
     check rollbackDone.load
     check e.clock.wallMs.uint64 == t0 + 1_000'u64

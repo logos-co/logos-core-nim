@@ -63,6 +63,9 @@ type
     aaRemoteUse = "remote-use"
       ## [SPEC CA §3.7; RUNTIME §9.3.8; PLAN-C1] outbound remote acquisition
       ## and ongoing use of a `remote_binding_input`
+    aaAdmission = "admission"
+      ## [SPEC CA §3.6; RUNTIME §9.3.9.1; PLAN-C1] target-side Open Admission
+      ## evaluation (`admission_scope` for an `admission_reference` consumer)
 
   PolicySource* = enum
     psInternal = "internal" ## host config `allow-all`, or the test rules

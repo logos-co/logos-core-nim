@@ -344,7 +344,7 @@ suite "trn.envelope: message kinds and fields (TRANSPORT §1, §1.1, §1.3)":
     check KindRule[mkSubscriptionEnd] == "logos.transport.subscription-end"
     check messageArms(mkSubscriptionEnd).len == 1
 
-  test "[TRN-0008] [TRN-0009] [TRN-0010] [TRN-0011] [TRN-0012] [TRN-0013] [TRN-0014] [TRN-0015] the §1.1 primitive types and their bounds":
+  test "[TRN-0008] [TRN-0009] [TRN-0010] [TRN-0011] [TRN-0012] [TRN-0013] the §1.1 primitive types and their bounds":
     let s = envelopeSchema()
     proc ok(name: string, v: CborValue): bool =
       s.matches(s.rule("logos.transport." & name).get, v)
@@ -363,7 +363,7 @@ suite "trn.envelope: message kinds and fields (TRANSPORT §1, §1.1, §1.3)":
     check ok("authorization-material", cbor(newSeq[byte]()))
     check not ok("authorization-material", cbor(""))
 
-  test "[TRN-0029] [TRN-0030] [TRN-0031] [TRN-0032] [TRN-0033] [TRN-0034] [TRN-0035] [TRN-0036] [TRN-0037] [TRN-0038] [TRN-0039] [TRN-0040] [TRN-0041] [TRN-0042] [TRN-0043] [TRN-0044] every message form round-trips, key 0 first":
+  test "[TRN-0029] [TRN-0031] [TRN-0032] [TRN-0033] [TRN-0034] [TRN-0035] [TRN-0036] [TRN-0037] [TRN-0038] [TRN-0039] [TRN-0040] [TRN-0041] [TRN-0042] [TRN-0043] [TRN-0044] every message form round-trips, key 0 first":
     for m in samples():
       let b = encodeMessage(m).get
       # A definite map header, then key 0 (0x00) and the kind.
@@ -591,7 +591,7 @@ suite "trn.framing: stream framing (TRANSPORT §2.1, §8.3)":
     check closeCode(evs) == Opt.some(ecInvalidParams)
     check evs[0].outcome.failure.code == ecTransport
 
-  test "[TRN-0260] [TRN-0262] the active maximum is at least the 16 MiB floor the spec pins":
+  test "[TRN-0416] [TRN-0417] the active maximum is at least the 16 MiB floor the spec pins":
     let pinned = pin("trn-max-frame-floor")
     check pinned == "16 MiB"
     check MinFrameLimit == parseInt(pinned.split(' ')[0]) * 1024 * 1024
@@ -614,7 +614,7 @@ suite "trn.framing: stream framing (TRANSPORT §2.1, §8.3)":
     check defaultLimits().frameLimit == uint32(MinFrameLimit)
     check defaultLimits().peerFrameLimit == uint32(MinFrameLimit)
 
-  test "[TRN-0261] [TRN-0262] a body is framed only when it fits the peer-supported maximum":
+  test "[TRN-0261] [TRN-0417] a body is framed only when it fits the peer-supported maximum":
     # The body is the deterministic-CBOR message, envelope and commitments
     # included, the 4-byte prefix excluded.
     check fits(MinFrameLimit)
@@ -1054,7 +1054,7 @@ suite "trn.dcbor: deterministic CBOR and validation (TRANSPORT §2.3, §8.3)":
           )
 
 suite "trn.hello: Hello and route tickets (TRANSPORT §3.1, §3.3, §8.1)":
-  test "[TRN-0068] [TRN-0070] [TRN-0071] [TRN-0075] [TRN-0147] [TRN-0164] [TRN-0176] [TRN-0149] [TRN-0175] a Hello with a live ticket establishes the session":
+  test "[TRN-0068] [TRN-0070] [TRN-0071] [TRN-0075] [TRN-0147] [TRN-0164] [TRN-0442] [TRN-0149] [TRN-0175] a Hello with a live ticket establishes the session":
     var store: TicketStore[RouteBinding]
     let t = store.issue(routeBinding(consumer = "app-7"), 0, 100 * Second).get
     let req = helloRequest("storage_module", t, root).get
@@ -1087,7 +1087,7 @@ suite "trn.hello: Hello and route tickets (TRANSPORT §3.1, §3.3, §8.1)":
     check est.binding.access.subscribeEvents.isNone
     check decodeMessage(est.response).get.hello.token.len == 0
 
-  test "[TRN-0072] [TRN-0318] a missing or malformed module is INVALID_PARAMS and consumes nothing; another module is NOT_AUTHORISED":
+  test "[TRN-0419] [TRN-0318] a missing or malformed module is INVALID_PARAMS and consumes nothing; another module is NOT_AUTHORISED":
     var store: TicketStore[RouteBinding]
     let t = store.issue(routeBinding(), 0, 100 * Second).get
     for module in [cbor(""), cbor("m".repeat(65)), cbor(7'u64)]:
@@ -1101,7 +1101,7 @@ suite "trn.hello: Hello and route tickets (TRANSPORT §3.1, §3.3, §8.1)":
     check acceptHello(endpoint, store, other, Second).error.code == ecNotAuthorised
     check store.validate(t, Second).isOk
 
-  test "[TRN-0073] [TRN-0144] [TRN-0155] [TRN-0318] a missing, empty, malformed or unknown token is NOT_AUTHORISED and consumes nothing":
+  test "[TRN-0073] [TRN-0144] [TRN-0438] [TRN-0439] [TRN-0318] a missing, empty, malformed or unknown token is NOT_AUTHORISED and consumes nothing":
     var store: TicketStore[RouteBinding]
     let t = store.issue(routeBinding(), 0, 100 * Second).get
     for token in [
@@ -1160,7 +1160,7 @@ suite "trn.hello: Hello and route tickets (TRANSPORT §3.1, §3.3, §8.1)":
     check typed.code == ecNotAuthorised and typed.reason == hrToken
     check store.validate(t, Second).isOk
 
-  test "[TRN-0145] [TRN-0146] [I90] E4: the owner's state check runs after every Hello check and before redemption; its refusal consumes nothing":
+  test "[TRN-0437] [TRN-0146] [I90] E4: the owner's state check runs after every Hello check and before redemption; its refusal consumes nothing":
     var store: TicketStore[RouteBinding]
     let t = store.issue(routeBinding(consumer = "app-7"), 0, 100 * Second).get
     var seen: seq[string]
@@ -1186,7 +1186,7 @@ suite "trn.hello: Hello and route tickets (TRANSPORT §3.1, §3.3, §8.1)":
     check acceptHello(endpoint, store, helloWith(t), Second, check = pass).isOk
     check store.len == 0
 
-  test "[TRN-0146] [TRN-0145] [TRN-0157] [TRN-0177] [TRN-0079] [TRN-0075] a redeemed ticket never establishes another session":
+  test "[TRN-0146] [TRN-0437] [TRN-0157] [TRN-0177] [TRN-0422] [TRN-0075] a redeemed ticket never establishes another session":
     var store: TicketStore[RouteBinding]
     let t = store.issue(routeBinding(), 0, 100 * Second).get
     check acceptHello(endpoint, store, helloWith(t), Second).isOk
@@ -1377,7 +1377,7 @@ suite "trn.hello: Hello and route tickets (TRANSPORT §3.1, §3.3, §8.1)":
     check g.code == ecInvalidParams and not g.peer
     check store.validate(t, Second).isOk
 
-  test "[TRN-0319] [TRN-0079] a failure after redemption does not restore the ticket":
+  test "[TRN-0319] [TRN-0422] a failure after redemption does not restore the ticket":
     var store: TicketStore[RouteBinding]
     let t = store.issue(routeBinding(), 0, 100 * Second).get
     let est = acceptHello(endpoint, store, helloWith(t), Second).get
@@ -2331,7 +2331,7 @@ suite "trn.correlation: Response, SubscriptionResult and Event correlation (TRAN
     check c2.subscribe(3, "storage.started_event").error.code == ecModule
 
 suite "trn.size: the sender's frame check (TRANSPORT §2.1)":
-  test "[TRN-0261] [TRN-0262] [TRN-0263] an oversized Request is not sent, consumes no id and fails with MODULE_ERROR":
+  test "[TRN-0261] [TRN-0417] [TRN-0263] an oversized Request is not sent, consumes no id and fails with MODULE_ERROR":
     # At the real 16 MiB floor.
     let huge = params("x".repeat(MinFrameLimit))
     var caller = callerConn(storageBoundary)

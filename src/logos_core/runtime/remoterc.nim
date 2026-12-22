@@ -51,9 +51,9 @@ import logos_sdk_common/cbor
 import logos_sdk_common/iface/[accept, outcome, surface]
 import logos_sdk_common/contracts/rc_types
 import ../remote/carrier
-import ../transport/[boundary, envelope, hello, limits, session]
-import ../transport/tls/trust
-import ./[forwarded, invoke, remotesup]
+import ../transport/[boundary, envelope, hello, limits, openproof, session]
+import ../transport/tls/[params, trust]
+import ./[forwarded, invoke, rcaddress, remotesup]
 from ./plumbing import Engine
 from ./routing import RuntimeControlModule
 
@@ -67,6 +67,9 @@ type
     ikEnded ## a listener process run ended
     ikClose ## the engine ended these connections
     ikAdmitted ## an admission's answer
+    ikOpenAdmitted ## [SPEC RUNTIME §9.3.9.1] an Open Admission Control Hello answer
+    ikOpenRoutePrepped
+      ## [SPEC TRANSPORT §8.4.3.4] Open Admission provider proof context ready
     ikRouteAdmitted ## [G414] a provider session's admission
     ikRouteRenewed ## [SPEC TRANSPORT §3.5] a provider session's SessionRenewal result
     ikDone ## an invocation's outcome
@@ -81,6 +84,7 @@ type
     kind: InKind
     key: seq[byte]
     run, conn, id: uint64
+    controlRun, controlConn: uint64
     body: seq[byte]
     tokens: seq[string]
     token: string
@@ -96,6 +100,11 @@ type
 
   JobKind = enum
     jbAdmit
+    jbOpenAdmit ## [SPEC RUNTIME §9.3.9.1] Open Admission Control Hello evaluation
+    jbOpenRoutePrep
+      ## [SPEC TRANSPORT §8.4.3.4] Open Admission provider proof context prep
+    jbOpenRouteAdmit
+      ## [SPEC TRANSPORT §8.4.3.4] Open Admission provider final admit + redeem
     jbRouteAdmit ## [G414] `consumer` is the peer Runtime, `params` the Hello
     jbRouteRenew
       ## [SPEC TRANSPORT §3.5] `token` is remote session id, `params` the 32-byte ticket
@@ -116,6 +125,8 @@ type
     commitment: PayloadCommitment
     channel: seq[byte] ## jbRouteAdmit: the connection's channel binding
     certDeadlineMs: Opt[uint64] ## jbRouteAdmit: TLS certificate `notAfter` (Unix ms)
+    schemaOk: bool ## jbOpenRouteAdmit: Hello schema well-formed
+    schemaRoot: Digest ## jbOpenRouteAdmit: Hello schema root
 
   ConnKey = (uint64, uint64) ## the process run, its connection number
 
@@ -124,7 +135,9 @@ type
     route: bool
       ## [G414] a provider session: its process relays it to the leg; SessionRenewal
       ## frames are intercepted by `listener_core` and judged here (§3.5)
-    consumer: string ## the forwarded consumer (`forwardedId`)
+    openAdmission: bool
+      ## [SPEC RUNTIME §9.3.9] true for an Open Admission Control or provider connection
+    consumer: string ## the forwarded or Open Admission consumer id
     token: string ## the engine's admission; empty until admitted
     response: seq[byte] ## the Hello response, sent once admitted
     admitted: bool
@@ -132,11 +145,23 @@ type
     session: CalleeConn
     renewal: CalleeRenewal
       ## [SPEC TRANSPORT §3.5] provider session renewal state machine
+    openProof: seq[byte] ## pending Open Admission provider proof (wiped after verify)
+    openTicket: seq[byte]
+      ## pending Open Admission provider raw ticket (wiped after handoff)
+    openModule: string
+    openSchemaOk: bool
+    openSchema: Digest
+    openChannel: seq[byte]
+    openCertDeadlineMs: Opt[uint64]
+
+  PendingExport = object
+    provKey: ConnKey
+    controlRun: uint64
+    admToken: string
 
   RemoteRcObj = object
     engine: Engine
     sup: RemoteSupervisor
-    snapshot: seq[byte] ## one encoded `lcn.rch_snapshot`
     inbox: Channel[Inbox]
     jobs: Channel[Job]
     thread: Thread[ptr RemoteRcObj]
@@ -166,6 +191,10 @@ func protocolError(code: ErrorCode): seq[byte] =
 
 func refusal(code: ErrorCode): HelloFailure =
   failure(code, hrToken, NotAuthorisedMessage)
+
+proc isOpenListenerKey(key: openArray[byte]): bool =
+  let a = LogosNSRuntimeRemoteListenerAddress.decode(key)
+  a.isOk and profileOf(a.get) == RemoteOpenTlsTcp
 
 # The Hello ---------------------------------------------------------------------------
 
@@ -292,6 +321,54 @@ proc workerMain(r: RemoteRc) {.thread.} =
           conn: j.conn,
           token: t.get(""),
           code: (if t.isOk: ecOk else: t.error.code),
+        )
+      )
+    of jbOpenAdmit:
+      let a =
+        r.engine.openAdmissionAdmit(j.key, j.params, j.run, j.conn, j.certDeadlineMs)
+      r.inbox.send(
+        Inbox(
+          kind: ikOpenAdmitted,
+          run: j.run,
+          conn: j.conn,
+          token: (if a.isOk: a.get.token else: ""),
+          name: (if a.isOk: a.get.consumer else: ""),
+          body: (if a.isOk: a.get.resultBytes else: newSeq[byte]()),
+          code: (if a.isOk: ecOk else: a.error.code),
+        )
+      )
+    of jbOpenRoutePrep:
+      let p = r.engine.openRoutePrep(j.key, j.methodName, j.params, j.channel)
+      wipe(j.params)
+      wipe(j.channel)
+      r.inbox.send(
+        Inbox(
+          kind: ikOpenRoutePrepped,
+          run: j.run,
+          conn: j.conn,
+          ok: p.isOk,
+          token: (if p.isOk: p.get.admissionToken else: ""),
+          controlRun: (if p.isOk: p.get.controlRun else: 0'u64),
+          controlConn: (if p.isOk: p.get.controlConnId else: 0'u64),
+          body: (if p.isOk: p.get.ctxDigest else: newSeq[byte]()),
+        )
+      )
+    of jbOpenRouteAdmit:
+      let a = r.engine.openRouteAdmit(
+        j.key, j.token, j.methodName, j.schemaOk, j.schemaRoot, j.params, j.channel,
+        j.certDeadlineMs,
+      )
+      wipe(j.params)
+      wipe(j.channel)
+      r.inbox.send(
+        Inbox(
+          kind: ikRouteAdmitted,
+          run: j.run,
+          conn: j.conn,
+          token: (if a.isOk: a.get.token else: ""),
+          path: (if a.isOk: a.get.path else: ""),
+          body: (if a.isOk: a.get.hello else: newSeq[byte]()),
+          code: (if a.isOk: ecOk else: a.error.code),
         )
       )
     of jbRouteAdmit:
@@ -442,7 +519,11 @@ proc act(r: RemoteRc, k: ConnKey, c: var Conn, acts: seq[CalleeAction]) =
       r.endConn(k, c, a.close.send.get(newSeq[byte]()))
 
 proc onFrame(
-    r: RemoteRc, conns: var Table[ConnKey, Conn], trust: TrustSnapshot, m: Inbox
+    r: RemoteRc,
+    conns: var Table[ConnKey, Conn],
+    pendingExports: var Table[uint64, PendingExport],
+    trust: TrustSnapshot,
+    m: Inbox,
 ) =
   let msg = carrier.decodeMessage(m.body).valueOr:
     return
@@ -451,6 +532,87 @@ proc onFrame(
   of K.lcn_Rch_hello_judge:
     let h = msg.arm_lcn_Rch_hello_judge
     let k = (m.run, h.id)
+    if isOpenListenerKey(m.key):
+      # [SPEC TRANSPORT §3.1, §8.4.3; RUNTIME §9.3.9.1] Open Admission listener
+      # (unauthenticated TLS client; exact ALPN "logos.remote.open.tls-tcp").
+      let parsed = readHello(h.hello, r.limits)
+      if parsed.isErr:
+        let f = parsed.error
+        r.send(
+          m.run,
+          toMessage(
+            LcnRchHelloRefuse(
+              id: h.id, response: (if f.peer: @[] else: protocolError(f.code))
+            )
+          ),
+        )
+        return
+      let (hello, schemaOk) = parsed.get
+      if hello.module == RuntimeControlModule:
+        # Step 3b: token MUST be exact deterministic-CBOR export_reference BEFORE schema check.
+        if hello.token.len == 0 or
+            LogosNSRuntimeExportReference.decode(hello.token).isErr:
+          r.send(
+            m.run,
+            toMessage(
+              LcnRchHelloRefuse(id: h.id, response: protocolError(ecNotAuthorised))
+            ),
+          )
+          return
+        # Step 3c: schema check BEFORE export validation.
+        if not schemaOk or hello.schema != rcBoundary().selected:
+          r.send(
+            m.run,
+            toMessage(
+              LcnRchHelloRefuse(id: h.id, response: protocolError(ecVersionMismatch))
+            ),
+          )
+          return
+        conns[k] = Conn(key: m.key, openAdmission: true)
+        r.queue(
+          Job(
+            kind: jbOpenAdmit,
+            key: m.key,
+            run: m.run,
+            conn: h.id,
+            params: hello.token,
+            certDeadlineMs: h.cert_deadline_ms,
+          )
+        )
+        return
+      # Separate Open Admission provider connection: token MUST be open-provider-token.
+      var tok = decodeOpenProviderToken(hello.token).valueOr:
+        r.send(
+          m.run,
+          toMessage(
+            LcnRchHelloRefuse(id: h.id, response: protocolError(ecNotAuthorised))
+          ),
+        )
+        return
+      conns[k] = Conn(
+        key: m.key,
+        route: true,
+        openAdmission: true,
+        openProof: tok.proof,
+        openTicket: tok.ticket,
+        openModule: hello.module,
+        openSchemaOk: schemaOk,
+        openSchema: hello.schema,
+        openChannel: h.binding,
+        openCertDeadlineMs: h.cert_deadline_ms,
+      )
+      r.queue(
+        Job(
+          kind: jbOpenRoutePrep,
+          key: m.key,
+          run: m.run,
+          conn: h.id,
+          methodName: hello.module,
+          params: tok.ticket,
+          channel: h.binding,
+        )
+      )
+      return
     let consumer = judge(trust, h, r.limits)
     if consumer.isErr:
       let f = consumer.error
@@ -489,6 +651,48 @@ proc onFrame(
     r.queue(
       Job(kind: jbAdmit, key: m.key, run: m.run, conn: h.id, consumer: consumer.get)
     )
+  of K.lcn_Rch_exported_key:
+    # [SPEC TRANSPORT §8.4.3.4; PLAN-C3] Constant-time exporter proof verification
+    # BEFORE ticket redemption! Proof mismatch fails Hello without consuming ticket.
+    let ek = msg.arm_lcn_Rch_exported_key
+    var pe: PendingExport
+    if not pendingExports.pop(ek.id, pe):
+      return
+    let k = pe.provKey
+    var proofMatched = false
+    var found = false
+    var admitJob: Job
+    conns.withValue(k, c):
+      found = true
+      if not c.ending and ek.ok and ek.key.isSome and ek.key.get.len == 32 and
+          constantTimeEq(c.openProof, ek.key.get):
+        proofMatched = true
+        admitJob = Job(
+          kind: jbOpenRouteAdmit,
+          key: c.key,
+          run: k[0],
+          conn: k[1],
+          token: pe.admToken,
+          methodName: c.openModule,
+          schemaOk: c.openSchemaOk,
+          schemaRoot: c.openSchema,
+          params: c.openTicket,
+          channel: c.openChannel,
+          certDeadlineMs: c.openCertDeadlineMs,
+        )
+      wipe(c.openProof)
+      wipe(c.openTicket)
+      wipe(c.openChannel)
+    if not found:
+      return
+    if proofMatched:
+      r.queue(move admitJob)
+    else:
+      r.send(
+        k[0],
+        toMessage(LcnRchHelloRefuse(id: k[1], response: protocolError(ecNotAuthorised))),
+      )
+      conns.del(k)
   of K.lcn_Rch_rc_in:
     let x = msg.arm_lcn_Rch_rc_in
     let k = (m.run, x.id)
@@ -518,6 +722,9 @@ proc onFrame(
     let k = (m.run, msg.arm_lcn_Rch_conn_closed.id)
     var c: Conn
     if conns.pop(k, c):
+      wipe(c.openProof)
+      wipe(c.openTicket)
+      wipe(c.openChannel)
       if c.route:
         c.renewal.close()
       else:
@@ -529,10 +736,9 @@ proc onFrame(
 
 proc sessionMain(r: RemoteRc) {.thread.} =
   var conns: Table[ConnKey, Conn]
+  var pendingExports: Table[uint64, PendingExport]
+  var nextExportId = 0'u64
   var trust: TrustSnapshot = nil
-  let snap = LcnRchMessage.decode(r.snapshot)
-  if snap.isOk and snap.get.kind == LcnRchMessageKind.lcn_Rch_snapshot:
-    trust = snapshotOf(snap.get.arm_lcn_Rch_snapshot).get(nil)
   while true:
     var m: Inbox
     try:
@@ -547,16 +753,40 @@ proc sessionMain(r: RemoteRc) {.thread.} =
         joinThread(r.workers[i])
       return
     of ikFrame:
-      r.onFrame(conns, trust, m)
+      r.onFrame(conns, pendingExports, trust, m)
     of ikEnded:
+      var goneExp: seq[uint64]
+      for eid, pe in pendingExports:
+        if pe.controlRun == m.run or pe.provKey[0] == m.run:
+          goneExp.add(eid)
+      for eid in goneExp:
+        var pe: PendingExport
+        if pendingExports.pop(eid, pe) and pe.provKey[0] != m.run:
+          var pc: Conn
+          if conns.pop(pe.provKey, pc):
+            wipe(pc.openProof)
+            wipe(pc.openTicket)
+            wipe(pc.openChannel)
+            r.send(
+              pe.provKey[0],
+              toMessage(
+                LcnRchHelloRefuse(
+                  id: pe.provKey[1], response: protocolError(ecNotAuthorised)
+                )
+              ),
+            )
       var gone: seq[ConnKey]
       for k in conns.keys:
         if k[0] == m.run:
           gone.add(k)
       for k in gone:
         var c: Conn
-        if conns.pop(k, c) and c.token.len > 0:
-          r.queue(Job(kind: jbClosed, token: c.token))
+        if conns.pop(k, c):
+          wipe(c.openProof)
+          wipe(c.openTicket)
+          wipe(c.openChannel)
+          if c.token.len > 0:
+            r.queue(Job(kind: jbClosed, token: c.token))
     of ikClose:
       for k, c in conns.mpairs:
         if c.token.len > 0 and c.token in m.tokens:
@@ -582,6 +812,84 @@ proc sessionMain(r: RemoteRc) {.thread.} =
       elif not found and m.code == ecOk:
         # Ended while it was being admitted.
         r.queue(Job(kind: jbClosed, token: m.token))
+    of ikOpenAdmitted:
+      dec r.busy
+      let k = (m.run, m.conn)
+      var found = false
+      var admitOk = false
+      conns.withValue(k, c):
+        found = true
+        if m.code == ecOk:
+          let resp = encodeMessage(
+            Message(
+              kind: mkHello,
+              hello: Hello(
+                module: RuntimeControlModule,
+                token: m.body,
+                schema: rcBoundary().selected,
+              ),
+            ),
+            r.limits.payloadDepth,
+            OpenFirstFrameLimit,
+          )
+          if resp.isOk:
+            admitOk = true
+            c.consumer = m.name
+            c.token = m.token
+            c.admitted = true
+            c.session = calleeConn(rcBoundary(), r.limits, deferPayload = true)
+            r.send(k[0], toMessage(LcnRchHelloAdmit(id: k[1], response: resp.get)))
+          else:
+            r.send(
+              k[0],
+              toMessage(
+                LcnRchHelloRefuse(id: k[1], response: protocolError(ecNotAuthorised))
+              ),
+            )
+            r.queue(Job(kind: jbClosed, token: m.token))
+        else:
+          # [SPEC RUNTIME §9.3.9; TRANSPORT §3.1] Uniform NOT_AUTHORISED with
+          # NO message and NO detail on any post-export Open Admission refusal.
+          r.send(
+            k[0],
+            toMessage(
+              LcnRchHelloRefuse(id: k[1], response: protocolError(ecNotAuthorised))
+            ),
+          )
+      if found and not admitOk:
+        conns.del(k)
+      elif not found and m.code == ecOk:
+        r.queue(Job(kind: jbClosed, token: m.token))
+    of ikOpenRoutePrepped:
+      dec r.busy
+      let k = (m.run, m.conn)
+      var sentExport = false
+      var found = false
+      conns.withValue(k, c):
+        found = true
+        if m.ok and not c.ending and m.body.len == 32:
+          inc nextExportId
+          pendingExports[nextExportId] =
+            PendingExport(provKey: k, controlRun: m.controlRun, admToken: m.token)
+          r.send(
+            m.controlRun,
+            toMessage(
+              LcnRchExportKey(id: nextExportId, conn_id: m.controlConn, context: m.body)
+            ),
+          )
+          sentExport = true
+        else:
+          wipe(c.openProof)
+          wipe(c.openTicket)
+          wipe(c.openChannel)
+          r.send(
+            k[0],
+            toMessage(
+              LcnRchHelloRefuse(id: k[1], response: protocolError(ecNotAuthorised))
+            ),
+          )
+      if found and not sentExport:
+        conns.del(k)
     of ikRouteAdmitted:
       dec r.busy
       let k = (m.run, m.conn)
@@ -622,7 +930,12 @@ proc sessionMain(r: RemoteRc) {.thread.} =
             if m.ok:
               c.renewal.commitOk(m.expiresAt)
             else:
-              c.renewal.commitErr(m.failure)
+              let fail =
+                if c.openAdmission and m.failure.code == ecNotAuthorised:
+                  InvocationFailure(code: ecNotAuthorised)
+                else:
+                  m.failure
+              c.renewal.commitErr(fail)
           if bytes.isSome:
             r.send(k[0], toMessage(LcnRchRcOut(id: k[1], frame: bytes.get)))
     of ikDone:
@@ -726,10 +1039,10 @@ proc newRemoteRc*(e: Engine, sup: RemoteSupervisor, snapshot: seq[byte]): Remote
   let r = createShared(RemoteRcObj)
   r.engine = e
   r.sup = sup
-  r.snapshot = snapshot
   r.limits = defaultLimits()
   r.inbox.open()
   r.jobs.open()
+  r.inbox.send(Inbox(kind: ikUpdateTrust, body: snapshot))
   try:
     createThread(r.thread, sessionMain, r)
   except ResourceExhaustedError:

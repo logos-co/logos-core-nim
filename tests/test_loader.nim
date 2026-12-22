@@ -323,7 +323,7 @@ suite "ldr.module: realize (LOADER §6, §7, §10)":
     check h.realize("c2", "plain_consumer", "plain").response.get.active.isSome
     check seenStateDir.len == 0
 
-  test "[LDR-0098] [LDR-0099] [LDR-0100] [LDR-0020] [LDR-0052] [LDR-0053] [LDR-0102] [LDR-0061] a provider's record carries its exact call surface, a consumer's none; no direct record has an endpoint":
+  test "[LDR-0098] [LDR-0099] [LDR-0100] [LDR-0020] [LDR-0192] [LDR-0061] a provider's record carries its exact call surface, a consumer's none; no direct record has an endpoint":
     h = open()
     let m = h.realize("m1", "meter_module", "meter").response.get.active.get
     var n: csize_t
@@ -577,7 +577,7 @@ suite "ldr.module: failed realizations kept (LOADER §7, §8, §9)":
   teardown:
     h.close()
 
-  test "[LDR-0064] [LDR-0011] [LDR-0159] [LDR-0122] [LDR-0123] [LDR-0124] [LDR-0093] [LDR-0103] an indeterminate live configuration leaves a failed record: the same request returns it, another is instance-conflict, its release destroys once":
+  test "[LDR-0064] [LDR-0011] [LDR-0159] [LDR-0122] [LDR-0123] [LDR-0124] [LDR-0093] [LDR-0193] an indeterminate live configuration leaves a failed record: the same request returns it, another is instance-conflict, its release destroys once":
     h = open()
     let input = LogosNSModuleConfigurationConfigurationInput.decode(
       tunerInput(tunerValue("kept"), 2)

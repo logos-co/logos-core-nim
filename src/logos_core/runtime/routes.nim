@@ -139,6 +139,9 @@ type
     listener*: seq[byte]
       ## [G414] a remote-transport route's listener, as its address's bytes:
       ## the one its descriptor names; empty for any other route
+    openAdmissionToken*: string
+      ## [SPEC RUNTIME §9.3.9] non-empty for a target-side route established
+      ## under an Open Admission Control association (`"remote-N"`)
     remoteUseTarget*: string
       ## [SPEC RUNTIME §9.3.8] For a source-side remote route (`st.srcRoutes`),
       ## the target Runtime id governed by ongoing `remote_use_scope`.
@@ -384,15 +387,27 @@ func record*(r: Route, runtimeId: string): LogosNSRuntimeControlRouteRecord =
   ## route carries its allow's `valid_until` (l.3060-3070; RUN-0938). [G414]
   ## A remote route always has one (l.2895), its decision's or the fixed one
   ## (`remoteroutes.RemoteRouteValidityMs`).
+  let consumerVal =
+    if r.consumer.isAdmissionConsumer:
+      let ap = admissionConsumerParts(r.consumer)
+      LogosNSRuntimeConsumerReference(
+        kind: LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Admission_reference,
+        arm_logos_NS_runtime_Admission_reference: LogosNSRuntimeAdmissionReference(
+          target_runtime: ap.targetRuntime, admission_id: ap.admissionId
+        ),
+      )
+    else:
+      LogosNSRuntimeConsumerReference(
+        kind:
+          LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address,
+        arm_logos_NS_runtime_Module_instance_address: LogosNSRuntimeModuleInstanceAddress(
+          runtime_instance_id: consumerParts(runtimeId, r.consumer).runtime,
+          module_instance_id: consumerParts(runtimeId, r.consumer).instance,
+        ),
+      )
   result = LogosNSRuntimeControlRouteRecord(
     route: r.id,
-    consumer: LogosNSRuntimeConsumerReference(
-      kind: LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address,
-      arm_logos_NS_runtime_Module_instance_address: LogosNSRuntimeModuleInstanceAddress(
-        runtime_instance_id: consumerParts(runtimeId, r.consumer).runtime,
-        module_instance_id: consumerParts(runtimeId, r.consumer).instance,
-      ),
-    ),
+    consumer: consumerVal,
     target_provider: LogosNSRuntimeModuleProviderAddress(
       provider: r.provider, runtime_instance_id: Opt.some(runtimeId)
     ),

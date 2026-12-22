@@ -883,7 +883,7 @@ when defined(posix) or defined(windows):
     freeSharedFacts(c.factsC)
 
   suite "run.remote_continuations: honest 3-Runtime chain (G356, TXT-0182..0188)":
-    test "[RUN-0554] [RUN-0560] [RUN-0561] [RUN-0941] [RUN-1167] [TXT-0182] [TXT-0183] [TXT-0184] [TXT-0185] [TXT-0186] [TXT-0187] [TXT-0188] [IMPL-DECISION G356] transparent continuation resolution, final-provider independence, hosted materialization, and connect_remote pass-through":
+    test "[RUN-0554] [RUN-0560] [RUN-1310] [RUN-1321] [RUN-1322] [RUN-1167] [TXT-0182] [TXT-0183] [TXT-0184] [TXT-0185] [TXT-0186] [TXT-0187] [TXT-0188] [IMPL-DECISION G356] transparent continuation resolution, final-provider independence, hosted materialization, and connect_remote pass-through":
       let (w, s) = nextCaseDir()
       let ch = newChain3(w, s, withModuleHost = true)
       defer:

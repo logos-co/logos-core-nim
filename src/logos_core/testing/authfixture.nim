@@ -2,7 +2,7 @@
 ## a frozen clock, a facts table, a recording sink, policy and scope builders,
 ## and `openTest`.
 
-import std/[atomics, os]
+import std/[atomics, locks, os]
 import results
 import ../authority/[core, policy_types]
 from logos_sdk_common/contracts/rc_types import
@@ -75,10 +75,20 @@ type
     count: Atomic[int]
     order*: ptr Atomic[int] ## when set: `notifiedAt` takes the next value
     notifiedAt*: Atomic[int]
-    hook*: proc(env: pointer) {.nimcall, gcsafe, raises: [].}
-    hookEnv*: pointer
+    hookLock: Lock
+    hook: proc(env: pointer) {.nimcall, gcsafe, raises: [].}
+    hookEnv: pointer
 
   ChannelSink* = ptr SinkState
+
+proc setHook*(
+    s: ChannelSink,
+    hook: proc(env: pointer) {.nimcall, gcsafe, raises: [].},
+    env: pointer = nil,
+) =
+  withLock s.hookLock:
+    s.hook = hook
+    s.hookEnv = env
 
 proc sinkNotify(
     env: pointer, ev: sink AuthorityEvent
@@ -88,8 +98,14 @@ proc sinkNotify(
     return false
   if s.order != nil:
     s.notifiedAt.store(s.order[].fetchAdd(1))
-  if s.hook != nil:
-    s.hook(s.hookEnv)
+  var
+    h: proc(env: pointer) {.nimcall, gcsafe, raises: [].}
+    hEnv: pointer
+  withLock s.hookLock:
+    h = s.hook
+    hEnv = s.hookEnv
+  if h != nil:
+    h(hEnv)
   try:
     s.ch.send(ev)
   except Exception:
@@ -99,6 +115,7 @@ proc sinkNotify(
 
 proc newChannelSink*(): ChannelSink =
   result = cast[ChannelSink](allocShared0(sizeof(SinkState)))
+  initLock(result.hookLock)
   result.ch.open()
 
 proc sink*(s: ChannelSink): AuthoritySink =
@@ -122,6 +139,7 @@ proc freeChannelSink*(s: ChannelSink) =
   ## destroying the events still queued in it.
   discard s.drain()
   s.ch.close()
+  deinitLock(s.hookLock)
   deallocShared(s)
 
 # Policy builders -------------------------------------------------------------------

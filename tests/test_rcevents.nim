@@ -860,7 +860,7 @@ suite "run.rc: the events (RUNTIME §9.3 l.3360-3376, l.3578-3591)":
     e.finish()
 
   # Authority ------------------------------------------------------------------------------
-  test "[RUN-0462] [CFG-0104] [CFG-0105] [CFG-0106] [CFG-0108] `configuration_state_changed` after each revision change, in revision order, with the summary and never a value":
+  test "[RUN-0462] [CFG-0104] [CFG-0105] [CFG-0159] [CFG-0108] `configuration_state_changed` after each revision change, in revision order, with the summary and never a value":
     let e = fixtureEngine(rcConfig())
     let (_, rc) = e.startClient("c")
     var id: LogosSubscriptionId

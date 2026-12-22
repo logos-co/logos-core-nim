@@ -13,6 +13,14 @@ const
   ExporterLabel* = "EXPORTER-Channel-Binding"
     ## [SPEC TRANSPORT §8.4.1] RFC 9266's registered label.
   ChannelBindingLen* = 32 ## [SPEC TRANSPORT §8.4.1] the output length
+  OpenProviderExporterLabel* = "EXPERIMENTAL-Logos-Open-Provider-v1"
+    ## [SPEC TRANSPORT §8.4.3.4; PLAN-C3] RFC 8446 §7.5 exporter label (no NUL)
+    ## for binding a separate Open Admission provider connection to its Control TLS session.
+  OpenProviderProofLen* = 32
+    ## [SPEC TRANSPORT §8.4.3.4; PLAN-C3] Open Admission exporter proof length.
+  OpenFirstFrameLimit* = 8192'u32
+    ## [SPEC TRANSPORT §2.1, §8.4.3] 8 KiB frame-body maximum for the first frame
+    ## in each direction of every Open Admission session.
   SigAlgMlDsa65* = 0x0905'u16
     ## [SPEC TRANSPORT §8.4] `mldsa65` (draft-ietf-tls-mldsa-06 / FIPS 204): the
     ## only TLS 1.3 handshake signature algorithm offered or accepted.
@@ -95,6 +103,14 @@ type
       ## [SPEC TRANSPORT §8.4.1, §8.4.3; PLAN-C5] Optional ALPN identifier.
       ## MUST be empty for `logos.remote.tls-tcp`; set to
       ## `"logos.remote.open.tls-tcp"` for Open Admission over TLS/TCP.
+    firstFrameLimit*: uint32
+      ## [SPEC TRANSPORT §2.1, §8.4.3] When non-zero, caps the first frame body
+      ## in each direction before restoring `frameLimit`/`peerFrameLimit`
+      ## (`OpenFirstFrameLimit` = 8192 B for Open Admission).
+    keepAlive*: bool
+      ## [SPEC TRANSPORT §8.4.3.1; PLAN-C4] Enable TCP `SO_KEEPALIVE` on sockets
+      ## (used for Open Admission Control connections so separate provider
+      ## traffic does not allow an idle timeout to kill the admission).
 
 func stepOk*(f: HandshakeFailure): bool =
   ## [G571] Whether `f`'s step fits its cause: authentication takes 0 to 10
@@ -145,6 +161,8 @@ func check*(c: TlsConfig): Result[void, string] =
     return err("closeWaitMs must be 0 to 60000")
   if c.alpn.len > 255:
     return err("alpn must be at most 255 octets")
+  if c.firstFrameLimit > c.frameLimit or c.firstFrameLimit > c.peerFrameLimit:
+    return err("firstFrameLimit must not exceed frameLimit or peerFrameLimit")
   ok()
 
 func isLdhLabel(s: string): bool =
@@ -183,7 +201,7 @@ func check*(a: TlsTcpAddress): Result[void, string] =
     ?checkServerName(a.serverName)
   # [SPEC TRANSPORT §8.4] l.1184: a present `profile` names the selected one,
   # and a peer rejects a mismatch rather than substitute another (l.1186).
-  if a.profile.len > 0 and a.profile != TlsTcpProfile:
+  if a.profile.len > 0 and a.profile notin [TlsTcpProfile, TlsOpenTcpProfile]:
     return err("profile " & a.profile & " is not the one tls-tcp selects")
   ok()
 

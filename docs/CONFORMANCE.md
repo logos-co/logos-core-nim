@@ -2249,13 +2249,16 @@ the mirrors. The flake check `oracle-selftest` cross-checks the vectors with ind
   `tests/vectors/slhdsa/`), and `oracle/gen_cose_vectors.py --check` (the COSE_Sign1 vectors,
   `tests/vectors/package/cose.json`).
 
-## Provisional spec overlay (`D32` — `shared-module-host`)
+## Spec revision `513c8faa` and provisional spec overlay (`D32` — `shared-module-host`, `D33`)
 
-On `master` (`v0.7.0-rc`), `logos-sdk-common` applies `spec/overlay/shared-module-host.patch` on top of
-the published `6cac8335` specs (`DECISIONS D32`, `I223`). `spectrace sync` assigns overlay-only unit IDs
-(`*-A001`..`*-A022`; 41 overlay units across `BCP`, `CAP`, `LDR`, `RUN`, `TRN`, retiring `TRN-0184` in
-favor of `TRN-A001`), and every claimed overlay unit is covered by `tests/test_host_groups.nim`,
-`tests/test_host_groups_c.nim`, `tests/test_ldr_schema.nim`, `tests/test_loader.nim`, or
-`conformance/inspection/LDR.toml` (`LDR-A014`). Because the overlay changes the Module Loader, Capability
-Authority, and Runtime Control schemas prior to upstream spec-owner acceptance, `master` carries an explicit
-non-conformance notice against published `6cac8335`; conformant `6cac8335` builds live on `release/v0.6.x`.
+On `master` (`v0.7.0-rc`), `logos-sdk-common` pins `logos-lips` `draft/logos-core-module-specs` at
+`513c8faa` (`DECISIONS D33`, `I226`) and applies the rebased `spec/overlay/shared-module-host.patch`
+(`DECISIONS D32`, `I223`). `spectrace sync` assigns overlay-only unit IDs (`*-A001`..`*-A022`; 41 overlay
+units across `BCP`, `CAP`, `LDR`, `RUN`, `TRN`, retiring `TRN-0184` in favor of `TRN-A001`), and every
+claimed overlay unit is covered by `tests/test_host_groups.nim`, `tests/test_host_groups_c.nim`,
+`tests/test_ldr_schema.nim`, `tests/test_loader.nim`, or `conformance/inspection/LDR.toml` (`LDR-A014`).
+Core's conformance gate covers **2,838/2,838** claimed units at `513c8faa` + `D32` (`TRN` 376, `IFC` 162,
+`RUN` 1003, `CFG` 117, `LDR` 174, `PKG` 492, `CAP` 490, `SEC` 0, `BCP` 24). Because the overlay changes
+the Module Loader, Capability Authority, and Runtime Control schemas prior to upstream spec-owner acceptance,
+`master` carries an explicit non-conformance notice against published `513c8faa`; conformant `6cac8335`
+builds live on `release/v0.6.x`.

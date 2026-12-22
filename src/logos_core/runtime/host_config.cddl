@@ -246,7 +246,7 @@ lcn.app_remote = {
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.
-; key_file: PKCS#8 DER P-256 private key (regular non-symlink, mode 0600,
+; key_file: PKCS#8 DER ML-DSA-65 private key (regular non-symlink, mode 0600,
 ; owned by current uid, SPKI matching certificate). Exactly one of certificate
 ; and certificate_file (DER X.509 certificate) is required.
 ; trust_reestablish_revision [G1002]: read only when

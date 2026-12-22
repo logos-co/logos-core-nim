@@ -666,7 +666,7 @@ suite "wipe: channel messages (W-12)":
       ]
     check inlineArrays(plumbing.Reply) ==
       @[
-        "Reply.view.primaryContract.vResultPrivate",
+        "Reply.view.primaryContract.vResultPrivate", "Reply.admission.admissionId",
         "Reply.config.binding.commitment.schemaRoot",
         "Reply.config.binding.commitment.subtreeRoot", "Reply.config.binding.digest",
         "Reply.config.current.vResultPrivate.valueRoot",

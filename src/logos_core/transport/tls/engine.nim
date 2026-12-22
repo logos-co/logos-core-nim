@@ -52,6 +52,8 @@ type
     role: TlsRole
     alpn: string
     ownNotAfter: int64
+    withCertificate: bool
+    requireClientCert: bool
     when defined(lcnTestHooks):
       relaxPostChecks: bool
 
@@ -87,6 +89,7 @@ type
     expectedAlpn: string
     expectedAlpnWire: seq[uint8]
     ownNotAfter: int64
+    requireClientCert: bool
     when defined(lcnTestHooks):
       relaxPostChecks: bool
     signAlg: uint16
@@ -295,7 +298,14 @@ proc makeContext(
   let ctx = SSL_CTX_new(TLS_method())
   if ctx == nil:
     return err("cannot make a TLS context: " & sslErrors())
-  let c = TlsContext(ctx: ctx, role: role, alpn: alpn, ownNotAfter: ownNotAfter)
+  let c = TlsContext(
+    ctx: ctx,
+    role: role,
+    alpn: alpn,
+    ownNotAfter: ownNotAfter,
+    withCertificate: withCertificate,
+    requireClientCert: requireClientCert,
+  )
   var algs = [SigAlgMlDsa65]
   var ciphers = [CipherAes256GcmSha384, CipherChaCha20Poly1305Sha256]
   # [SPEC TRANSPORT §8.4, §8.4.1] TLS 1.3 only; X25519MLKEM768 only;
@@ -352,6 +362,30 @@ proc newTlsContext*(
   ## `logos.remote.tls-tcp` (`PLAN-C5`).
   makeContext(role, certificate, true, alpn = alpn)
 
+proc newOpenServerTlsContext*(
+    certificate: openArray[byte], alpn = TlsOpenTcpProfile
+): Result[TlsContext, string] =
+  ## [SPEC TRANSPORT §8.4.3; PLAN-C5] Server-authenticated PQ TLS 1.3 context
+  ## for Open Admission (`logos.remote.open.tls-tcp`): ML-DSA-65 server cert,
+  ## exact ALPN required, NEVER requests a TLS client certificate.
+  if alpn.len == 0:
+    return err("Open Admission requires an explicit ALPN protocol")
+  makeContext(tlsServer, certificate, true, alpn = alpn, requireClientCert = false)
+
+proc newOpenClientTlsContext*(alpn = TlsOpenTcpProfile): Result[TlsContext, string] =
+  ## [SPEC TRANSPORT §8.4.3; PLAN-C5] Client context for Open Admission
+  ## (`logos.remote.open.tls-tcp`): sends exact ALPN, verifies server ML-DSA-65
+  ## cert via `PeerCheck`, and NEVER sends a TLS client certificate.
+  if alpn.len == 0:
+    return err("Open Admission requires an explicit ALPN protocol")
+  makeContext(tlsClient, @[], false, alpn = alpn, requireClientCert = false)
+
+proc requireClientCert*(c: TlsContext): bool =
+  c != nil and c.requireClientCert
+
+proc withCertificate*(c: TlsContext): bool =
+  c != nil and c.withCertificate
+
 proc free*(c: TlsContext) =
   ## Frees the settings; engines made from them keep what they need.
   if c != nil and c.ctx != nil:
@@ -368,7 +402,7 @@ proc newEngine*(
   ## when it is not empty (T l.1256); a server ignores it.
   if c == nil or c.ctx == nil:
     return err("no TLS context")
-  if check == nil:
+  if (c.role == tlsClient or c.requireClientCert) and check == nil:
     return err("no peer check")
   if c.role == tlsClient and serverName.len > 0:
     ?checkServerName(serverName)
@@ -396,6 +430,7 @@ proc newEngine*(
     expectedAlpn: c.alpn,
     expectedAlpnWire: (if c.alpn.len > 0: wireAlpnList(c.alpn) else: @[]),
     ownNotAfter: c.ownNotAfter,
+    requireClientCert: c.requireClientCert,
   )
   when defined(lcnTestHooks):
     e.relaxPostChecks = c.relaxPostChecks
@@ -546,6 +581,8 @@ proc verifyPostHandshake(e: TlsEngine): Result[void, string] =
     )
   if e.checkPassed and SSL_get_peer_signature_algorithm(e.ssl) != SigAlgMlDsa65:
     return err("peer signature algorithm is not mldsa65")
+  if e.role == tlsServer and not e.requireClientCert and peerChain(e.ssl).len > 0:
+    return err("unexpected client certificate on Open Admission connection")
   let gotAlpn = e.alpnSelected
   if gotAlpn != e.expectedAlpn:
     return
@@ -655,6 +692,35 @@ proc channelBinding*(e: TlsEngine): Result[seq[byte], string] =
     1,
   ) != 1:
     return err("cannot export the channel binding: " & sslErrors())
+  ok(v)
+
+proc exportKeyingMaterial*(
+    e: TlsEngine, label: string, context: openArray[byte], outLen = OpenProviderProofLen
+): Result[seq[byte], string] =
+  ## [SPEC TRANSPORT §8.4.3.4; PLAN-C3] RFC 8446 §7.5 TLS 1.3 exporter with
+  ## explicit `label` (no trailing NUL) and `context` bytes (`use_context = 1`).
+  if e.ssl == nil or not e.established:
+    return err("not established")
+  if label.len == 0 or outLen <= 0:
+    return err("invalid exporter parameters")
+  var v = newSeq[byte](outLen)
+  var dummy: uint8 = 0
+  let ctxPtr =
+    if context.len > 0:
+      unsafeAddr context[0]
+    else:
+      addr dummy
+  if SSL_export_keying_material(
+    e.ssl,
+    addr v[0],
+    csize_t(outLen),
+    label.cstring,
+    csize_t(label.len),
+    ctxPtr,
+    csize_t(context.len),
+    1,
+  ) != 1:
+    return err("cannot export keying material: " & sslErrors())
   ok(v)
 
 proc established*(e: TlsEngine): bool =

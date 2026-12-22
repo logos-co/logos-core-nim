@@ -283,7 +283,7 @@ proc callAsync(h: var LogosRouteHandle, params: seq[byte]): ErrorCode =
 # C1-C4: route calls ---------------------------------------------------------------------
 
 suite "run.audit: route call records (CA §4, §9 l.1215-1260; RUNTIME l.1665-1674)":
-  test "[RUN-0332] [RUN-0333] [CAP-0210] [CAP-0393] [IFC-0209] every call commits its request and successful response at the boundary, retained or not; a record holds the sides its decision retains, beside the call scope that binds them":
+  test "[RUN-0332] [RUN-0333] [CAP-0210] [CAP-0528] [CAP-0529] [CAP-0530] [IFC-0209] every call commits its request and successful response at the boundary, retained or not; a record holds the sides its decision retains, beside the call scope that binds them":
     let (e, orch) = ready()
     let route = orch.routeTo(e, Meter, "k")
     var h = orch.handle(route)
@@ -319,7 +319,7 @@ suite "run.audit: route call records (CA §4, §9 l.1215-1260; RUNTIME l.1665-16
     h.release()
     e.finish()
 
-  test "[RUN-0334] [RUN-0335] [RUN-0592] [CAP-0205] [CAP-0207] [CAP-0212] [CAP-0388] [CAP-0389] [CAP-0390] with both sides retained, a synchronous, an asynchronous and a deferred call each leave a success record naming the applied decision, its consumer and the enforced scope, with commitments recomputed from the typed values":
+  test "[RUN-0334] [RUN-0335] [RUN-1327] [CAP-0205] [CAP-0207] [CAP-0212] [CAP-0388] [CAP-0389] [CAP-0390] with both sides retained, a synchronous, an asynchronous and a deferred call each leave a success record naming the applied decision, its consumer and the enforced scope, with commitments recomputed from the typed values":
     let (e, orch) = ready()
     setScript(retaining("call"))
     var h = orch.handle(orch.routeTo(e, Meter, "k"))

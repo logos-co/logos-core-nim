@@ -28,10 +28,11 @@ func isRecognizedProfile*(profile: string): bool =
   profile in [RemoteTlsTcp, RemoteQuic, RemoteOpenTlsTcp, RemoteOpenQuic]
 
 func isSupportedProfile*(profile: string): bool =
-  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.8] Phase 3B supports `logos.remote.tls-tcp`;
-  ## `logos.remote.quic`, `logos.remote.open.quic`, and `logos.remote.open.tls-tcp`
-  ## fail step 2 with VERSION_MISMATCH until Phase 3D plugs in Open Admission over TLS/TCP.
-  profile == RemoteTlsTcp
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.8; Owner A1] Supports `logos.remote.tls-tcp`
+  ## (Mutual Runtime Enrollment) and `logos.remote.open.tls-tcp` (Open Admission);
+  ## QUIC profiles (`logos.remote.quic`, `logos.remote.open.quic`) remain unsupported
+  ## (`VERSION_MISMATCH`, matching G702).
+  profile in [RemoteTlsTcp, RemoteOpenTlsTcp]
 
 func isOpenAdmissionProfile*(profile: string): bool =
   profile in [RemoteOpenTlsTcp, RemoteOpenQuic]

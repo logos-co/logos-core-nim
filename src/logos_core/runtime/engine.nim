@@ -144,6 +144,7 @@ from ../transport/hello import
   acceptHello, acceptRemoteHello, HelloCheck, HelloFailure, HelloReason, RouteBinding,
   NotAuthorisedMessage, acceptSystemHello, SystemBinding, SystemHelloCheck,
   SystemPurpose, helloRequest, readHello
+from ../transport/openproof import openProviderProofContextDigest
 from ../pm/contractset import pmContractSet
 from ../transport/io/endpoint import checkEndpointBase, protectEndpointBase
 from ../transport/io/sock import fdClose, unixStreamSupported
@@ -159,9 +160,9 @@ import
   ./[
     asynccall, authbinding, authscopes, bell, bindings, callside, dcache, events,
     execauth, facades, firstfresh, forwarded, handoffcheck, hostlock, hostsup,
-    inventory, invoke, loaderbinding, observe, plumbing, rcevents, remotemarked,
-    remoterecords, remoteroutes, served, servedroots, sessionauth, settings, sidetable,
-    statexfer, store, subend, sysbind, transported,
+    inventory, invoke, loaderbinding, observe, plumbing, rcaddress, rcevents,
+    remotemarked, remoterecords, remoteroutes, served, servedroots, sessionauth,
+    settings, sidetable, statexfer, store, subend, sysbind, transported,
   ]
 
 export plumbing
@@ -644,13 +645,35 @@ type
     failure: Opt[InvocationFailure] ## the verdict; none: committed
     reply: ReplyChannel ## the publisher, once it waits
 
+  OpenAdmission = ref object
+    ## [SPEC RUNTIME §9.3.9; CA §3.6, §8; PLAN-C1..C4] One live Open Admission
+    ## Control association on the target Runtime.
+    token: string ## RemoteConn token ("remote-N")
+    controlRun: uint64 ## Control listener process/inproc run id
+    controlConnId: uint64 ## Control connection id within `controlRun`
+    admissionId: array[32, byte] ## unpredictable CSPRNG 32-byte admission_id
+    consumer: string ## `admissionConsumerId(runtimeId, admissionId)`
+    receivingListener: seq[byte] ## listener key that accepted the Control conn
+    exportListener: seq[byte] ## invocation listener key (`export.listener`)
+    exportBytes: seq[byte] ## canonical deterministic-CBOR `export_reference`
+    exportRec: LogosNSRuntimeExportReference
+    provider: string ## admitted `export.provider`
+    providerInstance: string ## owning local module instance id
+    decisionId: string
+    authorityGen: uint64 ## CA binding generation under which admission was granted
+    validUntilWallMs: uint64 ## finite CA `valid_until` (never extended on re-eval)
+    monoDeadline: int64 ## monotonic deadline immune to wall-clock rollback
+    reauth: RouteReauth
+    reauthTry: int
+    closed: bool
+
   RemoteConn = ref object
     ## [SPEC RUNTIME l.1691-1697; G413] One admitted remote Runtime Control
-    ## connection: bound to one forwarded consumer, whose stand-in `inst`
-    ## (its id from `forwardedId`, nothing else set) is the caller of every
-    ## Runtime Control invocation on it. It is in no other table.
+    ## connection: bound to one forwarded consumer (or Open Admission consumer),
+    ## whose stand-in `inst` is the caller of every Runtime Control invocation on it.
     inst: Inst
     key: seq[byte] ## the listener's address bytes
+    openAdmission: OpenAdmission ## nil for Mutual Runtime Enrollment
     closed: bool
       ## its listener was disabled or stopped serving Runtime Control: the
       ## connection is being closed, and a call still on it is NOT_READY
@@ -908,6 +931,17 @@ type
     remoteSessions: Table[string, RemoteSession]
       ## [G414] the remote provider sessions, by token ("rs-N"), from their
       ## ticket's redemption until their connection or leg ends
+    openAdmissionDisabled: bool
+      ## [SPEC RUNTIME §9.3.9] Runtime-wide Open Admission switch (false = enabled)
+    openAdmissions: Table[string, OpenAdmission]
+      ## [SPEC RUNTIME §9.3.9] live Open Admission Control associations by token
+    openAdmissionIds: HashSet[array[32, byte]]
+      ## live 32-byte CSPRNG `admission_id` values for collision prevention
+    openEvalsInFlightTotal: int
+    openEvalsInFlightPerListener: Table[seq[byte], int]
+    openEvalTimestampsTotal: Deque[int64]
+    openEvalTimestampsPerListener: Table[seq[byte], Deque[int64]]
+    openReauthWaiters: Table[string, seq[OpCtx]]
 
 const
   MaxPasses = 8 ## [IMPL] handler passes per operation; more is an evaluation failure
@@ -2113,8 +2147,8 @@ proc routeEnd(st: State, r: Route): RouteEnd =
     # [SPEC RUNTIME l.3313-3315; G414] Revoked through the ordinary rules: its
     # sessions end as at an authority end.
     return reRevoked
-  if r.consumer.isForwarded:
-    return reCloseRoute # [G414] a forwarded consumer never stops here
+  if r.consumer.isRemoteConsumer:
+    return reCloseRoute # [G414; RUNTIME §9.3.9] a remote consumer never stops here
   let c = st.instances.getOrDefault(r.consumer)
   if c != nil and c.state in {msLoaded, msReady}: reCloseRoute else: reConsumerStop
 
@@ -3715,6 +3749,28 @@ proc sysAdmit(st: State, q: Request) {.gcsafe.}
 when defined(lcnTestHooks):
   proc sysTestHook(st: State, q: Request) {.gcsafe.}
 
+proc withdrawOpenAdmission(
+  st: State, adm: OpenAdmission, cause: RouteFailureCode, closeConn = true
+) {.gcsafe.}
+
+proc withdrawOpenAdmissionsForProvider(
+  st: State, provider: string, cause: RouteFailureCode
+) {.gcsafe.}
+
+proc withdrawOpenAdmissionsForListener(
+  st: State, key: openArray[byte], cause: RouteFailureCode, rcOnly = false
+) {.gcsafe.}
+
+proc withdrawOpenAdmissionsForExport(
+  st: State, key: openArray[byte], provider: string, cause: RouteFailureCode
+) {.gcsafe.}
+
+proc reauthOpenAdmissions(st: State) {.gcsafe.}
+proc expireOpenAdmissionIfDue(st: State, adm: OpenAdmission) {.gcsafe.}
+proc expireOpenAdmissions(st: State) {.gcsafe.}
+proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) {.gcsafe.}
+proc openAdmissionAuthorized(st: State, adm: OpenAdmission): Opt[EngineError] {.gcsafe.}
+
 proc adoptRealization(st: State, a: Attempt, r: RealizationView) =
   ## [SPEC RUNTIME §3.4, l.505; LOADER l.481-489] A realization made for
   ## the attempt, by either mechanism: its validated surface for
@@ -3733,6 +3789,8 @@ proc adoptRealization(st: State, a: Attempt, r: RealizationView) =
     x.surface = r.callSurface
     x.surfaceContracts = r.contracts.servedRoots
     x.acceptsAdmissionReference = r.contracts.acceptsAdmissionReference
+    if not x.acceptsAdmissionReference and x.providerId.len > 0:
+      st.withdrawOpenAdmissionsForProvider(x.providerId, rfAuthorityRevoked)
     # [SPEC RUNTIME §2.4 l.407-409] `logos.schema` answers from these, never
     # from a consumer's construction input. [G394; synthesis §3] An earlier
     # contract's answer is not stored per entry: the realization keeps the
@@ -4025,14 +4083,11 @@ proc failure(st: State, q: AuthzRequest, reason: string): AuthzAnswer =
 
 proc immediate(st: State, q: AuthzRequest): Opt[AuthzAnswer] =
   ## The answer that needs no evaluation, if there is one.
-  if q.consumer.isForwarded and (not st.authorityMode or st.caInst.isNil):
-    # [SPEC RUNTIME l.1690; G415, owner item O1 (i): fail closed] A consumer
-    # of another Runtime is decided only by a bound Capability Authority:
-    # never by internal policy (allow-all, a test's rules), nor by the rules
-    # protected input derives, which name local instances.
-    return Opt.some(
-      st.failure(q, "a consumer of another Runtime needs a Capability Authority")
-    )
+  if q.consumer.isRemoteConsumer and (not st.authorityMode or st.caInst.isNil):
+    # [SPEC RUNTIME l.1690, §9.3.9.1; G415, owner item O1 (i): fail closed] A
+    # remote consumer (Mutual Enrollment or Open Admission) is decided only by a
+    # bound Capability Authority: never by internal policy or derived rules.
+    return Opt.some(st.failure(q, "a remote consumer needs a Capability Authority"))
   if not st.authorityMode:
     return Opt.some(st.authorizer.decide(q))
   if q.consumer.len == 0:
@@ -4409,6 +4464,17 @@ proc captureOf(st: State, q: AuthzRequest, a: AuthzAnswer): CallCapture =
     return CallCapture()
   let scope = enforcedScope(q, st.runtimeId).valueOr:
     return CallCapture()
+  if q.consumer.isAdmissionConsumer:
+    let parts = admissionConsumerParts(q.consumer)
+    return CallCapture(
+      decisionId: a.decisionId,
+      scope: scope,
+      retainRequest: a.retainRequest,
+      retainResponse: a.retainResponse,
+      runtimeId: st.runtimeId,
+      admissionTargetRuntime: parts.targetRuntime,
+      admissionId: parts.admissionId,
+    )
   CallCapture(
     decisionId: a.decisionId,
     scope: scope,
@@ -5070,6 +5136,7 @@ proc expireRoutes(st: State) =
     st.srcTimed.excl(k)
   for r in srcDue:
     st.srcExpireIfDue(r)
+  st.expireOpenAdmissions()
 
 proc setValidity(st: State, r: Route, a: AuthzAnswer) =
   ## [SPEC RUNTIME l.3066-3070; RUN-0938] A Capability Authority route allow
@@ -5123,6 +5190,14 @@ proc nextExpiry(st: State): Opt[MonoTime] =
           initDuration(nanoseconds = max(r.remoteUseMono.get - st.monoNow, 0))
         if t.isNone or d < t.get:
           t = Opt.some(d)
+  for adm in st.openAdmissions.values:
+    if not adm.closed:
+      let d =
+        getMonoTime() + initDuration(
+          nanoseconds = max(adm.monoDeadline - st.monoNow, 0)
+        )
+      if t.isNone or d < t.get:
+        t = Opt.some(d)
   t
 
 # Execution authorization (RUNTIME §3.6 step 3; plan §2.9) ------------------------------
@@ -5799,14 +5874,21 @@ proc originReady(st: State, q: Request): Opt[EngineError] =
   ## table's rows, before a success: a Runtime Control binding that is
   ## invalidated, or a Runtime that is shutting down, is NOT_READY. A request
   ## that comes through no binding (the host API) has only the second.
-  if q.attempt.len > 0 and q.origin.instance.isForwarded:
-    # [G413] A remote connection whose listener no longer serves Runtime
-    # Control is being closed (`commitListener`).
+  if q.attempt.len > 0 and q.origin.instance.isRemoteConsumer:
+    # [G413; RUNTIME §9.3.9] A remote connection whose listener no longer serves
+    # Runtime Control (or whose Open Admission ended) is closing.
     let c = st.remoteConns.getOrDefault(q.attempt)
     if c.isNil or c.closed or not st.remote.servesRc(c.key):
       return Opt.some(
         engineError(ecNotReady, "the remote Runtime Control connection is closing")
       )
+    if c.openAdmission != nil:
+      let adm = c.openAdmission
+      if adm.closed or st.wallNow >= adm.validUntilWallMs or
+          st.monoNow >= adm.monoDeadline or
+          not st.remote.usableExport(adm.exportListener, adm.provider):
+        return
+          Opt.some(engineError(ecNotReady, "the Open Admission association has ended"))
   elif q.attempt.len > 0:
     let x = st.instances.getOrDefault(q.origin.instance)
     if x.isNil or q.attempt != x.current or x.state notin {msLoaded, msReady}:
@@ -7028,7 +7110,7 @@ proc caller(st: State, q: Request): Result[Inst, EngineError] =
   ## usable is checked after the method's authorization (`originReady`).
   ## [SPEC RUNTIME l.1691-1697; G413] A forwarded consumer is the one its
   ## remote Runtime Control connection was admitted for.
-  if q.origin.instance.isForwarded:
+  if q.origin.instance.isRemoteConsumer:
     let c = st.remoteConns.getOrDefault(q.attempt)
     if c.isNil or c.inst.id != q.origin.instance:
       return err(engineError(ecNotAuthorised, "no authenticated module consumer"))
@@ -7051,6 +7133,13 @@ proc rcPrecheck(st: State, q: Request) =
   let x = st.caller(q).valueOr:
     q.reply.answerError(error.code, error.message)
     return
+  if x.id.isAdmissionConsumer:
+    # [SPEC RUNTIME §9.3.9.3] Open Admission Control permits ONLY establish_route,
+    # renew_route, and close_route; all other methods (including get_self) fail
+    # with NOT_AUTHORISED.
+    if q.bare notin [$rmEstablishRoute, $rmRenewRoute, $rmCloseRoute]:
+      q.reply.answerError(ecNotAuthorised, "not authorised")
+      return
   if q.bare in [$rmEstablishRoute, $rmShutdownRuntime, $rmSetRemoteListener]:
     st.require(
       q, AuthzRequest(action: aaRuntimeControl, operation: q.bare, consumer: x.id)
@@ -7538,6 +7627,8 @@ proc retireCommitted(st: State, y: Inst) =
   # [SPEC RUNTIME l.3275, l.3278] A membership change, judged by the retained
   # facts of the record that left.
   st.hintRc(InvKind.Modules, instanceSubject(y.record.module, y.id, y.providerId))
+  if y.providerId.len > 0:
+    st.withdrawOpenAdmissionsForProvider(y.providerId, rfAuthorityRevoked)
   if st.cfg.onRetire != nil:
     st.cfg.onRetire(st.cfg.retireData, y.id)
 
@@ -7976,7 +8067,11 @@ proc issueRemoteTicket(
   when defined(lcnTestHooks):
     if st.remoteTicketLife > 0:
       until = min(until, st.monoNow + st.remoteTicketLife)
-  let b = remoteBindingOf(r, r.listener, r.consumer.forwardedParts.runtime)
+  let b =
+    if r.openAdmissionToken.len > 0:
+      remoteOpenBindingOf(r, r.listener, r.openAdmissionToken)
+    else:
+      remoteBindingOf(r, r.listener, r.consumer.forwardedParts.runtime)
   let t = ?st.tickets.issue(b, st.monoNow, until)
   ok((address: l.get.record.address, ticket: t))
 
@@ -8087,7 +8182,22 @@ proc establish(st: State, q: Request, x: Inst) =
   ## remote-module facades.
   const op = "establish_route"
   let req = q.rc.establish
-  let remote = x.id.isForwarded
+  let isOpen = x.id.isAdmissionConsumer
+  let remote = x.id.isRemoteConsumer
+  var openAdm: OpenAdmission = nil
+  if isOpen:
+    openAdm = st.openAdmissions.getOrDefault(q.attempt)
+    if openAdm.isNil or openAdm.closed:
+      q.reply.answerError(ecNotAuthorised, "not authorised")
+      return
+    st.expireOpenAdmissionIfDue(openAdm)
+    if openAdm.closed:
+      q.reply.answerError(ecNotAuthorised, "not authorised")
+      return
+    let admRefused = st.openAdmissionAuthorized(openAdm)
+    if admRefused.isSome:
+      q.answerFailure(admRefused.get)
+      return
   # [SPEC RUNTIME l.1540, l.3041] The method itself; no provider access yet.
   st.require(q, AuthzRequest(action: aaRuntimeControl, operation: op, consumer: x.id))
   checkAccessOrder(req.access).isOkOr:
@@ -8096,6 +8206,25 @@ proc establish(st: State, q: Request, x: Inst) =
   let all =
     req.cardinality.kind ==
     LogosNSRuntimeControlProviderRequirementCardinalityKind.All_runtime_visible
+  if isOpen:
+    # [SPEC RUNTIME §9.3.9.3] Open Admission establish_route requires `single`
+    # cardinality and selects ONLY the admitted provider and listener.
+    if all:
+      q.reply.answerError(ecNotAuthorised, "not authorised")
+      return
+    if req.provider.isSome:
+      if (
+        req.provider.get.runtime_instance_id.isSome and
+        req.provider.get.runtime_instance_id.get != st.runtimeId
+      ) or req.provider.get.provider != openAdm.provider:
+        q.reply.answerError(ecNotAuthorised, "not authorised")
+        return
+    let pInst = st.instances.getOrDefault(openAdm.providerInstance)
+    if pInst.isNil or pInst.providerId != openAdm.provider or
+        not pInst.acceptsAdmissionReference:
+      st.withdrawOpenAdmission(openAdm, rfAuthorityRevoked)
+      q.reply.answerError(ecNotAuthorised, "not authorised")
+      return
   if all and req.provider.isSome:
     q.reply.answerError(
       ecInvalidParams, "a provider selector requires single cardinality"
@@ -8153,9 +8282,16 @@ proc establish(st: State, q: Request, x: Inst) =
       continue
     if req.provider.isSome and y.providerId != req.provider.get.provider:
       continue
+    if isOpen and y.providerId != openAdm.provider:
+      continue
     if shown.isSome and y.providerId notin shown.get:
       continue
-    if remote and st.remote.routeListener(y.providerId).isNone:
+    if isOpen:
+      if not y.acceptsAdmissionReference or
+          not st.remote.usableExport(openAdm.exportListener, y.providerId):
+        inc unexported
+        continue
+    elif remote and st.remote.routeListener(y.providerId).isNone:
       # [SPEC RUNTIME l.2755-2766] An unexported provider is no candidate for
       # a forwarded consumer: not disclosed, and no decision is asked for it.
       inc unexported
@@ -8169,32 +8305,33 @@ proc establish(st: State, q: Request, x: Inst) =
         routable: y.routable,
       )
     )
-  for f in st.facades.values:
-    if not facadeExpects(f, root):
-      continue
-    if req.provider.isSome and f.providerId != req.provider.get.provider:
-      continue
-    if shown.isSome and f.providerId notin shown.get:
-      continue
-    if remote and st.remote.routeListener(f.providerId).isNone:
-      # [RUN-0560] An unexported facade is never disclosed to a forwarded consumer.
-      inc unexported
-      continue
-    let fRoutable =
-      if remote:
-        f.localStarted and not f.procFailed and
-          facadeContinuation(f, st.runtimeId).isSome
-      else:
-        f.localStarted and not f.procFailed
-    candidates.add(
-      RouteCandidate(
-        kind: rcFacade,
-        facade: f,
-        providerId: f.providerId,
-        module: f.module,
-        routable: fRoutable,
+  if not isOpen:
+    for f in st.facades.values:
+      if not facadeExpects(f, root):
+        continue
+      if req.provider.isSome and f.providerId != req.provider.get.provider:
+        continue
+      if shown.isSome and f.providerId notin shown.get:
+        continue
+      if remote and st.remote.routeListener(f.providerId).isNone:
+        # [RUN-0560] An unexported facade is never disclosed to a forwarded consumer.
+        inc unexported
+        continue
+      let fRoutable =
+        if remote:
+          f.localStarted and not f.procFailed and
+            facadeContinuation(f, st.runtimeId).isSome
+        else:
+          f.localStarted and not f.procFailed
+      candidates.add(
+        RouteCandidate(
+          kind: rcFacade,
+          facade: f,
+          providerId: f.providerId,
+          module: f.module,
+          routable: fRoutable,
+        )
       )
-    )
   if remote and candidates.len == 0 and unexported > 0:
     # [SPEC RUNTIME l.3140-3145; G570] Kept for this Runtime's observation
     # only: the answer below discloses nothing.
@@ -8267,7 +8404,11 @@ proc establish(st: State, q: Request, x: Inst) =
         continue
       let y = c.inst
       let sel = selectContract(y.realization.contracts, root, st.ctx)
-      let l = st.remote.routeListener(y.providerId)
+      let l =
+        if isOpen:
+          st.remote.listener(openAdm.exportListener)
+        else:
+          st.remote.routeListener(y.providerId)
       if sel.isNone or l.isNone:
         continue
       var scope = req.access
@@ -8349,7 +8490,12 @@ proc establish(st: State, q: Request, x: Inst) =
       else:
         selectMode(st.cfg.routing, ends)
     var listener: seq[byte]
-    if remote:
+    if isOpen:
+      if not st.remote.usableExport(openAdm.exportListener, y.providerId):
+        omitted = true
+        continue
+      listener = openAdm.exportListener
+    elif remote:
       let l = st.remote.routeListener(y.providerId)
       if l.isNone:
         omitted = true
@@ -8399,6 +8545,7 @@ proc establish(st: State, q: Request, x: Inst) =
           endpoint: endpoint,
           answer: answer,
           listener: listener,
+          openAdmissionToken: (if isOpen: openAdm.token else: ""),
         ),
         ans,
       )
@@ -8414,6 +8561,13 @@ proc establish(st: State, q: Request, x: Inst) =
   for (r, ans) in made:
     st.routes[r.id] = r
     st.setValidity(r, ans)
+    if isOpen:
+      # [SPEC RUNTIME §9.3.9.2] Route validity cannot outlive its Open Admission.
+      if r.expiresAt.isNone or openAdm.validUntilWallMs < r.expiresAt.get:
+        r.expiresAt = Opt.some(openAdm.validUntilWallMs)
+      if r.monoDeadline.isNone or openAdm.monoDeadline < r.monoDeadline.get:
+        r.monoDeadline = Opt.some(openAdm.monoDeadline)
+      st.timed.incl(r.id)
     let rec = r.record(st.runtimeId)
     redacted.routes.add(rec)
     if r.mode == rmLocalTransport:
@@ -8842,6 +8996,8 @@ proc reauthRoutes(st: State, grant: string) =
       elif r.reauth notin {raQueued, raPending}:
         r.reauth = raQueued
         st.srcReauthQueue.addLast(k)
+  if grant.len == 0:
+    st.reauthOpenAdmissions()
   st.pumpReauth()
   st.remoteAuthorityChanged()
 
@@ -8849,9 +9005,17 @@ proc invalidateRoutes(st: State) =
   ## [SPEC CA l.895-899; CAP-0173, CAP-0174] Binding loss: every route the
   ## authority decided is unusable until it is re-authorized, at its next use
   ## under a new binding; nothing is evaluated now.
+  ## [SPEC CA §8 l.935] Withdraw every Open Admission established under the lost
+  ## authority binding generation (`authority-revoked`).
   st.reauthQueue.clear()
   st.srcReauthQueue.clear()
   st.srcProactive.clear()
+  var goneAdms: seq[OpenAdmission]
+  for adm in st.openAdmissions.values:
+    if not adm.closed:
+      goneAdms.add(adm)
+  for adm in goneAdms:
+    st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
   for r in st.routes.values:
     if r.authority and not r.isTerminal:
       r.reauth = raNeeded
@@ -8867,6 +9031,11 @@ proc routeAuthorized(st: State, r: Route): Opt[EngineError] =
   ## that needs it, or whose last one failed, is re-authorized now. An
   ## operation that already waited for the re-authorization that failed, or
   ## has no passes left, is NOT_AUTHORISED.
+  if r.openAdmissionToken.len > 0 and not r.isTerminal:
+    let adm = st.openAdmissions.getOrDefault(r.openAdmissionToken)
+    let admRefused = st.openAdmissionAuthorized(adm)
+    if admRefused.isSome:
+      return admRefused
   if not r.authority or r.isTerminal or r.reauth == raNone:
     return Opt.none(EngineError)
   let op = st.op
@@ -8906,6 +9075,21 @@ proc renew(st: State, q: Request, x: Inst) =
   ## unusable until a later decision allows it.
   const op = "renew_route"
   let req = q.rc.renew
+  let isOpen = x.id.isAdmissionConsumer
+  var openAdm: OpenAdmission = nil
+  if isOpen:
+    openAdm = st.openAdmissions.getOrDefault(q.attempt)
+    if openAdm.isNil or openAdm.closed:
+      q.reply.answerError(ecNotAuthorised, "not authorised")
+      return
+    st.expireOpenAdmissionIfDue(openAdm)
+    if openAdm.closed:
+      q.reply.answerError(ecNotAuthorised, "not authorised")
+      return
+    let admRefused = st.openAdmissionAuthorized(openAdm)
+    if admRefused.isSome:
+      q.answerFailure(admRefused.get)
+      return
   st.require(
     q,
     AuthzRequest(
@@ -8926,9 +9110,16 @@ proc renew(st: State, q: Request, x: Inst) =
     q.reply.answer(Reply(bytes: replayed.get.get))
     return
   let r = st.route(req.route)
-  if r.isNil or r.consumer != x.id:
+  if r.isNil or r.consumer != x.id or (isOpen and r.openAdmissionToken != openAdm.token):
     q.reply.answerError(ecNotAuthorised, "not authorised")
     return
+  if isOpen:
+    let pInst = st.instances.getOrDefault(openAdm.providerInstance)
+    if pInst.isNil or pInst.providerId != openAdm.provider or
+        not pInst.acceptsAdmissionReference:
+      st.withdrawOpenAdmission(openAdm, rfAuthorityRevoked)
+      q.reply.answerError(ecNotAuthorised, "not authorised")
+      return
   if replayed.isErr:
     q.reply.answerError(ecInvalidParams, replayed.error)
     return
@@ -9041,6 +9232,13 @@ proc renew(st: State, q: Request, x: Inst) =
     return
   let (decision, expires) = (r.decisionId, r.expiresAt)
   st.setValidity(r, ans)
+  if isOpen:
+    # [SPEC RUNTIME §9.3.9.2] Route renewal cannot extend Open Admission.
+    if r.expiresAt.isNone or openAdm.validUntilWallMs < r.expiresAt.get:
+      r.expiresAt = Opt.some(openAdm.validUntilWallMs)
+    if r.monoDeadline.isNone or openAdm.monoDeadline < r.monoDeadline.get:
+      r.monoDeadline = Opt.some(openAdm.monoDeadline)
+    st.timed.incl(r.id)
   st.routeChangedRc(r, decision, expires)
   if r.reauth != raNone:
     inc r.reauthTry # a re-authorization still out no longer applies
@@ -9123,6 +9321,11 @@ proc closeRoute(st: State, q: Request, x: Inst) =
   )
   let r = st.route(req.route)
   if r.isNil:
+    q.reply.answerError(ecNotAuthorised, "not authorised")
+    return
+  if x.id.isAdmissionConsumer and r.openAdmissionToken != q.attempt:
+    # [SPEC RUNTIME §9.3.9.3] close_route under Open Admission applies ONLY to
+    # routes established under that admission.
     q.reply.answerError(ecNotAuthorised, "not authorised")
     return
   st.requireReady(q)
@@ -9734,6 +9937,7 @@ proc commitListener(
         tokensToClear.add(token)
     for token in tokensToClear:
       st.clearRemoteRcSubs(token)
+    st.withdrawOpenAdmissionsForListener(key, rfListenerDisabled, rcOnly = r.enabled)
   if not r.enabled:
     st.revokeExposed(key, "", rfListenerDisabled)
   st.diagnose(
@@ -9755,6 +9959,7 @@ proc commitExport(
     return
   st.remote.putExport(r, roRc, consumer, module, instance)
   if not r.enabled:
+    st.withdrawOpenAdmissionsForExport(key, r.provider.provider, rfExportDisabled)
     st.revokeExposed(key, r.provider.provider, rfExportDisabled)
   let e = st.remote.exportOf(key, r.provider.provider).get
   st.diagnose(
@@ -9922,6 +10127,588 @@ proc remoteCommit(st: State, q: Request) =
   else:
     q.reply.answerError(ecInvalidParams, "not a remote record change")
 
+proc releaseOpenReauthWaiters(st: State, token: string) =
+  var waiting: seq[OpCtx]
+  if st.openReauthWaiters.pop(token, waiting):
+    for op in waiting:
+      st.rerun(op)
+
+proc withdrawOpenAdmission(
+    st: State, adm: OpenAdmission, cause: RouteFailureCode, closeConn = true
+) =
+  ## [SPEC RUNTIME §9.3.9.2; PLAN-C4] Atomically ends an Open Admission:
+  ## invalidates unredeemed tickets, revokes dependent routes with exact `cause`
+  ## (`authority-expired`, `listener-disabled`, `export-disabled`, `authority-revoked`),
+  ## closes dependent provider sessions, and closes the Control association.
+  if adm.isNil or adm.closed:
+    return
+  adm.closed = true
+  st.openAdmissions.del(adm.token)
+  st.openAdmissionIds.excl(adm.admissionId)
+  let tok = adm.token
+  discard st.tickets.revoke(
+    proc(b: RouteBinding): bool =
+      b.openAdmissionToken == tok
+  )
+  var depRoutes: seq[Route]
+  for r in st.routes.values:
+    if not r.isTerminal and r.openAdmissionToken == tok:
+      depRoutes.add(r)
+  for r in depRoutes:
+    st.endRoute(r, rtRevoked, Opt.some(cause))
+  let c = st.remoteConns.getOrDefault(tok)
+  if c != nil:
+    c.closed = true
+  st.clearRemoteRcSubs(tok)
+  if closeConn:
+    st.closeRemote(@[tok])
+  st.releaseOpenReauthWaiters(tok)
+  st.diagnose(
+    "Open Admission " & tok & " for provider " & adm.provider & " ended (" & $cause & ")"
+  )
+
+proc withdrawOpenAdmissionsForProvider(
+    st: State, provider: string, cause: RouteFailureCode
+) =
+  var victims: seq[OpenAdmission]
+  for adm in st.openAdmissions.values:
+    if not adm.closed and adm.provider == provider:
+      victims.add(adm)
+  for adm in victims:
+    st.withdrawOpenAdmission(adm, cause)
+
+proc withdrawOpenAdmissionsForListener(
+    st: State, key: openArray[byte], cause: RouteFailureCode, rcOnly = false
+) =
+  var victims: seq[OpenAdmission]
+  for adm in st.openAdmissions.values:
+    if not adm.closed:
+      if adm.receivingListener == @key or (not rcOnly and adm.exportListener == @key):
+        victims.add(adm)
+  for adm in victims:
+    st.withdrawOpenAdmission(adm, cause)
+
+proc withdrawOpenAdmissionsForExport(
+    st: State, key: openArray[byte], provider: string, cause: RouteFailureCode
+) =
+  var victims: seq[OpenAdmission]
+  for adm in st.openAdmissions.values:
+    if not adm.closed and adm.exportListener == @key and adm.provider == provider:
+      victims.add(adm)
+  for adm in victims:
+    st.withdrawOpenAdmission(adm, cause)
+
+proc expireOpenAdmissionIfDue(st: State, adm: OpenAdmission) =
+  if adm != nil and not adm.closed:
+    if st.wallNow >= adm.validUntilWallMs or st.monoNow >= adm.monoDeadline:
+      st.withdrawOpenAdmission(adm, rfAuthorityExpired)
+
+proc expireOpenAdmissions(st: State) =
+  var due: seq[OpenAdmission]
+  for adm in st.openAdmissions.values:
+    if not adm.closed and
+        (st.wallNow >= adm.validUntilWallMs or st.monoNow >= adm.monoDeadline):
+      due.add(adm)
+  for adm in due:
+    st.withdrawOpenAdmission(adm, rfAuthorityExpired)
+
+proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
+  ## [SPEC CA §8; PLAN-C1] Re-evaluates `admission_scope` under the SAME CA
+  ## binding generation, admission_reference, and export. A fresh allow enforces
+  ## `min(current, new valid_until)` (NEVER extends original deadline); a deny
+  ## withdraws with `authority-revoked`; a temporary eval failure keeps access
+  ## blocked (`raFailed`) without withdrawing.
+  if adm.isNil or adm.closed:
+    return
+  if not st.authorityMode or st.caInst.isNil or st.gen != adm.authorityGen:
+    st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
+    return
+  inc adm.reauthTry
+  adm.reauth = raPending
+  let attempt = adm.reauthTry
+  let gen = adm.authorityGen
+  let req = AuthzRequest(
+    action: aaAdmission,
+    operation: "admission",
+    consumer: adm.consumer,
+    binding: adm.exportBytes,
+    fresh: true,
+  )
+  st.decideDetached(
+    @[req],
+    proc(got: seq[AuthzAnswer]) =
+      if adm.closed or adm.reauthTry != attempt or adm.reauth != raPending:
+        st.releaseOpenReauthWaiters(adm.token)
+        return
+      if st.gen != gen:
+        st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
+        return
+      let a = got[0]
+      if a.allows and a.source == psAuthority and a.validUntil.isSome and
+          a.validUntil.get > a.issuedAt:
+        let newWall = a.validUntil.get
+        if newWall <= st.wallNow:
+          st.withdrawOpenAdmission(adm, rfAuthorityExpired)
+          return
+        # [SPEC CA §8; PLAN-C1] NEVER extend original admission deadline!
+        adm.validUntilWallMs = min(adm.validUntilWallMs, newWall)
+        let maxDur = newWall - a.issuedAt
+        let remWall = min(newWall - st.wallNow, maxDur)
+        let maxNs = uint64(high(int64) - st.monoNow) div 1_000_000'u64
+        let clampedMs = min(remWall, maxNs)
+        let newMono = st.monoNow + int64(clampedMs) * 1_000_000'i64
+        adm.monoDeadline = min(adm.monoDeadline, newMono)
+        adm.decisionId = a.decisionId
+        adm.reauth = raNone
+        st.releaseOpenReauthWaiters(adm.token)
+      else:
+        case a.outcome
+        of azAllow, azDeny:
+          st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
+        of azEvaluationFailed, azRefused:
+          adm.reauth = raFailed
+          st.releaseOpenReauthWaiters(adm.token),
+    proc() =
+      if not adm.closed:
+        st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
+    ,
+  )
+
+proc reauthOpenAdmissions(st: State) =
+  var live: seq[OpenAdmission]
+  for adm in st.openAdmissions.values:
+    if not adm.closed:
+      live.add(adm)
+  for adm in live:
+    st.startOpenAdmissionReauth(adm)
+
+proc openAdmissionAuthorized(st: State, adm: OpenAdmission): Opt[EngineError] =
+  if adm.isNil or adm.closed:
+    return Opt.some(notAuthorised())
+  st.expireOpenAdmissionIfDue(adm)
+  if adm.closed:
+    return Opt.some(notAuthorised())
+  if adm.reauth == raNone:
+    return Opt.none(EngineError)
+  let op = st.op
+  let waitKey = "open:" & adm.token
+  if op.isNil or op.passes >= MaxPasses or
+      (adm.reauth == raFailed and op.waited.getOrDefault(waitKey, -1) == adm.reauthTry):
+    return Opt.some(notAuthorised())
+  if adm.reauth in {raNeeded, raFailed, raQueued}:
+    st.startOpenAdmissionReauth(adm)
+  if adm.closed:
+    return Opt.some(notAuthorised())
+  case adm.reauth
+  of raNone:
+    Opt.none(EngineError)
+  of raPending:
+    op.waited[waitKey] = adm.reauthTry
+    st.openReauthWaiters.mgetOrPut(adm.token, @[]).add(op)
+    Opt.some(Parked)
+  else:
+    Opt.some(notAuthorised())
+
+proc openAdmissionHello(st: State, q: Request) =
+  ## [SPEC RUNTIME §9.3.9, §9.3.9.1; TRANSPORT §3.1, §8.4.3; PLAN-C1, PLAN-C2]
+  ## Validates the requested export, enforces per-listener and aggregate rate,
+  ## concurrency, and association limits, reserves an unpredictable 32-byte
+  ## CSPRNG `admission_id`, evaluates CA `admission_scope`, and returns
+  ## `open_admission_result` with `share_control_connection: false` ALWAYS.
+  ## Every post-export refusal produces uniform `NOT_AUTHORISED`.
+  let recvKey = q.payload
+  let exportBytes = q.hello
+
+  proc releaseEvalSlot() =
+    if st.op != nil and st.op.reserved.getOrDefault("open_eval_slot") == "1":
+      st.op.reserved["open_eval_slot"] = "0"
+      if st.openEvalsInFlightTotal > 0:
+        dec st.openEvalsInFlightTotal
+      let curL = st.openEvalsInFlightPerListener.getOrDefault(recvKey)
+      if curL > 1:
+        st.openEvalsInFlightPerListener[recvKey] = curL - 1
+      elif curL == 1:
+        st.openEvalsInFlightPerListener.del(recvKey)
+
+  proc refuse(why: string) =
+    releaseEvalSlot()
+    st.diagnose("Open Admission Hello refused: " & why)
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+
+  if st.shuttingDown or st.openAdmissionDisabled:
+    refuse("Open Admission is disabled or Runtime is shutting down")
+    return
+  if not st.authorityMode or st.caInst.isNil:
+    refuse("no bound Capability Authority")
+    return
+  let recvEntry = st.remote.listener(recvKey)
+  if recvEntry.isNone or not st.remote.servesRc(recvKey) or
+      profileOf(recvEntry.get.record.address) != RemoteOpenTlsTcp:
+    refuse("receiving listener does not serve Open Admission Runtime Control")
+    return
+  let exportRec = LogosNSRuntimeExportReference.decode(exportBytes).valueOr:
+    refuse("malformed export_reference")
+    return
+  if profileOf(exportRec.listener) != RemoteOpenTlsTcp:
+    refuse("export listener profile is not logos.remote.open.tls-tcp")
+    return
+  let exportKey = addressKey(exportRec.listener)
+  if not st.remote.enabledListener(exportKey) or
+      not st.remote.usableExport(exportKey, exportRec.provider):
+    refuse("export or invocation listener is not enabled")
+    return
+  # Target provider must be a local module instance (NOT facade, NOT Loader)
+  # declaring `accepts_admission_reference: true`.
+  var providerInst: Inst = nil
+  for y in st.instances.values:
+    if y.providerId.len > 0 and y.providerId == exportRec.provider and not st.isLoader(
+      y
+    ):
+      providerInst = y
+      break
+  if providerInst.isNil or not providerInst.acceptsAdmissionReference:
+    refuse("provider does not exist locally or lacks accepts_admission_reference: true")
+    return
+
+  # Enforce finite rate, concurrency, and association limits (first pass only).
+  let firstPass =
+    st.op == nil or st.op.reserved.getOrDefault("open_eval_checked") != "1"
+  if firstPass:
+    let nowNs = st.monoNow
+    let windowStart = nowNs - 1_000_000_000'i64
+    while st.openEvalTimestampsTotal.len > 0 and
+        st.openEvalTimestampsTotal.peekFirst() < windowStart:
+      discard st.openEvalTimestampsTotal.popFirst()
+    if st.openEvalTimestampsTotal.len >= st.limits.openEvalRatePerSecTotal:
+      refuse("aggregate Open Admission evaluation rate limit exceeded")
+      return
+    var lDeque = st.openEvalTimestampsPerListener.getOrDefault(recvKey)
+    while lDeque.len > 0 and lDeque.peekFirst() < windowStart:
+      discard lDeque.popFirst()
+    if lDeque.len >= st.limits.openEvalRatePerSecPerListener:
+      st.openEvalTimestampsPerListener[recvKey] = lDeque
+      refuse("per-listener Open Admission evaluation rate limit exceeded")
+      return
+    let inFlightListener = st.openEvalsInFlightPerListener.getOrDefault(recvKey)
+    if st.openEvalsInFlightTotal >= st.limits.openMaxEvalsTotal or
+        inFlightListener >= st.limits.openMaxEvalsPerListener:
+      refuse("Open Admission outstanding evaluation concurrency limit exceeded")
+      return
+    var liveOnListener = 0
+    for a in st.openAdmissions.values:
+      if not a.closed and a.receivingListener == recvKey:
+        inc liveOnListener
+    if st.openAdmissions.len >= st.limits.openMaxAssociationsTotal or
+        liveOnListener >= st.limits.openMaxAssociationsPerListener:
+      refuse("Open Admission live association limit exceeded")
+      return
+    st.openEvalTimestampsTotal.addLast(nowNs)
+    lDeque.addLast(nowNs)
+    st.openEvalTimestampsPerListener[recvKey] = lDeque
+    inc st.openEvalsInFlightTotal
+    st.openEvalsInFlightPerListener[recvKey] = inFlightListener + 1
+    if st.op != nil:
+      st.op.reserved["open_eval_checked"] = "1"
+      st.op.reserved["open_eval_slot"] = "1"
+
+  # Reserve an unpredictable CSPRNG 32-byte admission_id (preserved across async pass).
+  var consumer =
+    if st.op != nil:
+      st.op.reserved.getOrDefault("open_adm_consumer")
+    else:
+      ""
+  var admId: array[32, byte]
+  if consumer.len == 0:
+    var gotId = false
+    for _ in 0 ..< 8:
+      if not urandom(admId):
+        refuse("CSPRNG failure generating admission_id")
+        return
+      if admId notin st.openAdmissionIds:
+        gotId = true
+        break
+    if not gotId:
+      refuse("could not allocate unique admission_id")
+      return
+    consumer = admissionConsumerId(st.runtimeId, admId)
+    if consumer.len == 0:
+      refuse("cannot construct admission consumer id")
+      return
+    if st.op != nil:
+      st.op.reserved["open_adm_consumer"] = consumer
+  else:
+    let parts = admissionConsumerParts(consumer)
+    if parts.admissionId.len != 32:
+      refuse("invalid reserved admission_id")
+      return
+    for i in 0 ..< 32:
+      admId[i] = parts.admissionId[i]
+
+  let genBefore = st.gen
+  let decided = st.decide(
+    [
+      AuthzRequest(
+        action: aaAdmission,
+        operation: "admission",
+        consumer: consumer,
+        binding: exportBytes,
+        fresh: true,
+      )
+    ]
+  ).valueOr:
+    return
+  releaseEvalSlot()
+  let ans = decided[0]
+  if not ans.allows or ans.source != psAuthority or ans.validUntil.isNone or
+      ans.validUntil.get <= ans.issuedAt or ans.validUntil.get <= st.wallNow:
+    refuse("Capability Authority denied or gave invalid admission_scope decision")
+    return
+  # Re-verify all preconditions after async CA evaluation.
+  if st.shuttingDown or st.openAdmissionDisabled or st.caInst.isNil or
+      st.gen != genBefore or not st.remote.servesRc(recvKey) or
+      not st.remote.usableExport(exportKey, exportRec.provider) or
+      not providerInst.acceptsAdmissionReference or admId in st.openAdmissionIds:
+    refuse("Open Admission preconditions changed during evaluation")
+    return
+  let validUntil = ans.validUntil.get
+  let maxDur = validUntil - ans.issuedAt
+  let remWall = min(validUntil - st.wallNow, maxDur)
+  let maxNs = uint64(high(int64) - st.monoNow) div 1_000_000'u64
+  let clampedMs = min(remWall, maxNs)
+  let monoDeadline = st.monoNow + int64(clampedMs) * 1_000_000'i64
+  if monoDeadline <= st.monoNow:
+    refuse("admission_scope decision already expired")
+    return
+  let resObj = LogosNSRuntimeControlOpenAdmissionResult(
+    admission: LogosNSRuntimeAdmissionReference(
+      target_runtime: st.runtimeId, admission_id: @admId
+    ),
+    `export`: exportRec,
+    valid_until: validUntil,
+    # [SPEC RUNTIME §9.3.9.1; TRANSPORT §8.4.3.1; PLAN-C2] ALWAYS false on
+    # `logos.remote.open.tls-tcp` (true is valid ONLY for `logos.remote.open.quic`).
+    share_control_connection: false,
+  )
+  let resBytes = encode(resObj).valueOr:
+    refuse("cannot encode open_admission_result")
+    return
+  inc st.remoteNext
+  let token = "remote-" & $st.remoteNext
+  let adm = OpenAdmission(
+    token: token,
+    controlRun: q.controlRun,
+    controlConnId: q.controlConnId,
+    admissionId: admId,
+    consumer: consumer,
+    receivingListener: recvKey,
+    exportListener: exportKey,
+    exportBytes: exportBytes,
+    exportRec: exportRec,
+    provider: exportRec.provider,
+    providerInstance: providerInst.id,
+    decisionId: ans.decisionId,
+    authorityGen: genBefore,
+    validUntilWallMs: validUntil,
+    monoDeadline: monoDeadline,
+    reauth: raNone,
+  )
+  st.openAdmissions[token] = adm
+  st.openAdmissionIds.incl(admId)
+  st.remoteConns[token] = RemoteConn(
+    inst: Inst(id: consumer, state: msReady), key: recvKey, openAdmission: adm
+  )
+  st.diagnose(
+    "Open Admission " & token & " admitted for provider " & adm.provider &
+      " valid_until=" & $validUntil
+  )
+  q.reply.answer(Reply(id: token, name: consumer, bytes: resBytes))
+
+proc openRoutePrep(st: State, q: Request) =
+  ## [SPEC TRANSPORT §8.4.3.4; PLAN-C3] Validates an Open Admission provider
+  ## Hello ticket WITHOUT consuming it and builds the 32-byte
+  ## `BLAKE3-256(cbor(open-provider-proof-context))` digest plus the live
+  ## Control listener `(controlRun, controlConnId)`.
+  if st.shuttingDown or st.openAdmissionDisabled:
+    st.diagnose("openRoutePrep refused: shuttingDown or disabled")
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let key = q.payload
+  let validated = st.tickets.validate(q.hello, st.monoNow)
+  if validated.isErr:
+    st.diagnose("openRoutePrep refused: ticket validate err")
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let tb = validated.get
+  if tb.openAdmissionToken.len == 0 or tb.endpoint != listenerEndpoint(key) or
+      tb.provider != q.module:
+    st.diagnose(
+      "openRoutePrep refused: binding mismatch tok=" & tb.openAdmissionToken &
+        " epMatch=" & $(tb.endpoint == listenerEndpoint(key)) & " prov=" & tb.provider &
+        " vs " & q.module
+    )
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let adm = st.openAdmissions.getOrDefault(tb.openAdmissionToken)
+  if adm.isNil or adm.closed:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  st.expireOpenAdmissionIfDue(adm)
+  if adm.closed or adm.reauth != raNone:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let r = st.route(tb.route)
+  if r.isNil or r.mode != rmRemoteTransport or r.listener != key or
+      r.openAdmissionToken != adm.token:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  st.expireIfDue(r)
+  if r.state != rtReady or r.reauth != raNone:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let admRefBytes = encode(
+    LogosNSRuntimeAdmissionReference(
+      target_runtime: st.runtimeId, admission_id: @(adm.admissionId)
+    )
+  ).valueOr:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let routeAccessBytes = encode(r.access).valueOr:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let ctxDigest = openProviderProofContextDigest(
+    admRefBytes,
+    adm.exportBytes,
+    r.id,
+    r.selected.root,
+    routeAccessBytes,
+    blake3(q.hello),
+    q.channel,
+  ).valueOr:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  q.reply.answer(
+    Reply(
+      id: adm.token,
+      bytes: @ctxDigest,
+      controlRun: adm.controlRun,
+      controlConnId: adm.controlConnId,
+    )
+  )
+
+proc openRouteAdmit(st: State, q: Request) =
+  ## [SPEC TRANSPORT §3.1, §8.1.1, §8.4.3.4; PLAN-C3] Runs AFTER constant-time
+  ## exporter proof verification succeeded: checks Hello `schema` (`VERSION_MISMATCH`
+  ## without consuming ticket), rechecks live admission, route, export, and
+  ## `accepts_admission_reference`, atomically redeems the ticket, and mints the leg.
+  if st.shuttingDown or st.openAdmissionDisabled:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let key = q.payload
+  let validated = st.tickets.validate(q.hello, st.monoNow)
+  if validated.isErr:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let tb = validated.get
+  if tb.openAdmissionToken.len == 0 or tb.openAdmissionToken != q.attempt or
+      tb.endpoint != listenerEndpoint(key) or tb.provider != q.module:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  # [SPEC TRANSPORT §3.1] Schema check comes AFTER token/proof check and BEFORE
+  # atomic redemption; schema mismatch fails VERSION_MISMATCH without consuming ticket!
+  if not q.rebuilt or q.root != tb.contract:
+    q.reply.answerError(
+      ecVersionMismatch, "the Hello schema is not the selected contract"
+    )
+    return
+  let adm = st.openAdmissions.getOrDefault(tb.openAdmissionToken)
+  if adm.isNil or adm.closed:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  st.expireOpenAdmissionIfDue(adm)
+  if adm.closed or adm.reauth != raNone:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let r = st.route(tb.route)
+  if r.isNil or r.mode != rmRemoteTransport or r.listener != key or
+      r.openAdmissionToken != adm.token:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  st.expireIfDue(r)
+  if r.state != rtReady or r.reauth != raNone:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let l = st.remote.listener(key)
+  if l.isNone or not st.remote.enabledListener(key) or
+      not st.remote.usableExport(key, r.provider):
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  if refusesMarked(profileOf(l.get.record.address), r.access, r.selected):
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let p = st.instances.getOrDefault(r.providerInstance)
+  let target = st.sv.endpoints.getOrDefault(r.endpoint.get(0))
+  if p.isNil or p.state != msReady or not p.acceptsAdmissionReference or target.isNil or
+      target.state != esServing or p.id & "/" & p.current != target.realization:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  let redeemed = st.tickets.redeem(q.hello, st.monoNow)
+  if redeemed.isErr:
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
+  inc st.remoteNext
+  let token = "rs-" & $st.remoteNext
+  let b = redeemed.get
+  let leg = legBindingOf(b, target.callee.endpoint, target.module, token)
+  let t = st.tickets.issue(
+    leg, st.monoNow, min(leg.expires.get(high(int64)), adm.monoDeadline)
+  )
+  var hello = Opt.none(seq[byte])
+  if t.isOk:
+    let h = helloRequest(target.module, t.get, b.contract)
+    if h.isOk:
+      hello = Opt.some(h.get)
+  if hello.isNone:
+    discard st.tickets.revoke(
+      proc(x: RouteBinding): bool =
+        x.leg == token
+    )
+    st.diagnose(
+      "no local leg could be made for Open Admission session of route " & r.id
+    )
+    q.reply.answerError(ecModule, "the provider's endpoint cannot be reached")
+    return
+  var wallExp = adm.validUntilWallMs
+  if b.validUntil.isSome and b.validUntil.get > 0:
+    wallExp = min(wallExp, uint64(b.validUntil.get))
+  st.remoteSessions[token] = RemoteSession(
+    token: token,
+    route: r.id,
+    key: key,
+    binding: b,
+    channel: q.channel,
+    certDeadlineMs: q.certDeadlineMs,
+    expiresAtWallMs: Opt.some(wallExp),
+  )
+  st.diagnose(
+    "Open Admission remote session " & token & " of route " & r.id & " admitted for " &
+      consumerLabel(st.runtimeId, b.consumer)
+  )
+  q.reply.answer(Reply(id: token, bytes: hello.get, legPath: target.ep.path))
+
+proc setOpenAdmissionEnabled(st: State, q: Request) =
+  ## [SPEC RUNTIME §9.3.9] Runtime-wide Open Admission switch. Turning it off
+  ## immediately blocks new admissions and withdraws existing ones with
+  ## `authority-revoked`.
+  st.openAdmissionDisabled = not q.rebuilt
+  if st.openAdmissionDisabled:
+    var victims: seq[OpenAdmission]
+    for adm in st.openAdmissions.values:
+      if not adm.closed:
+        victims.add(adm)
+    for adm in victims:
+      st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
+  q.reply.answer(Reply())
+
 proc remoteHello(st: State, q: Request) =
   ## [SPEC RUNTIME l.1691-1699, l.2738-2747; G413] Admits a remote Runtime
   ## Control connection whose Hello the remote judge checked (the peer, the
@@ -9950,6 +10737,14 @@ proc remoteClosed(st: State, q: Request) =
   if rs != nil:
     st.endRemoteSession(rs, "its connection closed", close = false)
   else:
+    let adm = st.openAdmissions.getOrDefault(q.attempt)
+    if adm != nil:
+      let cause =
+        if st.wallNow >= adm.validUntilWallMs or st.monoNow >= adm.monoDeadline:
+          rfAuthorityExpired
+        else:
+          rfAuthorityRevoked
+      st.withdrawOpenAdmission(adm, cause, closeConn = false)
     st.clearRemoteRcSubs(q.attempt)
     st.remoteConns.del(q.attempt)
   q.reply.answer(Reply())
@@ -10092,7 +10887,9 @@ func validateRemoteRenewalBinding*(
   if tb.route != rs.route or tb.consumer != rs.binding.consumer or
       tb.provider != rs.binding.provider or tb.contract != rs.binding.contract or
       tb.endpoint != listenerEndpoint(rs.key) or
-      tb.sourceRuntime != rs.binding.sourceRuntime or tb.access != rs.binding.access:
+      tb.sourceRuntime != rs.binding.sourceRuntime or
+      tb.openAdmissionToken != rs.binding.openAdmissionToken or
+      tb.access != rs.binding.access:
     return false
   true
 
@@ -10138,6 +10935,19 @@ proc remoteRouteRenew(st: State, q: Request) =
   if not validateRemoteRenewalBinding(rs, tb, q.payload):
     q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
     return
+  var openAdm: OpenAdmission = nil
+  if rs.binding.openAdmissionToken.len > 0:
+    if st.openAdmissionDisabled:
+      q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+      return
+    openAdm = st.openAdmissions.getOrDefault(rs.binding.openAdmissionToken)
+    if openAdm.isNil or openAdm.closed:
+      q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+      return
+    st.expireOpenAdmissionIfDue(openAdm)
+    if openAdm.closed or openAdm.reauth != raNone:
+      q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+      return
   let r = st.route(rs.route)
   if r == nil or r.mode != rmRemoteTransport or r.listener != rs.key:
     q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
@@ -10171,6 +10981,10 @@ proc remoteRouteRenew(st: State, q: Request) =
       p.id & "/" & p.current != target.realization:
     q.reply.answerError(ecNotReady, "the provider is not serving")
     return
+  if openAdm != nil and not p.acceptsAdmissionReference:
+    st.withdrawOpenAdmission(openAdm, rfAuthorityRevoked)
+    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    return
   if st.authorityMode and tb.decision != r.decisionId:
     q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
     return
@@ -10182,6 +10996,8 @@ proc remoteRouteRenew(st: State, q: Request) =
   var succWallMs = uint64(tb.validUntil.get)
   if r.expiresAt.isSome:
     succWallMs = min(succWallMs, r.expiresAt.get)
+  if openAdm != nil:
+    succWallMs = min(succWallMs, openAdm.validUntilWallMs)
   if rs.certDeadlineMs.isSome:
     succWallMs = min(succWallMs, rs.certDeadlineMs.get)
   if succWallMs <= wallNow:
@@ -10197,6 +11013,8 @@ proc remoteRouteRenew(st: State, q: Request) =
     succMono = min(succMono, tb.expires.get)
   if r.monoDeadline.isSome:
     succMono = min(succMono, r.monoDeadline.get)
+  if openAdm != nil:
+    succMono = min(succMono, openAdm.monoDeadline)
   if succMono <= monoNow:
     q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
     return
@@ -11036,6 +11854,13 @@ proc rc(st: State, q: Request) =
   let x = st.caller(q).valueOr:
     q.reply.answerError(error.code, error.message)
     return
+  if x.id.isAdmissionConsumer:
+    # [SPEC RUNTIME §9.3.9.3] On an Open Admission Control association, ONLY
+    # establish_route, renew_route, and close_route are authorized; get_self and
+    # all other RC methods MUST fail with NOT_AUTHORISED.
+    if q.rc.m notin {rmEstablishRoute, rmRenewRoute, rmCloseRoute}:
+      q.reply.answerError(ecNotAuthorised, "not authorised")
+      return
   if x.id.isForwarded:
     case q.rc.m
     of rmGetExecutionPermissions, rmReportFailure:
@@ -13456,7 +14281,7 @@ proc consumerLive(st: State, r: Route, attempt: string): bool =
   ## Whether the consumer of `r` that `attempt` names is live: a local
   ## instance at that attempt, loaded or ready; [G414] for a forwarded
   ## consumer, the remote session `attempt` of `r`, not ended.
-  if r.consumer.isForwarded:
+  if r.consumer.isRemoteConsumer:
     let rs = st.remoteSessions.getOrDefault(attempt)
     return rs != nil and rs.route == r.id and not rs.ended
   let x = st.instances.getOrDefault(r.consumer)
@@ -13553,26 +14378,29 @@ proc admit(st: State, q: Request) =
     # the call's until it ends.
     host = p.hostOf
     retain(cast[Host](host))
-  q.reply.answer(
-    Reply(
-      admission: Admission(
-        host: host,
-        dispatch: b.dispatch,
-        free: b.free,
-        context: b.context,
-        access: p.services,
-        provider: p.id,
-        route: r.id,
-        ticket: ticket,
-        runtimeId: consumerParts(st.runtimeId, r.consumer).runtime,
-        consumer: r.consumer,
-        asyncApi: b.asyncApi,
-        authority: st.isAuthorityContract(r.selected),
-        capture: capture,
-        acceptsAdmissionReference: p.acceptsAdmissionReference,
-      )
-    )
+  var adm = Admission(
+    host: host,
+    dispatch: b.dispatch,
+    free: b.free,
+    context: b.context,
+    access: p.services,
+    provider: p.id,
+    route: r.id,
+    ticket: ticket,
+    runtimeId: consumerParts(st.runtimeId, r.consumer).runtime,
+    consumer: r.consumer,
+    asyncApi: b.asyncApi,
+    authority: st.isAuthorityContract(r.selected),
+    capture: capture,
+    acceptsAdmissionReference: p.acceptsAdmissionReference,
   )
+  if r.consumer.isAdmissionConsumer:
+    let ap = admissionConsumerParts(r.consumer)
+    adm.hasAdmission = true
+    adm.admissionTargetRuntime = ap.targetRuntime
+    for i in 0 ..< min(32, ap.admissionId.len):
+      adm.admissionId[i] = ap.admissionId[i]
+  q.reply.answer(Reply(admission: adm))
 
 proc observeEnd(st: State, q: Request) =
   ## [SPEC INTERFACE §2.5 l.1445-1459] Installed in order with termination.
@@ -14496,7 +15324,7 @@ proc deliverConn(st: State, q: Request) =
         s.isNil or s.ended or s.draining or not s.subscribed(name):
       skip()
   let live =
-    if r.consumer.isForwarded:
+    if r.consumer.isRemoteConsumer:
       s != nil and st.consumerLive(r, s.consumerAttempt)
     else:
       let c = st.instances.getOrDefault(r.consumer)
@@ -14742,6 +15570,11 @@ proc remoteRcSubscribe(st: State, q: Request) =
   ## consumer to a Runtime Control event on its admitted connection.
   let x = st.caller(q).valueOr:
     q.reply.answerError(error.code, error.message)
+    return
+  if x.id.isAdmissionConsumer:
+    # [SPEC RUNTIME §9.3.9.3] All Runtime Control subscriptions are forbidden on
+    # Open Admission Control associations (`NOT_AUTHORISED`).
+    q.reply.answerError(ecNotAuthorised, "not authorised")
     return
   let event = rcEventOf(q.bare).valueOr:
     q.reply.answerError(ecNotAuthorised, q.bare & " is not a Runtime Control event")
@@ -15712,6 +16545,14 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     st.remoteRouteHello(q)
   of rqRemoteRouteRenew:
     st.remoteRouteRenew(q)
+  of rqOpenAdmissionHello:
+    st.openAdmissionHello(q)
+  of rqOpenRoutePrep:
+    st.openRoutePrep(q)
+  of rqOpenRouteAdmit:
+    st.openRouteAdmit(q)
+  of rqSetOpenAdmissionEnabled:
+    st.setOpenAdmissionEnabled(q)
   of rqConnectRemoteAuth:
     st.connectRemoteAuth(q)
   of rqMaterializeRemote:

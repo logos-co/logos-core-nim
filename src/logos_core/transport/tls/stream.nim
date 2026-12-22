@@ -58,6 +58,14 @@ type
     body: seq[byte] ## the frame being read, allocated at its declared length
     bodyLen: int ## bytes of `body` filled
     inBody: bool
+    firstReadPending: bool
+      ## [SPEC TRANSPORT §2.1, §8.4.3] Enforce `cfg.firstFrameLimit` (8 KiB) on
+      ## the first frame received before restoring `cfg.frameLimit`.
+    firstWritePending: bool
+      ## [SPEC TRANSPORT §2.1, §8.4.3] Enforce `cfg.firstFrameLimit` (8 KiB) on
+      ## the first frame sent before restoring `cfg.peerFrameLimit`.
+    profile: string
+      ## Transport profile (`TlsTcpProfile` or `TlsOpenTcpProfile`) for trust rechecks.
     framingError: string
     ready: Deque[TlsFrame]
     readBuf: seq[byte]
@@ -140,6 +148,9 @@ proc newStream(
     inEvent: newAsyncEvent(),
     spaceEvent: newAsyncEvent(),
     outLock: newAsyncLock(),
+    firstReadPending: cfg.firstFrameLimit > 0,
+    firstWritePending: cfg.firstFrameLimit > 0,
+    profile: (if cfg.alpn.len > 0: cfg.alpn else: TlsTcpProfile),
     ready: initDeque[TlsFrame](),
     readBuf: newSeq[byte](16 * 1024),
     binding: @[],
@@ -420,6 +431,18 @@ proc takeChannelBinding*(s: TlsStream): Result[seq[byte], string] =
   s.bindingTaken = true
   ok(s.binding)
 
+proc exportKeyingMaterial*(
+    s: TlsStream, label: string, context: openArray[byte], outLen = OpenProviderProofLen
+): Result[seq[byte], string] =
+  ## [SPEC TRANSPORT §8.4.3.4; PLAN-C3] Derives RFC 8446 §7.5 TLS 1.3 exporter
+  ## bytes from this live established TLS stream.
+  if s == nil or s.closed or s.closing or s.certHasExpired():
+    return err("closed")
+  s.engine.exportKeyingMaterial(label, context, outLen)
+
+proc profile*(s: TlsStream): string =
+  if s == nil: TlsTcpProfile else: s.profile
+
 proc close*(s: TlsStream) {.async: (raises: []).} =
   ## close_notify when the connection is still sound, then the transport.
   if s.closed or s.closing:
@@ -459,9 +482,12 @@ proc absorb(s: TlsStream, data: openArray[byte]): Result[void, string] =
       if s.prefixLen < 4:
         break
       s.prefixLen = 0
-      let n = parsePrefix(s.prefix, s.cfg.frameLimit)
+      let activeLimit =
+        if s.firstReadPending: s.cfg.firstFrameLimit else: s.cfg.frameLimit
+      let n = parsePrefix(s.prefix, activeLimit)
       if n.isErr:
         return err("a frame of " & $n.error.declared & " bytes is over the limit")
+      s.firstReadPending = false
       s.body = newSeq[byte](int(n.get))
       s.bodyLen = 0
       s.inBody = true
@@ -537,14 +563,17 @@ proc sealFrame(s: TlsStream, body: openArray[byte]): Result[void, string] =
     return err("closed")
   if s.framingError.len > 0:
     return err(s.framingError)
-  if not fits(body.len, s.cfg.peerFrameLimit):
+  let activePeerLimit =
+    if s.firstWritePending: s.cfg.firstFrameLimit else: s.cfg.peerFrameLimit
+  if not fits(body.len, activePeerLimit):
     return err("a frame of " & $body.len & " bytes is over the peer's limit")
   let retained = s.outputRetained
   if retained > 0 and retained + body.len > s.cfg.writeBound:
     return err("output bound: " & $retained & " bytes wait to be sent")
-  var f = frame(body, s.cfg.peerFrameLimit)
+  var f = frame(body, activePeerLimit)
   if f.isErr:
     return err("a frame of " & $body.len & " bytes is over the peer's limit")
+  s.firstWritePending = false
   let written = s.engine.writeApp(f.get)
   wipe(f.get)
   written
@@ -597,8 +626,21 @@ when defined(posix):
     else:
       discard fd
 
+  proc setKeepAlive(fd: cint) =
+    ## [SPEC TRANSPORT §8.4.3.1; PLAN-C4] Enable TCP `SO_KEEPALIVE` on Open
+    ## Admission Control sockets so idle connections survive provider traffic.
+    if fd >= 0:
+      var one: cint = 1
+      discard px.setsockopt(
+        px.SocketHandle(fd),
+        px.SOL_SOCKET,
+        px.SO_KEEPALIVE,
+        addr one,
+        px.SockLen(sizeof(one)),
+      )
+
 proc connectTcp(
-    address: TlsTcpAddress
+    address: TlsTcpAddress, keepAlive = false
 ): Future[Result[StreamTransport, string]] {.async: (raises: [CancelledError]).} =
   ## Tries `host`'s addresses in resolver order while TCP connect fails.
   var addrs: seq[TransportAddress] = @[]
@@ -612,6 +654,8 @@ proc connectTcp(
       let tr = await connect(ta, flags = {SocketFlags.TcpNoDelay})
       when defined(posix):
         setNoSigpipe(cint(tr.fd))
+        if keepAlive:
+          setKeepAlive(cint(tr.fd))
       return ok(tr)
     except TransportError as x:
       last = "cannot connect to " & $ta & ": " & x.msg
@@ -640,7 +684,9 @@ proc connect*(
   var trr = Result[StreamTransport, string].err("not connected")
   var timedOut = false
   try:
-    trr = await connectTcp(address).wait(milliseconds(config.handshakeTimeoutMs))
+    trr = await connectTcp(address, keepAlive = config.keepAlive).wait(
+      milliseconds(config.handshakeTimeoutMs)
+    )
   except AsyncTimeoutError:
     timedOut = true
     trr = Result[StreamTransport, string].err(
@@ -731,6 +777,8 @@ proc acceptLoop(l: TlsListener) {.async: (raises: []).} =
       return
     when defined(posix):
       setNoSigpipe(cint(tr.fd))
+      if l.cfg.keepAlive:
+        setKeepAlive(cint(tr.fd))
     if l.handshaking.len >= l.cfg.maxHandshakes or l.tasks.len >= l.cfg.maxConnections:
       # Over a bound (TRANSPORT §8.6): closed at once, unread.
       inc l.refusedOverBound
@@ -779,6 +827,8 @@ when defined(posix):
           c, px.IPPROTO_TCP, px.TCP_NODELAY, unsafeAddr one, px.SockLen(sizeof(one))
         )
         setNoSigpipe(cint(c))
+        if l.cfg.keepAlive:
+          setKeepAlive(cint(c))
         discard px.fcntl(cint(c), px.F_SETFD, px.FD_CLOEXEC)
         # Linux does not pass O_NONBLOCK on from the listening socket.
         let fl = px.fcntl(cint(c), px.F_GETFL)
@@ -813,6 +863,9 @@ elif defined(windows):
       inEvent: newAsyncEvent(),
       spaceEvent: newAsyncEvent(),
       outLock: newAsyncLock(),
+      firstReadPending: cfg.firstFrameLimit > 0,
+      firstWritePending: cfg.firstFrameLimit > 0,
+      profile: (if cfg.alpn.len > 0: cfg.alpn else: TlsTcpProfile),
       ready: initDeque[TlsFrame](),
       readBuf: newSeq[byte](16 * 1024),
       binding: @[],
@@ -907,7 +960,7 @@ proc serveAdopted*(
   ?config.check()
   if ctx == nil or ctx.role != tlsServer:
     return err("a listener needs a server context")
-  if peerCheck == nil or signer == nil or onStream == nil:
+  if (ctx.requireClientCert and peerCheck == nil) or signer == nil or onStream == nil:
     return err("a listener needs a peer check, a signer and a handler")
   when defined(posix):
     let flags = px.fcntl(fd, px.F_GETFL)
@@ -964,7 +1017,7 @@ proc serve*(
   ?config.check()
   if ctx == nil or ctx.role != tlsServer:
     return err("a listener needs a server context")
-  if peerCheck == nil or signer == nil or onStream == nil:
+  if (ctx.requireClientCert and peerCheck == nil) or signer == nil or onStream == nil:
     return err("a listener needs a peer check, a signer and a handler")
   var server: StreamServer = nil
   try:
@@ -1063,8 +1116,12 @@ proc recheckTrust*(
   var victims: seq[TlsStream] = @[]
   for s in r.streams:
     let p = s.engine.peer
+    if p.runtime.len == 0:
+      # Server-side Open Admission stream: client is unauthenticated (no trust record).
+      continue
+    let streamProf = if s.profile.len > 0: s.profile else: profile
     if not snap.stillAuthorizes(
-      p.runtime, p.anchor, p.spki, p.certDer, profile, requireUniqueSpki
+      p.runtime, p.anchor, p.spki, p.certDer, streamProf, requireUniqueSpki
     ):
       victims.add(s)
   for s in victims:

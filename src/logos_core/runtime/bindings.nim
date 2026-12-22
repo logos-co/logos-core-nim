@@ -152,10 +152,36 @@ proc rcConnectRemoteOp(
     )
   if isOpenAdmissionProfile(profile) and inp.admission.isNone:
     return status(ecInvalidParams, "admission is required under Open Admission")
-  if inp.admission.isSome and inp.admission.get.listener.profileOf != profile:
-    return status(
-      ecInvalidParams, "admission listener profile does not match address profile"
-    )
+  if inp.admission.isSome:
+    let adm = inp.admission.get
+    if adm.listener.transportConflicts:
+      return status(
+        ecInvalidParams,
+        "admission listener does not match the profile its transport selects",
+      )
+    if adm.listener.profileOf != profile:
+      return status(
+        ecInvalidParams, "admission listener profile does not match address profile"
+      )
+    case adm.listener.kind
+    of ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
+      let la = adm.listener.arm_logos_NS_runtime_Tls_tcp_runtime_address
+      if la.port == 0:
+        return status(ecInvalidParams, "admission listener port 0 names no listener")
+      if la.server_name.isSome and la.server_name.get.len > 0 and
+          checkServerName(la.server_name.get).isErr:
+        return status(
+          ecInvalidParams, "admission listener server_name is not a valid DNS host name"
+        )
+    of ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address:
+      let la = adm.listener.arm_logos_NS_runtime_Quic_runtime_address
+      if la.port == 0:
+        return status(ecInvalidParams, "admission listener port 0 names no listener")
+      if la.server_name.isSome and la.server_name.get.len > 0 and
+          checkServerName(la.server_name.get).isErr:
+        return status(
+          ecInvalidParams, "admission listener server_name is not a valid DNS host name"
+        )
   var
     host: string
     port: uint16
@@ -998,9 +1024,9 @@ proc hookConnectRemote(
   st.targetRuntime = fixed(targetRuntime)
   outBinding.vtable = addr remoteRcVtable
   outBinding.state = st
-  # Mutual Runtime Enrollment leaves `outAdmissionValidUntil` at 0.
+  # Mutual Runtime Enrollment writes 0; Open Admission writes `valid_until > 0`.
   if outAdmissionValidUntil != nil:
-    outAdmissionValidUntil[] = 0'u64
+    outAdmissionValidUntil[] = opened.validUntil
   LogosResult()
 
 proc hookMaterializeLocal(

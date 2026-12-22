@@ -39,6 +39,7 @@ const
   RemoteExposureFormat* = "logos-core-nim.remote-exposure.v2"
     ## [Owner A3] v2 rejects pre-513c8faa v1 exposure stores fail-closed.
   RemoteTlsTcpProfile* = "logos.remote.tls-tcp"
+  RemoteOpenTlsTcpProfile* = "logos.remote.open.tls-tcp"
   MaxRemoteTrustBytes* = 16_842_752 ## matches lcn.app_remote snapshot max
   MaxExposureBytes* = 16 * 1024 * 1024
 
@@ -209,7 +210,10 @@ type
 
   TrustPlan* = object
     effectiveSnapshot*: seq[byte] ## encoded `LcnRchMessage` (`lcn_Rch_snapshot`)
-    effectiveEnrolled*: seq[string] ## ascending `rsActive` runtime ids
+    effectiveEnrolled*: seq[string]
+      ## ascending `rsActive` runtime ids (Mutual Enrollment)
+    effectiveOpenTrusted*: seq[string]
+      ## ascending `rsActive` runtime ids (Open Admission)
     needsWrite*: bool
     markBytes*: seq[byte]
 
@@ -487,7 +491,7 @@ proc planTrustMark*(
 
   var effSnapRecs: seq[LcnRchRecord]
   for mr in effectiveRecords:
-    if mr.profile == RemoteTlsTcpProfile:
+    if mr.profile in [RemoteTlsTcpProfile, RemoteOpenTlsTcpProfile]:
       effSnapRecs.add(mr.rec)
   let effSnap =
     LcnRchSnapshot(revision: snap.revision, anchors: canonAnchors, records: effSnapRecs)
@@ -496,10 +500,15 @@ proc planTrustMark*(
   let effBytes = toMessage(effSnap).encode().valueOr:
       return err("effective remote snapshot failed encoding: " & error)
   var enrolled: seq[string]
-  for id in parsedEff.runtimes:
-    let rec = parsedEff.record(id)
+  for id in parsedEff.runtimes(RemoteTlsTcpProfile):
+    let rec = parsedEff.record(id, RemoteTlsTcpProfile)
     if rec.isSome and rec.get.status == rsActive:
       enrolled.add(id)
+  var openTrusted: seq[string]
+  for id in parsedEff.runtimes(RemoteOpenTlsTcpProfile):
+    let rec = parsedEff.record(id, RemoteOpenTlsTcpProfile)
+    if rec.isSome and rec.get.status == rsActive:
+      openTrusted.add(id)
   let mark = TrustMark(
     revision: snap.revision,
     digest: @(blake3(effBytes)),
@@ -511,6 +520,7 @@ proc planTrustMark*(
     TrustPlan(
       effectiveSnapshot: effBytes,
       effectiveEnrolled: enrolled,
+      effectiveOpenTrusted: openTrusted,
       needsWrite: needsWrite,
       markBytes: (if needsWrite: encodeTrustMark(mark) else: @[]),
     )

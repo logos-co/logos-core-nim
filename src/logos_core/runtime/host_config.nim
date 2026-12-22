@@ -35,7 +35,7 @@ from ../remote/carrier import snapshotOf
 import ../remote/carrier_types
 import ../transport/tls/trust
 import logos_sdk_common/contracts/rc_types
-from ./rcaddress import mismatching
+from ./rcaddress import mismatching, RemoteTlsTcp, RemoteOpenTlsTcp
 from ./remoterecords import addressKey, isQuic
 from ./remotepersist import MaxRemoteTrustBytes, readPrivateFile
 from ../directstatic import DirectStaticOnly, DirectStaticRule, InProcessRemote
@@ -175,7 +175,8 @@ type
     ## configured remote-module facade provider records.
     snapshot*: seq[byte] ## the `lcn.rch_snapshot` body
     inProcess*: Opt[RemoteInProcessConfig]
-    enrolled*: seq[string] ## ascending
+    enrolled*: seq[string] ## ascending (`logos.remote.tls-tcp`)
+    openTrusted*: seq[string] ## ascending (`logos.remote.open.tls-tcp`)
     listeners*: seq[LogosNSRuntimeControlRemoteListenerRecord]
     exports*: seq[LogosNSRuntimeControlProviderExportRecord]
     facades*: seq[RemoteFacadeConfig]
@@ -1124,10 +1125,14 @@ proc checkRemote(
     process_start_timeout_ms, "process_start_timeout_ms", MinProcessStartTimeoutMs,
     MaxProcessStartTimeoutMs, rc.processStartTimeoutMs,
   )
-  for id in t.runtimes:
-    let e = t.record(id)
+  for id in t.runtimes(RemoteTlsTcp):
+    let e = t.record(id, RemoteTlsTcp)
     if e.isSome and e.get.status == rsActive:
       rc.enrolled.add(id)
+  for id in t.runtimes(RemoteOpenTlsTcp):
+    let e = t.record(id, RemoteOpenTlsTcp)
+    if e.isSome and e.get.status == rsActive:
+      rc.openTrusted.add(id)
   var seen = initHashSet[seq[byte]]()
   for l in x.listeners.get(@[]):
     let v = ?asRc(l, LogosNSRuntimeControlRemoteListenerRecord)

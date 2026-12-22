@@ -46,10 +46,12 @@ import chronos
 import chronos/threadsync
 import results
 import logos_sdk_common/base/[perthread, utf8clip]
+import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/iface/outcome
 import ../remote/[carrier, leg, listener_core, target_core]
 import ../transport/io/[api, peercred, sock, watch]
 import ../transport/tls/[engine, params, signing, trust]
+import ./rcaddress
 import ./plumbing except Request
 import ./tport
 
@@ -408,6 +410,7 @@ type LoopState = ref object
   sup: InProcSupervisor
   trust: TrustSnapshot
   serverCtx: TlsContext
+  openServerCtx: TlsContext
   clientCtx: TlsContext
   nextRunId: uint64
   listeners: Table[seq[byte], InProcListener]
@@ -483,7 +486,8 @@ proc handleListenerEmit(st: LoopState, lst: InProcListener, m: LcnRchMessage) =
     let r = failureOf(m.arm_lcn_Rch_handshake_failed)
     if r.isOk and st.sup.engine != nil:
       st.sup.engine.diagnose(failedListenerText(lst.name, r.get.failure, r.get.count))
-  of K.lcn_Rch_hello_judge, K.lcn_Rch_rc_in, K.lcn_Rch_conn_closed:
+  of K.lcn_Rch_hello_judge, K.lcn_Rch_rc_in, K.lcn_Rch_conn_closed,
+      K.lcn_Rch_exported_key:
     if lst.stopping:
       return
     let body = m.encode().valueOr:
@@ -607,9 +611,37 @@ proc startOneListener(
       await sup.openInProcLeg(l)
     let sayFn: ListenerSayFn = proc(msg: string) {.gcsafe, raises: [].} =
       sup.note(msg)
+    var listenerProfile = TlsTcpProfile
+    let decodedAddr = LogosNSRuntimeRemoteListenerAddress.decode(key)
+    if decodedAddr.isOk:
+      listenerProfile = profileOf(decodedAddr.get)
+    let isOpen = listenerProfile == TlsOpenTcpProfile
+    var lstCfg = sup.tls
+    var lstCtx = st.serverCtx
+    if isOpen:
+      if st.openServerCtx.isNil:
+        discard fdClose(listenFd)
+        lst.client.close()
+        st.sup.answerReply(
+          reply,
+          ecTransport,
+          message = "in-process Open Admission TLS context unavailable",
+        )
+        return
+      lstCtx = st.openServerCtx
+      lstCfg.alpn = TlsOpenTcpProfile
+      lstCfg.firstFrameLimit = OpenFirstFrameLimit
+      lstCfg.keepAlive = true
     let coreRes = startAdopted(
-      listenFd, st.serverCtx, st.trust, lst.client.signer, sup.tls, emitFn, openLegFn,
+      listenFd,
+      lstCtx,
+      st.trust,
+      lst.client.signer,
+      lstCfg,
+      emitFn,
+      openLegFn,
       sayFn,
+      openAdmission = isOpen,
     )
     if coreRes.isErr:
       discard fdClose(listenFd)
@@ -733,6 +765,8 @@ proc handlePost(st: LoopState, run: uint64, bodies: seq[seq[byte]]) =
         lst.core.sendRcOut(m.arm_lcn_Rch_rc_out)
       of K.lcn_Rch_close_conn:
         lst.core.closeConn(m.arm_lcn_Rch_close_conn.id)
+      of K.lcn_Rch_export_key:
+        lst.core.exportKey(m.arm_lcn_Rch_export_key)
       else:
         discard
     return
@@ -779,6 +813,9 @@ proc stopAll(st: LoopState) {.async: (raises: []).} =
   if st.serverCtx != nil:
     st.serverCtx.free()
     st.serverCtx = nil
+  if st.openServerCtx != nil:
+    st.openServerCtx.free()
+    st.openServerCtx = nil
   if st.clientCtx != nil:
     st.clientCtx.free()
     st.clientCtx = nil
@@ -913,8 +950,16 @@ proc runInProcLoop(s: InProcSupervisor) =
   if snapMsg.isOk and snapMsg.get.kind == LcnRchMessageKind.lcn_Rch_snapshot:
     trust = snapshotOf(snapMsg.get.arm_lcn_Rch_snapshot).get(nil)
   let serverCtx = newTlsContext(tlsServer, certBytes).get(nil)
+  let openServerCtx =
+    newOpenServerTlsContext(certBytes, alpn = TlsOpenTcpProfile).get(nil)
   let clientCtx = newTlsContext(tlsClient, certBytes).get(nil)
-  let st = LoopState(sup: s, trust: trust, serverCtx: serverCtx, clientCtx: clientCtx)
+  let st = LoopState(
+    sup: s,
+    trust: trust,
+    serverCtx: serverCtx,
+    openServerCtx: openServerCtx,
+    clientCtx: clientCtx,
+  )
   curLoopState = st
   st.armPump()
   while not (s.stopDone.load(moAcquire) and s.exitLoop.load(moAcquire)):
@@ -928,6 +973,8 @@ proc runInProcLoop(s: InProcSupervisor) =
   curLoopState = nil
   if serverCtx != nil:
     free(serverCtx)
+  if openServerCtx != nil:
+    free(openServerCtx)
   if clientCtx != nil:
     free(clientCtx)
 

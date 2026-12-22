@@ -269,7 +269,7 @@ when defined(posix) or defined(windows):
       check r.waitExit() and r.exitedWith == ExitCarrierLost
 
   suite "host.module: lane 0 init (LOADER §6)":
-    test "[LDR-0040] [LDR-0042] [LDR-0053] [IMPL-DECISION G442] H-2 a consumer-only module: initialized without a call surface; its state directory and only the given environment reach it, with this process's five sanitizer variables beside it":
+    test "[LDR-0040] [LDR-0042] [LDR-0192] [IMPL-DECISION G442] H-2 a consumer-only module: initialized without a call surface; its state directory and only the given environment reach it, with this process's five sanitizer variables beside it":
       putEnv("LCN_PROBE_SECRET", "not for the host")
       let want = deliverySettings()
       let dir = stateDir("env", "env-of " & SanitizerEnv.join(" "))

@@ -17,26 +17,28 @@ credential), §6c (durable disables) and §10 (remote surfaces).
   4, kept for the session's life. With `remote.enabled` a start is refused unless the configured id has
   that form (RUNTIME l.2592-2593). The id is not derived from the key, so a key rotation keeps it. A new id
   means a new session, and every peer then needs a new enrollment (l.2597).
-- **One credential.** A P-256 key and a self-signed certificate, made offline by `logosctl remote
+- **One credential.** An ML-DSA-65 key and a self-signed certificate (`D33`, `TRANSPORT §8.4`), made offline by `logosctl remote
   credential new`. Each peer holds the certificate as a *direct anchor*: the exact DER certificate this
   Runtime presents (owner decision B2; DECISIONS G324). No certificate authority is involved, and no
   certificate that is not itself an anchor is accepted.
-- **Time assurance** (RUN-0940; DECISIONS G325). A peer's certificate must be valid at the time of its
+- **Time assurance** (RUN-0940; DECISIONS G325, D33). A peer's certificate must be valid at the time of its
   handshake, by the host's wall clock (`transport/tls/verify.nim`, steps 1 and 6). A clock that cannot be
   read, or reads before a floor fixed in the source (2026-11-17T00:00:00Z), fails every handshake. The
-  floor catches a clock reset to the epoch, not one a few days off. There is no skew tolerance, and an
-  open connection is not judged again when its certificate ends. Certificate validity, decision expiry and
+  floor catches a clock reset to the epoch, not one a few days off. There is no skew tolerance, and
+  `TlsStream.armCertExpiry` enforces continuous `notAfter` expiry on every open connection, closing it no
+  later than own or peer certificate `notAfter` (`TRANSPORT §8.4`). Certificate validity, decision expiry and
   route deadlines rest on that one clock, each read on its own: the last two are also held on a monotonic
   clock ([HOST-CONFIG.md](HOST-CONFIG.md), "Under `capability-authority`"), and the floor is the
   handshake's alone.
 - **One trust input.** `<session>/remote/trust.cbor` holds the anchors of the peers this Runtime trusts
   and their enrollment records, under one revision with its own continuity mark. It is apart from the
-  package trust file, and its records are RUNTIME's published `logos.runtime_enrollment` schema
+  package trust file, and its records are RUNTIME's published `logos.runtime_trust` schema (`D33`)
   unchanged.
-- **Changes are offline and apply at the next start** (owner decision B3). Every `logosctl remote …`
-  command that writes holds the session lock and is refused while logosd runs. A start reads the input
-  once; nothing changes while logosd runs. A revocation therefore takes effect by the restart, which
-  also ends every connection of the run.
+- **Trust updates** (owner decision B3; `D33`). Under `logosd`, every `logosctl remote …` command that
+  writes holds the session lock and is refused while logosd runs, so CLI trust changes apply at the next
+  start. At the `liblogos_runtime` seam, hosts can also push a higher-revision trust snapshot live via
+  `runtimeUpdateRemoteTrust` (`host.nim`), which immediately closes active connections and associations
+  whose peer enrollment or Open Admission trust was revoked or invalidated.
 
 ## Enrolling two Runtimes
 
@@ -116,7 +118,7 @@ control channel and waits for the signature (owner decision B1; DECISIONS G410).
 | `process-copy` | each TLS process | tests only: a packaged logosd refuses it |
 
 Either signer checks every request before it signs: a TLS 1.3 CertificateVerify input for the role
-logosd fixed for that process (a request cannot name another), ECDSA P-256 with SHA-256 only, and a rate
+logosd fixed for that process (a request cannot name another), ML-DSA-65 only (`D33`), and a rate
 limit of 100 signatures a second with bursts of 200 [IMPL]. A refused request fails that handshake.
 
 ### What the key-holder mode gives, and what it does not
@@ -471,7 +473,7 @@ symbols per G409), `logos.remote.tls-tcp` can run in-process inside `liblogos_ru
 - **What this form gives up (G1003):** on desktop no TLS process holds the key (G410, owner decision B1):
   logosd or `logos_keyholder` signs, so a TLS process taken over through a malformed record can ask for
   signatures, under a rate limit, but cannot read the key. In the in-process form one process holds the
-  P-256 key, the signer, the TLS record parser and every `direct_static` module. A memory error in the TLS
+  ML-DSA-65 key, the signer, the TLS record parser and every `direct_static` module. A memory error in the TLS
   code or in any module reaches the key, and so does the app's own code. It goes the other way too: B1's TLS
   processes hold no module code and no engine state either, and here the TLS parser reads bytes from a peer
   that has not yet authenticated inside the app's own process, so a memory error there reaches every
@@ -513,16 +515,33 @@ symbols per G409), `logos.remote.tls-tcp` can run in-process inside `liblogos_ru
   revision becomes `conflicting`, and a new identity is added. The mark's digest is not compared, so a host
   can add an enrollment without raising the snapshot revision. logosd differs: G299's table refuses other
   contents at one revision of `remote/trust.cbor`.
-- **Teardown and shutdown:** Disabling a listener or export, revoking a route, or hitting a stop deadline
-  (G575) closes the active TLS streams and their `socketpair` legs. Remote trust is read at start and does
-  not change while the Runtime runs, so an enrollment's revocation or conflict takes effect at the next
-  start; nothing closes sessions for it at run time (G1007). `logos_runtime_destroy` closes the remote parts
-  before it frees the engine, also after `request_shutdown` without `wait_for_shutdown` (G1001), stops all
-  tasks, closes the chronos dispatcher's descriptor, drains channels and joins both threads without altering
-  host signal dispositions (G340). A TLS close that was started and not finished when the loop stops is not
-  awaited: with a peer that does not read, its descriptor can stay until the process ends (G1006).
+- **Teardown and shutdown:** Disabling a listener or export, revoking a route, hitting certificate
+  `notAfter`, updating trust live (`runtimeUpdateRemoteTrust`), or hitting a stop deadline
+  (G575) closes the affected active TLS streams and their `socketpair` legs. `logos_runtime_destroy` closes
+  the remote parts before it frees the engine, also after `request_shutdown` without `wait_for_shutdown`
+  (G1001), stops all tasks, closes the chronos dispatcher's descriptor, drains channels and joins both
+  threads without altering host signal dispositions (G340). A TLS close that was started and not finished
+  when the loop stops is not awaited: with a peer that does not read, its descriptor can stay until the
+  process ends (G1006).
 - **An outbound leg's descriptor has one owner (G1000):** once the engine hands the consumer's
   `socketpair` end to the transport I/O thread, that thread closes it, and every later answer says so; the
   binding closes only a descriptor it still owns.
-- **`logos.remote.quic` remains deferred:** QUIC listeners and QUIC facade targets are refused in
-  `remote.in_process` configurations.
+- **Supported profiles:** Both `logos.remote.tls-tcp` and `logos.remote.open.tls-tcp` are supported in
+  `remote.in_process` configurations; `logos.remote.quic` and `logos.remote.open.quic` remain deferred
+  (`VERSION_MISMATCH`, G702).
+
+## Open Admission (`logos.remote.open.tls-tcp`) limits (TRANSPORT §8.6)
+
+Every `logos.remote.open.tls-tcp` listener enforces bounded pre-Hello framing and bounded admission
+evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
+`src/logos_core/runtime/engine.nim`, `D33`):
+
+| Limit | Scope | Default | Exhaustion behavior |
+|---|---|---|---|
+| `OpenFirstFrameLimit` | Pre-Hello first frame (each direction) | `8192` bytes (8 KiB) | Length prefix rejected in `TlsStream.absorb` **before** allocating or reading payload bytes; seals `ProtocolError(INVALID_PARAMS)` and closes the stream (`TRANSPORT §2.1, §8.4.3`). |
+| `openMaxEvalsPerListener` | Concurrent in-flight admission evaluations per listener | `16` | Uniform `ProtocolError(NOT_AUTHORISED)` with no `message` and no `detail`, then close (`RUNTIME §9.3.9.1`). |
+| `openMaxEvalsTotal` | Concurrent in-flight admission evaluations across all listeners | `64` | Uniform `ProtocolError(NOT_AUTHORISED)` with no `message` and no `detail`, then close. |
+| `openEvalRatePerSecPerListener` | Admission evaluation rate per listener (token bucket) | `64 / s` | Uniform `ProtocolError(NOT_AUTHORISED)` with no `message` and no `detail`, then close. |
+| `openEvalRatePerSecTotal` | Admission evaluation rate across all listeners (token bucket) | `256 / s` | Uniform `ProtocolError(NOT_AUTHORISED)` with no `message` and no `detail`, then close. |
+| `openMaxAssociationsPerListener` | Live Open Admission Control associations per listener | `256` | Uniform `ProtocolError(NOT_AUTHORISED)` with no `message` and no `detail`, then close. |
+| `openMaxAssociationsTotal` | Live Open Admission Control associations across all listeners | `1024` | Uniform `ProtocolError(NOT_AUTHORISED)` with no `message` and no `detail`, then close. |

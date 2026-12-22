@@ -739,7 +739,7 @@ when defined(posix) or defined(windows):
     teardown:
       leftover()
 
-    test "[RUN-0533] [RUN-0534] [RUN-0537] [RUN-0545] [RUN-1161] [TRN-0397] [DECISIONS G414] a forwarded consumer's route is remote-transport: the descriptor names this Runtime, the provider and the listener with its profile, with a 32-byte ticket, and the route has expires_at":
+    test "[RUN-1309] [RUN-0534] [RUN-0537] [RUN-0545] [RUN-1306] [RUN-1263] [DECISIONS G414] a forwarded consumer's route is remote-transport: the descriptor names this Runtime, the provider and the listener with its profile, with a 32-byte ticket, and the route has expires_at":
       let f = newFx()
       var rc = f.rcOpen()
       let routes = rc.established("k1")
@@ -794,7 +794,7 @@ when defined(posix) or defined(windows):
       rc.close()
       f.finish()
 
-    test "[RUN-1163] [TRN-0398] a route whose scope permits a marked method is INVALID_PARAMS before any ticket; one narrowed to unmarked methods is made":
+    test "[RUN-1307] [TRN-0455] [TRN-0456] a route whose scope permits a marked method is INVALID_PARAMS before any ticket; one narrowed to unmarked methods is made":
       let f = newFx()
       var rc = f.rcOpen()
       let (code, routes) = rc.establish("k1", vaultRoot, VaultId)
@@ -887,7 +887,7 @@ when defined(posix) or defined(windows):
         rc.close()
         f.finish()
 
-    test "[RUN-0512] [RUN-0552] [TRN-0174] [TRN-0176] [TRN-0177] [TRN-0210] [TRN-0212] [TRN-0214] the ticket is redeemed once, by the route consumer's Runtime with the route's contract; a token that is no live ticket is refused":
+    test "[RUN-0512] [RUN-0552] [TRN-0174] [TRN-0442] [TRN-0443] [TRN-0177] [TRN-0210] [TRN-0212] [TRN-0214] [TRN-0239] the ticket is redeemed once, by the route consumer's Runtime with the route's contract; a token that is no live ticket is refused":
       let f = newFx()
       var rc = f.rcOpen()
       let routes = rc.established("k1")
@@ -940,7 +940,7 @@ when defined(posix) or defined(windows):
       rc.close()
       f.finish()
 
-    test "[TRN-0172] [RUN-0625] a ticket past its window is refused; a renewal's fresh ticket opens the session":
+    test "[TRN-0172] [RUN-1333] a ticket past its window is refused; a renewal's fresh ticket opens the session":
       let f = newFx()
       var rc = f.rcOpen()
       check f.e.setRemoteTicketLifeForTests(200).isOk
@@ -1228,7 +1228,7 @@ when defined(posix) or defined(windows):
       rc.close()
       f.finish()
 
-    test "[RUN-0625] a renewal gives a fresh ticket and expires_at; the open session keeps its own expiry":
+    test "[RUN-1333] a renewal gives a fresh ticket and expires_at; the open session keeps its own expiry":
       let f = newFx()
       setScript(allow("establish-route", validMs = GrantMs))
       var rc = f.rcOpen()
@@ -2071,7 +2071,7 @@ when defined(posix) or defined(windows):
     teardown:
       leftover()
 
-    test "[RUN-0338] [RUN-0340] [RUN-0342] [RUN-0344] [IMPL-DECISION G413] the token is one deterministic consumer address of a module instance, owned by the authenticated Runtime: a missing, empty, malformed, non-deterministic or trailing-byte one, another Runtime's consumer, no module instance, or a route ticket is ProtocolError NOT_AUTHORISED with no session, and the Request behind it is never run":
+    test "[RUN-0338] [RUN-0340] [RUN-0342] [RUN-0344] [CAP-0499] [IMPL-DECISION G413] the token is one deterministic consumer address of a module instance, owned by the authenticated Runtime: a missing, empty, malformed, non-deterministic or trailing-byte one, another Runtime's consumer, no module instance, or a route ticket is ProtocolError NOT_AUTHORISED with no session, and the Request behind it is never run":
       let f = newFx(exports = @[MeterId])
       var rc = f.rcOpen()
       let (made, routes) = rc.establish("k1")
@@ -2502,7 +2502,7 @@ when defined(posix) or defined(windows):
       r.close()
       f.finish()
 
-    test "[RUN-0502] [RUN-0503] [RUN-0984] [RUN-0986] [RUN-0987] [TRN-0206] [BCP-0028] [BCP-0036] [BCP-0063] [IMPL-DECISION G412] the records' errors: an address with path, or without host or port, is INVALID_PARAMS with its schema detail; server_name, and alpn for quic, are kept; an address contradicting or naming an unknown profile is INVALID_PARAMS without detail; a quic record is kept disabled, its enable MODULE_ERROR and nothing served in its place; a bind failure is TRANSPORT_ERROR; each failure leaves the records as they were":
+    test "[RUN-0502] [RUN-0984] [RUN-0986] [RUN-0987] [TRN-0206] [BCP-0028] [BCP-0036] [BCP-0063] [BCP-0109] [IMPL-DECISION G412] the records' errors: an address with path, or without host or port, is INVALID_PARAMS with its schema detail; server_name, and alpn for quic, are kept; an address contradicting or naming an unknown profile is INVALID_PARAMS without detail; a quic record is kept disabled, its enable MODULE_ERROR and nothing served in its place; a bind failure is TRANSPORT_ERROR; each failure leaves the records as they were":
       let f = newFx(exports = @[])
       var r = f.rcOpen()
       let before = r.listeners
@@ -2517,7 +2517,7 @@ when defined(posix) or defined(windows):
         let bad = r.setRecord(address, false)
         check bad.code == ecInvalidParams
         check not bad.ok and bad.failure.detail.isNone
-      # [RUN-0502, RUN-0503, RUN-0986] An address with `path`: refused by the
+      # [RUN-0502, RUN-0986] An address with `path`: refused by the
       # schema, with its detail, as an error Response; the session stays.
       var raw = f.rcOpen()
       for quic in [false, true]:
@@ -2533,7 +2533,7 @@ when defined(posix) or defined(windows):
         check answer.code == ecInvalidParams
         check answer.detail
         check not answer.protocol
-      # [RUN-0502, RUN-0503] An address without `host` or without `port`: the
+      # [RUN-0502] An address without `host` or without `port`: the
       # same.
       var id = 3'u64
       for quic in [false, true]:
@@ -2557,7 +2557,7 @@ when defined(posix) or defined(windows):
       let kept = r.listenerAt(np)
       check kept.isSome and
         kept.get.address.tlsOf.server_name == Opt.some("peer.example")
-      # [RUN-0503] `server_name` on a quic one: kept, disabled.
+      # `server_name` on a quic address: kept, disabled.
       let qp = freePort()
       let q = quicAddress(qp, serverName = "peer.example")
       check r.setRecord(q, false).code == ecOk
@@ -2710,7 +2710,7 @@ when defined(posix) or defined(windows):
     teardown:
       leftover()
 
-    test "[TRANSPORT §3.5] [RUNTIME §9.3.16] target SessionRenewal extends live session past predecessor expiry, rejects replayed ticket preserving predecessor, narrows active subscriptions with NOT_AUTHORISED, and closes on wrong counter":
+    test "[TRN-0404] [TRN-0405] [TRN-0408] [TRN-0409] [TRN-0410] [TRN-0411] [TRN-0412] [TRN-0413] [TRN-0414] [TRN-0422] [TRN-0424] [TRN-0426] [TRN-0427] [TRN-0429] [TRN-0430] [TRN-0431] [TRN-0435] [TRN-0440] [TRN-0457] [TRN-0458] [TRN-0459] [RUN-1225] [RUN-1226] [RUN-1337] [RUN-1339] [RUN-1340] [RUN-1341] [RUN-1342] [TRANSPORT §3.5] [RUNTIME §9.3.16] target SessionRenewal extends live session past predecessor expiry, rejects replayed ticket preserving predecessor, narrows active subscriptions with NOT_AUTHORISED, and closes on wrong counter":
       let f = newFx()
       defer:
         f.finish()

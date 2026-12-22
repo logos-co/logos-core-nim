@@ -283,7 +283,7 @@ lcn.app_remote = {
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.
-; key_file: PKCS#8 DER P-256 private key (regular non-symlink, mode 0600,
+; key_file: PKCS#8 DER ML-DSA-65 private key (regular non-symlink, mode 0600,
 ; owned by current uid, SPKI matching certificate). Exactly one of certificate
 ; and certificate_file (DER X.509 certificate) is required.
 ; trust_reestablish_revision [G1002]: read only when
@@ -904,11 +904,12 @@ the host may instead configure `remote.in_process` to run `logos.remote.tls-tcp`
     refused), BOTH `runtime.store_dir` and an explicit canonical lowercase UUIDv4
     `runtime.runtime_instance_id`, and is mutually exclusive with `runtime.remote_program`.
   - `key_file` names a regular, non-symlink file owned by the current user with mode `0600` holding a
-    PKCS#8 DER P-256 private key whose SPKI matches the certificate. Its raw bytes are wiped after
-    loading and the in-memory `P256Key` is freed on `logos_runtime_destroy`.
+    PKCS#8 DER ML-DSA-65 private key whose SPKI matches the certificate. Its raw bytes are wiped after
+    loading and the in-memory `MlDsa65Key` is freed on `logos_runtime_destroy`.
   - Exactly one of `certificate` (inline DER bytes) or `certificate_file` (regular non-symlink DER file,
     owned by the current user, not group/world-writable) must be present.
-  - Only `logos.remote.tls-tcp` is supported (`quic` listeners and `quic` facade targets are refused).
+  - Both `logos.remote.tls-tcp` and `logos.remote.open.tls-tcp` are supported (`quic` listeners and `quic`
+    facade targets are refused).
   - **Durable trust continuity and exposure persistence (`store_dir`):** Before the snapshot becomes
     effective at `logos_runtime_start`, `liblogos_runtime` validates the snapshot against
     `<store_dir>/remote-trust-mark.cbor` (rejecting snapshot rollbacks, same-revision conflicts, omitted

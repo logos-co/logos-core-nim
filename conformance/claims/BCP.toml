@@ -106,6 +106,16 @@ default = "claimed"
 "BCP-0102" = "out-of-scope:daemon"
 # [D32, D2-C6] Approval presentation host-group exclusion (§5.4) is claimed by logosd-nim.
 "BCP-A001" = "out-of-scope:daemon"
+# 513c8faa (§5.3, §5.4): Open Admission over TLS/TCP (BCP-0105) and profile baseline rules
+# (BCP-0107..BCP-0109) are claimed by core; optional QUIC Open Admission (BCP-0106) is
+# out-of-scope (DECISIONS G702); §5.4 deployment documentation (BCP-0110, BCP-0111) belongs to daemon.
+"BCP-0105" = "claimed"
+"BCP-0106" = "out-of-scope:optional QUIC remote transport profile not implemented (tls-tcp and open.tls-tcp implemented; DECISIONS G702)"
+"BCP-0107" = "claimed"
+"BCP-0108" = "claimed"
+"BCP-0109" = "claimed"
+"BCP-0110" = "out-of-scope:daemon"
+"BCP-0111" = "out-of-scope:daemon"
 
 # stepW2-X-plan §4.2, X0.4 (G461): one claimant, the SDK, in sdk/conformance/claims/BCP.toml. Core's own
 # case (tests/test_logos_names_core.nim) is checked by core's gate.

@@ -10,10 +10,10 @@ reason = "A permission. openLgx (src/logos_core/package/lgx.nim) checks in the o
 ids = ["PKG-0597"]
 reason = "A documentation requirement (PM l.1252). docs/CONFORMANCE.md 'Resolver limits' gives the maximum supported for each resolver limit: partial_closure_names 4,096, dependency_depth 4,095, candidates_per_name 4,096, assignment_attempts 1,048,576. They are MaxResolverLimits in src/logos_core/package/resolver.nim (G361). logosd-nim/docs/DEPLOYMENT.md (its duty table's row PM l.1252, and §12) only points at the section (stepW2-X-plan §4.2, X0.4). The [PKG-0598] test in tests/test_resolver.nim checks the document against the constants and that both constructors refuse a larger value; a second [PKG-0598] test resolves a chain of 4,096 names at the maxima."
 
-# catalog-platform-metadata (re-pin P7b, batch C C7)
+# catalog-platform-metadata (re-pin P7b, batch C C7; updated for 513c8faa PKG-0655/PKG-0656)
 [[item]]
-ids = ["PKG-0604", "PKG-0605"]
-reason = "A permission not taken (PM l.1311-1312). The catalog carries no platform metadata in this implementation: a catalog entry is an identity and a source (src/logos_core/package/records.nim), so no candidate is excluded before its material is obtained. Every reached record goes to the Inspector, which judges the platform from the verified manifest (lgxInspector and openLgx; the [PKG-0584] test in tests/test_resolver.nim). PKG-0605's condition, such metadata, never arises."
+ids = ["PKG-0655", "PKG-0656"]
+reason = "Unverified catalog metadata never excludes or reorders a candidate (PM l.1291, PKG-0655), and protected catalog policy may omit a record from the catalog supplied to resolution (PKG-0656). The catalog carries no unverified platform metadata in this implementation: a catalog entry is an identity and a source (src/logos_core/package/records.nim), so no candidate is excluded or reordered before its material is obtained. Every reached record goes to the Inspector, which judges the platform from the verified manifest (lgxInspector and openLgx; the [PKG-0584] test in tests/test_resolver.nim)."
 
 # pm-baseline-only (step 5-3b-1, DECISIONS G404, I116)
 [[item]]

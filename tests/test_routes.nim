@@ -88,7 +88,7 @@ proc registerSubEnd(
 # Tests --------------------------------------------------------------------------------
 
 suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)":
-  test "[RUN-0490] [RUN-0492] a generated Runtime identity is a lowercase UUID version 4 (§9.2 l.2592)":
+  test "[RUN-0490] [RUN-1247] a generated Runtime identity is a lowercase UUID version 4 (§9.2 l.2592)":
     let id = newRuntimeInstanceId()
     check id.len == 36
     check id[8] == '-' and id[13] == '-' and id[14] == '4' and id[18] == '-'
@@ -176,7 +176,7 @@ suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)
     check toResult(r).code == ecInvalidParams
     e.finish()
 
-  test "[RUN-0043] [RUN-0044] [IFC-0501] [IFC-0939] [IFC-0940] [RUN-1152] [RUN-1153] [TXT-0106] connect_remote: a schema failure carries its detail; no Runtime identity, a non-remote address, this Runtime and then a profile its transport does not select are INVALID_PARAMS without it, in that order and with or without a profile; a valid endpoint names no enrolled Runtime (§4.4)":
+  test "[RUN-0043] [RUN-0044] [IFC-0501] [IFC-0989] [IFC-0990] [IFC-0991] [IFC-0992] [IFC-0993] [RUN-1263] [RUN-1264] [RUN-1265] [TXT-0106] connect_remote: a schema failure carries its detail; no Runtime identity, a non-remote address, this Runtime and then a profile its transport does not select are INVALID_PARAMS without it, in that order and with or without a profile; a valid endpoint names no enrolled Runtime (§4.4)":
     let e = fixtureEngine(config())
     let (_, rc) = e.startClient()
     var acquired = LogosRuntimeControlBinding()
@@ -243,10 +243,13 @@ suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)
       check r.detail.len == 0
       check r.message == message
     # Step 2 (`INTERFACE §5.2`): unknown or unsupported profile -> VERSION_MISMATCH.
+    # (Open Admission over tls-tcp without `admission` fails Step 1 INVALID_PARAMS.)
+    check connect(endpointOf(other, tlsAddress(RemoteOpenTlsTcp))).code ==
+      ecInvalidParams
     for bytes in [
       endpointOf(other, tlsAddress("logos.remote.unknown")),
-      endpointOf(other, tlsAddress(RemoteOpenTlsTcp)),
       endpointOf(other, quicAddress(RemoteQuic)),
+      endpointOf(other, quicAddress(RemoteOpenQuic)),
     ]:
       check connect(bytes).code == ecVersionMismatch
     # Step 5: wrong expected_contract_root -> VERSION_MISMATCH before enrollment.
@@ -261,7 +264,7 @@ suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)
     check acquired.vtable == nil and acquired.state == nil
     e.finish()
 
-  test "[RUN-1152] [RUN-1153] [TXT-0106] [RUN-1117] [RUN-1118] M8: a listener address whose profile contradicts its transport is INVALID_PARAMS without detail, after what is authorized without the payload":
+  test "[RUN-1263] [RUN-1264] [RUN-1265] [TXT-0106] [RUN-1117] [RUN-1118] M8: a listener address whose profile contradicts its transport is INVALID_PARAMS without detail, after what is authorized without the payload":
     let e = fixtureEngine(
       config(
         denying(
@@ -805,7 +808,7 @@ suite "run.routes: establish, renew and close (RUNTIME §4, §9.3)":
     check e.routes().len == 3
     e.finish()
 
-  test "[RUN-0570] [RUN-0625] [RUN-0360] renew_route (§9.3 l.3183-3190, l.3471-3484)":
+  test "[RUN-0570] [RUN-1333] [RUN-0360] renew_route (§9.3 l.3183-3190, l.3471-3484)":
     let e = fixtureEngine(
       config(
         denying(
@@ -828,7 +831,7 @@ suite "run.routes: establish, renew and close (RUNTIME §4, §9.3)":
     check rc.renew("r3", first.route).code == ecNotReady
     e.finish()
 
-  test "[IMPL-DECISION G170] [RUN-1171] [TXT-0180] [TXT-0194] [RUN-0887] [RUN-0836] [RUN-0990] [RUN-0580] [IFC-0662] a denied renewal revokes the route [IMPL-DECISION G170] (TF-17)":
+  test "[IMPL-DECISION G170] [RUN-1323] [TXT-0180] [TXT-0194] [RUN-0887] [RUN-0836] [RUN-0990] [RUN-0580] [IFC-0662] a denied renewal revokes the route [IMPL-DECISION G170] (TF-17)":
     let e = fixtureEngine(
       config(denying(deny(action = Opt.some(aaRoute), operation = "renew_route")))
     )
@@ -919,7 +922,7 @@ suite "run.routes: establish, renew and close (RUNTIME §4, §9.3)":
     e.finish()
 
 suite "run.routes: route handles (INTERFACE §2.5, §5.2; RUNTIME §4.1, §7.5)":
-  test "[IFC-0510] [IFC-0491] [IFC-0517] [RUN-0145] [RUN-0866] [RUN-0152] [RUN-0810] materialize a route and call the provider through it":
+  test "[IFC-0510] [IFC-0491] [IFC-0517] [RUN-0145] [RUN-0866] [RUN-0152] [RUN-1216] materialize a route and call the provider through it":
     let e = fixtureEngine(config())
     discard e.started(meter())
     let (c, rc) = e.startClient()

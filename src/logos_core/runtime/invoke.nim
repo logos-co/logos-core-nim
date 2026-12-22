@@ -956,6 +956,104 @@ proc remoteRouteRenew*(
     return err(failureOf(r.error.get))
   ok(r.generation)
 
+type
+  OpenAdmissionAdmit* = object
+    ## [SPEC RUNTIME §9.3.9.1] An admitted Open Admission Control association.
+    token*: string
+    consumer*: string
+    resultBytes*: seq[byte]
+
+  OpenRoutePrepResult* = object
+    ## [SPEC TRANSPORT §8.4.3.4; PLAN-C3] Proof-context derivation targets for
+    ## an Open Admission separate provider connection (ticket NOT yet consumed).
+    admissionToken*: string
+    controlRun*: uint64
+    controlConnId*: uint64
+    ctxDigest*: seq[byte]
+
+proc openAdmissionAdmit*(
+    e: Engine,
+    listener: seq[byte],
+    exportBytes: seq[byte],
+    controlRun, controlConnId: uint64,
+    certDeadlineMs = Opt.none(uint64),
+): Result[OpenAdmissionAdmit, EngineError] =
+  ## [SPEC RUNTIME §9.3.9.1; TRANSPORT §3.1, §8.4.3] Validates Open Admission
+  ## export, enforces rate/concurrency limits, reserves CSPRNG admission_id,
+  ## evaluates CA `admission_scope`, and returns `open_admission_result`.
+  let r = e.call(
+    Request(
+      kind: rqOpenAdmissionHello,
+      payload: listener,
+      hello: exportBytes,
+      controlRun: controlRun,
+      controlConnId: controlConnId,
+      certDeadlineMs: certDeadlineMs,
+    )
+  )
+  if r.error.isSome:
+    return err(r.error.get)
+  ok(OpenAdmissionAdmit(token: r.id, consumer: r.name, resultBytes: r.bytes))
+
+proc openRoutePrep*(
+    e: Engine, listener: seq[byte], moduleName: string, rawTicket, channel: seq[byte]
+): Result[OpenRoutePrepResult, EngineError] =
+  ## [SPEC TRANSPORT §8.4.3.4; PLAN-C3] Looks up an Open Admission ticket
+  ## without consuming it and builds the 32-byte `BLAKE3-256(cbor(open-provider-proof-context))`
+  ## digest plus the live Control listener `(run, connId)`.
+  let r = e.call(
+    Request(
+      kind: rqOpenRoutePrep,
+      payload: listener,
+      module: moduleName,
+      hello: rawTicket,
+      channel: channel,
+    )
+  )
+  if r.error.isSome:
+    return err(r.error.get)
+  ok(
+    OpenRoutePrepResult(
+      admissionToken: r.id,
+      controlRun: r.controlRun,
+      controlConnId: r.controlConnId,
+      ctxDigest: r.bytes,
+    )
+  )
+
+proc openRouteAdmit*(
+    e: Engine,
+    listener: seq[byte],
+    admissionToken, moduleName: string,
+    schemaOk: bool,
+    schemaRoot: Digest,
+    rawTicket, channel: seq[byte],
+    certDeadlineMs = Opt.none(uint64),
+): Result[RouteSessionAdmit, EngineError] =
+  ## [SPEC TRANSPORT §8.4.3.4; PLAN-C3] Runs AFTER constant-time exporter proof
+  ## succeeded: checks Hello schema (`VERSION_MISMATCH` without consuming ticket),
+  ## rechecks admission/route/export/provider, atomically redeems ticket & mints leg.
+  let r = e.call(
+    Request(
+      kind: rqOpenRouteAdmit,
+      payload: listener,
+      attempt: admissionToken,
+      module: moduleName,
+      rebuilt: schemaOk,
+      root: schemaRoot,
+      hello: rawTicket,
+      channel: channel,
+      certDeadlineMs: certDeadlineMs,
+    )
+  )
+  if r.error.isSome:
+    return err(r.error.get)
+  ok(RouteSessionAdmit(token: r.id, path: r.legPath, hello: r.bytes))
+
+proc setOpenAdmissionEnabled*(e: Engine, enabled: bool) =
+  ## [SPEC RUNTIME §9.3.9] Toggles the Runtime-wide Open Admission switch.
+  discard e.call(Request(kind: rqSetOpenAdmissionEnabled, rebuilt: enabled))
+
 proc stopFacadeIfDue(e: Engine, instance, attempt, provider: string) =
   ## [G697, review B7 (c)] Stops the facade's process, unless a start
   ## committed meanwhile: the process is then that start's.
@@ -1045,7 +1143,7 @@ proc rcInvoke*(
   ## `rcAuthorizeMethod` first: here, unless the caller did (`authorized`).
   var trail: CallTrail
   var value: seq[byte]
-  let forwarded = instance.isForwarded
+  let forwarded = instance.isRemoteConsumer
   if forwarded and not authorized:
     ?e.rcAuthorizeMethod(instance, attempt, bare)
   let rc = rcRequest(bare, params, e.payloadDepth, trail, value).valueOr:

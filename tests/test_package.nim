@@ -213,7 +213,7 @@ proc bytesOf(s: string): seq[byte] =
 # Suites ----------------------------------------------------------------------------
 
 suite "pkg.manifest: the PM §4 schema and the manifest value commitment":
-  test "[PKG-0035] [PKG-0036] [PKG-0037] [PKG-0038] [PKG-0039] [PKG-0040] [PKG-0041] [PKG-0042] [PKG-0043] [PKG-0044] [PKG-0045] [PKG-0046] [PKG-0047] [PKG-0048] [PKG-0049] [PKG-0050] [PKG-0051] [PKG-0052] [PKG-0576] [PKG-0581] [TXT-0561] the mirrored CDDL is a supporting schema with the pinned roots":
+  test "[PKG-0035] [PKG-0036] [PKG-0037] [PKG-0038] [PKG-0039] [PKG-0040] [PKG-0041] [PKG-0042] [PKG-0043] [PKG-0044] [PKG-0045] [PKG-0046] [PKG-0047] [PKG-0048] [PKG-0049] [PKG-0050] [PKG-0051] [PKG-0052] [PKG-0576] [PKG-0651] [TXT-0561] the mirrored CDDL is a supporting schema with the pinned roots":
     let c = manifestContracts()
     check c.primary.model.namespace == ManifestNamespace
     check c.primary.root.toHex == pin("pkg-manifest-schema-root")
@@ -1032,9 +1032,9 @@ suite "pkg.cose: the COSE_Sign1 SLH-DSA-SHA2-192s profile (PM §4, §4.3)":
     let otherSigned = signManifest(decodeManifest(encodeCbor(other)).get, kid, key).get
     check outcome(otherSigned) == "signature-verification-failed"
 
-  test "[PKG-0581] [PKG-0582] [PKG-0111] [TXT-0462] [TXT-0492] a claim naming another manifest schema is unsupported-manifest, after the signature and before the manifest decodes":
+  test "[PKG-0651] [PKG-0582] [PKG-0111] [TXT-0462] [TXT-0492] a claim naming another manifest schema is unsupported-manifest, after the signature and before the manifest decodes":
     let c = manifest.commitment.get
-    check c.supportsManifestSchema # PKG-0581: the pinned pair is the one supported
+    check c.supportsManifestSchema # PKG-0651: the pinned pair is the one supported
     proc claimWith(f: proc(claim: CborValue)): seq[byte] =
       let claim = claimValue(c)
       f(claim)

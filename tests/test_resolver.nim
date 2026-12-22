@@ -524,7 +524,7 @@ suite "pkg.catalog: inspection records (PM §6)":
         e.value.entries.keepItIf(it.key.getText != Opt.some("variants"))
     check decodeInspectRecord(invalidManifest).isErr
 
-  test "[PKG-0331] [PKG-0501] a record's dependencies are its manifest's, whatever its modules require or its variant":
+  test "[PKG-0331] [PKG-0501] [PKG-0654] a record's dependencies are its manifest's, whatever its modules require or its variant":
     let v = verified(appManifest())
     let i = inspection(v, v.manifest.modules)
     check i.kind == ikEligible
@@ -832,7 +832,7 @@ suite "pkg.resolver: dependency resolution (PM §11)":
       check inspect(source("lib", "1.0.0", 1 - n), anchors).error.code ==
         pecIncompatiblePlatform
 
-  test "[TXT-0473] [IMPL-DECISION I110] a real LGX record provides what its selected variant's module declarations provide (RG-7)":
+  test "[PKG-0653] [TXT-0473] [IMPL-DECISION I110] a real LGX record provides what its selected variant's module declarations provide (RG-7)":
     proc commitmentWith(fill: byte): CborValue =
       var root = newSeq[byte](32)
       root[0] = fill
@@ -940,7 +940,7 @@ suite "pkg.resolver: dependency resolution (PM §11)":
       check i.kind == ikEligible
       check i.providedCount == (if host == darwinHost: 1 else: 0)
 
-  test "[PKG-0318] an installed record satisfies a dependency without being materialized":
+  test "[PKG-0318] [PKG-0652] an installed record satisfies a dependency without being materialized":
     let u = Universe()
     u.add("R", "1.0.0", ["C ^1.0.0"])
     u.install("C", "1.0.0")

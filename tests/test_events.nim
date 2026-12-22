@@ -756,7 +756,7 @@ suite "run.events: invocation-scoped publication (RUNTIME §7.3.1; INTERFACE §2
   setup:
     clearAll()
 
-  test "[RUN-0821] [RUN-0825] [RUN-0826] [IFC-0782] only subscriptions on the calling handle receive a scoped event, each before publish returns":
+  test "[RUN-0821] [RUN-0825] [RUN-0826] [IFC-0984] only subscriptions on the calling handle receive a scoped event, each before publish returns":
     let e = fixtureEngine(config())
     discard e.started(meter())
     let (_, rc) = e.startClient()
@@ -1090,7 +1090,7 @@ suite "run.events: queued delivery (INTERFACE §2.5 l.1402-1408, l.1472-1473; G1
     h.release()
     e.finish()
 
-  test "[IFC-0782] [IFC-0181] [IMPL-DECISION G176] a scoped event from a nested call behind queued deliveries is delivered while its call is open (P3 §10.1)":
+  test "[IFC-0984] [IFC-0181] [IMPL-DECISION G176] a scoped event from a nested call behind queued deliveries is delivered while its call is open (P3 §10.1)":
     directOnly() # as above
     let e = fixtureEngine(config())
     discard e.started(meter())

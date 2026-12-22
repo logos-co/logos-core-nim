@@ -44,6 +44,10 @@ type
       ## [DECISIONS G414] a local leg's: the remote provider session it serves
       ## (the owner's name for it), which the owner's check finds; empty for
       ## any other ticket
+    openAdmissionToken*: string
+      ## [SPEC RUNTIME §9.3.9; TRANSPORT §8.4.3.4] non-empty for an Open
+      ## Admission route ticket: the owning Open Admission Control association
+      ## token (`"remote-N"`); empty for Mutual Enrollment or local tickets
 
   CalleeEndpoint* = object ## One connection at an ordinary provider endpoint.
     endpoint*: string

@@ -222,7 +222,7 @@ suite "tls.params":
     cfg.frameLimit = 1024
     check cfg.check().isErr
 
-  test "[TRN-0396] [TXT-0128] tls-tcp selects logos.remote.tls-tcp: an address naming another profile is refused":
+  test "[TRN-0454] [BCP-0107] [TXT-0128] tls-tcp selects logos.remote.tls-tcp: an address naming another profile is refused":
     let base = TlsTcpAddress(host: "127.0.0.1", port: 9)
     check base.check().isOk
     var named = base
@@ -425,7 +425,7 @@ suite "tls.handshake":
     waitFor s.close()
     waitFor l.close()
 
-  test "[TRN-0396] [TXT-0128] a client refuses an address whose profile tls-tcp does not select, before connecting; the selected one connects":
+  test "[TRN-0454] [TRN-0448] [TRN-0449] [TRN-0450] [TRN-0451] [TRN-0452] [TRN-0453] [TXT-0128] a client refuses an address whose profile tls-tcp does not select, before connecting; the selected one connects":
     let seen = Seen()
     let l = listen(b, seen, [a])
     var address = l.addressOf()
@@ -546,7 +546,7 @@ suite "tls.streams":
     check Moment.now() - t0 < milliseconds(5000)
     waitFor l.close()
 
-  test "[TRN-0227] closePeer closes every stream of one Runtime and no other":
+  test "[TRN-0462] [TRN-0463] [TRN-0465] [RUN-1261] [RUN-1262] closePeer closes every stream of one Runtime and no other":
     let seen = Seen()
     let l = listen(b, seen, [a, c])
     let a1 = l.dial(a, b).get
@@ -876,7 +876,7 @@ suite "tls.trust":
     check t.anchorRevision == 3
     check t.holdersOf(b.spki).len == 1
 
-  test "[TRN-0216] [TRN-0217] a presented credential creates or alters nothing: an unknown key fails, again, and the snapshot is unchanged":
+  test "[TRN-0460] [TRN-0461] a presented credential creates or alters nothing: an unknown key fails, again, and the snapshot is unchanged":
     let t = enrolled([a, b])
     let before = (t.anchorCount, t.recordCount)
     for i in 0 ..< 3:
@@ -934,7 +934,7 @@ suite "tls.verify":
     check verdict(t, a, tlsClient, "", reissued).reason.startsWith("5 anchor")
     check verdict(t, a, tlsServer, IdA, reissued).reason.startsWith("5 anchor")
 
-  test "[TRN-0226] no match, several Runtimes, a conflicting, revoked or stale enrollment: each fails authentication":
+  test "[TRN-0226] [RUN-1253] [RUN-1256] no match, several Runtimes, a conflicting, revoked or stale enrollment: each fails authentication":
     # inbound: no record holds the key
     check verdict(enrolled([a]), b, tlsClient, "").reason.startsWith("3 enrollment: no")
     # inbound: two Runtimes hold the key

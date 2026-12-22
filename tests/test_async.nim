@@ -1048,7 +1048,7 @@ suite "run.async: deferred providers (INTERFACE §2.9.2, §2.9.3)":
     h.release()
     e.finish()
 
-  test "[IFC-0782] [IFC-0742] [RUN-0824] [RUN-0829] [RUN-0835] [TXT-0095] [TXT-0097] scoped publication through a deferred invocation's context, before and after its terminal outcome":
+  test "[IFC-0984] [IFC-0742] [RUN-0824] [RUN-0829] [RUN-0835] [TXT-0095] [TXT-0097] scoped publication through a deferred invocation's context, before and after its terminal outcome":
     let e = fixtureEngine(config(extra = @[dmeterStatic]))
     discard e.started(dmeter())
     let (_, rc) = e.startClient()

@@ -50,6 +50,8 @@ lcn.rch_message =
   lcn.rch_close_conn /
   lcn.rch_conn_closed /
   lcn.rch_handshake_failed /
+  lcn.rch_export_key /
+  lcn.rch_exported_key /
   lcn.rch_stop
 
 ; The trust snapshot of this logosd start (owner decision B3; DECISIONS G324,
@@ -132,6 +134,7 @@ lcn.rch_listen = {
   kind: "listen",
   certificate: bstr .size (1..16384),
   limits: lcn.rch_tls_limits,
+  ? profile: tstr .size (1..128),
 }
 
 lcn.rch_tls_limits = {
@@ -182,20 +185,37 @@ lcn.rch_open_rc = {
   expected_root: bstr .size 32,
   hello: bstr .size (1..65536),
   once: bool,
+  ? profile: tstr .size (1..128),
+  ? expected_export: bstr .size (1..8192),
 }
 
 lcn.rch_rc_opened = {
   kind: "rc_opened",
   id: uint64,
+  ? token: bstr .size (0..8192),
+  ? cert_deadline_ms: uint64,
+}
+
+; [SPEC TRANSPORT §8.4.3.4; PLAN-C3] Inputs for TargetCore to build
+; `logos.transport.open-provider-proof-context` once the new provider TLS
+; connection yields its RFC 9266 `provider_channel_binding` and export the
+; 32-byte proof from `control_conn_id`.
+lcn.rch_open_proof = {
+  admission: bstr .size (1..1024),
+  export_ref: bstr .size (1..4096),
+  route: tstr .size (1..128),
+  access: bstr .size (1..65536),
+  raw_ticket: bstr .size 32,
 }
 
 ; [5-7a-4; G416; RUN-0532, RUN-0535, TRN-0209, TRN-0222, TRN-0231] logosd to a
 ; target process: open one outbound TLS connection to host:port, authenticate
 ; the peer as this process's target Runtime, obtain RFC 9266 `tls-exporter`,
-; send `hello` (carrying the one-time remote route ticket), validate the Hello
-; answer (module == provider, empty token, schema == expected_root), and bind
-; `local_ticket` (one-time) on fd 4 to this TLS connection and its channel
-; binding. Answers `session_ready` or `open_failed`.
+; send `hello` (carrying the one-time remote route ticket, or built from
+; `open_proof` under Open Admission), validate the Hello answer (module ==
+; provider, empty token, schema == expected_root), and bind `local_ticket`
+; (one-time) on fd 4 to this TLS connection and its channel binding. Answers
+; `session_ready` or `open_failed`.
 lcn.rch_open_session = {
   kind: "open_session",
   id: uint64,
@@ -204,8 +224,11 @@ lcn.rch_open_session = {
   ? server_name: tstr .size (1..255),
   provider: tstr .size (1..64),
   expected_root: bstr .size 32,
-  hello: bstr .size (1..65536),
+  hello: bstr .size (0..65536),
   local_ticket: bstr .size 32,
+  ? profile: tstr .size (1..128),
+  ? control_conn_id: uint64,
+  ? open_proof: lcn.rch_open_proof,
 }
 
 lcn.rch_session_ready = {
@@ -234,7 +257,7 @@ lcn.rch_open_failed = {
 lcn.rch_hello_judge = {
   kind: "hello_judge",
   id: uint64,
-  runtime: tstr .size 36,
+  runtime: tstr .size (0..128),
   revision: uint64,
   binding: bstr .size 32,
   hello: bstr .size (0..16842752),
@@ -320,6 +343,24 @@ lcn.rch_handshake_failed = {
   cause: "authentication" / "enrollment" / "version_mismatch" / "timeout" / "tls" / "local" / "over_bound",
   ? step: uint8,
   count: uint64,
+}
+
+; [SPEC TRANSPORT §8.4.3.4; PLAN-C3] logosd to the listener process holding a
+; live Open Admission Control TLS connection: derive the 32-byte RFC 8446 §7.5
+; exporter proof (`EXPERIMENTAL-Logos-Open-Provider-v1`) using `context`
+; (BLAKE3-256 of deterministic-CBOR `open-provider-proof-context`).
+lcn.rch_export_key = {
+  kind: "export_key",
+  id: uint64,
+  conn_id: uint64,
+  context: bstr .size 32,
+}
+
+lcn.rch_exported_key = {
+  kind: "exported_key",
+  id: uint64,
+  ok: bool,
+  ? key: bstr .size 32,
 }
 
 ; logosd to the process: stop accepting, send what is queued, and exit.

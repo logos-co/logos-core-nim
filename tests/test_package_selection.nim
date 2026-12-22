@@ -1452,7 +1452,7 @@ when defined(posix):
       let sumB = summaryOf(rc2, rtId2, instB)
       check sumB.selection.get.package.get.version == "2.0.0"
 
-    test "[PKG-0354] [PKG-0423] [PKG-0424] [PKG-0627] [RUN-0995] restart and recovery D2: unchanged, signer rotation retaining original signer, removed package, differing commitment, revoked signer":
+    test "[PKG-0354] [PKG-0423] [PKG-0424] [PKG-0627] [RUN-0995] [RUN-1308] [CAP-0519] [CAP-0520] restart and recovery D2: unchanged, signer rotation retaining original signer, removed package, differing commitment, revoked signer":
       let baseDir = work / "d2-restart"
       let storeDir = baseDir / "store"
       let stateDir = baseDir / "state"

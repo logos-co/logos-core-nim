@@ -1,0 +1,2196 @@
+## End-to-end Open Admission over PQ TLS 1.3 (`logos.remote.open.tls-tcp`,
+## Phase 3D; RUNTIME §9.3.9; TRANSPORT §2.1, §3.1, §8.4.3; CA §3.6, §3.7, §8;
+## PLAN-C1..PLAN-C5).
+##
+## Covers:
+## 1. Full E2E Open Admission (same listener and separate Control vs Invocation
+##    listeners exercising cross-process `LcnRchExportKey`/`LcnRchExportedKey`),
+##    no client certificate, `out_admission_valid_until > 0`, `LOGOS_CALLER_ADMISSION`
+##    delivery, Call Evidence `admission_reference` consumer, `SessionRenewal`
+##    (10/11) capped by `valid_until`, and `close_route`.
+## 2. PLAN-C5 transport guards: 8 KiB pre-Hello first-frame cap (rejected before
+##    reading payload), ALPN `"logos.remote.open.tls-tcp"` separation, and
+##    continuous server `notAfter` expiry.
+## 3. PLAN-C2 consumer check: rejects `share_control_connection: true` on
+##    `logos.remote.open.tls-tcp` (while accepting `false`).
+## 4. PLAN-C3 two-connection exporter proof before one-time ticket redemption:
+##    corrupted proof fails with uniform `NOT_AUTHORISED` (no message/detail)
+##    WITHOUT consuming the ticket; valid proof redeems the exact same ticket!
+## 5. Uniform `NOT_AUTHORISED` (no message/detail) for non-opting provider
+##    (`accepts_admission_reference == false`), denied `admission_scope`, and
+##    concurrency/association limit; restricted Control surface (`get_self`,
+##    `list_modules`, `describe_provider`, RC `subscribe`, `all-runtime-visible`,
+##    wrong provider).
+## 6. PLAN-C4 association sharing, conflicting-address `NOT_READY` with 0 network
+##    accepts, Control keepalive after binding release, CA §8 policy re-evaluation
+##    never extending original `valid_until`, and exact revocation causes
+##    (`authority-expired`, `export-disabled`, `listener-disabled`,
+##    `authority-revoked`).
+
+when defined(posix) or defined(windows):
+  import std/[atomics, locks, monotimes, os, times, typedthreads]
+  when defined(posix):
+    import chronos/selectors2
+  elif defined(windows):
+    import ../src/logos_core/transport/io/watch
+  import chronos
+  import unittest2
+  import results
+  import logos_sdk_common/abi/types
+  import logos_sdk_common/cbor
+  import logos_sdk_common/contracts/rc_types
+  import logos_sdk_common/crypto/blake3
+  import logos_sdk_common/hash/hashinput
+  import logos_sdk_common/iface/[accept, outcome, surface]
+  import logos_sdk_common/testing/[repopaths, specdata]
+  import logos_sdk/testing/generated/[meter_module_calls, meter_module_types]
+  import logos_sdk/testing/fixtures/meter_impl
+  import ../src/logos_core/authority/[facts, policy_types, provider]
+  from ../src/logos_core/authority/logos_capability_authority_types as ca_types import
+    nil
+  import ../src/logos_core/remote/carrier
+  import
+    ../src/logos_core/runtime/[
+      authscopes, authz, bindings, engine, plumbing, rcaddress, remoterc, remoterecords,
+      remotesrc, remotesup,
+    ]
+  import
+    ../src/logos_core/transport/[envelope, framing, hello, limits, openproof, session]
+  import ../src/logos_core/transport/tls
+  import ../src/logos_core/transport/tls/stream as tlsstream
+  import ../src/logos_core/testing/[remotebuild, shortdir, slowdown, tls_fixtures]
+  import ./support/[remotepair, requirelog, roomytransport]
+
+  const
+    OpenMeterId = "open-meter-1"
+    OpenMeterModule = "meter_module"
+
+  let
+    repo = repoRoot(1)
+    work = scratchBase(repo / "build") / "remote-open-admission"
+  removeDir(work)
+  createDir(work)
+
+  let
+    shortBase = makeShortBase("lcnoa", "/c999/dst/logos_remote_12345678.sock")
+    partyA = newParty(IdA)
+    partyB = newParty(IdB)
+
+  var caseNum = 0
+
+  proc nextCaseDir(): (string, string) =
+    inc caseNum
+    let w = work / ("c" & $caseNum)
+    let s = shortBase / ("c" & $caseNum)
+    createDir(w)
+    createDir(s)
+    (w, s)
+
+  # Direct static provider opting in with `accepts_admission_reference: true` -----------------
+
+  type OpenMeterCtx = object
+    invocation: LogosInvocationAccess
+
+  var
+    openMeterLock: Lock
+    openMeterCalls: int
+    openMeterLastKind: uint32
+    openMeterLastRtBuf: array[64, char]
+    openMeterLastRtLen: int
+    openMeterLastAdmId: array[32, byte]
+    openMeterSurfacePtr: ptr UncheckedArray[uint8]
+    openMeterSurfaceLen: int
+
+  initLock(openMeterLock)
+
+  proc resetOpenMeterObs() =
+    withLock openMeterLock:
+      openMeterCalls = 0
+      openMeterLastKind = 0'u32
+      openMeterLastRtLen = 0
+      zeroMem(addr openMeterLastAdmId[0], 32)
+
+  proc readOpenMeterObs(): tuple[
+    calls: int, kind: uint32, runtime: string, admId: array[32, byte]
+  ] =
+    withLock openMeterLock:
+      result.calls = openMeterCalls
+      result.kind = openMeterLastKind
+      result.runtime = newString(openMeterLastRtLen)
+      if openMeterLastRtLen > 0:
+        copyMem(addr result.runtime[0], addr openMeterLastRtBuf[0], openMeterLastRtLen)
+      result.admId = openMeterLastAdmId
+
+  proc initOpenMeterSurface() =
+    # Take the canonical `meter_module` call surface and add
+    # `accepts_admission_reference: true`.
+    let syms = meterModuleStaticSymbols()
+    type SurfaceFn = proc(outLen: ptr csize_t): ptr uint8 {.cdecl, gcsafe, raises: [].}
+    var fn: SurfaceFn = nil
+    for (name, p) in syms:
+      if name == "logos_meter_module_MODULE_call_surface":
+        fn = cast[SurfaceFn](p)
+        break
+    doAssert fn != nil
+    var n: csize_t = 0
+    let p = fn(addr n)
+    var raw = newSeq[byte](int(n))
+    copyMem(addr raw[0], p, int(n))
+    var v = decodeCbor(raw).tryGet
+    doAssert v.kind == ckMap
+    v.entries.add((cbor("accepts_admission_reference"), cbor(true)))
+    let enc = encodeCbor(v)
+    openMeterSurfaceLen = enc.len
+    openMeterSurfacePtr = cast[ptr UncheckedArray[uint8]](allocShared(max(enc.len, 1)))
+    if enc.len > 0:
+      copyMem(openMeterSurfacePtr, unsafeAddr enc[0], enc.len)
+
+  initOpenMeterSurface()
+
+  proc openMeterName(): cstring {.cdecl, gcsafe, raises: [].} =
+    OpenMeterModule
+
+  proc openMeterInit(
+      input: ptr LogosModuleInitInput, outCtx: ptr ptr LogosModuleContext
+  ): LogosResult {.cdecl, gcsafe, raises: [].} =
+    let ctx = createShared(OpenMeterCtx)
+    ctx.invocation = input.invocationAccess
+    outCtx[] = cast[ptr LogosModuleContext](ctx)
+    LogosResult()
+
+  proc openMeterDestroy(ctx: ptr LogosModuleContext) {.cdecl, gcsafe, raises: [].} =
+    if ctx != nil:
+      freeShared(cast[ptr OpenMeterCtx](ctx))
+
+  proc openMeterCallSurface(
+      outLen: ptr csize_t
+  ): ptr uint8 {.cdecl, gcsafe, raises: [].} =
+    if outLen != nil:
+      outLen[] = csize_t(openMeterSurfaceLen)
+    cast[ptr uint8](openMeterSurfacePtr)
+
+  proc openMeterFree(
+      module: ptr LogosModuleContext, p: pointer
+  ) {.cdecl, gcsafe, raises: [].} =
+    if p != nil:
+      deallocShared(p)
+
+  proc openMeterDispatch(
+      module: ptr LogosModuleContext,
+      methodName: cstring,
+      paramsCbor: ptr UncheckedArray[uint8],
+      paramsLen: csize_t,
+      outResponseCbor: ptr ptr UncheckedArray[uint8],
+      outResponseLen: ptr csize_t,
+  ): LogosResult {.cdecl, gcsafe, raises: [].} =
+    let ctx = cast[ptr OpenMeterCtx](module)
+    if ctx != nil and not ctx.invocation.current.isNil:
+      let inv = ctx.invocation.current(ctx.invocation.state)
+      if inv != nil and inv.vtable != nil and not inv.vtable.caller.isNil:
+        var view: LogosCallerView
+        let cr = inv.vtable.caller(inv, addr view)
+        if cr.code == 0:
+          withLock openMeterLock:
+            inc openMeterCalls
+            openMeterLastKind = view.kind
+            if view.kind == CallerAdmission:
+              let rtLen =
+                min(int(view.value.admission.targetRuntime.len), openMeterLastRtBuf.len)
+              openMeterLastRtLen = rtLen
+              if rtLen > 0 and view.value.admission.targetRuntime.data != nil:
+                copyMem(
+                  addr openMeterLastRtBuf[0],
+                  view.value.admission.targetRuntime.data,
+                  rtLen,
+                )
+              openMeterLastAdmId = view.value.admission.admissionId
+    if $methodName != "read":
+      return LogosResult(code: CErrorCode(ecMethodNotFound))
+    var reqBytes = newSeq[byte](int(paramsLen))
+    if paramsLen > 0 and paramsCbor != nil:
+      copyMem(addr reqBytes[0], paramsCbor, int(paramsLen))
+    let req = MeterReadRequest.decode(reqBytes).valueOr:
+      return LogosResult(code: CErrorCode(ecInvalidParams))
+    let resp = MeterReadResponse(
+      label: "open-" & $req.channel,
+      reading: MeterReading(value: uint64(req.channel) * 100'u64),
+    )
+    let enc = encode(resp).valueOr:
+      return LogosResult(code: CErrorCode(ecModule))
+    let buf = cast[ptr UncheckedArray[uint8]](allocShared(max(enc.len, 1)))
+    if enc.len > 0:
+      copyMem(buf, unsafeAddr enc[0], enc.len)
+    outResponseCbor[] = buf
+    outResponseLen[] = csize_t(enc.len)
+    LogosResult()
+
+  proc openMeterStaticReg(): StaticRegistration =
+    var syms = @[
+      ("logos_meter_module_MODULE_name", cast[pointer](openMeterName)),
+      ("logos_meter_module_MODULE_init", cast[pointer](openMeterInit)),
+      ("logos_meter_module_MODULE_destroy", cast[pointer](openMeterDestroy)),
+      ("logos_meter_module_MODULE_call_surface", cast[pointer](openMeterCallSurface)),
+      ("logos_meter_module_MODULE_free", cast[pointer](openMeterFree)),
+      ("logos_meter_module_MODULE_dispatch", cast[pointer](openMeterDispatch)),
+    ]
+    for (name, p) in meterModuleStaticSymbols():
+      if name == "logos_meter_module_CALL_meter_Read":
+        syms.add((name, p))
+    checkStaticRegistration("open_meter", syms).tryGet
+
+  proc caRecord(): ModuleRecord =
+    ModuleRecord(
+      module: AuthorityModule,
+      strategy: stDirectStatic,
+      binding: AuthorityModule,
+      primaryContract: Opt.some(toDigest(caRoots().contract).tryGet),
+      stateAssignment: Opt.some("ca"),
+    )
+
+  proc freePort(): uint16 =
+    let srv = createStreamServer(
+      initTAddress("127.0.0.1", Port(0)), flags = {ServerFlags.ReuseAddr}
+    )
+    result = uint16(srv.localAddress().port)
+    srv.stop()
+    srv.close()
+    waitFor srv.join()
+
+  # Common helpers -----------------------------------------------------------------------------
+
+  proc openTlsAt(
+      port: uint16, host = "127.0.0.1"
+  ): rc_types.LogosNSRuntimeRemoteListenerAddress =
+    rc_types.LogosNSRuntimeRemoteListenerAddress(
+      kind:
+        rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+      arm_logos_NS_runtime_Tls_tcp_runtime_address: rc_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+        host: host, port: port, profile: RemoteOpenTlsTcp
+      ),
+    )
+
+  proc openApAddr(port: uint16, host = "127.0.0.1"): LcnApRemoteAddress =
+    LcnApRemoteAddress(
+      kind: LcnApRemoteAddressKind.Tls_tcp,
+      arm_Tls_tcp:
+        LcnApRemoteAddressARTlsTcpMap(host: host, port: port, profile: RemoteOpenTlsTcp),
+    )
+
+  proc openExportRef(
+      invPort: uint16, provider: string, host = "127.0.0.1"
+  ): rc_types.LogosNSRuntimeExportReference =
+    rc_types.LogosNSRuntimeExportReference(
+      listener: openTlsAt(invPort, host), provider: provider
+    )
+
+  proc openBindingBytes(
+      targetRuntime: string,
+      ctrlPort, invPort: uint16,
+      provider: string,
+      host = "127.0.0.1",
+  ): seq[byte] =
+    ca_types.encode(
+      ca_types.LogosNSCapabilityAuthorityRemoteBindingInput(
+        runtime_instance_id: targetRuntime,
+        address: ca_types.LogosNSRuntimeRemoteListenerAddress(
+          kind:
+            ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+          arm_logos_NS_runtime_Tls_tcp_runtime_address: ca_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+            host: host, port: ctrlPort, profile: RemoteOpenTlsTcp
+          ),
+        ),
+        admission: Opt.some(
+          ca_types.LogosNSRuntimeExportReference(
+            listener: ca_types.LogosNSRuntimeRemoteListenerAddress(
+              kind:
+                ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+              arm_logos_NS_runtime_Tls_tcp_runtime_address: ca_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+                host: host, port: invPort, profile: RemoteOpenTlsTcp
+              ),
+            ),
+            provider: provider,
+          )
+        ),
+      )
+    ).tryGet
+
+  proc openApBinding(
+      targetRuntime: string,
+      ctrlPort, invPort: uint16,
+      provider: string,
+      host = "127.0.0.1",
+  ): LcnApRemoteBinding =
+    LcnApRemoteBinding(
+      runtime_instance_id: targetRuntime,
+      address: openApAddr(ctrlPort, host),
+      admission: Opt.some(
+        LcnApExportReference(listener: openApAddr(invPort, host), provider: provider)
+      ),
+    )
+
+  proc openTrustSnapshot(parties: openArray[Party]): TrustSnapshot =
+    ## Trust snapshot trusting `parties` ONLY for `logos.remote.open.tls-tcp`
+    ## (NO Mutual Enrollment records).
+    var records: seq[TrustRecord]
+    for p in parties:
+      records.add(
+        TrustRecord(
+          runtime: p.id,
+          profile: TlsOpenTcpProfile,
+          revision: 1'u64,
+          status: rsActive,
+          anchor: p.anchorId,
+          spkis: @[p.spki],
+        )
+      )
+    snapshotOf(parties, records)
+
+  proc emptyTrustSnapshot(): TrustSnapshot =
+    ## Target Runtime snapshot with ZERO enrolled source Runtimes (proving Open
+    ## Admission needs no client enrollment!).
+    newTrustSnapshot(7, @[], @[]).tryGet
+
+  proc signHook(
+      data: pointer, process: uint64, role: TlsRole, alg: uint16, input: seq[byte]
+  ): SignResult {.nimcall, gcsafe, raises: [].} =
+    if role notin {tlsServer, tlsClient} or checkSignInput(role, alg, input).isErr:
+      return refused()
+    let key {.cursor.} = cast[MlDsa65Key](data)
+    let sig = signMlDsa65(key, input)
+    if sig.isErr:
+      unavailable()
+    else:
+      signed(sig.get)
+
+  proc noteHook(data: pointer, text: string) {.nimcall, gcsafe, raises: [].} =
+    discard
+
+  proc sortApScopes(scopes: var seq[LcnApScope]) =
+    var order: seq[(seq[byte], int)]
+    for i, s in scopes:
+      order.add((encode(s).tryGet, i))
+    for i in 0 ..< order.len:
+      for j in i + 1 ..< order.len:
+        var less = false
+        let a = order[j][0]
+        let b = order[i][0]
+        var decided = false
+        for k in 0 ..< min(a.len, b.len):
+          if a[k] != b[k]:
+            less = a[k] < b[k]
+            decided = true
+            break
+        if not decided:
+          less = a.len < b.len
+        if less:
+          swap(order[i], order[j])
+    var sorted = newSeqOfCap[LcnApScope](scopes.len)
+    for (_, idx) in order:
+      sorted.add(scopes[idx])
+    scopes = sorted
+
+  proc sortApRules(rules: var seq[LcnApRule]) =
+    var order: seq[(seq[byte], int)]
+    for i, r in rules:
+      order.add((encode(r).tryGet, i))
+    for i in 0 ..< order.len:
+      for j in i + 1 ..< order.len:
+        var less = false
+        let a = order[j][0]
+        let b = order[i][0]
+        var decided = false
+        for k in 0 ..< min(a.len, b.len):
+          if a[k] != b[k]:
+            less = a[k] < b[k]
+            decided = true
+            break
+        if not decided:
+          less = a.len < b.len
+        if less:
+          swap(order[i], order[j])
+    var sorted = newSeqOfCap[LcnApRule](rules.len)
+    for (_, idx) in order:
+      sorted.add(rules[idx])
+    rules = sorted
+
+  proc allProvActions(): seq[LcnApAction] =
+    @[
+      LcnApAction(kind: LcnApActionKind.Call),
+      LcnApAction(kind: LcnApActionKind.Discover),
+      LcnApAction(kind: LcnApActionKind.Renew_route),
+      LcnApAction(kind: LcnApActionKind.Publish_event),
+      LcnApAction(kind: LcnApActionKind.Establish_route),
+      LcnApAction(kind: LcnApActionKind.Subscribe_event),
+    ]
+
+  proc buildOpenTargetPolicy(
+      invPort: uint16,
+      meterRoot: Digest,
+      exports: seq[string],
+      allowAdmission = true,
+      allowProviderAccess = true,
+      admissionValidityMs = 60_000'u64,
+      decisionValidityMs = 60_000'u64,
+  ): seq[byte] =
+    var rules: seq[LcnApRule]
+    # Local admin rule for dst-admin (set_provider_export, set_remote_listener, etc.)
+    var localScopes = @[
+      LcnApScope(
+        kind: LcnApScopeKind.lcn_Ap_runtime_control,
+        arm_lcn_Ap_runtime_control: LcnApRuntimeControl(),
+      ),
+      LcnApScope(
+        kind: LcnApScopeKind.lcn_Ap_module_execution,
+        arm_lcn_Ap_module_execution: LcnApModuleExecution(
+          targets: LcnApSelector(),
+          actions: @[
+            LcnApModuleExecutionActionsLIChoice(
+              kind: LcnApModuleExecutionActionsLIChoiceKind.Stop
+            ),
+            LcnApModuleExecutionActionsLIChoice(
+              kind: LcnApModuleExecutionActionsLIChoiceKind.Start
+            ),
+          ],
+        ),
+      ),
+    ]
+    sortApScopes(localScopes)
+    rules.add(
+      LcnApRule(
+        kind: LcnApRuleKind.lcn_Ap_allow,
+        arm_lcn_Ap_allow: LcnApAllow(subject: LcnApSubject(), scopes: localScopes),
+      )
+    )
+    if allowAdmission:
+      var admScopes: seq[LcnApScope]
+      for prov in exports:
+        admScopes.add(
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_admission,
+            arm_lcn_Ap_admission: LcnApAdmission(
+              `export`:
+                LcnApExportReference(listener: openApAddr(invPort), provider: prov),
+              validity_ms: Opt.some(admissionValidityMs),
+            ),
+          )
+        )
+      admScopes.add(
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_runtime_control,
+          arm_lcn_Ap_runtime_control: LcnApRuntimeControl(),
+        )
+      )
+      sortApScopes(admScopes)
+      rules.add(
+        LcnApRule(
+          kind: LcnApRuleKind.lcn_Ap_allow,
+          arm_lcn_Ap_allow: LcnApAllow(
+            subject: LcnApSubject(admission: Opt.some(true)), scopes: admScopes
+          ),
+        )
+      )
+    if allowProviderAccess:
+      let provScope = LcnApScope(
+        kind: LcnApScopeKind.lcn_Ap_provider_access,
+        arm_lcn_Ap_provider_access: LcnApProviderAccess(
+          contract: LcnApProviderAccessContractChoice(
+            kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+            arm_logos_Schema_commitment: SchemaCommitment(schema_root: @meterRoot),
+          ),
+          actions: allProvActions(),
+        ),
+      )
+      rules.add(
+        LcnApRule(
+          kind: LcnApRuleKind.lcn_Ap_allow,
+          arm_lcn_Ap_allow: LcnApAllow(
+            subject: LcnApSubject(admission: Opt.some(true)),
+            scopes: @[provScope],
+            commitment: Opt.some(
+              LcnApCommitment(
+                request: Opt.some("retain-root"), response: Opt.some("retain-root")
+              )
+            ),
+          ),
+        )
+      )
+    sortApRules(rules)
+    let pol = LcnAuthorityPolicy(
+      source: "open-target",
+      decision_validity_ms: Opt.some(decisionValidityMs),
+      rules: rules,
+    )
+    encode(pol).tryGet
+
+  proc rcCall(
+      rc: ptr LogosRuntimeControlBinding, meth: string, params: seq[byte]
+  ): tuple[code: ErrorCode, bytes: seq[byte], msg: string] =
+    var outBuf: ptr UncheckedArray[uint8]
+    var outLen: csize_t
+    let p =
+      if params.len == 0:
+        nil
+      else:
+        cast[ptr UncheckedArray[uint8]](unsafeAddr params[0])
+    let r = rc.vtable.call(
+      rc, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen
+    )
+    result.code = ErrorCode(r.code)
+    if r.message != nil:
+      result.msg = $r.message
+    if result.code == ecOk and outBuf != nil and outLen > 0:
+      result.bytes = newSeq[byte](int(outLen))
+      copyMem(addr result.bytes[0], outBuf, int(outLen))
+      rc.vtable.releaseResponse(rc, outBuf, outLen)
+
+  proc connectOpen(
+      rc: ptr LogosRuntimeControlBinding,
+      ep: seq[byte],
+      rcRoot: Digest,
+      outB: var LogosRuntimeControlBinding,
+      outValidUntil: var uint64,
+  ): tuple[code: ErrorCode, msg: string] =
+    var root = ContractRoot(rcRoot)
+    outValidUntil = 0'u64
+    let r = rc.vtable.connectRemote(
+      rc,
+      cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
+      csize_t(ep.len),
+      addr root,
+      addr outB,
+      addr outValidUntil,
+    )
+    (ErrorCode(r.code), (if r.message == nil: "" else: $r.message))
+
+  proc callRouteRead(
+      rh: ptr LogosRouteHandle, ch: uint32
+  ): tuple[code: ErrorCode, label: string, val: uint64] =
+    let params = encode(MeterReadRequest(channel: ch)).tryGet
+    var outBuf: ptr UncheckedArray[uint8]
+    var outLen: csize_t
+    let r = rh.vtable.call(
+      rh,
+      "read",
+      cast[ptr UncheckedArray[uint8]](unsafeAddr params[0]),
+      csize_t(params.len),
+      addr outBuf,
+      addr outLen,
+    )
+    result.code = ErrorCode(r.code)
+    if result.code == ecOk and outBuf != nil and outLen > 0:
+      var bytes = newSeq[byte](int(outLen))
+      copyMem(addr bytes[0], outBuf, int(outLen))
+      rh.vtable.releaseResponse(rh, outBuf, outLen)
+      let resp = MeterReadResponse.decode(bytes).tryGet
+      result.label = resp.label
+      result.val = resp.reading.value
+
+  proc failureCodeOf(adminRc: ptr LogosRuntimeControlBinding, routeId: string): string =
+    let req = encode(LogosNSRuntimeControlListRoutesRequest()).tryGet
+    let r = adminRc.rcCall("list_routes", req)
+    if r.code != ecOk:
+      return ""
+    let lr = LogosNSRuntimeControlListRoutesResponse.decode(r.bytes).valueOr:
+      return ""
+    for rec in lr.routes:
+      if rec.route == routeId and rec.failure.isSome:
+        return rec.failure.get.code
+    ""
+
+  proc waitUntil(pred: proc(): bool {.gcsafe.}, ms = 5000): bool =
+    let dl = getMonoTime() + initDuration(milliseconds = ms * Slow)
+    while getMonoTime() < dl:
+      if pred():
+        return true
+      sleep(20)
+    pred()
+
+  # Open Admission Pair Fixture ---------------------------------------------------------------
+
+  type
+    CapturedRecords = object
+      ch: Channel[seq[byte]]
+
+    OpenPair = ref object
+      dst, src: plumbing.Engine
+      dstSup, srcSup: RemoteSupervisor
+      dstRrc: RemoteRc
+      srcRsrc: RemoteSrc
+      dstFacts, srcFacts: SharedFacts
+      dstCaDir, srcCaDir: string
+      ctrlPort, invPort: uint16
+      meterProv, nonOptProv: string
+      rcRoot, meterRoot: Digest
+      meterSchema: seq[byte]
+      c1Rc, dstAdminRc: ptr LogosRuntimeControlBinding
+      captured: ptr CapturedRecords
+
+  proc captureSink(
+      data: pointer, index: uint64, bytes: openArray[byte]
+  ) {.nimcall, gcsafe, raises: [].} =
+    let cap = cast[ptr CapturedRecords](data)
+    try:
+      cap.ch.send(@bytes)
+    except Exception:
+      discard
+
+  proc newOpenPair(
+      separateListeners = false,
+      allowAdmission = true,
+      admissionValidityMs = 60_000'u64,
+      decisionValidityMs = 60_000'u64,
+      openAssocLimit = 0,
+      conflictCtrlPort: uint16 = 0,
+      extraSrcBindings: seq[LcnApRemoteBinding] = @[],
+      exportNonOpting = false,
+  ): OpenPair =
+    resetClientSlots()
+    resetOpenMeterObs()
+    let (w, s) = nextCaseDir()
+    let rExe = remoteProgram()
+    let rcRoot = rcSchema().root
+    let meterSet = acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet
+    let meterRoot = meterSet.primary.root
+    let mSchema = encodeCbor(schemaResponse(meterSet, meterRoot).tryGet)
+    let ctrlPort = freePort()
+    let invPort =
+      if separateListeners:
+        freePort()
+      else:
+        ctrlPort
+    var pairTls = defaultTlsConfig()
+    pairTls.handshakeTimeoutMs = 10_000 * Slow
+
+    let openMeterStatic = openMeterStaticReg()
+    let plainMeterStatic =
+      checkStaticRegistration("plain_meter", meterModuleStaticSymbols()).tryGet
+    let clientStatic = clientStaticReg()
+
+    # --- Target Runtime B (Open Admission listener(s), ZERO enrolled clients!) ---
+    let dstDir = w / "dst"
+    createDir(dstDir / "state" / "ca")
+    let dstSnap = snapshotMessage(emptyTrustSnapshot()).encode.get
+    let dstHooks = RemoteHooks(
+      certificate: partyB.cert,
+      sign: signHook,
+      signData: cast[pointer](partyB.key),
+      note: noteHook,
+    )
+    let dstSup = newRemoteSupervisor(
+      rExe, dstDir, dstSnap, dstHooks, endpointDir = s / "dst", tls = pairTls
+    )
+    doAssert dstSup != nil
+    let dstFacts = newSharedFacts(partyB.id)
+    let dstCaDir = dstDir / "state" / "ca"
+
+    var listeners = @[
+      LogosNSRuntimeControlRemoteListenerRecord(
+        address: openTlsAt(ctrlPort), enabled: true, runtime_control_enabled: true
+      )
+    ]
+    if separateListeners:
+      listeners.add(
+        LogosNSRuntimeControlRemoteListenerRecord(
+          address: openTlsAt(invPort), enabled: true, runtime_control_enabled: false
+        )
+      )
+
+    let cap = createShared(CapturedRecords)
+    cap.ch.open()
+
+    var dstCfg = defaultConfig(dstDir)
+    dstCfg.runtimeInstanceId = partyB.id
+    dstCfg.stateRoot = Opt.some(dstDir / "state")
+    dstCfg.endpointDir = s / "dst"
+    dstCfg.transport = Opt.some(roomyTransport())
+    dstCfg.stopDeadline = initDuration(seconds = 10 * Slow)
+    dstCfg.statics =
+      @[openMeterStatic, plainMeterStatic, clientStatic, caStaticRegistration()]
+    dstCfg.authority = Opt.some(
+      AuthorityPolicy(
+        instance: CaInstance, evaluationDeadline: initDuration(seconds = 60)
+      )
+    )
+    dstCfg.facts = dstFacts
+    dstCfg.callRecordSink = captureSink
+    dstCfg.callRecordSinkData = cap
+    if openAssocLimit > 0:
+      dstCfg.limits.openMaxAssociationsPerListener = openAssocLimit
+      dstCfg.limits.openMaxAssociationsTotal = openAssocLimit
+    dstCfg.remote = Opt.some(RemoteSetup(listeners: listeners, driver: dstSup.driver))
+    let dst = newEngine(dstCfg)
+    let dstRrc = newRemoteRc(dst, dstSup, dstSnap)
+    doAssert dstRrc != nil
+    dstSup.startListener(addressKey(openTlsAt(ctrlPort)), "127.0.0.1", ctrlPort).tryGet
+    if separateListeners:
+      dstSup.startListener(addressKey(openTlsAt(invPort)), "127.0.0.1", invPort).tryGet
+
+    # Create target provider records first so we know their runtime-assigned providerIds
+    # before wiring the target CA policy.
+    let meterProv = dst.create(
+      ModuleRecord(
+        module: OpenMeterModule,
+        strategy: stDirectStatic,
+        binding: "open_meter",
+        primaryContract: Opt.some(meterRoot),
+      ),
+      OpenMeterId,
+    ).tryGet.providerId
+
+    var nonOptProv = ""
+    if exportNonOpting:
+      nonOptProv = dst.create(
+        ModuleRecord(
+          module: OpenMeterModule,
+          strategy: stDirectStatic,
+          binding: "plain_meter",
+          primaryContract: Opt.some(meterRoot),
+        ),
+        MeterId,
+      ).tryGet.providerId
+
+    var allowedExports = @[meterProv]
+    if exportNonOpting:
+      allowedExports.add(nonOptProv)
+    let dstPol = buildOpenTargetPolicy(
+      invPort,
+      meterRoot,
+      allowedExports,
+      allowAdmission = allowAdmission,
+      admissionValidityMs = admissionValidityMs,
+      decisionValidityMs = decisionValidityMs,
+    )
+    wireAuthority(
+      dstCaDir, AuthorityWiring(policy: dstPol, runtimeId: partyB.id, facts: dstFacts)
+    ).tryGet
+
+    discard dst.create(caRecord(), CaInstance).tryGet
+    let dstCaStart = dst.start(CaInstance).tryGet
+    doAssert dstCaStart.state == msReady, "dst CA failed: " & $dstCaStart.failure
+
+    let openStart = dst.start(OpenMeterId).tryGet
+    doAssert openStart.state == msReady, "open_meter failed: " & $openStart.failure
+
+    if exportNonOpting:
+      doAssert dst.start(MeterId).tryGet.state == msReady
+
+    discard dst.create(
+      ModuleRecord(module: ClientModule, strategy: stDirectStatic, binding: "client"),
+      "dst-admin",
+    ).tryGet
+    doAssert dst.start("dst-admin").tryGet.state == msReady
+    let dstAdminRc = lastClientRc()
+
+    for prov in (if exportNonOpting: @[meterProv, nonOptProv]
+    else: @[meterProv]):
+      let expReq = encode(
+        LogosNSRuntimeControlSetProviderExportRequest(
+          `export`: LogosNSRuntimeControlProviderExportRecord(
+            listener: openTlsAt(invPort),
+            provider: rc_types.LogosNSRuntimeModuleProviderAddress(provider: prov),
+            enabled: true,
+          )
+        )
+      ).tryGet
+      let r = dstAdminRc.rcCall("set_provider_export", expReq)
+      doAssert r.code == ecOk, "set_provider_export failed: " & $r.code
+
+    # --- Source Runtime A (trusts B ONLY for `logos.remote.open.tls-tcp`) ---
+    let srcDir = w / "src"
+    createDir(srcDir / "state" / "ca")
+    let srcSnap = snapshotMessage(openTrustSnapshot([partyB])).encode.get
+    let srcHooks = RemoteHooks(
+      certificate: partyA.cert,
+      sign: signHook,
+      signData: cast[pointer](partyA.key),
+      note: noteHook,
+    )
+    let srcSup = newRemoteSupervisor(
+      rExe, srcDir, srcSnap, srcHooks, endpointDir = s / "src", tls = pairTls
+    )
+    doAssert srcSup != nil
+    let srcFacts = newSharedFacts(partyA.id)
+    var srcBindings = @[openApBinding(partyB.id, ctrlPort, invPort, meterProv)]
+    if conflictCtrlPort > 0:
+      srcBindings.add(openApBinding(partyB.id, conflictCtrlPort, invPort, meterProv))
+    if exportNonOpting:
+      srcBindings.add(openApBinding(partyB.id, ctrlPort, invPort, nonOptProv))
+    for eb in extraSrcBindings:
+      srcBindings.add(eb)
+    let srcPol = buildSourcePolicy(partyB.id, remoteUseBindings = srcBindings)
+    let srcCaDir = srcDir / "state" / "ca"
+    wireAuthority(
+      srcCaDir, AuthorityWiring(policy: srcPol, runtimeId: partyA.id, facts: srcFacts)
+    ).tryGet
+    var srcCfg = defaultConfig(srcDir)
+    srcCfg.runtimeInstanceId = partyA.id
+    srcCfg.stateRoot = Opt.some(srcDir / "state")
+    srcCfg.endpointDir = s / "src"
+    srcCfg.transport = Opt.some(roomyTransport())
+    srcCfg.stopDeadline = initDuration(seconds = 10 * Slow)
+    srcCfg.statics = @[clientStatic, caStaticRegistration()]
+    srcCfg.authority = Opt.some(
+      AuthorityPolicy(
+        instance: CaInstance, evaluationDeadline: initDuration(seconds = 60)
+      )
+    )
+    srcCfg.facts = srcFacts
+    srcCfg.remote = Opt.some(RemoteSetup(driver: srcSup.driver))
+    let src = newEngine(srcCfg)
+    let srcRsrc =
+      newRemoteSrc(src, srcSup, partyA.id, enrolled = @[], openTrusted = @[partyB.id])
+    src.remoteSrc = srcRsrc
+    src.remoteSrcHooks = makeRemoteSrcHooks()
+    discard src.create(caRecord(), CaInstance).tryGet
+    let srcCaStart = src.start(CaInstance).tryGet
+    doAssert srcCaStart.state == msReady, "src CA failed: " & $srcCaStart.failure
+    discard src.create(
+      ModuleRecord(module: ClientModule, strategy: stDirectStatic, binding: "client"),
+      "c1",
+    ).tryGet
+    doAssert src.start("c1").tryGet.state == msReady
+    let c1Rc = lastClientRc()
+
+    OpenPair(
+      dst: dst,
+      src: src,
+      dstSup: dstSup,
+      srcSup: srcSup,
+      dstRrc: dstRrc,
+      srcRsrc: srcRsrc,
+      dstFacts: dstFacts,
+      srcFacts: srcFacts,
+      dstCaDir: dstCaDir,
+      srcCaDir: srcCaDir,
+      ctrlPort: ctrlPort,
+      invPort: invPort,
+      meterProv: meterProv,
+      nonOptProv: nonOptProv,
+      rcRoot: rcRoot,
+      meterRoot: meterRoot,
+      meterSchema: mSchema,
+      c1Rc: c1Rc,
+      dstAdminRc: dstAdminRc,
+      captured: cap,
+    )
+
+  proc close(p: OpenPair) =
+    if p == nil:
+      return
+    p.src.shutdown()
+    stopRemoteSrc(p.srcRsrc)
+    closeRemoteSupervisor(p.srcSup)
+    discard p.src.close(initDuration(seconds = 10 * Slow))
+    freeRemoteSrc(p.srcRsrc)
+    p.dst.shutdown()
+    closeRemoteSupervisor(p.dstSup)
+    closeRemoteRc(p.dstRrc)
+    discard p.dst.close(initDuration(seconds = 10 * Slow))
+    unwireAuthority(p.srcCaDir)
+    unwireAuthority(p.dstCaDir)
+    if p.srcFacts != nil:
+      freeSharedFacts(p.srcFacts)
+    if p.dstFacts != nil:
+      freeSharedFacts(p.dstFacts)
+    if p.captured != nil:
+      while true:
+        let (ok, _) = p.captured.ch.tryRecv()
+        if not ok:
+          break
+      p.captured.ch.close()
+      freeShared(p.captured)
+
+  # Raw mock Open Admission TLS server (for PLAN-C2 & PLAN-C4 counting tests) -----------------
+
+  type
+    MockOpenServerCfg = object
+      serverId: string
+      serverKeyPkcs8: seq[byte]
+      serverCert: seq[byte]
+      shareControlConn: bool
+      validUntilOffsetMs: uint64
+      stallHello: bool
+
+    MockOpenServerObj = object
+      cfgChan: Channel[MockOpenServerCfg]
+      port*: uint16
+      ready: Atomic[bool]
+      stopping: Atomic[bool]
+      accepts*: Atomic[int]
+      hellos*: Atomic[int]
+      pumps: Atomic[int]
+      th: Thread[ptr MockOpenServerObj]
+
+    MockOpenServer = ptr MockOpenServerObj
+
+  proc mockOpenHandleConn(
+      s: MockOpenServer, w: MockOpenServerCfg, st: tlsstream.TlsStream
+  ) {.async: (raises: []).} =
+    discard s.pumps.fetchAdd(1)
+    defer:
+      await st.close()
+      discard s.pumps.fetchSub(1)
+    discard s.accepts.fetchAdd(1)
+    let fRes =
+      try:
+        await st.readFrame()
+      except CancelledError:
+        return
+    if fRes.isErr or fRes.get.isNone:
+      return
+    discard s.hellos.fetchAdd(1)
+    if w.stallHello:
+      while not s.stopping.load:
+        try:
+          await sleepAsync(chronos.milliseconds(20))
+        except CancelledError:
+          break
+      return
+    let h = readHello(fRes.get.get.body).valueOr:
+      return
+    let expRec = rc_types.LogosNSRuntimeExportReference.decode(h[0].token).valueOr:
+      let pe = encodeMessage(
+        Message(
+          kind: mkProtocolError, protocolError: InvocationFailure(code: ecNotAuthorised)
+        )
+      ).valueOr:
+        return
+      try:
+        discard await st.writeFrame(pe)
+      except CancelledError:
+        discard
+      return
+    var admId = newSeq[byte](32)
+    for i in 0 ..< 32:
+      admId[i] = byte(i + 1)
+    let nowMs = uint64(getTime().toUnix) * 1000'u64
+    let res = LogosNSRuntimeControlOpenAdmissionResult(
+      admission: rc_types.LogosNSRuntimeAdmissionReference(
+        target_runtime: w.serverId, admission_id: admId
+      ),
+      `export`: expRec,
+      valid_until: nowMs + w.validUntilOffsetMs,
+      share_control_connection: w.shareControlConn,
+    )
+    let tok = encode(res).valueOr:
+      return
+    let resp = encodeMessage(
+      Message(
+        kind: mkHello,
+        hello: Hello(module: h[0].module, token: tok, schema: h[0].schema),
+      ),
+      peerLimit = OpenFirstFrameLimit,
+    ).valueOr:
+      return
+    try:
+      discard await st.writeFrame(resp)
+      while not s.stopping.load:
+        let next =
+          try:
+            await st.readFrame().wait(chronos.milliseconds(50))
+          except AsyncTimeoutError:
+            continue
+        if next.isErr or next.get.isNone:
+          break
+    except CancelledError:
+      discard
+
+  proc mockOpenServerLoop(
+      s: MockOpenServer, w: MockOpenServerCfg
+  ) {.async: (raises: []).} =
+    let key = fromPkcs8(w.serverKeyPkcs8).valueOr:
+      s.ready.store(true)
+      return
+    defer:
+      key.free()
+    let ctx = newOpenServerTlsContext(w.serverCert, TlsOpenTcpProfile).valueOr:
+      s.ready.store(true)
+      return
+    defer:
+      ctx.free()
+    var cfg = fastConfig()
+    cfg.firstFrameLimit = OpenFirstFrameLimit
+    let reg = tlsstream.newStreamRegistry()
+    let handler: tlsstream.StreamHandler = proc(
+        st: tlsstream.TlsStream
+    ): Future[void] {.async: (raises: []), gcsafe.} =
+      await mockOpenHandleConn(s, w, st)
+    let srv = tlsstream.serve(
+      "127.0.0.1", 0, ctx, nil, keySigner(key, tlsServer), cfg, handler, reg
+    ).valueOr:
+      s.ready.store(true)
+      return
+    s.port = srv.localPort()
+    s.ready.store(true)
+    while not s.stopping.load:
+      try:
+        await sleepAsync(chronos.milliseconds(20))
+      except CancelledError:
+        break
+    await reg.closeAll()
+    await srv.close()
+    while s.pumps.load > 0:
+      try:
+        await sleepAsync(chronos.milliseconds(1))
+      except CancelledError:
+        break
+
+  proc mockOpenServerThread(s: MockOpenServer) {.thread.} =
+    block:
+      let w = s.cfgChan.recv()
+      waitFor mockOpenServerLoop(s, w)
+      let disp = getThreadDispatcher()
+      when defined(posix):
+        discard disp.getIoHandler().close2()
+      elif defined(windows):
+        watchCloseDispatcher()
+      disp.callbacks.clear()
+      setThreadDispatcher(nil)
+    GC_fullCollect()
+
+  proc startMockOpenServer(
+      p: Party,
+      shareControlConn: bool,
+      validUntilOffsetMs = 60_000'u64,
+      stallHello = false,
+  ): MockOpenServer =
+    result = createShared(MockOpenServerObj)
+    result.cfgChan.open()
+    result.cfgChan.send(
+      MockOpenServerCfg(
+        serverId: p.id,
+        serverKeyPkcs8: p.key.toPkcs8().tryGet,
+        serverCert: p.cert,
+        shareControlConn: shareControlConn,
+        validUntilOffsetMs: validUntilOffsetMs,
+        stallHello: stallHello,
+      )
+    )
+    createThread(result.th, mockOpenServerThread, result)
+    while not result.ready.load:
+      sleep(5)
+
+  proc stopMockOpenServer(s: MockOpenServer) =
+    if s == nil:
+      return
+    s.stopping.store(true)
+    joinThread(s.th)
+    s.cfgChan.close()
+    freeShared(s)
+
+  # Raw Open Admission client helper (runs on chronos to test wire-level guards) --------------
+
+  proc dialOpenRaw(
+      port: uint16, serverParty: Party, firstFrameLimit = OpenFirstFrameLimit
+  ): Future[Result[tlsstream.TlsStream, string]] {.async: (raises: []).} =
+    let ctx = newOpenClientTlsContext(TlsOpenTcpProfile).valueOr:
+      return err(error)
+    var cfg = fastConfig()
+    cfg.firstFrameLimit = firstFrameLimit
+    let address =
+      TlsTcpAddress(host: "127.0.0.1", port: port, profile: TlsOpenTcpProfile)
+    let s =
+      try:
+        await tlsstream.connect(address, ctx, expectCheck(serverParty), nil, cfg)
+      except CancelledError:
+        ctx.free()
+        return err("cancelled")
+    ctx.free()
+    if s.isErr:
+      return err(s.error)
+    ok(s.get)
+
+  proc openRawControlAndEstablish(
+      ctrlPort, invPort: uint16,
+      serverParty: Party,
+      provider: string,
+      rcRoot, meterRoot: Digest,
+  ): Future[
+      tuple[
+        ctrl: tlsstream.TlsStream,
+        admResult: LogosNSRuntimeControlOpenAdmissionResult,
+        exportBytes: seq[byte],
+        route: LogosNSRuntimeControlRouteRecord,
+      ]
+  ] {.async.} =
+    let s = (await dialOpenRaw(ctrlPort, serverParty)).tryGet
+    let expBytes = encode(openExportRef(invPort, provider)).tryGet
+    let hReq = helloRequest(
+      "logos_runtime_control", expBytes, rcRoot, peerLimit = OpenFirstFrameLimit
+    ).tryGet
+    doAssert (await s.writeFrame(hReq)).isOk
+    let hRespFrame = (await s.readFrame()).tryGet.get
+    let parsed = readHello(hRespFrame.body).tryGet
+    let admRes = LogosNSRuntimeControlOpenAdmissionResult.decode(parsed[0].token).tryGet
+    var conn = callerConn(
+      block:
+        let docs = rcDocuments()
+        let set = acceptContractSet(
+          docs[0], docs[1], docs[2], AcceptOptions(system: true)
+        ).tryGet
+        boundary(set, set.primary.root).tryGet
+    )
+    let estReq = encode(
+      LogosNSRuntimeControlEstablishRouteRequest(
+        contract: SchemaCommitment(schema_root: @meterRoot),
+        cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+          kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+        ),
+        provider: Opt.some(
+          rc_types.LogosNSRuntimeModuleProviderAddress(
+            runtime_instance_id: Opt.some(serverParty.id), provider: provider
+          )
+        ),
+        access: LogosNSRuntimeControlRouteAccess(),
+        request_key: "raw-oa-1",
+      )
+    ).tryGet
+    let (_, frame) =
+      session.request(conn, "establish_route", decodeCbor(estReq).tryGet).tryGet
+    doAssert (await s.writeFrame(frame)).isOk
+    let respFrame = (await s.readFrame()).tryGet.get
+    let evs = conn.receive(respFrame.body)
+    doAssert evs.len == 1 and evs[0].kind == ceResponse and evs[0].outcome.ok
+    let estResp = LogosNSRuntimeControlEstablishRouteResponse.decode(
+      encodeCbor(evs[0].outcome.response)
+    ).tryGet
+    doAssert estResp.routes.len == 1
+    (s, admRes, expBytes, estResp.routes[0])
+
+  # Test Suites --------------------------------------------------------------------------------
+
+  suite "run.remote_open_admission: Phase 3D Open Admission over PQ TLS 1.3 (logos.remote.open.tls-tcp)":
+    test "[BCP-0105] [IFC-0999] [TRN-0406] [TRN-0407] [TRN-0441] [TRN-0444] [TRN-0470] [TRN-0471] [TRN-0472] [TRN-0474] [TRN-0486] [CAP-0497] [CAP-0500] [CAP-0503] [CAP-0514] [RUN-1221] [RUN-1237] [RUN-1238] [RUN-1239] [RUN-1277] [RUN-1280] [RUN-1281] [RUN-1282] [RUN-1283] [RUN-1284] [RUN-1285] [RUN-1286] [RUN-1305] [RUN-1317] [RUN-1325] [RUN-1326] [RUN-1328] [SPEC RUNTIME §9.3.9] [SPEC TRANSPORT §8.4.3] [PLAN-C1..C5] E2E Open Admission (same listener + separate Control/Invocation listeners): no client cert, valid_until > 0, LOGOS_CALLER_ADMISSION, Call Evidence admission_reference, SessionRenewal, close_route":
+      for separate in [false, true]:
+        let p = newOpenPair(separateListeners = separate)
+        defer:
+          p.close()
+
+        let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+        var rb: LogosRuntimeControlBinding
+        var validUntil = 0'u64
+        let connRes = p.c1Rc.connectOpen(ep, p.rcRoot, rb, validUntil)
+        if connRes.code != ecOk:
+          echo "  connectOpen failed (separate=", separate, "): ", connRes
+        require connRes.code == ecOk
+        require rb.vtable != nil
+        check validUntil > uint64(getTime().toUnix) * 1000'u64
+
+        # Establish single route to admitted export provider
+        let estReq = encode(
+          LogosNSRuntimeControlEstablishRouteRequest(
+            contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+            cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+              kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+            ),
+            provider: Opt.some(
+              rc_types.LogosNSRuntimeModuleProviderAddress(
+                runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
+              )
+            ),
+            access: LogosNSRuntimeControlRouteAccess(),
+            request_key: "oa-e2e-1",
+          )
+        ).tryGet
+        let estCall = rcCall(addr rb, "establish_route", estReq)
+        if estCall.code != ecOk:
+          echo "  establish_route failed: ", estCall.code, " ", estCall.msg
+        require estCall.code == ecOk
+        let estResp =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(estCall.bytes).tryGet
+        check estResp.routes.len == 1
+        check estResp.continuations.len == 0
+        let rec = estResp.routes[0]
+        check rec.invocation.isSome
+        check rec.invocation.get.arm_1.endpoint.tlsTcp.profile == RemoteOpenTlsTcp
+        check rec.invocation.get.arm_1.endpoint.tlsTcp.port == p.invPort
+
+        # Materialize route -> separate exporter-bound provider connection -> call `read`
+        var rh: LogosRouteHandle
+        var mRoot = ContractRoot(p.meterRoot)
+        let matRes = rb.vtable.materializeRoute(
+          addr rb,
+          cstring(rec.route),
+          addr mRoot,
+          cast[ptr UncheckedArray[uint8]](unsafeAddr p.meterSchema[0]),
+          csize_t(p.meterSchema.len),
+          addr rh,
+        )
+        require ErrorCode(matRes.code) == ecOk
+        let readRes = callRouteRead(addr rh, 7)
+        check readRes.code == ecOk
+        check readRes.label == "open-7"
+        check readRes.val == 700
+
+        # Provider received LOGOS_CALLER_ADMISSION with owning target_runtime & 32B admission_id
+        let obs = readOpenMeterObs()
+        let obsAdmId = obs.admId
+        check obs.calls == 1
+        check obs.kind == CallerAdmission
+        check obs.runtime == partyB.id
+        var nonZero = false
+        for b in obsAdmId:
+          if b != 0'u8:
+            nonZero = true
+        check nonZero
+
+        # Target Call Evidence records `consumer = admission_reference` matching provider view!
+        let expectedRt = partyB.id
+        var seenRecords: seq[seq[byte]]
+        let foundEvidence = waitUntil(
+          proc(): bool =
+            while true:
+              let (ok, raw) = p.captured.ch.tryRecv()
+              if not ok:
+                break
+              seenRecords.add(raw)
+            for raw in seenRecords:
+              let ev = decodeCbor(raw).valueOr:
+                continue
+              let cOpt = ev.lookup("consumer")
+              if cOpt.isSome and cOpt.get.kind == ckMap:
+                let tr = cOpt.get.lookup("target_runtime")
+                let aid = cOpt.get.lookup("admission_id")
+                if tr.isSome and aid.isSome and tr.get.kind == ckText and
+                    tr.get.text == expectedRt and aid.get.kind == ckBytes and
+                    aid.get.bytes == @obsAdmId:
+                  return true
+            false,
+          ms = 2000,
+        )
+        check foundEvidence
+
+        # renew_route drives SessionRenewal (10/11) over the live Open Admission provider session!
+        let renReq = encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            route: rec.route, request_key: "oa-renew-1"
+          )
+        ).tryGet
+        let renCall = rcCall(addr rb, "renew_route", renReq)
+        check renCall.code == ecOk
+        let renResp =
+          LogosNSRuntimeControlRenewRouteResponse.decode(renCall.bytes).tryGet
+        check renResp.session.isSome
+        check renResp.session.get.kind ==
+          LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_continued
+        let cont =
+          renResp.session.get.arm_logos_NS_runtime_control_Renewal_session_continued
+        check cont.revision == 1'u64
+        check cont.expires_at <= validUntil
+        check cont.valid_for_ms > 0'u64
+
+        # Route still works after SessionRenewal!
+        let readAfterRenew = callRouteRead(addr rh, 9)
+        check readAfterRenew.code == ecOk
+        check readAfterRenew.val == 900
+
+        # close_route closes cleanly
+        let closeReq =
+          encode(LogosNSRuntimeControlCloseRouteRequest(route: rec.route)).tryGet
+        check rcCall(addr rb, "close_route", closeReq).code == ecOk
+        rh.vtable.release(addr rh)
+        rb.vtable.release(addr rb)
+
+    test "[TRN-0415] [SPEC TRANSPORT §2.1, §8.4.3] [PLAN-C5] 8 KiB pre-Hello first-frame cap (closed without reading payload), ALPN separation, and continuous server notAfter expiry":
+      let p = newOpenPair()
+      defer:
+        p.close()
+
+      # 1. Oversized (8193 B) pre-Hello first-frame length prefix MUST close immediately
+      #    WITHOUT waiting for payload bytes (Planted Negative Control #1)!
+      proc testOversizedFirstFrame(
+          port: uint16, srvParty: Party
+      ): Future[bool] {.async.} =
+        let s = (await dialOpenRaw(port, srvParty, firstFrameLimit = MinFrameLimit)).valueOr:
+          return false
+        defer:
+          await s.close()
+        # Send ONLY the 4-byte length prefix for 8193 bytes plus 5 trailing bytes
+        # (NOT 8193 bytes!) — a server that checks length > 8192 BEFORE reading
+        # payload replies ProtocolError(INVALID_PARAMS) and closes immediately;
+        # a server with the cap disabled stalls waiting for 8188 more bytes!
+        if s.engine.writeApp(@(prefixOf(int(OpenFirstFrameLimit) + 1))).isErr:
+          return false
+        discard await s.writeFrame(@[0'u8])
+        let first =
+          try:
+            await s.readFrame().wait(chronos.milliseconds(2000 * Slow))
+          except AsyncTimeoutError:
+            return false # Server stalled waiting for payload -> cap failed!
+        if first.isErr:
+          return true
+        if first.get.isNone:
+          return true
+        let body = first.get.get.body
+        let m = decodeMessage(body, defaultLimits().payloadDepth).valueOr:
+          return false
+        if m.kind != mkProtocolError or m.protocolError.code != ecInvalidParams:
+          return false
+        let fin =
+          try:
+            await s.readFrame().wait(chronos.milliseconds(2000 * Slow))
+          except AsyncTimeoutError:
+            return false
+        fin.isErr or fin.get.isNone
+
+      check waitFor testOversizedFirstFrame(p.ctrlPort, partyB)
+
+      # 2. ALPN separation: Mutual Enrollment client (no ALPN) rejected by Open Admission listener!
+      proc testWrongAlpn(
+          port: uint16, srvParty, cliParty: Party
+      ): Future[bool] {.async.} =
+        let ctx = newTlsContext(tlsClient, cliParty.cert).tryGet
+        defer:
+          ctx.free()
+        let address =
+          TlsTcpAddress(host: "127.0.0.1", port: port, profile: TlsTcpProfile)
+        let res =
+          try:
+            await tlsstream.connect(
+              address,
+              ctx,
+              expectCheck(srvParty),
+              keySigner(cliParty.key, tlsClient),
+              fastConfig(),
+            )
+          except CancelledError:
+            return false
+        if res.isOk:
+          await res.get.close()
+          return false
+        true
+
+      check waitFor testWrongAlpn(p.ctrlPort, partyB, partyA)
+
+      # 3. Continuous server `notAfter` expiry closes a live Open Admission stream!
+      proc testServerNotAfterExpiry(): Future[bool] {.async.} =
+        let shortParty =
+          newParty(IdC, notBefore = nowPosix() - 60, notAfter = nowPosix() + 2)
+        defer:
+          shortParty.free()
+        let sCtx = newOpenServerTlsContext(shortParty.cert, TlsOpenTcpProfile).tryGet
+        let cCtx = newOpenClientTlsContext(TlsOpenTcpProfile).tryGet
+        defer:
+          sCtx.free()
+          cCtx.free()
+        var cfg = fastConfig()
+        cfg.firstFrameLimit = OpenFirstFrameLimit
+        proc holdSrv(st: tlsstream.TlsStream) {.async: (raises: []).} =
+          try:
+            discard await st.readFrame()
+          except CancelledError:
+            discard
+          await st.close()
+
+        let lst = tlsstream.serve(
+          "127.0.0.1", 0, sCtx, nil, keySigner(shortParty.key, tlsServer), cfg, holdSrv
+        ).tryGet
+        defer:
+          await lst.close()
+        let address = TlsTcpAddress(
+          host: "127.0.0.1", port: lst.localPort(), profile: TlsOpenTcpProfile
+        )
+        let cliRes =
+          try:
+            await tlsstream.connect(address, cCtx, expectCheck(shortParty), nil, cfg)
+          except CancelledError:
+            return false
+        if cliRes.isErr:
+          return false
+        let cli = cliRes.get
+        defer:
+          await cli.close()
+        # Wait up to 5s for continuous `notAfter` timer to close the live stream
+        let r =
+          try:
+            await cli.readFrame().wait(chronos.milliseconds(5000))
+          except AsyncTimeoutError:
+            return false
+          except CancelledError:
+            return false
+        r.isErr or r.get.isNone
+
+      check waitFor testServerNotAfterExpiry()
+
+    test "[RUN-1290] [RUN-1291] [RUN-1292] [RUN-1293] [RUN-1294] [RUN-1295] [SPEC RUNTIME §9.3.9.1] [PLAN-C2] consumer rejects share_control_connection: true on logos.remote.open.tls-tcp and accepts false":
+      let badSrv = startMockOpenServer(partyB, shareControlConn = true)
+      let goodSrv = startMockOpenServer(partyB, shareControlConn = false)
+      defer:
+        stopMockOpenServer(badSrv)
+        stopMockOpenServer(goodSrv)
+
+      let p = newOpenPair(
+        extraSrcBindings = @[
+          openApBinding(partyB.id, badSrv.port, badSrv.port, OpenMeterId),
+          openApBinding(partyB.id, goodSrv.port, goodSrv.port, OpenMeterId),
+        ]
+      )
+      defer:
+        p.close()
+
+      # 1. Mock server replying with `share_control_connection: true` -> MUST be rejected
+      #    (Planted Negative Control #2)!
+      let badEp = openBindingBytes(partyB.id, badSrv.port, badSrv.port, OpenMeterId)
+      var rbBad: LogosRuntimeControlBinding
+      var validUntilBad = 12345'u64
+      let badRes = p.c1Rc.connectOpen(badEp, p.rcRoot, rbBad, validUntilBad)
+      check badRes.code == ecNotAuthorised
+      check rbBad.vtable == nil and rbBad.state == nil
+      check validUntilBad == 0'u64
+      check badSrv.hellos.load >= 1
+
+      # 2. Control sanity: identical mock server with `share_control_connection: false` succeeds!
+      let goodEp = openBindingBytes(partyB.id, goodSrv.port, goodSrv.port, OpenMeterId)
+      var rbGood: LogosRuntimeControlBinding
+      var validUntilGood = 0'u64
+      let goodRes = p.c1Rc.connectOpen(goodEp, p.rcRoot, rbGood, validUntilGood)
+      check goodRes.code == ecOk
+      check rbGood.vtable != nil
+      check validUntilGood > uint64(getTime().toUnix) * 1000'u64
+      rbGood.vtable.release(addr rbGood)
+
+    test "[TRN-0484] [TRN-0485] [SPEC TRANSPORT §8.4.3.4] [PLAN-C3] constant-time exporter proof verified BEFORE one-time route_ticket redemption (bad proof does not consume ticket; valid proof redeems it once)":
+      let p = newOpenPair(separateListeners = true)
+      defer:
+        p.close()
+
+      proc runProofTest(
+          ctrlPort, invPort: uint16,
+          srvParty: Party,
+          provider: string,
+          rcRoot, meterRoot: Digest,
+      ): Future[
+          tuple[
+            badCode: ErrorCode,
+            badMsgEmpty: bool,
+            badDetailAbsent: bool,
+            goodOk: bool,
+            replayCode: ErrorCode,
+          ]
+      ] {.async.} =
+        let (ctrl, admRes, expBytes, routeRec) = await openRawControlAndEstablish(
+          ctrlPort, invPort, srvParty, provider, rcRoot, meterRoot
+        )
+        defer:
+          await ctrl.close()
+        let rawTicket = routeRec.invocation.get.arm_1.ticket
+        let invProv = OpenMeterModule
+        let admRefBytes = encode(admRes.admission).tryGet
+        let accBytes = encode(routeRec.access).tryGet
+        let tkDigest = blake3(rawTicket)
+
+        # Helper to compute valid proof for a provider TLS stream
+        proc proofFor(prov: tlsstream.TlsStream): seq[byte] =
+          let cb = prov.takeChannelBinding().tryGet
+          let ctxHash = openProviderProofContextDigest(
+            admRefBytes, expBytes, routeRec.route, meterRoot, accBytes, tkDigest, cb
+          ).tryGet
+          ctrl.exportKeyingMaterial(
+            OpenProviderExporterLabel, ctxHash, OpenProviderProofLen
+          ).tryGet
+
+        # Attempt 1: 1-bit corrupted proof with VALID ticket -> MUST return uniform
+        # NOT_AUTHORISED (no message, no detail) WITHOUT consuming `rawTicket`!
+        let p1 = (await dialOpenRaw(invPort, srvParty)).tryGet
+        var badProof = proofFor(p1)
+        badProof[0] = badProof[0] xor 0x01'u8
+        let badTok = encodeOpenProviderToken(rawTicket, badProof).tryGet
+        let badHello = helloRequest(
+          invProv, badTok, meterRoot, peerLimit = OpenFirstFrameLimit
+        ).tryGet
+        doAssert (await p1.writeFrame(badHello)).isOk
+        let r1 = (await p1.readFrame()).tryGet.get
+        let m1 = decodeMessage(r1.body, defaultLimits().payloadDepth).tryGet
+        doAssert m1.kind == mkProtocolError
+        result.badCode = m1.protocolError.code
+        result.badMsgEmpty = m1.protocolError.message.isNone
+        result.badDetailAbsent = m1.protocolError.detail.isNone
+        await p1.close()
+
+        # Attempt 2: VALID proof with the EXACT SAME `rawTicket` -> MUST SUCCEED
+        # (proving Attempt 1 did NOT consume the one-time ticket! Planted Negative Control #3)
+        let p2 = (await dialOpenRaw(invPort, srvParty)).tryGet
+        let goodProof = proofFor(p2)
+        let goodTok = encodeOpenProviderToken(rawTicket, goodProof).tryGet
+        let goodHello = helloRequest(
+          invProv, goodTok, meterRoot, peerLimit = OpenFirstFrameLimit
+        ).tryGet
+        doAssert (await p2.writeFrame(goodHello)).isOk
+        let r2 = (await p2.readFrame()).tryGet.get
+        let parsed2 = readHello(r2.body)
+        result.goodOk = parsed2.isOk and parsed2.get[0].token.len == 0
+        await p2.close()
+
+        # Attempt 3: Replaying the now-consumed ticket with a fresh valid proof -> NOT_AUTHORISED!
+        let p3 = (await dialOpenRaw(invPort, srvParty)).tryGet
+        let replayProof = proofFor(p3)
+        let replayTok = encodeOpenProviderToken(rawTicket, replayProof).tryGet
+        let replayHello = helloRequest(
+          invProv, replayTok, meterRoot, peerLimit = OpenFirstFrameLimit
+        ).tryGet
+        doAssert (await p3.writeFrame(replayHello)).isOk
+        let r3 = (await p3.readFrame()).tryGet.get
+        let m3 = decodeMessage(r3.body, defaultLimits().payloadDepth).tryGet
+        doAssert m3.kind == mkProtocolError
+        result.replayCode = m3.protocolError.code
+        await p3.close()
+
+      let res = waitFor runProofTest(
+        p.ctrlPort, p.invPort, partyB, p.meterProv, p.rcRoot, p.meterRoot
+      )
+      check res.badCode == ecNotAuthorised
+      check res.badMsgEmpty
+      check res.badDetailAbsent
+      check res.goodOk
+      check res.replayCode == ecNotAuthorised
+
+    test "[TRN-0420] [TRN-0421] [CAP-0501] [CAP-0502] [RUN-1289] [RUN-1302] [SPEC RUNTIME §9.3.9] uniform NOT_AUTHORISED (no message/detail) for non-opting provider, denied admission_scope, concurrency cap, and restricted Control surface":
+      # Part A: Non-opting provider (`accepts_admission_reference == false`),
+      # concurrency cap (limit=1), and restricted Control surface (Planted Negative Control #4)!
+      let p = newOpenPair(openAssocLimit = 1, exportNonOpting = true)
+      defer:
+        p.close()
+
+      proc rawHelloError(
+          port, invPort: uint16, srvParty: Party, provider: string, rcRoot: Digest
+      ): Future[tuple[code: ErrorCode, noMsg: bool, noDetail: bool]] {.async.} =
+        let s = (await dialOpenRaw(port, srvParty)).tryGet
+        defer:
+          await s.close()
+        let expBytes = encode(openExportRef(invPort, provider)).tryGet
+        let hReq = helloRequest(
+          "logos_runtime_control", expBytes, rcRoot, peerLimit = OpenFirstFrameLimit
+        ).tryGet
+        doAssert (await s.writeFrame(hReq)).isOk
+        let resp = (await s.readFrame()).tryGet.get
+        let m = decodeMessage(resp.body, defaultLimits().payloadDepth).tryGet
+        doAssert m.kind == mkProtocolError
+        (
+          m.protocolError.code, m.protocolError.message.isNone,
+          m.protocolError.detail.isNone,
+        )
+
+      # 1. Non-opting provider (`plain_meter` has `accepts_admission_reference == false`)
+      let nonOptErr =
+        waitFor rawHelloError(p.ctrlPort, p.invPort, partyB, p.nonOptProv, p.rcRoot)
+      check nonOptErr.code == ecNotAuthorised
+      check nonOptErr.noMsg
+      check nonOptErr.noDetail
+
+      # 2. Admit 1 valid Open Admission Control association (hits openAssocLimit = 1)
+      let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+      var rb: LogosRuntimeControlBinding
+      var validUntil = 0'u64
+      let cr1 = p.c1Rc.connectOpen(ep, p.rcRoot, rb, validUntil)
+      if cr1.code != ecOk:
+        echo "  test5 connectOpen failed: ", cr1
+      require cr1.code == ecOk
+
+      # 3. Second concurrent Control association exceeds openAssocLimit=1 -> uniform NOT_AUTHORISED
+      let capErr =
+        waitFor rawHelloError(p.ctrlPort, p.invPort, partyB, p.meterProv, p.rcRoot)
+      check capErr.code == ecNotAuthorised
+      check capErr.noMsg
+      check capErr.noDetail
+
+      # 4. Restricted Control surface: ONLY establish_route / renew_route / close_route
+      #    for the admitted export provider (`single` cardinality)!
+      check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecNotAuthorised
+      check rcCall(addr rb, "list_modules", @[0xA0'u8]).code == ecNotAuthorised
+      let descReq = encode(
+        LogosNSRuntimeControlDescribeProviderRequest(
+          provider: rc_types.LogosNSRuntimeModuleProviderAddress(
+            runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
+          )
+        )
+      ).tryGet
+      check rcCall(addr rb, "describe_provider", descReq).code == ecNotAuthorised
+
+      # RC subscribe rejected with NOT_AUTHORISED
+      proc dummyEv(
+          ev: cstring, data: ptr UncheckedArray[uint8], len: csize_t, ud: pointer
+      ) {.cdecl, gcsafe, raises: [].} =
+        discard
+
+      var subId: LogosSubscriptionId
+      let subRes =
+        rb.vtable.subscribe(addr rb, "route_lifecycle", dummyEv, nil, addr subId)
+      check ErrorCode(subRes.code) == ecNotAuthorised
+
+      # establish_route with `all-runtime-visible` rejected with NOT_AUTHORISED
+      let allCardReq = encode(
+        LogosNSRuntimeControlEstablishRouteRequest(
+          contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+          cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+            kind:
+              LogosNSRuntimeControlProviderRequirementCardinalityKind.All_runtime_visible
+          ),
+          access: LogosNSRuntimeControlRouteAccess(),
+          request_key: "oa-all-card",
+        )
+      ).tryGet
+      check rcCall(addr rb, "establish_route", allCardReq).code == ecNotAuthorised
+
+      # establish_route naming a different provider rejected with NOT_AUTHORISED
+      let wrongProvReq = encode(
+        LogosNSRuntimeControlEstablishRouteRequest(
+          contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+          cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+            kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+          ),
+          provider: Opt.some(
+            rc_types.LogosNSRuntimeModuleProviderAddress(
+              runtime_instance_id: Opt.some(partyB.id), provider: p.nonOptProv
+            )
+          ),
+          access: LogosNSRuntimeControlRouteAccess(),
+          request_key: "oa-wrong-prov",
+        )
+      ).tryGet
+      check rcCall(addr rb, "establish_route", wrongProvReq).code == ecNotAuthorised
+      rb.vtable.release(addr rb)
+
+      # Part B: Denied `admission_scope` in CA -> identical uniform NOT_AUTHORISED (no msg/detail)
+      let pDeny = newOpenPair(allowAdmission = false)
+      defer:
+        pDeny.close()
+      let denyErr = waitFor rawHelloError(
+        pDeny.ctrlPort, pDeny.invPort, partyB, pDeny.meterProv, pDeny.rcRoot
+      )
+      check denyErr.code == ecNotAuthorised
+      check denyErr.noMsg
+      check denyErr.noDetail
+
+    test "[CAP-0523] [CAP-0525] [CAP-0526] [CAP-0527] [RUN-1278] [RUN-1279] [RUN-1287] [RUN-1297] [RUN-1298] [RUN-1299] [RUN-1300] [RUN-1329] [SPEC RUNTIME §9.3.9.2] [PLAN-C4] association sharing, conflicting-address NOT_READY with 0 accepts, Control keepalive after binding release, CA §8 non-extending re-evaluation, and exact revocation causes":
+      # Part A: Sharing + Conflicting-address NOT_READY with 0 network accepts
+      #         (Planted Negative Control #5) + Control keepalive after binding release!
+      block:
+        let conflictSrv = startMockOpenServer(partyB, shareControlConn = false)
+        defer:
+          stopMockOpenServer(conflictSrv)
+        # Use openAssocLimit = 1 on target B: if the 2nd identical connect_remote
+        # opened a second Control TLS connection, target B would reject it with
+        # NOT_AUTHORISED! Its success proves association sharing on the same Control conn!
+        let p = newOpenPair(openAssocLimit = 1, conflictCtrlPort = conflictSrv.port)
+        defer:
+          p.close()
+
+        let ep1 = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+        let epConflict =
+          openBindingBytes(partyB.id, conflictSrv.port, p.invPort, p.meterProv)
+        var rb1, rb2, rbConflict: LogosRuntimeControlBinding
+        var vu1, vu2, vuConflict = 0'u64
+
+        let crA = p.c1Rc.connectOpen(ep1, p.rcRoot, rb1, vu1)
+        if crA.code != ecOk:
+          echo "  test6A connectOpen failed: ", crA
+        require crA.code == ecOk
+        check vu1 > 0'u64
+        # Identical (target, export, address) shares the single live Control association!
+        check p.c1Rc.connectOpen(ep1, p.rcRoot, rb2, vu2).code == ecOk
+        check vu2 == vu1
+        # Conflicting Control address for same (target, export) -> immediate NOT_READY
+        # with ZERO network accepts on `conflictSrv` (Planted Negative Control #5)!
+        let confRes = p.c1Rc.connectOpen(epConflict, p.rcRoot, rbConflict, vuConflict)
+        check confRes.code == ecNotReady
+        check rbConflict.vtable == nil and rbConflict.state == nil
+        check vuConflict == 0'u64
+        check conflictSrv.accepts.load == 0
+
+        # Establish & materialize route on rb1, then release BOTH rb1 and rb2:
+        # Control association MUST stay alive while the route is active!
+        let estReq = encode(
+          LogosNSRuntimeControlEstablishRouteRequest(
+            contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+            cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+              kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+            ),
+            provider: Opt.some(
+              rc_types.LogosNSRuntimeModuleProviderAddress(
+                runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
+              )
+            ),
+            access: LogosNSRuntimeControlRouteAccess(),
+            request_key: "oa-keepalive-1",
+          )
+        ).tryGet
+        let estCall = rcCall(addr rb1, "establish_route", estReq)
+        check estCall.code == ecOk
+        let routeId =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(estCall.bytes).tryGet.routes[
+            0
+          ].route
+        var rh: LogosRouteHandle
+        var mRoot = ContractRoot(p.meterRoot)
+        check ErrorCode(
+          rb1.vtable.materializeRoute(
+            addr rb1,
+            cstring(routeId),
+            addr mRoot,
+            cast[ptr UncheckedArray[uint8]](unsafeAddr p.meterSchema[0]),
+            csize_t(p.meterSchema.len),
+            addr rh,
+          ).code
+        ) == ecOk
+        # Release BOTH connect_remote bindings while route & provider session live!
+        rb1.vtable.release(addr rb1)
+        rb2.vtable.release(addr rb2)
+        # Provider call STILL succeeds!
+        check callRouteRead(addr rh, 3).code == ecOk
+        # Forwarded renew_route on LOCAL RC STILL succeeds over the kept-alive Control conn!
+        let renReq = encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            route: routeId, request_key: "oa-fwd-ren"
+          )
+        ).tryGet
+        let renRes = p.c1Rc.rcCall("renew_route", renReq)
+        check renRes.code == ecOk
+        check callRouteRead(addr rh, 4).code == ecOk
+        # Forwarded close_route on LOCAL RC succeeds and tears down cleanly
+        let clsReq =
+          encode(LogosNSRuntimeControlCloseRouteRequest(route: routeId)).tryGet
+        check p.c1Rc.rcCall("close_route", clsReq).code == ecOk
+        rh.vtable.release(addr rh)
+
+      # Part B: CA §8 policy re-evaluation NEVER extends original valid_until +
+      #         exact revocation cause `authority-expired`!
+      block:
+        let shortMs = uint64(2500 * Slow)
+        let p =
+          newOpenPair(admissionValidityMs = shortMs, decisionValidityMs = 60_000'u64)
+        defer:
+          p.close()
+        let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+        var rb: LogosRuntimeControlBinding
+        var vu = 0'u64
+        require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+        let estReq = encode(
+          LogosNSRuntimeControlEstablishRouteRequest(
+            contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+            cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+              kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+            ),
+            provider: Opt.some(
+              rc_types.LogosNSRuntimeModuleProviderAddress(
+                runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
+              )
+            ),
+            access: LogosNSRuntimeControlRouteAccess(),
+            request_key: "oa-exp-1",
+          )
+        ).tryGet
+        let estCall = rcCall(addr rb, "establish_route", estReq)
+        if estCall.code != ecOk:
+          echo "  establish_route failed: ", estCall.code, " ", estCall.msg
+        require estCall.code == ecOk
+        let routeId =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(estCall.bytes).tryGet.routes[
+            0
+          ].route
+        # Replace CA policy with a MUCH longer admission validity (600 s):
+        # CA §8 / PLAN-C1 MUST NOT extend the live admission past `vu`!
+        let ca = authorityFor(p.dstCaDir).get
+        let longerPol = buildOpenTargetPolicy(
+          p.invPort,
+          p.meterRoot,
+          @[p.meterProv],
+          allowAdmission = true,
+          admissionValidityMs = 600_000'u64,
+          decisionValidityMs = 600_000'u64,
+        )
+        check ca.replacePolicy(longerPol).isOk
+        check waitUntil(
+          proc(): bool =
+            p.dstAdminRc.failureCodeOf(routeId) == "authority-expired",
+          ms = int(shortMs) + 4000,
+        )
+        rb.vtable.release(addr rb)
+
+      # Part C: Exact revocation causes `export-disabled`, `listener-disabled`,
+      #         and `authority-revoked`!
+      for causeKind in ["export-disabled", "listener-disabled", "authority-revoked"]:
+        let p = newOpenPair()
+        defer:
+          p.close()
+        let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+        var rb: LogosRuntimeControlBinding
+        var vu = 0'u64
+        require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+        let estReq = encode(
+          LogosNSRuntimeControlEstablishRouteRequest(
+            contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+            cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+              kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+            ),
+            provider: Opt.some(
+              rc_types.LogosNSRuntimeModuleProviderAddress(
+                runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
+              )
+            ),
+            access: LogosNSRuntimeControlRouteAccess(),
+            request_key: "oa-rev-" & causeKind,
+          )
+        ).tryGet
+        let estCall = rcCall(addr rb, "establish_route", estReq)
+        if estCall.code != ecOk:
+          echo "  establish_route failed: ", estCall.code, " ", estCall.msg
+        require estCall.code == ecOk
+        let routeId =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(estCall.bytes).tryGet.routes[
+            0
+          ].route
+        case causeKind
+        of "export-disabled":
+          let disExp = encode(
+            LogosNSRuntimeControlSetProviderExportRequest(
+              `export`: LogosNSRuntimeControlProviderExportRecord(
+                listener: openTlsAt(p.invPort),
+                provider:
+                  rc_types.LogosNSRuntimeModuleProviderAddress(provider: p.meterProv),
+                enabled: false,
+              )
+            )
+          ).tryGet
+          check p.dstAdminRc.rcCall("set_provider_export", disExp).code == ecOk
+        of "listener-disabled":
+          let disLst = encode(
+            LogosNSRuntimeControlSetRemoteListenerRequest(
+              listener: LogosNSRuntimeControlRemoteListenerRecord(
+                address: openTlsAt(p.ctrlPort),
+                enabled: false,
+                runtime_control_enabled: false,
+              )
+            )
+          ).tryGet
+          check p.dstAdminRc.rcCall("set_remote_listener", disLst).code == ecOk
+        of "authority-revoked":
+          let ca = authorityFor(p.dstCaDir).get
+          let denyPol = buildOpenTargetPolicy(
+            p.invPort,
+            p.meterRoot,
+            @[p.meterProv],
+            allowAdmission = false,
+            allowProviderAccess = true,
+          )
+          check ca.replacePolicy(denyPol).isOk
+        else:
+          discard
+        let expectedCause = causeKind
+        check waitUntil(
+          proc(): bool =
+            p.dstAdminRc.failureCodeOf(routeId) == expectedCause,
+          ms = 5000,
+        )
+        rb.vtable.release(addr rb)
+
+    proc materializeRoute(
+        rc: ptr LogosRuntimeControlBinding,
+        routeId: string,
+        root: Digest,
+        schema: seq[byte],
+        rh: var LogosRouteHandle,
+    ): tuple[code: ErrorCode] =
+      var mRoot = ContractRoot(root)
+      let r = rc.vtable.materializeRoute(
+        rc,
+        cstring(routeId),
+        addr mRoot,
+        cast[ptr UncheckedArray[uint8]](unsafeAddr schema[0]),
+        csize_t(schema.len),
+        addr rh,
+      )
+      (code: ErrorCode(r.code))
+
+    test "[CORE3D-F1] TargetCore.armFold preserves openCtx after folded handshake failures so subsequent Open Admission succeeds":
+      # Wrong-cert server presenting `partyC` while source trusts `partyB` ->
+      # triggers two TLS verification failures within FailFold window, arming
+      # `r.fold` on `TargetCore` for `partyB`.
+      let partyC = newParty(IdC)
+      defer:
+        partyC.free()
+      let wrongSrv = startMockOpenServer(partyC, shareControlConn = false)
+      defer:
+        stopMockOpenServer(wrongSrv)
+      let p = newOpenPair()
+      defer:
+        p.close()
+      # Source policy allows connecting to both wrongSrv.port and p.ctrlPort.
+      let srcCa = authorityFor(p.srcCaDir).get
+      let allowBothPol = buildSourcePolicy(
+        partyB.id,
+        remoteUseBindings = @[
+          openApBinding(partyB.id, p.ctrlPort, p.invPort, p.meterProv),
+          openApBinding(partyB.id, wrongSrv.port, p.invPort, p.meterProv),
+        ],
+      )
+      check srcCa.replacePolicy(allowBothPol).isOk
+      let badEp = openBindingBytes(partyB.id, wrongSrv.port, p.invPort, p.meterProv)
+      for _ in 0 ..< 2:
+        var rbBad: LogosRuntimeControlBinding
+        var vuBad = 0'u64
+        let failRes = p.c1Rc.connectOpen(badEp, p.rcRoot, rbBad, vuBad)
+        check failRes.code != ecOk
+        check vuBad == 0'u64
+      # Subsequent valid Open Admission on the SAME TargetCore MUST succeed (`ecOk`),
+      # NOT fail with `ecModule` ("Open Admission TLS client context unavailable")!
+      let goodEp = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+      var rb: LogosRuntimeControlBinding
+      var vu = 0'u64
+      let okRes = p.c1Rc.connectOpen(goodEp, p.rcRoot, rb, vu)
+      require okRes.code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      check vu > 0'u64
+      let estReq = encode(
+        LogosNSRuntimeControlEstablishRouteRequest(
+          contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+          cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+            kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+          ),
+          provider: Opt.some(
+            rc_types.LogosNSRuntimeModuleProviderAddress(
+              runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
+            )
+          ),
+          access: LogosNSRuntimeControlRouteAccess(),
+          request_key: "oa-f1-ok",
+        )
+      ).tryGet
+      let estCall = rcCall(addr rb, "establish_route", estReq)
+      require estCall.code == ecOk
+      let routeId =
+        LogosNSRuntimeControlEstablishRouteResponse.decode(estCall.bytes).tryGet.routes[
+          0
+        ].route
+      var rh: LogosRouteHandle
+      require materializeRoute(addr rb, routeId, p.meterRoot, p.meterSchema, rh).code ==
+        ecOk
+      defer:
+        rh.vtable.release(addr rh)
+      check callRouteRead(addr rh, 11).code == ecOk
+
+    test "[CORE3D-F2] source remote_use_scope revocation tears down retained OpenAssoc after connect_remote binding release while holding an unmaterialized route":
+      # Target allows at most 1 live Open Admission association (`openAssocLimit = 1`)
+      # so closing the retained source Control TLS connection is directly observable
+      # on the target as well as on the source.
+      let p = newOpenPair(openAssocLimit = 1)
+      defer:
+        p.close()
+      let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+      var rb: LogosRuntimeControlBinding
+      var vu = 0'u64
+      require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+      let estReq = encode(
+        LogosNSRuntimeControlEstablishRouteRequest(
+          contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+          cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+            kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+          ),
+          provider: Opt.some(
+            rc_types.LogosNSRuntimeModuleProviderAddress(
+              runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
+            )
+          ),
+          access: LogosNSRuntimeControlRouteAccess(),
+          request_key: "oa-f2-unmat",
+        )
+      ).tryGet
+      let estCall = rcCall(addr rb, "establish_route", estReq)
+      require estCall.code == ecOk
+      let routeId =
+        LogosNSRuntimeControlEstablishRouteResponse.decode(estCall.bytes).tryGet.routes[
+          0
+        ].route
+      # Release connect_remote binding BEFORE materializing `routeId`!
+      rb.vtable.release(addr rb)
+      # Retained OpenAssoc stays alive before revocation (local renew_route succeeds).
+      let renReq = encode(
+        LogosNSRuntimeControlRenewRouteRequest(route: routeId, request_key: "oa-f2-ren")
+      ).tryGet
+      check p.c1Rc.rcCall("renew_route", renReq).code == ecOk
+
+      # Now revoke source `remote_use_scope` policy while `a.bindingIds.len == 0`!
+      let srcCa = authorityFor(p.srcCaDir).get
+      check srcCa.replacePolicy(buildSourcePolicy(partyB.id, remoteUseBindings = @[])).isOk
+
+      # Target MUST observe the retained Open Admission Control connection close
+      # promptly (freeing the single concurrency slot so a raw Open Hello succeeds).
+      proc rawOpenProbe(
+          port, invPort: uint16, srvParty: Party, provider: string, rcRoot: Digest
+      ): Future[bool] {.async.} =
+        let s = (await dialOpenRaw(port, srvParty)).valueOr:
+          return false
+        defer:
+          await s.close()
+        let expBytes = encode(openExportRef(invPort, provider)).tryGet
+        let hReq = helloRequest(
+          "logos_runtime_control", expBytes, rcRoot, peerLimit = OpenFirstFrameLimit
+        ).tryGet
+        if (await s.writeFrame(hReq)).isErr:
+          return false
+        let resp = (await s.readFrame()).valueOr:
+          return false
+        if resp.isNone:
+          return false
+        readHello(resp.get.body).isOk
+
+      let probeDl = getMonoTime() + initDuration(milliseconds = 5000 * Slow)
+      var slotFreed = false
+      while getMonoTime() < probeDl:
+        if waitFor rawOpenProbe(p.ctrlPort, p.invPort, partyB, p.meterProv, p.rcRoot):
+          slotFreed = true
+          break
+        sleep(50)
+      check slotFreed
+      # Subsequent renew_route fails NOT_AUTHORISED and close_route reports Revoked.
+      let renAfter = encode(
+        LogosNSRuntimeControlRenewRouteRequest(
+          route: routeId, request_key: "oa-f2-ren2"
+        )
+      ).tryGet
+      check p.c1Rc.rcCall("renew_route", renAfter).code == ecNotAuthorised
+      let clsReq = encode(LogosNSRuntimeControlCloseRouteRequest(route: routeId)).tryGet
+      let clsRes = p.c1Rc.rcCall("close_route", clsReq)
+      require clsRes.code == ecOk
+      let clsBody = LogosNSRuntimeControlCloseRouteResponse.decode(clsRes.bytes).tryGet
+      check clsBody.state.kind == LogosNSRuntimeControlRouteStateKind.Revoked
+
+    test "[CORE3D-F3] pre-tick expired OpenAssoc close_route returns Revoked, materialize_route returns NOT_AUTHORISED before VERSION_MISMATCH, and untrusted connect_remote returns NOT_AUTHORISED before NOT_READY":
+      proc nowWallMsLocal(): uint64 =
+        let t = getTime()
+        uint64(t.toUnix) * 1000'u64 + uint64(t.nanosecond div 1_000_000)
+
+      # Part (a) & (b): Pre-tick expiry on `close_route` and `materialize_route`
+      # Use a MockOpenServer? No, real OpenPair with short `admissionValidityMs`,
+      # spinning right to `vu` so we catch pre-tick (and verify post-tick parity too).
+      for subcase in ["close_route", "materialize_wrong_root"]:
+        let shortMs = uint64(1800 * Slow)
+        let p =
+          newOpenPair(admissionValidityMs = shortMs, decisionValidityMs = 60_000'u64)
+        defer:
+          p.close()
+        let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+        var rb: LogosRuntimeControlBinding
+        var vu = 0'u64
+        require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+        let estReq = encode(
+          LogosNSRuntimeControlEstablishRouteRequest(
+            contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+            cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+              kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+            ),
+            provider: Opt.some(
+              rc_types.LogosNSRuntimeModuleProviderAddress(
+                runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
+              )
+            ),
+            access: LogosNSRuntimeControlRouteAccess(),
+            request_key: "oa-f3-" & subcase,
+          )
+        ).tryGet
+        let estCall = rcCall(addr rb, "establish_route", estReq)
+        require estCall.code == ecOk
+        let routeId =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(estCall.bytes).tryGet.routes[
+            0
+          ].route
+        defer:
+          rb.vtable.release(addr rb)
+        # Wait right until `valid_until` elapses (`nowWallMs >= vu`).
+        while nowWallMsLocal() < vu:
+          sleep(1)
+        if subcase == "close_route":
+          let clsReq =
+            encode(LogosNSRuntimeControlCloseRouteRequest(route: routeId)).tryGet
+          let clsRes = p.c1Rc.rcCall("close_route", clsReq)
+          require clsRes.code == ecOk
+          let clsBody =
+            LogosNSRuntimeControlCloseRouteResponse.decode(clsRes.bytes).tryGet
+          check clsBody.state.kind == LogosNSRuntimeControlRouteStateKind.Revoked
+        else:
+          var wrongRoot: Digest
+          wrongRoot[0] = 0xAA'u8
+          var rh: LogosRouteHandle
+          let matRes = materializeRoute(addr rb, routeId, wrongRoot, p.meterSchema, rh)
+          check matRes.code == ecNotAuthorised
+
+      # Part (c): Untrusted targetRuntime returns NOT_AUTHORISED BEFORE
+      # conflicting-address NOT_READY even while an Open Admission dial is pending!
+      block:
+        let stallSrv =
+          startMockOpenServer(partyB, shareControlConn = false, stallHello = true)
+        defer:
+          stopMockOpenServer(stallSrv)
+        let conflictSrv = startMockOpenServer(partyB, shareControlConn = false)
+        defer:
+          stopMockOpenServer(conflictSrv)
+        let p = newOpenPair()
+        defer:
+          p.close()
+        let srcCa = authorityFor(p.srcCaDir).get
+        let pol = buildSourcePolicy(
+          partyB.id,
+          remoteUseBindings = @[
+            openApBinding(partyB.id, stallSrv.port, p.invPort, p.meterProv),
+            openApBinding(partyB.id, conflictSrv.port, p.invPort, p.meterProv),
+          ],
+        )
+        check srcCa.replacePolicy(pol).isOk
+
+        type StallDialArg = object
+          rc: ptr LogosRuntimeControlBinding
+          epChan: ptr Channel[seq[byte]]
+          root: Digest
+          doneChan: ptr Channel[ErrorCode]
+
+        proc stallDialWorker(arg: StallDialArg) {.thread.} =
+          let ep = arg.epChan[].recv()
+          var rbStall: LogosRuntimeControlBinding
+          var vuStall = 0'u64
+          let r = arg.rc.connectOpen(ep, arg.root, rbStall, vuStall)
+          if r.code == ecOk:
+            rbStall.vtable.release(addr rbStall)
+          arg.doneChan[].send(r.code)
+
+        var epCh: Channel[seq[byte]]
+        var doneCh: Channel[ErrorCode]
+        epCh.open()
+        doneCh.open()
+        epCh.send(openBindingBytes(partyB.id, stallSrv.port, p.invPort, p.meterProv))
+        var th: Thread[StallDialArg]
+        createThread(
+          th,
+          stallDialWorker,
+          StallDialArg(
+            rc: p.c1Rc, epChan: addr epCh, root: p.rcRoot, doneChan: addr doneCh
+          ),
+        )
+        # Wait until the stalled Open Admission Hello has reached `stallSrv`
+        # (so `key` is registered in `st.openPending` on the source Runtime!).
+        let reached = waitUntil(
+          proc(): bool =
+            stallSrv.hellos.load >= 1,
+          ms = 5000,
+        )
+        require reached
+        # Remove `partyB` from `st.openTrusted` while `key` is still in `st.openPending`.
+        p.srcRsrc.updateTrust(@[], @[])
+        # Conflicting Control address for now-untrusted `partyB` MUST return
+        # `NOT_AUTHORISED` (trust check) ahead of `NOT_READY` (conflict check)!
+        let confEp =
+          openBindingBytes(partyB.id, conflictSrv.port, p.invPort, p.meterProv)
+        var rbConf: LogosRuntimeControlBinding
+        var vuConf = 0'u64
+        let confRes = p.c1Rc.connectOpen(confEp, p.rcRoot, rbConf, vuConf)
+        check confRes.code == ecNotAuthorised
+        check conflictSrv.accepts.load == 0
+        # Unblock stalled server so worker thread joins cleanly.
+        stallSrv.stopping.store(true)
+        discard doneCh.recv()
+        joinThread(th)
+        epCh.close()
+        doneCh.close()
+
+  partyA.free()
+  partyB.free()
+  freeContexts()

@@ -378,7 +378,7 @@ suite "run.authority: bootstrap and recovery rules (RUNTIME l.1548-1566, l.1590-
     e.finish()
 
 suite "run.authority: evaluation (CA §5, §7; RUNTIME l.1646-1653)":
-  test "[CAP-0011] [CAP-0012] [CAP-0013] [CAP-0014] [CAP-0428] [RUN-0322] [RUN-0324] [RUN-0811] [RUN-0858] [RUN-0823] [IFC-0781] [TXT-0293] evaluate runs off the Runtime thread with a system-service caller and no module-instance address; the consumer is the module, never the engine":
+  test "[CAP-0011] [CAP-0012] [CAP-0013] [CAP-0014] [CAP-0428] [RUN-1222] [RUN-1223] [RUN-0811] [RUN-0858] [RUN-0823] [IFC-0781] [TXT-0293] evaluate runs off the Runtime thread with a system-service caller and no module-instance address; the consumer is the module, never the engine":
     let (e, orch) = ready()
     check orch.observe().code == ecOk
     let got = received()
@@ -398,7 +398,7 @@ suite "run.authority: evaluation (CA §5, §7; RUNTIME l.1646-1653)":
     check received().len == 0
     e.finish()
 
-  test "[CAP-0022] [CAP-0023] [CAP-0024] [CAP-0038] [CAP-0039] [CAP-0046] [CAP-0047] [CAP-0048] [CAP-0054] [CAP-0055] [CAP-0056] [CAP-0058] [CAP-0059] [CAP-0060] [CAP-0061] [CAP-0089] [CAP-0090] [CAP-0096] [CAP-0097] [RUN-0185] each check point asks one scope, with this Runtime's identity and roots recomputed from the mirrored contracts":
+  test "[CAP-0022] [CAP-0023] [CAP-0024] [CAP-0038] [CAP-0039] [CAP-0046] [CAP-0047] [CAP-0048] [CAP-0054] [CAP-0055] [CAP-0056] [CAP-0059] [CAP-0060] [CAP-0061] [CAP-0089] [CAP-0090] [CAP-0096] [CAP-0097] [RUN-0185] each check point asks one scope, with this Runtime's identity and roots recomputed from the mirrored contracts":
     let (e, orch) = ready()
     let id = e.runtimeInstanceId
     check orch.observe().code == ecOk
@@ -670,7 +670,7 @@ suite "run.authority: losing the binding (CA §8 l.851-858; RUNTIME l.1568)":
       proc(): bool =
         sawCancel.load >= 1
     )
-    # [CAP-0174] The route is unusable until it is re-authorized, which
+    # [CAP-0524] The route is unusable until it is re-authorized, which
     # fails closed while unbound.
     check h.read(1).error.code == ecNotAuthorised
     check e.last.request.operation == "renew_route"
@@ -1421,7 +1421,7 @@ proc isReady(e: Engine, route: string): bool =
   e.routeState(route).state.kind == LogosNSRuntimeControlRouteStateKind.Ready
 
 suite "run.authority: route re-authorization (CA l.895-944; S8b-2 interim)":
-  test "[RUN-0567] [RUN-0946] [RUN-1171] [CAP-0174] [CAP-0189] [CAP-0433] [CAP-0434] [TXT-0142] a renewal narrowed below the bound access revokes with authority-denied, as a denied one does (CA l.940); a failed one leaves the route ready and unusable until a later decision; a replay renews nothing":
+  test "[RUN-0567] [RUN-0946] [RUN-1323] [CAP-0524] [CAP-0189] [CAP-0433] [CAP-0434] [TXT-0142] a renewal narrowed below the bound access revokes with authority-denied, as a denied one does (CA l.940); a failed one leaves the route ready and unusable until a later decision; a replay renews nothing":
     let (e, orch) = ready()
     var narrowed = allow("renew-route")
     narrowed.narrowMethods = Opt.some(@[declRoot("meter.read")])
@@ -1459,7 +1459,7 @@ suite "run.authority: route re-authorization (CA l.895-944; S8b-2 interim)":
     h.release()
     e.finish()
 
-  test "[CAP-0188] [CAP-0189] [CAP-0174] [CAP-0173] [CAP-0432] [CAP-0433] [TXT-0396] after policy_changed each route is re-authorized at once with renew-route while its operations wait; an allow keeps it without extending expires_at; a deny or narrowing revokes it with authority-denied (CA l.940); a failure leaves it ready and unusable until a later re-authorization succeeds":
+  test "[CAP-0188] [CAP-0189] [CAP-0524] [CAP-0173] [CAP-0432] [CAP-0433] [TXT-0396] after policy_changed each route is re-authorized at once with renew-route while its operations wait; an allow keeps it without extending expires_at; a deny or narrowing revokes it with authority-denied (CA l.940); a failure leaves it ready and unusable until a later re-authorization succeeds":
     let (e, orch) = ready()
     let c1 = e.client("m1")
     let c2 = e.client("m2")
@@ -1589,7 +1589,7 @@ proc evalReq(e: Engine, consumer: string, renewal = false): seq[byte] =
   ).tryGet
 
 suite "run.authority: routed calls to the authority (CA l.89-94, l.571; S8b-1 interim)":
-  test "[CAP-0013] [CAP-0429] [CAP-0305] [CAP-0248] [CAP-0306] [RUN-0324] [RUN-0852] a routed call naming another consumer, or an evaluate carrying execution_renewal, is NOT_AUTHORISED without dispatch and kept as a refusal; a matching call reaches the authority with a module caller":
+  test "[CAP-0013] [CAP-0429] [CAP-0305] [CAP-0248] [CAP-0306] [CAP-0496] [RUN-1223] [RUN-0852] a routed call naming another consumer, or an evaluate carrying execution_renewal, is NOT_AUTHORISED without dispatch and kept as a refusal; a matching call reaches the authority with a module caller":
     let (e, orch) = ready()
     let caSet = block:
       let d = caDocuments()
@@ -1838,7 +1838,7 @@ suite "run.authority: remote listener and export records without remote transpor
     e.finish()
 
 suite "run.authority: outbound connect_remote remote_use_scope (CA §3.7; RUNTIME §9.3.8; PLAN-C1)":
-  test "[SPEC CA §3.7] [RUNTIME §9.3.8] [PLAN-C1] connectRemoteAuth asks one exact remote_use_scope, rejects mismatched binding or commitment, and separates cache keys per binding":
+  test "[TXT-0360] [SPEC CA §3.7] [RUNTIME §9.3.8] [PLAN-C1] connectRemoteAuth asks one exact remote_use_scope, rejects mismatched binding or commitment, and separates cache keys per binding":
     const
       RemoteA = "5d2e8c71-3a4b-4e6f-9a1b-2c3d4e5f6a02"
       RemoteB = "9e8d7c6b-5a49-4382-b170-6f5e4d3c2b03"
@@ -1926,7 +1926,7 @@ suite "run.authority: outbound connect_remote remote_use_scope (CA §3.7; RUNTIM
     e.finish()
 
 suite "run.authority: Phase 3A clock-rollback dcache, keyed start_module and get_start_receipt (CA §5; RUNTIME §9.3)":
-  test "[SPEC CA §5] DecisionCache clock-rollback monotonicity: expired decision stays evicted on rollback while fresh post-rollback decisions cache normally":
+  test "[CAP-0521] [SPEC CA §5] DecisionCache clock-rollback monotonicity: expired decision stays evicted on rollback while fresh post-rollback decisions cache normally":
     var cache: DecisionCache
     let k1 = cacheKey(1, @[1'u8, 2, 3])
     let ans1 =
@@ -1958,7 +1958,7 @@ suite "run.authority: Phase 3A clock-rollback dcache, keyed start_module and get
     cache.expire(6_000'u64)
     check cache.get(k2, wallNow = 4_000'u64, monoNow = 5_000'i64).isNone
 
-  test "[SPEC RUNTIME §9.3] keyed start_module strict validation, get_start_receipt persistence across restart, non-disclosure, and replacement clearing":
+  test "[RUN-1349] [RUN-1351] [RUN-1352] [RUN-1353] [RUN-1354] [RUN-1356] [SPEC RUNTIME §9.3] keyed start_module strict validation, get_start_receipt persistence across restart, non-disclosure, and replacement clearing":
     let storeDir = work / "start-receipt-store"
     removeDir(storeDir)
     proc openWithStore(): (Engine, ptr LogosRuntimeControlBinding) =
