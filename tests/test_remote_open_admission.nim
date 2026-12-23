@@ -2386,6 +2386,60 @@ when defined(posix) or defined(windows):
           ecNotAuthorised
       check srv.accepts.load == 1 # the Control connection
 
+    test "[SPEC TRANSPORT §3.2] [SPEC RUNTIME §9.3.9.2] the loss of an Open Admission Control connection answers the call in flight on it with TRANSPORT_ERROR; its route ends revoked, and a later operation is NOT_AUTHORISED":
+      for released in [false, true]:
+        checkpoint "the binding is released first: " & $released
+        let srv = startMockOpenServer(partyB, shareControlConn = false)
+        defer:
+          stopMockOpenServer(srv)
+        let p = newOpenPair(
+          extraSrcBindings =
+            @[openApBinding(partyB.id, srv.port, srv.port, OpenMeterId)]
+        )
+        defer:
+          p.close()
+        let ep = openBindingBytes(partyB.id, srv.port, srv.port, OpenMeterId)
+        var rb: LogosRuntimeControlBinding
+        var vu = 0'u64
+        require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+        let est =
+          rcCall(addr rb, "establish_route", p.establishReq(OpenMeterId, "k-lost"))
+        require est.code == ecOk
+        const route = "open-route-1"
+        if released:
+          rb.vtable.release(addr rb)
+        let rc =
+          if released:
+            p.c1Rc
+          else:
+            addr rb
+        proc renew(key: string): ErrorCode =
+          rcCall(
+            rc,
+            "renew_route",
+            encode(
+              LogosNSRuntimeControlRenewRouteRequest(route: route, request_key: key)
+            ).tryGet,
+          ).code
+
+        srv.breakConns.store(true)
+        check renew("k-in-flight") == ecTransport
+        check srv.requests.load == 2 # it was sent
+        check renew("k-later") == ecNotAuthorised
+        if not released:
+          check rb.materializeCode(p, route) == ecNotAuthorised
+        let closed = p.c1Rc.rcCall(
+          "close_route",
+          encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet,
+        )
+        require closed.code == ecOk
+        check LogosNSRuntimeControlCloseRouteResponse.decode(closed.bytes).tryGet.state.kind ==
+          LogosNSRuntimeControlRouteStateKind.Revoked
+        check srv.requests.load == 2
+        check srv.accepts.load == 1
+        if not released:
+          rb.vtable.release(addr rb)
+
     test "[CORE3D-F3] pre-tick expired OpenAssoc close_route returns Revoked, materialize_route returns NOT_AUTHORISED before VERSION_MISMATCH, and untrusted connect_remote returns NOT_AUTHORISED before NOT_READY":
       proc nowWallMsLocal(): uint64 =
         let t = getTime()

@@ -1876,9 +1876,13 @@ proc closeOpenAssoc(
 ) =
   ## [SPEC RUNTIME §9.3.9.2; PLAN-C4] Tears down an Open Admission Control
   ## association, failing all attached bindings and revoking/closing all
-  ## dependent routes and provider sessions.
+  ## dependent routes and provider sessions. `code` is for the operations from
+  ## now on and the routes' end; a call in flight loses its connection, so an
+  ## association that is no longer authorised answers it TRANSPORT_ERROR
+  ## [SPEC TRANSPORT §3.2], as a lost one does.
   if a == nil or a.closed:
     return
+  let began = if code == ecNotAuthorised: ecTransport else: code
   a.closed = true
   st.openAssocs.del(a.key)
   st.openAssocsById.del(a.id)
@@ -1902,11 +1906,11 @@ proc closeOpenAssoc(
     if pc.closing:
       r.closeEnded(st, (a.consumer, a.attempt, a.targetRuntime), pc.route, false)
     else:
-      answer(pc.reply, refusal(code, msg, cause))
+      answer(pc.reply, refusal(began, msg, cause))
   for bid in toSeq(a.bindingIds):
     let b = st.bindings.getOrDefault(bid)
     if b != nil:
-      r.failBinding(st, b, code, msg, cause)
+      r.failBinding(st, b, code, msg, cause, began = began)
   for routeId in toSeq(a.activeRouteIds):
     let sr = st.routes.getOrDefault((a.consumer, routeId))
     if sr != nil and sr.state == rtReady:
