@@ -895,3 +895,46 @@ when defined(posix):
       check n == clong(frame.len)
       check nfds == 0
       check ctrunc == 1
+
+    test "[IMPL] a passed socket whose other end wrote and closed before it was received arrives, with what was written":
+      # Darwin and iOS refuse every socket option on such a socket with EINVAL.
+      # It is still a socket to read: the bytes, then end of input.
+      for said in ["", "last words"]:
+        var pair, payload: array[2, cint]
+        check socketPair(addr pair) == 0
+        check socketPair(addr payload) == 0
+        if said.len > 0:
+          check posix.write(payload[1], unsafeAddr said[0], said.len) == said.len
+        check posix.close(payload[1]) == 0
+        let frame = frameOf(
+          toMessage(LcnCarrierConnectRouteReply(id: 7'u64, passed_fd: Opt.some(true)))
+        ).tryGet
+        var w: CarrierWriter
+        w.initWriter(pair[1])
+        check w.sendFrameWithFd(frame, payload[0]).isOk
+        var reader = newCarrierReader()
+        var frames: seq[seq[byte]]
+        var got: seq[cint]
+        var truncated = 0
+        check readFramesWithFds(pair[0], reader, frames, got, truncated) ==
+          (roFrames, "")
+        check frames.len == 1
+        check truncated == 0
+        check got.len == 1
+        for fd in got:
+          check (fcntl(fd, F_GETFL) and O_NONBLOCK) != 0
+          check (fcntl(fd, F_GETFD) and FD_CLOEXEC) != 0
+          var buf: array[64, char]
+          var heard = ""
+          while true:
+            let n = posix.read(fd, addr buf[0], buf.len)
+            check n >= 0
+            if n <= 0:
+              break
+            for i in 0 ..< n:
+              heard.add buf[i]
+          check heard == said
+          check posix.close(fd) == 0
+        w.deinitWriter()
+        for fd in [pair[0], pair[1], payload[0]]:
+          check posix.close(fd) == 0
