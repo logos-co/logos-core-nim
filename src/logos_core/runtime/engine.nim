@@ -10498,7 +10498,6 @@ proc openAdmissionHello(st: State, q: Request) =
     for i in 0 ..< 32:
       admId[i] = parts.admissionId[i]
 
-  let genBefore = st.gen
   let decided = st.decide(
     [
       AuthzRequest(
@@ -10519,7 +10518,7 @@ proc openAdmissionHello(st: State, q: Request) =
     return
   # Re-verify all preconditions after async CA evaluation.
   if st.shuttingDown or st.openAdmissionDisabled or st.caInst.isNil or
-      st.gen != genBefore or not st.remote.servesRc(recvKey) or
+      not st.remote.servesRc(recvKey) or
       not st.remote.usableExport(exportKey, exportRec.provider) or
       not providerInst.acceptsAdmissionReference or admId in st.openAdmissionIds:
     refuse("Open Admission preconditions changed during evaluation")
@@ -10565,7 +10564,7 @@ proc openAdmissionHello(st: State, q: Request) =
     provider: exportRec.provider,
     providerInstance: providerInst.id,
     decisionId: ans.decisionId,
-    authorityGen: genBefore,
+    authorityGen: st.gen,
     validUntilWallMs: validUntil,
     monoDeadline: monoDeadline,
     reauth: raNone,
