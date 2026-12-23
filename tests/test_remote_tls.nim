@@ -2284,6 +2284,157 @@ when defined(posix):
         waitFor s.close()
       l.stop()
 
+    test "[TRN-0381] a declared length reserves only a small first piece on an Open Admission listener, and a body then at most twice what has arrived":
+      var cfg = fastConfig()
+      cfg.progressWaitMs = 600_000
+      let l = newBench(true, [], cfg, admits = true)
+      let registry = l.core.listener.registry
+      var all: seq[TlsStream]
+      for _ in 0 ..< 10:
+        all.add(l.admitted())
+        all[^1].beginFrame(Large)
+      waitFor sleepAsync(milliseconds(200 * Slow))
+      check l.held == 10
+      checkpoint($registry.bodiesReservedForTests & " bytes reserved for 50 sent")
+      check registry.bodiesReservedForTests <= 10 * FirstPieceLen
+      check l.core.listener.sharedUsed == 0 # each within its own first piece
+      var sent = 5
+      for _ in 0 ..< 6:
+        check (waitFor all[0].writeFrame(newSeq[byte](100_000))).isOk
+        sent += 100_004
+        waitFor sleepAsync(milliseconds(50 * Slow))
+        check registry.bodiesReservedForTests - 9 * FirstPieceLen in sent .. 2 * sent
+      for s in all:
+        waitFor s.close()
+      l.stop()
+      check l.core.listener.sharedUsed == 0
+
+    test "[TRN-0378] [TRN-0379] [TRN-0383] the connections of an Open Admission listener share one memory limit: the one whose frame does not fit is closed, small frames of others pass, and a close gives its bytes back":
+      var cfg = fastConfig()
+      cfg.sharedLimit = 2 * Large
+      cfg.progressWaitMs = 600_000
+      let l = newBench(true, [], cfg, admits = true)
+      var most = 0
+      proc settle(ms = 300) =
+        for _ in 0 ..< ms div 10:
+          most = max(most, l.core.listener.sharedUsed)
+          waitFor sleepAsync(milliseconds(10 * Slow))
+
+      let first = l.admitted()
+      let second = l.admitted()
+      let third = l.admitted()
+      let small = l.admitted()
+      for s in [first, second]:
+        s.beginFrame(Large)
+        check (waitFor s.writeFrame(newSeq[byte](Large * 3 div 4))).isOk
+      settle()
+      # Past half of its length a body has all of it reserved.
+      check l.core.listener.sharedUsed == 2 * (Large - FirstPieceLen)
+      # Little enough that the listener has read all of it when it closes: a
+      # reset would take its answer away.
+      third.beginFrame(Large)
+      check (waitFor third.writeFrame(newSeq[byte](50_000))).isOk
+      settle()
+      check l.held == 3
+      let told = waitFor third.readFrame()
+      check told.isOk and told.get.isSome
+      if told.isOk and told.get.isSome:
+        check told.get.get.body == protocolErrorBody(ecTransport)
+      check (waitFor small.writeFrame(newSeqWith(10_000, 5'u8))).isOk
+      settle()
+      check l.rcIn.filterIt(it[1] == 5).len == 1
+      waitFor first.close()
+      settle()
+      check l.core.listener.sharedUsed == Large - FirstPieceLen
+      check (waitFor small.writeFrame(newSeqWith(Large - 1, 6'u8))).isOk
+      settle(1_000)
+      check l.rcIn.filterIt(it[1] == 6).len == 1
+      check most <= cfg.sharedLimit
+      for s in [second, third, small]:
+        waitFor s.close()
+      l.stop()
+      check l.core.listener.sharedUsed == 0
+
+    test "[TRN-0378] [TRN-0379] [TRN-0383] output waiting for peers that do not read counts against the same limit, and a peer that takes nothing for the progress time is closed":
+      var cfg = fastConfig()
+      cfg.sharedLimit = 2 * Large
+      cfg.progressWaitMs = 1_000 * Slow
+      let l = newBench(true, [], cfg, admits = true)
+      var all: seq[TlsStream]
+      for _ in 0 ..< 3: # none reads
+        all.add(l.admitted())
+      for id in l.judged:
+        l.core.sendRcOut(LcnRchRcOut(id: id, frame: newSeq[byte](Large - 64 * 1024)))
+      # Two are sealed, and less than half of each fits in the sockets' buffers.
+      check l.core.listener.sharedUsed in Large .. cfg.sharedLimit
+      let third = proc(): bool =
+        l.ended == @[l.judged[2]]
+      check waitUntil(third, 900)
+      let rest = proc(): bool =
+        l.held == 0
+      check waitUntil(rest, 6_000)
+      check l.core.listener.sharedUsed == 0
+      for s in all:
+        waitFor s.close()
+      l.stop()
+
+    test "[TRN-0378] [TRN-0383] a body that stops arriving, or arrives a few bytes at a time, is given up after the progress time on an Open Admission listener; a slow one that moves is not":
+      var cfg = fastConfig()
+      cfg.progressWaitMs = 500 * Slow
+      let l = newBench(true, [], cfg, admits = true)
+      let stopped = l.admitted()
+      let dripped = l.admitted()
+      let slow = l.admitted()
+      for s in [stopped, dripped]:
+        s.beginFrame(4 * 1024 * 1024)
+        check (waitFor s.writeFrame(newSeq[byte](2 * 1024 * 1024))).isOk
+      let dripping = dripped.drip()
+      # 2 MiB in 16 parts, over more than three times the progress time. The
+      # empty frame that sends each part adds 4 bytes to it.
+      const Part = 128 * 1024
+      doAssert slow.engine.writeApp(@(prefixOf(16 * (Part + 4)))).isOk
+      for _ in 0 ..< 16:
+        doAssert slow.engine.writeApp(newSeqWith(Part, 8'u8)).isOk
+        doAssert (waitFor slow.writeFrame(@[])).isOk
+        waitFor sleepAsync(milliseconds(100 * Slow))
+      check l.held == 1
+      check l.ended.len == 2
+      check l.rcIn.filterIt(it[1] == 8).len == 1
+      for s in [stopped, dripped, slow]:
+        waitFor s.close()
+      waitFor dripping
+      l.stop()
+      check l.core.listener.sharedUsed == 0
+
+    test "[TRN-0379] [TRN-0381] a provider session's answers count against the same limit from the moment the leg declares them":
+      var cfg = fastConfig()
+      cfg.sharedLimit = 2 * Large
+      cfg.progressWaitMs = 600_000
+      let l = newBench(true, [], cfg, admits = true)
+      l.leg = Opt.some(LcnRchLeg(path: "x", hello: @[9'u8]))
+      var all: seq[TlsStream]
+      for i in 0 ..< 3:
+        all.add(l.dial())
+        check (waitFor all[^1].writeFrame(@[1'u8])).isOk
+        let opened = proc(): bool =
+          l.legs.len == i + 1
+        require waitUntil(opened, 2_000)
+      # Each provider declares a frame and sends none of it.
+      for i in 0 ..< 3:
+        doAssert (waitFor l.legs[i].write(@(prefixOf(Large)))) == 4
+        waitFor sleepAsync(milliseconds(100 * Slow))
+        if i == 1:
+          check l.core.listener.sharedUsed == 2 * (Large - FirstPieceLen)
+      check l.held == 2
+      check l.ended == @[l.judged[2]]
+      # A stream that has ended takes no count: nothing would give it back.
+      waitFor all[0].close()
+      check not all[0].expectFrame(1)
+      for s in all:
+        waitFor s.close()
+      l.stop()
+      check l.core.listener.sharedUsed == 0
+
   suite "tls.revocation sweep":
     test "[TRN-0463] [TRN-0465] a sweep of the open streams waits for the closes of all its victims together, whether for a trust update, one peer or all":
       const CloseWaitMs = 1_500

@@ -21,6 +21,17 @@ const
   OpenFirstFrameLimit* = 8192'u32
     ## [SPEC TRANSPORT §2.1, §8.4.3] 8 KiB frame-body maximum for the first frame
     ## in each direction of every Open Admission session.
+  FirstPieceLen* = 16 * 1024
+    ## [IMPL; G-TBD] the most a frame's declared length reserves by itself, one
+    ## TLS record; past it the body grows as its bytes arrive. A connection holds
+    ## this much without drawing on `sharedLimit`, so that small frames still
+    ## pass when others have used that up.
+  ProgressLen* = 64 * 1024
+    ## [IMPL; G-TBD] what `progressWaitMs` asks for, less only at a frame's end
+  OpenProgressWaitMs* = 10_000 ## [IMPL; G-TBD] an Open Admission listener's
+  OpenSharedLimit* = 128 * 1024 * 1024
+    ## [IMPL; G-TBD] an Open Admission listener's `sharedLimit`: four frames of
+    ## 16 MiB relayed at once
   SigAlgMlDsa65* = 0x0905'u16
     ## [SPEC TRANSPORT §8.4] `mldsa65` (draft-ietf-tls-mldsa-06 / FIPS 204): the
     ## only TLS 1.3 handshake signature algorithm offered or accepted.
@@ -111,6 +122,16 @@ type
       ## [SPEC TRANSPORT §8.4.3.1; PLAN-C4] Enable TCP `SO_KEEPALIVE` on sockets
       ## (used for Open Admission Control connections so separate provider
       ## traffic does not allow an idle timeout to kill the admission).
+    sharedLimit*: int
+      ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0379); G-TBD] When non-zero, the
+      ## bytes of Transport input and output that all connections of one listener
+      ## may hold together, beyond `FirstPieceLen` each. A frame that does not
+      ## fit ends its own connection.
+    progressWaitMs*: int
+      ## [SPEC TRANSPORT §8.6 (TRN-0378); G-TBD] When non-zero, how long a frame
+      ## body being read, or output being sent, may take for its next
+      ## `ProgressLen` bytes before the connection is given up: what holds
+      ## `sharedLimit` has to move.
 
 func stepOk*(f: HandshakeFailure): bool =
   ## [G571] Whether `f`'s step fits its cause: authentication takes 0 to 10
@@ -163,6 +184,11 @@ func check*(c: TlsConfig): Result[void, string] =
     return err("alpn must be at most 255 octets")
   if c.firstFrameLimit > c.frameLimit or c.firstFrameLimit > c.peerFrameLimit:
     return err("firstFrameLimit must not exceed frameLimit or peerFrameLimit")
+  if c.sharedLimit != 0 and
+      c.sharedLimit div 2 < int(max(c.frameLimit, c.peerFrameLimit)):
+    return err("sharedLimit must hold two frames of the largest size")
+  if c.progressWaitMs < 0 or c.progressWaitMs > 600_000:
+    return err("progressWaitMs must be 0 to 600000")
   ok()
 
 func isLdhLabel(s: string): bool =

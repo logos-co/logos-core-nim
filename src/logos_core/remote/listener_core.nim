@@ -247,6 +247,14 @@ proc startAdopted*(
     say: ListenerSayFn = nil,
     openAdmission = false,
 ): Result[ListenerCore, string] =
+  var cfg = cfg
+  if openAdmission:
+    # [SPEC TRANSPORT §8.6 (TRN-0379); G-TBD] Strangers share one memory limit.
+    if cfg.sharedLimit == 0:
+      cfg.sharedLimit =
+        max(OpenSharedLimit, 2 * int(max(cfg.frameLimit, cfg.peerFrameLimit)))
+    if cfg.progressWaitMs == 0:
+      cfg.progressWaitMs = OpenProgressWaitMs
   let core = ListenerCore(
     trustBox: newTrustBox(trust),
     openAdmission: openAdmission,

@@ -195,11 +195,15 @@ proc writeLeg*(
     return false
 
 proc readLeg*(
-    leg: LegTransport, limit: uint32
+    leg: LegTransport, limit: uint32, onward: TlsStream = nil
 ): Future[Opt[seq[byte]]] {.async: (raises: [CancelledError]).} =
   ## The leg's next frame body; none at its end, a failure, or a length over
   ## `limit`. [SPEC TRANSPORT l.367-368 (TRN-0054, TRN-0055)] Nothing of such a
   ## body is read, and ProtocolError INVALID_PARAMS goes back; the caller closes.
+  ## [G-TBD] A frame to be written to `onward` is counted there before it is
+  ## allocated; none when it has no room for it.
+  if onward != nil:
+    discard onward.expectFrame(0)
   var prefix: array[4, byte]
   try:
     await leg.readExactly(addr prefix[0], 4)
@@ -212,6 +216,8 @@ proc readLeg*(
       )
     except AsyncTimeoutError:
       discard
+    return Opt.none(seq[byte])
+  if onward != nil and not onward.expectFrame(int(n)):
     return Opt.none(seq[byte])
   var body = newSeq[byte](int(n))
   if n > 0:
@@ -255,7 +261,7 @@ proc down(
   while true:
     var body = Opt.none(seq[byte])
     try:
-      body = await leg.readLeg(limit)
+      body = await leg.readLeg(limit, s)
     except CancelledError:
       break
     if body.isNone:

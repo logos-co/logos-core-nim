@@ -101,6 +101,7 @@ type
     inputEnded: bool
     failure: string
     sessionsOffered: int
+    outputPeak: int ## the most output that waited in `wbio` since it was made
 
 const MaxRecordPlaintext = 16 * 1024 ## RFC 8446 §5.1
 
@@ -540,6 +541,14 @@ proc takeOutput*(e: TlsEngine, maxLen = 64 * 1024): seq[byte] =
   result = newSeq[byte](n)
   let got = BIO_read(e.wbio, addr result[0], cint(n))
   result.setLen(max(int(got), 0))
+  if e.outputPeak > maxLen and e.pendingOutput == 0:
+    # BoringSSL's memory buffer never shrinks: a new one takes its place, so
+    # that a connection does not keep the size of its largest output.
+    let fresh = BIO_new(BIO_s_mem())
+    if fresh != nil:
+      SSL_set0_wbio(e.ssl, fresh) # frees the old one
+      e.wbio = fresh
+      e.outputPeak = 0
 
 proc cipherId*(e: TlsEngine): uint16 =
   if e.ssl == nil:
@@ -683,6 +692,7 @@ proc writeApp*(e: TlsEngine, src: openArray[byte]): Result[void, string] =
       e.fail("write", r)
       return err(e.failure)
     off += int(r)
+  e.outputPeak = max(e.outputPeak, e.pendingOutput)
   ok()
 
 proc shutdown*(e: TlsEngine) =

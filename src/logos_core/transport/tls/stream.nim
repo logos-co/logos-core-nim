@@ -41,6 +41,12 @@ type
     ## (T l.1261-1262).
     streams: seq[TlsStream]
 
+  SharedUse = ref object
+    ## [SPEC TRANSPORT §8.6 (TRN-0379); G-TBD] What the connections of one
+    ## listener hold together, against `TlsConfig.sharedLimit`.
+    limit: int
+    used: int
+
   TlsStream* = ref object
     engine: TlsEngine
     tr: StreamTransport
@@ -57,8 +63,9 @@ type
     inFlight: int ## ciphertext handed to the transport and not yet sent
     prefix: array[4, byte] ## a frame's length prefix, as it arrives
     prefixLen: int
-    body: seq[byte] ## the frame being read, allocated at its declared length
+    body: seq[byte] ## the frame being read, grown as its bytes arrive
     bodyLen: int ## bytes of `body` filled
+    bodyWant: int ## the frame's declared length
     inBody: bool
     firstReadPending: bool
       ## [SPEC TRANSPORT §2.1, §8.4.3] Enforce `cfg.firstFrameLimit` (8 KiB) on
@@ -70,6 +77,13 @@ type
       ## Transport profile (`TlsTcpProfile` or `TlsOpenTcpProfile`) for trust rechecks.
     framingError: string
     ready: Deque[TlsFrame]
+    readyLen: int ## bytes of the bodies in `ready`
+    handedLen: int
+      ## the body `readFrame` gave last, held by the caller until it asks for
+      ## the next
+    comingLen: int ## `expectFrame`: a body read elsewhere, to be written here
+    shared: SharedUse ## the listener's count; nil: no `sharedLimit`
+    charged: int ## this stream's part of `shared.used`
     readBuf: seq[byte]
     binding: seq[byte]
     bindingTaken: bool
@@ -112,6 +126,7 @@ type
     tasks: seq[Future[void].Raising([])]
     handshaking: seq[TlsStream]
     registry: StreamRegistry
+    shared: SharedUse
     closing: bool
     refusedOverBound: int
     failedHandshakes: int
@@ -138,6 +153,40 @@ proc remove(r: StreamRegistry, s: TlsStream) =
 proc len*(r: StreamRegistry): int =
   if r == nil: 0 else: r.streams.len
 
+# What a stream holds -----------------------------------------------------------------
+
+proc newSharedUse(cfg: TlsConfig): SharedUse =
+  if cfg.sharedLimit > 0:
+    SharedUse(limit: cfg.sharedLimit)
+  else:
+    nil
+
+proc outputRetained*(s: TlsStream): int =
+  ## Ciphertext sealed and not yet sent: what `writeBound` limits.
+  s.engine.pendingOutput + s.inFlight
+
+proc charge(s: TlsStream, more = 0): int =
+  ## What the stream draws on the shared limit, with `more` bytes on top: the
+  ## Transport input and output it holds, beyond its own `FirstPieceLen`.
+  let held =
+    s.body.len + s.readyLen + s.handedLen + s.comingLen + s.outputRetained + more
+  max(held - FirstPieceLen, 0)
+
+proc hasRoom(s: TlsStream, more: int): bool =
+  ## [SPEC TRANSPORT §8.6 (TRN-0381)] Whether the stream may hold `more` bytes;
+  ## asked before they are allocated.
+  if s.shared == nil:
+    return true
+  let wanted = s.charge(more)
+  wanted <= s.charged or s.shared.used - s.charged + wanted <= s.shared.limit
+
+proc account(s: TlsStream) =
+  ## Brings the shared count up to what the stream holds now.
+  if s.shared != nil:
+    let now = s.charge()
+    s.shared.used += now - s.charged
+    s.charged = now
+
 # The driver --------------------------------------------------------------------------
 
 proc newStream(
@@ -158,6 +207,8 @@ proc newStream(
     readBuf: newSeq[byte](16 * 1024),
     binding: @[],
   )
+
+proc release(s: TlsStream) {.async: (raises: []).}
 
 proc pump(s: TlsStream) {.async: (raises: []).} =
   ## The one reader of the transport: ciphertext into the engine, holding back
@@ -203,30 +254,42 @@ proc flush(s: TlsStream, wait = false) {.async: (raises: [CancelledError, TlsErr
   ## running returns: that one drains what was added meanwhile (it looks again
   ## before it lets go, with no await between), so a reader never waits on a
   ## writer that waits on the peer. `wait` waits for its turn instead (writers,
-  ## shutdown), which is the writers' backpressure.
+  ## shutdown), which is the writers' backpressure. A peer that takes no
+  ## `ProgressLen` bytes within `progressWaitMs` ends the stream.
   if s.engine.pendingOutput == 0 and not wait:
     return
   if s.outLock.locked and not wait:
     return
   await s.outLock.acquire()
+  template written(sent: untyped) =
+    if s.cfg.progressWaitMs > 0:
+      discard await sent.wait(milliseconds(s.cfg.progressWaitMs))
+    else:
+      discard await sent
+
   try:
     while true:
-      let chunk = s.engine.takeOutput()
+      let chunk = s.engine.takeOutput(ProgressLen)
       if chunk.len == 0:
         break
       s.inFlight = chunk.len
       when defined(windows):
         if s.winTr != nil:
-          discard await s.winTr.write(chunk)
+          written s.winTr.write(chunk)
         else:
-          discard await s.tr.write(chunk)
+          written s.tr.write(chunk)
       else:
-        discard await s.tr.write(chunk)
+        written s.tr.write(chunk)
       s.inFlight = 0
+      s.account()
   except TransportError as x:
     raise newException(TlsError, "write: " & x.msg)
+  except AsyncTimeoutError:
+    asyncSpawn s.release() # part of a record may be sent: nothing can follow it
+    raise newException(TlsError, "write: the peer does not read")
   finally:
     s.inFlight = 0
+    s.account()
     try:
       s.outLock.release()
     except AsyncLockError:
@@ -269,6 +332,9 @@ proc wipePlaintext(s: TlsStream) =
   for f in s.ready:
     wipe(f.body)
   s.ready.clear()
+  s.readyLen = 0
+  s.handedLen = 0
+  s.comingLen = 0
   s.inBody = false
   s.bodyLen = 0
   s.prefixLen = 0
@@ -300,6 +366,7 @@ proc release(s: TlsStream) {.async: (raises: []).} =
   wipe(s.binding)
   s.wipePlaintext()
   s.engine.free()
+  s.account() # nothing is held any more
 
 proc startDriver(s: TlsStream) =
   s.reader = s.pump()
@@ -501,11 +568,32 @@ proc wipe*(f: TlsFrame) =
   if f != nil:
     wipe(f.body)
 
-proc absorb(s: TlsStream, data: openArray[byte]): Result[void, string] =
-  ## Splits decrypted bytes into frames. A frame's body is allocated at its
-  ## declared length once the prefix is read (TRANSPORT §2.1, §8.3: a length
-  ## over `frameLimit` fails before anything is allocated), so it never grows
-  ## and leaves no unerased copy behind.
+proc growBody(s: TlsStream): bool =
+  ## [SPEC TRANSPORT §8.6 (TRN-0381); G-TBD] Allocates the next piece of the body
+  ## being read: `FirstPieceLen` at first, then as much again as has arrived,
+  ## and never past the declared length. The bytes move to it and the piece they
+  ## were in is erased before it is released, so no unerased copy is left behind
+  ## (G276). The shared count has only the new piece: one listener copies one
+  ## body at a time. False, with nothing changed, when there is no room.
+  let size = min(s.bodyWant, max(FirstPieceLen, 2 * s.body.len))
+  if not s.hasRoom(size - s.body.len):
+    return false
+  var piece = newSeq[byte](size)
+  if s.bodyLen > 0:
+    copyMem(addr piece[0], addr s.body[0], s.bodyLen)
+  swap(s.body, piece)
+  wipe(piece)
+  s.account()
+  true
+
+type InputRefusal = tuple[code: ErrorCode, why: string]
+
+proc absorb(s: TlsStream, data: openArray[byte]): Result[void, InputRefusal] =
+  ## Splits decrypted bytes into frames. A length over `frameLimit` fails before
+  ## anything is allocated (TRANSPORT §2.1, §8.3); one within it is only a claim,
+  ## so the body grows as its bytes arrive (`growBody`).
+  const noRoom: InputRefusal =
+    (ecTransport, "the listener's connections hold all the memory they share")
   var i = 0
   while i < data.len:
     if not s.inBody:
@@ -520,24 +608,43 @@ proc absorb(s: TlsStream, data: openArray[byte]): Result[void, string] =
         if s.firstReadPending: s.cfg.firstFrameLimit else: s.cfg.frameLimit
       let n = parsePrefix(s.prefix, activeLimit)
       if n.isErr:
-        return err("a frame of " & $n.error.declared & " bytes is over the limit")
+        return err(
+          (
+            ecInvalidParams,
+            "a frame of " & $n.error.declared & " bytes is over the limit",
+          )
+        )
       s.firstReadPending = false
-      s.body = newSeq[byte](int(n.get))
+      s.bodyWant = int(n.get)
       s.bodyLen = 0
       s.inBody = true
+      if not s.growBody():
+        return err(noRoom)
     else:
+      if s.bodyLen == s.body.len and not s.growBody():
+        return err(noRoom)
       let take = min(s.body.len - s.bodyLen, data.len - i)
       if take > 0:
         copyMem(addr s.body[s.bodyLen], unsafeAddr data[i], take)
         s.bodyLen += take
         i += take
-    if s.inBody and s.bodyLen == s.body.len:
+    if s.inBody and s.bodyLen == s.bodyWant:
       s.ready.addLast(TlsFrame(body: move s.body))
       s.body = @[]
+      s.readyLen += s.bodyWant
       s.inBody = false
   ok()
 
 proc sealFrame(s: TlsStream, body: openArray[byte]): Result[void, string] {.gcsafe.}
+
+proc refuseInput(s: TlsStream, r: InputRefusal) =
+  ## The stream reads no further: what it held of the frame is erased, and
+  ## ProtocolError `r.code` is the last frame sealed, which `close` sends.
+  wipe(s.body)
+  s.inBody = false
+  s.account()
+  discard s.sealFrame(protocolErrorBody(r.code))
+  s.framingError = r.why # after the frames before it
 
 proc readFrame*(
     s: TlsStream
@@ -551,8 +658,18 @@ proc readFrame*(
   ## nothing is read but its prefix. ProtocolError INVALID_PARAMS is the last
   ## frame sealed, which `close` sends.
   ##
+  ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0383); G-TBD] A body that `sharedLimit`
+  ## has no room for, or that stops arriving (`progressWaitMs`, counted while
+  ## this waits for input), ends the stream the same way with TRANSPORT_ERROR,
+  ## as the local carrier's bounds do.
+  ##
   ## [SPEC TRANSPORT §8.4 (TRN-0465)] Once the stream is closing it hands over
   ## no frame, those already read included.
+  var
+    mark = -1 ## `bodyLen` at the start of the progress window; -1: none begun
+    due: Moment ## when it ends
+  s.handedLen = 0
+  s.account()
   while true:
     if s.certHasExpired():
       asyncSpawn s.close()
@@ -560,7 +677,10 @@ proc readFrame*(
     if s.closed or s.closing:
       return err("closed")
     if s.ready.len > 0:
-      return ok(Opt.some(s.ready.popFirst()))
+      let f = s.ready.popFirst()
+      s.readyLen -= f.body.len
+      s.handedLen = f.body.len
+      return ok(Opt.some(f))
     if s.framingError.len > 0:
       return err(s.framingError)
     let seen = s.fed
@@ -570,14 +690,26 @@ proc readFrame*(
     of rdData:
       let got = s.absorb(s.readBuf.toOpenArray(0, o.n - 1))
       if got.isErr:
-        discard s.sealFrame(protocolErrorBody(ecInvalidParams))
-        s.framingError = got.error # after the frames before it
+        s.refuseInput(got.error)
     of rdNeedInput:
       try:
         await s.flush()
       except TlsError as x:
         return err(x.msg)
-      await s.waitIn(seen)
+      if s.cfg.progressWaitMs == 0 or not s.inBody:
+        await s.waitIn(seen)
+        continue
+      let now = Moment.now()
+      if mark < 0 or (now >= due and s.bodyLen - mark >= ProgressLen):
+        mark = s.bodyLen
+        due = now + milliseconds(s.cfg.progressWaitMs)
+      elif now >= due:
+        s.refuseInput((ecTransport, "the rest of a frame does not arrive"))
+        continue
+      try:
+        await s.waitIn(seen).wait(due - now)
+      except AsyncTimeoutError:
+        discard # looked at above
     of rdClosed:
       if s.inBody or s.prefixLen > 0:
         return err("the peer closed inside a frame")
@@ -585,14 +717,24 @@ proc readFrame*(
     of rdFailed:
       return err(s.engine.failure)
 
-proc outputRetained*(s: TlsStream): int =
-  ## Ciphertext sealed and not yet sent: what `writeBound` limits.
-  s.engine.pendingOutput + s.inFlight
+proc expectFrame*(s: TlsStream, len: int): bool =
+  ## [SPEC TRANSPORT §8.6 (TRN-0381); G-TBD] Counts a frame of `len` bytes that
+  ## is about to be read elsewhere and written here, a local leg's, in place of
+  ## the one before it. False: `sharedLimit` has no room for it, or the stream
+  ## has ended and gives nothing back any more.
+  s.comingLen = 0
+  s.account()
+  if s.closed or not s.hasRoom(len):
+    return false
+  s.comingLen = len
+  s.account()
+  true
 
 proc sealFrame(s: TlsStream, body: openArray[byte]): Result[void, string] =
   ## Hands one frame to the engine, which seals it into records, and erases
   ## the framed copy. [SPEC TRANSPORT §8.6] A frame that would pass `writeBound`
-  ## while earlier output waits is refused before anything is sealed.
+  ## while earlier output waits, or that `sharedLimit` has no room for, is
+  ## refused before anything is sealed.
   if s.certHasExpired():
     asyncSpawn s.close()
     return err("certificate expired")
@@ -607,12 +749,15 @@ proc sealFrame(s: TlsStream, body: openArray[byte]): Result[void, string] =
   let retained = s.outputRetained
   if retained > 0 and retained + body.len > s.cfg.writeBound:
     return err("output bound: " & $retained & " bytes wait to be sent")
+  if not s.hasRoom(4 + body.len):
+    return err("the listener's connections hold all the memory they share")
   var f = frame(body, activePeerLimit)
   if f.isErr:
     return err("a frame of " & $body.len & " bytes is over the peer's limit")
   s.firstWritePending = false
   let written = s.engine.writeApp(f.get)
   wipe(f.get)
+  s.account()
   written
 
 proc flushWritten(
@@ -790,6 +935,7 @@ proc serveOne(l: TlsListener, tr: StreamTransport) {.async: (raises: []).} =
     await tr.closeWait()
     return
   let s = newStream(er.get, tr, l.cfg, l.signer)
+  s.shared = l.shared
   l.handshaking.add(s)
   var done = Result[void, string].err("cancelled")
   var cancelled = false
@@ -923,6 +1069,7 @@ elif defined(windows):
       await tr.closeWait()
       return
     let s = newStreamWin(er.get, tr, l.cfg, l.signer)
+    s.shared = l.shared
     l.handshaking.add(s)
     var done = Result[void, string].err("cancelled")
     var cancelled = false
@@ -1018,6 +1165,7 @@ proc serveAdopted*(
       tasks: @[],
       handshaking: @[],
       registry: (if registry == nil: newStreamRegistry() else: registry),
+      shared: newSharedUse(config),
     )
     l.acceptor = l.acceptAdopted()
     ok(l)
@@ -1036,6 +1184,7 @@ proc serveAdopted*(
       tasks: @[],
       handshaking: @[],
       registry: (if registry == nil: newStreamRegistry() else: registry),
+      shared: newSharedUse(config),
     )
     l.acceptor = l.acceptAdopted()
     ok(l)
@@ -1076,6 +1225,7 @@ proc serve*(
     tasks: @[],
     handshaking: @[],
     registry: (if registry == nil: newStreamRegistry() else: registry),
+    shared: newSharedUse(config),
   )
   l.acceptor = l.acceptLoop()
   ok(l)
@@ -1111,6 +1261,10 @@ proc refusedOverBound*(l: TlsListener): int =
 proc connectionsHeld*(l: TlsListener): int =
   ## Connections that count against `maxConnections`, until their teardown ends.
   l.tasks.len
+
+proc sharedUsed*(l: TlsListener): int =
+  ## The bytes the listener's connections hold against `sharedLimit`.
+  if l.shared == nil: 0 else: l.shared.used
 
 proc failedHandshakes*(l: TlsListener): int =
   l.failedHandshakes
@@ -1184,6 +1338,11 @@ when defined(lcnTestHooks):
     ## Test hook (D27): the transport ends with no close_notify, as when TCP
     ## is lost.
     await s.release()
+
+  proc bodiesReservedForTests*(r: StreamRegistry): int =
+    ## Test hook: the bytes allocated for the frame bodies being read.
+    for s in r.streams:
+      result += s.body.len
 
 proc close*(l: TlsListener) {.async: (raises: []).} =
   ## Stops accepting, ends handshakes in progress and closes the streams it

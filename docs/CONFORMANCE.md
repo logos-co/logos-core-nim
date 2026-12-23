@@ -1217,11 +1217,17 @@ starts. The defaults are `[IMPL]`. "listener" is one listening socket; "conn" is
 | `readBound` (ciphertext read from the socket and not yet consumed) | conn | 64 KiB | the socket is not read until it drains |
 | `writeBound` (ciphertext sealed and not yet sent) | conn | 16 MiB | `writeFrame` fails with nothing sealed and the stream stays usable; a frame with no output waiting always fits |
 | `frameLimit`, `peerFrameLimit` | conn | 16 MiB | as TRANSPORT §2.1: a declared length over `frameLimit` fails the read; a body over `peerFrameLimit` is not written |
+| the first piece of a frame body (`FirstPieceLen`; past it the body grows with what has arrived, at most doubling; G-TBD) | conn | 16 KiB | none: a declared length alone reserves no more |
+| `sharedLimit` (frame bodies being read or in use, a local leg's frame, sealed output not yet sent, beyond `FirstPieceLen` of each connection; G-TBD) | listener | none; 128 MiB on an Open Admission listener, never under two of the largest frames | the connection whose frame does not fit is closed, with ProtocolError TRANSPORT_ERROR when it is a frame being read |
+| `progressWaitMs` (a frame body being read, or output being sent, brings its next 64 KiB; G-TBD) | conn | none; 10 s on an Open Admission listener | the connection is closed, with ProtocolError TRANSPORT_ERROR when it is a frame being read |
 | `closeWaitMs` (close_notify and the reader's end at close) | conn | 2 s | the connection is freed anyway |
 | failed-handshake reports (G571; `remote/failfold.nim`) | listener process | per (cause, step): the first at once, then one per window of 1 s doubling to 60 s; 15 keys | later failures are counted into the window's report, never dropped; a count saturates at 2^64 − 1 |
 
 A listener's connections hold at most `maxConnections` × (`readBound` + `writeBound` + `frameLimit`)
 bytes of Transport input and output, and each listener process has one listener (owner decision B1).
+An Open Admission listener's hold at most `sharedLimit` + `maxConnections` × (`readBound` +
+`FirstPieceLen`), 208 MiB by default. Not counted: a frame on its way between the listener and the
+Runtime, the copy made while a body grows (one at a time), and what an allocator rounds up.
 A caller's outbound connections have no count here: the facade process opens one for each consumer
 route and bounds them with its routes (5-7b).
 
