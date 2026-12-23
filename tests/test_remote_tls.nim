@@ -2075,6 +2075,217 @@ suite "tls.listener places":
       check waitUntil(freed, 2_000)
     waitFor l.close()
 
+when defined(posix):
+  import std/nativesockets
+  from std/posix as px import nil
+  import ../src/logos_core/remote/listener_core
+
+  type Bench = ref object
+    ## A remote listener's core as its two hosts run it, with this test as the
+    ## Runtime behind the control channel.
+    core: ListenerCore
+    ctx: TlsContext
+    port: uint16
+    open: bool
+    admits: bool ## each Hello is admitted at once
+    leg: Opt[LcnRchLeg] ## what an admit names
+    legs: seq[LegTransport] ## the provider's ends of the legs opened
+    judged: seq[uint64]
+    ended: seq[uint64]
+    rcIn: seq[(uint64, byte)] ## each `rc_in`: its connection and first byte
+
+  const Large = 16 * 1024 * 1024 ## the largest frame body
+
+  proc newBench(
+      open: bool, trusted: openArray[Party], cfg: TlsConfig, admits = false
+  ): Bench =
+    let l = Bench(open: open, admits: admits)
+    let fd = createNativeSocket()
+    doAssert fd != osInvalidSocket
+    var name = px.Sockaddr_in(
+      sin_family: px.TSa_Family(px.AF_INET),
+      sin_addr: px.InAddr(s_addr: px.htonl(0x7F00_0001'u32)),
+    )
+    doAssert px.bindSocket(
+      fd, cast[ptr px.SockAddr](addr name), px.SockLen(sizeof(name))
+    ) == 0
+    doAssert px.listen(fd, 64) == 0
+    var c = cfg
+    if open:
+      c.alpn = TlsOpenTcpProfile
+      c.firstFrameLimit = OpenFirstFrameLimit
+      l.ctx = newOpenServerTlsContext(b.cert).get
+    else:
+      l.ctx = newTlsContext(tlsServer, b.cert).get
+    let emit: ListenerEmitFn = proc(m: LcnRchMessage) {.gcsafe, raises: [].} =
+      type K = LcnRchMessageKind
+      case m.kind
+      of K.lcn_Rch_hello_judge:
+        let id = m.arm_lcn_Rch_hello_judge.id
+        l.judged.add(id)
+        if l.admits:
+          l.core.admitHello(LcnRchHelloAdmit(id: id, leg: l.leg, response: @[7'u8]))
+      of K.lcn_Rch_conn_closed:
+        l.ended.add(m.arm_lcn_Rch_conn_closed.id)
+      of K.lcn_Rch_rc_in:
+        let x = m.arm_lcn_Rch_rc_in
+        l.rcIn.add((x.id, (if x.frame.len > 0: x.frame[0] else: 0'u8)))
+      else:
+        discard
+    let openLeg: ListenerOpenLegFn = proc(
+        leg: LcnRchLeg
+    ): Future[Result[LegTransport, LegFailure]] {.
+        async: (raises: [CancelledError]), gcsafe
+    .} =
+      var pair: array[2, cint]
+      doAssert px.socketpair(px.AF_UNIX, px.SOCK_STREAM, 0, pair) == 0
+      for x in pair:
+        discard px.fcntl(x, px.F_SETFL, px.fcntl(x, px.F_GETFL) or px.O_NONBLOCK)
+      l.legs.add(fromPipe2(AsyncFD(pair[1])).expect("a leg"))
+      return ok(fromPipe2(AsyncFD(pair[0])).expect("a leg"))
+    l.core = startAdopted(
+      cint(fd),
+      l.ctx,
+      enrolled(trusted),
+      keySigner(b.key, tlsServer),
+      c,
+      emit,
+      openLeg,
+      openAdmission = open,
+    ).get
+    l.port = l.core.listener.localPort
+    l
+
+  proc stop(l: Bench) =
+    for x in l.legs:
+      waitFor x.closeWait()
+    waitFor l.core.stop()
+    l.ctx.free()
+
+  proc held(l: Bench): int =
+    l.core.listener.connectionsHeld
+
+  proc dial(l: Bench, client = a): TlsStream =
+    if not l.open:
+      return dialAs(l.port, client, b).expect("the listener serves " & client.id)
+    let ctx = newOpenClientTlsContext().get
+    var c = fastConfig()
+    c.firstFrameLimit = OpenFirstFrameLimit
+    let address =
+      TlsTcpAddress(host: "127.0.0.1", port: l.port, profile: TlsOpenTcpProfile)
+    let s = waitFor connect(address, ctx, expectCheck(b), nil, c)
+    ctx.free()
+    s.expect("the listener serves")
+
+  proc admitted(l: Bench, client = a): TlsStream =
+    ## A connection whose Hello was admitted and answered.
+    result = l.dial(client)
+    doAssert result.roundTrip(@[1'u8]).expect("an answer") == @[7'u8]
+
+  suite "tls.listener bounds":
+    test "[TRN-0463] [TRN-0465] a revocation ends the work of every affected connection at once: while the close of one that does not read is waited for, no Runtime Control frame and no provider session frame of the others is taken":
+      const CloseWaitMs = 3_000
+      var cfg = fastConfig()
+      cfg.closeWaitMs = CloseWaitMs
+      let l = newBench(false, [a, b, c], cfg, admits = true)
+      var live: seq[TlsStream]
+      let stuck = l.admitted()
+      for _ in 0 ..< 4:
+        live.add(l.admitted())
+      l.leg = Opt.some(LcnRchLeg(path: "x", hello: @[9'u8]))
+      let session = l.dial()
+      check (waitFor session.writeFrame(@[1'u8])).isOk
+      let opened = proc(): bool =
+        l.legs.len == 1
+      require waitUntil(opened, 2_000)
+      l.leg = Opt.none(LcnRchLeg)
+      let other = l.admitted(c)
+      # `stuck` reads nothing: most of this waits in the listener.
+      l.core.sendRcOut(LcnRchRcOut(id: 1, frame: newSeq[byte](Large)))
+      waitFor sleepAsync(milliseconds(200))
+      for s in live:
+        check (waitFor s.writeFrame(@[2'u8])).isOk
+      let taken = proc(): bool =
+        l.rcIn.len == live.len
+      check waitUntil(taken, 2_000)
+      let began = Moment.now()
+      let update = l.core.updateTrust(enrolled([b, c]))
+      # Sent after the revocation took effect.
+      for s in live & @[session]:
+        discard waitFor s.writeFrame(@[3'u8])
+      check (waitFor other.writeFrame(@[4'u8])).isOk
+      waitFor sleepAsync(milliseconds(500))
+      check l.held == 2 # `stuck` and `other`
+      check not update.finished
+      check l.rcIn.filterIt(it[1] == 3).len == 0 # nothing after the revocation
+      check l.rcIn.filterIt(it[1] == 4).len == 1 # from the peer it leaves alone
+      # The provider's end got the leg's Hello and no frame after it.
+      var got = newSeq[byte](64)
+      var n = 0
+      try:
+        while true:
+          let r = waitFor l.legs[0].readOnce(addr got[n], got.len - n).wait(
+            milliseconds(1_000 * Slow)
+          )
+          if r == 0:
+            break
+          n += r
+      except CatchableError:
+        checkpoint("the leg was not closed")
+        fail()
+      check got[0 ..< n] == @(prefixOf(1)) & @[9'u8]
+      check (waitFor update) == 6
+      check Moment.now() - began < milliseconds(2 * CloseWaitMs)
+      for s in live & @[stuck, session, other]:
+        waitFor s.close()
+      l.stop()
+
+  suite "tls.revocation sweep":
+    test "[TRN-0463] [TRN-0465] a sweep of the open streams waits for the closes of all its victims together, whether for a trust update, one peer or all":
+      const CloseWaitMs = 1_500
+      var cfg = fastConfig()
+      cfg.closeWaitMs = CloseWaitMs
+      for way in 0 .. 2:
+        checkpoint($way)
+        let big = newSeq[byte](Large)
+        let flood: StreamHandler = proc(
+            s: TlsStream
+        ): Future[void] {.async: (raises: []), gcsafe.} =
+          try:
+            discard await s.writeFrame(big)
+            discard await s.readFrame()
+          except CancelledError:
+            discard
+        let l = serve(
+          "127.0.0.1",
+          0,
+          serverContext(b),
+          anyEnrolled(enrolled([a, b]), fixedClock(nowPosix())),
+          keySigner(b.key, tlsServer),
+          cfg,
+          flood,
+        ).get
+        var all: seq[TlsStream]
+        for _ in 0 ..< 4: # none reads
+          all.add(dialAs(l.localPort, a, b).get)
+        let ready = proc(): bool =
+          l.registry.len == 4
+        require waitUntil(ready, 2_000)
+        waitFor sleepAsync(milliseconds(200))
+        let began = Moment.now()
+        case way
+        of 0:
+          check (waitFor l.registry.recheckTrust(enrolled([b]))) == 4
+        of 1:
+          check (waitFor l.registry.closePeer(a.id)) == 4
+        else:
+          waitFor l.registry.closeAll()
+        check Moment.now() - began < milliseconds(3 * CloseWaitMs)
+        check l.registry.len == 0
+        for s in all:
+          waitFor s.close()
+        waitFor l.close()
+
 freeContexts()
 for p in [a, b, c]:
   p.free()

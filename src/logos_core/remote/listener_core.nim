@@ -112,7 +112,7 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
       first = await s.readFrame()
     except CancelledError:
       break serve
-    if first.isErr or first.get.isNone:
+    if first.isErr or first.get.isNone or c.ended:
       break serve
     let binding = s.takeChannelBinding().valueOr:
       break serve
@@ -133,6 +133,8 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
     try:
       v = await c.verdict
     except CancelledError:
+      break serve
+    if c.ended:
       break serve
     if v.isNone:
       if c.refusal.len > 0:
@@ -189,7 +191,9 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
         f = await s.readFrame()
       except CancelledError:
         break
-      if f.isErr or f.get.isNone:
+      # [SPEC TRANSPORT §8.4 (TRN-0465)] A frame read before the connection was
+      # ended is not taken after it.
+      if f.isErr or f.get.isNone or c.ended:
         break
       core.emit(toMessage(LcnRchRcIn(id: c.id, frame: f.get.get.body)))
   if c.legConn != nil:
@@ -275,19 +279,30 @@ proc sendRcOut*(core: ListenerCore, a: LcnRchRcOut) =
   if c != nil and not c.s.isClosed:
     asyncSpawn relayOut(c.s, a.frame)
 
+proc endTogether(victims: seq[ListenerConn]) {.async: (raises: []).} =
+  ## [SPEC TRANSPORT §8.4 (TRN-0465); A-C7] Ends each connection, its TLS stream
+  ## and its local leg. All of them stop taking frames, Runtime Control's and a
+  ## provider session's, before the first wait: `ended` is set and both closes
+  ## are begun. Then they are waited for together, so a peer that does not read
+  ## delays no other's end.
+  var ends: seq[FutureBase]
+  for c in victims:
+    c.ended = true
+    if not c.verdict.finished:
+      c.verdict.complete(Opt.none(seq[byte]))
+    if c.legConn != nil:
+      let lc = c.legConn
+      c.legConn = nil
+      ends.add(lc.closeWait())
+    ends.add(c.s.close())
+  await noCancel allFutures(ends)
+
 proc closeConn*(core: ListenerCore, id: uint64) =
   ## [G125 (b) A-C7] Immediately closes both the active TLS stream and its
   ## local leg (`socketpair` or unix-stream).
   let c = core.conns.getOrDefault(id)
   if c != nil:
-    c.ended = true
-    if not c.verdict.finished:
-      c.verdict.complete(Opt.none(seq[byte]))
-    asyncSpawn c.s.close()
-    if c.legConn != nil:
-      let lc = c.legConn
-      c.legConn = nil
-      asyncSpawn lc.closeWait()
+    asyncSpawn endTogether(@[c])
 
 proc closePeer*(
     core: ListenerCore, runtime: string
@@ -300,16 +315,9 @@ proc closePeer*(
   for c in core.conns.values:
     if c.s != nil and c.s.peer.runtime == runtime:
       victims.add(c)
-  for c in victims:
-    c.ended = true
-    if not c.verdict.finished:
-      c.verdict.complete(Opt.none(seq[byte]))
-    if c.legConn != nil:
-      let lc = c.legConn
-      c.legConn = nil
-      await lc.closeWait()
-    await c.s.close()
+  let ends = endTogether(victims)
   discard await core.listener.registry.closePeer(runtime)
+  await ends
   victims.len
 
 proc updateTrust*(
@@ -332,17 +340,10 @@ proc updateTrust*(
       let p = c.s.peer
       if not snap.stillAuthorizes(p.runtime, p.anchor, p.spki, p.certDer):
         victims.add(c)
-  for c in victims:
-    c.ended = true
-    if not c.verdict.finished:
-      c.verdict.complete(Opt.none(seq[byte]))
-    if c.legConn != nil:
-      let lc = c.legConn
-      c.legConn = nil
-      await lc.closeWait()
-    await c.s.close()
+  let ends = endTogether(victims)
   if core.listener != nil:
     discard await core.listener.registry.recheckTrust(snap)
+  await ends
   victims.len
 
 proc applyTrust*(core: ListenerCore, snap: TrustSnapshot) {.async: (raises: []).} =

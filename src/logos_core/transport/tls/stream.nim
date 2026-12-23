@@ -550,14 +550,17 @@ proc readFrame*(
   ## [SPEC TRANSPORT l.367-368 (TRN-0054, TRN-0055)] Of a frame over `frameLimit`
   ## nothing is read but its prefix. ProtocolError INVALID_PARAMS is the last
   ## frame sealed, which `close` sends.
+  ##
+  ## [SPEC TRANSPORT §8.4 (TRN-0465)] Once the stream is closing it hands over
+  ## no frame, those already read included.
   while true:
     if s.certHasExpired():
       asyncSpawn s.close()
       return err("certificate expired")
-    if s.ready.len > 0:
-      return ok(Opt.some(s.ready.popFirst()))
     if s.closed or s.closing:
       return err("closed")
+    if s.ready.len > 0:
+      return ok(Opt.some(s.ready.popFirst()))
     if s.framingError.len > 0:
       return err(s.framingError)
     let seen = s.fed
@@ -1123,6 +1126,15 @@ proc lastFailure*(l: TlsListener): string =
 proc handshakesInProgress*(l: TlsListener): int =
   l.handshaking.len
 
+proc closeTogether(victims: seq[TlsStream]) {.async: (raises: []).} =
+  ## [SPEC TRANSPORT §8.4 (TRN-0465)] Every stream stops before the first wait:
+  ## `close` marks it at once. Then all are waited for together, so a peer that
+  ## does not read delays no other's end.
+  var ends: seq[FutureBase]
+  for s in victims:
+    ends.add(s.close())
+  await noCancel allFutures(ends)
+
 proc closePeer*(
     r: StreamRegistry, runtime: string
 ): Future[int] {.async: (raises: []).} =
@@ -1134,8 +1146,7 @@ proc closePeer*(
   for s in r.streams:
     if s.engine.peer.runtime == runtime:
       victims.add(s)
-  for s in victims:
-    await s.close()
+  await closeTogether(victims)
   victims.len
 
 proc recheckTrust*(
@@ -1161,16 +1172,12 @@ proc recheckTrust*(
       p.runtime, p.anchor, p.spki, p.certDer, streamProf, requireUniqueSpki
     ):
       victims.add(s)
-  for s in victims:
-    await s.close()
+  await closeTogether(victims)
   victims.len
 
 proc closeAll*(r: StreamRegistry) {.async: (raises: []).} =
-  if r == nil:
-    return
-  let all = r.streams
-  for s in all:
-    await s.close()
+  if r != nil:
+    await closeTogether(r.streams)
 
 when defined(lcnTestHooks):
   proc abortForTests*(s: TlsStream) {.async: (raises: []).} =
