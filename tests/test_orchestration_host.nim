@@ -27,6 +27,7 @@ import ../src/logos_core/runtime/host_config_types except
   LcnAuthorityPolicy, LcnAuthorityPolicyAuditMap
 import logos_sdk_common/abi/types
 import logos_sdk_common/cbor
+from logos_sdk_common/contracts/rc_types import LogosNSRuntimeControlRouteStateKind
 import logos_sdk_common/iface/outcome
 import ../src/logos_core/orchestration
 import ../src/logos_core/orchestration/[accounting, testhooks]
@@ -748,10 +749,14 @@ proc kindOf(r: PreparationReport, instance: string): Opt[PreparationOutcomeKind]
     Opt.none(PreparationOutcomeKind)
 
 proc noRoutes(e: Engine): bool =
-  ## Every preparation route was closed.
+  ## Every preparation route was closed. Its record stays (I80): the Runtime
+  ## keeps each consumer's newest ended ones.
   waitUntil(
     proc(): bool =
-      e.routes().len == 0,
+      for r in e.routes():
+        if r.state.kind == LogosNSRuntimeControlRouteStateKind.Ready:
+          return false
+      true,
     seconds = 5 * Slow,
   )
 
@@ -891,6 +896,10 @@ suite "orch.host: the preparation service (W3-S) [IMPL-DECISION G562] [IMPL-DECI
     check r.available
     check r.kindOf(stopperInstance(0)) == Opt.some(poPrepared)
     check e.noRoutes()
+    # The preparation did go over a route, which it closed.
+    check e.routes().len == 1
+    for x in e.routes():
+      check x.state.kind == LogosNSRuntimeControlRouteStateKind.Closed
     check e.stop(stopperInstance(0)).tryGet.state == msUnloaded
     check stopper[0].destroySaw.load == 1
     let t = prepareTimesNs(0)
