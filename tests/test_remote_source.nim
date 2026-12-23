@@ -3225,8 +3225,8 @@ when defined(posix) or defined(windows):
     test "[SPEC RUNTIME §9.3.16; TRANSPORT §3.5] scripted target inter-Runtime session-presence fails TRANSPORT_ERROR, refusal returns not-continued preserving predecessor, and stall returns unconfirmed":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(
-        w, s, partyA, partyB, partyC, PairOpts(srcOpenTimeoutMs: 500 * Slow)
-      )
+        w, s, partyA, partyB, partyC, PairOpts(srcOpenTimeoutMs: 2_000 * Slow)
+      ) # it bounds the stall at the end, and each opening: over 0.5 s on Windows
       defer:
         p.finish()
       # 1. Inter-Runtime renew_route_response carrying `session` -> TRANSPORT_ERROR
