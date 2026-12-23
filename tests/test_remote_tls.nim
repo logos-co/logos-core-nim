@@ -1997,6 +1997,69 @@ suite "tls.expiry clocks":
     waitFor days.close()
     waitFor years.close()
 
+suite "tls.trust during a handshake":
+  test "[TRN-0463] [TRN-0464] a peer revoked while the caller's handshake runs is not accepted: the caller judges it against the trust in force when it registers the stream":
+    let l = listen(b, Seen(), [a])
+    defer:
+      waitFor l.close()
+    let box = newTrustBox(enrolled([a, b]))
+    let withoutB = enrolled([a, c])
+    let registry = newStreamRegistry()
+    # The caller's signature comes after its check of the server's certificate.
+    let sign = keySigner(a.key, tlsClient)
+    var swept = -1
+    let slow: Signer = proc(
+        role: TlsRole, alg: uint16, input: seq[byte]
+    ): Future[SignResult] {.async: (raises: [CancelledError]), gcsafe.} =
+      box.snap = withoutB
+      swept = await registry.recheckTrust(withoutB)
+      return await sign(role, alg, input)
+    var cause = Opt.none(FailureCause)
+    let r = dialAs(
+      l.localPort,
+      a,
+      b,
+      signer = slow,
+      check = expectRuntimeBox(box, b.id, fixedClock(nowPosix())),
+      registry = registry,
+      onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
+        cause = Opt.some(f.cause),
+    )
+    check swept == 0 # the stream was not registered yet
+    check r.isErr
+    check registry.len == 0
+    check cause == Opt.some(fcEnrollment)
+    if r.isOk:
+      waitFor r.get.close()
+
+  test "[TRN-0463] [TRN-0464] a peer revoked while the listener's handshake runs is not served: the listener judges it against the trust in force when it registers the stream":
+    let box = newTrustBox(enrolled([a, b]))
+    let withoutA = enrolled([b, c])
+    let inner = anyEnrolledBox(box, fixedClock(nowPosix()))
+    var passed = 0
+    let revokedAfterCheck: PeerCheck = proc(
+        chain: seq[seq[byte]], peerRole: TlsRole
+    ): Result[PeerIdentity, PeerFailure] {.gcsafe, raises: [].} =
+      result = inner(chain, peerRole)
+      if result.isOk:
+        inc passed
+        box.snap = withoutA
+    let seen = Seen()
+    let l = listen(b, seen, [], check = revokedAfterCheck)
+    defer:
+      waitFor l.close()
+    let w = l.watched()
+    let r = dialAs(l.localPort, a, b) # done before the listener is
+    let judged = proc(): bool =
+      seen.peers.len + w.got.len > 0
+    check waitUntil(judged, 5_000)
+    check passed == 1
+    check seen.peers.len == 0
+    check l.registry.len == 0
+    check w.got == @[failure(fcEnrollment, 3)]
+    if r.isOk:
+      waitFor r.get.close()
+
 freeContexts()
 for p in [a, b, c]:
   p.free()

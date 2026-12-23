@@ -416,6 +416,21 @@ proc establish(
     return err(failure)
   ok()
 
+proc enter(s: TlsStream, r: StreamRegistry): Result[void, string] =
+  ## [SPEC TRANSPORT §8.4 (TRN-0463, TRN-0464)] Registers an established stream
+  ## after judging its peer once more: trust may have changed since the check
+  ## in the handshake, and a trust update sweeps registered streams only. There
+  ## is no wait between the two, so an update finds the stream registered or
+  ## is what it is judged against. On a refusal the stream is to be released;
+  ## `failedAs` says why (G571).
+  let judged = s.engine.recheckPeer()
+  if judged.isErr:
+    s.failedAs = s.engine.failureCause()
+    return judged
+  s.registry = r
+  r.add(s)
+  ok()
+
 # Streams -----------------------------------------------------------------------------
 
 proc peer*(s: TlsStream): PeerIdentity =
@@ -725,8 +740,12 @@ proc connect*(
     if onFailure != nil:
       onFailure(s.failedAs)
     return err(est.error)
-  s.registry = registry
-  registry.add(s)
+  let entered = s.enter(registry)
+  if entered.isErr:
+    await s.release()
+    if onFailure != nil:
+      onFailure(s.failedAs)
+    return err(entered.error)
   ok(s)
 
 # Listening ---------------------------------------------------------------------------
@@ -766,17 +785,19 @@ proc serveOne(l: TlsListener, tr: StreamTransport) {.async: (raises: []).} =
   except CancelledError:
     cancelled = true
   l.removeHandshaking(s)
+  if done.isOk:
+    if l.closing:
+      await s.close()
+      return
+    done = s.enter(l.registry)
+    if done.isErr:
+      await s.release()
   if done.isErr:
     inc l.failedHandshakes
     l.lastFailure = done.error
     if not cancelled:
       l.report(s.failedAs)
     return
-  if l.closing:
-    await s.close()
-    return
-  s.registry = l.registry
-  l.registry.add(s)
   await l.onStream(s)
   await s.close()
 
@@ -907,17 +928,19 @@ elif defined(windows):
     except CancelledError:
       cancelled = true
     l.removeHandshaking(s)
+    if done.isOk:
+      if l.closing:
+        await s.close()
+        return
+      done = s.enter(l.registry)
+      if done.isErr:
+        await s.release()
     if done.isErr:
       inc l.failedHandshakes
       l.lastFailure = done.error
       if not cancelled:
         l.report(s.failedAs)
       return
-    if l.closing:
-      await s.close()
-      return
-    s.registry = l.registry
-    l.registry.add(s)
     await l.onStream(s)
     await s.close()
 

@@ -630,6 +630,24 @@ proc answerSignature*(e: TlsEngine, r: SignResult) =
     e.answer = r
     e.answered = true
 
+proc recheckPeer*(e: TlsEngine): Result[void, string] =
+  ## Runs the peer check again, on the chain the handshake authenticated: the
+  ## trust it reads may have changed since. A failure is the engine's, as one
+  ## in the handshake is. A server that asked for no certificate has no peer to
+  ## judge.
+  if e.ssl == nil or not e.established:
+    return err("not established")
+  if not e.checkPassed:
+    return ok()
+  let r = e.check(peerChain(e.ssl), if e.role == tlsClient: tlsServer else: tlsClient)
+  if r.isErr:
+    e.checkFailure = r.error
+    e.checkFailed = true
+    e.failure = "peer check failed: " & r.error.reason
+    return err(e.failure)
+  e.peer = r.get
+  ok()
+
 proc readApp*(e: TlsEngine, dst: var openArray[byte]): ReadOutcome =
   ## Application bytes into `dst`, once established.
   if e.ssl == nil or not e.established or e.failure.len > 0 or dst.len == 0:
