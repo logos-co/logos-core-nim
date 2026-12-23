@@ -165,19 +165,22 @@ proc outputRetained*(s: TlsStream): int =
   ## Ciphertext sealed and not yet sent: what `writeBound` limits.
   s.engine.pendingOutput + s.inFlight
 
-proc charge(s: TlsStream, more = 0): int =
-  ## What the stream draws on the shared limit, with `more` bytes on top: the
-  ## Transport input and output it holds, beyond its own `FirstPieceLen`.
+proc charge(s: TlsStream, input = 0, output = 0): int =
+  ## What the stream draws on the shared limit, with `input` and `output` bytes
+  ## on top: the Transport input and output it holds, beyond its own
+  ## `FirstPieceLen`. Output counts at its buffer's peak, which is what the
+  ## buffer holds until it is empty; new output first fills that.
   let held =
-    s.body.len + s.readyLen + s.handedLen + s.comingLen + s.outputRetained + more
+    s.body.len + s.readyLen + s.handedLen + s.comingLen + input +
+    max(s.engine.outputPeak, s.outputRetained + output)
   max(held - FirstPieceLen, 0)
 
-proc hasRoom(s: TlsStream, more: int): bool =
-  ## [SPEC TRANSPORT §8.6 (TRN-0381)] Whether the stream may hold `more` bytes;
-  ## asked before they are allocated.
+proc hasRoom(s: TlsStream, input = 0, output = 0): bool =
+  ## [SPEC TRANSPORT §8.6 (TRN-0381)] Whether the stream may hold `input` and
+  ## `output` bytes more; asked before they are allocated.
   if s.shared == nil:
     return true
-  let wanted = s.charge(more)
+  let wanted = s.charge(input, output)
   wanted <= s.charged or s.shared.used - s.charged + wanted <= s.shared.limit
 
 proc account(s: TlsStream) =
@@ -749,7 +752,7 @@ proc sealFrame(s: TlsStream, body: openArray[byte]): Result[void, string] =
   let retained = s.outputRetained
   if retained > 0 and retained + body.len > s.cfg.writeBound:
     return err("output bound: " & $retained & " bytes wait to be sent")
-  if not s.hasRoom(4 + body.len):
+  if not s.hasRoom(output = 4 + body.len):
     return err("the listener's connections hold all the memory they share")
   var f = frame(body, activePeerLimit)
   if f.isErr:
@@ -1343,6 +1346,10 @@ when defined(lcnTestHooks):
     ## Test hook: the bytes allocated for the frame bodies being read.
     for s in r.streams:
       result += s.body.len
+
+  proc fdForTests*(s: TlsStream): AsyncFD =
+    ## Test hook: the connection's socket, for its buffer sizes.
+    s.tr.fd
 
 proc close*(l: TlsListener) {.async: (raises: []).} =
   ## Stops accepting, ends handshakes in progress and closes the streams it

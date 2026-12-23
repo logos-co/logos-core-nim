@@ -2378,6 +2378,53 @@ when defined(posix):
         waitFor s.close()
       l.stop()
 
+    test "[TRN-0378] [TRN-0379] an output buffer counts at its largest against the same limit until it is empty: what a slow reader has taken makes no room for others":
+      const
+        Read = 10 * 1024 * 1024
+        Left = 5632 * 1024 ## more than the sockets' buffers take
+      var cfg = fastConfig()
+      cfg.sharedLimit = 2 * Large
+      cfg.progressWaitMs = 600_000
+      let l = newBench(true, [], cfg, admits = true)
+      var slow: seq[TlsStream]
+      for _ in 0 ..< 2:
+        slow.add(l.admitted())
+        var size = 64 * 1024.cint
+        doAssert px.setsockopt(
+          px.SocketHandle(slow[^1].fdForTests),
+          px.SOL_SOCKET,
+          px.SO_RCVBUF,
+          addr size,
+          px.SockLen(sizeof(size)),
+        ) == 0
+      for id in l.judged:
+        l.core.sendRcOut(LcnRchRcOut(id: id, frame: newSeq[byte](Read)))
+        l.core.sendRcOut(LcnRchRcOut(id: id, frame: newSeq[byte](Left)))
+      for s in slow: # each takes the first frame, and leaves the second
+        let f = waitFor s.readFrame()
+        check f.isOk and f.get.isSome and f.get.get.body.len == Read
+      waitFor sleepAsync(milliseconds(200 * Slow))
+      check l.core.listener.sharedUsed >= 2 * (Read - FirstPieceLen)
+      # Beside what waits, less than 12 MiB in all, this one would have room.
+      let other = l.admitted()
+      l.core.sendRcOut(
+        LcnRchRcOut(id: l.judged[2], frame: newSeq[byte](14 * 1024 * 1024))
+      )
+      let refused = proc(): bool =
+        l.ended == @[l.judged[2]]
+      check waitUntil(refused, 2_000)
+      # Once empty the buffers are replaced, and hold nothing any more.
+      for s in slow:
+        let f = waitFor s.readFrame()
+        check f.isOk and f.get.isSome and f.get.get.body.len == Left
+      let given = proc(): bool =
+        l.core.listener.sharedUsed == 0
+      check waitUntil(given, 2_000)
+      check l.held == 2
+      for s in slow & @[other]:
+        waitFor s.close()
+      l.stop()
+
     test "[TRN-0378] [TRN-0383] a body that stops arriving, or arrives a few bytes at a time, is given up after the progress time on an Open Admission listener; a slow one that moves is not":
       var cfg = fastConfig()
       cfg.progressWaitMs = 500 * Slow
