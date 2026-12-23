@@ -2395,6 +2395,89 @@ when defined(posix) or defined(windows):
       check read().code == ecNotAuthorised
       check until(rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecNotAuthorised)
 
+    test "[SPEC PM §4.1; IMPL-DECISION G1350] a remote route that gets no decision after the end of the trust in its consumer's signer ends at once: an evaluation from before it does not count, and an allow since then ends the rule":
+      for ending in ["ready", "under way", "failed before", "allowed since"]:
+        checkpoint ending
+        resetFake()
+        defer:
+          resetFake()
+        let (w, s) = nextCaseDir()
+        var opts = PairOpts(srcFakeCa: true)
+        if ending == "failed before":
+          opts.srcEvaluationDeadlineMs = 1_000 * Slow
+        let p = newRemotePair(w, s, partyA, partyB, partyC, opts)
+        defer:
+          p.finish()
+        let st = startScriptedTarget(
+          ScriptConfig(
+            server: partyB,
+            client: partyA,
+            mode: smProviderSession,
+            providerName: MeterModule,
+            providerRoot: p.meterRoot,
+            routeId: "r-undecided",
+          )
+        )
+        defer:
+          stopScriptedTarget(st)
+        const Use = "remote-use"
+        var rb: LogosRuntimeControlBinding
+        require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+        defer:
+          rb.vtable.release(addr rb)
+        require establishOn(addr rb, "k-undecided", p.meterRoot, "p-scripted").code ==
+          ecOk
+        let conns = st.activeConns.load
+        var h: LogosRouteHandle
+        require materializeOn(addr rb, "r-undecided", p.meterRoot, p.meterSchema, h).code ==
+          ecOk
+        defer:
+          h.vtable.release(addr h)
+        template read(): untyped =
+          callRoute(addr h, "read", encode(MeterReadRequest(channel: 1)).tryGet)
+
+        proc changed() =
+          discard publish(
+            PolicyChangedName, policyChanged(0, 1, Opt.some(newSeq[(string, string)]()))
+          )
+
+        proc asked(): int =
+          received().countIt(it.what == Use and it.consumer == "c1")
+
+        proc state(): string =
+          p.src.srcRouteForTests("c1", "r-undecided")
+
+        if ending in ["under way", "failed before"]:
+          setScript(rule(vHang, Use, "c1"))
+          hold()
+          changed()
+          require until(hanging.load == 2)
+        if ending in ["ready", "under way"]:
+          setScript(rule(vError, Use, "c1"))
+        else:
+          setScript()
+        let cancelled = sawCancel.load
+        check p.distrustSigner("c1")
+        case ending
+        of "ready", "under way":
+          check until(state() == "revoked authority-revoked")
+          check read().code == ecNotAuthorised
+          check until(st.activeConns.load == conns)
+        of "failed before":
+          require until(sawCancel.load == cancelled + 2)
+          check "scripted-provider-alive" in read().msg
+        else:
+          check "scripted-provider-alive" in read().msg
+          setScript(rule(vError, Use, "c1"))
+          let before = asked()
+          changed()
+          require until(asked() > before)
+          check read().code == ecNotAuthorised
+          check state() == "ready"
+          setScript()
+          check "scripted-provider-alive" in read().msg
+        release()
+
     test "[IMPL-DECISION G574] an answered close_route completes while an evaluation of connect_remote still waits for its decision":
       resetFake()
       defer:

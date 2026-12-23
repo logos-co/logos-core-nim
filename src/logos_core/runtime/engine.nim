@@ -8872,12 +8872,15 @@ proc srcReauthorized(st: State, r: Route, attempt: int, a: AuthzAnswer) =
       r.grants = a.grants
       st.setSrcRemoteUseValidity(r, a.issuedAt, a.validUntil)
       r.reauth = raNone
+      r.signerEnded = false
     else:
       case a.outcome
       of azAllow, azDeny:
         st.revokeSrcRoute(r, rfAuthorityDenied)
       of azEvaluationFailed, azRefused:
-        if r.remoteUseExpired or
+        if r.signerEnded:
+          st.revokeSrcRoute(r, rfAuthorityRevoked)
+        elif r.remoteUseExpired or
             (r.remoteUseMono.isSome and st.monoNow >= r.remoteUseMono.get):
           st.revokeSrcRoute(r, rfAuthorityExpired)
         elif r.reauth == raPending:
@@ -10804,8 +10807,9 @@ proc invalidatePackageTrust(st: State, q: Request) =
   ## `(package, activeSigner)` is no longer accepted by `q.payload`, aborts
   ## in-flight handoffs for withdrawn signers/packages, stops unadmitted `[D32]`
   ## grouped members with `fkAuthorityRevoked`, and re-evaluates signer-dependent
-  ## executions and routes under updated `SharedFacts`. Remote routes and
-  ## `connect_remote` bindings are evaluated again as after a policy change.
+  ## executions and routes under updated `SharedFacts`. Remote routes are queued
+  ## for it, unusable until it answers, and `connect_remote` bindings are
+  ## evaluated again before their next operation (G1350).
   if st.shuttingDown:
     q.reply.answerError(ecNotReady, "the Runtime is shutting down")
     return
@@ -10893,6 +10897,7 @@ proc invalidatePackageTrust(st: State, q: Request) =
   # signer -> `authority-unavailable`) are immediately revoked/stopped.
   var execTargets: seq[(Inst, int)]
   var routeTargets: seq[(Route, int)]
+  var underWay: seq[Route] ## remote routes that are being evaluated already
   var reqs: seq[AuthzRequest]
   for x in affected:
     if x.state in {msLoaded, msReady} and x.executing:
@@ -10910,7 +10915,16 @@ proc invalidatePackageTrust(st: State, q: Request) =
   for k, r in st.srcRoutes:
     if r.authority and r.remoteUseBinding.len > 0 and not r.isTerminal and
         r.consumer in affectedIds:
-      st.queueSrcReauth(k, r)
+      r.signerEnded = true
+      if r.reauth == raPending or k in st.srcProactive:
+        underWay.add(r)
+      else:
+        st.queueSrcReauth(k, r)
+  for r in underWay:
+    # As for the local routes, only an evaluation from now on counts: one from
+    # before may fail for another reason than the signer.
+    if not r.isTerminal:
+      st.startSrcReauth(r)
   st.pumpReauth()
   st.remoteAuthorityChanged()
   if reqs.len == 0:
@@ -14653,6 +14667,7 @@ proc adoptSrcRemoteUse(st: State, r: Route, q: Request) =
     st.setSrcRemoteUseValidity(r, q.remoteUseIssuedAt, q.remoteUseUntil)
   if current:
     r.reauth = raNone
+    r.signerEnded = false
     st.releaseSrcReauthWaiters(r)
     st.resumeSrcLinkDrains(r)
   elif first:

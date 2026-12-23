@@ -34,6 +34,8 @@ when defined(posix) or defined(windows):
       ocPolicy = "a policy that refuses it"
       ocGrant = "the revocation of its grant"
       ocSigner = "the end of the trust in its consumer's signer, which refuses it"
+      ocUnresolved =
+        "the end of the trust in its consumer's signer, which leaves it undecided"
       ocAllowed = "a policy that still allows it"
       ocEnded = "the end of the route"
       ocUntrusted = "the end of its Runtime's enrollment"
@@ -201,8 +203,10 @@ when defined(posix) or defined(windows):
     of ocExtended:
       control.nextExpiryOffsetMs.store(600_000)
       expect renew() == Opt.some(ecOk), "the renewal failed"
-    of ocPolicy, ocGrant, ocSigner, ocAllowed:
-      if change != ocAllowed:
+    of ocPolicy, ocGrant, ocSigner, ocUnresolved, ocAllowed:
+      if change == ocUnresolved:
+        setScript(rule(vError, RemoteUse, o.consumer))
+      elif change != ocAllowed:
         setScript(rule(vDeny, RemoteUse, o.consumer))
       let seen = changes()
       case change
@@ -211,7 +215,7 @@ when defined(posix) or defined(windows):
           GrantChangedName,
           grantChanged(Grant, GrantStatusKind.Revoked, o.consumer, p.srcParty.id),
         )
-      of ocSigner:
+      of ocSigner, ocUnresolved:
         expect p.distrustSigner(o.consumer), "the trust was not changed"
       else:
         w.newPolicy()
@@ -255,6 +259,15 @@ when defined(posix) or defined(windows):
         proc(): bool =
           state() == "" or state().startsWith("revoked")
       ), "the refusal did not end the route" & seen
+    of ocUnresolved:
+      expect not tried.alive, "a call went through without a decision" & seen
+      expect tried.code == Opt.some(ecNotAuthorised), "not NOT_AUTHORISED" & seen
+      if wait in {owDial, owOpened}:
+        # [IMPL-DECISION G1350] The engine had the route when the trust ended.
+        expect until(
+          proc(): bool =
+            state() == "revoked authority-revoked"
+        ), "the route was kept without a decision" & seen
     of ocEnded:
       expect code == Opt.some(ecNotReady), "an ended route was opened" & seen
       expect not state().startsWith("ready"), "an ended route has a ready record" & seen
@@ -273,7 +286,7 @@ when defined(posix) or defined(windows):
         "the renewed address was not the one opened" & seen
     else:
       expect offers1 <= 1 and offers2 == 0, "more than one session was opened" & seen
-    if wait == owPopped and change in {ocPolicy, ocGrant, ocSigner}:
+    if wait == owPopped and change in {ocPolicy, ocGrant, ocSigner, ocUnresolved}:
       # [SPEC CA l.922, l.927] The engine knew of the refusal before the dial.
       expect offers1 == 0, "the ticket was offered after the refusal" & seen
     if change == ocExtended:

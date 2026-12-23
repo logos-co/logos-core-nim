@@ -158,6 +158,9 @@ type
       ## Proactive re-evaluation deadline before `remoteUseMono`.
     remoteUseExpired*: bool
       ## True once `remoteUseMono` elapsed without a replacement allow.
+    signerEnded*: bool
+      ## [IMPL-DECISION G1350] The trust in its consumer's signer ended, and no
+      ## `remote_use_scope` allow came since: a failed evaluation ends it.
     droppable*: bool ## ended and reachable through nothing: its record may be dropped
     dropped*: bool ## [IMPL] dropped: its id is unknown from then on
 
