@@ -28,7 +28,7 @@
 ##    `authority-revoked`).
 
 when defined(posix) or defined(windows):
-  import std/[atomics, locks, monotimes, os, times, typedthreads]
+  import std/[atomics, locks, monotimes, os, sequtils, strutils, times, typedthreads]
   when defined(posix):
     import chronos/selectors2
   elif defined(windows):
@@ -60,6 +60,7 @@ when defined(posix) or defined(windows):
   import ../src/logos_core/transport/tls/stream as tlsstream
   import ../src/logos_core/testing/[remotebuild, shortdir, slowdown, tls_fixtures]
   import ./support/[remotepair, requirelog, roomytransport]
+  from ./support/fakeca import nil
 
   const
     OpenMeterId = "open-meter-1"
@@ -643,7 +644,10 @@ when defined(posix) or defined(windows):
       conflictCtrlPort: uint16 = 0,
       extraSrcBindings: seq[LcnApRemoteBinding] = @[],
       exportNonOpting = false,
+      scriptedTarget = false,
   ): OpenPair =
+    ## `scriptedTarget`: the target's authority is `support/fakeca`'s, whose
+    ## evaluations a test can hold.
     resetClientSlots()
     resetOpenMeterObs()
     let (w, s) = nextCaseDir()
@@ -704,8 +708,15 @@ when defined(posix) or defined(windows):
     dstCfg.endpointDir = s / "dst"
     dstCfg.transport = Opt.some(roomyTransport())
     dstCfg.stopDeadline = initDuration(seconds = 10 * Slow)
-    dstCfg.statics =
-      @[openMeterStatic, plainMeterStatic, clientStatic, caStaticRegistration()]
+    dstCfg.statics = @[
+      openMeterStatic,
+      plainMeterStatic,
+      clientStatic,
+      if scriptedTarget:
+        fakeca.fakeCaRegistration(AuthorityModule)
+      else:
+        caStaticRegistration(),
+    ]
     dstCfg.authority = Opt.some(
       AuthorityPolicy(
         instance: CaInstance, evaluationDeadline: initDuration(seconds = 60)
@@ -1660,6 +1671,69 @@ when defined(posix) or defined(windows):
       check denyErr.code == ecNotAuthorised
       check denyErr.noMsg
       check denyErr.noDetail
+
+    test "[TRN-0378] [TRN-0420] [TRN-0421] [RUN-1295] an Open Admission Hello whose evaluation outlasts the verdict limit is refused NOT_AUTHORISED while the authority still works, and the allow that comes later leaves no admission":
+      fakeca.resetFake()
+      putEnv("LCN_REMOTE_TEST_VERDICT_MS", "1000")
+      let p = newOpenPair(openAssocLimit = 1, scriptedTarget = true)
+      delEnv("LCN_REMOTE_TEST_VERDICT_MS")
+      defer:
+        fakeca.release()
+        p.close()
+
+      proc hello(): tlsstream.TlsStream =
+        ## A Control connection that has sent its Hello.
+        let s = (waitFor dialOpenRaw(p.ctrlPort, partyB)).tryGet
+        let expBytes = encode(openExportRef(p.invPort, p.meterProv)).tryGet
+        let hReq = helloRequest(
+          "logos_runtime_control", expBytes, p.rcRoot, peerLimit = OpenFirstFrameLimit
+        ).tryGet
+        doAssert (waitFor s.writeFrame(hReq)).isOk
+        s
+
+      proc answer(s: tlsstream.TlsStream): Opt[Message] =
+        ## What it is answered within 5 s; none: nothing.
+        let f = s.readFrame()
+        if not waitFor(f.withTimeout(chronos.milliseconds(5_000 * Slow))):
+          return Opt.none(Message)
+        let got = f.value
+        if got.isErr or got.get.isNone:
+          return Opt.none(Message)
+        Opt.some(decodeMessage(got.get.get.body, defaultLimits().payloadDepth).tryGet)
+
+      proc admissions(): int =
+        p.dst.diagnostics().countIt("admitted for provider" in it)
+
+      fakeca.setScript(fakeca.rule(fakeca.vHang, "?")) # an admission_scope request
+      fakeca.hold()
+      let late = hello()
+      let refused = late.answer()
+      check fakeca.hanging.load == 1 # the authority still works on it
+      check refused.isSome
+      if refused.isSome:
+        check refused.get.kind == mkProtocolError
+        if refused.get.kind == mkProtocolError:
+          check refused.get.protocolError == InvocationFailure(code: ecNotAuthorised)
+      check admissions() == 0
+
+      # The allow comes for a connection that is gone. Were its admission kept,
+      # the limit of one association would refuse every later Hello.
+      fakeca.release()
+      let decided = proc(): bool {.gcsafe.} =
+        {.cast(gcsafe).}:
+          admissions() == 1
+      check waitUntil(decided)
+      var admitted = false
+      for _ in 0 ..< 50:
+        let s = hello()
+        let a = s.answer()
+        admitted = a.isSome and a.get.kind == mkHello
+        waitFor s.close()
+        if admitted:
+          break
+        sleep(100)
+      check admitted
+      waitFor late.close()
 
     test "[CAP-0523] [CAP-0525] [CAP-0526] [CAP-0527] [RUN-1278] [RUN-1279] [RUN-1287] [RUN-1297] [RUN-1298] [RUN-1299] [RUN-1300] [RUN-1329] [SPEC RUNTIME §9.3.9.2] [PLAN-C4] association sharing, conflicting-address NOT_READY with 0 accepts, Control keepalive after binding release, CA §8 non-extending re-evaluation, and exact revocation causes":
       # Part A: Sharing + Conflicting-address NOT_READY with 0 network accepts

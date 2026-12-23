@@ -2183,6 +2183,50 @@ when defined(posix):
     doAssert result.roundTrip(@[1'u8]).expect("an answer") == @[7'u8]
 
   suite "tls.listener bounds":
+    test "[TRN-0378] [TRN-0383] on both profiles a connection that sends no whole first frame, silent or a few bytes at a time, is closed at the handshake limit and frees its place":
+      for open in [false, true]:
+        checkpoint(if open: TlsOpenTcpProfile else: TlsTcpProfile)
+        let l = newBench(open, [a, b], fastConfig(1_000 * Slow), admits = true)
+        let silent = l.dial()
+        let slow = l.dial()
+        slow.beginFrame(4_000)
+        let dripping = slow.drip()
+        check l.held == 2
+        let freed = proc(): bool =
+          l.held == 0
+        check waitUntil(freed, 4_000)
+        check l.judged.len == 0
+        check l.ended.len == 2
+        let served = l.admitted()
+        check l.held == 1
+        for s in [silent, slow, served]:
+          waitFor s.close()
+        waitFor dripping
+        l.stop()
+
+    test "[TRN-0378] [TRN-0383] [TRN-0420] on both profiles a Hello the Runtime never answers is refused at the verdict limit, its place freed, its end reported, and a verdict that comes later changes nothing":
+      for open in [false, true]:
+        checkpoint(if open: TlsOpenTcpProfile else: TlsTcpProfile)
+        let l = newBench(open, [a, b], fastConfig())
+        l.core.verdictWaitMs = 500
+        let s = l.dial()
+        check (waitFor s.writeFrame(@[1'u8])).isOk
+        let freed = proc(): bool =
+          l.judged.len == 1 and l.held == 0
+        check waitUntil(freed, 4_000)
+        check l.ended == l.judged
+        l.core.admitHello(LcnRchHelloAdmit(id: l.judged[0], response: @[7'u8]))
+        let answer = s.readFrame()
+        check (waitFor answer.withTimeout(milliseconds(2_000 * Slow)))
+        if answer.completed:
+          let f = answer.value
+          check f.isOk and f.get.isSome
+          if f.isOk and f.get.isSome:
+            check f.get.get.body ==
+              protocolErrorBody(if open: ecNotAuthorised else: ecModule)
+        waitFor s.close()
+        l.stop()
+
     test "[TRN-0463] [TRN-0465] a revocation ends the work of every affected connection at once: while the close of one that does not read is waited for, no Runtime Control frame and no provider session frame of the others is taken":
       const CloseWaitMs = 3_000
       var cfg = fastConfig()

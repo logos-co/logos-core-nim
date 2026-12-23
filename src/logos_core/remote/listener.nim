@@ -42,6 +42,9 @@ const
   LegPeerVar* = "LCN_REMOTE_TEST_LEG_PEER"
     ## [G740; lcnTestHooks builds only] when set, each leg expects another
     ## operating-system identity than the Runtime's, for the mismatch test
+  VerdictVar* = "LCN_REMOTE_TEST_VERDICT_MS"
+    ## [G-TBD; lcnTestHooks builds only] the verdict wait in place of
+    ## `VerdictWaitMs`, for the test of a verdict that comes too late
 
 type
   Phase = enum
@@ -141,6 +144,13 @@ proc send(r: Remote, m: LcnRchMessage) =
         lost("the control channel failed")
   )
 
+when defined(lcnTestHooks):
+  proc millisIn(name: string): int =
+    ## The digits of the test variable `name`; 0 when it is not set.
+    for ch in getEnv(name):
+      if ch in {'0' .. '9'}:
+        result = result * 10 + (ord(ch) - ord('0'))
+
 proc listen(r: Remote, m: LcnRchListen) =
   var cfg = configOf(m.limits).valueOr:
     lost("listen: " & error)
@@ -188,12 +198,11 @@ proc listen(r: Remote, m: LcnRchListen) =
     lost("listen: " & error)
   r.send(toMessage(LcnRchListening()))
   when defined(lcnTestHooks):
-    let wedge = getEnv(WedgeVar)
-    if wedge.len > 0:
-      var ms = 0
-      for ch in wedge:
-        if ch in {'0' .. '9'}:
-          ms = ms * 10 + (ord(ch) - ord('0'))
+    let verdictMs = millisIn(VerdictVar)
+    if verdictMs > 0:
+      r.core.verdictWaitMs = verdictMs
+    let ms = millisIn(WedgeVar)
+    if ms > 0:
       discard setTimer(
         Moment.fromNow(milliseconds(200)),
         proc(udata: pointer) {.gcsafe, raises: [].} =

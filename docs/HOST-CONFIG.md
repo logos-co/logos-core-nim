@@ -1210,7 +1210,8 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   - `handshake_timeout_ms` (default 10,000 ms; 1,000–120,000 ms): each remote TLS handshake's deadline, on
     the dialing and the listening side. A dial waits for it three times, one after the other: for the TCP
     connect, for the handshake and for the Hello's answer. The top stays low because anyone who reaches a
-    listener can hold one of its 64 handshake slots this long without credentials.
+    listener can hold one of its 64 handshake slots this long without credentials. A listener waits as
+    long again for the connection's whole first frame, then closes it (G-TBD).
   - `open_timeout_ms` (default 15,000 ms; 1,000–600,000 ms): the wait for a target's `open_rc` or
     `open_session`. A dial and its three handshake waits happen inside it, so a `handshake_timeout_ms`
     above it does nothing for a dial; raise both.

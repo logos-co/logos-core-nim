@@ -22,6 +22,12 @@ when defined(windows):
 
 export results, chronos, carrier, failfold, leg, stream, trust, params, signing
 
+const VerdictWaitMs* = 90_000
+  ## [IMPL; G-TBD] How long a Hello waits for the Runtime's verdict. Longer than
+  ## an authority evaluation can take: its deadline is 60 s at most
+  ## (`authority.evaluation_deadline_ms`), and the rest is for its wait for a
+  ## worker. A shorter one would cut honest peers whenever the authority is slow.
+
 type
   ListenerEmitFn* = proc(m: LcnRchMessage) {.gcsafe, raises: [].}
   ListenerOpenLegFn* = proc(leg: LcnRchLeg): Future[Result[LegTransport, LegFailure]] {.
@@ -45,6 +51,10 @@ type
     openAdmission*: bool
     legLimit*: uint32 ## [G414] the largest frame a leg may relay: the peer's
     closeWaitMs*: int
+    firstFrameMs: int
+      ## [SPEC TRANSPORT §8.6 (TRN-0378); G-TBD] how long a connection may take
+      ## for its whole first frame: `handshakeTimeoutMs` again
+    verdictWaitMs*: int ## `VerdictWaitMs`; only a test sets another
     conns: Table[uint64, ListenerConn]
     next: uint64
     fold: FailFold ## [G571] failed handshakes not yet reported
@@ -99,6 +109,12 @@ proc failed(c: ListenerCore, f: HandshakeFailure) =
 proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
   ## One accepted, authenticated connection: its Hello judged by the Runtime,
   ## then its frames relayed. The listener closes the stream when this returns.
+  ##
+  ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0383); G-TBD] Until the Hello is
+  ## admitted each wait has an end, so that no peer holds a connection's place
+  ## without one. The first frame's is one deadline for the whole of it, which
+  ## no byte moves; past it the connection is closed without a ProtocolError
+  ## [IMPL], as a local one is (G61).
   inc core.next
   let c = ListenerConn(
     id: core.next,
@@ -109,8 +125,8 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
   block serve:
     var first: Result[Opt[TlsFrame], string]
     try:
-      first = await s.readFrame()
-    except CancelledError:
+      first = await s.readFrame().wait(milliseconds(core.firstFrameMs))
+    except AsyncTimeoutError, CancelledError:
       break serve
     if first.isErr or first.get.isNone or c.ended:
       break serve
@@ -131,7 +147,13 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
     )
     var v = Opt.none(seq[byte])
     try:
-      v = await c.verdict
+      v = await c.verdict.wait(milliseconds(core.verdictWaitMs))
+    except AsyncTimeoutError:
+      # [SPEC TRANSPORT §3.1 (TRN-0276, TRN-0420)] A check that could not be
+      # completed. A verdict that still comes finds no connection here, and
+      # `conn_closed` below makes the Runtime drop what it admitted
+      # ([SPEC RUNTIME §9.3.9.1] an abandoned one leaves no usable admission).
+      c.refusal = protocolError(if core.openAdmission: ecNotAuthorised else: ecModule)
     except CancelledError:
       break serve
     if c.ended:
@@ -139,8 +161,8 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
     if v.isNone:
       if c.refusal.len > 0:
         try:
-          discard await s.writeFrame(c.refusal)
-        except CancelledError:
+          discard await s.writeFrame(c.refusal).wait(milliseconds(RefusalMs))
+        except AsyncTimeoutError, CancelledError:
           discard
       break serve
     if c.leg.isSome:
@@ -230,6 +252,8 @@ proc startAdopted*(
     openAdmission: openAdmission,
     legLimit: cfg.peerFrameLimit,
     closeWaitMs: cfg.closeWaitMs,
+    firstFrameMs: cfg.handshakeTimeoutMs,
+    verdictWaitMs: VerdictWaitMs,
     emit: emit,
     openLeg: openLeg,
     say: say,

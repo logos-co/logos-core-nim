@@ -547,3 +547,5 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | `openEvalRatePerSecTotal` | Admission evaluation rate across all listeners (token bucket) | `256 / s` | Uniform `ProtocolError(NOT_AUTHORISED)` with no `message` and no `detail`, then close. |
 | `openMaxAssociationsPerListener` | Live Open Admission Control associations per listener | `256` | Uniform `ProtocolError(NOT_AUTHORISED)` with no `message` and no `detail`, then close. |
 | `openMaxAssociationsTotal` | Live Open Admission Control associations across all listeners | `1024` | Uniform `ProtocolError(NOT_AUTHORISED)` with no `message` and no `detail`, then close. |
+| First frame | Time for a connection's whole first frame | `remote.handshake_timeout_ms` (10 s) | Closed without a `ProtocolError`; its place is free again. |
+| `VerdictWaitMs` | Time a Hello waits for the Runtime's verdict | 90 s | Uniform `ProtocolError(NOT_AUTHORISED)`, then close; a verdict that comes later leaves no admission. |
