@@ -160,7 +160,6 @@ proc listen(r: Remote, m: LcnRchListen) =
     if isOpen:
       cfg.alpn = TlsOpenTcpProfile
       cfg.firstFrameLimit = OpenFirstFrameLimit
-      cfg.keepAlive = true
       newOpenServerTlsContext(m.certificate, alpn = TlsOpenTcpProfile).valueOr:
         lost("listen: " & error)
     else:

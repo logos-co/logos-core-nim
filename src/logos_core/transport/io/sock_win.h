@@ -80,6 +80,7 @@ int lcn_win_check_program_file(const char *path, char *errbuf, int errcap);
 int lcn_win_tcp_bind_listen(const char *host, uint16_t port, int backlog, int *out_fd,
                             uint16_t *out_port);
 int lcn_win_tcp_accept_nodelay(int lfd);
+int lcn_win_tcp_set(int fd, int which, int value);
 int lcn_win_sock_local_port(int fd, uint16_t *out_port);
 int lcn_win_protocol_info_size(void);
 int lcn_win_duplicate_socket_for_handle(int sock_fd, uintptr_t target_proc_handle,

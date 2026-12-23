@@ -118,10 +118,14 @@ type
       ## [SPEC TRANSPORT §2.1, §8.4.3] When non-zero, caps the first frame body
       ## in each direction before restoring `frameLimit`/`peerFrameLimit`
       ## (`OpenFirstFrameLimit` = 8192 B for Open Admission).
-    keepAlive*: bool
-      ## [SPEC TRANSPORT §8.4.3.1; PLAN-C4] Enable TCP `SO_KEEPALIVE` on sockets
-      ## (used for Open Admission Control connections so separate provider
-      ## traffic does not allow an idle timeout to kill the admission).
+    keepAliveIdleMs*: int
+      ## [IMPL; G-TBD (b)] `stream.keepAlive`: how long a connection is silent
+      ## before the first probe
+    keepAliveIntervalMs*: int ## between probes
+    keepAliveProbes*: int ## probes without an answer that end the connection
+    unacknowledgedMs*: int
+      ## [IMPL; G-TBD (b)] `stream.limitUnacknowledged`: how long data sent may
+      ## wait for the peer's system to acknowledge it before the connection ends
     sharedLimit*: int
       ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0379); G1344] When non-zero, the
       ## bytes of Transport input and output that all connections of one listener
@@ -150,6 +154,21 @@ const DefaultHandshakeTimeoutMs* = 10_000
   ## such waits one after the other, and a listener's handshake one. A host
   ## sets it with `remote.handshake_timeout_ms` (`runtime/host_config`).
 
+const
+  DefaultKeepAliveIdleMs* = 15_000
+    ## [IMPL; G-TBD (b)] A peer that no longer answers is found after 30 s: 15 s
+    ## of silence and three probes 5 s apart, or 30 s without an acknowledgement.
+    ## A host sets the four with `remote.keep_alive_idle_ms`,
+    ## `remote.keep_alive_interval_ms`, `remote.keep_alive_probes` and
+    ## `remote.unacknowledged_ms` (`runtime/host_config`).
+  DefaultKeepAliveIntervalMs* = 5_000
+  DefaultKeepAliveProbes* = 3
+  DefaultUnacknowledgedMs* = 30_000
+  MinSilenceMs* = 1_000 ## the three times' range; systems count them in seconds
+  MaxSilenceMs* = 600_000
+  MinKeepAliveProbes* = 1
+  MaxKeepAliveProbes* = 20
+
 func defaultTlsConfig*(): TlsConfig =
   TlsConfig(
     handshakeTimeoutMs: DefaultHandshakeTimeoutMs,
@@ -160,6 +179,10 @@ func defaultTlsConfig*(): TlsConfig =
     frameLimit: MinFrameLimit,
     peerFrameLimit: MinFrameLimit,
     closeWaitMs: 2_000,
+    keepAliveIdleMs: DefaultKeepAliveIdleMs,
+    keepAliveIntervalMs: DefaultKeepAliveIntervalMs,
+    keepAliveProbes: DefaultKeepAliveProbes,
+    unacknowledgedMs: DefaultUnacknowledgedMs,
   )
 
 func check*(c: TlsConfig): Result[void, string] =
@@ -189,6 +212,13 @@ func check*(c: TlsConfig): Result[void, string] =
     return err("sharedLimit must hold two frames of the largest size")
   if c.progressWaitMs < 0 or c.progressWaitMs > 600_000:
     return err("progressWaitMs must be 0 to 600000")
+  for ms in [c.keepAliveIdleMs, c.keepAliveIntervalMs, c.unacknowledgedMs]:
+    if ms < MinSilenceMs or ms > MaxSilenceMs:
+      return err(
+        "keepAliveIdleMs, keepAliveIntervalMs and unacknowledgedMs must be 1000 to 600000"
+      )
+  if c.keepAliveProbes < MinKeepAliveProbes or c.keepAliveProbes > MaxKeepAliveProbes:
+    return err("keepAliveProbes must be 1 to 20")
   ok()
 
 func isLdhLabel(s: string): bool =

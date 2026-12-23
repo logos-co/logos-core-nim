@@ -243,7 +243,9 @@ proc initTarget(r: Target, m: LcnRchTargetInit) =
   r.closeWaitMs = cfg.closeWaitMs
   let emitFn: TargetEmitFn = proc(msg: LcnRchMessage) {.gcsafe, raises: [].} =
     r.send(msg)
-  r.core = newTargetCore(r.trust, m.runtime, cfg, ctx, sign, emitFn)
+  let sayFn: TargetSayFn = proc(msg: string) {.gcsafe, raises: [].} =
+    say(msg)
+  r.core = newTargetCore(r.trust, m.runtime, cfg, ctx, sign, emitFn, say = sayFn)
   r.acceptTask = r.acceptLegs()
   r.send(toMessage(LcnRchTargetReady()))
   r.phase = phServing

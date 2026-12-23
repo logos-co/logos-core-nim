@@ -631,7 +631,6 @@ proc startOneListener(
       lstCtx = st.openServerCtx
       lstCfg.alpn = TlsOpenTcpProfile
       lstCfg.firstFrameLimit = OpenFirstFrameLimit
-      lstCfg.keepAlive = true
     let coreRes = startAdopted(
       listenFd,
       lstCtx,
@@ -725,9 +724,11 @@ proc acquireOneTarget(
       err("in-process outbound legs require POSIX socketpair")
   let dropLegFn: TargetDropLegFn = proc(connId: uint64) {.gcsafe, raises: [].} =
     sup.dropSessionFd(runId, connId)
+  let sayFn: TargetSayFn = proc(msg: string) {.gcsafe, raises: [].} =
+    sup.note(msg)
   tgt.core = newTargetCore(
     st.trust, runtime, sup.tls, st.clientCtx, tgt.client.signer, emitFn, makeLegFn,
-    dropLegFn,
+    dropLegFn, sayFn,
   )
   st.targets[tk] = tgt
   st.targetByRun[runId] = tgt

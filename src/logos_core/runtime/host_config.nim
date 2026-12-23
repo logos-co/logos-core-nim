@@ -23,7 +23,10 @@ import logos_sdk_common/abi/host
 import ./[artifact, configcheck, hostgroups, plumbing]
 import ./host_config_types
 import ../transport/io/api
-from ../transport/tls/params import DefaultHandshakeTimeoutMs
+from ../transport/tls/params import
+  DefaultHandshakeTimeoutMs, DefaultKeepAliveIdleMs, DefaultKeepAliveIntervalMs,
+  DefaultKeepAliveProbes, DefaultUnacknowledgedMs, MinSilenceMs, MaxSilenceMs,
+  MinKeepAliveProbes, MaxKeepAliveProbes
 from ../transport/io/sock import unixStreamSupported
 from ../transport/framing import MinFrameLimit
 from ../authority/policy import
@@ -191,6 +194,8 @@ type
       ## [IMPL; G1200] a target's `open_rc` or `open_session`, a dial included
     processStartTimeoutMs*: uint32
       ## [IMPL; G1200] a remote listener or target process's start
+    keepAliveIdleMs*, keepAliveIntervalMs*, keepAliveProbes*, unacknowledgedMs*: uint32
+      ## [IMPL; G-TBD (b)] `TlsConfig`'s of the same names
 
   ProtectedInput* = object
     ## [IMPL-DECISION G400] One instance's protected realization input: the
@@ -1031,6 +1036,10 @@ proc checkRemote(
     handshakeTimeoutMs: uint32(DefaultHandshakeTimeoutMs),
     openTimeoutMs: DefaultOpenTimeoutMs,
     processStartTimeoutMs: DefaultProcessStartTimeoutMs,
+    keepAliveIdleMs: uint32(DefaultKeepAliveIdleMs),
+    keepAliveIntervalMs: uint32(DefaultKeepAliveIntervalMs),
+    keepAliveProbes: uint32(DefaultKeepAliveProbes),
+    unacknowledgedMs: uint32(DefaultUnacknowledgedMs),
   )
   if x.in_process.isSome:
     if not InProcessRemote:
@@ -1126,6 +1135,38 @@ proc checkRemote(
     process_start_timeout_ms, "process_start_timeout_ms", MinProcessStartTimeoutMs,
     MaxProcessStartTimeoutMs, rc.processStartTimeoutMs,
   )
+  # [IMPL; G-TBD (b)] How a peer that no longer answers is noticed.
+  remoteTimeout(
+    keep_alive_idle_ms,
+    "keep_alive_idle_ms",
+    uint32(MinSilenceMs),
+    uint32(MaxSilenceMs),
+    rc.keepAliveIdleMs,
+  )
+  remoteTimeout(
+    keep_alive_interval_ms,
+    "keep_alive_interval_ms",
+    uint32(MinSilenceMs),
+    uint32(MaxSilenceMs),
+    rc.keepAliveIntervalMs,
+  )
+  remoteTimeout(
+    unacknowledged_ms,
+    "unacknowledged_ms",
+    uint32(MinSilenceMs),
+    uint32(MaxSilenceMs),
+    rc.unacknowledgedMs,
+  )
+  if x.keep_alive_probes.isSome:
+    let n = x.keep_alive_probes.get
+    if n < uint32(MinKeepAliveProbes) or n > uint32(MaxKeepAliveProbes):
+      return err(
+        configError(
+          "remote.keep_alive_probes must be " & $MinKeepAliveProbes & " to " &
+            $MaxKeepAliveProbes
+        )
+      )
+    rc.keepAliveProbes = n
   for id in t.runtimes(RemoteTlsTcp):
     let e = t.record(id, RemoteTlsTcp)
     if e.isSome and e.get.status == rsActive:

@@ -230,6 +230,12 @@ lcn.app_transport = {
 ; included (15 s; 1000 to 600000); process_start_timeout_ms bounds a remote
 ; listener or target process's start (10 s; 1000 to 600000; no effect with
 ; in_process).
+; How a peer that no longer answers is noticed on this end of an Open Admission
+; connection (DECISIONS G-TBD (b), [IMPL]; docs/HOST-CONFIG.md): keep_alive_idle_ms
+; of silence before the first TCP keep-alive probe (15 s), keep_alive_interval_ms
+; between probes (5 s), keep_alive_probes without an answer (3; 1 to 20), and, on
+; the Control connection, unacknowledged_ms for data sent (30 s). The times are
+; 1000 to 600000 and count in whole seconds, rounded up.
 lcn.app_remote = {
   ? snapshot: bstr .size (1..16842752),
   ? snapshot_file: lcn.app_path,
@@ -243,6 +249,10 @@ lcn.app_remote = {
   ? handshake_timeout_ms: uint32,
   ? open_timeout_ms: uint32,
   ? process_start_timeout_ms: uint32,
+  ? keep_alive_idle_ms: uint32,
+  ? keep_alive_interval_ms: uint32,
+  ? keep_alive_probes: uint32,
+  ? unacknowledged_ms: uint32,
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.

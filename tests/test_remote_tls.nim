@@ -10,10 +10,13 @@
 
 import std/[sequtils, strutils, sysrand]
 import unittest2
-import ./support/requirelog
+import ./support/[requirelog, tcptimes]
 import results
 import logos_sdk_common/base/[wipe, wipeaudit]
 from logos_sdk_common/iface/outcome import ErrorCode
+from ../src/logos_core/transport/io/sock import TcpOption
+when defined(windows):
+  from ../src/logos_core/transport/io/sock import winTcpBindListen
 from ../src/logos_core/transport/framing import MinFrameLimit, prefixOf
 import ../src/logos_core/transport/tls/boring
 import ../src/logos_core/testing/[slowdown, tlsecho]
@@ -711,6 +714,91 @@ suite "tls.signing seam":
     cfg = fastConfig()
     cfg.writeBound = 1024
     check cfg.check().isErr
+
+  test "[IMPL-DECISION G-TBD (b)] the times by which a peer that no longer answers is found keep their ranges":
+    check defaultTlsConfig().check().isOk
+    for field in 0 .. 3:
+      let (lo, hi) =
+        if field == 3:
+          (1, 20)
+        else:
+          (1_000, 600_000)
+      for value in [lo - 1, lo, hi, hi + 1]:
+        checkpoint($field & ": " & $value)
+        var cfg = fastConfig()
+        case field
+        of 0:
+          cfg.keepAliveIdleMs = value
+        of 1:
+          cfg.keepAliveIntervalMs = value
+        of 2:
+          cfg.unacknowledgedMs = value
+        else:
+          cfg.keepAliveProbes = value
+        check cfg.check().isOk == (value in lo .. hi)
+
+  test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G-TBD (b)] keepAlive and limitUnacknowledged set the configured times on the socket of either end, in whole seconds rounded up; an option that the system refuses is named once a process, and the connection goes on":
+    var cfg = fastConfig()
+    cfg.keepAliveIdleMs = 20_001
+    cfg.keepAliveIntervalMs = 7_000
+    cfg.keepAliveProbes = 4
+    cfg.unacknowledgedMs = 44_000
+    var served: TlsStream
+    let handler: StreamHandler = proc(
+        s: TlsStream
+    ): Future[void] {.async: (raises: []), gcsafe.} =
+      {.cast(gcsafe).}:
+        served = s
+      await echoHandler(Seen())(s)
+    let l =
+      when defined(windows): # as a remote listener process: on an adopted socket
+        var fd: cint
+        var port: uint16
+        doAssert winTcpBindListen("127.0.0.1", 0, 16, addr fd, addr port) == 0
+        serveAdopted(
+          fd,
+          serverContext(b),
+          pinnedCheck([a]),
+          keySigner(b.key, tlsServer),
+          cfg,
+          handler,
+        ).get
+      else:
+        serve(
+          "127.0.0.1",
+          0,
+          serverContext(b),
+          pinnedCheck([a]),
+          keySigner(b.key, tlsServer),
+          cfg,
+          handler,
+        ).get
+    let s = l.dial(a, b, config = cfg).get
+    check s.roundTrip(@[1'u8]).isOk
+    let ends = tcpEnds(l.localPort)
+    check ends.len == 2
+    for e in ends:
+      check not timesOf(e.fd).on
+    for x in [s, served]:
+      check x.keepAlive().len == 0
+    for e in ends:
+      checkpoint(if e.accepted: "the listener's end" else: "the dialling end")
+      let t = timesOf(e.fd)
+      check t.on
+      check (t.idleS, t.intervalS, t.probes) == (21, 7, 4)
+    for x in [s, served]:
+      check x.limitUnacknowledged().len == 0
+    for e in ends:
+      check timesOf(e.fd) == (true, 21, 7, 4, 44_000)
+    refuseTcpOptionForTests(Opt.some(tcKeepIdle))
+    let said = s.keepAlive()
+    check said.len == 1 and "TCP_KEEPIDLE" in said[0]
+    check served.keepAlive().len == 0
+    refuseTcpOptionForTests(Opt.none(TcpOption))
+    check s.roundTrip(@[2'u8]).isOk
+    waitFor s.close()
+    check s.keepAlive().len == 0 # its descriptor may be another's
+    waitFor l.close()
 
   test "[IMPL-DECISION I99] output past the write bound is refused with nothing sealed, and the stream stays usable":
     let hold = newAsyncEvent()
@@ -2132,7 +2220,8 @@ suite "tls.listener places":
 when defined(posix):
   import std/nativesockets
   from std/posix as px import nil
-  import ../src/logos_core/remote/listener_core
+  import logos_sdk_common/contracts/rc_types
+  import ../src/logos_core/remote/[listener_core, target_core]
   from logos_sdk_common/hash/hashinput import Digest
   from ../src/logos_core/transport/hello import helloRequest
 
@@ -2149,6 +2238,7 @@ when defined(posix):
     judged: seq[uint64]
     ended: seq[uint64]
     rcIn: seq[(uint64, byte)] ## each `rc_in`: its connection and first byte
+    said: seq[string]
 
   const Large = 16 * 1024 * 1024 ## the largest frame body
 
@@ -2199,6 +2289,8 @@ when defined(posix):
         discard px.fcntl(x, px.F_SETFL, px.fcntl(x, px.F_GETFL) or px.O_NONBLOCK)
       l.legs.add(fromPipe2(AsyncFD(pair[1])).expect("a leg"))
       return ok(fromPipe2(AsyncFD(pair[0])).expect("a leg"))
+    let say: ListenerSayFn = proc(msg: string) {.gcsafe, raises: [].} =
+      l.said.add(msg)
     l.core = startAdopted(
       cint(fd),
       l.ctx,
@@ -2207,6 +2299,7 @@ when defined(posix):
       c,
       emit,
       openLeg,
+      say,
       openAdmission = open,
     ).get
     l.port = l.core.listener.localPort
@@ -2556,6 +2649,273 @@ when defined(posix):
         waitFor s.close()
       l.stop()
       check l.core.listener.sharedUsed == 0
+
+  type Dialler = ref object ## A target process's core, with this test as its Runtime.
+    core: TargetCore
+    opened: seq[uint64]
+    failed: seq[ErrorCode]
+    said: seq[string]
+
+  proc newDialler(open: bool, cfg: TlsConfig): Dialler =
+    let d = Dialler()
+    let emit: TargetEmitFn = proc(m: LcnRchMessage) {.gcsafe, raises: [].} =
+      type K = LcnRchMessageKind
+      case m.kind
+      of K.lcn_Rch_rc_opened:
+        d.opened.add(m.arm_lcn_Rch_rc_opened.id)
+      of K.lcn_Rch_open_failed:
+        d.failed.add(ErrorCode(m.arm_lcn_Rch_open_failed.code))
+      else:
+        discard
+    let say: TargetSayFn = proc(msg: string) {.gcsafe, raises: [].} =
+      d.said.add(msg)
+    var peer = activeRecord(b)
+    if open:
+      peer.profile = TlsOpenTcpProfile
+    d.core = newTargetCore(
+      snapshotOf([b], [peer]),
+      b.id,
+      cfg,
+      clientContext(a),
+      keySigner(a.key, tlsClient),
+      emit,
+      say = say,
+    )
+    d
+
+  const Control = "logos_runtime_control"
+
+  proc wanted(l: Bench): LogosNSRuntimeExportReference =
+    LogosNSRuntimeExportReference(
+      listener: LogosNSRuntimeRemoteListenerAddress(
+        kind:
+          LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+        arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
+          host: "127.0.0.1", port: l.port, profile: TlsOpenTcpProfile
+        ),
+      ),
+      provider: "p1",
+    )
+
+  proc openRc(l: Bench): LcnRchOpenRc =
+    ## Connection 1: Runtime Control.
+    result = LcnRchOpenRc(
+      id: 1,
+      host: "127.0.0.1",
+      port: l.port,
+      hello: helloTo(Control),
+      expected_root: @(default(Digest)),
+    )
+    if l.open:
+      result.profile = Opt.some(TlsOpenTcpProfile)
+      result.expected_export = Opt.some(encode(l.wanted).expect("an export"))
+
+  proc judgedAre(l: Bench, n: int): bool =
+    let there = proc(): bool =
+      l.judged.len == n
+    waitUntil(there, 5_000)
+
+  suite "tls.silent peer":
+    test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G-TBD (b)] both ends of an Open Admission Control connection and of its provider sessions have keep-alive with the configured times, and both ends of the Control connection alone the limit on unacknowledged data; a Mutual connection has neither":
+      var cfg = fastConfig()
+      cfg.keepAliveIdleMs = 21_000
+      cfg.keepAliveIntervalMs = 7_000
+      cfg.keepAliveProbes = 4
+      cfg.unacknowledgedMs = 44_000
+      let l = newBench(true, [], cfg)
+      let d = newDialler(true, cfg)
+      let admission = LogosNSRuntimeAdmissionReference(
+        target_runtime: b.id, admission_id: newSeq[byte](32)
+      )
+      let admitted = LogosNSRuntimeControlOpenAdmissionResult(
+        admission: admission,
+        `export`: l.wanted,
+        valid_until: uint64(nowPosix() + 3_600) * 1_000,
+      )
+      d.core.spawnOpenRc(l.openRc)
+      require l.judgedAre(1)
+      l.core.admitHello(
+        LcnRchHelloAdmit(
+          id: l.judged[0],
+          response: helloRequest(Control, encode(admitted).get, default(Digest)).expect(
+              "a Hello"
+            ),
+        )
+      )
+      let opened = proc(): bool =
+        d.opened == @[1'u64]
+      require waitUntil(opened, 5_000)
+      let control = tcpEnds(l.port)
+      check control.len == 2
+      for e in control:
+        checkpoint("the Control connection's end, accepted: " & $e.accepted)
+        check timesOf(e.fd) == (true, 21, 7, 4, 44_000)
+      d.core.spawnOpenSession(
+        LcnRchOpenSession(
+          id: 2,
+          host: "127.0.0.1",
+          port: l.port,
+          provider: "p1",
+          expected_root: @(default(Digest)),
+          local_ticket: newSeq[byte](32),
+          profile: Opt.some(TlsOpenTcpProfile),
+          control_conn_id: Opt.some(1'u64),
+          open_proof: Opt.some(
+            LcnRchOpenProof(
+              admission: encode(admission).get,
+              export_ref: encode(l.wanted).get,
+              route: "r1",
+              access: @[0xA0'u8],
+              raw_ticket: newSeq[byte](32),
+            )
+          ),
+        )
+      )
+      require l.judgedAre(2)
+      l.core.admitHello(
+        LcnRchHelloAdmit(
+          id: l.judged[1], leg: Opt.some(LcnRchLeg(path: "x", hello: @[9'u8]))
+        )
+      )
+      let joined = proc(): bool =
+        l.legs.len == 1
+      require waitUntil(joined, 5_000)
+      let session = tcpEnds(l.port).filterIt(it notin control)
+      check session.len == 2
+      for e in session:
+        checkpoint("the provider session's end, accepted: " & $e.accepted)
+        check timesOf(e.fd) == (true, 21, 7, 4, 0)
+      check l.said.len == 0 and d.said.len == 0
+      waitFor d.core.stop()
+      l.stop()
+      # [G-TBD (b)] left for later
+      let ml = newBench(false, [a, b], cfg)
+      let md = newDialler(false, cfg)
+      md.core.spawnOpenRc(ml.openRc)
+      require ml.judgedAre(1)
+      let mutual = tcpEnds(ml.port)
+      check mutual.len == 2
+      for e in mutual:
+        checkpoint("the Mutual connection's end, accepted: " & $e.accepted)
+        check timesOf(e.fd) == NoTimes
+      waitFor md.core.stop()
+      ml.stop()
+
+    test "[IMPL-DECISION G-TBD (b)] a listener or target process serves with the times of its Runtime's configuration":
+      var cfg = fastConfig()
+      cfg.keepAliveIdleMs = 21_000
+      cfg.keepAliveIntervalMs = 7_000
+      cfg.keepAliveProbes = 4
+      cfg.unacknowledgedMs = 44_000
+      check configOf(limitsOf(cfg)).get == cfg
+
+    test "[IMPL-DECISION G-TBD (b)] a socket option that the system refuses is said once by the listener, and every connection is served":
+      let l = newBench(true, [], fastConfig(), admits = true)
+      refuseTcpOptionForTests(Opt.some(tcUserTimeout))
+      var all: seq[TlsStream]
+      for _ in 0 ..< 2:
+        all.add(l.admitted())
+      refuseTcpOptionForTests(Opt.none(TcpOption))
+      check l.said.len == 1 and "TCP_USER_TIMEOUT" in l.said[0]
+      check l.held == 2
+      for s in all:
+        waitFor s.close()
+      l.stop()
+
+    test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G-TBD (b)] a consumer that takes no events for longer than the limit on unacknowledged data keeps its provider session, and gets them all afterwards":
+      const Events = 2 * 1024 * 1024 ## more than the reader's end takes unread
+      var cfg = fastConfig()
+      cfg.progressWaitMs = 600_000 # this limit is not the one looked at (G1344)
+      cfg.keepAliveIdleMs = 1_000
+      cfg.keepAliveIntervalMs = 1_000
+      cfg.keepAliveProbes = 2
+      cfg.unacknowledgedMs = 1_000
+      let l = newBench(true, [], cfg, admits = true)
+      l.leg = Opt.some(LcnRchLeg(path: "x", hello: @[9'u8]))
+      let s = l.dial()
+      var size = 64 * 1024.cint
+      doAssert px.setsockopt(
+        px.SocketHandle(s.fdForTests),
+        px.SOL_SOCKET,
+        px.SO_RCVBUF,
+        addr size,
+        px.SockLen(sizeof(size)),
+      ) == 0
+      check (waitFor s.writeFrame(@[1'u8])).isOk
+      let joined = proc(): bool =
+        l.legs.len == 1
+      require waitUntil(joined, 5_000)
+      let given = l.legs[0].write(
+        @(prefixOf(1)) & @[7'u8] & @(prefixOf(Events)) & newSeq[byte](Events)
+      )
+      let answer = waitFor s.readFrame()
+      check answer.isOk and answer.get.isSome and answer.get.get.body == @[7'u8]
+      waitFor sleepAsync(milliseconds(4_000)) # the systems' own clocks decide
+      check l.held == 1
+      let events = waitFor s.readFrame()
+      check events.isOk and events.get.isSome
+      if events.isOk and events.get.isSome:
+        check events.get.get.body.len == Events
+      check (waitFor given.withTimeout(milliseconds(5_000 * Slow)))
+      waitFor s.close()
+      l.stop()
+
+    test "[IMPL-DECISION G-TBD (b)] when the path to the peer is gone, either end of an Open Admission Control connection ends within its times, idle or with data under way, and the listener's end of an idle provider session too":
+      type Way = enum
+        idleControl
+        busyControl
+        idleSession
+        diallingControl
+
+      var cfg = fastConfig(60_000)
+      cfg.keepAliveIdleMs = 1_000
+      cfg.keepAliveIntervalMs = 1_000
+      cfg.keepAliveProbes = 2
+      cfg.unacknowledgedMs = 3_000
+      var lost = true
+      for way in Way:
+        checkpoint($way)
+        let l = newBench(true, [], cfg, admits = way != diallingControl)
+        if way == idleSession:
+          l.leg = Opt.some(LcnRchLeg(path: "x", hello: @[9'u8]))
+        var s: TlsStream
+        var d: Dialler
+        if way == diallingControl:
+          d = newDialler(true, cfg)
+          d.core.spawnOpenRc(l.openRc)
+          require l.judgedAre(1)
+        else:
+          s = l.dial()
+          check (waitFor s.writeFrame(helloTo(Control))).isOk
+          require l.judgedAre(1)
+          if way == idleSession:
+            let joined = proc(): bool =
+              l.legs.len == 1
+            require waitUntil(joined, 5_000)
+          else:
+            check (waitFor s.readFrame()).isOk
+        waitFor sleepAsync(milliseconds(300)) # what was sent is acknowledged
+        lost = losePath(tcpEnds(l.port).filterIt(it.accepted == (d != nil))[0].fd)
+        if lost:
+          if way == busyControl:
+            l.core.sendRcOut(LcnRchRcOut(id: l.judged[0], frame: @[1'u8]))
+          let ended = proc(): bool =
+            if d != nil:
+              d.failed.len == 1
+            else:
+              l.ended.len == 1
+          check waitUntil(ended, 15_000)
+          if d != nil:
+            check d.failed == @[ecTransport]
+        if d != nil:
+          waitFor d.core.stop()
+        if s != nil:
+          waitFor s.close()
+        l.stop()
+        if not lost:
+          break
+      if not lost:
+        skip()
 
   suite "tls.revocation sweep":
     test "[TRN-0463] [TRN-0465] a sweep of the open streams waits for the closes of all its victims together, whether for a trust update, one peer or all":

@@ -110,6 +110,11 @@ proc failed(c: ListenerCore, f: HandshakeFailure) =
     c.sendReports([now.get])
   c.armFold()
 
+proc sayAll(c: ListenerCore, msgs: seq[string]) =
+  if c.say != nil:
+    for x in msgs:
+      c.say(x)
+
 proc asksForControl(frame: openArray[byte]): bool =
   ## Whether a first frame is a Runtime Control Hello; any other redeems a
   ## ticket. The token's copy is erased (G276).
@@ -134,6 +139,8 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
     verdict: Future[Opt[seq[byte]]].Raising([CancelledError]).init("remote.verdict"),
   )
   core.conns[c.id] = c
+  if core.openAdmission:
+    core.sayAll(s.keepAlive())
   block serve:
     var first: Result[Opt[TlsFrame], string]
     try:
@@ -214,6 +221,8 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
         s, t.get, l.hello, core.legLimit, onTlsControl = onCtrl, rejectLegControl = true
       )
       break serve
+    if core.openAdmission: # a Control connection: a provider session has a leg
+      core.sayAll(s.limitUnacknowledged())
     var sent: Result[void, string]
     try:
       sent = await s.writeFrame(v.get)

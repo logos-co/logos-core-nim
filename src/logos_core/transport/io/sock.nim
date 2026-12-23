@@ -27,6 +27,18 @@ type
 
   OsError* = distinct cint ## a positive errno value
 
+  TcpOption* = enum
+    ## [IMPL; G-TBD (b)] What `tcpSet` sets on a TCP socket, named as Linux names
+    ## it; `sock.c` and `sock_win.c` go by the position. Times are in
+    ## milliseconds.
+    tcKeepAlive = "SO_KEEPALIVE" ## 1: probe a silent peer
+    tcKeepIdle = "TCP_KEEPIDLE" ## the silence before the first probe
+    tcKeepInterval = "TCP_KEEPINTVL" ## between probes
+    tcKeepCount = "TCP_KEEPCNT" ## probes without an answer that end it
+    tcUserTimeout = "TCP_USER_TIMEOUT"
+      ## how long sent data may stay unacknowledged; macOS and iOS
+      ## `TCP_RXT_CONNDROPTIME`, Windows `TCP_MAXRT`
+
 func `==`*(a, b: OsError): bool {.borrow.}
 
 when defined(posix):
@@ -39,6 +51,7 @@ when defined(posix):
   proc sockListen*(fd, backlog: cint): cint {.importc: "lcn_listen", cdecl.}
   proc sockConnect*(fd: cint, path: cstring): cint {.importc: "lcn_connect", cdecl.}
   proc connectResult*(fd: cint): cint {.importc: "lcn_connect_result", cdecl.}
+  proc tcpSetRaw(fd, which, value: cint): cint {.importc: "lcn_tcp_set", cdecl.}
   proc sockAccept*(fd: cint): cint {.importc: "lcn_accept", cdecl.}
   proc sockSend*(fd: cint, p: pointer, n: csize_t): clong {.importc: "lcn_send", cdecl.}
   proc sockRecv*(fd: cint, p: pointer, n: csize_t): clong {.importc: "lcn_recv", cdecl.}
@@ -337,6 +350,10 @@ elif defined(windows):
     lfd: cint
   ): cint {.importc: "lcn_win_tcp_accept_nodelay", header: winHeader.}
 
+  proc tcpSetRaw(
+    fd, which, value: cint
+  ): cint {.importc: "lcn_win_tcp_set", header: winHeader.}
+
   proc winSockLocalPort*(
     fd: cint, outPort: ptr uint16
   ): cint {.importc: "lcn_win_sock_local_port", header: winHeader.}
@@ -551,3 +568,9 @@ proc errText*(code: cint): string =
     else:
       code
   )
+
+proc tcpSet*(fd: cint, option: TcpOption, value: int): Result[void, string] =
+  let r = tcpSetRaw(fd, cint(ord(option)), cint(value))
+  if r < 0:
+    return err(errText(r))
+  ok()

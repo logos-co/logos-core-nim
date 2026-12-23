@@ -7,7 +7,8 @@
 ## so the entire suite runs identically on desktop Linux/macOS, Android, and iOS.
 
 when defined(posix):
-  import std/[algorithm, atomics, locks, monotimes, os, posix, strutils, times]
+  import
+    std/[algorithm, atomics, locks, monotimes, os, posix, sequtils, strutils, times]
   import unittest2
   import results
   import logos_sdk_common/abi/[host, types]
@@ -31,7 +32,7 @@ when defined(posix):
   import ../src/logos_core/testing/kit/vault_impl
   import ../src/logos_core/testing/generated/[vault_module_calls, vault_module_types]
   from ../src/logos_core/transport/tls/mldsa65 import toPkcs8
-  import ./support/[requirelog, roomytransport]
+  import ./support/[requirelog, roomytransport, tcptimes]
   from logos_sdk_common/testing/hosttools import deviceTarget, skipWithout
   when not deviceTarget:
     # [G1200] the refresh cap's case only: the scripted target is built for the
@@ -1613,6 +1614,55 @@ when defined(posix):
       # -1: still open at 10 s, the default's bound
       check ms >= 0
       check ms < 5_000
+
+    test "[IMPL-DECISION G-TBD (b)] remote.keep_alive_idle_ms, remote.keep_alive_interval_ms, remote.keep_alive_probes and remote.unacknowledged_ms reach the sockets of the in-process Open Admission listener":
+      resetClients()
+      let dir = caseDir("silent-peer")
+      let portB = freePort()
+      let keyB = writeKeyFile(dir / "b", partyB)
+      var listener = cfgListener(portB)
+      listener.address.arm_lcn_Rt_tls_tcp_runtime_address.profile = TlsOpenTcpProfile
+      var cfgB = makeRuntimeConfig(
+        dir / "b",
+        partyB,
+        buildSnapshot([partyA]),
+        keyB,
+        buildPolicy(@[partyA.id], @[], @[meterRoot]),
+        listeners = @[listener],
+      )
+      var rem = cfgB.remote.get
+      rem.keep_alive_idle_ms = Opt.some(21_000'u32)
+      rem.keep_alive_interval_ms = Opt.some(7_000'u32)
+      rem.keep_alive_probes = Opt.some(4'u32)
+      rem.unacknowledged_ms = Opt.some(44_000'u32)
+      cfgB.remote = Opt.some(rem)
+      let (rtB, _) = startInProcRuntime(cfgB)
+      defer:
+        stopAndDestroy(rtB)
+      let ctx = newOpenClientTlsContext().tryGet
+      defer:
+        ctx.free()
+      var dialled = fastConfig()
+      dialled.alpn = TlsOpenTcpProfile
+      dialled.firstFrameLimit = OpenFirstFrameLimit
+      let s = (
+        waitFor connect(
+          TlsTcpAddress(host: "127.0.0.1", port: portB, profile: TlsOpenTcpProfile),
+          ctx,
+          expectCheck(partyB),
+          nil,
+          dialled,
+        )
+      ).tryGet
+      defer:
+        waitFor s.close()
+      var ends = tcpEnds(portB)
+      check ends.len == 2
+      ends.keepItIf(it.accepted)
+      let until = getMonoTime() + initDuration(seconds = 5 * Slow)
+      while not timesOf(ends[0].fd).on and getMonoTime() < until:
+        sleep(10) # the listener's thread sets them once the handshake is done
+      check timesOf(ends[0].fd) == (true, 21, 7, 4, 0)
 
     test "[IMPL-DECISION G797] [IMPL-DECISION G1200] remote.facade_refresh_timeout_ms reaches a facade's refresh: at the default 30 s freshness, a call its Runtime Control peer takes and never answers ends at the configured 500 ms, well before the 5 s default":
       when deviceTarget:

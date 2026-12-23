@@ -517,6 +517,22 @@ when defined(posix) or defined(windows):
             if timeout.name == "process_start_timeout_ms": Opt.some(timeout.ms)
             else: Opt.none(uint32)
           ),
+          keep_alive_idle_ms: (
+            if timeout.name == "keep_alive_idle_ms": Opt.some(timeout.ms)
+            else: Opt.none(uint32)
+          ),
+          keep_alive_interval_ms: (
+            if timeout.name == "keep_alive_interval_ms": Opt.some(timeout.ms)
+            else: Opt.none(uint32)
+          ),
+          keep_alive_probes: (
+            if timeout.name == "keep_alive_probes": Opt.some(timeout.ms)
+            else: Opt.none(uint32)
+          ),
+          unacknowledged_ms: (
+            if timeout.name == "unacknowledged_ms": Opt.some(timeout.ms)
+            else: Opt.none(uint32)
+          ),
         )
       ),
     )
@@ -631,6 +647,39 @@ when defined(posix) or defined(windows):
           )
           require r.isErr
           check want in r.error.message
+
+    test "[IMPL-DECISION G-TBD (b)] how a peer that no longer answers is noticed: an absent field keeps its default, each end of its range is taken, and a value outside is refused with the range":
+      let root = meterContractRoot()
+      proc taken(r: Result[HostConfig, ConfigError], name: string): uint32 =
+        let rc = r.get.remote.get
+        case name
+        of "keep_alive_idle_ms": rc.keepAliveIdleMs
+        of "keep_alive_interval_ms": rc.keepAliveIntervalMs
+        of "keep_alive_probes": rc.keepAliveProbes
+        else: rc.unacknowledgedMs
+
+      let d = parseHostConfig(AppConfigFormat, toCborFacadeApp(root))
+      require d.isOk
+      for (name, absent, lo, hi) in [
+        ("keep_alive_idle_ms", 15_000'u32, 1_000'u32, 600_000'u32),
+        ("keep_alive_interval_ms", 5_000'u32, 1_000'u32, 600_000'u32),
+        ("keep_alive_probes", 3'u32, 1'u32, 20'u32),
+        ("unacknowledged_ms", 30_000'u32, 1_000'u32, 600_000'u32),
+      ]:
+        checkpoint(name)
+        check d.taken(name) == absent
+        for value in [lo, hi]:
+          let r = parseHostConfig(
+            AppConfigFormat, toCborFacadeApp(root, timeout = (name, value))
+          )
+          require r.isOk
+          check r.taken(name) == value
+        for value in [lo - 1, hi + 1]:
+          let r = parseHostConfig(
+            AppConfigFormat, toCborFacadeApp(root, timeout = (name, value))
+          )
+          require r.isErr
+          check "remote." & name & " must be " & $lo & " to " & $hi in r.error.message
 
     test "[RUN-0019] no configuration binds a facade as a system service: the Capability Authority's and the Package Manager's marks name instances only, and a facade takes neither a system module's name nor the Module Loader's":
       let root = meterContractRoot()

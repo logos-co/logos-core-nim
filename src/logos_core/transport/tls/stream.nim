@@ -13,9 +13,7 @@
 
 {.push raises: [].}
 
-import std/deques
-when defined(lcnTestHooks):
-  import std/atomics
+import std/[atomics, deques]
 from std/times import getTime, toUnix, nanosecond
 import chronos
 import results
@@ -25,8 +23,9 @@ import logos_sdk_common/base/[testhooks, wipe]
 import logos_sdk_common/cbor
 from logos_sdk_common/iface/outcome import ErrorCode, InvocationFailure
 import ./[engine, params, signing, trust]
+import ../io/sock
 when defined(windows):
-  import ../io/[sock, watch, winasync]
+  import ../io/[watch, winasync]
 
 export chronos, results, engine, params, signing
 
@@ -549,6 +548,75 @@ proc exportKeyingMaterial*(
 proc profile*(s: TlsStream): string =
   if s == nil: TlsTcpProfile else: s.profile
 
+# A silent peer ------------------------------------------------------------------------
+
+var optionSaid: array[TcpOption, Atomic[bool]]
+  ## [G-TBD (b)] the options this process already said it could not set
+
+when defined(lcnTestHooks):
+  var refusedOptionForTests: Atomic[int] ## 1 + a `TcpOption`; 0: none
+
+  proc refuseTcpOptionForTests*(o: Opt[TcpOption]) =
+    ## Test hook: `o` is refused, as by a system without it, and what this
+    ## process said about refused options is forgotten.
+    refusedOptionForTests.store(
+      if o.isSome:
+        1 + ord(o.get)
+      else:
+        0
+    )
+    for said in optionSaid.mitems:
+      said.store(false)
+
+proc setOption(fd: cint, o: TcpOption, value: int): Result[void, string] =
+  when defined(lcnTestHooks):
+    if refusedOptionForTests.load == 1 + ord(o):
+      return err("refused by the test")
+  tcpSet(fd, o, value)
+
+proc setOptions(s: TlsStream, options: openArray[(TcpOption, int)]): seq[string] =
+  ## Sets each of `options`. One that the system does not have, or refuses, ends
+  ## nothing: the answer names it, once a process.
+  if s.closed:
+    return # the descriptor may be another connection's by now
+  let fd =
+    when defined(windows):
+      if s.winTr != nil:
+        s.winTr.fd
+      else:
+        cint(s.tr.fd)
+    else:
+      cint(s.tr.fd)
+  for (o, value) in options:
+    let r = setOption(fd, o, value)
+    if r.isErr and not optionSaid[o].exchange(true):
+      result.add(
+        "the socket option " & $o & " cannot be set (" & r.error &
+          "): a peer that no longer answers is found later"
+      )
+
+proc keepAlive*(s: TlsStream): seq[string] =
+  ## [SPEC TRANSPORT §8.4.3.1; PLAN-C4; G-TBD (b)] TCP keep-alive, for both ends
+  ## of an Open Admission connection: an idle one is kept up, and one whose peer
+  ## no longer answers ends. Returns what to say about options that could not be
+  ## set (`setOptions`).
+  s.setOptions(
+    [
+      (tcKeepIdle, s.cfg.keepAliveIdleMs),
+      (tcKeepInterval, s.cfg.keepAliveIntervalMs),
+      (tcKeepCount, s.cfg.keepAliveProbes),
+      (tcKeepAlive, 1),
+    ]
+  )
+
+proc limitUnacknowledged*(s: TlsStream): seq[string] =
+  ## [IMPL; G-TBD (b)] Ends the connection when data sent stays unacknowledged for
+  ## `unacknowledgedMs`: Linux sends no keep-alive probe meanwhile. For a Control
+  ## connection only. On Linux the limit also ends a connection whose peer
+  ## answers but has no room for more, and a provider session's consumer may take
+  ## its events that late. Returns what `keepAlive` does.
+  s.setOptions([(tcUserTimeout, s.cfg.unacknowledgedMs)])
+
 proc close*(s: TlsStream) {.async: (raises: []).} =
   ## close_notify when the connection is still sound, then the transport.
   if s.closed or s.closing:
@@ -813,21 +881,8 @@ when defined(posix):
     else:
       discard fd
 
-  proc setKeepAlive(fd: cint) =
-    ## [SPEC TRANSPORT §8.4.3.1; PLAN-C4] Enable TCP `SO_KEEPALIVE` on Open
-    ## Admission Control sockets so idle connections survive provider traffic.
-    if fd >= 0:
-      var one: cint = 1
-      discard px.setsockopt(
-        px.SocketHandle(fd),
-        px.SOL_SOCKET,
-        px.SO_KEEPALIVE,
-        addr one,
-        px.SockLen(sizeof(one)),
-      )
-
 proc connectTcp(
-    address: TlsTcpAddress, keepAlive = false
+    address: TlsTcpAddress
 ): Future[Result[StreamTransport, string]] {.async: (raises: [CancelledError]).} =
   ## Tries `host`'s addresses in resolver order while TCP connect fails.
   var addrs: seq[TransportAddress] = @[]
@@ -841,8 +896,6 @@ proc connectTcp(
       let tr = await connect(ta, flags = {SocketFlags.TcpNoDelay})
       when defined(posix):
         setNoSigpipe(cint(tr.fd))
-        if keepAlive:
-          setKeepAlive(cint(tr.fd))
       return ok(tr)
     except TransportError as x:
       last = "cannot connect to " & $ta & ": " & x.msg
@@ -871,9 +924,7 @@ proc connect*(
   var trr = Result[StreamTransport, string].err("not connected")
   var timedOut = false
   try:
-    trr = await connectTcp(address, keepAlive = config.keepAlive).wait(
-      milliseconds(config.handshakeTimeoutMs)
-    )
+    trr = await connectTcp(address).wait(milliseconds(config.handshakeTimeoutMs))
   except AsyncTimeoutError:
     timedOut = true
     trr = Result[StreamTransport, string].err(
@@ -981,8 +1032,6 @@ proc acceptLoop(l: TlsListener) {.async: (raises: []).} =
       return
     when defined(posix):
       setNoSigpipe(cint(tr.fd))
-      if l.cfg.keepAlive:
-        setKeepAlive(cint(tr.fd))
     if l.handshaking.len >= l.cfg.maxHandshakes or l.tasks.len >= l.cfg.maxConnections:
       # Over a bound (TRANSPORT §8.6): closed at once, unread.
       inc l.refusedOverBound
@@ -1026,8 +1075,6 @@ when defined(posix):
           c, px.IPPROTO_TCP, px.TCP_NODELAY, unsafeAddr one, px.SockLen(sizeof(one))
         )
         setNoSigpipe(cint(c))
-        if l.cfg.keepAlive:
-          setKeepAlive(cint(c))
         discard px.fcntl(cint(c), px.F_SETFD, px.FD_CLOEXEC)
         # Linux does not pass O_NONBLOCK on from the listening socket.
         let fl = px.fcntl(cint(c), px.F_GETFL)

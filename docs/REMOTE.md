@@ -558,6 +558,23 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | `VerdictWaitMs` | Time a Hello waits for the Runtime's verdict | 90 s | Uniform `ProtocolError(NOT_AUTHORISED)` for a Control Hello, `ProtocolError(MODULE_ERROR)` for one that redeems a ticket, then close; a verdict that comes later leaves no admission. |
 | `sharedLimit` | Transport input and output held by all connections of one listener, beyond 16 KiB each | 128 MiB | The connection whose frame does not fit is closed ([CONFORMANCE.md](CONFORMANCE.md), "The tls-tcp carrier's limits"). |
 | `progressWaitMs` | Time for the next 64 KiB of a frame body being read, or of output being sent | 10 s | The connection is closed. |
+| Keep-alive, on both ends of the Control connection and of its provider sessions | Silence before the first TCP probe, time between probes, and probes without an answer | `remote.keep_alive_idle_ms` (15 s), `remote.keep_alive_interval_ms` (5 s), `remote.keep_alive_probes` (3) | The connection ends; with a Control connection, its admission, routes and sessions. |
+| `unacknowledgedMs`, on both ends of the Control connection | Time that data sent may wait for the peer's system to acknowledge it | `remote.unacknowledged_ms` (30 s) | The same. |
+
+How a peer that no longer answers is noticed (G-TBD (b)):
+
+- The peer's operating system answers the probes, not its program. A phone whose app is suspended keeps
+  its admission while its system answers. One that loses its network for 30 s loses the admission, and has
+  to connect again.
+- A Runtime that has stopped while its system still answers is not noticed this way. A consumer's
+  `close_route` ends the route then ("A `close_route` without an answer", above).
+- A provider session has no limit on unacknowledged data. On Linux that limit also ends a connection whose
+  peer answers but has no room for more, which is what a consumer looks like that takes its events late.
+  The cost: Linux sends no keep-alive probe while data waits for an acknowledgement, so a session whose
+  path is lost with data under way ends only when the system gives up sending it again, by its default
+  after about 15 minutes, or with its Control connection.
+- `logos.remote.tls-tcp` connections have neither yet.
+- A socket option that the system refuses is said once per process, and the connection goes on.
 
 What `sharedLimit` means for a provider with many consumers:
 

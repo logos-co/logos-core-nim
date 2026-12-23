@@ -13,6 +13,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -100,6 +102,54 @@ static int received_flags(int fd) {
 }
 
 int lcn_set_flags(int fd) { return set_flags(fd); }
+
+int lcn_tcp_set(int fd, int which, int value) {
+  /* [IMPL; G-TBD (b)] Sets one of sock.nim's TcpOption, by its position there.
+     Times come in milliseconds; a system that counts in seconds gets them
+     rounded up. -ENOPROTOOPT: this system has no such option. A connection that
+     has ended needs none, and Darwin and iOS refuse it (see lcn_accept). */
+  int level = IPPROTO_TCP;
+  int name = -1;
+  int unit = 1000;
+  switch (which) {
+  case 0:
+    level = SOL_SOCKET;
+    name = SO_KEEPALIVE;
+    unit = 1;
+    break;
+  case 1:
+#if defined(TCP_KEEPIDLE)
+    name = TCP_KEEPIDLE;
+#elif defined(TCP_KEEPALIVE) /* Darwin and iOS */
+    name = TCP_KEEPALIVE;
+#endif
+    break;
+  case 2:
+#if defined(TCP_KEEPINTVL)
+    name = TCP_KEEPINTVL;
+#endif
+    break;
+  case 3:
+#if defined(TCP_KEEPCNT)
+    name = TCP_KEEPCNT;
+#endif
+    unit = 1;
+    break;
+  case 4:
+#if defined(TCP_USER_TIMEOUT)
+    name = TCP_USER_TIMEOUT;
+    unit = 1;
+#elif defined(TCP_RXT_CONNDROPTIME) /* Darwin and iOS */
+    name = TCP_RXT_CONNDROPTIME;
+#endif
+    break;
+  }
+  if (name < 0) return -ENOPROTOOPT;
+  int v = value / unit + (value % unit != 0);
+  if (setsockopt(fd, level, name, &v, sizeof v) == 0) return 0;
+  int r = neg();
+  return r == -EINVAL && hung_up(fd) ? 0 : r;
+}
 
 int lcn_unix_socket(void) {
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);

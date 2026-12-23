@@ -267,6 +267,12 @@ lcn.app_transport = {
 ; included (15 s; 1000 to 600000); process_start_timeout_ms bounds a remote
 ; listener or target process's start (10 s; 1000 to 600000; no effect with
 ; in_process).
+; How a peer that no longer answers is noticed on this end of an Open Admission
+; connection (DECISIONS G-TBD (b), [IMPL]; docs/HOST-CONFIG.md): keep_alive_idle_ms
+; of silence before the first TCP keep-alive probe (15 s), keep_alive_interval_ms
+; between probes (5 s), keep_alive_probes without an answer (3; 1 to 20), and, on
+; the Control connection, unacknowledged_ms for data sent (30 s). The times are
+; 1000 to 600000 and count in whole seconds, rounded up.
 lcn.app_remote = {
   ? snapshot: bstr .size (1..16842752),
   ? snapshot_file: lcn.app_path,
@@ -280,6 +286,10 @@ lcn.app_remote = {
   ? handshake_timeout_ms: uint32,
   ? open_timeout_ms: uint32,
   ? process_start_timeout_ms: uint32,
+  ? keep_alive_idle_ms: uint32,
+  ? keep_alive_interval_ms: uint32,
+  ? keep_alive_probes: uint32,
+  ? unacknowledged_ms: uint32,
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.
@@ -1225,6 +1235,20 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
 
   Two bounds of a target process stay fixed: the local leg's connect and first frame (10 s,
   `remote/leg.nim` `LegConnectMs`) and an opened session nobody connected to (60 s, `PendingLegTtlMs`).
+- **A remote peer that no longer answers** (`remote.keep_alive_idle_ms`, `remote.keep_alive_interval_ms`,
+  `remote.keep_alive_probes`, `remote.unacknowledged_ms`; DECISIONS G-TBD (b); [IMPL]). They set this
+  Runtime's end of its Open Admission connections, as a provider and as a consumer; the peer's Runtime has
+  its own. An absent field keeps its default; a value outside its range refuses the configuration, naming
+  the range. The systems count these times in whole seconds, so they are rounded up.
+  - `keep_alive_idle_ms` (default 15,000 ms; 1,000–600,000 ms): how long a connection is silent before the
+    first TCP keep-alive probe.
+  - `keep_alive_interval_ms` (default 5,000 ms; 1,000–600,000 ms) and `keep_alive_probes` (default 3; 1–20):
+    the time between probes, and how many without an answer end the connection. With the defaults a silent
+    peer is found after 30 s. Shorter times cost a phone battery: it answers, or sends, each probe.
+  - `unacknowledged_ms` (default 30,000 ms; 1,000–600,000 ms): on the Runtime Control connection, how long
+    data sent may wait for the peer's system to acknowledge it. On Linux it also takes the place of
+    `keep_alive_probes` there: unanswered probes end that connection once it has been silent this long. A
+    provider session has no such limit ([REMOTE.md](REMOTE.md), "Open Admission limits").
 - **Results.** A result's message and detail stay in the calling thread's storage until that
   thread's next call into the library, or until the thread exits (our reading where RUNTIME l.3953
   is silent); `LOGOS_OK` carries neither.

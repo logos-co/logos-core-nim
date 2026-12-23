@@ -249,6 +249,10 @@ func limitsOf*(c: TlsConfig): LcnRchTlsLimits =
     frame_limit: uint64(c.frameLimit),
     peer_frame_limit: uint64(c.peerFrameLimit),
     close_wait_ms: uint64(c.closeWaitMs),
+    keep_alive_idle_ms: uint64(c.keepAliveIdleMs),
+    keep_alive_interval_ms: uint64(c.keepAliveIntervalMs),
+    keep_alive_probes: uint64(c.keepAliveProbes),
+    unacknowledged_ms: uint64(c.unacknowledgedMs),
   )
 
 func configOf*(l: LcnRchTlsLimits): Result[TlsConfig, string] =
@@ -257,7 +261,8 @@ func configOf*(l: LcnRchTlsLimits): Result[TlsConfig, string] =
   const Max = uint64(high(int32))
   for v in [
     l.handshake_timeout_ms, l.max_handshakes, l.max_connections, l.read_bound,
-    l.write_bound, l.close_wait_ms,
+    l.write_bound, l.close_wait_ms, l.keep_alive_idle_ms, l.keep_alive_interval_ms,
+    l.keep_alive_probes, l.unacknowledged_ms,
   ]:
     if v > Max:
       return err("a TLS limit is out of range")
@@ -272,6 +277,10 @@ func configOf*(l: LcnRchTlsLimits): Result[TlsConfig, string] =
     frameLimit: uint32(l.frame_limit),
     peerFrameLimit: uint32(l.peer_frame_limit),
     closeWaitMs: int(l.close_wait_ms),
+    keepAliveIdleMs: int(l.keep_alive_idle_ms),
+    keepAliveIntervalMs: int(l.keep_alive_interval_ms),
+    keepAliveProbes: int(l.keep_alive_probes),
+    unacknowledgedMs: int(l.unacknowledged_ms),
   )
   ?c.check()
   ok(c)

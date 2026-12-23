@@ -146,6 +146,10 @@ lcn.rch_tls_limits = {
   frame_limit: uint64,
   peer_frame_limit: uint64,
   close_wait_ms: uint64,
+  keep_alive_idle_ms: uint64,
+  keep_alive_interval_ms: uint64,
+  keep_alive_probes: uint64,
+  unacknowledged_ms: uint64,
 }
 
 lcn.rch_listening = {

@@ -45,6 +45,23 @@
 #ifndef ENOBUFS
 #define ENOBUFS 119
 #endif
+#ifndef ENOPROTOOPT
+#define ENOPROTOOPT 109
+#endif
+
+/* ws2ipdef.h: older MinGW-w64 trees lack some of them */
+#ifndef TCP_KEEPIDLE
+#define TCP_KEEPIDLE 3
+#endif
+#ifndef TCP_MAXRT
+#define TCP_MAXRT 5
+#endif
+#ifndef TCP_KEEPCNT
+#define TCP_KEEPCNT 16
+#endif
+#ifndef TCP_KEEPINTVL
+#define TCP_KEEPINTVL 17
+#endif
 
 #ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
 #define PROC_THREAD_ATTRIBUTE_JOB_LIST 0x0002000D /* Windows 10 */
@@ -1369,6 +1386,24 @@ int lcn_win_tcp_accept_nodelay(int lfd) {
   BOOL one = TRUE;
   setsockopt(a, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
   return fd;
+}
+
+int lcn_win_tcp_set(int fd, int which, int value) {
+  /* [IMPL; G-TBD (b)] As lcn_tcp_set (sock.c); Windows counts the times in
+     seconds. */
+  static const int names[] = {SO_KEEPALIVE, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT,
+                              TCP_MAXRT};
+  int r = ensure_wsa();
+  if (r < 0) return r;
+  if (which < 0 || which >= (int)(sizeof names / sizeof names[0])) return -ENOPROTOOPT;
+  int unit = which == 0 || which == 3 ? 1 : 1000;
+  DWORD v = (DWORD)(value / unit + (value % unit != 0));
+  if (setsockopt((SOCKET)(uintptr_t)fd, which == 0 ? SOL_SOCKET : IPPROTO_TCP,
+                 names[which], (const char *)&v, sizeof v) == 0)
+    return 0;
+  int e = WSAGetLastError();
+  if (e == WSAENETRESET || e == WSAENOTCONN) return 0; /* it has ended */
+  return e == WSAENOPROTOOPT ? -ENOPROTOOPT : wsa_neg(e);
 }
 
 int lcn_win_sock_local_port(int fd, uint16_t *out_port) {

@@ -41,6 +41,8 @@ type
     ## [G125 (b)] Cleans up any unclaimed caller-side `socketpair` fd if a
     ## pending session closes or expires before `materializeRemote` takes it.
 
+  TargetSayFn* = proc(msg: string) {.gcsafe, raises: [].}
+
   PendingLeg = ref object
     id: uint64
     s: TlsStream
@@ -88,6 +90,7 @@ type
     emit: TargetEmitFn
     makeLeg: TargetMakeLegFn
     dropLeg: TargetDropLegFn
+    say: TargetSayFn
     closing*: bool
 
 proc nowMs(): int64 =
@@ -130,6 +133,11 @@ proc failed(r: TargetCore, f: HandshakeFailure) =
   if now.isSome:
     r.sendReports([now.get])
   r.armFold()
+
+proc sayAll(r: TargetCore, msgs: seq[string]) =
+  if r.say != nil:
+    for x in msgs:
+      r.say(x)
 
 func protocolError(code: ErrorCode): seq[byte] =
   encodeCbor(
@@ -246,7 +254,6 @@ proc dialAndHello(
     dialSigner = nil
     dialCfg.alpn = TlsOpenTcpProfile
     dialCfg.firstFrameLimit = OpenFirstFrameLimit
-    dialCfg.keepAlive = (moduleName == RuntimeControlModule)
   var lastFail = Opt.none(HandshakeFailure)
   let onFail = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
     lastFail = Opt.some(f)
@@ -266,6 +273,10 @@ proc dialAndHello(
   if sr.isErr:
     return err((dialErrorCode(lastFail), sr.error))
   let s = sr.get
+  if isOpen: # as the listener on its end
+    r.sayAll(s.keepAlive())
+    if moduleName == RuntimeControlModule:
+      r.sayAll(s.limitUnacknowledged())
   let cb = s.takeChannelBinding().valueOr:
     await s.close()
     return err((ecTransport, "missing tls-exporter channel binding"))
@@ -660,6 +671,7 @@ proc newTargetCore*(
     emit: TargetEmitFn,
     makeLeg: TargetMakeLegFn = nil,
     dropLeg: TargetDropLegFn = nil,
+    say: TargetSayFn = nil,
 ): TargetCore =
   TargetCore(
     trust: trust,
@@ -675,6 +687,7 @@ proc newTargetCore*(
     emit: emit,
     makeLeg: makeLeg,
     dropLeg: dropLeg,
+    say: say,
   )
 
 proc spawnOpenRc*(r: TargetCore, m: LcnRchOpenRc) =
