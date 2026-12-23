@@ -2216,6 +2216,15 @@ when defined(posix) or defined(windows):
       let r = callRoute(addr h, "read", encode(MeterReadRequest(channel: 1)).tryGet)
       check "scripted-provider-alive" in r.msg
 
+      # A replay tells of an earlier renewal: the route keeps its own expiry.
+      let expiry = p.src.srcRouteExpiryForTests("c1", "r-held")
+      check expiry > made.routes[0].expires_at.get
+      st.replayRenewals.store(true)
+      st.nextExpiryOffsetMs.store(60_000)
+      for rc in [addr rb, p.c1Rc]:
+        check renew(rc) == ecOk
+        check p.src.srcRouteExpiryForTests("c1", "r-held") == expiry
+
     test "[SPEC CA l.929-943] [IMPL-DECISION G574] after a policy or grant change, or the end of the trust in its consumer's signer, an open connect_remote binding is evaluated again before its next operation: kept, unusable until an evaluation allows it, or failed":
       resetFake()
       defer:

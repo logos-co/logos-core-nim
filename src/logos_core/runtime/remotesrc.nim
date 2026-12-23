@@ -2710,7 +2710,8 @@ proc intercept(
         ok: true,
         bytes: enc,
         textA: resp.route.route,
-        expiresAt: resp.route.expires_at,
+        # The replayed record may be older than the state of the route held.
+        expiresAt: (if held != nil: held.expiresAt else: resp.route.expires_at),
         rev: (if held != nil: held.rev else: 0'u64),
       )
     let kept = st.retainRoute(
