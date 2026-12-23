@@ -16,6 +16,7 @@ when defined(posix) or defined(windows):
   from ../../src/logos_core/authority/scopes import GrantStatusKind
   import ../../src/logos_core/remote/carrier
   import ../../src/logos_core/runtime/[authz, engine, remotesrc, remotesup]
+  from ../../src/logos_core/testing/pmfixture import nil
   import ../../src/logos_core/testing/[slowdown, tls_fixtures]
   import ./[fakeca, remotepair, scriptedtarget]
 
@@ -32,6 +33,7 @@ when defined(posix) or defined(windows):
       ocExtended = "a renewal with a later expiry"
       ocPolicy = "a policy that refuses it"
       ocGrant = "the revocation of its grant"
+      ocSigner = "the end of the trust in its consumer's signer, which refuses it"
       ocAllowed = "a policy that still allows it"
       ocEnded = "the end of the route"
       ocUntrusted = "the end of its Runtime's enrollment"
@@ -78,6 +80,14 @@ when defined(posix) or defined(windows):
     ## The authority was asked for the use of `t`'s address since `forget`.
     let binding = encodeBindingInput(w.p.dstParty.id, "127.0.0.1", t.port)
     received().anyIt(it.what == RemoteUse and it.request.holds(binding))
+
+  proc distrustSigner*(p: RemotePair, consumer: string): bool =
+    ## `consumer` runs as a package whose signer is no longer trusted from now on.
+    const Package = "logos.consumer"
+    let signer = newSeq[byte](pmfixture.PublicKeyBytes)
+    p.src.setPackageSignerForTests(consumer, Package, signer)
+    let trust = pmfixture.trustOf([pmfixture.anchorOf("other", [Package])])
+    p.src.invalidatePackageTrust(pmfixture.trustBytes(trust)).isOk
 
   proc newPolicy(w: var OpenWorld) =
     ## The authority says that its policy changed, and names nobody affected.
@@ -191,7 +201,7 @@ when defined(posix) or defined(windows):
     of ocExtended:
       control.nextExpiryOffsetMs.store(600_000)
       expect renew() == Opt.some(ecOk), "the renewal failed"
-    of ocPolicy, ocGrant, ocAllowed:
+    of ocPolicy, ocGrant, ocSigner, ocAllowed:
       if change != ocAllowed:
         setScript(rule(vDeny, RemoteUse, o.consumer))
       let seen = changes()
@@ -201,6 +211,8 @@ when defined(posix) or defined(windows):
           GrantChangedName,
           grantChanged(Grant, GrantStatusKind.Revoked, o.consumer, p.srcParty.id),
         )
+      of ocSigner:
+        expect p.distrustSigner(o.consumer), "the trust was not changed"
       else:
         w.newPolicy()
       expect until(
@@ -235,7 +247,7 @@ when defined(posix) or defined(windows):
     case change
     of ocMoved, ocExtended, ocAllowed:
       expect tried.alive, "the route does not carry a call" & seen
-    of ocPolicy, ocGrant:
+    of ocPolicy, ocGrant, ocSigner:
       # [SPEC RUNTIME §9.3.8] Applied before the route's first call.
       expect not tried.alive, "a call went through after the refusal" & seen
       expect tried.code == Opt.some(ecNotAuthorised), "not NOT_AUTHORISED" & seen
@@ -261,7 +273,7 @@ when defined(posix) or defined(windows):
         "the renewed address was not the one opened" & seen
     else:
       expect offers1 <= 1 and offers2 == 0, "more than one session was opened" & seen
-    if wait == owPopped and change in {ocPolicy, ocGrant}:
+    if wait == owPopped and change in {ocPolicy, ocGrant, ocSigner}:
       # [SPEC CA l.922, l.927] The engine knew of the refusal before the dial.
       expect offers1 == 0, "the ticket was offered after the refusal" & seen
     if change == ocExtended:

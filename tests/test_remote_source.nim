@@ -2175,7 +2175,7 @@ when defined(posix) or defined(windows):
       let r = callRoute(addr h, "read", encode(MeterReadRequest(channel: 1)).tryGet)
       check "scripted-provider-alive" in r.msg
 
-    test "[SPEC CA l.929-943] [IMPL-DECISION G574] after a policy or grant change an open connect_remote binding is evaluated again before its next operation: kept, unusable until an evaluation allows it, or failed":
+    test "[SPEC CA l.929-943] [IMPL-DECISION G574] after a policy or grant change, or the end of the trust in its consumer's signer, an open connect_remote binding is evaluated again before its next operation: kept, unusable until an evaluation allows it, or failed":
       resetFake()
       defer:
         resetFake()
@@ -2208,7 +2208,7 @@ when defined(posix) or defined(windows):
       template call(rb: LogosRuntimeControlBinding): ErrorCode =
         rcCall(addr rb, "get_self", @[0xA0'u8]).code
 
-      for refusal in ["deny", "grant", "validity"]:
+      for refusal in ["deny", "grant", "signer", "validity"]:
         checkpoint refusal
         st.emit.store(0)
         setScript()
@@ -2276,6 +2276,8 @@ when defined(posix) or defined(windows):
             GrantChangedName,
             grantChanged("g1", GrantStatusKind.Revoked, "c1", partyA.id),
           )
+        elif refusal == "signer":
+          check p.distrustSigner("c1")
         else:
           changed()
         check until(ends.returned.load == 1 and d.returned.load == 1)
@@ -2286,6 +2288,62 @@ when defined(posix) or defined(windows):
         check call(rb) == ecNotAuthorised
         c.vtable.release(addr c)
         rb.vtable.release(addr rb)
+
+    test "[SPEC PM §4.1; CA l.929-943] the end of the trust in a consumer's signer evaluates its open remote routes and connect_remote bindings again: kept with an allow, and an evaluation that began before it decides nothing":
+      resetFake()
+      defer:
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true))
+      defer:
+        p.finish()
+      let st = startScriptedTarget(
+        ScriptConfig(
+          server: partyB,
+          client: partyA,
+          mode: smProviderSession,
+          providerName: MeterModule,
+          providerRoot: p.meterRoot,
+          routeId: "r-signed",
+        )
+      )
+      defer:
+        stopScriptedTarget(st)
+      const Use = "remote-use"
+      proc asked(): int =
+        received().countIt(it.what == Use and it.consumer == "c1")
+
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      require establishOn(addr rb, "k-signed", p.meterRoot, "p-scripted").code == ecOk
+      var h: LogosRouteHandle
+      require materializeOn(addr rb, "r-signed", p.meterRoot, p.meterSchema, h).code ==
+        ecOk
+      defer:
+        h.vtable.release(addr h)
+      template read(): untyped =
+        callRoute(addr h, "read", encode(MeterReadRequest(channel: 1)).tryGet)
+
+      let before = asked()
+      check p.distrustSigner("c1")
+      check until(asked() == before + 2)
+      check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecOk
+      check "scripted-provider-alive" in read().msg
+
+      setScript(rule(vHang, Use, "c1"))
+      hold()
+      discard publish(
+        PolicyChangedName, policyChanged(0, 1, Opt.some(newSeq[(string, string)]()))
+      )
+      require until(hanging.load == 2)
+      setScript(rule(vDeny, Use, "c1"))
+      check p.distrustSigner("c1")
+      release()
+      check until(p.src.srcRouteForTests("c1", "r-signed").startsWith("revoked"))
+      check read().code == ecNotAuthorised
+      check until(rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecNotAuthorised)
 
     test "[IMPL-DECISION G574] an answered close_route completes while an evaluation of connect_remote still waits for its decision":
       resetFake()

@@ -883,6 +883,8 @@ type
     revokedGrants: seq[(uint64, string)]
       ## (invalidation, grant) for the revocations and expiries processed while
       ## an evaluation was outstanding (CAP-0343)
+    signersEnded: uint64
+      ## the last invalidation that ended the trust in an instance's signer
     reauthQueue: Deque[string] ## routes waiting for a re-authorization slot
     reauthBusy: int ## route re-authorizations being evaluated
     reauthWaiters: Table[string, seq[OpCtx]]
@@ -4866,7 +4868,7 @@ proc checkBinding(st: State) {.gcsafe.} =
 
 proc isStale(st: State, e: Eval, res: EvalResult): bool =
   ## [CAP-0343] A result made before a notice processed since its dispatch.
-  if res.policyRevision < st.policyRevision:
+  if res.policyRevision < st.policyRevision or st.signersEnded > e.seqAt:
     return true
   for (n, g) in st.revokedGrants:
     if n > e.seqAt and g in res.grants:
@@ -9022,6 +9024,13 @@ proc remoteAuthorityChanged(st: State) =
   if st.shared.remoteSrc != nil and st.shared.remoteSrcHooks.authorityChanged != nil:
     st.srcAuthSeq = st.shared.remoteSrcHooks.authorityChanged(st.shared.remoteSrc)
 
+proc queueSrcReauth(st: State, k: (string, string), r: Route) =
+  if k in st.srcProactive:
+    r.reauth = raPending
+  elif r.reauth notin {raQueued, raPending}:
+    r.reauth = raQueued
+    st.srcReauthQueue.addLast(k)
+
 proc reauthRoutes(st: State, grant: string) =
   ## [SPEC CA l.931-944; CAP-0188, CAP-0359; S8b-2 interim (TF-33)] After a
   ## `policy_changed` (`grant` empty) or the revocation or expiry of a grant
@@ -9037,11 +9046,7 @@ proc reauthRoutes(st: State, grant: string) =
   for k, r in st.srcRoutes:
     if r.authority and r.remoteUseBinding.len > 0 and not r.isTerminal and
         (grant.len == 0 or grant in r.grants):
-      if k in st.srcProactive:
-        r.reauth = raPending
-      elif r.reauth notin {raQueued, raPending}:
-        r.reauth = raQueued
-        st.srcReauthQueue.addLast(k)
+      st.queueSrcReauth(k, r)
   if grant.len == 0:
     st.reauthOpenAdmissions()
   st.pumpReauth()
@@ -10800,7 +10805,8 @@ proc invalidatePackageTrust(st: State, q: Request) =
   ## `(package, activeSigner)` is no longer accepted by `q.payload`, aborts
   ## in-flight handoffs for withdrawn signers/packages, stops unadmitted `[D32]`
   ## grouped members with `fkAuthorityRevoked`, and re-evaluates signer-dependent
-  ## executions and routes under updated `SharedFacts`.
+  ## executions and routes under updated `SharedFacts`. Remote routes and
+  ## `connect_remote` bindings are evaluated again as after a policy change.
   if st.shuttingDown:
     q.reply.answerError(ecNotReady, "the Runtime is shutting down")
     return
@@ -10857,6 +10863,9 @@ proc invalidatePackageTrust(st: State, q: Request) =
   if affected.len == 0:
     q.reply.answer(Reply())
     return
+  # [CAP-0343] An evaluation under way may have read a signer that ends here.
+  inc st.invalidations
+  st.signersEnded = st.invalidations
   for x in affected:
     x.activeSigner = Opt.none(LogosNSRuntimeControlExecutionSelectionSignerMap)
     st.putFacts(x, refresh = true)
@@ -10885,7 +10894,6 @@ proc invalidatePackageTrust(st: State, q: Request) =
   # signer -> `authority-unavailable`) are immediately revoked/stopped.
   var execTargets: seq[(Inst, int)]
   var routeTargets: seq[(Route, int)]
-  var srcTargets: seq[Route]
   var reqs: seq[AuthzRequest]
   for x in affected:
     if x.state in {msLoaded, msReady} and x.executing:
@@ -10900,12 +10908,12 @@ proc invalidatePackageTrust(st: State, q: Request) =
       r.reauth = raPending
       routeTargets.add((r, r.reauthTry))
       reqs.add(reauthRequest(r))
-  for r in st.srcRoutes.values:
+  for k, r in st.srcRoutes:
     if r.authority and r.remoteUseBinding.len > 0 and not r.isTerminal and
         r.consumer in affectedIds:
-      r.reauth = raPending
-      srcTargets.add(r)
-      reqs.add(srcReauthRequest(r))
+      st.queueSrcReauth(k, r)
+  st.pumpReauth()
+  st.remoteAuthorityChanged()
   if reqs.len == 0:
     q.reply.answer(Reply())
     return
@@ -10941,18 +10949,6 @@ proc invalidatePackageTrust(st: State, q: Request) =
         else:
           st.endRoute(r, rtRevoked, Opt.some(rfAuthorityRevoked))
         st.releaseReauthWaiters(r)
-      for r in srcTargets:
-        let a = got[idx]
-        inc idx
-        if r.isTerminal:
-          continue
-        if a.allows:
-          r.grants = a.grants
-          st.setSrcRemoteUseValidity(r, a.issuedAt, a.validUntil)
-          r.reauth = raNone
-          st.releaseSrcReauthWaiters(r)
-        else:
-          st.endSrcRoute(r, rtRevoked, Opt.some(rfAuthorityRevoked))
       replyCh.answer(Reply()),
     proc() =
       for (r, attempt) in routeTargets:
@@ -10962,10 +10958,6 @@ proc invalidatePackageTrust(st: State, q: Request) =
         if st.reauthWaiters.pop(r.id, waiting):
           for op in waiting:
             shuttingDownReply(op.q)
-      for r in srcTargets:
-        if not r.isTerminal:
-          r.reauth = raNeeded
-        st.releaseSrcReauthWaiters(r)
       replyCh.answerError(ecNotReady, "the Runtime is shutting down"),
   )
 
@@ -16677,6 +16669,20 @@ when defined(lcnTestHooks):
       )
     of "src-routes":
       q.reply.answer(Reply(conn: uint64(st.srcRoutes.len))) # `srcRoutesForTests`
+    of "package-signed":
+      # `setPackageSignerForTests`: `q.instance` as if a handoff had verified
+      # package `q.module`, signed with key `q.payload`.
+      let x = st.instances.getOrDefault(q.instance)
+      if not x.isNil:
+        x.packagePin = Opt.some(PackagePin(package: q.module, version: "1.0.0"))
+        x.activeSigner = Opt.some(
+          LogosNSRuntimeControlExecutionSelectionSignerMap(public_key: q.payload)
+        )
+        if st.cfg.facts != nil:
+          # The facts it was created with have no package, for all its life.
+          discard st.cfg.facts.removeInstance(x.id)
+          st.putFacts(x)
+      q.reply.answer(Reply())
     of "facade-remove":
       # [5-7b; RUN-1047] `removeFacadeForTests`: removes facade record and ends
       # directly-backed routes (never continuation-resolved routes).
@@ -20523,6 +20529,21 @@ when defined(lcnTestHooks):
   proc srcRoutesForTests*(e: Engine): int =
     ## A test hook: how many records of remote routes the engine has.
     int(e.call(Request(kind: rqTransportHook, reason: "src-routes")).conn)
+
+  proc setPackageSignerForTests*(
+      e: Engine, instance, package: string, key: openArray[byte]
+  ) =
+    ## A test hook: `instance` runs as `package`, signed with `key`, without a
+    ## Package Manager, for `invalidatePackageTrust`.
+    discard e.call(
+      Request(
+        kind: rqTransportHook,
+        reason: "package-signed",
+        instance: instance,
+        module: package,
+        payload: @key,
+      )
+    )
 
   proc removeFacadeForTests*(e: Engine, provider: string) =
     ## A test hook (5-7b; RUN-1047): removes a facade record and ends directly-

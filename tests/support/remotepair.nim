@@ -767,6 +767,8 @@ when defined(posix) or defined(windows):
           ),
         )
       )
+      srcFacts = newSharedFacts(srcParty.id)
+      srcCfg.facts = srcFacts
     let src = newEngine(srcCfg)
     let srcRsrc =
       if opts.srcEventBound == 0:

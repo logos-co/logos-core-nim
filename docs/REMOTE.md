@@ -397,8 +397,9 @@ process in the `target` role (`runtime/remotesup.nim`; `remote/target.nim`):
   **Cost:** the source operator can limit which remote Runtimes a local
   module may connect to, not which providers on those Runtimes it may reach; provider-level
   enforcement belongs to the target Runtime's Capability Authority (RUN-0577, RUN-0578). A policy or
-  grant change is applied to open bindings too: each is evaluated again before its next operation, and
-  a deny or a narrowed allow fails it with `NOT_AUTHORISED` (CA l.929-943).
+  grant change, or the end of the trust in a module's package signer, is applied to open bindings too:
+  each is evaluated again before its next operation, and a deny or a narrowed allow fails it with
+  `NOT_AUTHORISED` (CA l.929-943).
 - **Stop deadline enforcement (G575):** When a module instance begins stopping, admission closes on
   its remote bindings and in-flight calls are signalled to cancel. Before the instance's stop
   deadline (`cleanup-timeout`), any remaining in-flight synchronous remote calls are aborted with
