@@ -2531,6 +2531,75 @@ when defined(posix) or defined(windows):
       c.vtable.release(addr c)
       rb.vtable.release(addr rb)
 
+    test "[IMPL-DECISION G-TBD (a)] a close_route a Mutual Runtime does not answer closes the route here: its handle and its session end, a second one is sent and says closed, and a route of another Runtime is left alone":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w, s, partyA, partyB, partyC, PairOpts(srcEnrolled: @[partyB, partyC])
+      )
+      defer:
+        p.finish()
+      proc target(server: Party, route: string): ScriptedTarget =
+        startScriptedTarget(
+          ScriptConfig(
+            server: server,
+            client: partyA,
+            mode: smProviderSession,
+            providerName: MeterModule,
+            providerRoot: p.meterRoot,
+            routeId: route,
+          )
+        )
+
+      let b = target(partyB, "route-silent")
+      defer:
+        stopScriptedTarget(b)
+      let c = target(partyC, "route-other")
+      defer:
+        stopScriptedTarget(c)
+      var rb, rc: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, b.port, p.rcRoot, rb).code == ecOk
+      require connectRem(p.c1Rc, partyC.id, c.port, p.rcRoot, rc).code == ecOk
+      require establishOn(addr rb, "k1", p.meterRoot, "p-scripted").code == ecOk
+      var h: LogosRouteHandle
+      require materializeOn(addr rb, "route-silent", p.meterRoot, p.meterSchema, h).code ==
+        ecOk
+      let read = encode(MeterReadRequest(channel: 1)).tryGet
+      check callRoute(addr h, "read", read).code == ecModule # the scripted answer
+      check b.activeConns.load == 2
+      let closing =
+        encode(LogosNSRuntimeControlCloseRouteRequest(route: "route-silent")).tryGet
+      proc closeOn(rb: ptr LogosRuntimeControlBinding): ErrorCode =
+        var d: Watch
+        var call: LogosAsyncCall
+        doAssert prepareOn(rb, d, call, SentMs, "close_route", closing) == ecOk
+        call.vtable.submit(addr call)
+        check until(d.returned.load == 1)
+        call.vtable.release(addr call)
+        ErrorCode(d.code.load)
+
+      b.muteClose.store(true)
+      c.muteClose.store(true)
+      # Another Runtime that is asked for it and is silent ends nothing.
+      check closeOn(addr rc) == ecTimeout
+      check c.closeRequests.load == 1
+      check callRoute(addr h, "read", read).code == ecModule
+      check closeOn(addr rb) == ecTimeout
+      check b.closeRequests.load == 1
+      check until(callRoute(addr h, "read", read).code == ecNotReady)
+      h.vtable.release(addr h)
+      check until(b.activeConns.load == 1) # the Runtime Control connection
+      check materializeOn(addr rb, "route-silent", p.meterRoot, p.meterSchema, h).code ==
+        ecNotReady
+      check p.src.diagnostics.countIt("close_route at the Runtime " in it) == 1
+      b.muteClose.store(false)
+      let again = rcCall(p.c1Rc, "close_route", closing)
+      check again.code == ecOk
+      check b.closeRequests.load == 2
+      check LogosNSRuntimeControlCloseRouteResponse.decode(again.bytes).tryGet.state.kind ==
+        LogosNSRuntimeControlRouteStateKind.Closed
+      rb.vtable.release(addr rb)
+      rc.vtable.release(addr rc)
+
     test "[IMPL-DECISION G714] what uses the remote side while the Runtime closes it is answered, and nothing of it is used after":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC)

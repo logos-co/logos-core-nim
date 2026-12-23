@@ -1057,7 +1057,8 @@ when defined(posix) or defined(windows):
       st: tlsstream.TlsStream,
       res: LogosNSRuntimeControlOpenAdmissionResult,
   ) {.async.} =
-    ## Answers `establish_route` over an admitted Control connection.
+    ## Answers `establish_route` over an admitted Control connection, and nothing
+    ## else.
     let rcB = rcBoundaryForTarget()
     while not s.stopping.load:
       let next = await st.readFrame()
@@ -1234,6 +1235,74 @@ when defined(posix) or defined(windows):
     joinThread(s.th)
     s.cfgChan.close()
     freeShared(s)
+
+  # A `close_route` the mock server does not answer (N4) ---------------------------------------
+
+  type
+    SilentClose = enum ## How the `close_route` is made, and what ends it.
+      scLocal = "on the local binding"
+      scAssociation = "on the local binding, the remote one released"
+      scSync = "on the remote binding"
+      scAsync = "prepared, without a limit of its own"
+      scSooner = "prepared, with a sooner limit"
+      scCancelled = "prepared, and cancelled"
+      scReleased = "on the remote binding, which is released meanwhile"
+      scLost = "on the remote binding, whose connection is lost meanwhile"
+
+    CloseArgs = object
+      rc: ptr LogosRuntimeControlBinding
+      route: cstring
+      code: ptr Atomic[int] ## -1 until the call returned
+
+  proc closeReq(route: string): seq[byte] =
+    encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet
+
+  proc closeThread(a: CloseArgs) {.thread.} =
+    a.code[].store(ord(rcCall(a.rc, "close_route", closeReq($a.route)).code))
+
+  proc onCloseDone(
+      userData: pointer,
+      res: LogosResult,
+      buf: ptr UncheckedArray[uint8],
+      len: csize_t,
+      owner: LogosResponseOwner,
+  ) {.cdecl, gcsafe, raises: [].} =
+    if owner.release != nil:
+      owner.release(owner.state)
+    cast[ptr Atomic[int]](userData)[].store(int(res.code))
+
+  proc prepareClose(
+      rb: var LogosRuntimeControlBinding,
+      route: string,
+      call: var LogosAsyncCall,
+      code: var Atomic[int],
+      timeoutMs = 0,
+  ) =
+    ## `timeoutMs`: the caller's limit; 0: it sets none.
+    var opts = LogosAsyncOptions(
+      abiVersion: AsyncCallAbiVersion,
+      structSize: csize_t(sizeof(LogosAsyncOptions)),
+      hasTimeout: timeoutMs > 0,
+      timeoutMs: uint64(timeoutMs),
+    )
+    var cbs = LogosAsyncCallbacks(
+      abiVersion: AsyncCallAbiVersion,
+      structSize: csize_t(sizeof(LogosAsyncCallbacks)),
+      complete: onCloseDone,
+      userData: addr code,
+    )
+    let params = closeReq(route)
+    doAssert ErrorCode(
+      rb.vtable.prepareCall(
+        addr rb,
+        "close_route",
+        cast[ptr UncheckedArray[uint8]](unsafeAddr params[0]),
+        csize_t(params.len),
+        addr opts,
+        addr cbs,
+        addr call,
+      ).code
+    ) == ecOk
 
   # Raw Open Admission client helper (runs on chronos to test wire-level guards) --------------
 
@@ -2459,6 +2528,194 @@ when defined(posix) or defined(windows):
         check srv.accepts.load == 1
         if not released:
           rb.vtable.release(addr rb)
+
+    test "[SPEC INTERFACE l.2036] [IMPL-DECISION G-TBD (a)] a close_route the target does not answer ends within 5 s, on every path, and closes the route here: nothing holds the association, and the next connect_remote opens a new connection":
+      let srv = startMockOpenServer(partyB, shareControlConn = false)
+      defer:
+        stopMockOpenServer(srv)
+      let p = newOpenPair(
+        extraSrcBindings = @[openApBinding(partyB.id, srv.port, srv.port, OpenMeterId)]
+      )
+      defer:
+        p.close()
+      let ep = openBindingBytes(partyB.id, srv.port, srv.port, OpenMeterId)
+      for how in SilentClose:
+        checkpoint $how
+        let conns = srv.accepts.load
+        var rb: LogosRuntimeControlBinding
+        var vu = 0'u64
+        require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+        check srv.accepts.load == conns + 1
+        let est =
+          rcCall(addr rb, "establish_route", p.establishReq(OpenMeterId, "k-" & $how))
+        require est.code == ecOk
+        let route =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[0].route
+        var bound = true
+        proc unbind() =
+          if bound:
+            bound = false
+            rb.vtable.release(addr rb)
+
+        if how == scAssociation:
+          unbind()
+        let sent = srv.requests.load + 1
+        srv.breakConns.store(how == scLost)
+        var code: Atomic[int]
+        code.store(-1)
+        let began = getMonoTime()
+        if how in {scAsync, scSooner, scCancelled}:
+          var call: LogosAsyncCall
+          prepareClose(rb, route, call, code, (if how == scSooner: 1_000 else: 0))
+          call.vtable.submit(addr call)
+          check waitUntil(
+            proc(): bool =
+              srv.requests.load == sent
+          )
+          if how == scCancelled:
+            call.vtable.cancel(addr call)
+          check waitUntil(
+            proc(): bool =
+              code.load != -1,
+            10_000,
+          )
+          call.vtable.release(addr call)
+        else:
+          var th: Thread[CloseArgs]
+          createThread(
+            th,
+            closeThread,
+            CloseArgs(
+              rc: (if how in {scLocal, scAssociation}: p.c1Rc
+              else: addr rb),
+              route: cstring(route),
+              code: addr code,
+            ),
+          )
+          check waitUntil(
+            proc(): bool =
+              srv.requests.load == sent
+          )
+          if how == scReleased:
+            unbind()
+          let ended = waitUntil(
+            proc(): bool =
+              code.load != -1,
+            10_000,
+          )
+          check ended
+          if not ended:
+            # The next Request ends the connection, and the call with it.
+            srv.breakConns.store(true)
+            discard p.c1Rc.rcCall(
+              "renew_route",
+              encode(
+                LogosNSRuntimeControlRenewRouteRequest(
+                  route: route, request_key: "k-end-" & $how
+                )
+              ).tryGet,
+            )
+          joinThread(th)
+        let took = (getMonoTime() - began).inMilliseconds
+        srv.breakConns.store(false)
+        # The outcome at the target is unknown, and the caller hears that.
+        check ErrorCode(code.load) == (
+          case how
+          of scCancelled: ecCancelled
+          of scReleased: ecNotReady
+          of scLost: ecTransport
+          else: ecTimeout
+        )
+        case how
+        of scLocal, scAssociation, scSync, scAsync:
+          check took >= 5_000
+        else:
+          check took < 5_000 * Slow
+        unbind()
+        # Neither the binding nor the route holds the association now.
+        check waitUntil(
+          proc(): bool =
+            srv.pumps.load == 0
+        )
+        # [IMPL; G573] One line for the operator, with the route.
+        let lines = p.src.diagnostics.filterIt(
+          "close_route at the Runtime " in it and "\"" & route & "\"" in it
+        )
+        check lines.len == 1
+        check lines.allIt(
+          "1 route ended here not closed there (0 refused, 1 not answered)" in it
+        )
+        # The route is closed, also where the lost connection would have revoked
+        # it, and closing it again says so.
+        let again = p.c1Rc.rcCall("close_route", closeReq(route))
+        check again.code == ecOk
+        check LogosNSRuntimeControlCloseRouteResponse.decode(again.bytes).tryGet.state.kind ==
+          LogosNSRuntimeControlRouteStateKind.Closed
+        check srv.requests.load == sent
+      # The next connection of a consumer is a new one.
+      let conns = srv.accepts.load
+      var rb: LogosRuntimeControlBinding
+      var vu = 0'u64
+      check p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+      check srv.accepts.load == conns + 1
+      rb.vtable.release(addr rb)
+
+    test "[IMPL-DECISION G-TBD (a)] of two routes of one Open Admission association, an unanswered close_route ends its own: the other one, and the association, stay usable":
+      let p = newOpenPair()
+      defer:
+        p.close()
+      let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+      var rb: LogosRuntimeControlBinding
+      var vu = 0'u64
+      require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+      var routes: array[2, string]
+      var handles: array[2, LogosRouteHandle]
+      for i in 0 .. 1:
+        let est =
+          rcCall(addr rb, "establish_route", p.establishReq(p.meterProv, "k-two-" & $i))
+        require est.code == ecOk
+        routes[i] =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[0].route
+        require materializeRoute(
+          addr rb, routes[i], p.meterRoot, p.meterSchema, handles[i]
+        ).code == ecOk
+        check callRouteRead(addr handles[i], 1).code == ecOk
+      setCloseRouteDelayForTests(3_000 * Slow)
+      defer:
+        setCloseRouteDelayForTests(0)
+      var code: Atomic[int]
+      code.store(-1)
+      var call: LogosAsyncCall
+      prepareClose(rb, routes[0], call, code, 500)
+      call.vtable.submit(addr call)
+      check waitUntil(
+        proc(): bool =
+          code.load != -1
+      )
+      call.vtable.release(addr call)
+      check ErrorCode(code.load) == ecTimeout
+      setCloseRouteDelayForTests(0)
+      # Here, and not by the target, which closes it only when the delay is over.
+      check waitUntil(
+        proc(): bool =
+          callRouteRead(addr handles[0], 2).code == ecNotReady,
+        1_500,
+      )
+      check rb.materializeCode(p, routes[0]) == ecNotReady
+      check callRouteRead(addr handles[1], 3).code == ecOk
+      # The association is still the one of the other route, without a binding too.
+      rb.vtable.release(addr rb)
+      check p.c1Rc.rcCall(
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            route: routes[1], request_key: "k-two-ren"
+          )
+        ).tryGet,
+      ).code == ecOk
+      check callRouteRead(addr handles[1], 4).code == ecOk
+      for h in handles.mitems:
+        h.vtable.release(addr h)
 
     test "[SPEC RUNTIME §9.3.9] two Open Admission Hellos evaluated at once where one more association may live: one is admitted, the other gets the uniform NOT_AUTHORISED and leaves neither an admission nor its place":
       resetFake()

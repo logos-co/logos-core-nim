@@ -413,6 +413,12 @@ process in the `target` role (`runtime/remotesup.nim`; `remote/target.nim`):
   target process in use meanwhile. A close that is refused or not answered by then is recorded in the
   Runtime's diagnostics, one line per stop and owning Runtime, with the count and the route but no
   ticket; that route stays ready at its owner until it expires.
+- **A `close_route` without an answer (G-TBD (a)):** a consumer's own `close_route` waits 5 s `[IMPL]` for
+  the target, or the caller's limit if that is shorter, then fails with `TIMEOUT`. However it ends without
+  an answer, the call fails and the route is closed in this Runtime: its handles and sessions end, and an
+  Open Admission connection that nothing else uses is closed, so that the next `connect_remote` opens a new
+  one. The target may still hold the route until it expires; the diagnostic is the one above. A second
+  `close_route` answers `closed` and asks the target again. A refusal is an answer and ends nothing.
 - **Marked methods and dial failures:** Source-side materialization refuses any remote route whose
   permitted scope includes a marked method before opening a session (defence in depth beside target
   enforcement). Dial-side TLS handshake failures are folded and recorded by cause and verifier step,

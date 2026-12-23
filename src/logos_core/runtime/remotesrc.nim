@@ -54,6 +54,9 @@ const
     ## [IMPL; G573] for the answers of `closeAtTarget`'s calls on a connection
     ## whose binding is gone, at least: until the consumer's stop deadline when
     ## it stops (`keepForLast`)
+  CloseCallMs = 5_000
+    ## [IMPL; G-TBD (a)] for the answer of a `close_route` that a caller waits
+    ## for, at most: the caller's own limit counts if it is sooner
 
 when defined(lcnTestHooks):
   import logos_sdk_common/base/testhooks
@@ -167,8 +170,12 @@ type
     asyncId: Opt[uint64] ## a prepared call's entry; none: `reply` waits
     cancelled: bool
     closing: bool ## `closeAtTarget`'s: not cancelled at the consumer's stop
-    route: string ## [IMPL; G573] a closing call's route
-    deadline: Opt[MonoTime] ## [5-7b] optional timeout for facade refresh RPCs
+    route: string
+      ## [IMPL; G573, G-TBD (a)] the route a `close_route` names, the consumer's
+      ## or a closing call's; empty for any other call
+    deadline: Opt[MonoTime]
+      ## [5-7b] optional timeout for facade refresh RPCs; a `close_route`'s
+      ## (`closeDeadline`)
     reply: ptr Channel[SrcReply]
 
   PendingSub = ref object
@@ -409,6 +416,7 @@ type
     posted: bool ## its completion was handed over
     released: bool
     reqId: Opt[uint64]
+    route: string ## the route a sent `close_route` names; empty for any other call
     deadline: Opt[MonoTime]
     response: seq[byte] ## a closed route's, until the engine closed it too
 
@@ -1178,6 +1186,25 @@ proc encodeAssocCallFrame(
     return err(InvocationFailure(code: error.code, message: Opt.some(error.msg)))
   ok((sent[0], sent[1]))
 
+proc closedRoute(bare: string, params: seq[byte]): string =
+  ## The route a `close_route` request names; empty for any other call, and for
+  ## a request that does not decode.
+  if bare == "close_route":
+    let req = LogosNSRuntimeControlCloseRouteRequest.decode(params)
+    if req.isOk:
+      result = req.get.route
+
+proc closeDeadline(caller: Opt[MonoTime]): Opt[MonoTime] =
+  ## [SPEC INTERFACE l.2036; IMPL; G-TBD (a)] When a `close_route` sent now ends
+  ## TIMEOUT: at the caller's limit, or at this Runtime's own if that is sooner.
+  let own = getMonoTime() + initDuration(milliseconds = CloseCallMs)
+  Opt.some(
+    if caller.isSome:
+      min(caller.get, own)
+    else:
+      own
+  )
+
 proc openAssocExpired(a: OpenAssoc): bool =
   if a == nil or a.closed:
     return true
@@ -1509,21 +1536,27 @@ proc complete(
   if a.released:
     r.forget(st, a)
 
+proc giveUp(r: RemoteSrc, a: OpenAssoc, reqId: uint64) =
+  a.calls.del(reqId)
+  let frame = a.conn.cancel(reqId)
+  discard a.conn.abandon(reqId)
+  if frame.isSome and a.connOpen and not a.closed:
+    r.sup.post(a.run, [toMessage(LcnRchRcOut(id: a.connId, frame: frame.get))])
+
 proc giveUp(r: RemoteSrc, b: RemoteBindingObj, reqId: uint64) =
   ## [SPEC TRANSPORT §3.4, §6; INTERFACE l.2031-2034] The target is asked to
   ## cancel, and its late answer is still correlated.
   if b.openAssoc != nil:
-    let a = b.openAssoc
-    a.calls.del(reqId)
-    let frame = a.conn.cancel(reqId)
-    discard a.conn.abandon(reqId)
-    if frame.isSome and a.connOpen and not a.closed:
-      r.sup.post(a.run, [toMessage(LcnRchRcOut(id: a.connId, frame: frame.get))])
+    r.giveUp(b.openAssoc, reqId)
     return
   let frame = b.conn.cancel(reqId)
   discard b.conn.abandon(reqId)
   if frame.isSome and b.connOpen:
     r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: frame.get))])
+
+proc closeUnanswered(
+  r: RemoteSrc, st: var ActorState, b: RemoteBindingObj, route: string
+)
 
 proc endCall(
     r: RemoteSrc, st: var ActorState, a: AsyncEntry, code: ErrorCode, why: string
@@ -1535,6 +1568,7 @@ proc endCall(
     return
   if a.reqId.isSome and a.binding.phase in {bpOpen, bpStopping}:
     r.giveUp(a.binding, a.reqId.get)
+  r.closeUnanswered(st, a.binding, a.route)
   r.complete(
     st,
     a,
@@ -1718,6 +1752,7 @@ proc failBinding(
       if a != nil:
         r.endCall(st, a, began, msg)
     else:
+      r.closeUnanswered(st, b, pc.route)
       answer(pc.reply, refusal(began, msg, cause))
   var subs: seq[PendingSub]
   for ps in b.subs.values:
@@ -1866,6 +1901,58 @@ proc closeLiveSession(
         )
     wakeOpenWaiters(sr, SrcReply(ok: false, code: f.code, failure: f))
 
+proc endRoute(
+    r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute, state: RouteState
+) =
+  ## The route ends here in `state`: its ticket is wiped, and its provider
+  ## sessions close.
+  sr.state = state
+  sr.ticketSpent = true
+  wipe(sr.ticket)
+  r.closeLiveSession(st, sr, closeRemote = true)
+  for (srun, sconn) in sr.sessions:
+    r.sup.post(srun, [toMessage(LcnRchCloseConn(id: sconn))])
+  sr.sessions.setLen(0)
+
+proc leaveAssoc(r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute) =
+  ## The Open Admission association of an ended route is not kept for it any more.
+  if sr.openAssocId != 0:
+    let a = st.openAssocsById.getOrDefault(sr.openAssocId)
+    if a != nil:
+      a.activeRouteIds.excl(sr.routeId)
+      r.maybeCloseOpenAssoc(st, a)
+
+proc closeUnanswered(
+    r: RemoteSrc, st: var ActorState, consumer, targetRuntime, route: string
+) =
+  ## [IMPL; G-TBD (a)] A `close_route` for `route` was sent and ended without an
+  ## answer: whether its Runtime closed it is unknown, and the call fails with
+  ## what ended it. The route ends here, as its consumer asked and as after a
+  ## success, in both records, so that nothing here is kept or given out again
+  ## for it. A Runtime ends only its own routes.
+  let sr = st.routes.getOrDefault((consumer, route))
+  if sr == nil or sr.state != rtReady or sr.targetRuntime != targetRuntime:
+    return
+  r.endRoute(st, sr, rtClosed)
+  let k: CloseKey = (consumer, sr.consumerAttempt, targetRuntime)
+  r.closeSent(st, k)
+  r.closeEnded(st, k, route, closed = false)
+  if r.engineStarted:
+    r.postEngine(
+      EngineJob(
+        consumer: consumer,
+        attempt: sr.consumerAttempt,
+        route: route,
+        closeCode: ecNotReady,
+      )
+    )
+  r.leaveAssoc(st, sr)
+
+proc closeUnanswered(
+    r: RemoteSrc, st: var ActorState, b: RemoteBindingObj, route: string
+) =
+  r.closeUnanswered(st, b.consumer, b.targetRuntime, route)
+
 proc fenceLiveIfClosed(r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute) =
   ## [SPEC RUNTIME §4.1, §9.3.16; CORE3C-F2] Synchronously fences `sr.live` if
   ## `engine.nim` has already released/closed `sr.live.tportConn` before the
@@ -1931,6 +2018,7 @@ proc closeOpenAssoc(
     if pc.closing:
       r.closeEnded(st, (a.consumer, a.attempt, a.targetRuntime), pc.route, false)
     else:
+      r.closeUnanswered(st, a.consumer, a.targetRuntime, pc.route)
       answer(pc.reply, refusal(began, msg, cause))
   for bid in toSeq(a.bindingIds):
     let b = st.bindings.getOrDefault(bid)
@@ -1939,13 +2027,7 @@ proc closeOpenAssoc(
   for routeId in toSeq(a.activeRouteIds):
     let sr = st.routes.getOrDefault((a.consumer, routeId))
     if sr != nil and sr.state == rtReady:
-      sr.state = (if code == ecNotAuthorised: rtRevoked else: rtFailed)
-      sr.ticketSpent = true
-      wipe(sr.ticket)
-      r.closeLiveSession(st, sr, closeRemote = true)
-      for (srun, sconn) in sr.sessions:
-        r.sup.post(srun, [toMessage(LcnRchCloseConn(id: sconn))])
-      sr.sessions.setLen(0)
+      r.endRoute(st, sr, (if code == ecNotAuthorised: rtRevoked else: rtFailed))
       if r.engineStarted:
         r.postEngine(
           EngineJob(
@@ -2319,16 +2401,9 @@ proc endAttemptRoutes(
     st.routes.del(k)
   for sr in st.routes.values:
     if sr.consumer == consumer and sr.consumerAttempt == attempt and sr.state == rtReady:
-      sr.state = state
-      sr.ticketSpent = true
-      wipe(sr.ticket)
-      r.closeLiveSession(st, sr, closeRemote = true)
+      r.endRoute(st, sr, state)
       r.closeAtTarget(st, sr)
-      if sr.openAssocId != 0:
-        let a = st.openAssocsById.getOrDefault(sr.openAssocId)
-        if a != nil:
-          a.activeRouteIds.excl(sr.routeId)
-          r.maybeCloseOpenAssoc(st, a)
+      r.leaveAssoc(st, sr)
 
 func otherRuntimes(): InvocationFailure =
   ## [RUN-1167] A route identifier this consumer holds at another Runtime: the
@@ -2818,18 +2893,8 @@ proc intercept(
     let sr = st.routes.getOrDefault((b.consumer, req.route))
     # [SPEC RUNTIME l.3350] Closing a terminal route changes nothing.
     if sr != nil and sr.state == rtReady:
-      sr.state = rtClosed
-      sr.ticketSpent = true
-      wipe(sr.ticket)
-      r.closeLiveSession(st, sr, closeRemote = true)
-      for (srun, sconn) in sr.sessions:
-        r.sup.post(srun, [toMessage(LcnRchCloseConn(id: sconn))])
-      sr.sessions.setLen(0)
-      if sr.openAssocId != 0:
-        let a = st.openAssocsById.getOrDefault(sr.openAssocId)
-        if a != nil:
-          a.activeRouteIds.excl(req.route)
-          r.maybeCloseOpenAssoc(st, a)
+      r.endRoute(st, sr, rtClosed)
+      r.leaveAssoc(st, sr)
     return SrcReply(ok: true, flag: true, textA: req.route)
   else:
     discard
@@ -2949,25 +3014,36 @@ proc tickDeadlines(r: RemoteSrc, st: var ActorState) =
       late.add(a)
   for a in late:
     r.endCall(st, a, ecTimeout, "the call timed out")
+  var timedOut: seq[tuple[pc: PendingCall, a: OpenAssoc]]
+  for b in st.bindings.values:
+    for pc in b.calls.values:
+      if not pc.done and pc.deadline.isSome and now >= pc.deadline.get:
+        timedOut.add((pc, nil))
+  for a in st.openAssocsById.values:
+    for pc in a.calls.values:
+      if pc.binding == nil and not pc.done and pc.deadline.isSome and
+          now >= pc.deadline.get:
+        timedOut.add((pc, a))
+  for (pc, a) in timedOut:
+    if pc.done:
+      continue
+    pc.done = true
+    if a != nil:
+      r.giveUp(a, pc.id)
+      r.closeUnanswered(st, a.consumer, a.targetRuntime, pc.route)
+    else:
+      pc.binding.calls.del(pc.id)
+      r.giveUp(pc.binding, pc.id)
+      r.closeUnanswered(st, pc.binding, pc.route)
+    answer(
+      pc.reply,
+      refusal(
+        ecTimeout, "timed out waiting for remote Runtime Control response", flTimedOut
+      ),
+    )
+    r.maybeCloseOpenAssoc(st, a)
   var stopped: seq[RemoteBindingObj]
   for b in st.bindings.values:
-    var timedOut: seq[uint64]
-    for reqId, pc in b.calls:
-      if not pc.done and pc.deadline.isSome and now >= pc.deadline.get:
-        timedOut.add(reqId)
-    for reqId in timedOut:
-      let pc = b.calls.getOrDefault(reqId)
-      if pc != nil and not pc.done:
-        pc.done = true
-        b.calls.del(reqId)
-        r.giveUp(b, reqId)
-        answer(
-          pc.reply,
-          refusal(
-            ecTimeout, "timed out waiting for remote Runtime Control response",
-            flTimedOut,
-          ),
-        )
     if b.phase in {bpOpen, bpStopping} and b.stopDeadline.isSome and
         now >= b.stopDeadline.get:
       stopped.add(b)
@@ -3592,7 +3668,10 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       )
       return true
     let (reqId, frame) = enc.get
-    let pc = PendingCall(id: reqId, reply: m.reply)
+    let pc =
+      PendingCall(id: reqId, route: closedRoute(m.textA, m.bytesA), reply: m.reply)
+    if pc.route.len > 0:
+      pc.deadline = closeDeadline(pc.deadline)
     m.reply = nil
     a.calls[reqId] = pc
     r.sup.post(a.run, [toMessage(LcnRchRcOut(id: a.connId, frame: frame))])
@@ -3858,7 +3937,15 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         Opt.some(m.deadline)
       else:
         Opt.none(MonoTime)
-    let pc = PendingCall(id: reqId, binding: b, deadline: dl, reply: m.reply)
+    let pc = PendingCall(
+      id: reqId,
+      binding: b,
+      route: closedRoute(m.textA, m.bytesA),
+      deadline: dl,
+      reply: m.reply,
+    )
+    if pc.route.len > 0:
+      pc.deadline = closeDeadline(dl)
     m.reply = nil
     b.calls[reqId] = pc
     if b.openAssoc != nil:
@@ -3943,6 +4030,9 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       r.endCall(st, a, error.code, error.message.get(""))
       return true
     a.reqId = Opt.some(reqId)
+    a.route = closedRoute(a.bare, a.params)
+    if a.route.len > 0:
+      a.deadline = closeDeadline(a.deadline)
     let pc = PendingCall(id: reqId, binding: b, asyncId: Opt.some(a.id))
     b.calls[reqId] = pc
     if b.openAssoc != nil:
@@ -4082,6 +4172,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     let b = st.bindings.getOrDefault(m.u64)
     if b != nil and not b.released:
       b.released = true
+      inc b.holds # it outlives the calls ended here
       b.gate.shut()
       b.heldEvents.setLen(0)
       var submitted: seq[SrcMsg]
@@ -4100,6 +4191,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         b.calls.del(pc.id)
         if b.phase in {bpOpen, bpStopping}:
           r.giveUp(b, pc.id)
+        r.closeUnanswered(st, b, pc.route)
         answer(pc.reply, refusal(ecNotReady, "the remote binding was released", flOwn))
       for ps in b.subs.values:
         ps.gate.shut()
@@ -4113,8 +4205,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           answer(
             ps.reply, refusal(ecNotReady, "the remote binding was released", flOwn)
           )
-      if b.holds == 0:
-        r.dropBinding(st, b)
+      r.unhold(st, b)
     answer(m.reply, SrcReply(ok: true))
   of smPeekRouteForSession, smPopRouteForSession:
     let consumer = m.textA
@@ -4960,18 +5051,8 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     # has already latched `rtRevoked`/`NOT_AUTHORISED` on the Runtime thread.
     let sr = st.routes.getOrDefault((m.textA, m.textB))
     if sr != nil and sr.state == rtReady:
-      sr.state = rtRevoked
-      sr.ticketSpent = true
-      wipe(sr.ticket)
-      r.closeLiveSession(st, sr, closeRemote = true)
-      for (srun, sconn) in sr.sessions:
-        r.sup.post(srun, [toMessage(LcnRchCloseConn(id: sconn))])
-      sr.sessions.setLen(0)
-      if sr.openAssocId != 0:
-        let oa = st.openAssocsById.getOrDefault(sr.openAssocId)
-        if oa != nil:
-          oa.activeRouteIds.excl(m.textB)
-          r.maybeCloseOpenAssoc(st, oa)
+      r.endRoute(st, sr, rtRevoked)
+      r.leaveAssoc(st, sr)
   of smUpdateTrust:
     # [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Update active enrolled & Open
     # Admission trusted Runtime sets and close Open Admission associations
@@ -5002,13 +5083,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     var closed: seq[string]
     for sr in st.routes.values:
       if sr.facadeProvider == prov and sr.state == rtReady:
-        sr.state = rtFailed
-        sr.ticketSpent = true
-        wipe(sr.ticket)
-        r.closeLiveSession(st, sr, closeRemote = true)
-        for (srun, sconn) in sr.sessions:
-          r.sup.post(srun, [toMessage(LcnRchCloseConn(id: sconn))])
-        sr.sessions.setLen(0)
+        r.endRoute(st, sr, rtFailed)
         r.closeAtTarget(st, sr)
         closed.add(sr.consumer & "\x1F" & sr.routeId)
     answer(m.reply, SrcReply(ok: true, list: closed))
