@@ -2105,6 +2105,30 @@ suite "tls.listener places":
       check waitUntil(freed, 2_000)
     waitFor l.close()
 
+  test "[TRN-0379] handshakes in progress at one time each free their own place when they fail":
+    var cfg = fastConfig(2_000 * Slow)
+    cfg.maxHandshakes = 5
+    cfg.maxConnections = 6
+    let l = listen(b, Seen(), [a], config = cfg)
+    for _ in 0 ..< 3:
+      var raw: seq[StreamTransport]
+      for _ in 0 ..< 4:
+        raw.add(l.tcpTo())
+      let begun = proc(): bool =
+        l.handshakesInProgress == 4
+      check waitUntil(begun, 2_000)
+      for t in raw:
+        waitFor t.closeWait()
+      let freed = proc(): bool =
+        l.connectionsHeld == 0
+      check waitUntil(freed, 5_000)
+    check l.refusedOverBound == 0
+    let r = l.dial(a, b)
+    check r.isOk
+    if r.isOk:
+      waitFor r.get.close()
+    waitFor l.close()
+
 when defined(posix):
   import std/nativesockets
   from std/posix as px import nil
