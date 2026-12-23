@@ -761,6 +761,36 @@ suite "tls.signing seam":
     waitFor s.close()
     waitFor l.close()
 
+  test "[IMPL-DECISION I99] when a stream ends, every write still waiting its turn fails: no frame that was never sent is reported as sent":
+    let hold = newAsyncEvent()
+    let quiet: StreamHandler = proc(
+        s: TlsStream
+    ): Future[void] {.async: (raises: []), gcsafe.} =
+      try:
+        await hold.wait()
+      except CancelledError:
+        discard
+    let l = serve(
+      "127.0.0.1",
+      0,
+      serverContext(b),
+      pinnedCheck([a]),
+      keySigner(b.key, tlsServer),
+      fastConfig(),
+      quiet,
+    ).get
+    let s = l.dial(a, b).get
+    # More than the sockets' buffers take, then many small frames behind it.
+    var waiting = @[s.writeFrame(newSeq[byte](15 * 1024 * 1024))]
+    for _ in 0 ..< 60:
+      waiting.add(s.writeFrame(@[1'u8]))
+    waitFor sleepAsync(milliseconds(200))
+    check waiting.countIt(it.finished) == 0
+    waitFor s.abortForTests()
+    check waiting.countIt((waitFor it).isOk) == 0
+    hold.fire()
+    waitFor l.close()
+
   test "[IMPL-DECISION I99] past the handshake bound a connection is closed at once, unread":
     let seen = Seen()
     var cfg = fastConfig()

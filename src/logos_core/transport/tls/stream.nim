@@ -271,6 +271,8 @@ proc flush(s: TlsStream, wait = false) {.async: (raises: [CancelledError, TlsErr
       discard await sent
 
   try:
+    if s.closed: # its engine is freed, or soon is, and then says nothing waits
+      raise newException(TlsError, "write: closed")
     while true:
       let chunk = s.engine.takeOutput(ProgressLen)
       if chunk.len == 0:
