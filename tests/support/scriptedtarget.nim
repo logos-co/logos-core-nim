@@ -169,7 +169,9 @@ when defined(posix) or defined(windows):
         ## first Request came at, 0 before one did (G1200)
       subscribes*, unsubscribes*: Atomic[int]
       emit*: Atomic[int] ## how many Events each subscription has had in all
-      pumps: int ## on the server's thread: the `pumpSpawned` that have not ended
+      pumps: int
+        ## on the server's thread: the spawned futures that have not ended
+        ## (`pumpSpawned`, `endWhenTold`)
       endSubs*: Atomic[bool] ## from now on subscriptions are ended
       breakConns*: Atomic[bool] ## from now on a Request gets a malformed answer
       overLimit*: Atomic[bool]
@@ -354,11 +356,16 @@ when defined(posix) or defined(windows):
       while on[].load and not t.stopping.load:
         await sleepAsync(milliseconds(5))
 
-  proc endWhenTold(t: ScriptedTarget, s: TlsStream) {.async.} =
-    while not (t.endProvSession.load or t.stopping.load or s.isClosed):
-      await sleepAsync(milliseconds(5))
+  proc endWhenTold(t: ScriptedTarget, s: TlsStream) {.async: (raises: []).} =
+    inc t.pumps
+    try:
+      while not (t.endProvSession.load or t.stopping.load or s.isClosed):
+        await sleepAsync(milliseconds(5))
+    except CancelledError:
+      discard
     if t.endProvSession.load:
       await s.close()
+    dec t.pumps
 
   proc awaitRefusal(t: ScriptedTarget, s: TlsStream) {.async.} =
     ## The connection stays open until the source ends it.
