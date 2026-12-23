@@ -46,8 +46,8 @@ requires "httputils == 0.5.1"
 requires "bearssl == 0.2.13"
 requires "chronos == 4.4.1"
 # The SDK packages, by address and minor version (stepW2-X-plan §6; DECISIONS G434, G457).
-requires "https://github.com/logos-co/logos-sdk-common >= 0.1.3 & < 0.2.0"
-requires "https://github.com/logos-co/logos-sdk-nim >= 0.2.4 & < 0.3.0"
+requires "https://github.com/logos-co/logos-sdk-common == 0.1.11"
+requires "https://github.com/logos-co/logos-sdk-nim == 0.2.12"
 
 # Tasks
 
