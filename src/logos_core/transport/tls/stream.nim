@@ -578,6 +578,16 @@ proc removeTask(l: TlsListener, f: Future[void].Raising([])) =
       l.tasks.del(i)
       return
 
+proc trackTask(l: TlsListener, f: Future[void].Raising([])) =
+  ## A connection's place, held until its own task ends. The callback has this
+  ## call's `f`: one made in an accept loop would share the loop's variable,
+  ## which names a later connection by then.
+  l.tasks.add(f)
+  f.addCallback(
+    proc(udata: pointer) {.gcsafe, raises: [].} =
+      l.removeTask(f)
+  )
+
 proc removeHandshaking(l: TlsListener, s: TlsStream) =
   for i in 0 ..< l.handshaking.len:
     if l.handshaking[i] == s:
@@ -643,12 +653,7 @@ proc acceptLoop(l: TlsListener) {.async: (raises: []).} =
       l.report(HandshakeFailure(cause: fcOverBound))
       await tr.closeWait()
       continue
-    let task = l.serveOne(tr)
-    l.tasks.add(task)
-    task.addCallback(
-      proc(udata: pointer) {.gcsafe, raises: [].} =
-        l.removeTask(task)
-    )
+    l.trackTask(l.serveOne(tr))
 
 when defined(posix):
   proc readable(
@@ -700,12 +705,7 @@ when defined(posix):
         let tr = fromPipe2(AsyncFD(c)).valueOr:
           discard px.close(cint(c))
           continue
-        let task = l.serveOne(tr)
-        l.tasks.add(task)
-        task.addCallback(
-          proc(udata: pointer) {.gcsafe, raises: [].} =
-            l.removeTask(task)
-        )
+        l.trackTask(l.serveOne(tr))
 
 elif defined(windows):
   proc newStreamWin(
@@ -785,12 +785,7 @@ elif defined(windows):
         let tr = adoptWinSocket(c).valueOr:
           discard fdClose(c)
           continue
-        let task = l.serveOneWin(tr)
-        l.tasks.add(task)
-        task.addCallback(
-          proc(udata: pointer) {.gcsafe, raises: [].} =
-            l.removeTask(task)
-        )
+        l.trackTask(l.serveOneWin(tr))
       if l.closing:
         return
       try:
