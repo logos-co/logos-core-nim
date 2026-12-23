@@ -8772,6 +8772,8 @@ proc setSrcRemoteUseValidity(
   ## [SPEC RUNTIME §9.3.8; Owner A4] Sets monotonic renewal and expiry deadlines
   ## for a materialized remote route's `remote_use_scope` decision.
   let k = (r.consumer, r.id)
+  r.remoteUseIssuedAt = issuedAt
+  r.remoteUseUntil = until
   r.remoteUseExpired = false
   if until.isNone:
     r.remoteUseMono = Opt.none(int64)
@@ -14680,7 +14682,7 @@ proc enterSrcRoute(st: State, q: Request) =
   ## session is about to be opened: a policy change, a revocation or its end
   ## finds it from here on. Nothing can use it before `materializeRemote`.
   ## [SPEC CA l.922, l.927; RUNTIME §9.3.13] This admits the dial, so a decision
-  ## that is overtaken already waits here for the next one.
+  ## that is overtaken or has run out already waits here for the next one.
   let x = st.caller(q).valueOr:
     q.reply.answerError(error.code, error.message)
     return
@@ -14699,7 +14701,9 @@ proc enterSrcRoute(st: State, q: Request) =
     st.srcRoutes[k] = r
   if not r.isTerminal:
     r.adoptSrcExpiry(q)
-    st.adoptSrcRemoteUse(r, q)
+    if not r.authority or st.op.isNil or st.op.passes == 0:
+      # Not again after the wait: it would undo the decision waited for.
+      st.adoptSrcRemoteUse(r, q)
   if r.isTerminal:
     # [SPEC RUNTIME l.3342, l.3548; RUN-1049] An ended route is never set back
     # to ready; its handles and links ended with it.
@@ -14707,7 +14711,9 @@ proc enterSrcRoute(st: State, q: Request) =
     return
   st.requireReady(q)
   st.requireSrcRouteOp(q, r)
-  q.reply.answer(Reply())
+  q.reply.answer(
+    Reply(remoteUseIssuedAt: r.remoteUseIssuedAt, remoteUseUntil: r.remoteUseUntil)
+  )
 
 proc materializeRemote(st: State, q: Request) =
   ## [G416, G573, G125 (b)] Attaches a link to a source-side remote route that

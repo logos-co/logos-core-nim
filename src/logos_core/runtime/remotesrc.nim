@@ -5838,8 +5838,9 @@ proc openRouteOnce(
       textC: rt,
       textD: targetKey,
       opening: pop.opening,
-      authIssuedAt: auth.issuedAt,
-      authUntil: auth.until,
+      # The session is bound by the decision that admitted the dial.
+      authIssuedAt: entered.remoteUseIssuedAt,
+      authUntil: entered.remoteUseUntil,
     )
   )
   if not recorded.ok:

@@ -4101,6 +4101,61 @@ when defined(posix) or defined(windows):
           check st.ticketOffers.load == 0
         o.leave()
 
+    test "[SPEC CA §8; RUNTIME §9.3.8, §9.3.16] an opening whose decision ran out before the engine had the route goes on with one more evaluation, and its session is bound by that one":
+      resetFake()
+      defer:
+        resetFake()
+      const ValidMs = 1_000 * Slow
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true))
+      defer:
+        p.finish()
+      let cfg = ScriptConfig(
+        server: partyB,
+        client: partyA,
+        mode: smProviderSession,
+        providerName: MeterModule,
+        providerRoot: p.meterRoot,
+        routeId: "r-late",
+      )
+      let control = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(control)
+      # At an address of its own: the bindings' decision does not answer for it.
+      let st = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(st)
+      control.movedPort.store(int(st.port))
+      let o = directOpener(p)
+      require o.connect(control.port) == Opt.some(ecOk)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, control.port, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      require establishOn(addr rb, "k-late", p.meterRoot, "p-scripted").code == ecOk
+      proc asked(): int =
+        received().countIt(it.what == "remote-use" and it.consumer == "c1")
+
+      let pauses = openPausesForTests()
+      setScript(allow("remote-use", "c1", validMs = ValidMs))
+      pauseOpenForTests(osPopped)
+      defer:
+        pauseOpenForTests(osNone)
+      o.begin("r-late")
+      require until(openPausesForTests() > pauses)
+      setScript()
+      let before = asked()
+      sleep(ValidMs + 100 * Slow)
+      pauseOpenForTests(osNone)
+      let code = o.finish()
+      check code == Opt.some(ecOk)
+      if code == Opt.some(ecOk):
+        check o.call().alive
+        o.letGo()
+      check asked() == before + 1
+      check st.ticketOffers.load == 1
+      o.leave()
+
     test "[SPEC RUNTIME §4.1, §9.3.16] an opening whose session ended before it was bound takes nothing of the next one: its end answers no caller that waits for that one":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC)

@@ -151,6 +151,9 @@ type
     remoteUseBinding*: seq[byte]
       ## [SPEC CA §3.7; RUNTIME §9.3.8] Exact deterministic-CBOR
       ## `remote_binding_input` for ongoing `remote_use_scope` verification.
+    remoteUseIssuedAt*: uint64
+    remoteUseUntil*: Opt[uint64]
+      ## [SPEC RUNTIME §9.3.8] The current `remote_use_scope` decision's validity.
     remoteUseMono*: Opt[int64]
       ## [SPEC RUNTIME §9.3.8; Owner A4] Monotonic nanoseconds deadline for the
       ## current `remote_use_scope` decision's `valid_until`.

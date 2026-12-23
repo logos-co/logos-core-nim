@@ -1468,6 +1468,10 @@ type
     pending*: bool ## rqCleanup
     bound*: bool ## rqAuthorityState: a Capability Authority is bound
     generation*: uint64 ## rqAuthorityState: the binding generation
+    remoteUseIssuedAt*: uint64
+    remoteUseUntil*: Opt[uint64]
+      ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: the validity of the
+      ## remote_use_scope decision that admitted the dial
     capture*: CallCapture
       ## rqRc, rqRcPrecheck: what the applied Runtime Control decision
       ## requires the caller to record (`callaudit.nim`); empty: nothing
