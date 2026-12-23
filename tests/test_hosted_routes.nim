@@ -63,7 +63,7 @@ when defined(posix) or defined(windows):
     ../src/logos_core/testing/generated/[bulk_module_calls, bulk_module_types],
     logos_sdk/testing/generated/[meter_module_calls, meter_module_types]
   import ./support/trnowner except Provider, now, binding, issue, live, release, gate
-  import ./support/[remotepair, scriptedtarget]
+  import ./support/[openraces, remotepair, scriptedtarget]
   from ../src/logos_core/testing/tls_fixtures import IdA, IdB, IdC, newParty, free
   from ../src/logos_core/host/selected import
     earlierInputOf, keepProvider, publishedBy, schemaAnswer, selectedFor
@@ -3245,6 +3245,79 @@ when defined(posix) or defined(windows):
       check codeIn(c.run("release 1")) == Opt.some(ecOk)
       check codeIn(c.run("rrelease 0")) == Opt.some(ecOk)
       check p.src.stop("hp6").tryGet.state == msUnloaded
+
+    proc hostedOpener(p: RemotePair, c: ref Consumer, name: string): Opener =
+      ## The steps of the probe `c`, instance `name` of `p`'s source.
+      Opener(
+        consumer: name,
+        connect: proc(port: uint16): Opt[ErrorCode] =
+          codeIn(
+            c[].run(
+              "connect-remote-keep 0 " & hexOf(endpointBytes(p.dstParty.id, port)) & " " &
+                hexOf(p.rcRoot)
+            )
+          ),
+        control: proc(meth: string, params: seq[byte]): Opt[ErrorCode] =
+          codeIn(c[].run("rrc 0 " & meth & " " & hexOf(params))),
+        begin: proc(route: string) =
+          discard c[].run(
+            "aside rmaterialize 0 0 " & route & " " & hexOf(p.meterRoot) & " " &
+              hexOf(p.meterSchema)
+          ),
+        finish: proc(): Opt[ErrorCode] =
+          codeIn(c[].run("aside-end")),
+        call: proc(): tuple[code: Opt[ErrorCode], alive: bool] =
+          let line = c[].readVia(0, 1)
+          (codeIn(line), "scripted-provider-alive" in line),
+        letGo: proc() =
+          discard c[].run("release 0"),
+        leave: proc() =
+          discard c[].run("rrelease 0"),
+      )
+
+    test "[SPEC RUNTIME §9.3.8, §9.3.13, §9.3.16] whatever changes during any wait of a hosted consumer's first materialize_route holds for the route before its first call, and only an address the authority allowed is contacted":
+      resetFake()
+      defer:
+        resetFake()
+      let (pA, pB, pC) = (newParty(IdA), newParty(IdB), newParty(IdC))
+      defer:
+        pA.free()
+        pB.free()
+        pC.free()
+      let rw = work / "remote-hosted-7"
+      let rs = shortBase / "rh7"
+      createDir(rw)
+      createDir(rs)
+      let p = newRemotePair(
+        rw, rs, pA, pB, pC, PairOpts(srcFakeCa: true, withModuleHost: true)
+      )
+      defer:
+        p.finish()
+      let cfg = ScriptConfig(
+        server: pB,
+        client: pA,
+        mode: smProviderSession,
+        providerName: MeterModule,
+        providerRoot: p.meterRoot,
+      )
+      let control = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(control)
+      let first = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(first)
+      let second = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(second)
+      let c = new Consumer
+      c[] = remoteProbe(p, rw, "hp7")
+      var world = OpenWorld(p: p, control: control, first: first, second: second)
+      let o = hostedOpener(p, c, "hp7")
+      for change in OpenChange:
+        for wait in OpenWait:
+          checkpoint $change & " during " & $wait
+          check openCase(world, o, wait, change) == newSeq[string]()
+      check p.src.stop("hp7").tryGet.state == msUnloaded
 
     test "[SPEC RUNTIME §9.3.16] Phase 3C same-Runtime local-transport materialize_route handle renews in place past predecessor expiry and omits session":
       resetFake()

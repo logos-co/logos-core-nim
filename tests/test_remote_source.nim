@@ -30,7 +30,7 @@ when defined(posix) or defined(windows):
       [modulehostbuild, remotebuild, shortdir, slowdown, tls_fixtures]
   from ../src/logos_core/remote/failfold import FoldWindowMs
   from ../src/logos_core/transport/tls/params import FailureCause, HandshakeFailure
-  import ./support/[fakeca, remotepair, scriptedtarget]
+  import ./support/[fakeca, openraces, remotepair, scriptedtarget]
   when defined(windows):
     import ./support/winproc
 
@@ -3513,6 +3513,176 @@ when defined(posix) or defined(windows):
       let readReq = encode(MeterReadRequest(channel: 1)).tryGet
       let onH2 = callRoute(addr h2, "read", readReq)
       check onH2.code == ecModule and "scripted-provider-alive" in onH2.msg
+
+  suite "run.remote_source: what changes while a route is opened (RUNTIME §9.3.8, §9.3.13, §9.3.16; TRANSPORT §8.1.1)":
+    type
+      OpenArg = object
+        rb: ptr LogosRuntimeControlBinding
+        route: cstring
+        root: Digest
+        schema: ptr seq[byte]
+        h: ptr LogosRouteHandle
+        code: ptr Atomic[int]
+
+      DirectOpening = ref object ## The state of `directOpener`'s steps.
+        rb: LogosRuntimeControlBinding
+        h: LogosRouteHandle
+        route: string
+        code: Atomic[int]
+        thread: Thread[OpenArg]
+
+    proc openWorker(a: OpenArg) {.thread.} =
+      a.code[].store(ord(materializeOn(a.rb, $a.route, a.root, a.schema[], a.h[]).code))
+
+    proc directOpener(p: RemotePair): Opener =
+      ## The steps of `p`'s consumer c1, a module in this process.
+      let d = DirectOpening()
+      Opener(
+        consumer: "c1",
+        connect: proc(port: uint16): Opt[ErrorCode] =
+          Opt.some(connectRem(p.c1Rc, partyB.id, port, p.rcRoot, d.rb).code),
+        control: proc(meth: string, params: seq[byte]): Opt[ErrorCode] =
+          Opt.some(rcCall(addr d.rb, meth, params).code),
+        begin: proc(route: string) =
+          d.route = route
+          d.h = LogosRouteHandle()
+          createThread(
+            d.thread,
+            openWorker,
+            OpenArg(
+              rb: addr d.rb,
+              route: cstring(d.route),
+              root: p.meterRoot,
+              schema: addr p.meterSchema,
+              h: addr d.h,
+              code: addr d.code,
+            ),
+          ),
+        finish: proc(): Opt[ErrorCode] =
+          joinThread(d.thread)
+          Opt.some(ErrorCode(d.code.load)),
+        call: proc(): tuple[code: Opt[ErrorCode], alive: bool] =
+          let r =
+            callRoute(addr d.h, "read", encode(MeterReadRequest(channel: 1)).tryGet)
+          (Opt.some(r.code), "scripted-provider-alive" in r.msg),
+        letGo: proc() =
+          d.h.vtable.release(addr d.h),
+        leave: proc() =
+          d.rb.vtable.release(addr d.rb),
+      )
+
+    test "[SPEC RUNTIME §9.3.8, §9.3.13, §9.3.16] whatever changes during any wait of a first materialize_route holds for the route before its first call, and only an address the authority allowed is contacted":
+      resetFake()
+      defer:
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true))
+      defer:
+        p.finish()
+      let cfg = ScriptConfig(
+        server: partyB,
+        client: partyA,
+        mode: smProviderSession,
+        providerName: MeterModule,
+        providerRoot: p.meterRoot,
+      )
+      let control = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(control)
+      let first = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(first)
+      let second = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(second)
+      var world = OpenWorld(p: p, control: control, first: first, second: second)
+      let o = directOpener(p)
+      for change in OpenChange:
+        for wait in OpenWait:
+          checkpoint $change & " during " & $wait
+          check openCase(world, o, wait, change) == newSeq[string]()
+
+    test "[SPEC TRANSPORT §8.1.1; RUNTIME §9.3.16] a route renewed while its session is opened is opened with the renewal's ticket, since its Runtime refuses the older one":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC)
+      defer:
+        p.finish()
+      let o = directOpener(p)
+      require o.connect(p.dstPort) == Opt.some(ecOk)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      let made = establishOn(addr rb, "k-renewed", p.meterRoot, p.meterP)
+      require made.code == ecOk
+      let route = made.routes[0].route
+      let pauses = openPausesForTests()
+      pauseOpenForTests(osPopped)
+      defer:
+        pauseOpenForTests(osNone)
+      o.begin(route)
+      check until(openPausesForTests() > pauses)
+      check rcCall(
+        addr rb,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(request_key: "k-renewal", route: route)
+        ).tryGet,
+      ).code == ecOk
+      pauseOpenForTests(osNone)
+      check o.finish() == Opt.some(ecOk)
+      check o.call().code == Opt.some(ecOk)
+      check p.dst.diagnostics().countIt("its decision was replaced" in it) == 1
+      o.letGo()
+      o.leave()
+
+    test "[SPEC TRANSPORT §8.1.1; RUNTIME §9.3.16] a refused session Hello leaves the route ready: its next renewal's ticket opens one":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC)
+      defer:
+        p.finish()
+      let st = startScriptedTarget(
+        ScriptConfig(
+          server: partyB,
+          client: partyA,
+          mode: smProviderSession,
+          providerName: MeterModule,
+          providerRoot: p.meterRoot,
+          routeId: "r-refused",
+        )
+      )
+      defer:
+        stopScriptedTarget(st)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      require establishOn(addr rb, "k-refused", p.meterRoot, "p-scripted").code == ecOk
+      st.refuseProvHello.store(true)
+      var h: LogosRouteHandle
+      check materializeOn(addr rb, "r-refused", p.meterRoot, p.meterSchema, h).code ==
+        ecNotAuthorised
+      # Its ticket is spent, and nothing but a renewal gives another.
+      check materializeOn(addr rb, "r-refused", p.meterRoot, p.meterSchema, h).code ==
+        ecNotReady
+      check st.ticketOffers.load == 1
+      st.refuseProvHello.store(false)
+      check rcCall(
+        addr rb,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "k-refused-renewal", route: "r-refused"
+          )
+        ).tryGet,
+      ).code == ecOk
+      require materializeOn(addr rb, "r-refused", p.meterRoot, p.meterSchema, h).code ==
+        ecOk
+      defer:
+        h.vtable.release(addr h)
+      let r = callRoute(addr h, "read", encode(MeterReadRequest(channel: 1)).tryGet)
+      check "scripted-provider-alive" in r.msg
+      check st.ticketOffers.load == 2
 
   for p in [partyA, partyB, partyC]:
     p.free()

@@ -961,6 +961,29 @@ when defined(posix) or defined(windows):
       rc.close()
       f.finish()
 
+    test "[SPEC TRANSPORT §8.1.1] a ticket opens no session once a renewal replaced its decision; the route stays ready, and the renewal's ticket opens one":
+      let f = newFx()
+      var rc = f.rcOpen()
+      let routes = rc.established("k1")
+      let route = routes[0].route
+      let (rcode, renewed) = rc.renew("k2", route)
+      check rcode == ecOk
+      check renewed.ticketOf != routes[0].ticketOf
+      let (old, s) = f.session(routes[0].ticketOf)
+      check old == ecNotAuthorised
+      var k = s
+      check k.s.endOf().ended
+      check f.seen(" for route " & route & " was refused (hrState: its decision was ")
+      let rec = f.e.routeOf(route)
+      check rec.isSome and rec.get.failure.isNone
+      let (now, s2) = f.session(renewed.ticketOf)
+      check now == ecOk
+      var k2 = s2
+      check k2.read(4).ok
+      k2.close()
+      rc.close()
+      f.finish()
+
     test "[RUN-0539] [RUN-0591] [TRN-0207] [TRN-0230] [DECISIONS G570] the session is bound to its connection's tls-exporter value, one session per connection, and its loss is recorded as such":
       let f = newFx()
       var rc = f.rcOpen()

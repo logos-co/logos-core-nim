@@ -68,6 +68,32 @@ when defined(lcnTestHooks):
   proc resetRemoteSrcWallOffsetMsForTests*() =
     wallOffsetMsForTests.store(0'i64, moRelease)
 
+  type OpenStage* = enum
+    ## Where `openRouteSession` is between two of its waits.
+    osNone
+    osDecided ## the evaluation answered; before the ticket is taken
+    osPopped ## the ticket is taken; before the engine hears of the opening
+    osOpened ## the session is recorded; before it is materialized
+
+  var
+    openPauseForTests: Atomic[int]
+    openPausedForTests: Atomic[int]
+
+  proc pauseOpenForTests*(at: OpenStage) =
+    ## The openings that reach `at` from now on stay there until this is called
+    ## again, with `osNone` to let them go on.
+    openPauseForTests.store(ord(at), moRelease)
+
+  proc openPausesForTests*(): int =
+    ## How many openings stayed at a stage so far.
+    openPausedForTests.load(moAcquire)
+
+  proc atOpenStage(s: OpenStage) =
+    if openPauseForTests.load(moAcquire) == ord(s):
+      discard openPausedForTests.fetchAdd(1, moAcquireRelease)
+      while openPauseForTests.load(moAcquire) == ord(s):
+        sleep(1)
+
 type
   BindingPhase = enum
     bpOpen
@@ -116,6 +142,9 @@ type
     expiresAt: Opt[uint64]
     sessionExpiresAt: Opt[uint64]
     sessionValidForMs: Opt[uint64]
+    rev: uint64 ## the route's `rev`
+    again: bool
+      ## the route or the authority changed since the caller looked: it starts over
     gate: ptr CbGate ## a reference the caller drops
 
   PendingCall = ref object
@@ -276,6 +305,15 @@ type
     expiresAtMono: Opt[MonoTime]
     pendingRenewal: PendingSessionRenewal
 
+  PoppedState = object
+    ## The state of a route its ticket was taken in: what the session it opens
+    ## is bound to, whatever a renewal makes of the route meanwhile.
+    rev: uint64
+    binding: seq[byte]
+    expiresAt: Opt[uint64]
+    expiresObservedWallMs: uint64
+    expiresObservedMono: MonoTime
+
   RemoteSourceRoute* = ref object
     routeId*: string
     consumer*: string
@@ -312,10 +350,14 @@ type
     openAssocId*: uint64
       ## [SPEC RUNTIME §9.3.9.2] non-zero for Open Admission routes: owning `OpenAssoc.id`
     openExportBytes*: seq[byte]
+    rev*: uint64
+      ## Which state of the route this is: raised with every replacement of its
+      ## record. What a step read before a wait holds while it is unchanged.
     state*: RouteState
     sessions*: seq[tuple[run, connId: uint64]]
     live*: LiveRemoteSession
     opening*: bool
+    popped: PoppedState ## of the last ticket taken
     openWaiters*: seq[ptr Channel[SrcReply]]
 
   OpenedSession* = object
@@ -327,16 +369,12 @@ type
     localTicket*: seq[byte]
     provider*: string
     accessBytes*: seq[byte]
-    expiresAt*: Opt[uint64]
+    expiresAt*: Opt[uint64] ## the route's, in its state `routeRev`
+    routeRev*: uint64
     sessionExpiresAt*: Opt[uint64]
     sessionValidForMs*: Opt[uint64]
     run*: uint64
     connId*: uint64
-    remoteUseTarget*: string
-    remoteUseBinding*: seq[byte]
-    remoteUseIssuedAt*: uint64
-    remoteUseUntil*: Opt[uint64]
-    remoteUseGrants*: seq[string]
 
   AsyncEntry = ref object
     ## [SPEC INTERFACE §2.9.1; G710] One prepared call. The actor thread orders
@@ -375,6 +413,7 @@ type
     bid, openAssocId, authSeq: uint64
     run, connId, revision, targetExpiresAt: uint64
     expiresAt: Opt[uint64]
+    routeRev: uint64 ## the state of the route `expiresAt` is of
     target: string
     root: Digest
     bindingBytes: seq[byte]
@@ -461,6 +500,7 @@ type
     userData: pointer
     exempt: bool
     authSeq: uint64
+    rev: uint64
     authIssuedAt: uint64
     authUntil: Opt[uint64]
     verdict: AuthVerdict
@@ -503,6 +543,7 @@ type
     sessionRunByConn: Table[(uint64, uint64), string] ## (run, connId) -> targetRuntime
     sessionByConn: Table[(uint64, uint64), RemoteSourceRoute]
     routes: Table[(string, string), RemoteSourceRoute] ## (consumer, routeId)
+    routeRev: uint64 ## the last `RemoteSourceRoute.rev` given
     asyncs: Table[uint64, AsyncEntry]
     lanes: Table[(string, string), array[LaneKind, ptr CbLane]]
       ## [G710] by (consumer, attempt)
@@ -840,10 +881,13 @@ proc authorize(
   grants: seq[string],
   error: EngineError,
   by: Opt[string],
+  seq: uint64,
 ] =
   ## [SPEC CA §3.7; RUNTIME §9.3.8; PLAN-C1] One evaluation of the consumer's
   ## `remote_use_scope` for exact `bindingBytes`. The outcome decides, never a
   ## code. `by` is the evaluation's decision; none when nothing was evaluated.
+  ## `seq`: the authority changes it is known to be as new as.
+  result.seq = r.authSeqAtomic.load(moAcquire)
   let rep = r.engine.call(
     plumbing.Request(
       kind: rqConnectRemoteAuth,
@@ -927,6 +971,7 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
             route: j.route,
             conn: inst.sharedConn,
             expiresAt: inst.expiresAt,
+            routeRev: inst.rev,
             sessionContinued: true,
             sessionExpiresAt: inst.sessionExpiresAt,
             sessionValidForMs: inst.sessionValidForMs,
@@ -935,6 +980,7 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
             remoteUseIssuedAt: a.issuedAt,
             remoteUseUntil: a.until,
             remoteUseGrants: a.grants,
+            authSeq: a.seq,
           )
         )
       elif inst.ok and inst.expiresAt.isSome and r.engine != nil:
@@ -945,6 +991,7 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
             attempt: j.attempt,
             route: j.route,
             expiresAt: inst.expiresAt,
+            routeRev: inst.rev,
             sessionContinued: false,
           )
         )
@@ -967,6 +1014,7 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
             attempt: j.attempt,
             route: j.route,
             expiresAt: j.expiresAt,
+            routeRev: j.routeRev,
             sessionContinued: false,
           )
         )
@@ -1778,7 +1826,8 @@ proc completePendingRenewal(
           ok: true,
           bytes: enc.get,
           textA: p.routeId,
-          expiresAt: p.baseResp.route.expires_at,
+          expiresAt: p.route.expiresAt,
+          rev: p.route.rev,
         ),
       )
     else:
@@ -1786,7 +1835,7 @@ proc completePendingRenewal(
   elif p.asyncId.isSome:
     let a = st.asyncs.getOrDefault(p.asyncId.get)
     if a != nil and not a.posted:
-      if enc.isOk and p.baseResp.route.expires_at.isSome and r.engineStarted:
+      if enc.isOk and p.route.expiresAt.isSome and r.engineStarted:
         r.postEngine(
           EngineJob(
             updateRouteExpiry: true,
@@ -1794,7 +1843,8 @@ proc completePendingRenewal(
             attempt: p.attempt,
             route: p.routeId,
             asyncId: p.asyncId.get,
-            expiresAt: p.baseResp.route.expires_at,
+            expiresAt: p.route.expiresAt,
+            routeRev: p.route.rev,
             respBytes: enc.get,
           )
         )
@@ -1990,6 +2040,7 @@ proc handleAsyncResponse(
         route: kept.textA,
         asyncId: a.id,
         expiresAt: kept.expiresAt,
+        routeRev: kept.rev,
         respBytes: (if kept.bytes.len > 0: kept.bytes else: outcome.get),
       )
     )
@@ -2296,6 +2347,10 @@ func otherRuntimes(): InvocationFailure =
     message: Opt.some("the route identifier is already held at another Runtime"),
   )
 
+proc nextRev(st: var ActorState): uint64 =
+  inc st.routeRev
+  st.routeRev
+
 proc retainRoute(
     st: var ActorState,
     consumer, attempt, targetRuntime, rcHost, rcServerName: string,
@@ -2365,6 +2420,7 @@ proc retainRoute(
   let obsMono = getMonoTime()
   if existing != nil:
     wipe(existing.ticket)
+    existing.rev = st.nextRev()
     existing.targetRcHost = rcHost
     existing.targetRcPort = rcPort
     existing.targetRcServerName = rcServerName
@@ -2423,6 +2479,7 @@ proc retainRoute(
       openAssocId: (if openAssoc != nil: openAssoc.id else: 0'u64),
       openExportBytes: (if openAssoc != nil: openAssoc.exportBytes
       else: @[]),
+      rev: st.nextRev(),
       state: rtReady,
     )
     if openAssoc != nil:
@@ -2474,6 +2531,7 @@ proc keepReplayed(
     descProvider: rec.module,
     descRuntime: targetRuntime,
     ticketSpent: true,
+    rev: st.nextRev(),
     state: rtReady,
   )
   ok()
@@ -2570,8 +2628,13 @@ proc intercept(
         return SrcReply(ok: false, failure: kept.error)
       let enc = encodeRenewOutcome(resp, unconfirmedOutcome()).valueOr:
         return SrcReply(ok: false, failure: error)
+      let held = st.routes.getOrDefault((b.consumer, resp.route.route))
       return SrcReply(
-        ok: true, bytes: enc, textA: resp.route.route, expiresAt: resp.route.expires_at
+        ok: true,
+        bytes: enc,
+        textA: resp.route.route,
+        expiresAt: resp.route.expires_at,
+        rev: (if held != nil: held.rev else: 0'u64),
       )
     let kept = st.retainRoute(
       b.consumer,
@@ -2613,6 +2676,7 @@ proc intercept(
           bytes: enc,
           textA: resp.route.route,
           expiresAt: resp.route.expires_at,
+          rev: sr.rev,
         )
       let frame = started.get
       let startMono = getMonoTime()
@@ -2643,7 +2707,11 @@ proc intercept(
       return SrcReply(ok: false, failure: error)
     resp.route.wipeTicket()
     return SrcReply(
-      ok: true, bytes: enc, textA: resp.route.route, expiresAt: resp.route.expires_at
+      ok: true,
+      bytes: enc,
+      textA: resp.route.route,
+      expiresAt: resp.route.expires_at,
+      rev: (if sr != nil: sr.rev else: 0'u64),
     )
   of "close_route":
     let req = LogosNSRuntimeControlCloseRouteRequest.decode(reqBytes).valueOr:
@@ -4076,30 +4144,46 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         ),
       )
       return true
+    # [SPEC RUNTIME §9.3.8] The invocation binding of the session this caller
+    # gets: the live one's, the one being opened's, or the candidate's.
+    let invBinding =
+      if hasLive and sr.live.invBindingBytes.len > 0:
+        sr.live.invBindingBytes
+      elif sr.opening:
+        sr.popped.binding
+      elif sr.invBindingBytes.len > 0:
+        sr.invBindingBytes
+      else:
+        encodeBindingInput(
+          sr.descRuntime, sr.descHost, sr.descPort, sr.descServerName, routeProfile
+        )
     if m.kind == smPeekRouteForSession:
-      # [SPEC RUNTIME §9.3.8] Return candidate invocation binding for per-address
-      # `remote_use_scope` check BEFORE spending the ticket or dialing.
-      let invBinding =
-        if hasLive and sr.live.invBindingBytes.len > 0:
-          sr.live.invBindingBytes
-        elif sr.invBindingBytes.len > 0:
-          sr.invBindingBytes
-        else:
-          encodeBindingInput(
-            sr.descRuntime,
-            sr.descHost,
-            sr.descPort,
-            sr.descServerName,
-            (if sr.descProfile.len > 0: sr.descProfile else: RemoteTlsTcp),
-          )
+      # Returned for the per-address `remote_use_scope` check BEFORE spending
+      # the ticket or dialing.
       answer(
         m.reply,
         SrcReply(
           ok: true,
           bytes: invBinding,
           textA: sr.descRuntime,
-          u64: st.authSeq,
+          rev: sr.rev,
           root: sr.targetRcRoot,
+        ),
+      )
+      return true
+    if m.rev != sr.rev or m.bytesB != invBinding or
+        m.authSeq != r.authSeqAtomic.load(moAcquire):
+      # [SPEC RUNTIME §9.3.8, §9.3.13] The decision is not of this address, of
+      # this state of the route or of the authority's present state: nothing is
+      # claimed, and the ticket stays unspent.
+      answer(
+        m.reply,
+        SrcReply(
+          ok: false,
+          again: true,
+          failure: InvocationFailure(
+            code: ecNotReady, message: Opt.some("the remote route changed")
+          ),
         ),
       )
       return true
@@ -4115,6 +4199,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           textB: sr.descProvider,
           access: sr.access,
           expiresAt: sr.expiresAt,
+          rev: sr.rev,
           sessionExpiresAt: sr.live.expiresAtWallMs,
           sessionValidForMs: monoRemainingMs(sr.live.expiresAtMono, getMonoTime()),
         ),
@@ -4127,6 +4212,13 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       m.reply = nil
       return true
     sr.opening = true
+    sr.popped = PoppedState(
+      rev: sr.rev,
+      binding: invBinding,
+      expiresAt: sr.expiresAt,
+      expiresObservedWallMs: sr.expiresObservedWallMs,
+      expiresObservedMono: sr.expiresObservedMono,
+    )
     var tk = move sr.ticket
     sr.ticket.setLen(0)
     sr.ticketSpent = true
@@ -4149,6 +4241,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         port: sr.descPort,
         access: sr.access,
         expiresAt: sr.expiresAt,
+        rev: sr.rev,
         list: @[sr.descServerName],
       ),
     )
@@ -4161,7 +4254,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       sr.opening = false
       let f = sr.endedFailure
       wakeOpenWaiters(sr, SrcReply(ok: false, code: f.code, failure: f))
-      answer(m.reply, SrcReply(ok: false, code: f.code, failure: f))
+      answer(m.reply, SrcReply(ok: false, flag: true, code: f.code, failure: f))
       return true
     var sessWall = Opt.none(uint64)
     var sessValid = Opt.none(uint64)
@@ -4173,7 +4266,9 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           Opt.some(m.u64c)
         else:
           Opt.none(uint64)
-      var effWall = sr.expiresAt
+      # [SPEC RUNTIME §9.3.16] The expiry its ticket came with: a renewal since
+      # continues a session only through a `SessionRenewal` on it.
+      var effWall = sr.popped.expiresAt
       if certDl.isSome:
         effWall =
           if effWall.isSome:
@@ -4208,12 +4303,12 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
             effWall.get - wNow
           else:
             0'u64
-        if sr.expiresAt.isSome:
+        if sr.popped.expiresAt.isSome:
           rem = min(
             rem,
             clampedRemainingMs(
-              sr.expiresAt.get, wNow, sr.expiresObservedWallMs, sr.expiresObservedMono,
-              mNow,
+              sr.popped.expiresAt.get, wNow, sr.popped.expiresObservedWallMs,
+              sr.popped.expiresObservedMono, mNow,
             ),
           )
         if certDl.isSome:
@@ -4261,7 +4356,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         connId: m.u64b,
         open: true,
         renewal: callerRenewal(enabled = true),
-        invBindingBytes: (if m.bytesA.len > 0: m.bytesA else: sr.invBindingBytes),
+        invBindingBytes: sr.popped.binding,
         certDeadlineMs: certDl,
         certObservedWallMs: wNow,
         certObservedMono: mNow,
@@ -4273,7 +4368,13 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       sr.sessions.add((m.u64, m.u64b))
     answer(
       m.reply,
-      SrcReply(ok: true, sessionExpiresAt: sessWall, sessionValidForMs: sessValid),
+      SrcReply(
+        ok: true,
+        expiresAt: (if sr != nil: sr.expiresAt else: Opt.none(uint64)),
+        rev: (if sr != nil: sr.rev else: 0'u64),
+        sessionExpiresAt: sessWall,
+        sessionValidForMs: sessValid,
+      ),
     )
   of smBindSessionConn:
     let sr = st.routes.getOrDefault((m.textA, m.textB))
@@ -4303,6 +4404,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
             textB: sr.descProvider,
             access: sr.access,
             expiresAt: sr.expiresAt,
+            rev: sr.rev,
             sessionExpiresAt: sr.live.expiresAtWallMs,
             sessionValidForMs: monoRemainingMs(sr.live.expiresAtMono, getMonoTime()),
           ),
@@ -4316,6 +4418,11 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     answer(m.reply, SrcReply(ok: true))
   of smCancelOpenSession:
     let sr = st.routes.getOrDefault((m.textA, m.textB))
+    # [SPEC RUNTIME §9.3.16; TRANSPORT §8.1.1] A renewal since the ticket was
+    # taken left another one, and its Runtime refuses the older.
+    let again =
+      sr != nil and sr.state == rtReady and sr.rev != sr.popped.rev and
+      not sr.ticketSpent
     if sr != nil:
       sr.opening = false
       if m.u64 != 0 and sr.live != nil and sr.live.run == m.u64 and
@@ -4331,12 +4438,17 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         sr,
         SrcReply(
           ok: false,
+          again: again,
           code: code,
           msg: msg,
           failure: InvocationFailure(code: code, message: Opt.some(msg)),
         ),
       )
-    answer(m.reply, SrcReply(ok: true))
+    if sr != nil and sr.state != rtReady:
+      let f = sr.endedFailure
+      answer(m.reply, SrcReply(ok: true, flag: true, code: f.code))
+    else:
+      answer(m.reply, SrcReply(ok: true, again: again))
   of smLinkClosed:
     r.forgetClosedConn(m.u64)
     let sr = st.routes.getOrDefault((m.textA, m.textB))
@@ -4457,6 +4569,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           flag: false,
           bytes: enc,
           expiresAt: (if sr != nil: sr.expiresAt else: Opt.none(uint64)),
+          rev: (if sr != nil: sr.rev else: 0'u64),
         ),
       )
       return true
@@ -4476,6 +4589,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         bytes: enc,
         sharedConn: sr.live.tportConn,
         expiresAt: sr.expiresAt,
+        rev: sr.rev,
         sessionExpiresAt: Opt.some(effWallMs),
         sessionValidForMs: Opt.some(validForMs),
       ),
@@ -4857,6 +4971,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       localMaterializable: true,
       facadeProvider: facadeProvider,
       targetKey: targetKey,
+      rev: st.nextRev(),
       state: rtReady,
     )
     answer(m.reply, SrcReply(ok: true))
@@ -4960,6 +5075,7 @@ proc interceptRcResponse(
           route: ans.textA,
           conn: inst.sharedConn,
           expiresAt: inst.expiresAt,
+          routeRev: inst.rev,
           sessionContinued: true,
           sessionExpiresAt: inst.sessionExpiresAt,
           sessionValidForMs: inst.sessionValidForMs,
@@ -4968,6 +5084,7 @@ proc interceptRcResponse(
           remoteUseIssuedAt: auth.issuedAt,
           remoteUseUntil: auth.until,
           remoteUseGrants: auth.grants,
+          authSeq: auth.seq,
         )
       )
     elif inst.expiresAt.isSome and r.engine != nil:
@@ -4978,6 +5095,7 @@ proc interceptRcResponse(
           attempt: attempt,
           route: ans.textA,
           expiresAt: inst.expiresAt,
+          routeRev: inst.rev,
           sessionContinued: false,
         )
       )
@@ -4991,6 +5109,7 @@ proc interceptRcResponse(
         attempt: attempt,
         route: ans.textA,
         expiresAt: ans.expiresAt,
+        routeRev: ans.rev,
         sessionContinued: false,
       )
     )
@@ -5337,18 +5456,36 @@ proc releaseBinding*(r: RemoteSrc, bid: uint64, gate: ptr CbGate = nil) =
 
 # Materializing remote routes (C5; RUN-0532, RUN-0535, RUN-0538, TRN-0209/0222/0231) ---------
 
-proc openRouteSession*(
+const OpenTries = 8
+  ## [IMPL; G-TBD] How often one `materialize_route` starts over because the
+  ## route or the authority changed under it (the engine's `MaxPasses`).
+
+proc closeEngineRoute(
+    r: RemoteSrc, consumer, attempt, routeId: string, code: ErrorCode
+) =
+  if r.engine != nil:
+    discard r.engine.call(
+      plumbing.Request(
+        kind: rqCloseRemoteRoute,
+        origin: moduleOrigin(consumer),
+        attempt: attempt,
+        route: routeId,
+        code: code,
+      )
+    )
+
+proc openRouteOnce(
     r: RemoteSrc,
     consumer, attempt, routeId: string,
     expectedRoot: Digest,
     schema: openArray[byte],
     targetRuntime: string,
     fromLocal: bool,
+    again: var bool,
 ): Result[OpenedSession, InvocationFailure] =
-  if not r.enter():
-    return err(closingRefusal().failure)
-  defer:
-    r.leave()
+  ## One try of `openRouteSession`. What it reads of the route before a wait is
+  ## checked again after it; `again`: it had changed, and nothing is left of
+  ## this try.
   # [SPEC RUNTIME §9.3.8] Check per-candidate invocation address `remote_use_scope`
   # BEFORE popping the one-time ticket or dialing the remote provider address!
   let peek = r.ask(
@@ -5364,7 +5501,6 @@ proc openRouteSession*(
   )
   if not peek.ok:
     return err(peek.failure)
-  let seqBefore = r.authSeqAtomic.load(moAcquire)
   let auth = r.authorize(consumer, attempt, peek.textA, peek.root, peek.bytes)
   if auth.verdict != avAllow:
     return err(
@@ -5375,6 +5511,8 @@ proc openRouteSession*(
         ),
       )
     )
+  when defined(lcnTestHooks):
+    atOpenStage(osDecided)
   var pop = r.ask(
     SrcMsg(
       kind: smPopRouteForSession,
@@ -5384,13 +5522,17 @@ proc openRouteSession*(
       flag: fromLocal,
       root: expectedRoot,
       bytesA: @schema,
-      authSeq: seqBefore,
-      authIssuedAt: auth.issuedAt,
-      authUntil: auth.until,
+      bytesB: peek.bytes,
+      rev: peek.rev,
+      authSeq: auth.seq,
     )
   )
   if not pop.ok:
+    again = pop.again
     return err(pop.failure)
+  when defined(lcnTestHooks):
+    if not pop.flag:
+      atOpenStage(osPopped)
   if pop.flag:
     # [SPEC RUNTIME §4.1 l.742-744] Reusing an existing live remote provider
     # session for `(consumer, route)`: no second dial or Hello.
@@ -5402,15 +5544,11 @@ proc openRouteSession*(
         provider: pop.textB,
         accessBytes: accBytes,
         expiresAt: pop.expiresAt,
+        routeRev: pop.rev,
         sessionExpiresAt: pop.sessionExpiresAt,
         sessionValidForMs: pop.sessionValidForMs,
         run: pop.u64,
         connId: pop.u64b,
-        remoteUseTarget: peek.textA,
-        remoteUseBinding: peek.bytes,
-        remoteUseIssuedAt: auth.issuedAt,
-        remoteUseUntil: auth.until,
-        remoteUseGrants: auth.grants,
       )
     )
   var openingClaimed = true
@@ -5420,7 +5558,7 @@ proc openRouteSession*(
   var openedConn = 0'u64
   defer:
     if openingClaimed:
-      discard r.ask(
+      let left = r.ask(
         SrcMsg(
           kind: smCancelOpenSession,
           u64: openedRun,
@@ -5431,6 +5569,10 @@ proc openRouteSession*(
           textC: failMsg,
         )
       )
+      again = left.again
+      if left.flag:
+        # Its end may have passed the engine before the route was entered there.
+        r.closeEngineRoute(consumer, attempt, routeId, left.code)
   var ticket = move pop.bytes
   defer:
     wipe(ticket)
@@ -5445,13 +5587,36 @@ proc openRouteSession*(
       ""
   let port = pop.port
   let access = pop.access
-  let expiresAt = pop.expiresAt
   let routeProfile = if pop.textF.len > 0: pop.textF else: RemoteTlsTcp
   let isOpen = routeProfile == RemoteOpenTlsTcp
   let openControlRun = pop.u64
   let openControlConnId = pop.u64b
   let openAdmRefBytes = move pop.bytesC
   let openExpBytes = move pop.bytesD
+  # [SPEC RUNTIME §9.3.8] The Runtime knows the route before it is dialed: what
+  # the authority changes from here on applies to it before its first call.
+  let entered = r.engine.call(
+    plumbing.Request(
+      kind: rqEnterSrcRoute,
+      origin: moduleOrigin(consumer),
+      attempt: attempt,
+      route: routeId,
+      module: provider,
+      root: expectedRoot,
+      expiresAt: pop.expiresAt,
+      routeRev: pop.rev,
+      remoteUseTarget: peek.textA,
+      remoteUseBinding: peek.bytes,
+      remoteUseIssuedAt: auth.issuedAt,
+      remoteUseUntil: auth.until,
+      remoteUseGrants: auth.grants,
+      authSeq: auth.seq,
+    )
+  )
+  if entered.error.isSome:
+    failCode = entered.error.get.code
+    failMsg = entered.error.get.message
+    return err(InvocationFailure(code: failCode, message: Opt.some(failMsg)))
   let acq = r.sup.acquireTarget(rt, key = targetKey).valueOr:
     failCode = error.code
     failMsg = error.message
@@ -5547,7 +5712,6 @@ proc openRouteSession*(
       textB: routeId,
       textC: rt,
       textD: targetKey,
-      bytesA: peek.bytes,
       authIssuedAt: auth.issuedAt,
       authUntil: auth.until,
     )
@@ -5557,9 +5721,13 @@ proc openRouteSession*(
       discard fdClose(legFd)
     wipe(localTicket)
     openingClaimed = false # smRecordSession already cleared opening & woke waiters
+    if recorded.flag:
+      r.closeEngineRoute(consumer, attempt, routeId, recorded.code)
     return err(recorded.failure)
   let accBytes = encode(access).get(newSeq[byte]())
   openingClaimed = false
+  when defined(lcnTestHooks):
+    atOpenStage(osOpened)
   ok(
     OpenedSession(
       reused: false,
@@ -5570,16 +5738,40 @@ proc openRouteSession*(
       localTicket: move localTicket,
       provider: provider,
       accessBytes: accBytes,
-      expiresAt: expiresAt,
+      expiresAt: recorded.expiresAt,
+      routeRev: recorded.rev,
       sessionExpiresAt: recorded.sessionExpiresAt,
       sessionValidForMs: recorded.sessionValidForMs,
       run: run,
       connId: connId,
-      remoteUseTarget: peek.textA,
-      remoteUseBinding: peek.bytes,
-      remoteUseIssuedAt: auth.issuedAt,
-      remoteUseUntil: auth.until,
-      remoteUseGrants: auth.grants,
+    )
+  )
+
+proc openRouteSession*(
+    r: RemoteSrc,
+    consumer, attempt, routeId: string,
+    expectedRoot: Digest,
+    schema: openArray[byte],
+    targetRuntime: string,
+    fromLocal: bool,
+): Result[OpenedSession, InvocationFailure] =
+  ## A provider session of the route: the live one, or one opened with its
+  ## ticket at the address the consumer is authorized to use now.
+  if not r.enter():
+    return err(closingRefusal().failure)
+  defer:
+    r.leave()
+  for _ in 0 ..< OpenTries:
+    var again = false
+    let opened = r.openRouteOnce(
+      consumer, attempt, routeId, expectedRoot, schema, targetRuntime, fromLocal, again
+    )
+    if not again:
+      return opened
+  err(
+    InvocationFailure(
+      code: ecNotReady,
+      message: Opt.some("the remote route changed at every attempt to open it"),
     )
   )
 
@@ -6533,12 +6725,12 @@ proc beginStop*(r: RemoteSrc, consumer, attempt: string, deadline: MonoTime) =
     )
   )
 
-proc authorityChanged*(r: RemoteSrc) =
+proc authorityChanged*(r: RemoteSrc): uint64 =
   ## [SPEC CA l.893-899, l.929-943; RUNTIME §9.3.8] The Runtime processed a
   ## policy or grant change, or lost its authority: re-evaluate every live
-  ## binding.
+  ## binding. How many of them there were, for `Request.authSeq`.
   if r != nil:
-    discard r.authSeqAtomic.fetchAdd(1, moRelease)
+    result = r.authSeqAtomic.fetchAdd(1, moRelease) + 1
     r.tell(SrcMsg(kind: smAuthorityChanged))
 
 proc revokeRoute*(r: RemoteSrc, consumer, routeId: string) =
@@ -6585,6 +6777,10 @@ when defined(lcnTestHooks):
     ## [IMPL; G573] `closeAtTarget`'s calls still without an outcome: answered,
     ## refused or given up. Its record, if any, is written before it drops.
     r.closesOpen.load
+
+  proc authorityChangesForTests*(r: RemoteSrc): uint64 =
+    ## [G574] How many changes of the authority `r` has heard of.
+    r.authSeqAtomic.load(moAcquire)
 
 # Lifecycle ----------------------------------------------------------------------------------
 

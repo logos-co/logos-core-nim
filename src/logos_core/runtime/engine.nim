@@ -891,6 +891,9 @@ type
       ## [RUNTIME §9.3.8; CORE3B-F2] materialized remote routes queued for re-auth
     srcReauthWaiters: Table[(string, string), seq[SrcWaiter]]
       ## by (consumer, routeId): operations parked on remote_use_scope re-auth
+    srcAuthSeq: uint64
+      ## the authority changes `remotesrc` was told of: a `remote_use_scope`
+      ## decision of another `Request.authSeq` is not of the present authority
     srcTimed: HashSet[(string, string)]
       ## ready source-side remote routes with a `remote_use_scope` validity end
     srcProactive: HashSet[(string, string)]
@@ -9017,7 +9020,7 @@ proc remoteAuthorityChanged(st: State) =
   ## [G574] The `connect_remote` bindings depend on the authority as routes do;
   ## `remotesrc` evaluates them again.
   if st.shared.remoteSrc != nil and st.shared.remoteSrcHooks.authorityChanged != nil:
-    st.shared.remoteSrcHooks.authorityChanged(st.shared.remoteSrc)
+    st.srcAuthSeq = st.shared.remoteSrcHooks.authorityChanged(st.shared.remoteSrc)
 
 proc reauthRoutes(st: State, grant: string) =
   ## [SPEC CA l.931-944; CAP-0188, CAP-0359; S8b-2 interim (TF-33)] After a
@@ -10677,7 +10680,8 @@ proc openRouteAdmit(st: State, q: Request) =
     q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
     return
   st.expireIfDue(r)
-  if r.state != rtReady or r.reauth != raNone:
+  if r.state != rtReady or r.reauth != raNone or
+      (st.authorityMode and tb.decision != r.decisionId):
     q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
     return
   let l = st.remote.listener(key)
@@ -11452,6 +11456,10 @@ proc remoteRouteHello(st: State, q: Request) =
         (if r.failure.isSome: " (" & $r.failure.get & ")" else: "")
     elif r.reauth != raNone:
       cause = "the route awaits reauthorization"
+    elif st.authorityMode and b.decision != r.decisionId:
+      # [SPEC TRANSPORT §8.1.1] As at a renewal: a ticket is good for the
+      # decision it was issued under only.
+      cause = "its decision was replaced"
     var l = Opt.none(ListenerEntry)
     if cause.len == 0:
       l = st.remote.listener(key)
@@ -14617,12 +14625,80 @@ proc connectRemoteAuth(st: State, q: Request) =
   st.requireReady(q)
   q.reply.answer(Reply(answers: d))
 
+proc adoptSrcExpiry(r: Route, q: Request) =
+  ## [SPEC RUNTIME §9.3.16] The route's expiry as of the newest state of it that
+  ## was reported here: an opening may still bring the one from before a renewal.
+  if q.expiresAt.isSome and q.routeRev >= r.srcRev:
+    r.srcRev = q.routeRev
+    r.expiresAt = q.expiresAt
+
+proc adoptSrcRemoteUse(st: State, r: Route, q: Request) =
+  ## [SPEC RUNTIME §9.3.8] The `remote_use_scope` decision `q` brings. One taken
+  ## before the authority changed again authorizes nothing: a route without
+  ## another decision for this address is evaluated anew before its first use,
+  ## and any other stays as the change left it.
+  if q.remoteUseBinding.len == 0 or not st.authorityMode:
+    return
+  let k = (r.consumer, r.id)
+  let current = q.authSeq == st.srcAuthSeq
+  let first =
+    not r.authority or r.remoteUseBinding != q.remoteUseBinding or
+    r.remoteUseTarget != q.remoteUseTarget
+  if first:
+    inc r.reauthTry # an evaluation under way is of another address
+    st.srcProactive.excl(k)
+    r.authority = true
+    r.remoteUseTarget = q.remoteUseTarget
+    r.remoteUseBinding = q.remoteUseBinding
+  if first or current:
+    r.grants = q.remoteUseGrants
+    st.setSrcRemoteUseValidity(r, q.remoteUseIssuedAt, q.remoteUseUntil)
+  if current:
+    r.reauth = raNone
+    st.releaseSrcReauthWaiters(r)
+    st.resumeSrcLinkDrains(r)
+  elif first:
+    r.reauth = raQueued
+    st.srcReauthQueue.addLast(k)
+    st.pumpReauth()
+
+proc enterSrcRoute(st: State, q: Request) =
+  ## [SPEC RUNTIME §9.3.8] The source-side record of a remote route whose
+  ## session is about to be opened: a policy change, a revocation or its end
+  ## finds it from here on. Nothing can use it before `materializeRemote`.
+  let x = st.caller(q).valueOr:
+    q.reply.answerError(error.code, error.message)
+    return
+  let k = (x.id, q.route)
+  var r = st.srcRoutes.getOrDefault(k)
+  if r.isNil:
+    r = Route(
+      id: q.route,
+      consumer: x.id,
+      provider: q.module,
+      selected: SelectedContract(root: q.root),
+      state: rtReady,
+      mode: rmLocalTransport,
+      consumerAttempt: q.attempt,
+    )
+    st.srcRoutes[k] = r
+  if not r.isTerminal:
+    r.adoptSrcExpiry(q)
+    st.adoptSrcRemoteUse(r, q)
+  if r.isTerminal:
+    # [SPEC RUNTIME l.3342, l.3548; RUN-1049] An ended route is never set back
+    # to ready; its handles and links ended with it.
+    q.reply.answerError(r.endCode, "the remote route is " & $r.state)
+    return
+  q.reply.answer(Reply())
+
 proc materializeRemote(st: State, q: Request) =
-  ## [G416, G573, G125 (b)] Records a source-side remote route in `st.srcRoutes`
-  ## and either connects a direct local-leg `Link` to the target process's unix
-  ## socket, adopts a pre-connected in-process `socketpair` fd (`cmdAdoptCaller`),
-  ## or creates a hosted `Link` returning `(conn, uid, module)` so the Module Host
-  ## connects directly to the target process.
+  ## [G416, G573, G125 (b)] Attaches a link to a source-side remote route that
+  ## `enterSrcRoute` recorded: it either connects a direct local-leg `Link` to
+  ## the target process's unix socket, adopts a pre-connected in-process
+  ## `socketpair` fd (`cmdAdoptCaller`), or creates a hosted `Link` returning
+  ## `(conn, uid, module)` so the Module Host connects directly to the target
+  ## process. What the route is allowed is not its business.
   var adoptedFd: cint = if q.hasLegFd: q.legFd else: -1
   template failAdopted(code: ErrorCode, msg: string) =
     if adoptedFd >= 0:
@@ -14650,40 +14726,18 @@ proc materializeRemote(st: State, q: Request) =
   let access = LogosNSRuntimeControlRouteAccess.decode(q.accessBytes).valueOr:
     failAdopted(ecModule, "cannot decode remote route access")
     return
-  let sel = selectContractFromSet(set, q.root, q.module, st.ctx)
-  let k = (x.id, q.route)
-  var r = st.srcRoutes.getOrDefault(k)
+  let r = st.srcRoutes.getOrDefault((x.id, q.route))
   if r.isNil:
-    r = Route(
-      id: q.route,
-      consumer: x.id,
-      provider: q.module,
-      selected: sel,
-      access: access,
-      state: rtReady,
-      expiresAt: q.expiresAt,
-      mode: rmLocalTransport,
-      consumerAttempt: q.attempt,
-    )
-    st.srcRoutes[k] = r
-  elif r.isTerminal:
-    # [SPEC RUNTIME l.3342, l.3548; RUN-1049] An ended route is never set back
-    # to ready; its handles and links ended with it.
+    failAdopted(ecNotReady, "the remote route is not open")
+    return
+  if r.isTerminal:
     failAdopted(r.endCode, "the remote route is " & $r.state)
     return
-  else:
-    r.provider = q.module
-    r.selected = sel
-    r.access = access
-    r.expiresAt = q.expiresAt
-    r.consumerAttempt = q.attempt
-  if q.remoteUseBinding.len > 0 and st.authorityMode:
-    r.authority = true
-    r.remoteUseTarget = q.remoteUseTarget
-    r.remoteUseBinding = q.remoteUseBinding
-    r.grants = q.remoteUseGrants
-    r.reauth = raNone
-    st.setSrcRemoteUseValidity(r, q.remoteUseIssuedAt, q.remoteUseUntil)
+  r.provider = q.module
+  r.selected = selectContractFromSet(set, q.root, q.module, st.ctx)
+  r.access = access
+  r.consumerAttempt = q.attempt
+  r.adoptSrcExpiry(q)
   if q.hosted:
     if q.hasLegFd:
       failAdopted(
@@ -14819,17 +14873,8 @@ proc updateSrcRoute(st: State, q: Request) =
   let k = (q.origin.instance, q.route)
   let r = st.srcRoutes.getOrDefault(k)
   if r != nil and not r.isTerminal:
-    if q.expiresAt.isSome:
-      r.expiresAt = q.expiresAt
-    if q.remoteUseBinding.len > 0 and st.authorityMode:
-      r.authority = true
-      r.remoteUseTarget = q.remoteUseTarget
-      r.remoteUseBinding = q.remoteUseBinding
-      r.grants = q.remoteUseGrants
-      r.reauth = raNone
-      st.setSrcRemoteUseValidity(r, q.remoteUseIssuedAt, q.remoteUseUntil)
-      st.releaseSrcReauthWaiters(r)
-      st.resumeSrcLinkDrains(r)
+    r.adoptSrcExpiry(q)
+    st.adoptSrcRemoteUse(r, q)
     if q.sessionContinued:
       let newMono = st.monoDeadlineFromValidMs(q.sessionValidForMs)
       for l in st.links.values:
@@ -16606,14 +16651,17 @@ when defined(lcnTestHooks):
         st.emitFacadeState(f)
       q.reply.answer(Reply())
     of "src-route":
-      # [G697] `srcRouteForTests`: the state and failure of a remote route.
+      # [G697] `srcRouteForTests`: the state and failure of a remote route,
+      # and `srcRouteExpiryForTests`: its wall expiry.
       let r = st.srcRoutes.getOrDefault((q.instance, q.route))
       var text = ""
       if r != nil:
         text = $r.state
         if r.failure.isSome:
           text.add(" " & $r.failure.get)
-      q.reply.answer(Reply(id: text))
+      q.reply.answer(
+        Reply(id: text, generation: (if r.isNil: 0'u64 else: r.expiresAt.get(0)))
+      )
     of "src-routes":
       q.reply.answer(Reply(conn: uint64(st.srcRoutes.len))) # `srcRoutesForTests`
     of "facade-remove":
@@ -17234,6 +17282,8 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     st.updateOrchestratorConfig(q)
   of rqConnectRemoteAuth:
     st.connectRemoteAuth(q)
+  of rqEnterSrcRoute:
+    st.enterSrcRoute(q)
   of rqMaterializeRemote:
     st.materializeRemote(q)
   of rqUpdateSrcRoute:
@@ -20448,6 +20498,14 @@ when defined(lcnTestHooks):
         kind: rqTransportHook, reason: "src-route", instance: consumer, route: route
       )
     ).id
+
+  proc srcRouteExpiryForTests*(e: Engine, consumer, route: string): uint64 =
+    ## A test hook: the wall expiry in that record; 0 without one.
+    e.call(
+      Request(
+        kind: rqTransportHook, reason: "src-route", instance: consumer, route: route
+      )
+    ).generation
 
   proc srcRoutesForTests*(e: Engine): int =
     ## A test hook: how many records of remote routes the engine has.

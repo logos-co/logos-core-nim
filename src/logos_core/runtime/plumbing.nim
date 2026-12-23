@@ -666,9 +666,10 @@ type
     .}
     onEndAttempt*:
       proc(src: pointer, consumer, attempt: string) {.nimcall, gcsafe, raises: [].}
-    authorityChanged*: proc(src: pointer) {.nimcall, gcsafe, raises: [].}
+    authorityChanged*: proc(src: pointer): uint64 {.nimcall, gcsafe, raises: [].}
       ## [G574; CA l.929-943] What the authority decided may no longer hold.
-      ## Runtime thread; it returns at once.
+      ## Runtime thread; it returns at once, with how many changes there were:
+      ## `Request.authSeq` names the state a decision was taken under by it.
     revokeRoute*:
       proc(src: pointer, consumer, routeId: string) {.nimcall, gcsafe, raises: [].}
       ## [SPEC RUNTIME §9.3.8] Tells `remotesrc` to close session legs and mark
@@ -1185,10 +1186,12 @@ type
       ## [G574] source-side `connect_remote` (or G572 once-only forward):
       ## checks consumer liveness and evaluates one unconstrained remote
       ## runtime-control scope for `instance` (target Runtime) and `root`
+    rqEnterSrcRoute
+      ## [SPEC RUNTIME §9.3.8] records a source-side remote route before its
+      ## session is opened, so that what changes meanwhile applies to it
     rqMaterializeRemote
       ## [G416, G573] source-side `materialize_route` for a remote route:
-      ## records the source-side route & connects a local leg (direct) or
-      ## returns `(conn, uid, module)` (hosted)
+      ## connects a local leg (direct) or returns `(conn, uid, module)` (hosted)
     rqUpdateSrcRoute
       ## [SPEC RUNTIME §9.3.16] updates a source-side remote route's wall expiry
       ## and `remote_use_scope` bounds after SessionRenewal installation
@@ -1613,17 +1616,23 @@ type
     controlConnId*: uint64
       ## [SPEC TRANSPORT §8.4.3.4] rqOpenAdmissionHello: Control listener conn id
     accessBytes*: seq[byte] ## [G416] rqMaterializeRemote: encoded route_access
-    expiresAt*: Opt[uint64] ## [G416] rqMaterializeRemote: remote route expiry
-    remoteUseTarget*: string
-      ## [SPEC RUNTIME §9.3.8] rqMaterializeRemote: target Runtime id
+    expiresAt*: Opt[uint64]
+      ## [G416] rqEnterSrcRoute, rqMaterializeRemote: remote route expiry
+    routeRev*: uint64
+      ## rqEnterSrcRoute, rqMaterializeRemote, rqUpdateSrcRoute: which state of
+      ## the route `expiresAt` is of (`RemoteSourceRoute.rev`)
+    remoteUseTarget*: string ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: target Runtime id
     remoteUseBinding*: seq[byte]
-      ## [SPEC RUNTIME §9.3.8] rqMaterializeRemote: canonical invocation binding
+      ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: canonical invocation binding
     remoteUseIssuedAt*: uint64
-      ## [SPEC RUNTIME §9.3.8] rqMaterializeRemote: remote_use_scope issued_at
+      ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: remote_use_scope issued_at
     remoteUseUntil*: Opt[uint64]
-      ## [SPEC RUNTIME §9.3.8] rqMaterializeRemote: remote_use_scope valid_until
+      ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: remote_use_scope valid_until
     remoteUseGrants*: seq[string]
-      ## [SPEC RUNTIME §9.3.8] rqMaterializeRemote: remote_use_scope grants
+      ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: remote_use_scope grants
+    authSeq*: uint64
+      ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: the authority changes the
+      ## remote_use_scope decision is as new as (`RemoteSrcHooks.authorityChanged`)
     packagePin*: PackagePin ## [5-8 D1(b)] rqSetPackagePin: exact package pin
     persistentState*: bool ## [5-8 D1(b)] rqSetPackagePin: fresh state assignment
     pinPlacement*: string ## [G1139; D1-C1] rqSetPackagePin: `"process"` or `"sandbox"`

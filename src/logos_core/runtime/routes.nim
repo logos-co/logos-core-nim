@@ -142,6 +142,9 @@ type
     openAdmissionToken*: string
       ## [SPEC RUNTIME §9.3.9] non-empty for a target-side route established
       ## under an Open Admission Control association (`"remote-N"`)
+    srcRev*: uint64
+      ## Of a source-side remote route (`st.srcRoutes`): the state of it that
+      ## `expiresAt` is of (`Request.routeRev`)
     remoteUseTarget*: string
       ## [SPEC RUNTIME §9.3.8] For a source-side remote route (`st.srcRoutes`),
       ## the target Runtime id governed by ongoing `remote_use_scope`.

@@ -703,14 +703,10 @@ proc materializeRemoteHandle(
       localTicket: opened.localTicket,
       accessBytes: opened.accessBytes,
       expiresAt: opened.expiresAt,
+      routeRev: opened.routeRev,
       sessionExpiresAt: opened.sessionExpiresAt,
       sessionValidForMs: opened.sessionValidForMs,
       payload: @schema,
-      remoteUseTarget: opened.remoteUseTarget,
-      remoteUseBinding: opened.remoteUseBinding,
-      remoteUseIssuedAt: opened.remoteUseIssuedAt,
-      remoteUseUntil: opened.remoteUseUntil,
-      remoteUseGrants: opened.remoteUseGrants,
     )
   )
   if reply.error.isSome:
@@ -1110,14 +1106,10 @@ proc hookMaterializeHosted(
       localTicket: opened.localTicket,
       accessBytes: opened.accessBytes,
       expiresAt: opened.expiresAt,
+      routeRev: opened.routeRev,
       sessionExpiresAt: opened.sessionExpiresAt,
       sessionValidForMs: opened.sessionValidForMs,
       payload: schema,
-      remoteUseTarget: opened.remoteUseTarget,
-      remoteUseBinding: opened.remoteUseBinding,
-      remoteUseIssuedAt: opened.remoteUseIssuedAt,
-      remoteUseUntil: opened.remoteUseUntil,
-      remoteUseGrants: opened.remoteUseGrants,
     )
   )
   if reply.error.isSome:
@@ -1161,7 +1153,7 @@ proc hookEndFacadeRoutes(
 ): seq[tuple[consumer, route: string]] {.nimcall, gcsafe, raises: [].} =
   cast[RemoteSrc](src).endFacadeRoutes(provider)
 
-proc hookAuthorityChanged(src: pointer) {.nimcall, gcsafe, raises: [].} =
+proc hookAuthorityChanged(src: pointer): uint64 {.nimcall, gcsafe, raises: [].} =
   cast[RemoteSrc](src).authorityChanged()
 
 proc hookRevokeRoute(

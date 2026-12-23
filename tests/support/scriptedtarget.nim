@@ -118,6 +118,12 @@ when defined(posix) or defined(windows):
       renewalTargetExpiryOffsetMs*: Atomic[int64]
         ## if > 0, smProviderSession SessionRenewalResult uses nowPosix()*1000 + this
       holdRenewalResult*: Atomic[bool]
+      movedPort*: Atomic[int]
+        ## if > 0, the port a descriptor names from now on, before `descPort`
+      holdProvHello*: Atomic[bool]
+        ## a provider session's Hello is answered once this is off
+      refuseProvHello*: Atomic[bool]
+        ## for smProviderSession: from now on a provider session's Hello is refused
       holdProvSubscribe*: Atomic[bool]
       provSubscribes*, provUnsubscribes*: Atomic[int]
       activeConns*: Atomic[int]
@@ -204,7 +210,11 @@ when defined(posix) or defined(windows):
             LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
           arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
             host: "127.0.0.1",
-            port: (if cfg.descPort > 0: cfg.descPort else: t.port),
+            port: (
+              if t.movedPort.load > 0: uint16(t.movedPort.load)
+              elif cfg.descPort > 0: cfg.descPort
+              else: t.port
+            ),
             profile: "logos.remote.tls-tcp",
           ),
         )
@@ -374,7 +384,8 @@ when defined(posix) or defined(windows):
     if h.module != "logos_runtime_control":
       # Provider session Hello: count every ticket offer even when refused!
       discard t.ticketOffers.fetchAdd(1)
-      if cfg.mode == smProviderSession:
+      await t.waitHeld(addr t.holdProvHello)
+      if cfg.mode == smProviderSession and not t.refuseProvHello.load:
         let okHello = helloRequest(h.module, @[], h.schema).valueOr:
           return
         if (await s.writeFrame(okHello)).isErr:

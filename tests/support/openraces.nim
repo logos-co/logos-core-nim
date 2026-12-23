@@ -1,0 +1,292 @@
+## What may change while a remote route is opened, for a consumer in this
+## process (`test_remote_source.nim`) and one in a Module Host
+## (`test_hosted_routes.nim`): each wait between the first look at the route and
+## its first call, and each change that may come in it (RUNTIME §9.3.8, §9.3.13,
+## §9.3.16; TRANSPORT §8.1.1). The consumer's own steps are an `Opener`; the
+## Runtime opened to is three scripted targets of one identity: one for Runtime
+## Control and two for provider sessions, since a renewal may name another
+## address.
+
+when defined(posix) or defined(windows):
+  import std/[atomics, monotimes, os, sequtils, strutils, times]
+  import results
+  import logos_sdk_common/abi/types
+  import logos_sdk_common/contracts/rc_types
+  import logos_sdk_common/iface/outcome
+  from ../../src/logos_core/authority/scopes import GrantStatusKind
+  import ../../src/logos_core/remote/carrier
+  import ../../src/logos_core/runtime/[authz, engine, remotesrc, remotesup]
+  import ../../src/logos_core/testing/[slowdown, tls_fixtures]
+  import ./[fakeca, remotepair, scriptedtarget]
+
+  type
+    OpenWait* = enum
+      owEvaluation = "the evaluation"
+      owDecided = "the gap between the decision and the ticket"
+      owPopped = "the gap between the ticket and the engine"
+      owDial = "the dial"
+      owOpened = "the gap between the dial and the materialization"
+
+    OpenChange* = enum
+      ocMoved = "a renewal naming another endpoint"
+      ocExtended = "a renewal with a later expiry"
+      ocPolicy = "a policy that refuses it"
+      ocGrant = "the revocation of its grant"
+      ocEnded = "the end of the route"
+      ocUntrusted = "the end of its Runtime's enrollment"
+
+    Opener* = object ## One consumer's steps. `begin` returns at once.
+      consumer*: string
+      connect*: proc(port: uint16): Opt[ErrorCode]
+      control*: proc(meth: string, params: seq[byte]): Opt[ErrorCode]
+        ## a request on the binding `connect` made
+      begin*: proc(route: string) ## `materialize_route` on that binding
+      finish*: proc(): Opt[ErrorCode] ## and its outcome
+      call*: proc(): tuple[code: Opt[ErrorCode], alive: bool]
+        ## a call through the handle; `alive`: the provider answered it
+      letGo*: proc() ## releases the handle
+      leave*: proc() ## releases the binding
+
+    OpenWorld* = object
+      p*: RemotePair ## with `srcFakeCa`
+      control*, first*, second*: ScriptedTarget
+        ## in smProviderSession, with no `routeId` in the config: a route gets
+        ## the next one
+      revision*: uint64 ## the policy's
+      cases*: int
+
+  const
+    ShortMs = 1_500 * Slow ## what a route lives before its renewal
+    RemoteUse = "remote-use"
+    Grant = "g-open"
+
+  proc until(cond: proc(): bool, ms = 10_000 * Slow): bool =
+    let dl = getMonoTime() + initDuration(milliseconds = ms)
+    while getMonoTime() < dl:
+      if cond():
+        return true
+      sleep(5)
+    cond()
+
+  func holds(bytes, part: seq[byte]): bool =
+    for i in 0 .. bytes.len - part.len:
+      if bytes[i ..< i + part.len] == part:
+        return true
+
+  proc askedFor(w: OpenWorld, t: ScriptedTarget): bool =
+    ## The authority was asked for the use of `t`'s address since `forget`.
+    let binding = encodeBindingInput(w.p.dstParty.id, "127.0.0.1", t.port)
+    received().anyIt(it.what == RemoteUse and it.request.holds(binding))
+
+  proc newPolicy(w: var OpenWorld) =
+    ## The authority says that its policy changed, and names nobody affected.
+    discard publish(
+      PolicyChangedName,
+      policyChanged(w.revision, w.revision + 1, Opt.some(newSeq[(string, string)]())),
+    )
+    inc w.revision
+
+  proc openCase*(
+      w: var OpenWorld, o: Opener, wait: OpenWait, change: OpenChange
+  ): seq[string] =
+    ## Opens a new route, makes `change` during `wait`, and gives what of the
+    ## outcome is not as it must be.
+    var bad: seq[string]
+    template expect(cond: bool, what: string) =
+      if not cond:
+        bad.add(what)
+
+    let p = w.p
+    let control = w.control
+    let first = w.first
+    let second = w.second
+    let route = "route-scripted-" & $(w.cases + 1)
+    let changes = proc(): uint64 =
+      p.srcRsrc.authorityChangesForTests
+    setScript(allow(RemoteUse, o.consumer, grants = @[Grant]))
+    # No decision of an earlier case answers for this one.
+    let before = changes()
+    w.newPolicy()
+    expect until(
+      proc(): bool =
+        changes() > before
+    ), "the Runtime did not hear of the policy"
+    forget()
+    control.movedPort.store(int(first.port))
+    control.nextExpiryOffsetMs.store(
+      if change == ocExtended:
+        int64(ShortMs)
+      else:
+        0
+    )
+    let offered1 = first.ticketOffers.load
+    let offered2 = second.ticketOffers.load
+    let state = proc(): string =
+      p.src.srcRouteForTests(o.consumer, route)
+    let renew = proc(): Opt[ErrorCode] =
+      o.control(
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "renew-" & route, route: route
+          )
+        ).tryGet,
+      )
+    let close = proc(): Opt[ErrorCode] =
+      o.control(
+        "close_route",
+        encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet,
+      )
+    if o.connect(control.port) != Opt.some(ecOk):
+      return @["the control connection was refused"]
+    inc w.cases
+    let established = o.control(
+      "establish_route",
+      encode(
+        LogosNSRuntimeControlEstablishRouteRequest(
+          request_key: "open-" & route,
+          contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+          cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+            kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+          ),
+        )
+      ).tryGet,
+    )
+    if established != Opt.some(ecOk):
+      return @["establish_route gave " & $established]
+
+    let held = first.held.load
+    let pauses = openPausesForTests()
+    case wait
+    of owEvaluation:
+      var hang = rule(vHang, RemoteUse, o.consumer)
+      hang.grants = @[Grant]
+      setScript(hang)
+      hold()
+    of owDecided:
+      pauseOpenForTests(osDecided)
+    of owPopped:
+      pauseOpenForTests(osPopped)
+    of owDial:
+      first.holdProvHello.store(true)
+    of owOpened:
+      pauseOpenForTests(osOpened)
+    o.begin(route)
+    expect until(
+      proc(): bool =
+        case wait
+        of owEvaluation:
+          hanging.load > 0
+        of owDial:
+          first.held.load > held
+        else:
+          openPausesForTests() > pauses
+    ), "the opening did not reach this wait"
+
+    case change
+    of ocMoved:
+      control.movedPort.store(int(second.port))
+      expect renew() == Opt.some(ecOk), "the renewal failed"
+    of ocExtended:
+      control.nextExpiryOffsetMs.store(600_000)
+      expect renew() == Opt.some(ecOk), "the renewal failed"
+    of ocPolicy, ocGrant:
+      setScript(rule(vDeny, RemoteUse, o.consumer))
+      let seen = changes()
+      if change == ocPolicy:
+        w.newPolicy()
+      else:
+        discard publish(
+          GrantChangedName,
+          grantChanged(Grant, GrantStatusKind.Revoked, o.consumer, p.srcParty.id),
+        )
+      expect until(
+        proc(): bool =
+          changes() > seen
+      ), "the Runtime did not hear of the change"
+    of ocEnded:
+      expect close() == Opt.some(ecOk), "the close failed"
+    of ocUntrusted:
+      p.srcRsrc.updateTrust(@[])
+      p.srcSup.updateTrust(snapshotMessage(enrolled([p.extraParty])).encode.tryGet)
+      expect until(
+        proc(): bool =
+          control.activeConns.load == 0
+      ), "the connection to a Runtime no longer enrolled stayed"
+
+    release()
+    pauseOpenForTests(osNone)
+    first.holdProvHello.store(false)
+    let code = o.finish()
+    let tried =
+      if code == Opt.some(ecOk):
+        o.call()
+      else:
+        (code, false)
+    let offers1 = first.ticketOffers.load - offered1
+    let offers2 = second.ticketOffers.load - offered2
+    let seen =
+      " (materialize_route " & $code & ", call " & $tried.code & ", offers " & $offers1 &
+      " and " & $offers2 & ", record \"" & state() & "\")"
+
+    case change
+    of ocMoved, ocExtended:
+      expect tried.alive, "the route does not carry a call" & seen
+    of ocPolicy, ocGrant:
+      # [SPEC RUNTIME §9.3.8] Applied before the route's first call.
+      expect not tried.alive, "a call went through after the refusal" & seen
+      expect tried.code == Opt.some(ecNotAuthorised), "not NOT_AUTHORISED" & seen
+      expect until(
+        proc(): bool =
+          state() == "" or state().startsWith("revoked")
+      ), "the refusal did not end the route" & seen
+    of ocEnded:
+      expect code == Opt.some(ecNotReady), "an ended route was opened" & seen
+      expect not state().startsWith("ready"), "an ended route has a ready record" & seen
+    of ocUntrusted:
+      expect not tried.alive, "a call went to a Runtime no longer enrolled" & seen
+    # [SPEC RUNTIME §9.3.13] No address without the authority to use it, and one
+    # opening offers one ticket.
+    if offers1 > 0:
+      expect w.askedFor(first), "an address nobody was asked for was contacted" & seen
+    if offers2 > 0:
+      expect w.askedFor(second), "an address nobody was asked for was contacted" & seen
+    if wait in {owEvaluation, owDecided}:
+      expect offers1 == (if change == ocExtended: 1 else: 0),
+        "the ticket of an earlier state was offered" & seen
+      expect offers2 == (if change == ocMoved: 1 else: 0),
+        "the renewed address was not the one opened" & seen
+    else:
+      expect offers1 <= 1 and offers2 == 0, "more than one session was opened" & seen
+    if change == ocExtended:
+      let nowMs = uint64(getTime().toUnixFloat * 1000)
+      expect p.src.srcRouteExpiryForTests(o.consumer, route) > nowMs + 300_000,
+        "the route keeps the expiry it was opened with" & seen
+      if wait notin {owEvaluation, owDecided}:
+        # [SPEC RUNTIME §9.3.16] The session has its own ticket's bound.
+        expect until(
+          proc(): bool =
+            o.call().code == Opt.some(ecNotAuthorised)
+        ), "the session outlives the authorization it was opened with" & seen
+    if code == Opt.some(ecOk):
+      o.letGo()
+    if change in {ocMoved, ocExtended} and wait notin {owEvaluation, owDecided}:
+      # The renewal's ticket is still there, and nothing holds the route.
+      o.begin(route)
+      let again = o.finish()
+      expect again == Opt.some(ecOk) and o.call().alive,
+        "the renewed route cannot be opened again: " & $again
+      if again == Opt.some(ecOk):
+        o.letGo()
+
+    if change == ocUntrusted:
+      p.srcRsrc.updateTrust(@[p.dstParty.id])
+      p.srcSup.updateTrust(snapshotMessage(enrolled([p.dstParty])).encode.tryGet)
+    if change != ocEnded:
+      discard close()
+    o.leave()
+    expect until(
+      proc(): bool =
+        control.activeConns.load + first.activeConns.load + second.activeConns.load == 0
+    ), "a connection stayed open"
+    bad

@@ -1555,6 +1555,91 @@ when defined(posix) or defined(windows):
       check res.goodOk
       check res.replayCode == ecNotAuthorised
 
+    test "[SPEC TRANSPORT §8.1.1] an Open Admission ticket opens no session once a renewal replaced its decision; the renewal's ticket opens one":
+      let p = newOpenPair(separateListeners = true)
+      defer:
+        p.close()
+
+      proc helloOf(
+          ctrl: tlsstream.TlsStream,
+          invPort: uint16,
+          srvParty: Party,
+          admission, expBytes: seq[byte],
+          rec: LogosNSRuntimeControlRouteRecord,
+          meterRoot: Digest,
+      ): Future[ErrorCode] {.async.} =
+        ## What a provider Hello with `rec`'s ticket gets.
+        let ticket = rec.invocation.get.arm_1.ticket
+        let s = (await dialOpenRaw(invPort, srvParty)).tryGet
+        let ctxHash = openProviderProofContextDigest(
+          admission,
+          expBytes,
+          rec.route,
+          meterRoot,
+          encode(rec.access).tryGet,
+          blake3(ticket),
+          s.takeChannelBinding().tryGet,
+        ).tryGet
+        let proof = ctrl.exportKeyingMaterial(
+          OpenProviderExporterLabel, ctxHash, OpenProviderProofLen
+        ).tryGet
+        let hello = helloRequest(
+          OpenMeterModule,
+          encodeOpenProviderToken(ticket, proof).tryGet,
+          meterRoot,
+          peerLimit = OpenFirstFrameLimit,
+        ).tryGet
+        doAssert (await s.writeFrame(hello)).isOk
+        let m = decodeMessage(
+          (await s.readFrame()).tryGet.get.body, defaultLimits().payloadDepth
+        ).tryGet
+        await s.close()
+        if m.kind == mkProtocolError: m.protocolError.code else: ecOk
+
+      proc run(
+          ctrlPort, invPort: uint16,
+          srvParty: Party,
+          provider: string,
+          rcRoot, meterRoot: Digest,
+      ): Future[tuple[old, renewed: ErrorCode]] {.async.} =
+        let (ctrl, admRes, expBytes, rec) = await openRawControlAndEstablish(
+          ctrlPort, invPort, srvParty, provider, rcRoot, meterRoot
+        )
+        let docs = rcDocuments()
+        let set = acceptContractSet(
+          docs[0], docs[1], docs[2], AcceptOptions(system: true)
+        ).tryGet
+        var conn = callerConn(boundary(set, set.primary.root).tryGet, firstId = 100)
+        let (_, frame) = session.request(
+          conn,
+          "renew_route",
+          decodeCbor(
+            encode(
+              LogosNSRuntimeControlRenewRouteRequest(
+                request_key: "raw-oa-renew", route: rec.route
+              )
+            ).tryGet
+          ).tryGet,
+        ).tryGet
+        doAssert (await ctrl.writeFrame(frame)).isOk
+        let evs = conn.receive((await ctrl.readFrame()).tryGet.get.body)
+        doAssert evs.len == 1 and evs[0].kind == ceResponse and evs[0].outcome.ok
+        let renewed = LogosNSRuntimeControlRenewRouteResponse.decode(
+          encodeCbor(evs[0].outcome.response)
+        ).tryGet.route
+        let admission = encode(admRes.admission).tryGet
+        result.old =
+          await helloOf(ctrl, invPort, srvParty, admission, expBytes, rec, meterRoot)
+        result.renewed = await helloOf(
+          ctrl, invPort, srvParty, admission, expBytes, renewed, meterRoot
+        )
+        await ctrl.close()
+
+      let res =
+        waitFor run(p.ctrlPort, p.invPort, partyB, p.meterProv, p.rcRoot, p.meterRoot)
+      check res.old == ecNotAuthorised
+      check res.renewed == ecOk
+
     test "[TRN-0420] [TRN-0421] [CAP-0501] [CAP-0502] [RUN-1289] [RUN-1302] [SPEC RUNTIME §9.3.9] uniform NOT_AUTHORISED (no message/detail) for non-opting provider, denied admission_scope, concurrency cap, and restricted Control surface":
       # Part A: Non-opting provider (`accepts_admission_reference == false`),
       # concurrency cap (limit=1), and restricted Control surface (Planted Negative Control #4)!

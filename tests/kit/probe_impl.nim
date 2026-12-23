@@ -49,7 +49,10 @@
 ## - `connect-remote-keep <remote> <hex endpoint> <hex root>`, the binding in
 ##   `remote` (0-7); `subscribe`, `unsubscribe`, `sub-end` and `prepare` take
 ##   it as `r<remote>` instead of a slot;
-## - `release <slot>`.
+## - `release <slot>`;
+## - `aside <command>`, any of these commands on a thread of its own, one at a
+##   time, while this one goes on serving; `aside-end`, its result once it is
+##   there.
 ##
 ## The thread keeps serving while `_MODULE_destroy` blocks, and is joined
 ## after.
@@ -109,7 +112,7 @@ type
     handled, inside: Atomic[int]
     serving: Atomic[bool]
     served: bool
-    server: Thread[ptr Probe]
+    server, aside: Thread[ptr Probe]
     routes: array[16, LogosRouteHandle]
     remotes: array[8, LogosRuntimeControlBinding]
     calls: array[16, LogosAsyncCall]
@@ -253,6 +256,24 @@ proc remoteAt(p: ptr Probe, where: string): ptr LogosRuntimeControlBinding =
     result = addr p.remotes[ord(where[1]) - ord('0')]
     if result.vtable == nil:
       result = nil
+
+proc asideMain(p: ptr Probe) {.thread.}
+
+proc startAside(p: ptr Probe, line: string): string =
+  ## The command goes through a file: a probe holds plain data only.
+  try:
+    writeFile(p.dir / "aside", line)
+    createThread(p.aside, asideMain, p)
+    "0 "
+  except IOError, OSError, ResourceExhaustedError:
+    "bad"
+
+proc endAside(p: ptr Probe): string =
+  joinThread(p.aside)
+  try:
+    readFile(p.dir / "aside-out")
+  except IOError, OSError:
+    "bad"
 
 proc command(p: ptr Probe, line: string): string =
   let w = line.splitWhitespace
@@ -514,10 +535,20 @@ proc command(p: ptr Probe, line: string): string =
         return "no route"
       h.vtable.release(h)
       return "0 "
+    of "aside":
+      return p.startAside(line.split(' ', 1)[1])
+    of "aside-end":
+      return p.endAside()
     else:
       return "bad"
   except ValueError, IndexDefect:
     return "bad"
+
+proc asideMain(p: ptr Probe) {.thread.} =
+  try:
+    writeFile(p.dir / "aside-out", p.command(readFile(p.dir / "aside")))
+  except IOError, OSError:
+    discard
 
 type LateRc = object
   ## [DECISIONS G1110] `late-rc`: a module thread that outlives its instance.
