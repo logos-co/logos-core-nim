@@ -2501,6 +2501,30 @@ when defined(posix) or defined(windows):
             answer.isSome and answer.get.kind == mkHello
       )
 
+    test "[SPEC RUNTIME §9.3.9.2] an Open Admission withdrawn before its Hello is answered: the connection ends, and is not kept as an admitted one":
+      let p = newOpenPair()
+      defer:
+        p.close()
+      holdAdmittedForTests(true)
+      defer:
+        holdAdmittedForTests(false)
+      let s = p.sentOpenHello()
+      check waitUntil(
+        proc(): bool =
+          heldAdmittedForTests() == 1
+      )
+      p.dst.setOpenAdmissionEnabled(false)
+      holdAdmittedForTests(false)
+      let answer = s.openAnswer()
+      check answer.isNone
+      waitFor s.close()
+      # The listener serves on.
+      p.dst.setOpenAdmissionEnabled(true)
+      let next = p.sentOpenHello()
+      let served = next.openAnswer()
+      check served.isSome and served.get.kind == mkHello
+      waitFor next.close()
+
     test "[CORE3D-F3] pre-tick expired OpenAssoc close_route returns Revoked, materialize_route returns NOT_AUTHORISED before VERSION_MISMATCH, and untrusted connect_remote returns NOT_AUTHORISED before NOT_READY":
       proc nowWallMsLocal(): uint64 =
         let t = getTime()

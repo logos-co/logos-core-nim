@@ -44,7 +44,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[tables, typedthreads]
+import std/[sequtils, tables, typedthreads]
 import results
 import logos_sdk_common/base/[perthread, wipe]
 import logos_sdk_common/cbor
@@ -139,6 +139,9 @@ type
       ## [SPEC RUNTIME §9.3.9] true for an Open Admission Control or provider connection
     consumer: string ## the forwarded or Open Admission consumer id
     token: string ## the engine's admission; empty until admitted
+    closed: seq[string]
+      ## the admissions the engine ended that no connection had yet, while this
+      ## one was being admitted: its own may be one of them
     response: seq[byte] ## the Hello response, sent once admitted
     admitted: bool
     ending: bool ## close_conn sent: what it still relays is dropped
@@ -248,13 +251,31 @@ when defined(lcnTestHooks):
   import std/atomics
   from std/os import sleep
 
-  var closeRouteDelayMs: Atomic[int]
+  var
+    closeRouteDelayMs: Atomic[int]
+    holdAdmitted: Atomic[bool]
+    heldAdmitted: Atomic[int]
 
   proc setCloseRouteDelayForTests*(ms: int) =
     ## [IMPL; G573] Each `close_route` a forwarded consumer sends here waits
     ## `ms` on its worker before its checks, as on a loaded Runtime; 0 turns it
     ## off.
     closeRouteDelayMs.store(ms)
+
+  proc holdAdmittedForTests*(on: bool) =
+    ## [IMPL] The engine's answer to a Hello waits on its worker while this is
+    ## on, so that the engine can end the admission before the answer arrives.
+    holdAdmitted.store(on)
+
+  proc heldAdmittedForTests*(): int =
+    ## The answers waiting.
+    heldAdmitted.load
+
+  proc awaitAdmittedForTests() =
+    heldAdmitted += 1
+    while holdAdmitted.load:
+      sleep(1)
+    heldAdmitted -= 1
 
 proc invoke(r: RemoteRc, j: var Job): Inbox =
   ## One Runtime Control Request of a forwarded consumer, in RUNTIME's order
@@ -314,6 +335,8 @@ proc workerMain(r: RemoteRc) {.thread.} =
       return
     of jbAdmit:
       let t = r.engine.remoteAdmit(j.key, j.consumer)
+      when defined(lcnTestHooks):
+        awaitAdmittedForTests()
       r.inbox.send(
         Inbox(
           kind: ikAdmitted,
@@ -326,6 +349,8 @@ proc workerMain(r: RemoteRc) {.thread.} =
     of jbOpenAdmit:
       let a =
         r.engine.openAdmissionAdmit(j.key, j.params, j.run, j.conn, j.certDeadlineMs)
+      when defined(lcnTestHooks):
+        awaitAdmittedForTests()
       r.inbox.send(
         Inbox(
           kind: ikOpenAdmitted,
@@ -445,6 +470,16 @@ proc endConn(r: RemoteRc, k: ConnKey, c: var Conn, last: openArray[byte]) =
   if last.len > 0:
     r.send(k[0], toMessage(LcnRchRcOut(id: k[1], frame: @last)))
   r.send(k[0], toMessage(LcnRchCloseConn(id: k[1])))
+
+proc overtaken(r: RemoteRc, k: ConnKey, c: var Conn, token: string): bool =
+  ## Whether the engine ended admission `token` before its answer came here
+  ## (`ikClose` found no connection with it). The connection then ends, and is
+  ## not answered as an admitted one.
+  result = token in c.closed
+  c.closed = @[]
+  if result:
+    c.token = token
+    r.endConn(k, c, [])
 
 proc act(r: RemoteRc, k: ConnKey, c: var Conn, acts: seq[CalleeAction]) =
   for a in acts:
@@ -788,16 +823,24 @@ proc sessionMain(r: RemoteRc) {.thread.} =
           if c.token.len > 0:
             r.queue(Job(kind: jbClosed, token: c.token))
     of ikClose:
+      var unmet = m.tokens
       for k, c in conns.mpairs:
         if c.token.len > 0 and c.token in m.tokens:
+          unmet.keepItIf(it != c.token)
           r.endConn(k, c, [])
+      if unmet.len > 0:
+        for c in conns.mvalues:
+          if c.token.len == 0:
+            c.closed.add(unmet)
     of ikAdmitted:
       dec r.busy
       let k = (m.run, m.conn)
       var found = false
       conns.withValue(k, c):
         found = true
-        if m.code == ecOk:
+        if m.code == ecOk and r.overtaken(k, c[], m.token):
+          discard
+        elif m.code == ecOk:
           c.token = m.token
           c.admitted = true
           c.session = calleeConn(rcBoundary(), r.limits, deferPayload = true)
@@ -819,7 +862,9 @@ proc sessionMain(r: RemoteRc) {.thread.} =
       var admitOk = false
       conns.withValue(k, c):
         found = true
-        if m.code == ecOk:
+        if m.code == ecOk and r.overtaken(k, c[], m.token):
+          admitOk = true # it stays until its `conn_closed`
+        elif m.code == ecOk:
           let resp = encodeMessage(
             Message(
               kind: mkHello,
@@ -896,7 +941,9 @@ proc sessionMain(r: RemoteRc) {.thread.} =
       var found = false
       conns.withValue(k, c):
         found = true
-        if m.code == ecOk:
+        if m.code == ecOk and r.overtaken(k, c[], m.token):
+          discard
+        elif m.code == ecOk:
           c.token = m.token
           c.admitted = true
           c.renewal = calleeRenewal(enabled = true)
