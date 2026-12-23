@@ -35,7 +35,8 @@ from ../remote/carrier import snapshotOf
 import ../remote/carrier_types
 import ../transport/tls/trust
 import logos_sdk_common/contracts/rc_types
-from ./rcaddress import mismatching, RemoteTlsTcp, RemoteOpenTlsTcp
+from ./rcaddress import
+  mismatching, isOpenAdmissionProfile, profileOf, RemoteTlsTcp, RemoteOpenTlsTcp
 from ./remoterecords import addressKey, isQuic
 from ./remotepersist import MaxRemoteTrustBytes, readPrivateFile
 from ../directstatic import DirectStaticOnly, DirectStaticRule, InProcessRemote
@@ -1212,6 +1213,13 @@ proc checkRemote(
       if tAddr.mismatching:
         return err(
           configError(what & ": target.address profile does not match its transport")
+        )
+      if isOpenAdmissionProfile(tAddr.profileOf):
+        return err(
+          configError(
+            what &
+              ": remote-module facades require Mutual Runtime Enrollment, not Open Admission"
+          )
         )
       if f.target.module.isSome:
         checkModuleName(f.target.module.get, system = false).isOkOr:

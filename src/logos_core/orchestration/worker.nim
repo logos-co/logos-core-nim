@@ -165,6 +165,12 @@ type
     users: int ## P7 callers using the block, under `regLock`
     rc*: ptr LogosRuntimeControlBinding
     config: SharedBytes ## the configuration value's CBOR
+    configUpdatePending: bool
+      ## [RDC-F5] protected live host update waiting for the worker
+    configUpdateDone: bool
+    configUpdateBytes: SharedBytes
+    configUpdateErr: SharedBytes
+    configUpdateBell: Bell
     stateDir: SharedBytes ## empty: no state directory
     thread: Thread[ptr Shared]
     started: bool
@@ -394,6 +400,8 @@ proc freeShared*(sh: ptr Shared) =
     free(sh.requests[i].report)
   free(sh.kept)
   free(sh.config)
+  free(sh.configUpdateBytes)
+  free(sh.configUpdateErr)
   free(sh.stateDir)
   freeBell(sh.bell)
   deinitLock(sh.lock)
@@ -507,6 +515,8 @@ proc closeService*(sh: ptr Shared) =
   withLock sh.lock:
     for i in 0 ..< MaxRequests:
       ringWaiters(addr sh.requests[i])
+    if not sh.configUpdateBell.isNil:
+      sh.configUpdateBell.ring()
   while true:
     var users = 0
     withLock regLock:
@@ -1777,6 +1787,48 @@ proc nextWake(w: Worker, now: int64): int64 =
   if w.quiescing and w.quiesceUntil > 0:
     result = min(result, w.quiesceUntil)
 
+proc applyPendingConfig(w: var Worker) =
+  ## [RDC-F5] Applies a protected live orchestration settings update on the
+  ## worker thread, keeping S5's denial of raw RC `update_configuration` intact.
+  var bytes: seq[byte]
+  var have = false
+  withLock w.sh.lock:
+    if w.sh.configUpdatePending:
+      have = true
+      w.sh.configUpdatePending = false
+      bytes = bytesOf(w.sh.configUpdateBytes)
+      free(w.sh.configUpdateBytes)
+  if not have:
+    return
+  var errMsg = ""
+  let dec = LcnOrchestratorConfig.decode(bytes)
+  if dec.isErr:
+    errMsg = "the orchestration configuration does not decode: " & dec.error
+  else:
+    let next = settingsOf(dec.get)
+    if next.isErr:
+      errMsg = "the orchestration configuration is invalid: " & next.error
+    elif w.acc.dir.len == 0 and next.get.needsStateDir:
+      errMsg = "restart policy requires a state directory"
+    else:
+      w.s = next.get
+      w.timers.clear()
+      for _, m in w.memos.mpairs:
+        m.disabledNoted = false
+      w.rescan = true
+      let now = monoMs()
+      w.nextResync = min(w.nextResync, now + w.s.resyncMs)
+      withLock w.sh.lock:
+        free(w.sh.config)
+        w.sh.config = sharedCopy(bytes)
+  withLock w.sh.lock:
+    free(w.sh.configUpdateErr)
+    if errMsg.len > 0:
+      w.sh.configUpdateErr = sharedCopy(errMsg.toOpenArrayByte(0, errMsg.high))
+    w.sh.configUpdateDone = true
+    if not w.sh.configUpdateBell.isNil:
+      w.sh.configUpdateBell.ring()
+
 proc shutdown(w: var Worker) =
   ## [SPEC RUNTIME l.3668; I94] Nothing stays armed: subscriptions end (each
   ## waits for a running handler), calls in flight are cancelled and released
@@ -1786,6 +1838,16 @@ proc shutdown(w: var Worker) =
   ## released; its routes end with this instance (no `close_route` while it
   ## stops).
   w.sh.operational.store(false)
+  withLock w.sh.lock:
+    if w.sh.configUpdatePending:
+      w.sh.configUpdatePending = false
+      free(w.sh.configUpdateBytes)
+      free(w.sh.configUpdateErr)
+      let msg = "the orchestrator is stopping"
+      w.sh.configUpdateErr = sharedCopy(msg.toOpenArrayByte(0, msg.high))
+      w.sh.configUpdateDone = true
+      if not w.sh.configUpdateBell.isNil:
+        w.sh.configUpdateBell.ring()
   if w.run.active:
     w.closeRoutes = false
     w.cancelAll("the orchestrator is stopping")
@@ -1836,6 +1898,7 @@ proc runWorker(sh: ptr Shared) =
   while not sh.quit.load:
     let now = monoMs()
     w.takeAnswers()
+    w.applyPendingConfig()
     if sh.quit.load:
       break
     # [IMPL-DECISION G565] Serve queued or active preparation requests before
@@ -2052,6 +2115,62 @@ proc requestPreparation*(
         "a preparation request's bound passed with " & $missing &
           " outcome(s) still to come: counted timed-out"
       )
+
+proc updateOrchestratorConfig*(
+    runtimeId: string, configBytes: openArray[byte]
+): Result[void, string] =
+  ## [RDC-F5] Protected in-process host update: validates and pushes updated
+  ## `lcn_orchestrator.config` CBOR bytes directly to the operational worker for
+  ## `runtimeId` without touching Runtime Control `update_configuration` (S5).
+  if onWorker:
+    return err("cannot update orchestration from the orchestrator's own worker")
+  let sh = acquireShared(runtimeId)
+  if sh.isNil:
+    return err("the orchestrator is not operational")
+  defer:
+    releaseShared(sh)
+  let bell = newBell()
+  defer:
+    freeBell(bell)
+  var busy = false
+  withLock sh.lock:
+    if sh.configUpdatePending or not sh.configUpdateBell.isNil:
+      busy = true
+    else:
+      free(sh.configUpdateBytes)
+      free(sh.configUpdateErr)
+      sh.configUpdateBytes = sharedCopy(configBytes)
+      sh.configUpdatePending = true
+      sh.configUpdateDone = false
+      sh.configUpdateBell = bell
+  if busy:
+    return err("another orchestration update is already in progress")
+  sh.bell.ring()
+  let deadlineAt = monoMs() + 15_000'i64
+  while true:
+    var stop = sh.closing.load
+    withLock sh.lock:
+      if sh.configUpdateDone:
+        stop = true
+    let left = deadlineAt - monoMs()
+    if stop or left <= 0:
+      break
+    bell.wait(Opt.some(getMonoTime() + initDuration(milliseconds = left)))
+  var done = false
+  var errMsg = ""
+  withLock sh.lock:
+    done = sh.configUpdateDone
+    errMsg = textOf(sh.configUpdateErr)
+    sh.configUpdateBell = nil
+    free(sh.configUpdateErr)
+    if not done:
+      sh.configUpdatePending = false
+      free(sh.configUpdateBytes)
+  if not done:
+    return err("the orchestrator did not apply the configuration update in time")
+  if errMsg.len > 0:
+    return err(errMsg)
+  ok()
 
 proc cancelShutdownPreparation*(runtimeId: string) =
   ## [IMPL-DECISION G563] A second signal: the shutdown phase's callers return

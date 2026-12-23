@@ -24,7 +24,7 @@ import std/[algorithm, tables]
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/contracts/rc_types
-from ./rcaddress import mismatching
+from ./rcaddress import isOpenAdmissionProfile, mismatching, profileOf
 
 export rc_types
 
@@ -207,19 +207,25 @@ func usableExport*(rr: RemoteRecords, key: openArray[byte], provider: string): b
 
 func exportedThroughEnabled*(rr: RemoteRecords, provider: string): bool =
   ## [SPEC RUNTIME l.2765-2766] Whether any enabled export through an enabled
-  ## listener names `provider`: forwarded discovery shows only those.
+  ## Mutual Runtime Enrollment listener names `provider`: forwarded discovery
+  ## shows only those (never Open Admission-only exports).
   for e in rr.exports.values:
-    if e.provider == provider and e.record.enabled and rr.enabledListener(e.listener):
-      return true
+    if e.provider == provider and e.record.enabled:
+      let lis = rr.listener(e.listener)
+      if lis.isSome and lis.get.record.enabled and
+          not isOpenAdmissionProfile(profileOf(lis.get.record.address)):
+        return true
   false
 
 func routeListener*(rr: RemoteRecords, provider: string): Opt[ListenerEntry] =
-  ## [DECISIONS G414] The listener a remote route to `provider` names: of the
-  ## enabled listeners an enabled export of `provider` goes through, the one
-  ## with the lowest address bytes (`listenerOrder`) [IMPL]; none when no
-  ## export of it is usable.
+  ## [DECISIONS G414] The Mutual Runtime Enrollment listener a forwarded remote
+  ## route to `provider` names: of the enabled non-open-admission listeners an
+  ## enabled export of `provider` goes through, the one with the lowest address
+  ## bytes (`listenerOrder`) [IMPL]; none when no Mutual Enrollment export of it
+  ## is usable.
   for e in rr.listenerOrder:
-    if rr.usableExport(e.key, provider):
+    if not isOpenAdmissionProfile(profileOf(e.record.address)) and
+        rr.usableExport(e.key, provider):
       return Opt.some(e)
   Opt.none(ListenerEntry)
 

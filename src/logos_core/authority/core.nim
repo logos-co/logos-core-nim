@@ -143,6 +143,7 @@ type
     rqIssueProtected
     rqRevokeProtected
     rqReplacePolicy
+    rqUpdateEnrolled
     rqTick
     rqFlush
     rqInject
@@ -177,6 +178,8 @@ type
       rReason: Opt[string]
     of rqReplacePolicy:
       policyBytes: seq[byte]
+    of rqUpdateEnrolled:
+      enrolledIds: seq[string]
     of rqTick, rqFlush:
       discard
     of rqInject:
@@ -208,7 +211,7 @@ type
       replaced: Result[uint64, string]
     of rqWatch:
       watched: Result[Watch, CaCode]
-    of rqTick, rqFlush, rqInject, rqUnwatch:
+    of rqTick, rqFlush, rqInject, rqUnwatch, rqUpdateEnrolled:
       discard
 
   ReplySlot = object
@@ -1879,14 +1882,162 @@ proc addPolicyRecord(ca: var Ca, at: uint64): Result[void, string] =
     ca.policyRecords.delete(0)
   ok()
 
+type
+  ExecPatProj = object
+    execTargets: Subject
+    meActions: set[MeActionKind]
+    modes: Opt[set[ExecModeKind]]
+    placements: Opt[set[PlacementKind]]
+    hostGroups: Opt[seq[string]]
+
+  PermPatProj = object
+    permission: string
+    constraints: Opt[seq[byte]]
+
+  ExecProjRule = object
+    ## [SPEC CA §8 l.945-960; RDC-F1] Canonical execution-relevant projection of
+    ## one `rkAllow` or `rkDeny` rule.
+    kind: RuleKind
+    subject: Subject
+    commitment: Opt[CommitmentRequirements]
+    code: DenialKind
+    moduleExecPatterns: seq[ExecPatProj]
+    permPatterns: seq[PermPatProj]
+
+proc projectExecRules(p: Policy): seq[ExecProjRule] =
+  for r in p.rules:
+    case r.kind
+    of rkAllow:
+      var execs: seq[ExecPatProj]
+      var perms: seq[PermPatProj]
+      for pat in r.allow:
+        if pat.kind == pkExecution:
+          execs.add(
+            ExecPatProj(
+              execTargets: pat.execTargets,
+              meActions: pat.meActions,
+              modes: pat.modes,
+              placements: pat.placements,
+              hostGroups: pat.hostGroups,
+            )
+          )
+        elif pat.kind == pkPermission:
+          perms.add(
+            PermPatProj(permission: pat.permission, constraints: pat.constraints)
+          )
+      if execs.len == 0:
+        # [G207] An allow rule without `module-execution` cannot authorize an
+        # execution.
+        continue
+      let pr = ExecProjRule(
+        kind: rkAllow,
+        subject: r.subject,
+        commitment: r.commitment,
+        code: DenialKind.Consumer_denied,
+        moduleExecPatterns: execs,
+        permPatterns: perms,
+      )
+      if pr notin result:
+        result.add(pr)
+    of rkDeny:
+      var execs: seq[ExecPatProj]
+      var perms: seq[PermPatProj]
+      for pat in r.deny:
+        if pat.kind == pkExecution:
+          execs.add(
+            ExecPatProj(
+              execTargets: pat.execTargets,
+              meActions: pat.meActions,
+              modes: pat.modes,
+              placements: pat.placements,
+              hostGroups: pat.hostGroups,
+            )
+          )
+        elif pat.kind == pkPermission:
+          perms.add(
+            PermPatProj(permission: pat.permission, constraints: pat.constraints)
+          )
+      if execs.len == 0 and perms.len == 0:
+        continue
+      let pr = ExecProjRule(
+        kind: rkDeny,
+        subject: r.subject,
+        commitment: Opt.none(CommitmentRequirements),
+        code: r.code,
+        moduleExecPatterns: execs,
+        permPatterns: perms,
+      )
+      if pr notin result:
+        result.add(pr)
+    of rkIssue, rkRevoke, rkInspect:
+      discard
+
+proc cmpCborBytes(a, b: openArray[byte]): int =
+  for i in 0 ..< min(a.len, b.len):
+    if a[i] != b[i]:
+      return cmp(a[i], b[i])
+  cmp(a.len, b.len)
+
+proc computeAffectedExecutions*(
+    oldPolicy, newPolicy: Policy, runtimeId: string
+): Opt[seq[Address]] =
+  ## [SPEC CA §8 l.945-960; RDC-F1] Computes a provably complete
+  ## `affected_executions` set for a live policy transition, or returns
+  ## `Opt.none` (fail closed) whenever completeness cannot be proved.
+  if newPolicy.validityMs < oldPolicy.validityMs:
+    return Opt.none(seq[Address])
+  let oldProj = projectExecRules(oldPolicy)
+  let newProj = projectExecRules(newPolicy)
+  var symDiff: seq[ExecProjRule]
+  for pr in oldProj:
+    if pr notin newProj:
+      symDiff.add(pr)
+  for pr in newProj:
+    if pr notin oldProj:
+      symDiff.add(pr)
+  if symDiff.len == 0:
+    return Opt.some(newSeq[Address]())
+  var ids = initHashSet[string]()
+  for pr in symDiff:
+    if pr.kind == rkDeny and pr.permPatterns.len > 0:
+      # [RDC-F1] `lcn.ap_permission` has no target selector; a permission deny
+      # can affect any running execution -> fail closed.
+      return Opt.none(seq[Address])
+    if pr.moduleExecPatterns.len == 0:
+      return Opt.none(seq[Address])
+    for pat in pr.moduleExecPatterns:
+      let t = pat.execTargets
+      if t.instances.isNone or t.instances.get.len == 0 or t.modules.isSome or
+          t.signers.isSome or t.packages.isSome:
+        return Opt.none(seq[Address])
+      for id in t.instances.get:
+        ids.incl(id)
+  var entries: seq[(seq[byte], Address)]
+  for id in ids:
+    let a = Address(runtime_instance_id: runtimeId, module_instance_id: id)
+    let encoded = encode(a).valueOr:
+      return Opt.none(seq[Address])
+    entries.add((encoded, a))
+  entries.sort(
+    proc(x, y: (seq[byte], Address)): int =
+      cmpCborBytes(x[0], y[0])
+  )
+  var affected = newSeqOfCap[Address](entries.len)
+  for (_, a) in entries:
+    affected.add(a)
+  Opt.some(affected)
+
 proc doReplacePolicy(ca: var Ca, bytes: seq[byte]): Result[uint64, string] =
-  ## [SPEC CA l.855-874, l.910; §0.1 U4] A changed policy takes effect when
-  ## this returns, after it is durable; an unchanged digest is a no-op.
+  ## [SPEC CA l.855-874, l.910, l.945-960; §0.1 U4; RDC-F1] A changed policy
+  ## takes effect when this returns, after it is durable; an unchanged digest
+  ## is a no-op. Emits a provably complete `affected_executions` set on
+  ## `policy_changed`, or omits it fail-closed when completeness cannot be proved.
   let p = ?loadPolicy(bytes, ca.profile, ca.runtimeId)
   if p.digest == ca.policy.digest:
     return ok(ca.revision)
   let now = ca.now
   let saved = (ca.policy, ca.revision, ca.changedAt, ca.policyRecords, ca.nextSeq)
+  let affected = computeAffectedExecutions(saved[0], p, ca.runtimeId)
   let previous = ca.revision
   ca.policy = p
   ca.revision = previous + 1
@@ -1904,6 +2055,7 @@ proc doReplacePolicy(ca: var Ca, bytes: seq[byte]): Result[uint64, string] =
         changed_at: now,
         previous_policy_revision: previous,
         policy_revision: ca.revision,
+        affected_executions: affected,
       ),
     )
   )
@@ -2154,6 +2306,9 @@ proc handle(ca: var Ca, q: sink Request) =
       )
     of rqReplacePolicy:
       Reply(kind: rqReplacePolicy, replaced: ca.doReplacePolicy(q.policyBytes))
+    of rqUpdateEnrolled:
+      ca.cfg.enrolled = q.enrolledIds
+      Reply(kind: rqUpdateEnrolled)
     of rqTick:
       ca.processTimers()
       Reply(kind: rqTick)
@@ -2537,6 +2692,14 @@ proc replacePolicy*(a: Authority, policy: openArray[byte]): Result[uint64, strin
   if r.isNone:
     return err("authority-unavailable")
   r.get.replaced
+
+proc updateEnrolled*(a: Authority, enrolled: seq[string]): Result[void, string] =
+  ## [SPEC RUNTIME §9.3.7; RDC-F4] Updates the actively enrolled remote peer
+  ## Runtimes on the CA actor thread (TSan-safe serialization).
+  let r = a.submit(Request(kind: rqUpdateEnrolled, enrolledIds: enrolled), true, nil)
+  if r.isNone:
+    return err("authority-unavailable")
+  ok()
 
 func watchEnded*(): WatchChangesResponse =
   ## `{}`: the watch ended by cancellation or close (CAP-0368).

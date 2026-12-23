@@ -1054,6 +1054,10 @@ proc setOpenAdmissionEnabled*(e: Engine, enabled: bool) =
   ## [SPEC RUNTIME §9.3.9] Toggles the Runtime-wide Open Admission switch.
   discard e.call(Request(kind: rqSetOpenAdmissionEnabled, rebuilt: enabled))
 
+proc openAdmissionEnabled*(e: Engine): bool =
+  ## [SPEC RUNTIME §9.3.9] Reports whether Runtime-wide Open Admission is enabled.
+  e.call(Request(kind: rqOpenAdmissionEnabled)).ready
+
 proc stopFacadeIfDue(e: Engine, instance, attempt, provider: string) =
   ## [G697, review B7 (c)] Stops the facade's process, unless a start
   ## committed meanwhile: the process is then that start's.

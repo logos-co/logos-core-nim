@@ -2191,6 +2191,277 @@ when defined(posix) or defined(windows):
         epCh.close()
         doneCh.close()
 
+    test "[SPEC RUNTIME §9.3.9 l.2901-2904] [NC-P1-4] setOpenAdmissionEnabled(false) withdraws active Open Admission (authority-revoked) while Mutual Runtime Enrollment stays alive; re-enabling restores Open Admission":
+      let p = newOpenPair(separateListeners = false)
+      defer:
+        p.close()
+
+      # Also add a Mutual Runtime Enrollment (`logos.remote.tls-tcp`) listener on dst
+      # and enroll partyA live so Open Admission and Mutual Enrollment coexist on dst!
+      let mutPort = freePort()
+      let mutAddr = rc_types.LogosNSRuntimeRemoteListenerAddress(
+        kind:
+          rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+        arm_logos_NS_runtime_Tls_tcp_runtime_address: rc_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+          host: "127.0.0.1", port: mutPort, profile: RemoteTlsTcp
+        ),
+      )
+      let mutDstSnap = snapshotMessage(
+        snapshotOf(
+          [partyA],
+          @[
+            TrustRecord(
+              runtime: partyA.id,
+              profile: TlsTcpProfile,
+              revision: 1'u64,
+              status: rsActive,
+              anchor: partyA.anchorId,
+              spkis: @[partyA.spki],
+            )
+          ],
+        )
+      ).encode.get
+      let mutSrcSnap = snapshotMessage(
+        snapshotOf(
+          [partyB],
+          @[
+            TrustRecord(
+              runtime: partyB.id,
+              profile: TlsOpenTcpProfile,
+              revision: 1'u64,
+              status: rsActive,
+              anchor: partyB.anchorId,
+              spkis: @[partyB.spki],
+            ),
+            TrustRecord(
+              runtime: partyB.id,
+              profile: TlsTcpProfile,
+              revision: 1'u64,
+              status: rsActive,
+              anchor: partyB.anchorId,
+              spkis: @[partyB.spki],
+            ),
+          ],
+        )
+      ).encode.get
+      p.dstRrc.updateTrust(mutDstSnap)
+      p.dstSup.updateTrust(mutDstSnap)
+      p.srcRsrc.updateTrust(@[partyB.id], @[partyB.id])
+      p.srcSup.updateTrust(mutSrcSnap)
+      check updateEnrolledFor(p.dstCaDir, @[partyA.id]).isOk
+      # Allow partyA forwarded consumer on dst CA and outbound Mutual connect_remote on src CA.
+      var mutActs = @[
+        LcnApAction(kind: LcnApActionKind.Discover),
+        LcnApAction(kind: LcnApActionKind.Establish_route),
+        LcnApAction(kind: LcnApActionKind.Renew_route),
+        LcnApAction(kind: LcnApActionKind.Call),
+      ]
+      sortSet(mutActs)
+      var mutScopes = @[
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_runtime_control,
+          arm_lcn_Ap_runtime_control: LcnApRuntimeControl(),
+        ),
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_provider_access,
+          arm_lcn_Ap_provider_access: LcnApProviderAccess(
+            contract: LcnApProviderAccessContractChoice(
+              kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+              arm_logos_Schema_commitment: SchemaCommitment(schema_root: @(p.meterRoot)),
+            ),
+            actions: mutActs,
+          ),
+        ),
+      ]
+      sortSet(mutScopes)
+      let dstAllowMut = LcnApRule(
+        kind: LcnApRuleKind.lcn_Ap_allow,
+        arm_lcn_Ap_allow: LcnApAllow(
+          subject: LcnApSubject(runtimes: Opt.some(@[partyA.id])), scopes: mutScopes
+        ),
+      )
+      let dstPolMut = block:
+        let orig = LcnAuthorityPolicy.decode(
+          buildOpenTargetPolicy(p.invPort, p.meterRoot, @[p.meterProv])
+        ).tryGet
+        var rules = orig.rules
+        rules.add(dstAllowMut)
+        sortSet(rules)
+        LcnAuthorityPolicy(
+          source: orig.source,
+          decision_validity_ms: orig.decision_validity_ms,
+          rules: rules,
+        ).encode.tryGet
+      check replacePolicyFor(p.dstCaDir, dstPolMut).isOk
+      let mutBind = LcnApRemoteBinding(
+        runtime_instance_id: partyB.id,
+        address: LcnApRemoteAddress(
+          kind: LcnApRemoteAddressKind.Tls_tcp,
+          arm_Tls_tcp: LcnApRemoteAddressARTlsTcpMap(
+            host: "127.0.0.1", port: mutPort, profile: RemoteTlsTcp
+          ),
+        ),
+      )
+      let srcPolMut = buildSourcePolicy(
+        partyB.id,
+        remoteUseBindings =
+          @[openApBinding(partyB.id, p.ctrlPort, p.invPort, p.meterProv), mutBind],
+      )
+      check replacePolicyFor(p.srcCaDir, srcPolMut).isOk
+      # Enable Mutual listener and export meterProv on it via dstAdminRc.
+      let setMutLis = encode(
+        LogosNSRuntimeControlSetRemoteListenerRequest(
+          listener: LogosNSRuntimeControlRemoteListenerRecord(
+            address: mutAddr, enabled: true, runtime_control_enabled: true
+          )
+        )
+      ).tryGet
+      require p.dstAdminRc.rcCall("set_remote_listener", setMutLis).code == ecOk
+      let setMutExp = encode(
+        LogosNSRuntimeControlSetProviderExportRequest(
+          `export`: LogosNSRuntimeControlProviderExportRecord(
+            listener: mutAddr,
+            provider:
+              rc_types.LogosNSRuntimeModuleProviderAddress(provider: p.meterProv),
+            enabled: true,
+          )
+        )
+      ).tryGet
+      require p.dstAdminRc.rcCall("set_provider_export", setMutExp).code == ecOk
+
+      # 1. Confirm Open Admission starts enabled.
+      check p.dst.openAdmissionEnabled()
+
+      # 2. Establish BOTH an Open Admission route AND a Mutual Enrollment route on dst.
+      let epOpen = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+      var rbOpen: LogosRuntimeControlBinding
+      var vuOpen = 0'u64
+      require p.c1Rc.connectOpen(epOpen, p.rcRoot, rbOpen, vuOpen).code == ecOk
+      defer:
+        rbOpen.vtable.release(addr rbOpen)
+      let estOpen = rcCall(
+        addr rbOpen,
+        "establish_route",
+        encode(
+          LogosNSRuntimeControlEstablishRouteRequest(
+            contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+            cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+              kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+            ),
+            provider: Opt.some(
+              rc_types.LogosNSRuntimeModuleProviderAddress(
+                runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
+              )
+            ),
+            access: LogosNSRuntimeControlRouteAccess(),
+            request_key: "oa-sw-1",
+          )
+        ).tryGet,
+      )
+      require estOpen.code == ecOk
+      let openRouteId =
+        LogosNSRuntimeControlEstablishRouteResponse.decode(estOpen.bytes).tryGet.routes[
+          0
+        ].route
+      var rhOpen: LogosRouteHandle
+      var mRoot = ContractRoot(p.meterRoot)
+      require ErrorCode(
+        rbOpen.vtable.materializeRoute(
+          addr rbOpen,
+          cstring(openRouteId),
+          addr mRoot,
+          cast[ptr UncheckedArray[uint8]](unsafeAddr p.meterSchema[0]),
+          csize_t(p.meterSchema.len),
+          addr rhOpen,
+        ).code
+      ) == ecOk
+      defer:
+        rhOpen.vtable.release(addr rhOpen)
+      check callRouteRead(addr rhOpen, 3).code == ecOk
+
+      let epMut = ca_types.encode(
+        ca_types.LogosNSCapabilityAuthorityRemoteBindingInput(
+          runtime_instance_id: partyB.id,
+          address: ca_types.LogosNSRuntimeRemoteListenerAddress(
+            kind:
+              ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+            arm_logos_NS_runtime_Tls_tcp_runtime_address: ca_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+              host: "127.0.0.1", port: mutPort, profile: RemoteTlsTcp
+            ),
+          ),
+        )
+      ).tryGet
+      var rbMut: LogosRuntimeControlBinding
+      var vuMut = 0'u64
+      require p.c1Rc.connectOpen(epMut, p.rcRoot, rbMut, vuMut).code == ecOk
+      defer:
+        rbMut.vtable.release(addr rbMut)
+      let estMut = rcCall(
+        addr rbMut,
+        "establish_route",
+        encode(
+          LogosNSRuntimeControlEstablishRouteRequest(
+            contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+            cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+              kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+            ),
+            provider: Opt.some(
+              rc_types.LogosNSRuntimeModuleProviderAddress(
+                runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
+              )
+            ),
+            access: LogosNSRuntimeControlRouteAccess(),
+            request_key: "mut-sw-1",
+          )
+        ).tryGet,
+      )
+      checkpoint "estMut: " & $estMut.code & " " & estMut.msg
+      require estMut.code == ecOk
+      let mutRouteId =
+        LogosNSRuntimeControlEstablishRouteResponse.decode(estMut.bytes).tryGet.routes[
+          0
+        ].route
+      var rhMut: LogosRouteHandle
+      require ErrorCode(
+        rbMut.vtable.materializeRoute(
+          addr rbMut,
+          cstring(mutRouteId),
+          addr mRoot,
+          cast[ptr UncheckedArray[uint8]](unsafeAddr p.meterSchema[0]),
+          csize_t(p.meterSchema.len),
+          addr rhMut,
+        ).code
+      ) == ecOk
+      defer:
+        rhMut.vtable.release(addr rhMut)
+      check callRouteRead(addr rhMut, 4).code == ecOk
+
+      # 3. Disable Open Admission Runtime-wide (`NC-P1-4`):
+      p.dst.setOpenAdmissionEnabled(false)
+      check not p.dst.openAdmissionEnabled()
+
+      # Active Open Admission route is withdrawn (`authority-revoked`) and fails calls!
+      check waitUntil(
+        proc(): bool =
+          callRouteRead(addr rhOpen, 5).code != ecOk
+      )
+      # New Open Admission attempt is immediately refused!
+      var rbOpen2: LogosRuntimeControlBinding
+      var vuOpen2 = 0'u64
+      check p.c1Rc.connectOpen(epOpen, p.rcRoot, rbOpen2, vuOpen2).code ==
+        ecNotAuthorised
+
+      # Mutual Runtime Enrollment route stays 100% alive and usable!
+      check callRouteRead(addr rhMut, 6).code == ecOk
+
+      # 4. Re-enable Open Admission -> new Open Admission succeeds again!
+      p.dst.setOpenAdmissionEnabled(true)
+      check p.dst.openAdmissionEnabled()
+      var rbOpen3: LogosRuntimeControlBinding
+      var vuOpen3 = 0'u64
+      require p.c1Rc.connectOpen(epOpen, p.rcRoot, rbOpen3, vuOpen3).code == ecOk
+      rbOpen3.vtable.release(addr rbOpen3)
+
   partyA.free()
   partyB.free()
   freeContexts()

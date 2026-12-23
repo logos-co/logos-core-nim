@@ -2564,5 +2564,124 @@ when defined(posix):
       check again.code in {ecNotAuthorised, ecTransport}
       check remRc2.vtable == nil
 
+    test "[SPEC RUNTIME §9.3.7] [RDC-F4] [NC-P1-2] runtimeUpdateRemoteTrust enrolls new peer in CA live and revokes active inbound forwarded routes (authority-revoked)":
+      resetClients()
+      let dir = caseDir("rdc-f4-enrolled")
+      let portB = freePort()
+      let keyA = writeKeyFile(dir / "a", partyA)
+      let keyB = writeKeyFile(dir / "b", partyB)
+      # B starts with ONLY partyC enrolled (partyA is NOT enrolled yet!).
+      let snapBInit = buildSnapshot([partyC], snapshotRev = 1, recRev = 1)
+      let snapBWithA = buildSnapshot([partyA, partyC], snapshotRev = 2, recRev = 2)
+      let polB = buildPolicy(@[partyA.id, partyC.id], @[], @[meterRoot])
+      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
+
+      let (rtB, rcB) = startInProcRuntime(
+        makeRuntimeConfig(
+          dir / "b",
+          partyB,
+          snapBInit,
+          keyB,
+          polB,
+          listeners = @[cfgListener(portB)],
+          withMeter = true,
+        ),
+        withMeter = true,
+      )
+      defer:
+        stopAndDestroy(rtB)
+      require startMod(rcB, MeterModule) == ecOk
+      let meterProv = providerIdOf(rcB, MeterId)
+      require setExport(rcB, portB, meterProv, true) == ecOk
+
+      let (rtA, rcA) = startInProcRuntime(
+        makeRuntimeConfig(
+          dir / "a",
+          partyA,
+          buildSnapshot([partyB], snapshotRev = 1, recRev = 1),
+          keyA,
+          polA,
+        )
+      )
+      defer:
+        stopAndDestroy(rtA)
+
+      # 1. Before live enrollment: partyA cannot connect to B.
+      var remRcBefore: LogosRuntimeControlBinding
+      check connectRem(rcA, partyB.id, portB, remRcBefore).code != ecOk
+
+      # 2. Live enrollment of partyA via runtimeUpdateRemoteTrust -> updates B's CA
+      #    `enrolled` on the CA actor thread (RDC-F4 / NC-P1-2), so A connects,
+      #    establishes route, and invokes `read` without restarting B!
+      check runtimeUpdateRemoteTrust(rtB, snapBWithA).isOk
+      var remRc: LogosRuntimeControlBinding
+      let connRes = connectRem(rcA, partyB.id, portB, remRc)
+      must connRes.code == ecOk, $connRes.code & " " & connRes.msg
+      defer:
+        remRc.vtable.release(addr remRc)
+      let est = establishOn(addr remRc, "rdc-f4-k1", meterRoot, Opt.some(meterProv))
+      must est.code == ecOk, $est.code & " " & est.msg
+      let routeId = est.resp.routes[0].route
+      var h: LogosRouteHandle
+      require materializeOn(addr remRc, routeId, meterRoot, meterSchemaBytes, h).code ==
+        ecOk
+      defer:
+        h.vtable.release(addr h)
+      let readReq = encode(MeterReadRequest(channel: 1'u32)).tryGet
+      check callRoute(addr h, "read", readReq).code == ecOk
+
+      # 3. Live revocation of partyA via runtimeUpdateRemoteTrust -> B's engine
+      #    immediately revokes the inbound route with `authority-revoked` (RDC-F4 /
+      #    NC-P1-2) before closing the TLS connection!
+      let revokedSnap = LcnRchMessage(
+        kind: LcnRchMessageKind.lcn_Rch_snapshot,
+        arm_lcn_Rch_snapshot: LcnRchSnapshot(
+          revision: 3,
+          anchors: @[
+            LcnRchAnchor(id: partyA.anchorId, certificate: partyA.cert),
+            LcnRchAnchor(id: partyC.anchorId, certificate: partyC.cert),
+          ],
+          records: @[
+            LcnRchRecord(
+              runtime_instance_id: partyA.id,
+              revision: 3,
+              status:
+                LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Revoked),
+              keys: @[],
+            ),
+            LcnRchRecord(
+              runtime_instance_id: partyC.id,
+              revision: 2,
+              status:
+                LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Active),
+              anchor: Opt.some(partyC.anchorId),
+              keys: @[partyC.spki],
+            ),
+          ],
+        ),
+      ).encode().tryGet
+      check runtimeUpdateRemoteTrust(rtB, revokedSnap).isOk
+
+      # Inspect B's inbound routes directly via B's local RC: routeId MUST be
+      # `revoked` with failure `authority-revoked` (RDC-F4)!
+      let lr = rcCall(
+        rcB, "list_routes", encode(LogosNSRuntimeControlListRoutesRequest()).tryGet
+      )
+      require lr.code == ecOk
+      let lrResp = LogosNSRuntimeControlListRoutesResponse.decode(lr.bytes).tryGet
+      var foundRevoked = false
+      for rec in lrResp.routes:
+        if rec.route == routeId:
+          check rec.state.kind == LogosNSRuntimeControlRouteStateKind.Revoked
+          check rec.failure.isSome and rec.failure.get.code == "authority-revoked"
+          foundRevoked = true
+      check foundRevoked
+
+      # Wait for the closed stream to propagate to A.
+      check waitUntil(
+        proc(): bool =
+          callRoute(addr h, "read", readReq).code != ecOk
+      )
+
   for p in [partyA, partyB, partyC, partyUnenrolled, partyExpired]:
     p.free()

@@ -87,3 +87,10 @@ func authorizesKey*(t: TrustInput, key: PublicKey, package: string): bool =
     if a.key == key and package in a.packages:
       return true
   false
+
+func authorizesPackage*(t: TrustInput, package: string): bool =
+  ## [SPEC PM §4.1; RDC-F3] Whether any accepted anchor authorizes `package`.
+  for a in t.anchors.values:
+    if package in a.packages:
+      return true
+  false

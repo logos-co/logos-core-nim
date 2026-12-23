@@ -19,7 +19,7 @@
 
 import std/[deques, sets, tables]
 import results
-import ./authz
+import ./[authz, forwarded]
 
 const
   MaxCachedDecisions* = 4096 ## [IMPL]
@@ -151,6 +151,18 @@ proc dropInstance*(c: var DecisionCache, instance: string, provider = "") =
 proc dropHostGroup*(c: var DecisionCache, groupName: string) =
   ## [AMEND RUNTIME §5.3] Evicts any cached decision referencing `groupName`.
   c.dropWhere(a.request.hostGroup == groupName)
+
+proc dropForwardedNotIn*(c: var DecisionCache, activeRuntimes: HashSet[string]) =
+  ## [SPEC RUNTIME §9.3.7; RDC-F4] Evicts cached decisions for forwarded
+  ## consumers of peer Runtimes no longer actively enrolled, and outbound remote
+  ## decisions targeting those Runtimes.
+  c.dropWhere(
+    (
+      a.request.consumer.isForwarded and
+      a.request.consumer.forwardedParts.runtime notin activeRuntimes
+    ) or
+      (a.request.targetRuntime.len > 0 and a.request.targetRuntime notin activeRuntimes)
+  )
 
 func len*(c: DecisionCache): int =
   c.entries.len

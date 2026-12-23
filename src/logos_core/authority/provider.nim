@@ -206,6 +206,67 @@ proc revokeProtectedFor*(
     releaseAuthority(e)
   a.revokeProtected(source, grantId, reason)
 
+proc replacePolicyFor*(
+    stateDir: string, policy: openArray[byte]
+): Result[uint64, string] =
+  ## [SPEC CA §8 l.939-960; RDC-F1] Replaces the active policy on the live CA
+  ## wired at `stateDir` and updates the stored wiring copy so a subsequent CA
+  ## restart retains the new policy.
+  let (e, a) = acquireAuthority(stateDir)
+  if a == nil:
+    return err("authority-unavailable")
+  defer:
+    releaseAuthority(e)
+  let rev = ?a.replacePolicy(policy)
+  withLock wiringLock:
+    if e.policy != nil:
+      deallocShared(e.policy)
+      e.policy = nil
+    e.policyLen = policy.len
+    if policy.len > 0:
+      e.policy = cast[ptr UncheckedArray[byte]](allocShared0(policy.len))
+      copyMem(e.policy, unsafeAddr policy[0], policy.len)
+  ok(rev)
+
+proc policyRevisionFor*(stateDir: string): Result[uint64, string] =
+  ## [SPEC CA §8] Returns the live policy revision of the CA wired at `stateDir`.
+  let (e, a) = acquireAuthority(stateDir)
+  if a == nil:
+    return err("authority-unavailable")
+  defer:
+    releaseAuthority(e)
+  ok(a.policyRevision())
+
+proc updateEnrolledFor*(
+    stateDir: string, enrolled: openArray[string]
+): Result[void, string] =
+  ## [SPEC RUNTIME §9.3.7; RDC-F4] Updates the actively enrolled remote peer
+  ## Runtimes on the CA actor thread and updates the stored wiring copy so a
+  ## subsequent CA restart retains the updated enrollment set.
+  var ids = ""
+  for id in enrolled:
+    ids.add(id & "\n")
+  var e: ptr WiringEntry = nil
+  var a: Authority = nil
+  withLock wiringLock:
+    var p = wirings
+    while p != nil:
+      if $p.stateDir == stateDir:
+        if p.enrolled != nil:
+          deallocShared(p.enrolled)
+        p.enrolled = sharedText(ids)
+        if p.authority != nil:
+          inc p.inFlight
+          e = p
+          a = p.authority
+        break
+      p = p.next
+  if a == nil:
+    return ok()
+  defer:
+    releaseAuthority(e)
+  a.updateEnrolled(@enrolled)
+
 proc readWiring(stateDir: string): Opt[AuthorityWiring] =
   withLock wiringLock:
     var p = wirings

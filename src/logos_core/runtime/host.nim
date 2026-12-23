@@ -26,7 +26,7 @@
 
 {.push raises: [].}
 
-import std/[atomics, locks, os, sequtils, sets]
+import std/[atomics, locks, os, sequtils, sets, strutils]
 when defined(posix):
   import std/posix
 else:
@@ -36,8 +36,8 @@ import logos_sdk_common/abi/[host, types]
 import logos_sdk_common/iface/outcome
 import
   ./[
-    bindings, callside, engine, evidence, host_config, native, plumbing, remoterc,
-    remotepersist, remotesrc, remotesup,
+    bindings, callside, engine, evidence, host_config, invoke, native, plumbing,
+    remoterc, remotepersist, remotesrc, remotesup, routing,
   ]
 from ../directstatic import InProcessRemote
 when InProcessRemote:
@@ -56,12 +56,13 @@ from ../crypto/cose import MaxCoseKidBytes
 from ../authority/facts import SharedFacts, newSharedFacts, freeSharedFacts
 from ../authority/provider import
   Address, AuthorityWiring, CaCode, CaError, CommitmentRequirements, Grant, Scope,
-  caError, caStaticRegistration, issueProtectedFor, revokeProtectedFor, unwireAuthority,
-  wireAuthority
+  caError, caStaticRegistration, issueProtectedFor, policyRevisionFor, replacePolicyFor,
+  revokeProtectedFor, unwireAuthority, updateEnrolledFor, wireAuthority
+from ../package/trustdoc import LcnPackageTrust, acceptedSigning, decodeTrust, encode
 from ./authscopes import AuthorityModule
 from ../orchestration import
-  OrchestratorBinding, orchestratorStaticSymbols, setOrchestratorDiagnosticsIfNone,
-  standardErrorDiagnostics
+  OrchestratorBinding, OrchestratorSettings, encodeSettings, orchestratorStaticSymbols,
+  setOrchestratorDiagnosticsIfNone, standardErrorDiagnostics, updateOrchestratorSettings
 import logos_sdk_common/base/testhooks
 
 export
@@ -72,7 +73,9 @@ export
   RetainedPackageSelection, HostGroupDef, HostGroupMember
 export
   remotesup.RemoteHooks, RemoteSign, RemoteNote, remoteLockDir, lockFileName,
-  plumbing.RemotePersist, plumbing.ExposureField
+  plumbing.RemotePersist, plumbing.ExposureField, plumbing.RemoteFacadeConfig,
+  plumbing.RemoteFacadeTarget, plumbing.ModuleDeclaration, routing.RoutingRule,
+  routing.RouteMode, LcnPackageTrust, OrchestratorSettings
 export Address, CaCode, CaError, CommitmentRequirements, Grant, Scope
 
 testHooksMarker("host")
@@ -754,6 +757,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
     shutdownGrace: c.shutdownGrace,
     applyDeadline: c.applyDeadline,
     maxPayloadDepth: c.maxPayloadDepth,
+    endedRoutes: DefaultEndedRoutes,
     authority: c.authority,
     callRecords: c.callRecords,
     routing: c.routing,
@@ -1516,21 +1520,225 @@ proc runtimeUpdateRemoteTrust*(
       openTrusted.add(id)
   let h = hostOf(rt)
   var
+    e: Engine = nil
+    dir = ""
     sup: RemoteSupervisor = nil
     rrc: RemoteRc = nil
     rsrc: RemoteSrc = nil
   withLock h.lock:
     if h.engine == nil:
       return err(engineError(ecNotReady, "the Runtime has not started"))
+    e = h.engine
+    if h.wired != nil:
+      dir = $h.wired
     sup = h.remote
     rrc = h.remoteRc
     rsrc = h.remoteSrc
   if sup == nil:
     return err(engineError(ecNotReady, "remote transport is not active"))
+  # [SPEC RUNTIME §9.3.7; RDC-F4] Serialize `enrolled` update onto the CA actor
+  # queue before refreshing inbound/outbound remote state and evicting revoked
+  # forwarded consumers from the engine cache, active routes, and RC subs.
+  if dir.len > 0:
+    updateEnrolledFor(dir, enrolled).isOkOr:
+      return err(engineError(ecNotReady, error))
   let snapCopy = @snapshot
   if rrc != nil:
     rrc.updateTrust(snapCopy)
   if rsrc != nil:
     rsrc.updateTrust(enrolled, openTrusted)
+  e.updateRemoteEnrolled(enrolled)
   sup.updateTrust(snapCopy)
   ok()
+
+proc runtimeReplacePolicy*(
+    rt: ptr LogosRuntimeHandle, policy: openArray[byte]
+): Result[uint64, EngineError] =
+  ## [SPEC CA §8 l.939-960; RDC-F1] Replaces the active Capability Authority
+  ## policy live, returning the new policy revision. Emits provably complete
+  ## `affected_executions` (or omits it fail-closed) on `policy_changed`.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let h = hostOf(rt)
+  var dir = ""
+  withLock h.lock:
+    if h.engine == nil:
+      return err(engineError(ecNotReady, "the Runtime has not started"))
+    if h.wired != nil:
+      dir = $h.wired
+  if dir.len == 0:
+    return err(engineError(ecNotReady, "capability authority is not configured"))
+  replacePolicyFor(dir, policy).mapErr(
+    proc(msg: string): EngineError =
+      if msg.startsWith("authority-unavailable"):
+        engineError(ecNotReady, msg)
+      else:
+        engineError(ecInvalidParams, msg)
+  )
+
+proc runtimePolicyRevision*(rt: ptr LogosRuntimeHandle): Result[uint64, EngineError] =
+  ## [SPEC CA §8] Returns the live Capability Authority's current policy revision.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let h = hostOf(rt)
+  var dir = ""
+  withLock h.lock:
+    if h.engine == nil:
+      return err(engineError(ecNotReady, "the Runtime has not started"))
+    if h.wired != nil:
+      dir = $h.wired
+  if dir.len == 0:
+    return err(engineError(ecNotReady, "capability authority is not configured"))
+  policyRevisionFor(dir).mapErr(
+    proc(msg: string): EngineError =
+      engineError(ecNotReady, msg)
+  )
+
+proc runtimeInvalidatePackageTrust*(
+    rt: ptr LogosRuntimeHandle, trustBytes: openArray[byte]
+): Result[void, EngineError] =
+  ## [SPEC PM §4.1 l.407-410; AMEND RUNTIME §5.3 l.337; RDC-F3] Validates
+  ## `trustBytes` (`logos-core-nim.trust.v2`) and invalidates withdrawn package
+  ## signers on the Runtime engine thread (clearing `activeSigner`, aborting
+  ## withdrawn in-flight handoffs, stopping unadmitted `[D32]` grouped members,
+  ## and re-evaluating/revoking signer-dependent executions and routes). Call
+  ## AFTER stopping `package_manager` so no concurrent handoff can race.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let doc = decodeTrust(trustBytes).valueOr:
+    return err(engineError(ecInvalidParams, "package trust does not decode: " & error))
+  discard acceptedSigning(doc).valueOr:
+    return err(engineError(ecInvalidParams, "package trust does not check: " & error))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.invalidatePackageTrust(trustBytes)
+
+proc runtimeInvalidatePackageTrust*(
+    rt: ptr LogosRuntimeHandle, acceptedTrust: LcnPackageTrust
+): Result[void, EngineError] =
+  ## [SPEC PM §4.1 l.407-410; RDC-F3] Overload accepting a typed
+  ## `LcnPackageTrust` value.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let bytes = encode(acceptedTrust).valueOr:
+    return err(engineError(ecInvalidParams, "package trust does not encode: " & error))
+  runtimeInvalidatePackageTrust(rt, bytes)
+
+proc runtimeSetOpenAdmissionEnabled*(
+    rt: ptr LogosRuntimeHandle, enabled: bool
+): Result[void, EngineError] =
+  ## [SPEC RUNTIME §9.3.9 l.2901-2904] Toggles the Runtime-wide Open Admission
+  ## switch live; turning off immediately blocks new admissions and withdraws
+  ## active ones (`authority-revoked`) without affecting Mutual Enrollment.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.setOpenAdmissionEnabled(enabled)
+  ok()
+
+proc runtimeOpenAdmissionEnabled*(rt: ptr LogosRuntimeHandle): bool =
+  ## [SPEC RUNTIME §9.3.9] Reports whether Runtime-wide Open Admission is
+  ## currently enabled (false if handle is null or not started).
+  let e = engineOf(rt)
+  if e == nil:
+    return false
+  e.openAdmissionEnabled()
+
+proc runtimeAddFacade*(
+    rt: ptr LogosRuntimeHandle, facade: RemoteFacadeConfig
+): Result[void, EngineError] =
+  ## [SPEC RUNTIME §9.3.10; RDC-F5] Registers a remote-module facade live.
+  ## Enforces Mutual Runtime Enrollment (`logos.remote.tls-tcp`), collision,
+  ## and tombstone guards.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.addFacade(facade)
+
+proc runtimeRemoveFacade*(
+    rt: ptr LogosRuntimeHandle, provider: string
+): Result[void, EngineError] =
+  ## [SPEC RUNTIME §9.3.9 l.2953, §9.3.10; RDC-F5] Removes a remote-module
+  ## facade live, stopping any dedicated target process, cleaning exports/cache/
+  ## routes, emitting `inventory_changed`, and tombstoning `provider`.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.removeFacade(provider)
+
+proc runtimeSetRouting*(
+    rt: ptr LogosRuntimeHandle, rules: seq[RoutingRule]
+): Result[void, EngineError] =
+  ## [SPEC RUNTIME §4.2.1 l.909; RDC-F5] Replaces routing rules for subsequent
+  ## route establishments only; never retargets existing routes or handles.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.setRouting(rules)
+
+proc runtimeSetOrdering*(
+    rt: ptr LogosRuntimeHandle, ordering: seq[(string, string)]
+): Result[void, EngineError] =
+  ## [SPEC RUNTIME §3.7; RDC-F5] Replaces lifecycle ordering rules after
+  ## checking system-instance guards and acyclicity.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.setOrdering(ordering)
+
+proc runtimeSetStopDeadline*(
+    rt: ptr LogosRuntimeHandle,
+    module = "",
+    instance = "",
+    deadlineMs: Opt[uint64] = Opt.none(uint64),
+): Result[void, EngineError] =
+  ## [SPEC RUNTIME §10.2; RDC-F5] Updates default, module, or instance stop
+  ## deadline for subsequent explicit and enforcement stops.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.setStopDeadline(module, instance, deadlineMs)
+
+proc runtimeRegisterDeclaration*(
+    rt: ptr LogosRuntimeHandle, decl: ModuleDeclaration
+): Result[void, EngineError] =
+  ## [SPEC CFG §7 l.256-260; RDC-F5] Registers a new non-package declaration
+  ## for future `create_module` calls; strictly rejects mutating existing ones.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.registerDeclaration(decl)
+
+proc runtimeUpdateOrchestration*(
+    rt: ptr LogosRuntimeHandle, settings: OrchestratorSettings
+): Result[void, EngineError] =
+  ## [RDC-F5] Protected live orchestration update: validates `settings`, pushes
+  ## them directly to the operational `lcn_orchestrator` worker, and
+  ## synchronizes the engine's stored orchestrator configuration (keeping S5's
+  ## denial of raw RC `update_configuration` on `OrchestratorModule` intact).
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let bytes = encodeSettings(settings).valueOr:
+    return err(engineError(ecInvalidParams, "orchestration settings: " & error))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  let rid = e.runtimeInstanceId()
+  updateOrchestratorSettings(rid, settings).isOkOr:
+    return err(engineError(ecNotReady, error))
+  e.updateOrchestratorConfig(bytes)

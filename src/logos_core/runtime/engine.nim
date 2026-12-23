@@ -146,6 +146,11 @@ from ../transport/hello import
   SystemPurpose, helloRequest, readHello
 from ../transport/openproof import openProviderProofContextDigest
 from ../pm/contractset import pmContractSet
+from ../package/trustdoc import
+  decodeTrust, acceptedSigning, TrustInput, authorizesKey, authorizesPackage, PublicKey,
+  PublicKeyBytes
+from ../authority/policy import isRuntimeIdV4
+from ./configcheck import checkValue
 from ../transport/io/endpoint import checkEndpointBase, protectEndpointBase
 from ../transport/io/sock import fdClose, unixStreamSupported
 from ./tport import
@@ -166,6 +171,7 @@ import
   ]
 
 export plumbing
+export invoke.setOpenAdmissionEnabled, invoke.openAdmissionEnabled
 
 testHooksMarker("engine")
 
@@ -903,6 +909,13 @@ type
     facades: OrderedTable[string, Facade]
       ## [5-7b; B4] remote-module facade provider records, strictly separate from
       ## `instances` and `store.nim`
+    retiredFacades: HashSet[string]
+      ## [SPEC RUNTIME §9.3.9 l.2953; RDC-F5] tombstones of removed facade
+      ## provider ids so neither `create_module` nor a later `runtimeAddFacade`
+      ## can reassign them to an unrelated record
+    acceptedPackageTrust: Opt[TrustInput]
+      ## [SPEC PM §4.1; RDC-F3] latest accepted package trust input pushed by
+      ## `runtimeInvalidatePackageTrust`, checked on late-resolving handoffs
     facadeFreshnessMs: uint32
       ## [5-7b; RUN-1061] freshness window for reflected facade state
     maxContinuationHops: uint8
@@ -5524,6 +5537,18 @@ proc handoffVerified(st: State, job: int, note: HandoffNote) =
         HandoffVerdict.err(note.failure)
     )
 
+func signerAccepted(
+    trust: TrustInput,
+    pkg: string,
+    sig: LogosNSRuntimeControlExecutionSelectionSignerMap,
+): bool =
+  ## [SPEC PM §4.1; RDC-F3] Whether `trust` authorizes `sig.public_key` for `pkg`.
+  if sig.public_key.len != PublicKeyBytes:
+    return false
+  var pk: PublicKey
+  copyMem(addr pk[0], unsafeAddr sig.public_key[0], PublicKeyBytes)
+  trust.authorizesKey(pk, pkg)
+
 proc handoffResolved(
     st: State, x: Inst, pe: PendingExec, verdict: HandoffVerdict
 ) {.gcsafe.} =
@@ -5552,6 +5577,12 @@ proc handoffResolved(
   let vh = verdict.valueOr:
     failHandoff(error.reason)
     return
+  if st.acceptedPackageTrust.isSome and
+      not signerAccepted(
+        st.acceptedPackageTrust.get, vh.selection.package, signerOf(vh.selection)
+      ):
+    failHandoff("the package signer is no longer trusted")
+    return
 
   let firstResolution = x.packageSelection.isNone
   if firstResolution:
@@ -5564,7 +5595,10 @@ proc handoffResolved(
     var cfgWritten = false
     if vh.record.primaryContract.isSome or vh.record.implements.len > 0:
       inc st.providerCount
-      let pid = "p-" & st.prefix & "-" & $st.providerCount
+      var pid = "p-" & st.prefix & "-" & $st.providerCount
+      while pid in st.facades or pid in st.retiredFacades:
+        inc st.providerCount
+        pid = "p-" & st.prefix & "-" & $st.providerCount
       for y in st.instances.values:
         if y.providerId == pid:
           failHandoff("a fresh provider id collided")
@@ -6817,7 +6851,7 @@ proc createInst(
     # start and restart [IMPL: one per instance].
     inc st.providerCount
     x.providerId = "p-" & st.prefix & "-" & $st.providerCount
-    while x.providerId in st.facades:
+    while x.providerId in st.facades or x.providerId in st.retiredFacades:
       inc st.providerCount
       x.providerId = "p-" & st.prefix & "-" & $st.providerCount
     for y in st.instances.values:
@@ -7787,6 +7821,15 @@ proc createHandoffResolved(
     return
   let vh = verdict.valueOr:
     st.diagnose("create_module " & pc.module & ": " & error.reason)
+    answerAllTyped(recDeclarationUnavailable)
+    return
+  if st.acceptedPackageTrust.isSome and
+      not signerAccepted(
+        st.acceptedPackageTrust.get, vh.selection.package, signerOf(vh.selection)
+      ):
+    st.diagnose(
+      "create_module " & pc.module & ": the package signer is no longer trusted"
+    )
     answerAllTyped(recDeclarationUnavailable)
     return
   var record = vh.record
@@ -10695,6 +10738,8 @@ proc openRouteAdmit(st: State, q: Request) =
   )
   q.reply.answer(Reply(id: token, bytes: hello.get, legPath: target.ep.path))
 
+proc startTransportFor(s: ptr Shared, cfg: EngineConfig): Opt[EngineError] {.gcsafe.}
+
 proc setOpenAdmissionEnabled(st: State, q: Request) =
   ## [SPEC RUNTIME §9.3.9] Runtime-wide Open Admission switch. Turning it off
   ## immediately blocks new admissions and withdraws existing ones with
@@ -10707,6 +10752,626 @@ proc setOpenAdmissionEnabled(st: State, q: Request) =
         victims.add(adm)
     for adm in victims:
       st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
+  q.reply.answer(Reply())
+
+proc updateRemoteEnrolled(st: State, q: Request) =
+  ## [SPEC RUNTIME §9.3.7 l.2738; RDC-F4] Updates the engine after live remote
+  ## trust enrollment changes: increments `invalidations`, evicts cached
+  ## decisions for revoked forwarded consumers, revokes active inbound routes
+  ## (`authority-revoked`), and clears remote RC subscriptions/connections for
+  ## revoked peer Runtimes.
+  var activeSet = initHashSet[string]()
+  for id in q.enrolledRuntimes:
+    activeSet.incl(id)
+  inc st.invalidations
+  st.cache.dropForwardedNotIn(activeSet)
+  var revokedRoutes: seq[Route]
+  for r in st.routes.values:
+    if not r.isTerminal and r.consumer.isForwarded and
+        r.consumer.forwardedParts.runtime notin activeSet:
+      revokedRoutes.add(r)
+  for r in revokedRoutes:
+    st.endRoute(r, rtRevoked, Opt.some(rfAuthorityRevoked))
+  var revokedConns: seq[string]
+  for token, conn in st.remoteConns.pairs:
+    if conn.inst.id.isForwarded and conn.inst.id.forwardedParts.runtime notin activeSet:
+      revokedConns.add(token)
+  for token in revokedConns:
+    st.clearRemoteRcSubs(token)
+    st.remoteConns.del(token)
+  if revokedConns.len > 0:
+    st.closeRemote(revokedConns)
+  q.reply.answer(Reply())
+
+proc invalidatePackageTrust(st: State, q: Request) =
+  ## [SPEC PM §4.1 l.407-410; AMEND RUNTIME §5.3 l.337; G726; RDC-F3]
+  ## Clears `activeSigner` for every local package-backed instance whose
+  ## `(package, activeSigner)` is no longer accepted by `q.payload`, aborts
+  ## in-flight handoffs for withdrawn signers/packages, stops unadmitted `[D32]`
+  ## grouped members with `fkAuthorityRevoked`, and re-evaluates signer-dependent
+  ## executions and routes under updated `SharedFacts`.
+  if st.shuttingDown:
+    q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    return
+  let doc = decodeTrust(q.payload).valueOr:
+    q.reply.answerError(ecInvalidParams, "package trust does not decode: " & error)
+    return
+  let trust = acceptedSigning(doc).valueOr:
+    q.reply.answerError(ecInvalidParams, "package trust does not check: " & error)
+    return
+  st.acceptedPackageTrust = Opt.some(trust)
+  # Abort in-flight start/recovery handoffs for packages with no accepted anchor
+  # or whose current signer was withdrawn.
+  for x in st.instances.values:
+    let pe = x.pendingExec
+    if pe != nil and not pe.cancelled and x.packagePin.isSome:
+      let pkg = x.packagePin.get.package
+      let pkgDead = not trust.authorizesPackage(pkg)
+      let sigDead =
+        x.activeSigner.isSome and not signerAccepted(trust, pkg, x.activeSigner.get)
+      if pkgDead or sigDead:
+        pe.cancelled = true
+        let hid = pe.handoffId
+        pe.handoffId = 0
+        x.pendingExec = nil
+        if hid != 0:
+          st.withdrawHandoff(hid)
+        st.blockedBy(x, fkPrerequisiteUnavailable, "package trust was withdrawn")
+        pe.answerExec(ecNotReady, "package trust was withdrawn")
+  # Abort in-flight package-backed `create_module` handoffs for packages with no
+  # accepted anchor.
+  var deadCreates: seq[PendingCreate]
+  for pc in st.pendingCreates.values:
+    if not pc.cancelled and not trust.authorizesPackage(pc.pin.package):
+      deadCreates.add(pc)
+  for pc in deadCreates:
+    st.pendingCreates.del(pc.id)
+    pc.cancelled = true
+    let hid = pc.handoffId
+    pc.handoffId = 0
+    if hid != 0:
+      st.withdrawHandoff(hid)
+    pc.q.reply.answerTyped(recDeclarationUnavailable)
+    for r in pc.joined:
+      r.answerTyped(recDeclarationUnavailable)
+    pc.joined.setLen(0)
+  # Identify package-backed instances whose activeSigner is no longer authorized.
+  var affected: seq[Inst]
+  var affectedIds = initHashSet[string]()
+  for x in st.instances.values:
+    if x.packagePin.isSome and x.activeSigner.isSome and
+        not signerAccepted(trust, x.packagePin.get.package, x.activeSigner.get):
+      affected.add(x)
+      affectedIds.incl(x.id)
+  if affected.len == 0:
+    q.reply.answer(Reply())
+    return
+  for x in affected:
+    x.activeSigner = Opt.none(LogosNSRuntimeControlExecutionSelectionSignerMap)
+    st.putFacts(x, refresh = true)
+    # [AMEND RUNTIME §5.3 l.337; D32] Re-check host-group admission with
+    # cleared `signerKeyOf(x)` (`@[]`); stop unadmitted live/starting members.
+    if not st.groupRegistry.isNil:
+      let snap = st.groupRegistry.snapshot()
+      if x.lastHostGroup.isSome:
+        let defOpt = snap.findGroup(x.lastHostGroup.get)
+        if defOpt.isNone or
+            not defOpt.get.admitsMember(
+              x.record.module, true, signerKeyOf(x), @(x.record.artifact.hash)
+            ):
+          x.lastHostGroup = Opt.none(string)
+      if x.activeHostGroup.isSome:
+        let defOpt = snap.findGroup(x.activeHostGroup.get)
+        if defOpt.isNone or
+            not defOpt.get.admitsMember(
+              x.record.module, true, signerKeyOf(x), @(x.record.artifact.hash)
+            ):
+          if x.state in {msLoaded, msReady}:
+            st.stopForAuthority(x, fkAuthorityRevoked)
+  # Re-evaluate active CA executions and routes involving affected instances.
+  # Instances/routes authorized without relying on the withdrawn signer stay
+  # running; those depending on the withdrawn signer (denied or unresolved
+  # signer -> `authority-unavailable`) are immediately revoked/stopped.
+  var execTargets: seq[(Inst, int)]
+  var routeTargets: seq[(Route, int)]
+  var srcTargets: seq[Route]
+  var reqs: seq[AuthzRequest]
+  for x in affected:
+    if x.state in {msLoaded, msReady} and x.executing:
+      execTargets.add((x, x.execSerial))
+      var eq = x.exec.get.request
+      eq.renewal = true
+      reqs.add(eq)
+  for r in st.routes.values:
+    if r.authority and not r.isTerminal and
+        (r.consumer in affectedIds or r.providerInstance in affectedIds):
+      inc r.reauthTry
+      r.reauth = raPending
+      routeTargets.add((r, r.reauthTry))
+      reqs.add(reauthRequest(r))
+  for r in st.srcRoutes.values:
+    if r.authority and r.remoteUseBinding.len > 0 and not r.isTerminal and
+        r.consumer in affectedIds:
+      r.reauth = raPending
+      srcTargets.add(r)
+      reqs.add(srcReauthRequest(r))
+  if reqs.len == 0:
+    q.reply.answer(Reply())
+    return
+  let replyCh = q.reply
+  st.decideDetached(
+    reqs,
+    proc(got: seq[AuthzAnswer]) =
+      var idx = 0
+      for (x, serial) in execTargets:
+        let a = got[idx]
+        inc idx
+        if x.execSerial != serial or not x.executing:
+          continue
+        let keep =
+          a.outcome == azAllow and not a.narrowed and
+          (x.installed.isNone or a.keepsInstalled(x.installed.get, st.profile))
+        if keep:
+          discard x.exec.get.renewed(a, st.gen, st.wallNow, st.monoNow)
+        else:
+          st.stopForAuthority(x, fkAuthorityRevoked)
+      for (r, attempt) in routeTargets:
+        let a = got[idx]
+        inc idx
+        if r.isTerminal or r.reauthTry != attempt:
+          continue
+        if a.allows:
+          let (decision, expires) = (r.decisionId, r.expiresAt)
+          r.decisionId = a.decisionId
+          r.grants = a.grants
+          st.shorten(r, a)
+          r.reauth = raNone
+          st.routeChangedRc(r, decision, expires)
+        else:
+          st.endRoute(r, rtRevoked, Opt.some(rfAuthorityRevoked))
+        st.releaseReauthWaiters(r)
+      for r in srcTargets:
+        let a = got[idx]
+        inc idx
+        if r.isTerminal:
+          continue
+        if a.allows:
+          r.grants = a.grants
+          st.setSrcRemoteUseValidity(r, a.issuedAt, a.validUntil)
+          r.reauth = raNone
+          st.releaseSrcReauthWaiters(r)
+        else:
+          st.endSrcRoute(r, rtRevoked, Opt.some(rfAuthorityRevoked))
+      replyCh.answer(Reply()),
+    proc() =
+      for (r, attempt) in routeTargets:
+        if not r.isTerminal and r.reauthTry == attempt:
+          r.reauth = raNeeded
+        var waiting: seq[OpCtx]
+        if st.reauthWaiters.pop(r.id, waiting):
+          for op in waiting:
+            shuttingDownReply(op.q)
+      for r in srcTargets:
+        if not r.isTerminal:
+          r.reauth = raNeeded
+        st.releaseSrcReauthWaiters(r)
+      replyCh.answerError(ecNotReady, "the Runtime is shutting down"),
+  )
+
+proc removeFacadeCore(st: State, provider: string, tombstone: bool): bool =
+  ## [SPEC RUNTIME §9.3.9 l.2953, §9.3.10; RDC-F5] Removes facade `provider`,
+  ## cleans `SharedFacts`, `st.remote.exports`, and `st.cache`, ends backed
+  ## routes, emits `inventory_changed`, and optionally tombstones `provider`
+  ## against unrelated reuse.
+  let f = st.facades.getOrDefault(provider)
+  if f.isNil:
+    return false
+  st.facades.del(provider)
+  if tombstone:
+    st.retiredFacades.incl(provider)
+  if not st.cfg.facts.isNil:
+    discard st.cfg.facts.removeFacade(provider)
+  var deadExports: seq[(seq[byte], string)]
+  for k, ex in st.remote.exports.pairs:
+    if ex.provider == provider:
+      deadExports.add(k)
+  for k in deadExports:
+    st.remote.exports.del(k)
+  st.endFacadeRoutes(provider, rfProviderUnavailable)
+  var localRoutes: seq[Route]
+  for r in st.routes.values:
+    if not r.isTerminal and r.provider == provider:
+      localRoutes.add(r)
+  for r in localRoutes:
+    st.endRoute(r, rtFailed, Opt.some(rfProviderUnavailable))
+  st.cache.dropInstance("", provider)
+  inc st.invalidations
+  st.hintRc(InvKind.Modules, instanceSubject(f.module, "", f.providerId))
+  true
+
+proc addFacade(st: State, q: Request) =
+  ## [SPEC RUNTIME §9.3.10 l.3020-3077; RDC-F5] Validates and registers a
+  ## remote-module facade live. Enforces Mutual Runtime Enrollment
+  ## (`logos.remote.tls-tcp`, rejecting Open Admission) and collision/tombstone
+  ## guards.
+  if st.shuttingDown:
+    q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    return
+  let fc = q.facadeConfig
+  if fc.provider.len < 1 or fc.provider.len > MaxInstanceIdBytes or
+      not isValidUtf8(fc.provider):
+    q.reply.answerError(
+      ecInvalidParams, "facade provider id must have 1 to 128 UTF-8 bytes"
+    )
+    return
+  if fc.provider.startsWith("logos_"):
+    q.reply.answerError(
+      ecInvalidParams, "facade provider id uses reserved logos_ prefix"
+    )
+    return
+  if isRuntimeForm(fc.provider):
+    q.reply.answerError(
+      ecInvalidParams, "facade provider id uses a Runtime-assigned name form"
+    )
+    return
+  if fc.provider in st.facades:
+    q.reply.answerError(
+      ecInvalidParams, "facade provider " & fc.provider & " already exists"
+    )
+    return
+  if fc.provider in st.retiredFacades:
+    q.reply.answerError(
+      ecInvalidParams,
+      "facade provider " & fc.provider & " was retired and cannot be reused",
+    )
+    return
+  if fc.provider in st.instances or fc.provider in st.tombstones or
+      fc.provider == LoaderInstanceId:
+    q.reply.answerError(
+      ecInvalidParams,
+      "facade provider " & fc.provider & " collides with a local instance",
+    )
+    return
+  for y in st.instances.values:
+    if y.providerId == fc.provider:
+      q.reply.answerError(
+        ecInvalidParams,
+        "facade provider " & fc.provider & " collides with local provider of instance " &
+          y.id,
+      )
+      return
+  checkModuleName(fc.module, system = false).isOkOr:
+    q.reply.answerError(ecInvalidParams, "facade module: " & error)
+    return
+  if not isRuntimeIdV4(fc.target.runtimeInstanceId):
+    q.reply.answerError(
+      ecInvalidParams, "facade target.runtime_instance_id must be a lowercase UUIDv4"
+    )
+    return
+  if fc.target.runtimeInstanceId == st.runtimeId:
+    q.reply.answerError(
+      ecInvalidParams, "facade target.runtime_instance_id must not be this Runtime"
+    )
+    return
+  if badAddress(fc.target.address):
+    q.reply.answerError(
+      ecInvalidParams, "facade target.address profile does not match its transport"
+    )
+    return
+  if fc.target.address.profileOf != RemoteTlsTcp:
+    q.reply.answerError(
+      ecInvalidParams,
+      "remote-module facade requires Mutual Runtime Enrollment (" & RemoteTlsTcp &
+        "), not " & fc.target.address.profileOf,
+    )
+    return
+  if fc.target.module.isSome:
+    checkModuleName(fc.target.module.get, system = false).isOkOr:
+      q.reply.answerError(ecInvalidParams, "facade target.module: " & error)
+      return
+  var seenContracts = initHashSet[Digest]()
+  for d in fc.implements & fc.extends:
+    if d in seenContracts:
+      q.reply.answerError(
+        ecInvalidParams, "facade implements/extends schema commitment repeats"
+      )
+      return
+    seenContracts.incl(d)
+  if fc.started and not st.remoteAvailable:
+    q.reply.answerError(ecModule, "remote transport is not supported by this Runtime")
+    return
+  st.facades[fc.provider] = newFacade(fc)
+  if not st.cfg.facts.isNil:
+    discard st.cfg.facts.putFacade(fc.provider, fc.module)
+  for k, ex in st.remote.exports.mpairs:
+    if ex.provider == fc.provider and ex.module.len == 0:
+      ex.module = fc.module
+  st.hintRc(InvKind.Modules, instanceSubject(fc.module, "", fc.provider))
+  q.reply.answer(Reply())
+
+proc removeFacade(st: State, q: Request) =
+  if st.shuttingDown:
+    q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    return
+  if not st.removeFacadeCore(q.module, tombstone = q.rebuilt):
+    q.reply.answerError(ecInvalidParams, "unknown remote facade: " & q.module)
+    return
+  q.reply.answer(Reply())
+
+proc setRouting(st: State, q: Request) =
+  ## [SPEC RUNTIME §4.2.1 l.909; RDC-F5] Replaces routing rules for subsequent
+  ## route establishments only; never retargets existing routes or handles.
+  if st.shuttingDown:
+    q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    return
+  checkRules(q.routingRules, unixStreamSupported()).isOkOr:
+    q.reply.answerError(ecInvalidParams, "routing: " & error)
+    return
+  var hosted = initHashSet[string]()
+  for x in st.instances.values:
+    if x.record.strategy == stHostedDynamic:
+      hosted.incl(x.record.module)
+  for d in st.cfg.declarations:
+    if d.record.strategy == stHostedDynamic:
+      hosted.incl(d.record.module)
+  var hostedList: seq[string]
+  for m in hosted:
+    hostedList.add(m)
+  checkHostedRules(q.routingRules, hostedList).isOkOr:
+    q.reply.answerError(ecInvalidParams, "routing: " & error)
+    return
+  if anyTransported(q.routingRules) and not st.shared.tport.started:
+    var nextCfg = st.cfg
+    nextCfg.routing = q.routingRules
+    let failed = startTransportFor(st.shared, nextCfg)
+    if failed.isSome:
+      q.reply.answerError(failed.get.code, failed.get.message)
+      return
+  st.cfg.routing = q.routingRules
+  q.reply.answer(Reply())
+
+proc setOrdering(st: State, q: Request) =
+  ## [SPEC RUNTIME §3.7; RDC-F5] Replaces lifecycle ordering rules after
+  ## enforcing system-instance guards and verifying acyclicity against current
+  ## `st.instances` (preserving `authorityHeld` ordering).
+  if st.shuttingDown:
+    q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    return
+  var
+    indegree = initTable[string, int]()
+    next = initTable[string, seq[string]]()
+    seenPairs = initHashSet[(string, string)]()
+  for (pre, dep) in q.orderingPairs:
+    if pre notin st.instances or dep notin st.instances:
+      q.reply.answerError(
+        ecInvalidParams, "an ordering constraint names an unknown instance"
+      )
+      return
+    if pre == dep:
+      q.reply.answerError(
+        ecInvalidParams, "an ordering constraint names one instance twice"
+      )
+      return
+    if seenPairs.containsOrIncl((pre, dep)):
+      q.reply.answerError(
+        ecInvalidParams, "ordering lists " & pre & " before " & dep & " twice"
+      )
+      return
+    if dep == LoaderInstanceId:
+      q.reply.answerError(
+        ecInvalidParams, "the Module Loader cannot be an ordering dependent"
+      )
+      return
+    if not st.orchestrator.isNil and dep == st.orchestrator.id:
+      q.reply.answerError(
+        ecInvalidParams, "the orchestration instance cannot be an ordering dependent"
+      )
+      return
+    if st.authorityMode and dep == st.cfg.authority.get.instance:
+      q.reply.answerError(
+        ecInvalidParams, "the Capability Authority cannot be an ordering dependent"
+      )
+      return
+    next.mgetOrPut(pre, @[]).add(dep)
+    indegree.mgetOrPut(dep, 0).inc
+  var ready: seq[string]
+  for id in st.instances.keys:
+    if indegree.getOrDefault(id) == 0:
+      ready.add(id)
+  var seen = 0
+  while ready.len > 0:
+    let id = ready.pop()
+    inc seen
+    for d in next.getOrDefault(id):
+      let left = indegree.getOrDefault(d) - 1
+      indegree[d] = left
+      if left == 0:
+        ready.add(d)
+  if seen != st.instances.len:
+    q.reply.answerError(ecInvalidParams, "the ordering constraints form a cycle")
+    return
+  st.cfg.ordering = q.orderingPairs
+  q.reply.answer(Reply())
+
+proc setStopDeadline(st: State, q: Request) =
+  ## [SPEC RUNTIME §10.2; RDC-F5] Updates default, module, or instance stop
+  ## deadline for subsequent explicit and enforcement stops; enforces
+  ## system-instance guards and never alters an already-stopping instance.
+  if st.shuttingDown:
+    q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    return
+  if q.module.len > 0 and q.instance.len > 0:
+    q.reply.answerError(ecInvalidParams, "stop deadline names both module and instance")
+    return
+  if q.stopDeadlineMs.isSome and
+      (q.stopDeadlineMs.get < 1'u64 or q.stopDeadlineMs.get > 3_600_000'u64):
+    q.reply.answerError(
+      ecInvalidParams, "stop deadline must be between 1 and 3600000 ms"
+    )
+    return
+  if q.module.len == 0 and q.instance.len == 0:
+    if q.stopDeadlineMs.isNone:
+      q.reply.answerError(ecInvalidParams, "default stop deadline cannot be cleared")
+      return
+    st.cfg.stopDeadline = initDuration(milliseconds = int64(q.stopDeadlineMs.get))
+  elif q.module.len > 0:
+    if q.module == LoaderModuleName or q.module == AuthorityModule:
+      q.reply.answerError(
+        ecInvalidParams,
+        "stop_deadlines cannot target reserved system module " & q.module,
+      )
+      return
+    if q.stopDeadlineMs.isSome:
+      st.cfg.stopDeadlines.byModule[q.module] =
+        initDuration(milliseconds = int64(q.stopDeadlineMs.get))
+    else:
+      st.cfg.stopDeadlines.byModule.del(q.module)
+  else:
+    if q.instance == LoaderInstanceId or
+        (not st.orchestrator.isNil and q.instance == st.orchestrator.id) or
+        (st.authorityMode and q.instance == st.cfg.authority.get.instance):
+      q.reply.answerError(
+        ecInvalidParams, "stop_deadlines cannot target system instance " & q.instance
+      )
+      return
+    if q.stopDeadlineMs.isSome:
+      if q.instance notin st.instances:
+        q.reply.answerError(
+          ecInvalidParams, "stop_deadlines names unknown instance " & q.instance
+        )
+        return
+      st.cfg.stopDeadlines.byInstance[q.instance] =
+        initDuration(milliseconds = int64(q.stopDeadlineMs.get))
+    else:
+      st.cfg.stopDeadlines.byInstance.del(q.instance)
+  q.reply.answer(Reply())
+
+proc registerDeclaration(st: State, q: Request) =
+  ## [SPEC CFG §7 l.256-260; RUNTIME §9.3.6; RDC-F5] Registers a new non-package
+  ## declaration for subsequent `create_module` calls; strictly rejects mutating
+  ## any existing declaration.
+  if st.shuttingDown:
+    q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    return
+  var d = q.declaration
+  if d.record.pendingPackage.isSome:
+    q.reply.answerError(
+      ecInvalidParams,
+      "runtimeRegisterDeclaration only accepts non-package declarations",
+    )
+    return
+  checkRecord(d.record).isOkOr:
+    q.reply.answerError(ecInvalidParams, "declaration: " & error)
+    return
+  if d.record.module == LoaderModuleName or d.record.binding == LoaderBindingId or
+      d.record.module == AuthorityModule or d.record.module.startsWith("logos_"):
+    q.reply.answerError(
+      ecInvalidParams,
+      "declaration " & d.record.module & " names a reserved system module",
+    )
+    return
+  if d.record.strategy == stDirectStatic:
+    var foundStatic = false
+    for reg in st.cfg.statics:
+      if reg.binding == d.record.binding:
+        foundStatic = true
+        break
+    if not foundStatic:
+      q.reply.answerError(
+        ecInvalidParams,
+        "declaration " & d.record.module & " names unregistered static binding " &
+          d.record.binding,
+      )
+      return
+  if d.record.strategy == stHostedDynamic:
+    if st.shared.hosts == nil:
+      q.reply.answerError(
+        ecInvalidParams,
+        "declaration " & d.record.module & ": hosted_dynamic requires module_host",
+      )
+      return
+    checkHostedRules(st.cfg.routing, @[d.record.module]).isOkOr:
+      q.reply.answerError(
+        ecInvalidParams, "declaration " & d.record.module & ": " & error
+      )
+      return
+  if d.persistentState and st.cfg.stateRoot.isNone:
+    q.reply.answerError(
+      ecInvalidParams,
+      "declaration " & d.record.module & ": persistent_state needs state_root",
+    )
+    return
+  if d.configuration.isSome:
+    d.record.configuration = Opt.some(d.configuration.get.digest)
+  elif d.record.configuration.isSome:
+    q.reply.answerError(
+      ecInvalidParams,
+      "declaration " & d.record.module &
+        ": configuration digest without accepted declaration",
+    )
+    return
+  for ex in st.cfg.declarations:
+    if ex.record.module == d.record.module:
+      if ex == d:
+        q.reply.answer(Reply())
+        return
+      q.reply.answerError(
+        ecInvalidParams,
+        "declaration for module " & d.record.module &
+          " already exists and cannot be mutated",
+      )
+      return
+  st.cfg.declarations.add(d)
+  q.reply.answer(Reply())
+
+proc updateOrchestratorConfig(st: State, q: Request) =
+  ## [RDC-F5] Synchronizes the engine's stored orchestrator configuration after
+  ## a protected live `runtimeUpdateOrchestration` update so any future restart
+  ## of `lcn_orchestrator` keeps the updated settings, while S5's denial of raw
+  ## RC `update_configuration` remains intact.
+  if st.shuttingDown:
+    q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    return
+  let x = st.orchestrator
+  if x.isNil or not x.configurable:
+    q.reply.answer(Reply())
+    return
+  let b = x.config.binding
+  let vRoot = checkValue(
+    b.digest, b.document, b.root, b.commitment.subtreeRoot, q.payload,
+    st.shared.payloadDepth,
+  ).valueOr:
+    q.reply.answerError(
+      ecInvalidParams, "orchestrator configuration does not match schema"
+    )
+    return
+  if x.config.current.isSome and x.config.current.get.valueRoot == vRoot and
+      x.config.staged.isNone:
+    q.reply.answer(Reply())
+    return
+  if not x.config.canMutate or x.config.revision >= high(uint64) - 1:
+    q.reply.answerError(ecModule, "the configuration revision is exhausted")
+    return
+  let blob = newBlob(q.payload)
+  defer:
+    drop(blob)
+  let staged = x.config.withStaged(blob, vRoot, pvProtectedProvisioning)
+  var next = staged.withAttempt(staged.staged.get).promoted()
+  next.lastProvisioned = Opt.some(vRoot)
+  if not next.admissible:
+    q.reply.answerError(
+      ecModule, "the configuration state would not fit a get_configuration response"
+    )
+    return
+  let bytes = configBytes(next).valueOr:
+    q.reply.answerError(ecModule, "the configuration state cannot be encoded")
+    return
+  st.store.putSide(ConfigSide, x.id, bytes).isOkOr:
+    st.diagnose("the configuration of " & x.id & " was not written: " & error)
+    q.reply.answerError(ecModule, ConfigNotPersisted)
+    return
+  x.config.adopt(next)
+  st.publishConfig(x)
   q.reply.answer(Reply())
 
 proc remoteHello(st: State, q: Request) =
@@ -15954,13 +16619,7 @@ when defined(lcnTestHooks):
     of "facade-remove":
       # [5-7b; RUN-1047] `removeFacadeForTests`: removes facade record and ends
       # directly-backed routes (never continuation-resolved routes).
-      let f = st.facades.getOrDefault(q.instance)
-      if not f.isNil:
-        st.facades.del(q.instance)
-        if not st.cfg.facts.isNil:
-          discard st.cfg.facts.removeFacade(q.instance)
-        st.endFacadeRoutes(q.instance, rfProviderUnavailable)
-        st.hintRc(InvKind.Modules, instanceSubject(f.module, "", f.providerId))
+      discard st.removeFacadeCore(q.instance, tombstone = true)
       q.reply.answer(Reply())
     else:
       q.reply.answerError(ecInvalidParams, "unknown transport hook")
@@ -16553,6 +17212,26 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     st.openRouteAdmit(q)
   of rqSetOpenAdmissionEnabled:
     st.setOpenAdmissionEnabled(q)
+  of rqOpenAdmissionEnabled:
+    q.reply.answer(Reply(ready: not st.openAdmissionDisabled))
+  of rqUpdateRemoteEnrolled:
+    st.updateRemoteEnrolled(q)
+  of rqInvalidatePackageTrust:
+    st.invalidatePackageTrust(q)
+  of rqAddFacade:
+    st.addFacade(q)
+  of rqRemoveFacade:
+    st.removeFacade(q)
+  of rqSetRouting:
+    st.setRouting(q)
+  of rqSetOrdering:
+    st.setOrdering(q)
+  of rqSetStopDeadline:
+    st.setStopDeadline(q)
+  of rqRegisterDeclaration:
+    st.registerDeclaration(q)
+  of rqUpdateOrchestratorConfig:
+    st.updateOrchestratorConfig(q)
   of rqConnectRemoteAuth:
     st.connectRemoteAuth(q)
   of rqMaterializeRemote:
@@ -20242,6 +20921,111 @@ proc activateConfiguredFacade*(
   ## [5-7b; RUN-1050] Marks a configured `started: true` facade locally started
   ## after its dedicated target process reached `target_ready`.
   let r = e.call(Request(kind: rqFacadeActivate, module: provider, facadeRun: run))
+  if r.error.isSome:
+    return err(r.error.get)
+  ok()
+
+proc updateRemoteEnrolled*(e: Engine, enrolled: seq[string]) =
+  ## [SPEC RUNTIME §9.3.7; RDC-F4] Updates the engine's forwarded-consumer
+  ## state after a live remote trust enrollment update.
+  discard e.call(Request(kind: rqUpdateRemoteEnrolled, enrolledRuntimes: enrolled))
+
+proc invalidatePackageTrust*(
+    e: Engine, trustBytes: openArray[byte]
+): Result[void, EngineError] =
+  ## [SPEC PM §4.1 l.407-410; RDC-F3] Invalidates withdrawn package signers on
+  ## the Runtime thread and re-evaluates signer-dependent executions/routes.
+  let r = e.call(Request(kind: rqInvalidatePackageTrust, payload: @trustBytes))
+  if r.error.isSome:
+    return err(r.error.get)
+  ok()
+
+proc addFacade*(e: Engine, fc: RemoteFacadeConfig): Result[void, EngineError] =
+  ## [SPEC RUNTIME §9.3.10; RDC-F5] Adds a remote-module facade live. If
+  ## `fc.started`, starts its target process and activates it (rolling back on
+  ## failure).
+  let r = e.call(Request(kind: rqAddFacade, facadeConfig: fc))
+  if r.error.isSome:
+    return err(r.error.get)
+  if fc.started:
+    let d = e.remote
+    if d.startFacade == nil:
+      discard e.call(Request(kind: rqRemoveFacade, module: fc.provider, rebuilt: false))
+      return
+        err(engineError(ecModule, "remote transport is not supported by this Runtime"))
+    let run = d.startFacade(d.data, fc.provider, fc.target.runtimeInstanceId).valueOr:
+      discard e.call(Request(kind: rqRemoveFacade, module: fc.provider, rebuilt: false))
+      return err(error)
+    let act = e.activateConfiguredFacade(fc.provider, run)
+    if act.isErr:
+      if d.stopFacade != nil:
+        d.stopFacade(d.data, fc.provider)
+      discard e.call(Request(kind: rqRemoveFacade, module: fc.provider, rebuilt: false))
+      return act
+  ok()
+
+proc removeFacade*(e: Engine, provider: string): Result[void, EngineError] =
+  ## [SPEC RUNTIME §9.3.9 l.2953, §9.3.10; RDC-F5] Removes a remote-module
+  ## facade live, tombstoning its provider id, cleaning exports/cache/routes,
+  ## and stopping any dedicated facade target process.
+  let r = e.call(Request(kind: rqRemoveFacade, module: provider, rebuilt: true))
+  if r.error.isSome:
+    return err(r.error.get)
+  let d = e.remote
+  if d.stopFacade != nil:
+    d.stopFacade(d.data, provider)
+  ok()
+
+proc setRouting*(e: Engine, rules: seq[RoutingRule]): Result[void, EngineError] =
+  ## [SPEC RUNTIME §4.2.1 l.909; RDC-F5] Replaces routing rules for subsequent
+  ## route establishments without retargeting existing handles.
+  let r = e.call(Request(kind: rqSetRouting, routingRules: rules))
+  if r.error.isSome:
+    return err(r.error.get)
+  ok()
+
+proc setOrdering*(
+    e: Engine, ordering: seq[(string, string)]
+): Result[void, EngineError] =
+  ## [SPEC RUNTIME §3.7; RDC-F5] Replaces lifecycle ordering rules after
+  ## enforcing system-instance guards and verifying acyclicity.
+  let r = e.call(Request(kind: rqSetOrdering, orderingPairs: ordering))
+  if r.error.isSome:
+    return err(r.error.get)
+  ok()
+
+proc setStopDeadline*(
+    e: Engine, module = "", instance = "", deadlineMs: Opt[uint64] = Opt.none(uint64)
+): Result[void, EngineError] =
+  ## [SPEC RUNTIME §10.2; RDC-F5] Updates default, module, or instance stop
+  ## deadline for subsequent explicit and enforcement stops.
+  let r = e.call(
+    Request(
+      kind: rqSetStopDeadline,
+      module: module,
+      instance: instance,
+      stopDeadlineMs: deadlineMs,
+    )
+  )
+  if r.error.isSome:
+    return err(r.error.get)
+  ok()
+
+proc registerDeclaration*(
+    e: Engine, decl: ModuleDeclaration
+): Result[void, EngineError] =
+  ## [SPEC CFG §7 l.256-260; RDC-F5] Registers a new non-package declaration
+  ## for future `create_module` calls without mutating existing declarations.
+  let r = e.call(Request(kind: rqRegisterDeclaration, declaration: decl))
+  if r.error.isSome:
+    return err(r.error.get)
+  ok()
+
+proc updateOrchestratorConfig*(
+    e: Engine, configBytes: openArray[byte]
+): Result[void, EngineError] =
+  ## [RDC-F5] Synchronizes the engine's stored orchestrator configuration.
+  let r = e.call(Request(kind: rqUpdateOrchestratorConfig, payload: @configBytes))
   if r.error.isSome:
     return err(r.error.get)
   ok()

@@ -2680,7 +2680,7 @@ suite "cap.notify: the engine notification path":
     check not e.evaluate("m-a", @[callM1()]).decisionOf.allowed
     e.close()
 
-  test "[CAP-0179] [CAP-0163] replacePolicy emits one policy_changed with both revisions and no affected_executions; an equal digest changes nothing":
+  test "[CAP-0179] [CAP-0163] replacePolicy emits one policy_changed with both revisions and provably complete affected_executions; an equal digest changes nothing":
     let p1 = policyBytes(@[alphaCalls()])
     var e = open(p1)
     check e.a.replacePolicy(p1).get == 1
@@ -2692,10 +2692,26 @@ suite "cap.notify: the engine notification path":
     check evs[0].kind == aePolicyChanged
     check evs[0].policy.previous_policy_revision == 1
     check evs[0].policy.policy_revision == 2
-    check evs[0].policy.affected_executions.isNone
+    # [RDC-F1] Adding an inspect rule provably affects zero executions.
+    check evs[0].policy.affected_executions == Opt.some(newSeq[Address]())
     check e.a.replacePolicy(p2).get == 2
     check e.sink.drain().len == 0
-    check e.query("m-a").len == 1
+    # Adding a wildcard module-execution rule omits affected_executions (fail closed).
+    let p3 = policyBytes(
+      @[
+        alphaCalls(),
+        inspectRule(anyone(), policyChanges = true),
+        allowRule(
+          subject(modules = @["beta"]),
+          @[mePattern(anyone(), @[LcnApModuleExecutionActionsLIChoiceKind.Start])],
+        ),
+      ]
+    )
+    check e.a.replacePolicy(p3).get == 3
+    let evs3 = e.sink.drain()
+    check evs3.len == 1
+    check evs3[0].policy.affected_executions.isNone
+    check e.query("m-a").len == 2
     check e.a.replacePolicy(@[1'u8, 2, 3]).isErr
     e.close()
 
@@ -3404,6 +3420,7 @@ suite "cap.provider: the module through its services":
           changed_at: uint64(c.clock.wallMs),
           previous_policy_revision: 1,
           policy_revision: 2,
+          affected_executions: Opt.some(newSeq[Address]()),
         )
       ).get
     # With a watch running, the change also goes to the watch's scope, and
@@ -4101,3 +4118,221 @@ suite "cap.phase3a: 513c8faa remote_use_scope, admission_scope, and clock-rollba
       g2Evs[0].grant.status.kind == GrantStatusKind.Expired
     check e.evaluate("m-a", @[callM1()]).decisionOf.denialOf == DenialKind.Grant_expired
     e.close()
+
+suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live updateEnrolled":
+  test "[SPEC CA §8 l.945-960] [RDC-F1] provably complete affected_executions vs fail-closed omission (targets, rkDeny pkPermission, validityMs, commitment, CAP-0379)":
+    let baseExec = allowRule(
+      subject(instances = @["m-b"]),
+      @[
+        mePattern(
+          subject(instances = @["m-a"]),
+          @[LcnApModuleExecutionActionsLIChoiceKind.Start],
+        )
+      ],
+    )
+    let p0 = policyBytes(
+      @[baseExec, inspectRule(anyone(), policyChanges = true)],
+      validityMs = Opt.some(60_000'u64),
+    )
+    var e = open(p0, profile = testProfile)
+    defer:
+      e.close()
+
+    # 1. Non-execution rule change (provider-access) -> Opt.some(@[])
+    let p1 = policyBytes(
+      @[baseExec, alphaCalls(), inspectRule(anyone(), policyChanges = true)],
+      validityMs = Opt.some(60_000'u64),
+    )
+    check e.a.replacePolicy(p1).get == 2
+    var evs = e.sink.drain()
+    check evs.len == 1
+    check evs[0].policy.affected_executions == Opt.some(newSeq[Address]())
+
+    # 2. Increasing decision_validity_ms with no execution-rule change -> Opt.some(@[])
+    let p2 = policyBytes(
+      @[baseExec, alphaCalls(), inspectRule(anyone(), policyChanges = true)],
+      validityMs = Opt.some(120_000'u64),
+    )
+    check e.a.replacePolicy(p2).get == 3
+    evs = e.sink.drain()
+    check evs.len == 1
+    check evs[0].policy.affected_executions == Opt.some(newSeq[Address]())
+
+    # 3. Shortening decision_validity_ms -> Opt.none (fail closed)
+    let p3 = policyBytes(
+      @[baseExec, alphaCalls(), inspectRule(anyone(), policyChanges = true)],
+      validityMs = Opt.some(30_000'u64),
+    )
+    check e.a.replacePolicy(p3).get == 4
+    evs = e.sink.drain()
+    check evs.len == 1
+    check evs[0].policy.affected_executions.isNone
+
+    # 4. Explicit module-execution target instances (including unknown-to-facts id) ->
+    #    exact sorted deduplicated targets (NEVER rule.subject "m-b"!).
+    let execNamed = allowRule(
+      subject(instances = @["m-b"]),
+      @[
+        mePattern(
+          subject(instances = @["m-a", "m-z-unregistered"]),
+          @[
+            LcnApModuleExecutionActionsLIChoiceKind.Start,
+            LcnApModuleExecutionActionsLIChoiceKind.Stop,
+          ],
+        ),
+        permPattern(Quota),
+      ],
+    )
+    let p4 = policyBytes(
+      @[execNamed, alphaCalls(), inspectRule(anyone(), policyChanges = true)],
+      validityMs = Opt.some(30_000'u64),
+    )
+    check e.a.replacePolicy(p4).get == 5
+    evs = e.sink.drain()
+    check evs.len == 1
+    check evs[0].policy.affected_executions.isSome
+    let aff4 = evs[0].policy.affected_executions.get
+    check aff4 == @[address("m-a"), address("m-z-unregistered")]
+    check address("m-b") notin aff4
+
+    # 5. Modifying ONLY commitment on an explicit-target execution allow -> detects change!
+    var execWithCommit = execNamed
+    execWithCommit.arm_lcn_Ap_allow.commitment =
+      Opt.some(LcnApCommitment(request: Opt.some("retain-root")))
+    let p5 = policyBytes(
+      @[execWithCommit, alphaCalls(), inspectRule(anyone(), policyChanges = true)],
+      validityMs = Opt.some(30_000'u64),
+    )
+    check e.a.replacePolicy(p5).get == 6
+    evs = e.sink.drain()
+    check evs.len == 1
+    check evs[0].policy.affected_executions ==
+      Opt.some(@[address("m-a"), address("m-z-unregistered")])
+
+    # 6. Wildcard `rkAllow` `pkExecution` (`modules: ["alpha"]`, even with explicit
+    #    rule.subject `instances: ["m-b"]`) -> Opt.none (fail closed, NC-P1-1!)
+    let execWildcard = allowRule(
+      subject(instances = @["m-b"]),
+      @[
+        mePattern(
+          subject(modules = @["alpha"]),
+          @[LcnApModuleExecutionActionsLIChoiceKind.Start],
+        )
+      ],
+    )
+    let p6 = policyBytes(
+      @[
+        execWithCommit,
+        execWildcard,
+        alphaCalls(),
+        inspectRule(anyone(), policyChanges = true),
+      ],
+      validityMs = Opt.some(30_000'u64),
+    )
+    check e.a.replacePolicy(p6).get == 7
+    evs = e.sink.drain()
+    check evs.len == 1
+    check evs[0].policy.affected_executions.isNone
+
+    # 7. Adding `rkDeny` with `pkPermission` (no target selector!) -> Opt.none (fail closed, NC-P1-1!)
+    let denyPerm = denyRule(anyone(), @[permPattern(Quota)])
+    let p7 = policyBytes(
+      @[
+        execWithCommit,
+        execWildcard,
+        denyPerm,
+        alphaCalls(),
+        inspectRule(anyone(), policyChanges = true),
+      ],
+      validityMs = Opt.some(30_000'u64),
+    )
+    check e.a.replacePolicy(p7).get == 8
+    evs = e.sink.drain()
+    check evs.len == 1
+    check evs[0].policy.affected_executions.isNone
+
+    # 8. Adding `rkDeny` with ONLY explicit-instance `pkExecution` -> Opt.some(@[address("m-c")])
+    let denyExplicit = denyRule(
+      anyone(),
+      @[
+        mePattern(
+          subject(instances = @["m-c"]),
+          @[LcnApModuleExecutionActionsLIChoiceKind.Start],
+        )
+      ],
+    )
+    let p8 = policyBytes(
+      @[
+        execWithCommit,
+        execWildcard,
+        denyPerm,
+        denyExplicit,
+        alphaCalls(),
+        inspectRule(anyone(), policyChanges = true),
+      ],
+      validityMs = Opt.some(30_000'u64),
+    )
+    check e.a.replacePolicy(p8).get == 9
+    evs = e.sink.drain()
+    check evs.len == 1
+    check evs[0].policy.affected_executions == Opt.some(@[address("m-c")])
+
+    # 9. [CAP-0379] Watcher `observed_change_event` STILL omits `affected_executions`
+    #    even when `policy_changed_event` carries non-empty `affected_executions`.
+    let w = e.a.watch(moduleCaller("m-a"), address("m-a")).get
+    defer:
+      e.a.unwatch(w)
+    let p9 = policyBytes(
+      @[
+        execWithCommit,
+        execWildcard,
+        denyPerm,
+        alphaCalls(),
+        inspectRule(anyone(), policyChanges = true),
+      ],
+      validityMs = Opt.some(30_000'u64),
+    )
+    check e.a.replacePolicy(p9).get == 10
+    evs = e.sink.drain()
+    check evs.len == 1
+    check evs[0].policy.affected_executions == Opt.some(@[address("m-c")])
+    let wBytes = w.nextChange()
+    check wBytes.isSome
+    let wEv = decode(LogosNSCapabilityAuthorityObservedChangeEvent, wBytes.get).get
+    check wEv.kind ==
+      LogosNSCapabilityAuthorityObservedChangeEventKind.Map_changed_at_policy_revision_previous_policy_revision
+    check wEv.arm_Map_changed_at_policy_revision_previous_policy_revision.affected_executions.isNone
+
+  test "[SPEC RUNTIME §9.3.7] [RDC-F4] live updateEnrolled & provider replacePolicyFor/updateEnrolledFor":
+    const PeerRt = "66666666-6666-4666-8666-666666666666"
+    let allowPeer = allowRule(subject(runtimes = @[PeerRt]), @[anyCall()])
+    let p1 = policyBytes(@[allowPeer, inspectRule(anyone(), policyChanges = true)])
+    var c = openCa(p1)
+    defer:
+      c.close()
+    let peerAddr = Address(runtime_instance_id: PeerRt, module_instance_id: "rem-1")
+    let a = authorityFor(c.dir).get
+    # Initially PeerRt is not enrolled -> invalid-request.
+    check a.evaluate(
+      systemCaller(),
+      EvaluateRequest(consumer: toConsumer(peerAddr), scopes: @[callM1()]),
+    ).errorOf == CaCode.Invalid_request
+    # Live updateEnrolledFor enrolls PeerRt on CA actor thread -> immediately allowed!
+    check updateEnrolledFor(c.dir, @[PeerRt]).isOk
+    check a.evaluate(
+      systemCaller(),
+      EvaluateRequest(consumer: toConsumer(peerAddr), scopes: @[callM1()]),
+    ).decisionOf.allowed
+    # Live replacePolicyFor + policyRevisionFor through provider.nim.
+    check policyRevisionFor(c.dir).get == 1
+    let p2 = policyBytes(
+      @[allowPeer, alphaCalls(), inspectRule(anyone(), policyChanges = true)]
+    )
+    check replacePolicyFor(c.dir, p2).get == 2
+    check policyRevisionFor(c.dir).get == 2
+    # Live updateEnrolledFor revoking PeerRt -> immediately invalid-request!
+    check updateEnrolledFor(c.dir, newSeq[string]()).isOk
+    check a.evaluate(
+      systemCaller(),
+      EvaluateRequest(consumer: toConsumer(peerAddr), scopes: @[callM1()]),
+    ).errorOf == CaCode.Invalid_request

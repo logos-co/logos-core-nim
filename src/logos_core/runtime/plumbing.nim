@@ -1152,6 +1152,35 @@ type
     rqSetOpenAdmissionEnabled
       ## [SPEC RUNTIME §9.3.9] Runtime-wide Open Admission switch; turning off
       ## blocks new admissions and withdraws existing ones (`authority-revoked`)
+    rqOpenAdmissionEnabled
+      ## [SPEC RUNTIME §9.3.9] Reads current Runtime-wide Open Admission switch
+    rqUpdateRemoteEnrolled
+      ## [SPEC RUNTIME §9.3.7; RDC-F4] Updates engine view after remote trust
+      ## enrollment changes: evicts forwarded-consumer cache & revokes inbound
+      ## routes / remote RC subscriptions of revoked peer Runtimes
+    rqInvalidatePackageTrust
+      ## [SPEC PM §4.1 l.407-410; RDC-F3] Clears `activeSigner` for withdrawn
+      ## `(package, signer)` pairs, enforces `[D32]` group admission, and
+      ## re-evaluates/ends signer-dependent executions and routes
+    rqAddFacade ## [SPEC RUNTIME §9.3.10; RDC-F5] Adds a remote-module facade live
+    rqRemoveFacade
+      ## [SPEC RUNTIME §9.3.9, §9.3.10; RDC-F5] Removes a remote-module facade
+      ## live, cleaning exports/cache/routes and tombstoning its provider id
+    rqSetRouting
+      ## [SPEC RUNTIME §4.2.1; RDC-F5] Replaces routing rules for subsequent
+      ## route establishments without retargeting existing handles
+    rqSetOrdering
+      ## [SPEC RUNTIME §3.7; RDC-F5] Replaces lifecycle ordering rules after
+      ## verifying acyclicity and system-instance guards
+    rqSetStopDeadline
+      ## [SPEC RUNTIME §10.2; RDC-F5] Updates default/module/instance stop
+      ## deadline for subsequent explicit and enforcement stops
+    rqRegisterDeclaration
+      ## [SPEC CFG §7; RDC-F5] Registers a new non-package declaration for
+      ## future `create_module` calls without mutating existing declarations
+    rqUpdateOrchestratorConfig
+      ## [RDC-F5] Synchronizes the engine's stored orchestrator configuration
+      ## after a protected live `runtimeUpdateOrchestration` update
     rqConnectRemoteAuth
       ## [G574] source-side `connect_remote` (or G572 once-only forward):
       ## checks consumer liveness and evaluates one unconstrained remote
@@ -1610,6 +1639,12 @@ type
     facadeRun*: uint64 ## [5-7b] facade target process run id
     facadeStops*: uint64 ## `RemoteWork.facadeStops`
     facadeRefresh*: FacadeRefreshCommit ## [5-7b] rqFacadeRefreshCommit
+    enrolledRuntimes*: seq[string] ## [RDC-F4] rqUpdateRemoteEnrolled
+    facadeConfig*: RemoteFacadeConfig ## [RDC-F5] rqAddFacade
+    routingRules*: seq[RoutingRule] ## [RDC-F5] rqSetRouting
+    orderingPairs*: seq[(string, string)] ## [RDC-F5] rqSetOrdering
+    stopDeadlineMs*: Opt[uint64] ## [RDC-F5] rqSetStopDeadline
+    declaration*: ModuleDeclaration ## [RDC-F5] rqRegisterDeclaration
     reply*: ReplyChannel
 
   JobKind* = enum

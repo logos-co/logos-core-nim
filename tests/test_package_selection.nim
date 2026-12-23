@@ -3971,6 +3971,366 @@ when defined(posix):
       else:
         let badSb = e.setPackagePin(MeterModule, "logos.meter", "1.0.0", "sandbox")
         check badSb.isErr and badSb.error.code == ecInvalidParams
+
+    test "[SPEC PM §4.1 l.407-410] [AMEND RUNTIME §5.3 l.337] [RDC-F3] [NC-P1-3] invalidatePackageTrust revokes signer-gated execution, route, and D32 group member while preserving non-signer-gated execution and route":
+      let baseDir = work / "rdc-f3-trust-withdrawal"
+      let storeDir = baseDir / "store"
+      let stateDir = baseDir / "state"
+      let caDir = stateDir / "ca"
+      createDir(caDir)
+      let rtId = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+      let ambient =
+        PermissionSetting(permission: HostAmbient, constraints: HostAmbientConstraints)
+
+      # Build a policy where:
+      # - `mSigned` execution & route are authorized ONLY via `signers: [@orgPub1]`
+      # - `mPlain` execution & route are authorized by `instances: ["mPlain"]` (NO signer check)
+      # - `mGroup` runs in a `[D32]` signer-gated host group (`signer: @orgPub1`)
+      #   and its CA rule authorizes it by `instances: ["mGroup"]` + `host_groups: ["sg"]`
+      #   so ONLY `[D32]` `def.admitsMember` forces its stop on signer withdrawal!
+      let grpDef = HostGroupDef(
+        name: "sg",
+        placement: "process",
+        controls: @[ambient],
+        members: @[HostGroupMember(module: "probe_module", signer: Opt.some(@orgPub1))],
+      )
+      proc f3Policy(): seq[byte] =
+        var cScopes = @[
+          rcPattern(),
+          mePattern(
+            subject(modules = @["fetch_fake_module"]),
+            @[
+              LcnApModuleExecutionActionsLIChoiceKind.Start,
+              LcnApModuleExecutionActionsLIChoiceKind.Stop,
+            ],
+          ),
+          mePattern(
+            subject(modules = @[PmModule]),
+            @[
+              LcnApModuleExecutionActionsLIChoiceKind.Start,
+              LcnApModuleExecutionActionsLIChoiceKind.Stop,
+            ],
+          ),
+          # Signer-gated execution for mSigned ONLY:
+          mePattern(
+            subject(instances = @["mSigned"], signers = @[@orgPub1]),
+            @[
+              LcnApModuleExecutionActionsLIChoiceKind.Start,
+              LcnApModuleExecutionActionsLIChoiceKind.Stop,
+            ],
+          ),
+          # Non-signer-gated execution for mPlain:
+          mePattern(
+            subject(instances = @["mPlain"]),
+            @[
+              LcnApModuleExecutionActionsLIChoiceKind.Start,
+              LcnApModuleExecutionActionsLIChoiceKind.Stop,
+            ],
+          ),
+          # Group-hosted execution for mGroup (no signer selector in CA rule — tests D32 admitsMember!):
+          policy_types.LcnApScope(
+            kind: policy_types.LcnApScopeKind.lcn_Ap_module_execution,
+            arm_lcn_Ap_module_execution: policy_types.LcnApModuleExecution(
+              targets: policy_types.LcnApSelector(instances: Opt.some(@["mGroup"])),
+              actions: @[
+                policy_types.LcnApModuleExecutionActionsLIChoice(
+                  kind: policy_types.LcnApModuleExecutionActionsLIChoiceKind.Stop
+                ),
+                policy_types.LcnApModuleExecutionActionsLIChoice(
+                  kind: policy_types.LcnApModuleExecutionActionsLIChoiceKind.Start
+                ),
+              ],
+              modes: Opt.some(
+                @[
+                  policy_types.LcnApModuleExecutionModesLIChoice(
+                    kind:
+                      policy_types.LcnApModuleExecutionModesLIChoiceKind.Local_transport
+                  )
+                ]
+              ),
+              placements: Opt.some(
+                @[
+                  policy_types.LcnApModuleExecutionPlacementsLIChoice(
+                    kind:
+                      policy_types.LcnApModuleExecutionPlacementsLIChoiceKind.Process
+                  )
+                ]
+              ),
+              host_groups: Opt.some(@["sg"]),
+            ),
+          ),
+          paPattern(
+            @[
+              LcnApActionKind.Discover, LcnApActionKind.Establish_route,
+              LcnApActionKind.Renew_route, LcnApActionKind.Call,
+            ],
+            exact = SchemaCommitment(schema_root: @fakeRoot),
+          ),
+          paPattern(
+            @[
+              LcnApActionKind.Discover, LcnApActionKind.Establish_route,
+              LcnApActionKind.Renew_route, LcnApActionKind.Call,
+            ],
+            exact = SchemaCommitment(schema_root: @pmRoot),
+          ),
+          paPattern(
+            @[LcnApActionKind.Discover],
+            exact = SchemaCommitment(schema_root: @meterRoot),
+          ),
+          # Signer-gated route for mSigned ONLY:
+          paPattern(
+            @[
+              LcnApActionKind.Establish_route, LcnApActionKind.Renew_route,
+              LcnApActionKind.Call,
+            ],
+            exact = SchemaCommitment(schema_root: @meterRoot),
+            providers =
+              Opt.some(subject(instances = @["mSigned"], signers = @[@orgPub1])),
+          ),
+          # Non-signer-gated route for mPlain:
+          paPattern(
+            @[
+              LcnApActionKind.Establish_route, LcnApActionKind.Renew_route,
+              LcnApActionKind.Call,
+            ],
+            exact = SchemaCommitment(schema_root: @meterRoot),
+            providers = Opt.some(subject(instances = @["mPlain"])),
+          ),
+          permPattern(HostAmbient),
+        ]
+        policyBytes(
+          @[
+            allowRule(subject(modules = @["client_module"]), sorted(cScopes)),
+            allowRule(
+              subject(modules = @[PmModule]),
+              sorted(
+                @[
+                  rcPattern(),
+                  paPattern(
+                    @[
+                      LcnApActionKind.Discover, LcnApActionKind.Establish_route,
+                      LcnApActionKind.Renew_route, LcnApActionKind.Call,
+                      LcnApActionKind.Subscribe_event,
+                    ],
+                    exact = SchemaCommitment(schema_root: @LcnStorageFetchRoot),
+                  ),
+                  permPattern(HostAmbient),
+                ]
+              ),
+            ),
+            allowRule(
+              subject(modules = @["fetch_fake_module"]),
+              sorted(
+                @[
+                  paPattern(
+                    @[LcnApActionKind.Publish_event],
+                    exact = SchemaCommitment(schema_root: @LcnStorageFetchRoot),
+                  ),
+                  permPattern(HostAmbient),
+                ]
+              ),
+            ),
+          ]
+        )
+
+      let facts = newSharedFacts(rtId)
+      let clk = systemClock()
+      defer:
+        unwireAuthority(caDir)
+        freeSharedFacts(facts)
+      check wireAuthority(
+        caDir,
+        AuthorityWiring(
+          policy: f3Policy(),
+          runtimeId: rtId,
+          facts: facts,
+          clock: clk,
+          profile: profileV1,
+        ),
+      ).isOk
+      var cfg = hostedConfig(
+        trustBoth,
+        catMain,
+        storeDir = Opt.some(storeDir),
+        stateRoot = Opt.some(stateDir),
+        runtimeId = rtId,
+      )
+      writeStorageObjects(
+        stateDir,
+        "f",
+        catMain,
+        [("meter-1.0.0", pkgMeter100), ("probe-1.0.0", pkgProbe100)],
+      )
+      createDir(stateDir / "mGroup")
+      writeFile(stateDir / "mGroup" / "probe.cmd", "serve\n")
+      cfg.statics.add(caStaticRegistration())
+      cfg.facts = facts
+      cfg.clock = clk
+      cfg.permissions = profileV1
+      cfg.hostGroups = @[grpDef]
+      cfg.initialSettings = @[
+        InitialSettings(module: "client_module", permissions: @[ambient]),
+        InitialSettings(module: "logos_capability_authority", permissions: @[ambient]),
+        InitialSettings(module: "fetch_fake_module", permissions: @[ambient]),
+        InitialSettings(module: PmModule, permissions: @[ambient]),
+      ]
+      cfg.defaultPackagePermissions = Opt.some(@[ambient])
+      cfg.authority = Opt.some(
+        AuthorityPolicy(
+          instance: "ca", evaluationDeadline: initDuration(milliseconds = 60_000)
+        )
+      )
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        check e.close()
+      let f3CaRec = ModuleRecord(
+        module: "logos_capability_authority",
+        strategy: stDirectStatic,
+        binding: "logos_capability_authority",
+        primaryContract: Opt.some(caRoot),
+        stateAssignment: Opt.some("ca"),
+      )
+      check e.bootstrap(
+        @[
+          BootstrapInstance(instance: "c", record: client()),
+          BootstrapInstance(instance: "ca", record: f3CaRec),
+          BootstrapInstance(instance: "hf", record: fakeRecord()),
+          BootstrapInstance(instance: "pm", record: pmRecord()),
+          BootstrapInstance(
+            instance: "mSigned",
+            record: pkgRecord(MeterModule, "logos.meter", "1.0.0", Opt.some("mSigned")),
+          ),
+          BootstrapInstance(
+            instance: "mPlain",
+            record: pkgRecord(MeterModule, "logos.meter", "1.0.0", Opt.some("mPlain")),
+          ),
+          BootstrapInstance(
+            instance: "mGroup",
+            record:
+              pkgRecord("probe_module", "logos.probe", "1.0.0", Opt.some("mGroup")),
+          ),
+        ],
+        "c",
+      ).isOk
+      let rc = latestClientRc()
+
+      proc startModRc(modName, inst: string): RcResult =
+        rc.rcCall(
+          "start_module",
+          encode(
+            LogosNSRuntimeControlStartModuleRequest(
+              module: modName, instance: Opt.some(inst)
+            )
+          ).tryGet,
+        )
+
+      proc stopModRc(modName, inst: string): RcResult =
+        rc.rcCall(
+          "stop_module",
+          encode(
+            LogosNSRuntimeControlStopModuleRequest(
+              module: modName, instance: Opt.some(inst)
+            )
+          ).tryGet,
+        )
+
+      check startModRc("logos_capability_authority", "ca").code == ecOk
+      check startModRc("fetch_fake_module", "hf").code == ecOk
+      check startModRc(PmModule, "pm").code == ecOk
+      var driver = openRoute(rc, fakeRoot, fakeSchema)
+      var pm = openRoute(rc, pmRoot, pmSchema)
+      defer:
+        driver.release()
+        pm.release()
+      check invoke(
+        addr driver,
+        FetchFakeSetReadinessRequest(
+          readiness: FetchFakeSetReadinessRequestReadinessChoice(
+            kind: FetchFakeSetReadinessRequestReadinessChoiceKind.Ready
+          )
+        ),
+      ).isOk
+      waitPmReady(e, pm, "logos.meter", "1.0.0")
+      installPkg(pm, "logos.meter", "1.0.0")
+      installPkg(pm, "logos.probe", "1.0.0")
+
+      # Start all three instances (all signed by orgPub1).
+      check startModRc(MeterModule, "mSigned").code == ecOk
+      check startModRc(MeterModule, "mPlain").code == ecOk
+      check startModRc("probe_module", "mGroup").code == ecOk
+      check e.view("mSigned").tryGet.state == msReady
+      check e.view("mPlain").tryGet.state == msReady
+      check e.view("mGroup").tryGet.state == msReady
+      check e.hostGroupStatus("sg").tryGet.members.len == 1
+      check facts.lookup("mSigned").facts.signer == Opt.some(@orgPub1)
+      check facts.lookup("mPlain").facts.signer == Opt.some(@orgPub1)
+      check facts.lookup("mGroup").facts.signer == Opt.some(@orgPub1)
+
+      # Open explicit routes to mSigned and mPlain.
+      let provSigned = e.view("mSigned").tryGet.providerId
+      let provPlain = e.view("mPlain").tryGet.providerId
+      let estSigned = rc.establish(
+        "f3-signed",
+        meterRoot,
+        provider = Opt.some(LogosNSRuntimeModuleProviderAddress(provider: provSigned)),
+      )
+      require estSigned.code == ecOk
+      let (matSignedCode, hSignedVal) =
+        rc.materialize(estSigned.routesOf.routes[0].route, meterRoot, meterSchema)
+      require matSignedCode == ecOk
+      var hSigned = hSignedVal
+      let estPlain = rc.establish(
+        "f3-plain",
+        meterRoot,
+        provider = Opt.some(LogosNSRuntimeModuleProviderAddress(provider: provPlain)),
+      )
+      require estPlain.code == ecOk
+      let (matPlainCode, hPlainVal) =
+        rc.materialize(estPlain.routesOf.routes[0].route, meterRoot, meterSchema)
+      require matPlainCode == ecOk
+      var hPlain = hPlainVal
+      defer:
+        hSigned.release()
+        hPlain.release()
+      check invoke(addr hSigned, MeterReadRequest(channel: 1'u32)).isOk
+      check invoke(addr hPlain, MeterReadRequest(channel: 2'u32)).isOk
+
+      # Stop package_manager FIRST (RDC-F3 ordering), then withdraw orgPub1 via
+      # `invalidatePackageTrust` (keeping only orgPub2).
+      check stopModRc(PmModule, "pm").code == ecOk
+      check waitUntil(
+        proc(): bool =
+          e.view("pm").tryGet.state == msUnloaded
+      )
+      check e.invalidatePackageTrust(trustRevoked).isOk
+
+      # 1. SharedFacts cleared `activeSigner` for all three withdrawn instances!
+      check facts.lookup("mSigned").facts.signer.isNone
+      check facts.lookup("mPlain").facts.signer.isNone
+      check facts.lookup("mGroup").facts.signer.isNone
+
+      # 2. Signer-gated `mSigned` AND `[D32]` signer-gated group member `mGroup`
+      #    are immediately stopped with `fkAuthorityRevoked` (intent preserved)!
+      check waitUntil(
+        proc(): bool =
+          let v1 = e.view("mSigned").tryGet
+          let v2 = e.view("mGroup").tryGet
+          v1.state == msUnloaded and v2.state == msUnloaded
+      )
+      let vSigned = e.view("mSigned").tryGet
+      check vSigned.failure.isSome and vSigned.failure.get.kind == fkAuthorityRevoked
+      check vSigned.execution.intent == inRequested
+      let vGroup = e.view("mGroup").tryGet
+      check vGroup.failure.isSome and vGroup.failure.get.kind == fkAuthorityRevoked
+      check vGroup.execution.intent == inRequested
+
+      # 3. Signer-gated route to `mSigned` is revoked (`invoke` fails)!
+      check invoke(addr hSigned, MeterReadRequest(channel: 1'u32)).isErr
+
+      # 4. Non-signer-gated `mPlain` stays `msReady` and its route stays usable!
+      check e.view("mPlain").tryGet.state == msReady
+      check invoke(addr hPlain, MeterReadRequest(channel: 2'u32)).isOk
 else:
   suite "run.pkg-selection: POSIX only":
     test "hosted package-backed selection requires POSIX local transport":

@@ -5,9 +5,13 @@
 ## and Runtime Control `get_readiness`.
 
 import
-  std/[atomics, monotimes, os, sequtils, strutils, tables, times, typedthreads, unicode]
+  std/[
+    algorithm, atomics, monotimes, os, sequtils, strutils, tables, times, typedthreads,
+    unicode,
+  ]
 import unittest2
-import logos_sdk_common/testing/[hosttools, repopaths]
+import logos_sdk_common/testing/[hosttools, repopaths, specdata]
+from logos_sdk_common/iface/accept import AcceptOptions, acceptContractSet
 from ../src/logos_core/directstatic import DirectStaticOnly
 import ./support/requirelog
 import logos_sdk_common/cbor
@@ -25,6 +29,8 @@ from ../src/logos_core/runtime/plumbing import
   LoaderFaults, StateTransfer, TransferMode, MaxTransferBytes, EngineConfig,
   stopDeadlineFor, HostProgram, HostAssignments
 import ../src/logos_core/permissions
+import ../src/logos_core/orchestration
+from ../src/logos_core/runtime/rcaddress import RemoteTlsTcp, RemoteOpenTlsTcp
 from ../src/logos_core/crypto/slhdsa import Seed, keyPairFromSeeds
 from std/posix import Mode, chmod
 when defined(windows):
@@ -43,7 +49,6 @@ import
 import logos_sdk/testing/fixtures/meter_impl
 when not DirectStaticOnly and defined(posix):
   # [G1200] the remote timeouts' cases: a Runtime with `remote_program`
-  from logos_sdk_common/iface/accept import AcceptOptions, acceptContractSet
   from ../src/logos_core/testing/remotebuild import remoteProgram
   from ../src/logos_core/testing/tls_fixtures import
     Party, newParty, free, enrolled, IdA, IdB
@@ -3716,3 +3721,489 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
       check runtimeStart(rt).ec == ecOk
       check runtimeSetOnRetire(rt, dummyRetire, nil).ec == ecNotReady
       rt.finish()
+
+suite "run.host-api: Phase 1 live primitives (RDC-F1, RDC-F5, Open Admission switch)":
+  setup:
+    resetOrchestrator()
+
+  test "[SPEC CA §8 l.945-960] [RDC-F1] [NC-P1-1] runtimeReplacePolicy keeps unaffected modules running, stops exact affected instances, and fails closed on wildcard/permission deny":
+    let d = work / "rdc-f1-live-policy"
+    removeDir(d)
+    let stateDir = d / "state"
+    let meterRoot =
+      acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet.primary.root
+
+    proc ruleCbor(kind: string, subj: CborValue, scopes: seq[CborValue]): CborValue =
+      cborMap(
+        (cbor("kind"), cbor(kind)),
+        (cbor("subject"), subj),
+        (cbor("scopes"), cborArray(scopes)),
+      )
+
+    proc meScopeCbor(targets: CborValue): CborValue =
+      cborMap(
+        (cbor("kind"), cbor("module-execution")),
+        (cbor("targets"), targets),
+        (cbor("actions"), cborArray(cbor("stop"), cbor("start"))),
+      )
+
+    proc paScopeCbor(actions: varargs[string]): CborValue =
+      var acts: seq[CborValue]
+      for a in actions:
+        acts.add(cbor(a))
+      cborMap(
+        (cbor("kind"), cbor("provider-access")),
+        (cbor("contract"), toCbor(SchemaCommitment(schema_root: @meterRoot))),
+        (cbor("actions"), cborArray(acts)),
+      )
+
+    proc rcScopeCbor(): CborValue =
+      cborMap((cbor("kind"), cbor("runtime-control")))
+
+    proc makePolicyBytes(rules: seq[CborValue], validityMs = 60_000'u64): seq[byte] =
+      var sortedRules = rules
+      sortedRules.sort(
+        proc(a, b: CborValue): int =
+          let ba = encodeCbor(a)
+          let bb = encodeCbor(b)
+          for i in 0 ..< min(ba.len, bb.len):
+            if ba[i] != bb[i]:
+              return cmp(ba[i], bb[i])
+          cmp(ba.len, bb.len)
+      )
+      encodeCbor(
+        cborMap(
+          (cbor("format"), cbor("logos-core-nim.authority-policy.v1")),
+          (cbor("source"), cbor("test")),
+          (cbor("decision_validity_ms"), cbor(validityMs)),
+          (cbor("rules"), cborArray(sortedRules)),
+        )
+      )
+
+    let orchSubj = cborMap((cbor("instances"), cborArray(cbor("orch"))))
+    let m1Exec = ruleCbor(
+      "allow",
+      orchSubj,
+      @[meScopeCbor(cborMap((cbor("instances"), cborArray(cbor("meter-1")))))],
+    )
+    let m2Exec = ruleCbor(
+      "allow",
+      orchSubj,
+      @[meScopeCbor(cborMap((cbor("instances"), cborArray(cbor("meter-2")))))],
+    )
+    let orchRc = ruleCbor("allow", orchSubj, @[rcScopeCbor()])
+    let allowCall =
+      ruleCbor("allow", orchSubj, @[paScopeCbor("call", "discover", "establish-route")])
+
+    let p1Bytes = makePolicyBytes(@[orchRc, m1Exec, m2Exec, allowCall])
+    let p1Doc = LcnAuthorityPolicy.fromCbor(decodeCbor(p1Bytes).tryGet).tryGet
+
+    var c = deployment()
+    c.runtime.work_dir = d / "w"
+    c.runtime.store_dir = Opt.some(d / "store")
+    c.runtime.state_root = Opt.some(stateDir)
+    var caMod = staticModule("ca", AuthorityModule, AuthorityModule)
+    caMod.state_assignment = Opt.some("ca")
+    caMod.primary_contract =
+      Opt.some(SchemaCommitment(schema_root: @(caRoots().contract)))
+    var m1 = staticModule("meter-1", "meter_module", "meter")
+    m1.primary_contract = Opt.some(SchemaCommitment(schema_root: @meterRoot))
+    var m2 = staticModule("meter-2", "meter_module", "meter")
+    m2.primary_contract = Opt.some(SchemaCommitment(schema_root: @meterRoot))
+    c.modules =
+      @[staticModule("orch", "test_orchestrator", "orchestrator"), caMod, m1, m2]
+    c.policy = LcnAppPolicy(
+      kind: LcnAppPolicyKind.Capability_authority,
+      arm_Capability_authority:
+        LcnAppPolicyARCapabilityAuthorityMap(authority: "ca", policy: p1Doc),
+    )
+
+    let parsed = parse(c)
+    checkpoint(
+      if parsed.isErr:
+        "parse(c): " & parsed.error.message
+      else:
+        "parse(c): ok"
+    )
+    require parsed.isOk
+    let rt = registered(c)
+    let startRes = runtimeStart(rt)
+    checkpoint "runtimeStart: " & $startRes.ec & " " & $startRes.message
+    require startRes.ec == ecOk
+    defer:
+      rt.finish()
+
+    let e = engineOf(rt)
+    check e.start("ca").isOk
+    let rc = orchBinding()
+    # Start meter-1 and meter-2 via orch's RC binding (CA-authorized!).
+    for inst in ["meter-1", "meter-2"]:
+      let (stCode, _) = rcCall(
+        rc,
+        "start_module",
+        encode(
+          LogosNSRuntimeControlStartModuleRequest(
+            module: "meter_module", instance: Opt.some(inst)
+          )
+        ).tryGet,
+      )
+      check stCode == ecOk
+    let rev1Before = e.view("meter-1").tryGet.execution.revision
+    let rev2Before = e.view("meter-2").tryGet.execution.revision
+    check runtimePolicyRevision(rt).tryGet == 1'u64
+
+    # 1. Replace policy removing ONLY `provider-access` (zero execution rules changed ->
+    #    affected_executions == Some(@[])). BOTH meter-1 and meter-2 MUST stay msReady!
+    let p2Bytes = makePolicyBytes(@[orchRc, m1Exec, m2Exec])
+    check runtimeReplacePolicy(rt, p2Bytes).tryGet == 2'u64
+    check runtimePolicyRevision(rt).tryGet == 2'u64
+    sleep(100)
+    check e.view("meter-1").tryGet.state == msReady
+    check e.view("meter-2").tryGet.state == msReady
+    check e.view("meter-1").tryGet.execution.revision == rev1Before
+    check e.view("meter-2").tryGet.execution.revision == rev2Before
+
+    # 2. Replace policy removing `m1Exec` ONLY -> affected_executions == Some(@["meter-1"]).
+    #    meter-1 MUST stop `authority-revoked`, while meter-2 MUST stay `msReady`!
+    let p3Bytes = makePolicyBytes(@[orchRc, m2Exec])
+    check runtimeReplacePolicy(rt, p3Bytes).tryGet == 3'u64
+    let m1Stopped = block:
+      var okStop = false
+      let dl = getMonoTime() + initDuration(seconds = 5 * Slow)
+      while getMonoTime() < dl:
+        if e.view("meter-1").tryGet.state == msUnloaded:
+          okStop = true
+          break
+        sleep(20)
+      okStop
+    check m1Stopped
+    check e.view("meter-1").tryGet.failure.get.kind == fkAuthorityRevoked
+    check e.view("meter-2").tryGet.state == msReady
+    check e.view("meter-2").tryGet.execution.revision == rev2Before
+
+    # 3. Replace policy adding a wildcard `module-execution` rule (`modules: ["other"]`) ->
+    #    affected_executions == None (fail closed, NC-P1-1!) -> meter-2 MUST stop!
+    let wildExec = ruleCbor(
+      "allow",
+      orchSubj,
+      @[meScopeCbor(cborMap((cbor("modules"), cborArray(cbor("other")))))],
+    )
+    let p4Bytes = makePolicyBytes(@[orchRc, m2Exec, wildExec])
+    check runtimeReplacePolicy(rt, p4Bytes).tryGet == 4'u64
+    let m2Stopped = block:
+      var okStop = false
+      let dl = getMonoTime() + initDuration(seconds = 5 * Slow)
+      while getMonoTime() < dl:
+        if e.view("meter-2").tryGet.state == msUnloaded:
+          okStop = true
+          break
+        sleep(20)
+      okStop
+    check m2Stopped
+    check e.view("meter-2").tryGet.failure.get.kind == fkAuthorityRevoked
+
+  test "[SPEC RUNTIME §3.7, §4.2.1, §9.3.9, §9.3.10, §10.2] [SPEC CFG §7] [RDC-F5] [NC-P1-5] live facades, routing, ordering, stop deadlines, declarations, Open Admission switch":
+    let d = work / "rdc-f5-live"
+    removeDir(d)
+    let epDir = makeShortBase("rdcf5", perCase = false)
+    var c = deployment()
+    c.runtime.work_dir = d
+    c.runtime.state_root = Opt.some(d / "state")
+    c.runtime.endpoint_dir = Opt.some(epDir)
+    let meterRoot =
+      acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet.primary.root
+    var m1 = staticModule("meter-1", "meter_module", "meter")
+    m1.primary_contract = Opt.some(SchemaCommitment(schema_root: @meterRoot))
+    var m2 = staticModule("meter-2", "meter_module", "meter")
+    m2.primary_contract = Opt.some(SchemaCommitment(schema_root: @meterRoot))
+    c.modules = @[staticModule("orch", "test_orchestrator", "orchestrator"), m1, m2]
+
+    let rt = registered(c)
+    check runtimeStart(rt).ec == ecOk
+    defer:
+      rt.finish()
+
+    let e = engineOf(rt)
+    let rc = orchBinding()
+
+    # --- Open Admission switch wrappers ---
+    check runtimeOpenAdmissionEnabled(rt)
+    check runtimeSetOpenAdmissionEnabled(rt, false).isOk
+    check not runtimeOpenAdmissionEnabled(rt)
+    check runtimeSetOpenAdmissionEnabled(rt, true).isOk
+    check runtimeOpenAdmissionEnabled(rt)
+
+    # --- Facades: Open Admission profile rejection + tombstone reuse guard (NC-P1-5) ---
+    const PeerRt = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    let badOpenFac = RemoteFacadeConfig(
+      provider: "fac-open",
+      module: "remote_meter",
+      primaryContract: meterRoot,
+      target: RemoteFacadeTarget(
+        runtimeInstanceId: PeerRt,
+        address: rc_types.LogosNSRuntimeRemoteListenerAddress(
+          kind:
+            rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+          arm_logos_NS_runtime_Tls_tcp_runtime_address: rc_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+            host: "127.0.0.1", port: 9443'u16, profile: RemoteOpenTlsTcp
+          ),
+        ),
+      ),
+      started: false,
+    )
+    let openFacRes = runtimeAddFacade(rt, badOpenFac)
+    check openFacRes.isErr and openFacRes.error.code == ecInvalidParams
+
+    let goodFac = RemoteFacadeConfig(
+      provider: "fac-live-1",
+      module: "remote_meter",
+      primaryContract: meterRoot,
+      target: RemoteFacadeTarget(
+        runtimeInstanceId: PeerRt,
+        address: rc_types.LogosNSRuntimeRemoteListenerAddress(
+          kind:
+            rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+          arm_logos_NS_runtime_Tls_tcp_runtime_address: rc_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+            host: "127.0.0.1", port: 9443'u16, profile: RemoteTlsTcp
+          ),
+        ),
+      ),
+      started: false,
+    )
+    check runtimeAddFacade(rt, goodFac).isOk
+    # Duplicate active facade rejected.
+    check runtimeAddFacade(rt, goodFac).isErr
+    # Remove facade -> tombstones "fac-live-1"!
+    check runtimeRemoveFacade(rt, "fac-live-1").isOk
+    # Reusing tombstoned provider id MUST be rejected (SPEC RUNTIME §9.3.9 l.2953; NC-P1-5)!
+    let reuseRes = runtimeAddFacade(rt, goodFac)
+    check reuseRes.isErr and reuseRes.error.code == ecInvalidParams
+    # Reserved prefix and local collision rejected.
+    var badPrefix = goodFac
+    badPrefix.provider = "logos_evil"
+    check runtimeAddFacade(rt, badPrefix).isErr
+    var badCollide = goodFac
+    badCollide.provider = "meter-1"
+    check runtimeAddFacade(rt, badCollide).isErr
+
+    # --- Ordering: valid live ordering + cycle rejection + system-instance guards (NC-P1-5) ---
+    check runtimeSetOrdering(rt, @[("meter-1", "meter-2")]).isOk
+    # meter-2 cannot start while prerequisite meter-1 is unloaded!
+    check e.start("meter-2").isErr
+    check e.start("meter-1").isOk
+    check e.start("meter-2").isOk
+    # Cycle rejected cleanly without clobbering existing valid ordering!
+    let cycRes =
+      runtimeSetOrdering(rt, @[("meter-1", "meter-2"), ("meter-2", "meter-1")])
+    check cycRes.isErr and cycRes.error.code == ecInvalidParams
+    # System-instance guards: Loader and orchestration cannot be ordering dependents!
+    check runtimeSetOrdering(rt, @[("meter-1", LoaderInstanceId)]).isErr
+    check runtimeSetOrdering(rt, @[("meter-1", "orch")]).isErr
+    check runtimeSetOrdering(rt, @[("meter-1", "meter-1")]).isErr
+    check runtimeSetOrdering(rt, @[("meter-1", "nonexistent")]).isErr
+
+    # --- Routing: applies ONLY to subsequent route establishments, never retargets existing ---
+    when defined(posix):
+      if unixStreamSupported():
+        let (est1Code, est1Bytes) = rcCall(
+          rc,
+          "establish_route",
+          encode(
+            LogosNSRuntimeControlEstablishRouteRequest(
+              contract: SchemaCommitment(schema_root: @meterRoot),
+              cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+                kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+              ),
+              provider: Opt.some(
+                rc_types.LogosNSRuntimeModuleProviderAddress(
+                  provider: e.view("meter-1").tryGet.providerId
+                )
+              ),
+              access: LogosNSRuntimeControlRouteAccess(),
+              request_key: "rt-direct-1",
+            )
+          ).tryGet,
+        )
+        require est1Code == ecOk
+        let r1 =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(est1Bytes).tryGet.routes[0]
+        check r1.invocation.isNone
+
+        check runtimeSetRouting(
+          rt, @[RoutingRule(callee: "meter_module", mode: rmLocalTransport)]
+        ).isOk
+        # Existing route r1 stays Ready (not torn down or retargeted)!
+        let (lrCode, lrBytes) = rcCall(
+          rc, "list_routes", encode(LogosNSRuntimeControlListRoutesRequest()).tryGet
+        )
+        require lrCode == ecOk
+        let routesBefore =
+          LogosNSRuntimeControlListRoutesResponse.decode(lrBytes).tryGet.routes
+        var r1FoundReady = false
+        for rec in routesBefore:
+          if rec.route == r1.route:
+            check rec.state.kind == LogosNSRuntimeControlRouteStateKind.Ready
+            r1FoundReady = true
+        check r1FoundReady
+        # New route established afterward gets Local_transport!
+        let (est2Code, est2Bytes) = rcCall(
+          rc,
+          "establish_route",
+          encode(
+            LogosNSRuntimeControlEstablishRouteRequest(
+              contract: SchemaCommitment(schema_root: @meterRoot),
+              cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+                kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+              ),
+              provider: Opt.some(
+                rc_types.LogosNSRuntimeModuleProviderAddress(
+                  provider: e.view("meter-2").tryGet.providerId
+                )
+              ),
+              access: LogosNSRuntimeControlRouteAccess(),
+              request_key: "rt-lt-2",
+            )
+          ).tryGet,
+        )
+        require est2Code == ecOk
+        let r2 =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(est2Bytes).tryGet.routes[0]
+        check r2.invocation.isSome and
+          r2.invocation.get.kind == LogosNSRuntimeControlInvocationDescriptorKind.Case0
+        # Invalid routing rule (Loader) rejected.
+        check runtimeSetRouting(
+          rt, @[RoutingRule(callee: LoaderModuleName, mode: rmDirect)]
+        ).isErr
+
+    # --- Stop deadlines: valid updates + system-instance guards ---
+    check runtimeSetStopDeadline(
+      rt, instance = "meter-1", deadlineMs = Opt.some(2_500'u64)
+    ).isOk
+    check runtimeSetStopDeadline(
+      rt, module = "meter_module", deadlineMs = Opt.some(3_000'u64)
+    ).isOk
+    check runtimeSetStopDeadline(rt, deadlineMs = Opt.some(4_000'u64)).isOk
+    check runtimeSetStopDeadline(
+      rt, instance = "meter-1", deadlineMs = Opt.none(uint64)
+    ).isOk
+    check runtimeSetStopDeadline(
+      rt, instance = LoaderInstanceId, deadlineMs = Opt.some(1_000'u64)
+    ).isErr
+    check runtimeSetStopDeadline(
+      rt, instance = "orch", deadlineMs = Opt.some(1_000'u64)
+    ).isErr
+    check runtimeSetStopDeadline(
+      rt, module = LoaderModuleName, deadlineMs = Opt.some(1_000'u64)
+    ).isErr
+    check runtimeSetStopDeadline(rt, instance = "meter-1", deadlineMs = Opt.some(0'u64)).isErr
+
+    # --- Declaration registration: new works for create_module; mutating existing rejected ---
+    let decl1 = ModuleDeclaration(
+      record: ModuleRecord(
+        module: "meter_module",
+        strategy: stDirectStatic,
+        binding: "meter",
+        primaryContract: Opt.some(meterRoot),
+      ),
+      persistentState: false,
+    )
+    check runtimeRegisterDeclaration(rt, decl1).isOk
+    # Byte-identical re-registration is idempotent.
+    check runtimeRegisterDeclaration(rt, decl1).isOk
+    # Mutating existing declaration MUST be rejected (SPEC CFG §7 l.256-260)!
+    var declMut = decl1
+    declMut.record.primaryContract = Opt.none(Digest)
+    let mutRes = runtimeRegisterDeclaration(rt, declMut)
+    check mutRes.isErr and mutRes.error.code == ecInvalidParams
+    # create_module now succeeds using the live-registered declaration!
+    let (crCode, crBytes) = rcCall(
+      rc,
+      "create_module",
+      encode(
+        LogosNSRuntimeControlCreateModuleRequest(
+          module: "meter_module", request_key: "live-decl-1"
+        )
+      ).tryGet,
+    )
+    check crCode == ecOk
+    let crResp = LogosNSRuntimeControlCreateModuleResponse.decode(crBytes).tryGet
+    check crResp.kind ==
+      LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module
+
+  test "[RDC-F5] runtimeUpdateOrchestration pushes updated OrchestratorSettings live to builtin lcn_orchestrator without restart":
+    let d = work / "rdc-f5-orch"
+    removeDir(d)
+    let stateDir = d / "state"
+    let meterRoot =
+      acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet.primary.root
+    let initSettings = OrchestratorSettings(resync_ms: Opt.some(200'u32))
+    let initValBytes = encodeSettings(initSettings).tryGet
+
+    var orchMod = staticModule("orch", OrchestratorModule, OrchestratorBinding)
+    orchMod.state_assignment = Opt.some("orch")
+    orchMod.configuration = Opt.some(orchestratorDeclaration().tryGet)
+    orchMod.provisioned_configuration = Opt.some(initValBytes)
+
+    var m1 = staticModule("meter-1", "meter_module", "meter")
+    m1.primary_contract = Opt.some(SchemaCommitment(schema_root: @meterRoot))
+
+    var c = deployment()
+    c.runtime.work_dir = d
+    c.runtime.state_root = Opt.some(stateDir)
+    c.builtin_orchestrator = Opt.some(true)
+    c.modules = @[orchMod, m1]
+
+    let rt = create(c)
+    check rt.register("meter", meterModuleStaticSymbols()).ec == ecOk
+    check runtimeStart(rt).ec == ecOk
+    defer:
+      rt.finish()
+
+    let e = engineOf(rt)
+    # Wait for lcn_orchestrator to become operational (takes longer under ASan/TSan).
+    let orchReady = block:
+      var okReady = false
+      let dl = getMonoTime() + initDuration(seconds = 15 * Slow)
+      while getMonoTime() < dl:
+        if runtimeUpdateOrchestration(rt, initSettings).isOk:
+          okReady = true
+          break
+        sleep(25)
+      okReady
+    require orchReady
+    # With no start default, meter-1 stays unloaded.
+    sleep(200)
+    check e.view("meter-1").tryGet.state == msUnloaded
+
+    # Push live orchestration update adding meter-1 to defaults (start)!
+    let nextSettings = OrchestratorSettings(
+      defaults: Opt.some(
+        @[
+          LcnOrchestratorDefault(
+            module: "meter_module",
+            instance: "meter-1",
+            action: Opt.some(
+              LcnOrchestratorDefaultActionChoice(
+                kind: LcnOrchestratorDefaultActionChoiceKind.Start
+              )
+            ),
+          )
+        ]
+      ),
+      resync_ms: Opt.some(100'u32),
+    )
+    let upd = runtimeUpdateOrchestration(rt, nextSettings)
+    checkpoint(if upd.isErr: upd.error.message else: "ok")
+    check upd.isOk
+
+    # lcn_orchestrator starts meter-1 live without restarting!
+    let becameReady = block:
+      var okReady = false
+      let dl = getMonoTime() + initDuration(seconds = 15 * Slow)
+      while getMonoTime() < dl:
+        if e.view("meter-1").tryGet.state == msReady:
+          okReady = true
+          break
+        sleep(20)
+      okReady
+    check becameReady

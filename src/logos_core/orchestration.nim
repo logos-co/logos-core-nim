@@ -138,4 +138,13 @@ proc cancelPreparation*(runtimeId: string) =
   ## cancelled. It never waits on the worker.
   cancelShutdownPreparation(runtimeId)
 
+proc updateOrchestratorSettings*(
+    runtimeId: string, settings: OrchestratorSettings
+): Result[void, string] =
+  ## [RDC-F5] Protected host hook: validates and applies updated
+  ## `OrchestratorSettings` live to the operational `lcn_orchestrator` worker
+  ## for `runtimeId`.
+  let bytes = ?encodeSettings(settings)
+  updateOrchestratorConfig(runtimeId, bytes)
+
 {.pop.}
