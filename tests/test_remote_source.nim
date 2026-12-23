@@ -2079,7 +2079,10 @@ when defined(posix) or defined(windows):
         require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
         defer:
           rb.vtable.release(addr rb)
-        var lies = @[rlConsumer, rlProviderRuntime, rlSecond]
+        var lies = @[
+          rlConsumer, rlProviderRuntime, rlSecond, rlPair, rlPartial, rlProvider,
+          rlContract,
+        ]
         if not replayed:
           lies.add([rlDescRuntime, rlDescProvider, rlDescProfile])
         for i, lie in lies:
@@ -2093,7 +2096,45 @@ when defined(posix) or defined(windows):
           ).code == ecNotAuthorised
           if h.vtable != nil:
             h.vtable.release(addr h)
+        # Two providers are what another cardinality asks for, and any provider
+        # is where none is named.
+        for lie in [rlPair, rlPartial, rlProvider]:
+          checkpoint $lie & " as asked, replayed: " & $replayed
+          st.lie.store(ord(lie))
+          let r = rcCall(
+            addr rb,
+            "establish_route",
+            encode(
+              LogosNSRuntimeControlEstablishRouteRequest(
+                request_key: "k-asked-" & $lie,
+                contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+                cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+                  kind:
+                    LogosNSRuntimeControlProviderRequirementCardinalityKind.All_runtime_visible
+                ),
+              )
+            ).tryGet,
+          )
+          check r.code == ecOk
+          check LogosNSRuntimeControlEstablishRouteResponse.decode(r.bytes).tryGet.routes.len ==
+            (if lie == rlPair: 2 else: 1)
       check elsewhere.accepts.load == 0
+
+    test "[SPEC RUNTIME §9.3.13] an establish_route result without a route or a continuation is TRANSPORT_ERROR for a `single` request":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC)
+      defer:
+        p.finish()
+      let st = startScriptedTarget(
+        ScriptConfig(server: partyB, client: partyA, mode: smNoResult)
+      )
+      defer:
+        stopScriptedTarget(st)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      check establishOn(addr rb, "k-none", p.meterRoot, "p-scripted").code == ecTransport
 
     test "[SPEC RUNTIME §9.3.13, §9.3.16] a renew_route result of another route, consumer, provider, contract or access than the route held is TRANSPORT_ERROR and changes nothing of it: its own ticket still opens its session":
       let (w, s) = nextCaseDir()

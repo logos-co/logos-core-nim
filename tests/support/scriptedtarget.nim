@@ -54,9 +54,11 @@ when defined(posix) or defined(windows):
       rlDescProvider ## `invocation`: of another provider
       rlDescProfile ## `invocation`: an Open Admission endpoint
       rlSecond ## `establish_route`: a second route, of another module instance
+      rlPair ## `establish_route`: a second route that holds
+      rlPartial ## `establish_route`: `partial`
       rlRoute ## `renew_route`: another route
-      rlProvider ## `renew_route`: another provider, in `invocation` too
-      rlContract ## `renew_route`: another contract
+      rlProvider ## another provider, in `invocation` too
+      rlContract ## another contract
       rlAccess ## `renew_route`: a narrower access
 
     EstablishSeen* = tuple[key, provider: string]
@@ -317,6 +319,10 @@ when defined(posix) or defined(windows):
     )
     if lie == rlSecond:
       resp.routes.add(buildScriptedRecord(t, cfg, routeId & "-2", who, rlConsumer))
+    elif lie == rlPair:
+      resp.routes.add(buildScriptedRecord(t, cfg, routeId & "-2", who, rlNone))
+    elif lie == rlPartial:
+      resp.partial = true
     if cfg.replayed:
       for rec in resp.routes.mitems:
         rec.invocation = Opt.none(LogosNSRuntimeControlInvocationDescriptor)

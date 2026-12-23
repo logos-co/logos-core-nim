@@ -2398,6 +2398,27 @@ func checkContinuation(
     )
   ok()
 
+func checkAnswered(
+    req: LogosNSRuntimeControlEstablishRouteRequest,
+    routes: seq[LogosNSRuntimeControlRouteRecord],
+    continuations: int,
+    partial: bool,
+): Result[void, InvocationFailure] =
+  ## [SPEC RUNTIME §9.3.13] An `establish_route` result answers its request: one
+  ## route or one continuation for `single`, and every route of the contract and,
+  ## where the request names one, of the provider asked for.
+  if req.cardinality.kind ==
+      LogosNSRuntimeControlProviderRequirementCardinalityKind.Single and
+      (routes.len + continuations != 1 or partial):
+    return err(inconsistent("establish_route did not return one route for `single`"))
+  for rec in routes:
+    if rec.expected_contract.isSome and
+        rec.expected_contract.get.schema_root != req.contract.schema_root:
+      return err(inconsistent("remote route is of another contract than requested"))
+    if req.provider.isSome and rec.target_provider.provider != req.provider.get.provider:
+      return err(inconsistent("remote route names another provider than requested"))
+  ok()
+
 proc retainRoute(
     st: var ActorState,
     consumer, attempt, targetRuntime, rcHost, rcServerName: string,
@@ -2604,6 +2625,13 @@ proc intercept(
           ),
         )
     routes = move resp.routes
+    let req = LogosNSRuntimeControlEstablishRouteRequest.decode(reqBytes).valueOr:
+      return SrcReply(
+        ok: false, failure: InvocationFailure(code: ecModule, message: Opt.some(error))
+      )
+    let answers = checkAnswered(req, routes, resp.continuations.len, resp.partial)
+    if answers.isErr:
+      return SrcReply(ok: false, failure: answers.error)
     for c in resp.continuations:
       let holds = checkContinuation(c)
       if holds.isErr:
