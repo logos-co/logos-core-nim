@@ -309,7 +309,9 @@ type
     evConnected ## a caller session is established
     evConnectFailed
     evResponse ## a call's terminal outcome
-    evLocalFailure ## a command refused locally; nothing was sent
+    evLocalFailure
+      ## a command refused locally; nothing was sent. A Subscribe or an
+      ## Unsubscribe: an `evSubscription`
     evClosed ## the connection closed
     evStopped ## the loop has stopped; the last event
     evSubscribe ## callee: a Subscribe; answer with `cmdSubscriptionResult`
@@ -318,7 +320,8 @@ type
       ## callee: an ordinary publication (`cmdPublish`, `cmdPublishConn`) was
       ## not committed on `conn`
     evEvent ## caller: an Event; release its `credit` with `cmdRelease`
-    evSubscription ## caller: a Subscribe or Unsubscribe completed
+    evSubscription
+      ## caller: a Subscribe or Unsubscribe completed, or was refused locally
     evSubscriptionEnd
       ## caller: the callee ended a subscription (§5.1): its failure is
       ## strictly NOT_AUTHORISED

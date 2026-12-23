@@ -15754,7 +15754,9 @@ proc linkSubscription(st: State, ev: IoEvent) =
     if reply.isNil:
       return
     ls.unsubscribing = nil
-    if f.isNone:
+    if f.isNone or ls.ended:
+      # [SPEC INTERFACE l.1486] Also when the provider ended the subscription
+      # before the Unsubscribe was sent, so that the session refused it.
       deactivate(subOf(ls.sub))
       ls.active = false
       l.subs.del(ls.id)

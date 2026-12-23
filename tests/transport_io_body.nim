@@ -1763,8 +1763,11 @@ suite "trnio.termination: the session's end (TRANSPORT §8.1)":
       o.release(1, e.credit)
     # Nothing is sent for an ended subscription: the caller refuses locally.
     o.unsubscribe(1, 1)
-    let f = o.waitN(evLocalFailure, 1)
-    check f.len == 1 and f[0].localTag == 1 and f[0].localCode == ecInvalidParams
+    let f = o.waitN(evSubscription, 1, 3)
+    check f.len == 3
+    check f[^1].subscriptionId == 1 and f[^1].subscriptionOp == mkUnsubscribe
+    check f[^1].subscriptionFailure.get.code == ecInvalidParams
+    check o.events(evLocalFailure, 1).len == 0
     check o.events(evUnsubscribe, callee).len == 0
     o.done(ep)
 
@@ -1897,8 +1900,11 @@ suite "trnio.limits: aggregate limits (TRANSPORT §8.6)":
     b.subscribe(1, 1, Started)
     check b.waitN(evSubscription, 1, others = @[a]).len == 1
     b.subscribe(1, 2, Started)
-    let f = b.waitN(evLocalFailure, 1, others = @[a])
-    check f.len == 1 and f[0].localTag == 2 and f[0].localCode == ecModule
+    let f = b.waitN(evSubscription, 1, 2, others = @[a])
+    check f.len == 2
+    check f[^1].subscriptionId == 2 and f[^1].subscriptionOp == mkSubscribe
+    check f[^1].subscriptionFailure.get.code == ecModule
+    check b.events(evLocalFailure, 1).len == 0
     b.stop()
     a.done(ep2)
 

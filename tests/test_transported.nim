@@ -1560,6 +1560,50 @@ suite "run.transported: events (I90 part 4b-2c)":
     h.release()
     e.finish()
 
+  ltTest "[SPEC TRANSPORT §8.6] a Subscribe over the connection's limit of subscription identifiers, so refused before it is sent, answers its subscriber with MODULE_ERROR; the call with the same number runs on":
+    var limits = fastConfig()
+    limits.maxSubscriptionIds = 1
+    var cfg = transported()
+    cfg.transport = Opt.some(limits)
+    let e = fixtureEngine(cfg)
+    discard e.started(meter())
+    let (_, rc) = e.startClient()
+    let route = rc.establish("k").recordOf.route
+    var h = rc.handle(route)
+    var first: LogosSubscriptionId
+    check h.hear(1, first) == ecOk
+    # A connection numbers its calls and its subscriptions each from 1: call 2
+    # is held at the provider while Subscribe 2 is refused.
+    gate.store(true)
+    let before = meter_impl.held.load
+    var calls: array[2, LogosAsyncCall]
+    for i in 0 .. 1:
+      calls[i] = h.submitted(readReq(19), addr done[i])
+      check heldAt(before + i + 1)
+    var job = SubJob(route: addr h, id: LogosSubscriptionId(77))
+    var t: Thread[ptr SubJob]
+    createThread(t, subscribing, addr job)
+    let answered = waitUntil(
+      proc(): bool =
+        job.done.load
+    )
+    check answered
+    if answered:
+      check ErrorCode(job.code.load) == ecModule
+      check job.id == 77
+    check done[0].count.load == 0
+    check done[1].count.load == 0
+    gate.store(false)
+    for i in 0 .. 1:
+      check done[i].finished
+      check done[i].codeOf == ecOk
+      calls[i].vtable.release(addr calls[i])
+    # A subscriber nobody answered is let go by the route's end.
+    check rc.close(route).code == ecOk
+    joinThread(t)
+    h.release()
+    e.finish()
+
   ltTest "[RUN-0192] [RUN-0234] an Event published at once after subscribe returned is delivered, 200 times in a row":
     let e = fixtureEngine(transported(extra = @[dmeterStatic]))
     discard e.started(dmeter())

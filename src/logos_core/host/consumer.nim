@@ -1045,7 +1045,9 @@ proc onSubscription(l: ptr HLink, ev: IoEvent) =
       if o == nil:
         return
       s.unsubscribing = nil
-      if f.isNone:
+      if f.isNone or s.ended:
+        # [SPEC INTERFACE l.1486] As `engine.linkSubscription`: also when the
+        # provider ended the subscription before the Unsubscribe was sent.
         s.active = false
         while s.head != nil:
           let e = s.head

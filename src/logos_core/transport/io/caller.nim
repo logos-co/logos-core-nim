@@ -407,6 +407,25 @@ proc localFailure(io: Io, id: ConnId, tag: uint64, code: ErrorCode, msg: string)
     )
   )
 
+proc refusedSub(io: Io, cmd: IoCommand, op: MessageKind, code: ErrorCode, msg: string) =
+  ## A Subscribe or an Unsubscribe refused locally completes as one the callee
+  ## refused does. Its id is no call's tag: a connection numbers the two apart.
+  ## [SPEC RUNTIME l.1270-1271] The owner admitted it while the connection was
+  ## open, so one that is gone (NOT_READY here) is TRANSPORT_ERROR.
+  io.emit(
+    IoEvent(
+      conn: cmd.conn,
+      kind: evSubscription,
+      subscriptionId: cmd.subId,
+      subscriptionOp: op,
+      subscriptionFailure: Opt.some(
+        InvocationFailure(
+          code: (if code == ecNotReady: ecTransport else: code), message: Opt.some(msg)
+        )
+      ),
+    )
+  )
+
 proc call*(io: Io, c: Conn, cmd: IoCommand) =
   ## [SPEC TRANSPORT §4.1, §7, §8.6] `cmdCall`: a Request, or a local failure
   ## with nothing sent and no id consumed (I54's codes).
@@ -469,29 +488,25 @@ proc subscribe*(io: Io, c: Conn, cmd: IoCommand) =
   ## [SPEC TRANSPORT §5.1, §8.6] `cmdSubscribe`: a Subscribe, or a local
   ## failure with nothing sent (I54's codes).
   if c.isNil or c.role != roCaller or not c.established:
-    io.localFailure(
-      cmd.conn, cmd.subId, ecNotReady, "the connection is not established"
-    )
+    io.refusedSub(cmd, mkSubscribe, ecNotReady, "the connection is not established")
     return
   if io.totalSubIds >= io.config.maxTotalSubscriptionIds:
-    io.localFailure(
-      cmd.conn, cmd.subId, ecModule, "the loop's subscription-id history is full"
+    io.refusedSub(
+      cmd, mkSubscribe, ecModule, "the loop's subscription-id history is full"
     )
     return
   let bytes = c.caller.subscribe(cmd.subId, cmd.subEvent).valueOr:
-    io.localFailure(cmd.conn, cmd.subId, error.code, error.msg)
+    io.refusedSub(cmd, mkSubscribe, error.code, error.msg)
     return
   io.account(c)
   io.commitControl(c, bytes)
 
 proc unsubscribe*(io: Io, c: Conn, cmd: IoCommand) =
   if c.isNil or c.role != roCaller or not c.established:
-    io.localFailure(
-      cmd.conn, cmd.subId, ecNotReady, "the connection is not established"
-    )
+    io.refusedSub(cmd, mkUnsubscribe, ecNotReady, "the connection is not established")
     return
   let bytes = c.caller.unsubscribe(cmd.subId).valueOr:
-    io.localFailure(cmd.conn, cmd.subId, error.code, error.msg)
+    io.refusedSub(cmd, mkUnsubscribe, error.code, error.msg)
     return
   io.commitControl(c, bytes)
 

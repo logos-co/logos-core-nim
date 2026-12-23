@@ -2125,6 +2125,43 @@ when defined(posix) or defined(windows):
       check e.routeOf(route).get.state.kind == LogosNSRuntimeControlRouteStateKind.Ready
       e.finish()
 
+    test "[SPEC TRANSPORT §8.6] a hosted consumer's Subscribe over the connection's limit of subscription identifiers, so refused before it is sent, answers its subscriber with MODULE_ERROR; the call with the same number runs on":
+      var limits = roomy()
+      limits.maxSubscriptionIds = 1
+      var cfg = hosted()
+      cfg.transport = Opt.some(limits)
+      let mdir = cfg.stateOf()
+      var c = cfg.serving()
+      let e = fixtureEngine(cfg)
+      discard e.started(hostedMeter(), "hm")
+      discard e.started(consumerRecord(), "c")
+      let route = c.establishVia("k")
+      check c.materializeVia(0, route) == Opt.some(ecOk)
+      check codeIn(c.run("subscribe 0 meter.changed_event s1")) == Opt.some(ecOk)
+      # The host numbers its calls and its subscriptions each from 1: call 2 is
+      # held at the provider while Subscribe 2 is refused.
+      for i in 1 .. 2:
+        check codeIn(c.run(prepareLine(i, 22, "-"))) == Opt.some(ecOk)
+        check codeIn(c.run("submit " & $i)) == Opt.some(ecOk)
+        check mdir.heldAt(i)
+      check codeIn(c.run("aside subscribe 0 meter.changed_event s2")) == Opt.some(ecOk)
+      check waitUntil(
+        proc(): bool =
+          fileExists(c.dir / "aside-out"),
+        Answer,
+      )
+      check c.linesOf("done").len == 0
+      mdir.open()
+      for i in 1 .. 2:
+        check c.noted("done", $i & " ")
+        check codeIn(c.doneOf(i)) == Opt.some(ecOk)
+        check codeIn(c.run("release-call " & $i)) == Opt.some(ecOk)
+      # A subscriber nobody answered is let go by the route's end.
+      check c.closeVia(route) == Opt.some(ecOk)
+      check codeIn(c.run("aside-end")) == Opt.some(ecModule)
+      check codeIn(c.run("release 0")) == Opt.some(ecOk)
+      e.finish()
+
     test "[RUN-1101] [IMPL-DECISION G260] H-1 a route revoked under a hosted consumer: its prepared call that a hosted provider runs is TRANSPORT_ERROR, though the provider returns once cancelled; a call submitted after the revocation is NOT_AUTHORISED":
       let cfg =
         hosted(denying(deny(action = Opt.some(aaRoute), operation = "renew_route")))
