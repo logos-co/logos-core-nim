@@ -4,7 +4,8 @@
    non-negative result or the negated errno; none keeps state. Every descriptor
    is created close-on-exec, and every socket non-blocking and, on Darwin and
    iOS, with SO_NOSIGPIPE: writes use MSG_NOSIGNAL elsewhere, so no write raises
-   SIGPIPE whatever the process's disposition [IMPL]. */
+   SIGPIPE whatever the process's disposition [IMPL]. The one exception is a
+   received socket whose other end had closed (received_flags). */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -82,6 +83,20 @@ static int hung_up(int fd) {
     n = poll(&p, 1, 0);
   } while (n < 0 && errno == EINTR);
   return n == 1 && (p.revents & POLLHUP) != 0;
+}
+
+static int received_flags(int fd) {
+  /* [IMPL] The flags of a descriptor another process passed. A socket whose
+     other end closed before it was received is kept, unlike in lcn_accept: the
+     peer may have written before it closed, and the receiver learns of the end
+     by reading. Darwin and iOS refuse SO_NOSIGPIPE on such a socket (see
+     lcn_accept), so it is kept WITHOUT that option: a write to it raises
+     SIGPIPE there unless the process ignores the signal. The Module Host, the
+     one user of lcn_recv_with_fds, does (hostStart); another one must too. */
+  int r = fd_flags(fd);
+  if (r < 0) return r;
+  r = no_sigpipe(fd);
+  return r == -EINVAL && hung_up(fd) ? 0 : r;
 }
 
 int lcn_set_flags(int fd) { return set_flags(fd); }
@@ -231,8 +246,9 @@ long lcn_send_with_fd(int sock, const void *p, size_t n, int pass_fd) {
 /* [Track B; B-C1; Fix 6] Receives bytes into [p, p+n) and extracts any
    SCM_RIGHTS descriptors into fds_out[0..max_fds-1], writing the count to
    *nfds_out. Sets *ctrunc_out = 1 when MSG_CTRUNC occurred or an ancillary fd
-   was dropped (e.g. RLIMIT_NOFILE or set_flags failure). Every received fd
-   gets O_NONBLOCK, FD_CLOEXEC and SO_NOSIGPIPE. */
+   was dropped (e.g. RLIMIT_NOFILE or received_flags failure). Every received
+   fd gets O_NONBLOCK, FD_CLOEXEC and SO_NOSIGPIPE, the last one except on a
+   socket whose other end has closed (received_flags). */
 long lcn_recv_with_fds(int sock, void *p, size_t n, int *fds_out, int max_fds,
                        int *nfds_out, int *ctrunc_out) {
   if (nfds_out) *nfds_out = 0;
@@ -278,7 +294,7 @@ long lcn_recv_with_fds(int sock, void *p, size_t n, int *fds_out, int max_fds,
         memcpy(&fd, data + (size_t)i * sizeof(int), sizeof(int));
         if (fd < 0) continue;
         if (fds_out && count < max_fds) {
-          if (set_flags(fd) < 0) {
+          if (received_flags(fd) < 0) {
             close(fd);
             ctrunc = 1;
             continue;
