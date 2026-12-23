@@ -10381,6 +10381,14 @@ proc openAdmissionHello(st: State, q: Request) =
     st.diagnose("Open Admission Hello refused: " & why)
     q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
 
+  proc associationsFull(): bool =
+    var liveOnListener = 0
+    for a in st.openAdmissions.values:
+      if not a.closed and a.receivingListener == recvKey:
+        inc liveOnListener
+    st.openAdmissions.len >= st.limits.openMaxAssociationsTotal or
+      liveOnListener >= st.limits.openMaxAssociationsPerListener
+
   if st.shuttingDown or st.openAdmissionDisabled:
     refuse("Open Admission is disabled or Runtime is shutting down")
     return
@@ -10440,12 +10448,7 @@ proc openAdmissionHello(st: State, q: Request) =
         inFlightListener >= st.limits.openMaxEvalsPerListener:
       refuse("Open Admission outstanding evaluation concurrency limit exceeded")
       return
-    var liveOnListener = 0
-    for a in st.openAdmissions.values:
-      if not a.closed and a.receivingListener == recvKey:
-        inc liveOnListener
-    if st.openAdmissions.len >= st.limits.openMaxAssociationsTotal or
-        liveOnListener >= st.limits.openMaxAssociationsPerListener:
+    if associationsFull():
       refuse("Open Admission live association limit exceeded")
       return
     st.openEvalTimestampsTotal.addLast(nowNs)
@@ -10515,6 +10518,10 @@ proc openAdmissionHello(st: State, q: Request) =
       not st.remote.usableExport(exportKey, exportRec.provider) or
       not providerInst.acceptsAdmissionReference or admId in st.openAdmissionIds:
     refuse("Open Admission preconditions changed during evaluation")
+    return
+  if associationsFull():
+    # Others evaluated beside this one may have taken the last place.
+    refuse("Open Admission live association limit exceeded")
     return
   let validUntil = ans.validUntil.get
   let maxDur = validUntil - ans.issuedAt

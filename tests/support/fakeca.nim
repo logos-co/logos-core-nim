@@ -73,7 +73,7 @@ type
       ## `renew-route`, `discover`, `publish-event`, `subscribe-event`,
       ## `rc:<method>`, `rcev:<event>` (a Runtime Control event, bare name),
       ## `execute`, `stop`, `renew-execution` (an `execute` with
-      ## `execution_renewal`)
+      ## `execution_renewal`), `remote-use`, `admission`
     verdict*: Verdict
     validMs*: int64 ## allow: `valid_until` this far after `issued_at`
     grants*: seq[string]
@@ -449,6 +449,8 @@ proc whatOf(s: Scope): string =
       "execute"
   of skRemoteUse:
     "remote-use"
+  of skAdmission:
+    "admission"
   else:
     "?"
 

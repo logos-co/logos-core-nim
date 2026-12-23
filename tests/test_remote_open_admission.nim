@@ -60,7 +60,10 @@ when defined(posix) or defined(windows):
   import ../src/logos_core/transport/tls/stream as tlsstream
   import ../src/logos_core/testing/[remotebuild, shortdir, slowdown, tls_fixtures]
   import ./support/[remotepair, requirelog, roomytransport]
-  from ./support/fakeca import nil
+  from ./support/fakeca import
+    Verdict, fakeCaRecord, fakeCaRegistration, hanging, hold, release, resetFake, rule,
+    setScript
+  from ./support/scriptedtarget import rcBoundaryForTarget, sendOkResponse
 
   const
     OpenMeterId = "open-meter-1"
@@ -644,9 +647,9 @@ when defined(posix) or defined(windows):
       conflictCtrlPort: uint16 = 0,
       extraSrcBindings: seq[LcnApRemoteBinding] = @[],
       exportNonOpting = false,
-      scriptedTarget = false,
+      dstFakeCa = false,
   ): OpenPair =
-    ## `scriptedTarget`: the target's authority is `support/fakeca`'s, whose
+    ## `dstFakeCa`: `support/fakeca` as the target's Capability Authority, whose
     ## evaluations a test can hold.
     resetClientSlots()
     resetOpenMeterObs()
@@ -712,10 +715,7 @@ when defined(posix) or defined(windows):
       openMeterStatic,
       plainMeterStatic,
       clientStatic,
-      if scriptedTarget:
-        fakeca.fakeCaRegistration(AuthorityModule)
-      else:
-        caStaticRegistration(),
+      (if dstFakeCa: fakeCaRegistration() else: caStaticRegistration()),
     ]
     dstCfg.authority = Opt.some(
       AuthorityPolicy(
@@ -771,11 +771,13 @@ when defined(posix) or defined(windows):
       admissionValidityMs = admissionValidityMs,
       decisionValidityMs = decisionValidityMs,
     )
-    wireAuthority(
-      dstCaDir, AuthorityWiring(policy: dstPol, runtimeId: partyB.id, facts: dstFacts)
-    ).tryGet
+    if not dstFakeCa:
+      wireAuthority(
+        dstCaDir, AuthorityWiring(policy: dstPol, runtimeId: partyB.id, facts: dstFacts)
+      ).tryGet
 
-    discard dst.create(caRecord(), CaInstance).tryGet
+    discard
+      dst.create((if dstFakeCa: fakeCaRecord() else: caRecord()), CaInstance).tryGet
     let dstCaStart = dst.start(CaInstance).tryGet
     doAssert dstCaStart.state == msReady, "dst CA failed: " & $dstCaStart.failure
 
@@ -1254,6 +1256,24 @@ when defined(posix) or defined(windows):
     if s.isErr:
       return err(s.error)
     ok(s.get)
+
+  proc sentOpenHello(p: OpenPair): tlsstream.TlsStream =
+    ## A raw client's Control connection to the target, its Open Admission
+    ## Hello sent and not answered yet.
+    result = (waitFor dialOpenRaw(p.ctrlPort, partyB)).tryGet
+    let exportBytes = encode(openExportRef(p.invPort, p.meterProv)).tryGet
+    let hello = helloRequest(
+      "logos_runtime_control", exportBytes, p.rcRoot, peerLimit = OpenFirstFrameLimit
+    ).tryGet
+    doAssert (waitFor result.writeFrame(hello)).isOk
+
+  proc openAnswer(s: tlsstream.TlsStream): Opt[envelope.Message] =
+    ## The message the target answers with; none once it ended the connection.
+    let frame = (waitFor s.readFrame().wait(chronos.seconds(60 * Slow))).valueOr:
+      return
+    if frame.isSome:
+      result =
+        Opt.some(decodeMessage(frame.get.body, defaultLimits().payloadDepth).tryGet)
 
   proc openRawControlAndEstablish(
       ctrlPort, invPort: uint16,
@@ -1902,12 +1922,12 @@ when defined(posix) or defined(windows):
       check denyErr.noDetail
 
     test "[TRN-0378] [TRN-0420] [TRN-0421] [RUN-1295] an Open Admission Hello whose evaluation outlasts the verdict limit is refused NOT_AUTHORISED while the authority still works, and the allow that comes later leaves no admission":
-      fakeca.resetFake()
+      resetFake()
       putEnv("LCN_REMOTE_TEST_VERDICT_MS", "1000")
-      let p = newOpenPair(openAssocLimit = 1, scriptedTarget = true)
+      let p = newOpenPair(openAssocLimit = 1, dstFakeCa = true)
       delEnv("LCN_REMOTE_TEST_VERDICT_MS")
       defer:
-        fakeca.release()
+        release()
         p.close()
 
       proc hello(): tlsstream.TlsStream =
@@ -1933,11 +1953,11 @@ when defined(posix) or defined(windows):
       proc admissions(): int =
         p.dst.diagnostics().countIt("admitted for provider" in it)
 
-      fakeca.setScript(fakeca.rule(fakeca.vHang, "?")) # an admission_scope request
-      fakeca.hold()
+      setScript(rule(vHang, "admission"))
+      hold()
       let late = hello()
       let refused = late.answer()
-      check fakeca.hanging.load == 1 # the authority still works on it
+      check hanging.load == 1 # the authority still works on it
       check refused.isSome
       if refused.isSome:
         check refused.get.kind == mkProtocolError
@@ -1947,7 +1967,7 @@ when defined(posix) or defined(windows):
 
       # The allow comes for a connection that is gone. Were its admission kept,
       # the limit of one association would refuse every later Hello.
-      fakeca.release()
+      release()
       let decided = proc(): bool {.gcsafe.} =
         {.cast(gcsafe).}:
           admissions() == 1
@@ -2439,6 +2459,47 @@ when defined(posix) or defined(windows):
         check srv.accepts.load == 1
         if not released:
           rb.vtable.release(addr rb)
+
+    test "[SPEC RUNTIME §9.3.9] two Open Admission Hellos evaluated at once where one more association may live: one is admitted, the other gets the uniform NOT_AUTHORISED and leaves neither an admission nor its place":
+      resetFake()
+      defer:
+        resetFake()
+      let p = newOpenPair(openAssocLimit = 1, dstFakeCa = true)
+      defer:
+        p.close()
+      setScript(rule(vHang, "admission"))
+      hold()
+      let first = p.sentOpenHello()
+      let second = p.sentOpenHello()
+      check waitUntil(
+        proc(): bool =
+          hanging.load == 2
+      )
+      release()
+      var admitted: seq[tlsstream.TlsStream]
+      for s in [first, second]:
+        let answer = s.openAnswer()
+        check answer.isSome
+        if answer.isNone:
+          continue
+        if answer.get.kind == mkHello:
+          admitted.add(s)
+        else:
+          check answer.get.kind == mkProtocolError
+          check answer.get.protocolError == InvocationFailure(code: ecNotAuthorised)
+          waitFor s.close()
+      check admitted.len == 1
+      for s in admitted:
+        waitFor s.close()
+      # The place of the admitted one was the only one taken.
+      check waitUntil(
+        proc(): bool =
+          {.cast(gcsafe).}:
+            let s = p.sentOpenHello()
+            let answer = s.openAnswer()
+            waitFor s.close()
+            answer.isSome and answer.get.kind == mkHello
+      )
 
     test "[CORE3D-F3] pre-tick expired OpenAssoc close_route returns Revoked, materialize_route returns NOT_AUTHORISED before VERSION_MISMATCH, and untrusted connect_remote returns NOT_AUTHORISED before NOT_READY":
       proc nowWallMsLocal(): uint64 =
