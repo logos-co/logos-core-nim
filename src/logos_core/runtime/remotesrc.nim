@@ -2375,6 +2375,21 @@ proc checkReturned(
       )
   ok()
 
+func checkContinuation(
+    c: LogosNSRuntimeControlRouteContinuation
+): Result[void, InvocationFailure] =
+  ## [SPEC RUNTIME §9.3.10, §9.3.13] A continuation's target names its Runtime
+  ## and its provider, and its address uses Mutual Runtime Enrollment. A result
+  ## with another is refused, and that target is not contacted.
+  if c.target.runtime.runtime_instance_id.isNone or c.target.provider.isNone:
+    return err(inconsistent("continuation target is incomplete"))
+  let a = remoteAddress(c.target.runtime.address)
+  if a.isNone or a.get.mismatching or isOpenAdmissionProfile(profileOf(a.get)):
+    return err(
+      inconsistent("continuation target address does not use Mutual Runtime Enrollment")
+    )
+  ok()
+
 proc retainRoute(
     st: var ActorState,
     consumer, attempt, targetRuntime, rcHost, rcServerName: string,
@@ -2581,6 +2596,10 @@ proc intercept(
           ),
         )
     routes = move resp.routes
+    for c in resp.continuations:
+      let holds = checkContinuation(c)
+      if holds.isErr:
+        return SrcReply(ok: false, failure: holds.error)
     # All of them first: a result with one that does not hold keeps none.
     var seen = initHashSet[string]()
     for rec in routes:
@@ -6568,6 +6587,14 @@ proc resolveOneFacade(
       Opt.none(string)
   var hops = 0
   while curConts.len > 0:
+    for c in curConts:
+      let holds = checkContinuation(c)
+      if holds.isErr:
+        return err(
+          r.unresolved(
+            t, "remote-state-unknown", holds.error.message.get(""), holds.error.code
+          )
+        )
     inc hops
     if hops > int(work.maxHops):
       # [SPEC RUNTIME l.3058, l.3194; IMPL] No path to the provider within the
@@ -6575,14 +6602,10 @@ proc resolveOneFacade(
       return
         err(r.unresolved(t, "remote-unreachable", "continuation hop limit exceeded"))
     let cont = curConts[0]
-    if cont.target.runtime.runtime_instance_id.isNone or cont.target.provider.isNone:
-      return err(
-        r.unresolved(t, "remote-state-unknown", "continuation target is incomplete")
-      )
     let nextRt = cont.target.runtime.runtime_instance_id.get
     let nextProv = cont.target.provider.get
     let nextAddrOpt = remoteAddress(cont.target.runtime.address)
-    if nextAddrOpt.isNone or nextAddrOpt.get.isQuic or nextAddrOpt.get.mismatching:
+    if nextAddrOpt.isNone or nextAddrOpt.get.isQuic:
       return err(
         r.unresolved(
           t, "remote-unreachable", "continuation target address is unsupported"

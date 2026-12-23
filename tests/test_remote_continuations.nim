@@ -24,6 +24,7 @@ when defined(posix) or defined(windows):
   import
     ../src/logos_core/runtime/
       [authscopes, authz, bindings, engine, plumbing, remoterc, remotesrc, remotesup]
+  from ../src/logos_core/runtime/rcaddress import RemoteOpenTlsTcp, RemoteTlsTcp
   from ../src/logos_core/runtime/remoterecords import addressKey
   import ./support/roomytransport
   import
@@ -1286,9 +1287,11 @@ when defined(posix) or defined(windows):
           failure: string,
           next = Opt.none(ScriptConfig),
           closed = 0,
+          contacted = true,
       ) =
         ## `hop` is the first target's continuation, to the scripted target
-        ## `next` if one is given, which is asked to close `closed` routes.
+        ## `next` if one is given, which is asked to close `closed` routes, or
+        ## which nothing connects to.
         checkpoint(what)
         inc n
         var t2: ScriptedTarget
@@ -1313,6 +1316,7 @@ when defined(posix) or defined(windows):
         check establishReq(p.c1Rc, "hop-" & $n, mRoot, Opt.some("fac-hop")).code == code
         check facadeStatus(p.c1Rc, "fac-hop") == (state, failure)
         check t2 == nil or t2.closeRequests.load == closed
+        check contacted or t2.accepts.load == 0
         stopScriptedTarget(t1)
         stopScriptedTarget(t2)
 
@@ -1354,9 +1358,18 @@ when defined(posix) or defined(windows):
       refused(
         "incomplete target",
         ScriptConfig(contRuntimeId: partyC.id, contPort: dead),
-        ecNotReady,
+        ecTransport,
         Failed,
         "remote-state-unknown",
+      )
+      refused(
+        "Open Admission address",
+        ScriptConfig(contProfile: RemoteOpenTlsTcp),
+        ecTransport,
+        Failed,
+        "remote-state-unknown",
+        Opt.some(ScriptConfig(mode: smOkRc, providerRoot: mRoot)),
+        contacted = false,
       )
       refused(
         "no connection",
@@ -1462,6 +1475,43 @@ when defined(posix) or defined(windows):
           )
         ),
       )
+
+    test "[SPEC RUNTIME §9.3.13] an establish_route result over a connect_remote binding whose continuation names no provider or an Open Admission address is TRANSPORT_ERROR; one that meets the facade target requirements is the caller's":
+      let (w, s) = nextCaseDir()
+      let (mRoot, _) = meterContract()
+      let p = newRemotePair(
+        w, s, partyA, partyB, partyC, PairOpts(srcEnrolled: @[partyB, partyC])
+      )
+      defer:
+        p.finish()
+      for (what, provider, profile, code) in [
+        ("no provider", "", RemoteTlsTcp, ecTransport),
+        ("Open Admission", "p-next", RemoteOpenTlsTcp, ecTransport),
+        ("Mutual Runtime Enrollment", "p-next", RemoteTlsTcp, ecOk),
+      ]:
+        checkpoint what
+        let t = startScriptedTarget(
+          ScriptConfig(
+            server: partyB,
+            client: partyA,
+            mode: smContinuation,
+            providerName: MeterModule,
+            providerRoot: mRoot,
+            contRuntimeId: partyC.id,
+            contPort: freePort(),
+            contProvider: provider,
+            contProfile: profile,
+          )
+        )
+        defer:
+          stopScriptedTarget(t)
+        var rb: LogosRuntimeControlBinding
+        require connectRem(p.c1Rc, partyB.id, t.port, p.rcRoot, rb).code == ecOk
+        defer:
+          rb.vtable.release(addr rb)
+        let est = establishReq(addr rb, "k-" & profile & provider, mRoot)
+        check est.code == code
+        check est.resp.continuations.len == (if code == ecOk: 1 else: 0)
 
     test "[RUN-0529] [RUN-1175] [IMPL-DECISION G698] after two continuations a facade keeps its own target's provider, and never another than the configured one":
       let (w, s) = nextCaseDir()
