@@ -911,9 +911,58 @@ when defined(posix) or defined(windows):
       p.captured.ch.close()
       freeShared(p.captured)
 
+  proc establishReq(p: OpenPair, provider, key: string): seq[byte] =
+    ## `establish_route` for the meter contract of `provider` at the target.
+    encode(
+      LogosNSRuntimeControlEstablishRouteRequest(
+        contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+        cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+          kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+        ),
+        provider: Opt.some(
+          rc_types.LogosNSRuntimeModuleProviderAddress(
+            runtime_instance_id: Opt.some(partyB.id), provider: provider
+          )
+        ),
+        access: LogosNSRuntimeControlRouteAccess(),
+        request_key: key,
+      )
+    ).tryGet
+
+  proc materializeCode(
+      rb: var LogosRuntimeControlBinding, p: OpenPair, route: string
+  ): ErrorCode =
+    ## `materialize_route` over `rb`; a handle it gives is released.
+    var rh: LogosRouteHandle
+    var root = ContractRoot(p.meterRoot)
+    result = ErrorCode(
+      rb.vtable.materializeRoute(
+        addr rb,
+        cstring(route),
+        addr root,
+        cast[ptr UncheckedArray[uint8]](unsafeAddr p.meterSchema[0]),
+        csize_t(p.meterSchema.len),
+        addr rh,
+      ).code
+    )
+    if rh.vtable != nil:
+      rh.vtable.release(addr rh)
+
   # Raw mock Open Admission TLS server (for PLAN-C2 & PLAN-C4 counting tests) -----------------
 
   type
+    OpenLie = enum
+      ## What does not hold in a route record the mock server returns.
+      olNone
+      olConsumer ## `consumer`: another admission
+      olModuleConsumer ## `consumer`: a module instance
+      olProvider ## `target_provider`: not the admitted one, in `invocation` too
+      olProviderRuntime ## `target_provider`: of another Runtime
+      olDescRuntime ## `invocation`: at another Runtime
+      olDescProvider ## `invocation`: of another provider
+      olDescProfile ## `invocation`: a Mutual Runtime Enrollment endpoint
+      olDescListener ## `invocation`: the listener, with an optional field added
+
     MockOpenServerCfg = object
       serverId: string
       serverKeyPkcs8: seq[byte]
@@ -929,10 +978,112 @@ when defined(posix) or defined(windows):
       stopping: Atomic[bool]
       accepts*: Atomic[int]
       hellos*: Atomic[int]
+      requests*: Atomic[int]
+      lie*: Atomic[int] ## the `OpenLie` of the route records from now on
+      breakConns*: Atomic[bool] ## from now on a Request ends its connection
       pumps: Atomic[int]
       th: Thread[ptr MockOpenServerObj]
 
     MockOpenServer = ptr MockOpenServerObj
+
+  proc mockOpenRecord(
+      w: MockOpenServerCfg,
+      res: LogosNSRuntimeControlOpenAdmissionResult,
+      routeId: string,
+      root: seq[byte],
+      lie: OpenLie,
+  ): LogosNSRuntimeControlRouteRecord =
+    ## The route of admission `res`, with what `lie` names wrong in it.
+    const OtherRuntime = "11111111-2222-4333-8444-555555555555"
+    var admission = res.admission
+    if lie == olConsumer:
+      admission.admission_id[0] = admission.admission_id[0] xor 0xFF'u8
+    let consumer =
+      if lie == olModuleConsumer:
+        rc_types.LogosNSRuntimeConsumerReference(
+          kind:
+            rc_types.LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address,
+          arm_logos_NS_runtime_Module_instance_address: rc_types.LogosNSRuntimeModuleInstanceAddress(
+            runtime_instance_id: IdA, module_instance_id: "c1"
+          ),
+        )
+      else:
+        rc_types.LogosNSRuntimeConsumerReference(
+          kind:
+            rc_types.LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Admission_reference,
+          arm_logos_NS_runtime_Admission_reference: admission,
+        )
+    let provider = if lie == olProvider: "another-provider" else: res.`export`.provider
+    var endpoint = res.`export`.listener
+    case lie
+    of olDescProfile:
+      endpoint.arm_logos_NS_runtime_Tls_tcp_runtime_address.profile = RemoteTlsTcp
+    of olDescListener:
+      endpoint.arm_logos_NS_runtime_Tls_tcp_runtime_address.server_name =
+        Opt.some("example.test")
+    else:
+      discard
+    LogosNSRuntimeControlRouteRecord(
+      route: routeId,
+      module: OpenMeterModule,
+      consumer: consumer,
+      target_provider: rc_types.LogosNSRuntimeModuleProviderAddress(
+        runtime_instance_id:
+          Opt.some(if lie == olProviderRuntime: OtherRuntime else: w.serverId),
+        provider: provider,
+      ),
+      state:
+        LogosNSRuntimeControlRouteState(kind: LogosNSRuntimeControlRouteStateKind.Ready),
+      expected_contract: Opt.some(SchemaCommitment(schema_root: root)),
+      expires_at: Opt.some(res.valid_until),
+      invocation: Opt.some(
+        LogosNSRuntimeControlInvocationDescriptor(
+          kind: LogosNSRuntimeControlInvocationDescriptorKind.Case1,
+          arm_1: LogosNSRuntimeControlInvocationDescriptorAR1Map(
+            runtime: (if lie == olDescRuntime: OtherRuntime else: w.serverId),
+            provider: (if lie == olDescProvider: "another-provider" else: provider),
+            endpoint: endpoint,
+            ticket: newSeq[byte](32),
+          ),
+        )
+      ),
+    )
+
+  proc mockOpenServe(
+      s: MockOpenServer,
+      w: MockOpenServerCfg,
+      st: tlsstream.TlsStream,
+      res: LogosNSRuntimeControlOpenAdmissionResult,
+  ) {.async.} =
+    ## Answers `establish_route` over an admitted Control connection.
+    let rcB = rcBoundaryForTarget()
+    while not s.stopping.load:
+      let next = await st.readFrame()
+      if next.isErr or next.get.isNone:
+        return
+      let m = envelope.decodeMessage(next.get.get.body, defaultLimits().payloadDepth).valueOr:
+        return
+      if m.kind != mkRequest:
+        continue
+      let n = s.requests.fetchAdd(1) + 1
+      if s.breakConns.load:
+        return
+      if m.request.methodName != "establish_route":
+        continue
+      let er = LogosNSRuntimeControlEstablishRouteRequest.decode(
+        encodeCbor(m.request.params)
+      ).valueOr:
+        return
+      let resp = LogosNSRuntimeControlEstablishRouteResponse(
+        routes: @[
+          mockOpenRecord(
+            w, res, "open-route-" & $n, er.contract.schema_root, OpenLie(s.lie.load)
+          )
+        ]
+      )
+      await sendOkResponse(
+        st, rcB, m.request.id, "establish_route", encode(resp).get(@[])
+      )
 
   proc mockOpenHandleConn(
       s: MockOpenServer, w: MockOpenServerCfg, st: tlsstream.TlsStream
@@ -995,15 +1146,8 @@ when defined(posix) or defined(windows):
       return
     try:
       discard await st.writeFrame(resp)
-      while not s.stopping.load:
-        let next =
-          try:
-            await st.readFrame().wait(chronos.milliseconds(50))
-          except AsyncTimeoutError:
-            continue
-        if next.isErr or next.get.isNone:
-          break
-    except CancelledError:
+      await mockOpenServe(s, w, st, res)
+    except CatchableError:
       discard
 
   proc mockOpenServerLoop(
@@ -2213,6 +2357,34 @@ when defined(posix) or defined(windows):
       require clsRes.code == ecOk
       let clsBody = LogosNSRuntimeControlCloseRouteResponse.decode(clsRes.bytes).tryGet
       check clsBody.state.kind == LogosNSRuntimeControlRouteStateKind.Revoked
+
+    test "[SPEC RUNTIME §9.3.13] an establish_route result over Open Admission whose consumer, provider or descriptor is not the admitted one is TRANSPORT_ERROR: its route is not kept, and no endpoint it names is contacted":
+      let srv = startMockOpenServer(partyB, shareControlConn = false)
+      defer:
+        stopMockOpenServer(srv)
+      let p = newOpenPair(
+        extraSrcBindings = @[openApBinding(partyB.id, srv.port, srv.port, OpenMeterId)]
+      )
+      defer:
+        p.close()
+      let ep = openBindingBytes(partyB.id, srv.port, srv.port, OpenMeterId)
+      var rb: LogosRuntimeControlBinding
+      var vu = 0'u64
+      require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      for lie in OpenLie:
+        checkpoint $lie
+        srv.lie.store(ord(lie))
+        let est =
+          rcCall(addr rb, "establish_route", p.establishReq(OpenMeterId, "k-" & $lie))
+        if lie == olNone:
+          check est.code == ecOk
+          continue
+        check est.code == ecTransport
+        check rb.materializeCode(p, "open-route-" & $srv.requests.load) ==
+          ecNotAuthorised
+      check srv.accepts.load == 1 # the Control connection
 
     test "[CORE3D-F3] pre-tick expired OpenAssoc close_route returns Revoked, materialize_route returns NOT_AUTHORISED before VERSION_MISMATCH, and untrusted connect_remote returns NOT_AUTHORISED before NOT_READY":
       proc nowWallMsLocal(): uint64 =

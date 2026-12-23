@@ -1063,6 +1063,10 @@ proc closeMain(r: RemoteSrc) {.thread.} =
 
 # Route descriptor validation (pure) ---------------------------------------------------------
 
+func inconsistent(why: string): InvocationFailure =
+  ## [SPEC RUNTIME §9.3.13, §9.3.16] What a Runtime returned does not hold.
+  InvocationFailure(code: ecTransport, message: Opt.some(why))
+
 func checkRemoteDescriptor(
     rec: LogosNSRuntimeControlRouteRecord,
     expectedTargetRuntime: string,
@@ -1081,75 +1085,33 @@ func checkRemoteDescriptor(
     ],
     InvocationFailure,
 ] =
-  ## [SPEC RUNTIME l.2879-2904; RUN-0532, RUN-0538] Validate the remote
-  ## invocation descriptor before returning the route to the consumer.
+  ## [SPEC RUNTIME l.2879-2904, §9.3.13; RUN-0532, RUN-0538] Validate the remote
+  ## invocation descriptor before returning the route to the consumer: one that
+  ## does not hold is TRANSPORT_ERROR.
   if rec.invocation.isNone:
-    return err(
-      InvocationFailure(
-        code: ecInvalidParams,
-        message: Opt.some("remote route record has no invocation descriptor"),
-      )
-    )
+    return err(inconsistent("remote route record has no invocation descriptor"))
   let inv = rec.invocation.get
   if inv.kind != LogosNSRuntimeControlInvocationDescriptorKind.Case1:
-    return err(
-      InvocationFailure(
-        code: ecInvalidParams,
-        message:
-          Opt.some("remote route descriptor is not a remote-transport descriptor"),
-      )
-    )
+    return
+      err(inconsistent("remote route descriptor is not a remote-transport descriptor"))
   let d = inv.arm_1
   if d.runtime != expectedTargetRuntime:
-    return err(
-      InvocationFailure(
-        code: ecNotAuthorised,
-        message: Opt.some("remote route descriptor names another Runtime"),
-      )
-    )
+    return err(inconsistent("remote route descriptor names another Runtime"))
+  if d.provider != rec.target_provider.provider:
+    return err(inconsistent("remote route descriptor names another provider"))
   if d.endpoint.isQuic:
-    return err(
-      InvocationFailure(
-        code: ecInvalidParams,
-        message: Opt.some("remote route descriptor selects an unsupported profile"),
-      )
-    )
+    return err(inconsistent("remote route descriptor selects an unsupported profile"))
   let t = d.endpoint.tlsTcp
   if t.profile != expectedProfile:
-    return err(
-      InvocationFailure(
-        code: ecInvalidParams,
-        message: Opt.some("remote route descriptor has a mismatching profile"),
-      )
-    )
+    return err(inconsistent("remote route descriptor has a mismatching profile"))
   if d.ticket.len == 0:
-    return err(
-      InvocationFailure(
-        code: ecInvalidParams,
-        message: Opt.some("remote route descriptor has an empty ticket"),
-      )
-    )
+    return err(inconsistent("remote route descriptor has an empty ticket"))
   if rec.expected_contract.isNone:
-    return err(
-      InvocationFailure(
-        code: ecInvalidParams,
-        message: Opt.some("remote route record has no expected_contract"),
-      )
-    )
+    return err(inconsistent("remote route record has no expected_contract"))
   let root = toDigest(rec.expected_contract.get.schema_root).valueOr:
-    return err(
-      InvocationFailure(
-        code: ecInvalidParams,
-        message: Opt.some("remote route expected_contract root is not 32 bytes"),
-      )
-    )
+    return err(inconsistent("remote route expected_contract root is not 32 bytes"))
   if rec.expires_at.isNone:
-    return err(
-      InvocationFailure(
-        code: ecInvalidParams,
-        message: Opt.some("remote route record has no expires_at"),
-      )
-    )
+    return err(inconsistent("remote route record has no expires_at"))
   ok(
     (
       t.host,
@@ -2351,6 +2313,68 @@ proc nextRev(st: var ActorState): uint64 =
   inc st.routeRev
   st.routeRev
 
+proc checkReturned(
+    st: ActorState,
+    consumer, targetRuntime: string,
+    rec: LogosNSRuntimeControlRouteRecord,
+    openAssoc: OpenAssoc,
+): Result[void, InvocationFailure] =
+  ## [SPEC RUNTIME §9.3.9.3, §9.3.13, §9.3.16] What must hold of a returned
+  ## route before anything of it is kept and any endpoint it names is used: its
+  ## consumer is the reference verified for the binding, its provider and its
+  ## descriptor are the responding Runtime's, under Open Admission the admitted
+  ## export's, and a route already held here is still the same one.
+  let held = st.routes.getOrDefault((consumer, rec.route))
+  if held != nil and held.targetRuntime != targetRuntime:
+    return err(otherRuntimes())
+  if held != nil and held.state != rtReady and rec.invocation.isSome:
+    # [SPEC RUNTIME l.3094, l.3342, l.3548; RUN-1049] A route that ended here
+    # stays ended, whatever the Runtime that owns it still answers.
+    return err(held.endedFailure)
+  let sameConsumer =
+    case rec.consumer.kind
+    of LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address:
+      let a = rec.consumer.arm_logos_NS_runtime_Module_instance_address
+      openAssoc == nil and a.runtime_instance_id == st.localRuntimeId and
+        a.module_instance_id == consumer
+    of LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Admission_reference:
+      let a = rec.consumer.arm_logos_NS_runtime_Admission_reference
+      openAssoc != nil and a.target_runtime == targetRuntime and
+        a.admission_id == openAssoc.admissionId
+  if not sameConsumer:
+    return err(inconsistent("remote route names another consumer"))
+  if rec.target_provider.runtime_instance_id.get(targetRuntime) != targetRuntime:
+    return err(inconsistent("remote route names a provider of another Runtime"))
+  if openAssoc != nil and rec.target_provider.provider != openAssoc.exportRec.provider:
+    return err(inconsistent("Open Admission route names another provider"))
+  if held != nil:
+    let root =
+      if rec.expected_contract.isSome:
+        toDigest(rec.expected_contract.get.schema_root)
+      else:
+        Opt.none(Digest)
+    let heldAccess = encode(held.access).get(newSeq[byte]())
+    if rec.target_provider.provider != held.provider or
+        root != Opt.some(held.selectedContract) or
+        encode(rec.access).get(newSeq[byte]()) != heldAccess or
+        held.openAssocId != (if openAssoc != nil: openAssoc.id else: 0'u64):
+      return
+        err(inconsistent("remote route differs from the one held under its identifier"))
+  if rec.invocation.isSome:
+    var v = ?checkRemoteDescriptor(
+      rec, targetRuntime, (if openAssoc != nil: RemoteOpenTlsTcp else: RemoteTlsTcp)
+    )
+    wipe(v.ticket)
+    if openAssoc != nil and
+        addressKey(rec.invocation.get.arm_1.endpoint) !=
+        addressKey(openAssoc.exportRec.listener):
+      return err(
+        inconsistent(
+          "Open Admission route invocation listener does not match admitted export"
+        )
+      )
+  ok()
+
 proc retainRoute(
     st: var ActorState,
     consumer, attempt, targetRuntime, rcHost, rcServerName: string,
@@ -2361,41 +2385,9 @@ proc retainRoute(
     viaLocalRenew: bool,
     openAssoc: OpenAssoc = nil,
 ): Result[void, InvocationFailure] =
+  ?st.checkReturned(consumer, targetRuntime, rec, openAssoc)
   let expectedProfile = if openAssoc != nil: RemoteOpenTlsTcp else: RemoteTlsTcp
   var v = ?checkRemoteDescriptor(rec, targetRuntime, expectedProfile)
-  if openAssoc != nil:
-    # [SPEC RUNTIME §9.3.9.3] Verify returned route matches admitted export
-    # (provider + invocation listener address).
-    if rec.target_provider.provider != openAssoc.exportRec.provider:
-      wipe(v.ticket)
-      return err(
-        InvocationFailure(
-          code: ecTransport,
-          message: Opt.some("Open Admission route names another provider"),
-        )
-      )
-    if rec.target_provider.runtime_instance_id.isSome and
-        rec.target_provider.runtime_instance_id.get != targetRuntime:
-      wipe(v.ticket)
-      return err(
-        InvocationFailure(
-          code: ecTransport,
-          message: Opt.some("Open Admission route names another Runtime"),
-        )
-      )
-    if rec.invocation.isNone or
-        rec.invocation.get.kind != LogosNSRuntimeControlInvocationDescriptorKind.Case1 or
-        addressKey(rec.invocation.get.arm_1.endpoint) !=
-        addressKey(openAssoc.exportRec.listener):
-      wipe(v.ticket)
-      return err(
-        InvocationFailure(
-          code: ecTransport,
-          message: Opt.some(
-            "Open Admission route invocation listener does not match admitted export"
-          ),
-        )
-      )
   let invBinding =
     if openAssoc != nil:
       openAssoc.bindingBytes
@@ -2408,14 +2400,6 @@ proc retainRoute(
       encodeBindingInput(targetRuntime, rcHost, rcPort, rcServerName, expectedProfile)
   let k = (consumer, rec.route)
   let existing = st.routes.getOrDefault(k)
-  if existing != nil and existing.targetRuntime != targetRuntime:
-    wipe(v.ticket)
-    return err(otherRuntimes())
-  if existing != nil and existing.state != rtReady:
-    # [SPEC RUNTIME l.3094, l.3342, l.3548; RUN-1049] A route that ended here
-    # stays ended, whatever the Runtime that owns it still answers.
-    wipe(v.ticket)
-    return err(existing.endedFailure)
   let obsWall = nowWallMs()
   let obsMono = getMonoTime()
   if existing != nil:
@@ -2493,24 +2477,24 @@ proc keepReplayed(
     rcRoot: Digest,
     rcBindingBytes: seq[byte],
     rec: LogosNSRuntimeControlRouteRecord,
+    openAssoc: OpenAssoc = nil,
 ): Result[void, InvocationFailure] =
   ## [SPEC RUNTIME l.3079-3082; G573] A replayed record omits `invocation`. The
   ## consumer gets it as it is. A route held here stays as it is, an ended one
   ## ended; one not held is kept without a ticket, so that `renew_route` can be
   ## forwarded for its next descriptor.
+  ?st.checkReturned(consumer, targetRuntime, rec, openAssoc)
   let k = (consumer, rec.route)
-  let held = st.routes.getOrDefault(k)
-  if held != nil and held.targetRuntime != targetRuntime:
-    return err(otherRuntimes())
-  if held != nil or rec.expected_contract.isNone:
+  if k in st.routes or rec.expected_contract.isNone:
     return ok()
   let root = toDigest(rec.expected_contract.get.schema_root).valueOr:
     return ok()
+  let profile = if openAssoc != nil: RemoteOpenTlsTcp else: RemoteTlsTcp
   let rcBinding =
     if rcBindingBytes.len > 0:
       rcBindingBytes
     else:
-      encodeBindingInput(targetRuntime, rcHost, rcPort, rcServerName)
+      encodeBindingInput(targetRuntime, rcHost, rcPort, rcServerName, profile)
   st.routes[k] = RemoteSourceRoute(
     routeId: rec.route,
     consumer: consumer,
@@ -2519,7 +2503,7 @@ proc keepReplayed(
     targetRcHost: rcHost,
     targetRcPort: rcPort,
     targetRcServerName: rcServerName,
-    targetRcProfile: RemoteTlsTcp,
+    targetRcProfile: profile,
     targetRcRoot: rcRoot,
     rcBindingBytes: rcBinding,
     provider: rec.target_provider.provider,
@@ -2531,9 +2515,14 @@ proc keepReplayed(
     descProvider: rec.module,
     descRuntime: targetRuntime,
     ticketSpent: true,
+    openAssocId: (if openAssoc != nil: openAssoc.id else: 0'u64),
+    openExportBytes: (if openAssoc != nil: openAssoc.exportBytes
+    else: @[]),
     rev: st.nextRev(),
     state: rtReady,
   )
+  if openAssoc != nil:
+    openAssoc.activeRouteIds.incl(rec.route)
   ok()
 
 proc intercept(
@@ -2592,6 +2581,18 @@ proc intercept(
           ),
         )
     routes = move resp.routes
+    # All of them first: a result with one that does not hold keeps none.
+    var seen = initHashSet[string]()
+    for rec in routes:
+      let holds =
+        if seen.containsOrIncl(rec.route):
+          Result[void, InvocationFailure].err(
+            inconsistent("establish_route returned a route twice")
+          )
+        else:
+          st.checkReturned(b.consumer, b.targetRuntime, rec, openAssoc)
+      if holds.isErr:
+        return SrcReply(ok: false, failure: holds.error)
   of "renew_route":
     var resp = LogosNSRuntimeControlRenewRouteResponse.decode(respBytes).valueOr:
       return SrcReply(ok: true)
@@ -2607,22 +2608,43 @@ proc intercept(
           message: Opt.some("inter-Runtime renew_route_response must omit session"),
         ),
       )
+    let prev = st.routes.getOrDefault((b.consumer, resp.route.route))
+    let assocId =
+      if b.openAssocId == 0 and prev != nil: prev.openAssocId else: b.openAssocId
+    let renewAssoc = st.openAssocsById.getOrDefault(assocId)
+    let req = LogosNSRuntimeControlRenewRouteRequest.decode(reqBytes)
+    let holds =
+      if assocId != 0 and (renewAssoc == nil or renewAssoc.openAssocExpired()):
+        Result[void, InvocationFailure].err(
+          InvocationFailure(
+            code: ecNotAuthorised,
+            message: Opt.some("Open Admission is no longer active"),
+          )
+        )
+      elif req.isErr or req.get.route != resp.route.route:
+        Result[void, InvocationFailure].err(
+          inconsistent("renew_route returned another route")
+        )
+      else:
+        st.checkReturned(b.consumer, b.targetRuntime, resp.route, renewAssoc)
+    if holds.isErr:
+      resp.route.wipeTicket()
+      return SrcReply(ok: false, failure: holds.error)
     if resp.route.state.kind != LogosNSRuntimeControlRouteStateKind.Ready:
       return SrcReply(ok: true)
-    let renewAssoc =
-      if openAssoc != nil:
-        openAssoc
-      else:
-        let prev = st.routes.getOrDefault((b.consumer, resp.route.route))
-        if prev != nil and prev.openAssocId != 0:
-          st.openAssocsById.getOrDefault(prev.openAssocId)
-        else:
-          nil
     if resp.route.invocation.isNone:
       # Replay: retain/check route, return `session: { outcome: "unconfirmed" }`.
       let kept = st.keepReplayed(
-        b.consumer, b.attempt, b.targetRuntime, b.host, b.serverName, b.port, b.root,
-        b.bindingBytes, resp.route,
+        b.consumer,
+        b.attempt,
+        b.targetRuntime,
+        b.host,
+        b.serverName,
+        b.port,
+        b.root,
+        b.bindingBytes,
+        resp.route,
+        openAssoc = renewAssoc,
       )
       if kept.isErr:
         return SrcReply(ok: false, failure: kept.error)
@@ -2740,8 +2762,16 @@ proc intercept(
     let kept =
       if rec.invocation.isNone:
         st.keepReplayed(
-          b.consumer, b.attempt, b.targetRuntime, b.host, b.serverName, b.port, b.root,
-          b.bindingBytes, rec,
+          b.consumer,
+          b.attempt,
+          b.targetRuntime,
+          b.host,
+          b.serverName,
+          b.port,
+          b.root,
+          b.bindingBytes,
+          rec,
+          openAssoc = openAssoc,
         )
       else:
         st.retainRoute(
@@ -4916,18 +4946,15 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     defer:
       wipe(m.bytesA)
       rec.wipeTicket()
-    var v = checkRemoteDescriptor(rec, targetRuntime).valueOr:
-      answer(m.reply, SrcReply(ok: false, failure: error))
-      return true
     # [RUN-1167] Check collision against both local routes (`m.list`) and
     # already-held remote routes (`st.routes`).
     let held = st.routes.getOrDefault((consumer, rec.route))
     if rec.route in m.list or held != nil:
-      wipe(v.ticket)
       answer(
         m.reply,
         SrcReply(
           ok: false,
+          cause: flOwn,
           flag: held != nil and held.targetRuntime == targetRuntime,
           code: ecTransport,
           failure: InvocationFailure(
@@ -4938,6 +4965,13 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           ),
         ),
       )
+      return true
+    let holds = st.checkReturned(consumer, targetRuntime, rec, nil)
+    if holds.isErr:
+      answer(m.reply, SrcReply(ok: false, failure: holds.error))
+      return true
+    var v = checkRemoteDescriptor(rec, targetRuntime).valueOr:
+      answer(m.reply, SrcReply(ok: false, failure: error))
       return true
     let invBinding =
       encodeBindingInput(v.runtime, v.host, v.port, v.serverName, v.profile)
@@ -6313,9 +6347,9 @@ proc retainResolved(
     )
   )
   if not ans.ok:
-    if ans.failure.code != ecTransport and ans.cause != flOwn:
-      # [RUN-0605] The Runtime's descriptor is not one this consumer can use.
-      # A collision (TRANSPORT_ERROR) says nothing of the facade.
+    if ans.cause != flOwn:
+      # [RUN-0605] The Runtime's route is not one this consumer can use. A
+      # collision with one it holds says nothing of the facade.
       r.commitFailure(t, "remote-state-unknown", ans.failure.message)
     if not ans.flag:
       # [G698; IMPL] The consumer never gets this route, so nobody else would

@@ -45,6 +45,20 @@ when defined(posix) or defined(windows):
       smRenewWithSession ## renew_route illegally carries `session` (RUNTIME §9.3.16)
       smProviderSession ## accepts provider sessions and answers read + SessionRenewal
 
+    RecordLie* = enum
+      ## What does not hold in a route record the target returns.
+      rlNone
+      rlConsumer ## `consumer`: another module instance
+      rlProviderRuntime ## `target_provider`: of another Runtime
+      rlDescRuntime ## `invocation`: at another Runtime
+      rlDescProvider ## `invocation`: of another provider
+      rlDescProfile ## `invocation`: an Open Admission endpoint
+      rlSecond ## `establish_route`: a second route, of another module instance
+      rlRoute ## `renew_route`: another route
+      rlProvider ## `renew_route`: another provider, in `invocation` too
+      rlContract ## `renew_route`: another contract
+      rlAccess ## `renew_route`: a narrower access
+
     EstablishSeen* = tuple[key, provider: string]
       ## one `establish_route` Request: its key and its provider selector, or ""
 
@@ -65,6 +79,7 @@ when defined(posix) or defined(windows):
       contProvider*: string ## for smContinuation; empty: the target names none
       contFacadeProvider*: string ## for smContinuation
       contQuic*: bool ## for smContinuation: the target has a quic address
+      contProfile*: string ## for smContinuation: the profile, if not Mutual's
       refusal*: ErrorCode ## for smNotReadyState: `establish_route`'s code, if not OK
       badSurface*: bool ## `describe_provider` gives a surface that is none
       replayed*: bool
@@ -95,6 +110,7 @@ when defined(posix) or defined(windows):
       contProvider: string
       contFacadeProvider: string
       contQuic: bool
+      contProfile: string
       refusal: ErrorCode
       badSurface: bool
       replayed: bool
@@ -118,6 +134,11 @@ when defined(posix) or defined(windows):
       renewalTargetExpiryOffsetMs*: Atomic[int64]
         ## if > 0, smProviderSession SessionRenewalResult uses nowPosix()*1000 + this
       holdRenewalResult*: Atomic[bool]
+      lie*: Atomic[int] ## the `RecordLie` of the route records from now on
+      replayRenewals*: Atomic[bool]
+        ## `renew_route` answers as a replay, without `invocation`
+      tickets*: Atomic[int] ## the tickets returned; a ticket's first byte is its number
+      ticketOffered*: Atomic[int] ## the number of the last one offered
       movedPort*: Atomic[int]
         ## if > 0, the port a descriptor names from now on, before `descPort`
       holdProvHello*: Atomic[bool]
@@ -184,17 +205,40 @@ when defined(posix) or defined(windows):
       result = port
       discard fdClose(fd)
 
-  proc rcBoundaryForTarget(): Boundary =
+  proc rcBoundaryForTarget*(): Boundary =
     let docs = rcDocuments()
     let set = acceptContractSet(docs[0], docs[1], docs[2], AcceptOptions(system: true))
       .expect("RC contract")
     boundary(set, set.primary.root).expect("RC boundary")
 
+  const
+    ScriptedProvider = "p-scripted"
+    OtherProvider = "p-scripted-other"
+
   proc buildScriptedRecord(
-      t: ScriptedTarget, cfg: WireConfig, routeId: string
+      t: ScriptedTarget,
+      cfg: WireConfig,
+      routeId: string,
+      who: LogosNSRuntimeModuleInstanceAddress,
+      lie: RecordLie,
   ): LogosNSRuntimeControlRouteRecord =
     let descRuntime =
-      if cfg.mode == smBadDescWrongRuntime: cfg.wrongRuntimeId else: cfg.serverId
+      if cfg.mode == smBadDescWrongRuntime:
+        cfg.wrongRuntimeId
+      elif lie == rlDescRuntime:
+        cfg.clientId
+      else:
+        cfg.serverId
+    let provider = if lie == rlProvider: OtherProvider else: ScriptedProvider
+    var consumer = who
+    if lie == rlConsumer:
+      consumer.module_instance_id.add("-other")
+    var root = @(cfg.providerRoot)
+    if lie == rlContract:
+      root[0] = root[0] xor 0xFF'u8
+    var access = cfg.providerAccess
+    if lie == rlAccess:
+      access.methods = Opt.some(@[newSeq[byte](32)])
     let endpoint =
       if cfg.mode == smBadDescQuic:
         LogosNSRuntimeRemoteListenerAddress(
@@ -215,14 +259,21 @@ when defined(posix) or defined(windows):
               elif cfg.descPort > 0: cfg.descPort
               else: t.port
             ),
-            profile: "logos.remote.tls-tcp",
+            profile: (
+              if lie == rlDescProfile: "logos.remote.open.tls-tcp"
+              else: "logos.remote.tls-tcp"
+            ),
           ),
         )
     var tk = newSeq[byte](32)
     for i in 0 ..< tk.len:
       tk[i] = byte(i + 1)
+    tk[0] = byte((t.tickets.fetchAdd(1) + 1) and 0xFF)
     let desc = LogosNSRuntimeControlInvocationDescriptorAR1Map(
-      runtime: descRuntime, provider: cfg.providerName, endpoint: endpoint, ticket: tk
+      runtime: descRuntime,
+      provider: (if lie == rlDescProvider: OtherProvider else: provider),
+      endpoint: endpoint,
+      ticket: tk,
     )
     LogosNSRuntimeControlRouteRecord(
       route: routeId,
@@ -230,17 +281,17 @@ when defined(posix) or defined(windows):
       consumer: LogosNSRuntimeConsumerReference(
         kind:
           LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address,
-        arm_logos_NS_runtime_Module_instance_address: LogosNSRuntimeModuleInstanceAddress(
-          runtime_instance_id: cfg.clientId, module_instance_id: "c1"
-        ),
+        arm_logos_NS_runtime_Module_instance_address: consumer,
       ),
       target_provider: LogosNSRuntimeModuleProviderAddress(
-        runtime_instance_id: Opt.some(cfg.serverId), provider: "p-scripted"
+        runtime_instance_id:
+          Opt.some(if lie == rlProviderRuntime: cfg.clientId else: cfg.serverId),
+        provider: provider,
       ),
       state:
         LogosNSRuntimeControlRouteState(kind: LogosNSRuntimeControlRouteStateKind.Ready),
-      access: cfg.providerAccess,
-      expected_contract: Opt.some(SchemaCommitment(schema_root: @(cfg.providerRoot))),
+      access: access,
+      expected_contract: Opt.some(SchemaCommitment(schema_root: root)),
       expires_at: Opt.some(
         uint64(
           nowPosix() * 1000 +
@@ -255,15 +306,23 @@ when defined(posix) or defined(windows):
     )
 
   proc buildScriptedEstablishResp(
-      t: ScriptedTarget, cfg: WireConfig, routeId: string
+      t: ScriptedTarget,
+      cfg: WireConfig,
+      routeId: string,
+      who: LogosNSRuntimeModuleInstanceAddress,
   ): seq[byte] =
-    var rec = buildScriptedRecord(t, cfg, routeId)
+    let lie = RecordLie(t.lie.load)
+    var resp = LogosNSRuntimeControlEstablishRouteResponse(
+      routes: @[buildScriptedRecord(t, cfg, routeId, who, lie)]
+    )
+    if lie == rlSecond:
+      resp.routes.add(buildScriptedRecord(t, cfg, routeId & "-2", who, rlConsumer))
     if cfg.replayed:
-      rec.invocation = Opt.none(LogosNSRuntimeControlInvocationDescriptor)
-    let resp = LogosNSRuntimeControlEstablishRouteResponse(routes: @[rec])
+      for rec in resp.routes.mitems:
+        rec.invocation = Opt.none(LogosNSRuntimeControlInvocationDescriptor)
     encode(resp).get(@[])
 
-  proc sendOkResponse(
+  proc sendOkResponse*(
       s: TlsStream, rcB: Boundary, reqId: uint64, bare: string, respBytes: seq[byte]
   ): Future[void] {.async.} =
     let val = decodeCbor(respBytes).valueOr:
@@ -384,6 +443,8 @@ when defined(posix) or defined(windows):
     if h.module != "logos_runtime_control":
       # Provider session Hello: count every ticket offer even when refused!
       discard t.ticketOffers.fetchAdd(1)
+      if h.token.len > 0:
+        t.ticketOffered.store(int(h.token[0]))
       await t.waitHeld(addr t.holdProvHello)
       if cfg.mode == smProviderSession and not t.refuseProvHello.load:
         let okHello = helloRequest(h.module, @[], h.schema).valueOr:
@@ -528,6 +589,8 @@ when defined(posix) or defined(windows):
       return
     # RC Hello
     t.tokens.send(h.token)
+    let who = LogosNSRuntimeModuleInstanceAddress.decode(h.token).valueOr:
+      return
     await t.waitHeld(addr t.holdHello)
     case cfg.mode
     of smBadHelloModule:
@@ -677,7 +740,12 @@ when defined(posix) or defined(windows):
                 kind:
                   LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
                 arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
-                  host: "127.0.0.1", port: cfg.contPort, profile: "logos.remote.tls-tcp"
+                  host: "127.0.0.1",
+                  port: cfg.contPort,
+                  profile: (
+                    if cfg.contProfile.len > 0: cfg.contProfile
+                    else: "logos.remote.tls-tcp"
+                  ),
                 ),
               )
           let cont = LogosNSRuntimeControlRouteContinuation(
@@ -706,7 +774,7 @@ when defined(posix) or defined(windows):
           var rid = cfg.routeId
           if rid.len == 0:
             rid = "route-scripted-" & $nth
-          let resp = buildScriptedEstablishResp(t, cfg, rid)
+          let resp = buildScriptedEstablishResp(t, cfg, rid, who)
           await sendOkResponse(s, rcB, req.id, "establish_route", resp)
       elif req.methodName == "renew_route" and (
         cfg.replayed or
@@ -714,9 +782,15 @@ when defined(posix) or defined(windows):
       ):
         let rr = LogosNSRuntimeControlRenewRouteRequest.decode(encodeCbor(req.params)).valueOr:
           return
+        let lie = RecordLie(t.lie.load)
         var renewResp = LogosNSRuntimeControlRenewRouteResponse(
-          route: buildScriptedRecord(t, cfg, rr.route)
+          route: buildScriptedRecord(
+            t, cfg, (if lie == rlRoute: rr.route & "-other" else: rr.route), who, lie
+          )
         )
+        if t.replayRenewals.load:
+          renewResp.route.invocation =
+            Opt.none(LogosNSRuntimeControlInvocationDescriptor)
         if cfg.mode == smRenewWithSession:
           renewResp.session = Opt.some(
             LogosNSRuntimeControlRenewalSessionOutcome(
@@ -772,7 +846,7 @@ when defined(posix) or defined(windows):
           module: (if cfg.providerName.len > 0: cfg.providerName else: "meter_module"),
           provider: Opt.some(
             LogosNSRuntimeModuleProviderAddress(
-              runtime_instance_id: Opt.some(cfg.serverId), provider: "p-scripted"
+              runtime_instance_id: Opt.some(cfg.serverId), provider: ScriptedProvider
             )
           ),
           state: LogosNSRuntimeControlState(
@@ -795,7 +869,7 @@ when defined(posix) or defined(windows):
         let resp = encode(
             LogosNSRuntimeControlDescribeProviderResponse(
               provider: LogosNSRuntimeModuleProviderAddress(
-                runtime_instance_id: Opt.some(cfg.serverId), provider: "p-scripted"
+                runtime_instance_id: Opt.some(cfg.serverId), provider: ScriptedProvider
               ),
               surface: @[0xA0'u8],
             )
@@ -891,6 +965,7 @@ when defined(posix) or defined(windows):
       contProvider: cfg.contProvider,
       contFacadeProvider: cfg.contFacadeProvider,
       contQuic: cfg.contQuic,
+      contProfile: cfg.contProfile,
       refusal: cfg.refusal,
       badSurface: cfg.badSurface,
       replayed: cfg.replayed,

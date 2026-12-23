@@ -1431,7 +1431,7 @@ when defined(posix) or defined(windows):
       refused(
         "a descriptor of another Runtime",
         ScriptConfig(),
-        ecNotAuthorised,
+        ecTransport,
         Failed,
         "remote-state-unknown",
         Opt.some(

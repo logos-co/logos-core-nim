@@ -1261,7 +1261,7 @@ when defined(posix) or defined(windows):
       defer:
         p.finish()
 
-      # 1. Wrong runtime in descriptor -> NOT_AUTHORISED (RUN-0532)
+      # 1. Wrong runtime in descriptor -> TRANSPORT_ERROR (RUN-0532)
       block:
         let st = startScriptedTarget(
           ScriptConfig(
@@ -1277,11 +1277,10 @@ when defined(posix) or defined(windows):
           stopScriptedTarget(st)
         var rb: LogosRuntimeControlBinding
         check connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
-        check establishOn(addr rb, "k-wr", p.meterRoot, "p-scripted").code ==
-          ecNotAuthorised
+        check establishOn(addr rb, "k-wr", p.meterRoot, "p-scripted").code == ecTransport
         rb.vtable.release(addr rb)
 
-      # 2. Unsupported quic profile in descriptor -> INVALID_PARAMS (RUN-0538)
+      # 2. Unsupported quic profile in descriptor -> TRANSPORT_ERROR (RUN-0538)
       block:
         let st = startScriptedTarget(
           ScriptConfig(
@@ -1296,8 +1295,7 @@ when defined(posix) or defined(windows):
           stopScriptedTarget(st)
         var rb: LogosRuntimeControlBinding
         check connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
-        check establishOn(addr rb, "k-q", p.meterRoot, "p-scripted").code ==
-          ecInvalidParams
+        check establishOn(addr rb, "k-q", p.meterRoot, "p-scripted").code == ecTransport
         rb.vtable.release(addr rb)
 
       # 3. Marked method in scope (vault_module) -> refused locally with 0 ticket offers!
@@ -2050,6 +2048,132 @@ when defined(posix) or defined(windows):
           check b.closeRequests.load == 1
           check c.closeRequests.load == 0
       rb.vtable.release(addr rb)
+
+    test "[SPEC RUNTIME §9.3.13] an establish_route result that does not hold for its binding is TRANSPORT_ERROR: none of its routes is kept, and no endpoint it names is contacted":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC)
+      defer:
+        p.finish()
+
+      proc target(replayed: bool): ScriptedTarget =
+        startScriptedTarget(
+          ScriptConfig(
+            server: partyB,
+            client: partyA,
+            mode: smProviderSession,
+            providerName: MeterModule,
+            providerRoot: p.meterRoot,
+            replayed: replayed,
+          )
+        )
+
+      let elsewhere = target(false)
+      defer:
+        stopScriptedTarget(elsewhere)
+      for replayed in [false, true]:
+        let st = target(replayed)
+        defer:
+          stopScriptedTarget(st)
+        st.movedPort.store(int(elsewhere.port))
+        var rb: LogosRuntimeControlBinding
+        require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+        defer:
+          rb.vtable.release(addr rb)
+        var lies = @[rlConsumer, rlProviderRuntime, rlSecond]
+        if not replayed:
+          lies.add([rlDescRuntime, rlDescProvider, rlDescProfile])
+        for i, lie in lies:
+          checkpoint $lie & ", replayed: " & $replayed
+          st.lie.store(ord(lie))
+          check establishOn(addr rb, "k-" & $lie, p.meterRoot, "p-scripted").code ==
+            ecTransport
+          var h: LogosRouteHandle
+          check materializeOn(
+            addr rb, "route-scripted-" & $(i + 1), p.meterRoot, p.meterSchema, h
+          ).code == ecNotAuthorised
+          if h.vtable != nil:
+            h.vtable.release(addr h)
+      check elsewhere.accepts.load == 0
+
+    test "[SPEC RUNTIME §9.3.13, §9.3.16] a renew_route result of another route, consumer, provider, contract or access than the route held is TRANSPORT_ERROR and changes nothing of it: its own ticket still opens its session":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC)
+      defer:
+        p.finish()
+
+      proc target(): ScriptedTarget =
+        startScriptedTarget(
+          ScriptConfig(
+            server: partyB,
+            client: partyA,
+            mode: smProviderSession,
+            providerName: MeterModule,
+            providerRoot: p.meterRoot,
+            routeId: "r-held",
+          )
+        )
+
+      let elsewhere = target()
+      defer:
+        stopScriptedTarget(elsewhere)
+      let st = target()
+      defer:
+        stopScriptedTarget(st)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      let made = establishOn(addr rb, "k-held", p.meterRoot, "p-scripted")
+      require made.code == ecOk
+      var renewals = 0
+
+      proc renew(rc: ptr LogosRuntimeControlBinding): ErrorCode =
+        inc renewals
+        rcCall(
+          rc,
+          "renew_route",
+          encode(
+            LogosNSRuntimeControlRenewRouteRequest(
+              request_key: "k-renewal-" & $renewals, route: "r-held"
+            )
+          ).tryGet,
+        ).code
+
+      st.nextExpiryOffsetMs.store(900_000)
+      for replayed in [false, true]:
+        st.replayRenewals.store(replayed)
+        var lies =
+          @[rlRoute, rlConsumer, rlProviderRuntime, rlProvider, rlContract, rlAccess]
+        if not replayed:
+          lies.add([rlDescRuntime, rlDescProvider, rlDescProfile])
+        for lie in lies:
+          checkpoint $lie & ", replayed: " & $replayed
+          st.lie.store(ord(lie))
+          st.movedPort.store(int(elsewhere.port))
+          check renew(addr rb) == ecTransport # over the binding it came through
+          check renew(p.c1Rc) == ecTransport # forwarded by the consumer's Runtime
+      st.replayRenewals.store(false)
+      st.lie.store(ord(rlNone))
+      st.movedPort.store(0)
+      var h: LogosRouteHandle
+      require materializeOn(addr rb, "r-held", p.meterRoot, p.meterSchema, h).code ==
+        ecOk
+      defer:
+        h.vtable.release(addr h)
+      check st.ticketOffers.load == 1
+      check st.ticketOffered.load == 1 # `establish_route`'s, the first there was
+      check p.src.srcRouteExpiryForTests("c1", "r-held") == made.routes[0].expires_at.get
+      check elsewhere.accepts.load == 0
+
+      # Nor does one continue the session.
+      st.lie.store(ord(rlAccess))
+      check renew(addr rb) == ecTransport
+      check st.renewalRequests.load == 0
+      st.lie.store(ord(rlNone))
+      check renew(addr rb) == ecOk
+      check st.renewalRequests.load == 1
+      let r = callRoute(addr h, "read", encode(MeterReadRequest(channel: 1)).tryGet)
+      check "scripted-provider-alive" in r.msg
 
     test "[SPEC CA l.929-943] [IMPL-DECISION G574] after a policy or grant change an open connect_remote binding is evaluated again before its next operation: kept, unusable until an evaluation allows it, or failed":
       resetFake()
