@@ -548,6 +548,6 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | `openMaxAssociationsPerListener` | Live Open Admission Control associations per listener | `256` | Uniform `ProtocolError(NOT_AUTHORISED)` with no `message` and no `detail`, then close. |
 | `openMaxAssociationsTotal` | Live Open Admission Control associations across all listeners | `1024` | Uniform `ProtocolError(NOT_AUTHORISED)` with no `message` and no `detail`, then close. |
 | First frame | Time for a connection's whole first frame | `remote.handshake_timeout_ms` (10 s) | Closed without a `ProtocolError`; its place is free again. |
-| `VerdictWaitMs` | Time a Hello waits for the Runtime's verdict | 90 s | Uniform `ProtocolError(NOT_AUTHORISED)`, then close; a verdict that comes later leaves no admission. |
+| `VerdictWaitMs` | Time a Hello waits for the Runtime's verdict | 90 s | Uniform `ProtocolError(NOT_AUTHORISED)` for a Control Hello, `ProtocolError(MODULE_ERROR)` for one that redeems a ticket, then close; a verdict that comes later leaves no admission. |
 | `sharedLimit` | Transport input and output held by all connections of one listener, beyond 16 KiB each | 128 MiB | The connection whose frame does not fit is closed ([CONFORMANCE.md](CONFORMANCE.md), "The tls-tcp carrier's limits"). |
 | `progressWaitMs` | Time for the next 64 KiB of a frame body being read, or of output being sent | 10 s | The connection is closed. |

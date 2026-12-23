@@ -11,9 +11,11 @@
 import std/[monotimes, tables]
 import chronos
 import results
+import logos_sdk_common/base/wipe
 import logos_sdk_common/cbor
 import logos_sdk_common/iface/outcome
 from ../transport/envelope import Message, MessageKind, toCbor
+from ../transport/hello import readHello
 import ../transport/tls/[engine, params, signing, stream, trust, verify]
 import ./[carrier, failfold, leg]
 
@@ -27,6 +29,8 @@ const VerdictWaitMs* = 90_000
   ## an authority evaluation can take: its deadline is 60 s at most
   ## (`authority.evaluation_deadline_ms`), and the rest is for its wait for a
   ## worker. A shorter one would cut honest peers whenever the authority is slow.
+
+const RuntimeControlModule = "logos_runtime_control"
 
 type
   ListenerEmitFn* = proc(m: LcnRchMessage) {.gcsafe, raises: [].}
@@ -106,6 +110,14 @@ proc failed(c: ListenerCore, f: HandshakeFailure) =
     c.sendReports([now.get])
   c.armFold()
 
+proc asksForControl(frame: openArray[byte]): bool =
+  ## Whether a first frame is a Runtime Control Hello; any other redeems a
+  ## ticket. The token's copy is erased (G276).
+  var (hello, _) = readHello(frame).valueOr:
+    return false
+  wipe(hello.token)
+  hello.module == RuntimeControlModule
+
 proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
   ## One accepted, authenticated connection: its Hello judged by the Runtime,
   ## then its frames relayed. The listener closes the stream when this returns.
@@ -150,10 +162,12 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
       v = await c.verdict.wait(milliseconds(core.verdictWaitMs))
     except AsyncTimeoutError:
       # [SPEC TRANSPORT §3.1 (TRN-0276, TRN-0420)] A check that could not be
-      # completed. A verdict that still comes finds no connection here, and
-      # `conn_closed` below makes the Runtime drop what it admitted
+      # completed: MODULE_ERROR, but for an Open Admission Control Hello, whose
+      # refusals are all alike. A verdict that still comes finds no connection
+      # here, and `conn_closed` below makes the Runtime drop what it admitted
       # ([SPEC RUNTIME §9.3.9.1] an abandoned one leaves no usable admission).
-      c.refusal = protocolError(if core.openAdmission: ecNotAuthorised else: ecModule)
+      let uniform = core.openAdmission and first.get.get.body.asksForControl
+      c.refusal = protocolError(if uniform: ecNotAuthorised else: ecModule)
     except CancelledError:
       break serve
     if c.ended:

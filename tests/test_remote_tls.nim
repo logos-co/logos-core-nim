@@ -2079,6 +2079,8 @@ when defined(posix):
   import std/nativesockets
   from std/posix as px import nil
   import ../src/logos_core/remote/listener_core
+  from logos_sdk_common/hash/hashinput import Digest
+  from ../src/logos_core/transport/hello import helloRequest
 
   type Bench = ref object
     ## A remote listener's core as its two hosts run it, with this test as the
@@ -2182,6 +2184,10 @@ when defined(posix):
     result = l.dial(client)
     doAssert result.roundTrip(@[1'u8]).expect("an answer") == @[7'u8]
 
+  proc helloTo(module: string): seq[byte] =
+    ## A Hello for `module`; its token is the Runtime's to judge.
+    helloRequest(module, @[1'u8], default(Digest)).expect("a Hello")
+
   suite "tls.listener bounds":
     test "[TRN-0378] [TRN-0383] on both profiles a connection that sends no whole first frame, silent or a few bytes at a time, is closed at the handshake limit and frees its place":
       for open in [false, true]:
@@ -2204,13 +2210,13 @@ when defined(posix):
         waitFor dripping
         l.stop()
 
-    test "[TRN-0378] [TRN-0383] [TRN-0420] on both profiles a Hello the Runtime never answers is refused at the verdict limit, its place freed, its end reported, and a verdict that comes later changes nothing":
+    test "[TRN-0378] [TRN-0383] [TRN-0420] on both profiles a Runtime Control Hello the Runtime never answers is refused at the verdict limit, its place freed, its end reported, and a verdict that comes later changes nothing":
       for open in [false, true]:
         checkpoint(if open: TlsOpenTcpProfile else: TlsTcpProfile)
         let l = newBench(open, [a, b], fastConfig())
         l.core.verdictWaitMs = 500
         let s = l.dial()
-        check (waitFor s.writeFrame(@[1'u8])).isOk
+        check (waitFor s.writeFrame(helloTo("logos_runtime_control"))).isOk
         let freed = proc(): bool =
           l.judged.len == 1 and l.held == 0
         check waitUntil(freed, 4_000)
@@ -2226,6 +2232,21 @@ when defined(posix):
               protocolErrorBody(if open: ecNotAuthorised else: ecModule)
         waitFor s.close()
         l.stop()
+
+    test "[TRN-0276] on an Open Admission listener a Hello that redeems a ticket is answered MODULE_ERROR at the verdict limit: the uniform NOT_AUTHORISED is Runtime Control's alone":
+      let l = newBench(true, [], fastConfig())
+      l.core.verdictWaitMs = 500
+      let s = l.dial()
+      check (waitFor s.writeFrame(helloTo("a_provider"))).isOk
+      let answer = s.readFrame()
+      check (waitFor answer.withTimeout(milliseconds(4_000 * Slow)))
+      if answer.completed:
+        let f = answer.value
+        check f.isOk and f.get.isSome
+        if f.isOk and f.get.isSome:
+          check f.get.get.body == protocolErrorBody(ecModule)
+      waitFor s.close()
+      l.stop()
 
     test "[TRN-0463] [TRN-0465] a revocation ends the work of every affected connection at once: while the close of one that does not read is waited for, no Runtime Control frame and no provider session frame of the others is taken":
       const CloseWaitMs = 3_000

@@ -1213,7 +1213,7 @@ starts. The defaults are `[IMPL]`. "listener" is one listening socket; "conn" is
 | `maxHandshakes` (handshakes in progress) | listener | 64 | the connection is closed at once, unread |
 | `maxConnections` (connections held: handshaking, open, or in teardown) | listener | 1024 | the connection is closed at once, unread |
 | the first frame (`handshakeTimeoutMs` again, for the whole frame; no byte extends it; G-TBD) | conn | 10 s | the connection is closed without a ProtocolError `[IMPL]` |
-| `VerdictWaitMs` (`remote/listener_core.nim`: a Hello's wait for the Runtime's verdict, longer than the 60 s an authority evaluation can take; G-TBD) | conn | 90 s | ProtocolError MODULE_ERROR, NOT_AUTHORISED on an Open Admission listener, then close; a verdict that comes later leaves no admission |
+| `VerdictWaitMs` (`remote/listener_core.nim`: a Hello's wait for the Runtime's verdict, longer than the 60 s an authority evaluation can take; G-TBD) | conn | 90 s | ProtocolError MODULE_ERROR, NOT_AUTHORISED for an Open Admission Control Hello, then close; a verdict that comes later leaves no admission |
 | `readBound` (ciphertext read from the socket and not yet consumed) | conn | 64 KiB | the socket is not read until it drains |
 | `writeBound` (ciphertext sealed and not yet sent) | conn | 16 MiB | `writeFrame` fails with nothing sealed and the stream stays usable; a frame with no output waiting always fits |
 | `frameLimit`, `peerFrameLimit` | conn | 16 MiB | as TRANSPORT §2.1: a declared length over `frameLimit` fails the read; a body over `peerFrameLimit` is not written |
