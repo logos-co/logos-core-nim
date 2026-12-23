@@ -436,6 +436,7 @@ when defined(posix) or defined(windows):
       srcEnrolled*: seq[Party] ## default: @[dst]
       srcStopDeadlineMs*: int
       srcOpenTimeoutMs*: int
+      srcEvaluationDeadlineMs*: int ## with `srcFakeCa`; 0: a minute
       srcFacades*: seq[RemoteFacadeConfig]
       srcFacadeFreshnessMs*: uint32
       srcMaxContinuationHops*: uint8
@@ -757,7 +758,13 @@ when defined(posix) or defined(windows):
       srcCfg.statics.add(fakeCaRegistration())
       srcCfg.authority = Opt.some(
         AuthorityPolicy(
-          instance: CaInstance, evaluationDeadline: initDuration(seconds = 60)
+          instance: CaInstance,
+          evaluationDeadline: initDuration(
+            milliseconds = (
+              if opts.srcEvaluationDeadlineMs > 0: opts.srcEvaluationDeadlineMs
+              else: 60_000
+            )
+          ),
         )
       )
     let src = newEngine(srcCfg)

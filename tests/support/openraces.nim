@@ -32,6 +32,7 @@ when defined(posix) or defined(windows):
       ocExtended = "a renewal with a later expiry"
       ocPolicy = "a policy that refuses it"
       ocGrant = "the revocation of its grant"
+      ocAllowed = "a policy that still allows it"
       ocEnded = "the end of the route"
       ocUntrusted = "the end of its Runtime's enrollment"
 
@@ -190,16 +191,18 @@ when defined(posix) or defined(windows):
     of ocExtended:
       control.nextExpiryOffsetMs.store(600_000)
       expect renew() == Opt.some(ecOk), "the renewal failed"
-    of ocPolicy, ocGrant:
-      setScript(rule(vDeny, RemoteUse, o.consumer))
+    of ocPolicy, ocGrant, ocAllowed:
+      if change != ocAllowed:
+        setScript(rule(vDeny, RemoteUse, o.consumer))
       let seen = changes()
-      if change == ocPolicy:
-        w.newPolicy()
-      else:
+      case change
+      of ocGrant:
         discard publish(
           GrantChangedName,
           grantChanged(Grant, GrantStatusKind.Revoked, o.consumer, p.srcParty.id),
         )
+      else:
+        w.newPolicy()
       expect until(
         proc(): bool =
           changes() > seen
@@ -230,7 +233,7 @@ when defined(posix) or defined(windows):
       " and " & $offers2 & ", record \"" & state() & "\")"
 
     case change
-    of ocMoved, ocExtended:
+    of ocMoved, ocExtended, ocAllowed:
       expect tried.alive, "the route does not carry a call" & seen
     of ocPolicy, ocGrant:
       # [SPEC RUNTIME §9.3.8] Applied before the route's first call.
@@ -252,12 +255,15 @@ when defined(posix) or defined(windows):
     if offers2 > 0:
       expect w.askedFor(second), "an address nobody was asked for was contacted" & seen
     if wait in {owEvaluation, owDecided}:
-      expect offers1 == (if change == ocExtended: 1 else: 0),
+      expect offers1 == (if change in {ocExtended, ocAllowed}: 1 else: 0),
         "the ticket of an earlier state was offered" & seen
       expect offers2 == (if change == ocMoved: 1 else: 0),
         "the renewed address was not the one opened" & seen
     else:
       expect offers1 <= 1 and offers2 == 0, "more than one session was opened" & seen
+    if wait == owPopped and change in {ocPolicy, ocGrant}:
+      # [SPEC CA l.922, l.927] The engine knew of the refusal before the dial.
+      expect offers1 == 0, "the ticket was offered after the refusal" & seen
     if change == ocExtended:
       let nowMs = uint64(getTime().toUnixFloat * 1000)
       expect p.src.srcRouteExpiryForTests(o.consumer, route) > nowMs + 300_000,

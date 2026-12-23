@@ -14673,6 +14673,8 @@ proc enterSrcRoute(st: State, q: Request) =
   ## [SPEC RUNTIME §9.3.8] The source-side record of a remote route whose
   ## session is about to be opened: a policy change, a revocation or its end
   ## finds it from here on. Nothing can use it before `materializeRemote`.
+  ## [SPEC CA l.922, l.927; RUNTIME §9.3.13] This admits the dial, so a decision
+  ## that is overtaken already waits here for the next one.
   let x = st.caller(q).valueOr:
     q.reply.answerError(error.code, error.message)
     return
@@ -14697,6 +14699,8 @@ proc enterSrcRoute(st: State, q: Request) =
     # to ready; its handles and links ended with it.
     q.reply.answerError(r.endCode, "the remote route is " & $r.state)
     return
+  st.requireReady(q)
+  st.requireSrcRouteOp(q, r)
   q.reply.answer(Reply())
 
 proc materializeRemote(st: State, q: Request) =

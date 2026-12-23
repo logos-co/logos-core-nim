@@ -674,6 +674,10 @@ proc leave(r: RemoteSrc) =
 
 proc ask(r: RemoteSrc, m: sink SrcMsg): SrcReply =
   if not r.enter():
+    # The tickets an opening's message carries.
+    wipe(m.bytesA)
+    wipe(m.bytesB)
+    wipe(m.bytesF)
     return closingRefusal()
   defer:
     r.leave()
@@ -4478,6 +4482,10 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       not sr.ticketSpent
     if sr != nil:
       sr.opening = false
+      if m.bytesA.len > 0 and sr.state == rtReady and sr.rev == sr.popped.rev:
+        # [SPEC TRANSPORT §8.1.1] A ticket nobody was offered is unused.
+        sr.ticket = move m.bytesA
+        sr.ticketSpent = false
       if m.u64 != 0 and sr.live != nil and sr.live.run == m.u64 and
           sr.live.connId == m.u64b:
         r.closeLiveSession(st, sr, closeRemote = false)
@@ -4497,6 +4505,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           failure: InvocationFailure(code: code, message: Opt.some(msg)),
         ),
       )
+    wipe(m.bytesA)
     if sr != nil and sr.state != rtReady:
       let f = sr.endedFailure
       answer(m.reply, SrcReply(ok: true, flag: true, code: f.code))
@@ -5613,6 +5622,10 @@ proc openRouteOnce(
   var failMsg = "remote session open failed"
   var openedRun = 0'u64
   var openedConn = 0'u64
+  var ticket = move pop.bytes
+  var offered = false
+  defer:
+    wipe(ticket)
   defer:
     if openingClaimed:
       let left = r.ask(
@@ -5624,15 +5637,13 @@ proc openRouteOnce(
           textA: consumer,
           textB: routeId,
           textC: failMsg,
+          bytesA: (if offered: @[] else: ticket),
         )
       )
       again = left.again
       if left.flag:
         # Its end may have passed the engine before the route was entered there.
         r.closeEngineRoute(consumer, attempt, routeId, left.code)
-  var ticket = move pop.bytes
-  defer:
-    wipe(ticket)
   let host = pop.textA
   let provider = pop.textB
   let rt = pop.textC
@@ -5711,6 +5722,7 @@ proc openRouteOnce(
           code: ecModule, message: Opt.some("cannot encode remote Hello")
         )
       )
+  offered = true
   let opened = r.ask(
     SrcMsg(
       kind: smOpenSessionWait,

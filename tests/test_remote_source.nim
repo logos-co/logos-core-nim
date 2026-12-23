@@ -3811,5 +3811,104 @@ when defined(posix) or defined(windows):
       check "scripted-provider-alive" in r.msg
       check st.ticketOffers.load == 2
 
+    test "[SPEC CA l.922, l.927; RUNTIME §9.3.8] an opening whose decision the authority's change overtook contacts nobody before the new one: it goes on with an allow, ends with its route, its consumer or the Runtime, and one refused for want of a decision leaves the route and its ticket":
+      for ending in [
+        "allow", "failure", "deadline", "route", "consumer", "shutdown",
+        "shutdown before",
+      ]:
+        checkpoint ending
+        resetFake()
+        defer:
+          resetFake()
+        let (w, s) = nextCaseDir()
+        var opts = PairOpts(srcFakeCa: true)
+        if ending == "deadline":
+          opts.srcEvaluationDeadlineMs = 1_000 * Slow
+        let p = newRemotePair(w, s, partyA, partyB, partyC, opts)
+        defer:
+          p.finish()
+        let st = startScriptedTarget(
+          ScriptConfig(
+            server: partyB,
+            client: partyA,
+            mode: smProviderSession,
+            providerName: MeterModule,
+            providerRoot: p.meterRoot,
+            routeId: "r-waits",
+          )
+        )
+        defer:
+          stopScriptedTarget(st)
+        let o = directOpener(p)
+        require o.connect(st.port) == Opt.some(ecOk)
+        var rb: LogosRuntimeControlBinding
+        require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+        defer:
+          rb.vtable.release(addr rb)
+        require establishOn(addr rb, "k-waits", p.meterRoot, "p-scripted").code == ecOk
+        proc asked(): int =
+          received().countIt(it.what == "remote-use" and it.consumer == "c1")
+
+        let pauses = openPausesForTests()
+        pauseOpenForTests(osPopped)
+        defer:
+          pauseOpenForTests(osNone)
+        o.begin("r-waits")
+        require until(openPausesForTests() > pauses)
+        # The two bindings are evaluated first, and then the route.
+        let before = asked()
+        discard publish(
+          PolicyChangedName, policyChanged(0, 1, Opt.some(newSeq[(string, string)]()))
+        )
+        require until(asked() == before + 2)
+        case ending
+        of "failure":
+          setScript(rule(vError, "remote-use", "c1"))
+        of "shutdown before":
+          p.src.requestShutdown()
+        else:
+          setScript(rule(vHang, "remote-use", "c1"))
+          hold()
+        pauseOpenForTests(osNone)
+        if ending notin ["failure", "shutdown before"]:
+          check until(hanging.load == 1)
+        check st.ticketOffers.load == 0
+        case ending
+        of "allow":
+          release()
+        of "route":
+          check rcCall(
+            addr rb,
+            "close_route",
+            encode(LogosNSRuntimeControlCloseRouteRequest(route: "r-waits")).tryGet,
+          ).code == ecOk
+        of "consumer":
+          check p.src.stop("c1").tryGet.state == msUnloaded
+        of "shutdown":
+          p.src.requestShutdown()
+        else:
+          discard
+        let code = o.finish()
+        release()
+        case ending
+        of "allow":
+          check code == Opt.some(ecOk)
+          check o.call().alive
+          check st.ticketOffers.load == 1
+          o.letGo()
+        of "failure", "deadline":
+          check code == Opt.some(ecNotAuthorised)
+          check st.ticketOffers.load == 0
+          setScript()
+          o.begin("r-waits")
+          check o.finish() == Opt.some(ecOk)
+          check o.call().alive
+          check st.ticketOffers.load == 1
+          o.letGo()
+        else:
+          check code == Opt.some(ecNotReady)
+          check st.ticketOffers.load == 0
+        o.leave()
+
   for p in [partyA, partyB, partyC]:
     p.free()
