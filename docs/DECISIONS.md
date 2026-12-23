@@ -5095,15 +5095,18 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Kind:** IMPL · **Specs:** none (how one process passes a descriptor to another is the implementation's own).
 - **Description:** on macOS and iOS `setsockopt(SO_NOSIGPIPE)` fails with EINVAL on a socket whose other end has
   closed. `lcn_recv_with_fds` closed such a descriptor and reported it as truncated, so a Module Host never gave the
-  channel to its module, and what the other end had written before it closed was lost.
-- **Decision:** the descriptor is kept when that option fails with EINVAL and the socket is hung up. The module reads
+  channel to its host program's `on_channel`, and what the other end had written before it closed was lost.
+- **Decision:** the descriptor is kept when that option fails with EINVAL and the socket is hung up. Its reader gets
   what was written, and then the end. Close-on-exec and non-blocking stay required, and any other failure still closes
   the descriptor. `lcn_accept` still closes such a connection: it could not be answered.
-- **Limit:** such a socket has no SO_NOSIGPIPE, so a write to it raises SIGPIPE unless the process ignores it. The Module
-  Host, the only user of `lcn_recv_with_fds`, ignores it from its start (`hostStart`). Another user must too.
+- **SIGPIPE:** the option can no longer be set on such a socket, but the socket has it when its maker set it, as every
+  socket made in `transport/io/sock.c` does, and the Runtime passes no other. The Module Host ignores the signal too.
+- **A sandboxed host's route socket** is received the same way. Before, the opening failed at once with
+  TRANSPORT_ERROR; now the socket is adopted and fails at its first read or write, as on Linux.
 - **Tests:** `test_carrier` (a socket written to and closed before it is received); `test_host_channels` [C2-C2], which
   went red on this by timing.
-- **Status:** built (I231). Core v0.6.2 and v0.6.3 have the fault; the fix is on the main branch only (owner, 2026-12-23).
+- **Status:** built (I231). Core v0.6.2, v0.6.3 and v0.7.0-rc have the fault; the fix is on the main branch only
+  (owner, 2026-12-23).
 
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
