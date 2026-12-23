@@ -2060,6 +2060,21 @@ suite "tls.trust during a handshake":
     if r.isOk:
       waitFor r.get.close()
 
+suite "tls.listener places":
+  test "[TRN-0379] connections open at one time each free their own place when they end":
+    let l = listen(b, Seen(), [a])
+    var all: seq[TlsStream]
+    for _ in 0 ..< 3:
+      all.add(l.dial(a, b).get)
+      check all[^1].roundTrip(@[1'u8]).isOk
+    check l.connectionsHeld == 3
+    for i in 0 ..< 3:
+      waitFor all[i].close()
+      let freed = proc(): bool =
+        l.connectionsHeld == 2 - i
+      check waitUntil(freed, 2_000)
+    waitFor l.close()
+
 freeContexts()
 for p in [a, b, c]:
   p.free()
