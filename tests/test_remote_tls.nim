@@ -1888,6 +1888,115 @@ suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
     waitFor sa.get.close()
     waitFor sc.get.close()
 
+# The bounds a peer cannot stretch -------------------------------------------------------
+
+proc dialAs(
+    port: uint16,
+    client, server: Party,
+    signer: Signer = nil,
+    check: PeerCheck = nil,
+    config = fastConfig(),
+    registry: StreamRegistry = nil,
+    onFailure: FailureHook = nil,
+): Result[TlsStream, string] =
+  ## `client`'s stream to `server` at `port`. The context is its own: the
+  ## fixtures keep one per Runtime id, and a test here has several parties of
+  ## one id.
+  let ctx = newTlsContext(tlsClient, client.cert).get
+  result = waitFor connect(
+    TlsTcpAddress(host: "127.0.0.1", port: port),
+    ctx,
+    (if check == nil: expectCheck(server) else: check),
+    (if signer == nil: keySigner(client.key, tlsClient) else: signer),
+    config,
+    registry,
+    onFailure,
+  )
+  ctx.free()
+
+proc beginFrame(s: TlsStream, declared: int) =
+  ## Sends the prefix of a `declared`-byte frame and 5 bytes of its body.
+  doAssert s.engine.writeApp(@(prefixOf(declared))).isOk
+  doAssert (waitFor s.writeFrame(@[0'u8])).isOk
+
+proc drip(s: TlsStream) {.async: (raises: []).} =
+  ## 5 more bytes of the frame begun every 50 ms, until the peer is gone.
+  try:
+    while (await s.writeFrame(@[0'u8])).isOk:
+      await sleepAsync(milliseconds(50))
+  except CancelledError:
+    discard
+
+suite "tls.expiry clocks":
+  proc expiresWithClockSetBack(client, server: Party): bool =
+    ## Whether a connection of these two, more than one timer step before the
+    ## earlier `notAfter`, still ends by it when the wall clock is then set
+    ## back an hour.
+    setCertTimerStepMsForTests(500)
+    defer:
+      setCertTimerStepMsForTests(0)
+      setTlsWallOffsetMsForTests(0)
+    let ctx = newTlsContext(tlsServer, server.cert).get
+    let l = listen(server, Seen(), [client], ctx = ctx)
+    defer:
+      waitFor l.close()
+      ctx.free()
+    let s = dialAs(l.localPort, client, server).get
+    defer:
+      waitFor s.close()
+    doAssert s.roundTrip(@[1'u8]).isOk
+    setTlsWallOffsetMsForTests(-3_600_000)
+    let ended = proc(): bool =
+      s.isClosed and l.registry.len == 0
+    result = waitUntil(ended, 6_000)
+
+  test "[TRN-0462] a wall clock set back does not keep a connection past the earlier notAfter, the peer's or this side's own, also with more than one timer step left":
+    let now = nowPosix()
+    block:
+      let short = newParty(IdC, notBefore = now - 60, notAfter = nowPosix() + 4)
+      defer:
+        short.free()
+      check expiresWithClockSetBack(short, b)
+    block:
+      let short = newParty(IdC, notBefore = now - 60, notAfter = nowPosix() + 4)
+      defer:
+        short.free()
+      check expiresWithClockSetBack(a, short)
+
+  test "[TRN-0462] a wall clock set forward ends an idle connection at the next timer step, and a notAfter in the year 9999 overflows no timer":
+    let now = nowPosix()
+    let far = newParty(IdC, notBefore = now - 60, notAfter = 253_402_300_799)
+    defer:
+      far.free()
+      setCertTimerStepMsForTests(0)
+      setTlsWallOffsetMsForTests(0)
+    setCertTimerStepMsForTests(100)
+    let l = listen(b, Seen(), [a])
+    defer:
+      waitFor l.close()
+    let days = dialAs(l.localPort, a, b).get # a year left
+    waitFor sleepAsync(milliseconds(400))
+    check days.roundTrip(@[1'u8]).isOk
+    setTlsWallOffsetMsForTests(10 * 365 * 86_400_000'i64)
+    let ended = proc(): bool =
+      days.isClosed and l.registry.len == 0
+    check waitUntil(ended, 3_000)
+    setTlsWallOffsetMsForTests(0)
+    # Two such certificates: the earlier of the two is what counts.
+    let farPeer = newParty(IdA, notBefore = now - 60, notAfter = 253_402_300_799)
+    defer:
+      farPeer.free()
+    let ctx = newTlsContext(tlsServer, far.cert).get
+    let l2 = listen(far, Seen(), [farPeer], ctx = ctx)
+    defer:
+      waitFor l2.close()
+      ctx.free()
+    let years = dialAs(l2.localPort, farPeer, far).get
+    waitFor sleepAsync(milliseconds(400))
+    check years.roundTrip(@[2'u8]).isOk
+    waitFor days.close()
+    waitFor years.close()
+
 freeContexts()
 for p in [a, b, c]:
   p.free()

@@ -14,6 +14,8 @@
 {.push raises: [].}
 
 import std/deques
+when defined(lcnTestHooks):
+  import std/atomics
 from std/times import getTime, toUnix, nanosecond
 import chronos
 import results
@@ -76,8 +78,9 @@ type
     registry: StreamRegistry
     failedAs: HandshakeFailure ## [G571] why `establish` failed
     expiryTimer: TimerCallback ## [SPEC TRANSPORT §8.4] continuous `notAfter` timer
-    expiresMono: Moment ## monotonic deadline immune to wall-clock rollback
-    hasExpiryMono: bool
+    expiresMono: Moment
+      ## the same deadline on the monotonic clock, fixed once at establishment
+      ## and so immune to wall-clock rollback; meaningful with `deadlineSec`
     deadlineSec: int64 ## earliest `notAfter` (POSIX seconds), 0 if none
     certExpired: bool
 
@@ -303,11 +306,43 @@ proc startDriver(s: TlsStream) =
 
 proc close*(s: TlsStream) {.async: (raises: []).}
 
-const MaxCertTimerStepMs = 86_400_000'i64 ## 24 h step so timers never overflow
+const
+  MaxCertTimerStepMs = 86_400_000'i64 ## 24 h step so timers never overflow
+  MaxCertLeftMs = 100 * 365 * 86_400_000'i64
+    ## [IMPL; G-TBD] the longest monotonic deadline set, 100 years: until a
+    ## `notAfter` in the year 9999 there are more nanoseconds than an int64 holds
+
+when defined(lcnTestHooks):
+  var
+    wallOffsetMsForTests: Atomic[int64]
+    certTimerStepMsForTests: Atomic[int64] ## 0: `MaxCertTimerStepMs`
+
+  proc setTlsWallOffsetMsForTests*(ms: int64) =
+    ## Test hook: moves the wall clock the certificate expiry reads.
+    wallOffsetMsForTests.store(ms)
+
+  proc setCertTimerStepMsForTests*(ms: int64) =
+    ## Test hook: the expiry timer's step, so that a certificate can have
+    ## more than one step left without a day passing; 0 restores the default.
+    certTimerStepMsForTests.store(ms)
 
 proc nowWallMs(): int64 =
   let t = getTime()
-  t.toUnix() * 1000 + int64(t.nanosecond div 1_000_000)
+  result = t.toUnix() * 1000 + int64(t.nanosecond div 1_000_000)
+  when defined(lcnTestHooks):
+    result += wallOffsetMsForTests.load
+
+proc certTimerStepMs(): int64 =
+  result = MaxCertTimerStepMs
+  when defined(lcnTestHooks):
+    if certTimerStepMsForTests.load > 0:
+      result = certTimerStepMsForTests.load
+
+proc certLeftMs(s: TlsStream): int64 =
+  ## [SPEC TRANSPORT §8.4 (TRN-0462)] What is left until the earlier `notAfter`
+  ## by the clock that says less: the wall clock may be set back without
+  ## keeping the stream longer, and set forward it ends the stream sooner.
+  min((s.expiresMono - Moment.now()).milliseconds, s.deadlineSec * 1000 - nowWallMs())
 
 proc armCertExpiry(s: TlsStream): bool {.gcsafe.} =
   ## [SPEC TRANSPORT §8.4] Computes earliest `notAfter` across verified peer
@@ -321,48 +356,32 @@ proc armCertExpiry(s: TlsStream): bool {.gcsafe.} =
   if deadline <= 0:
     return true
   s.deadlineSec = deadline
-  let remMs = deadline * 1000 - nowWallMs()
+  let remMs = min(deadline * 1000 - nowWallMs(), MaxCertLeftMs)
   if remMs <= 0:
     s.certExpired = true
     return false
-  let stepMs = min(remMs, MaxCertTimerStepMs)
-  if remMs <= MaxCertTimerStepMs:
-    s.expiresMono = Moment.fromNow(milliseconds(remMs))
-    s.hasExpiryMono = true
+  s.expiresMono = Moment.fromNow(milliseconds(remMs))
   proc onTick(udata: pointer) {.gcsafe, raises: [].} =
     s.expiryTimer = nil
     if s.closed or s.closing:
       return
-    if s.hasExpiryMono and Moment.now() >= s.expiresMono:
-      s.certExpired = true
-      s.inEvent.fire()
-      asyncSpawn s.close()
-      return
-    let left = s.deadlineSec * 1000 - nowWallMs()
+    let left = s.certLeftMs
     if left <= 0:
       s.certExpired = true
       s.inEvent.fire()
       asyncSpawn s.close()
       return
-    let nextStep = min(left, MaxCertTimerStepMs)
-    if left <= MaxCertTimerStepMs and not s.hasExpiryMono:
-      s.expiresMono = Moment.fromNow(milliseconds(left))
-      s.hasExpiryMono = true
-    s.expiryTimer = setTimer(Moment.fromNow(milliseconds(nextStep)), onTick)
+    s.expiryTimer =
+      setTimer(Moment.fromNow(milliseconds(min(left, certTimerStepMs()))), onTick)
 
-  s.expiryTimer = setTimer(Moment.fromNow(milliseconds(stepMs)), onTick)
+  s.expiryTimer =
+    setTimer(Moment.fromNow(milliseconds(min(remMs, certTimerStepMs()))), onTick)
   true
 
 proc certHasExpired(s: TlsStream): bool =
-  if s.certExpired:
-    return true
-  if s.hasExpiryMono and Moment.now() >= s.expiresMono:
+  if not s.certExpired and s.deadlineSec > 0 and s.certLeftMs <= 0:
     s.certExpired = true
-    return true
-  if s.deadlineSec > 0 and nowWallMs() >= s.deadlineSec * 1000:
-    s.certExpired = true
-    return true
-  false
+  s.certExpired
 
 proc establish(
     s: TlsStream
