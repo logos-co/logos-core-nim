@@ -551,3 +551,16 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | `VerdictWaitMs` | Time a Hello waits for the Runtime's verdict | 90 s | Uniform `ProtocolError(NOT_AUTHORISED)` for a Control Hello, `ProtocolError(MODULE_ERROR)` for one that redeems a ticket, then close; a verdict that comes later leaves no admission. |
 | `sharedLimit` | Transport input and output held by all connections of one listener, beyond 16 KiB each | 128 MiB | The connection whose frame does not fit is closed ([CONFORMANCE.md](CONFORMANCE.md), "The tls-tcp carrier's limits"). |
 | `progressWaitMs` | Time for the next 64 KiB of a frame body being read, or of output being sent | 10 s | The connection is closed. |
+
+What `sharedLimit` means for a provider with many consumers:
+
+- An answer counts twice while the listener relays it, once as it comes from the provider and once as
+  it waits for its consumer, and in full until the consumer has taken all of it. The default relays
+  about four answers of 16 MiB, the largest frame, at one time, or more of smaller ones.
+- One answer more does not wait for room: its connection is closed, and the calls open on it fail with
+  `TRANSPORT_ERROR`.
+- While the limit is filled, whether by many consumers or by a few that take their answers as slowly as
+  `progressWaitMs` allows, only large frames fail: those over 16 KiB, and a provider's answers over
+  8 KiB, because they count twice. Smaller ones pass, so admission, Runtime Control and small calls go
+  on.
+- The limit has no setting yet.
