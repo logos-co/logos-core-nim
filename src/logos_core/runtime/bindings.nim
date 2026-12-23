@@ -663,8 +663,7 @@ proc materializeRemoteHandle(
       src.cancelOpenSession(
         consumer,
         routeId,
-        opened.run,
-        opened.connId,
+        opened.opening,
         ecInvalidParams,
         "invalid construction input: " & error,
       )
@@ -714,16 +713,13 @@ proc materializeRemoteHandle(
       if not reply.legFdAdopted:
         closeOwnLeg(opened)
       src.cancelOpenSession(
-        consumer, routeId, opened.run, opened.connId, reply.error.get.code,
-        reply.error.get.message,
+        consumer, routeId, opened.opening, reply.error.get.code, reply.error.get.message
       )
       src.closeSession(opened)
     freeHandle(h)
     return status(reply.error.get)
   if not opened.reused:
-    src.bindSessionConn(
-      consumer, routeId, opened.run, opened.connId, reply.conn, hosted = false
-    )
+    src.bindSessionConn(consumer, routeId, opened.opening, reply.conn, hosted = false)
   h.conn = reply.conn
   if set.primary.root == root:
     cacheSelected(root, set, engine.payloadDepth)
@@ -1078,8 +1074,7 @@ proc hookMaterializeHosted(
       r.cancelOpenSession(
         consumer,
         routeId,
-        opened.run,
-        opened.connId,
+        opened.opening,
         ecInvalidParams,
         "invalid construction input: " & error,
       )
@@ -1117,15 +1112,12 @@ proc hookMaterializeHosted(
       if not reply.legFdAdopted:
         closeOwnLeg(opened)
       r.cancelOpenSession(
-        consumer, routeId, opened.run, opened.connId, reply.error.get.code,
-        reply.error.get.message,
+        consumer, routeId, opened.opening, reply.error.get.code, reply.error.get.message
       )
       r.closeSession(opened)
     return Opt.some(Result[HostedRemoteMaterialize, EngineError].err(reply.error.get))
   if not opened.reused:
-    r.bindSessionConn(
-      consumer, routeId, opened.run, opened.connId, reply.conn, hosted = true
-    )
+    r.bindSessionConn(consumer, routeId, opened.opening, reply.conn, hosted = true)
   Opt.some(
     Result[HostedRemoteMaterialize, EngineError].ok(
       HostedRemoteMaterialize(

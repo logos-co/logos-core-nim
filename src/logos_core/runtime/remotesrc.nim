@@ -74,10 +74,13 @@ when defined(lcnTestHooks):
     osDecided ## the evaluation answered; before the ticket is taken
     osPopped ## the ticket is taken; before the engine hears of the opening
     osOpened ## the session is recorded; before it is materialized
+    osAttached ## it has its local leg; before it is bound
 
   var
     openPauseForTests: Atomic[int]
     openPausedForTests: Atomic[int]
+    openQueuedForTests: Atomic[int]
+    sessionsEndedForTests: Atomic[int]
 
   proc pauseOpenForTests*(at: OpenStage) =
     ## The openings that reach `at` from now on stay there until this is called
@@ -87,6 +90,14 @@ when defined(lcnTestHooks):
   proc openPausesForTests*(): int =
     ## How many openings stayed at a stage so far.
     openPausedForTests.load(moAcquire)
+
+  proc openQueuesForTests*(): int =
+    ## How many callers waited for another one's opening so far.
+    openQueuedForTests.load(moAcquire)
+
+  proc sessionEndsForTests*(): int =
+    ## How many provider sessions ended here so far.
+    sessionsEndedForTests.load(moAcquire)
 
   proc atOpenStage(s: OpenStage) =
     if openPauseForTests.load(moAcquire) == ord(s):
@@ -143,6 +154,7 @@ type
     sessionExpiresAt: Opt[uint64]
     sessionValidForMs: Opt[uint64]
     rev: uint64 ## the route's `rev`
+    opening: uint64 ## the claim of an opening
     again: bool
       ## the route or the authority changed since the caller looked: it starts over
     gate: ptr CbGate ## a reference the caller drops
@@ -303,6 +315,7 @@ type
     lastTargetObsMono: MonoTime
     expiresAtWallMs: Opt[uint64]
     expiresAtMono: Opt[MonoTime]
+    opening: uint64 ## the claim it was opened under
     pendingRenewal: PendingSessionRenewal
 
   PoppedState = object
@@ -356,7 +369,9 @@ type
     state*: RouteState
     sessions*: seq[tuple[run, connId: uint64]]
     live*: LiveRemoteSession
-    opening*: bool
+    opening*: uint64
+      ## Whose opening of a session is under way, 0 for none: every claim has a
+      ## number of its own, and what ends it names it.
     popped: PoppedState ## of the last ticket taken
     openWaiters*: seq[ptr Channel[SrcReply]]
 
@@ -375,6 +390,7 @@ type
     sessionValidForMs*: Opt[uint64]
     run*: uint64
     connId*: uint64
+    opening*: uint64 ## the claim it was opened under
 
   AsyncEntry = ref object
     ## [SPEC INTERFACE §2.9.1; G710] One prepared call. The actor thread orders
@@ -501,6 +517,7 @@ type
     exempt: bool
     authSeq: uint64
     rev: uint64
+    opening: uint64
     authIssuedAt: uint64
     authUntil: Opt[uint64]
     verdict: AuthVerdict
@@ -544,6 +561,7 @@ type
     sessionByConn: Table[(uint64, uint64), RemoteSourceRoute]
     routes: Table[(string, string), RemoteSourceRoute] ## (consumer, routeId)
     routeRev: uint64 ## the last `RemoteSourceRoute.rev` given
+    openings: uint64 ## the last `RemoteSourceRoute.opening` given
     asyncs: Table[uint64, AsyncEntry]
     lanes: Table[(string, string), array[LaneKind, ptr CbLane]]
       ## [G710] by (consumer, attempt)
@@ -1834,8 +1852,11 @@ proc closeLiveSession(
     live.pendingRenewal = nil
     if p != nil and not p.abandoned:
       r.completePendingRenewal(st, p, unconfirmedOutcome())
-  if sr.opening:
-    sr.opening = false
+    when defined(lcnTestHooks):
+      discard sessionsEndedForTests.fetchAdd(1, moAcquireRelease)
+  if sr.opening != 0 and
+      (sr.state != rtReady or live != nil and live.opening == sr.opening):
+    sr.opening = 0
     let f =
       if sr.state != rtReady:
         sr.endedFailure
@@ -3104,7 +3125,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           answer(sr.live.pendingRenewal.reply, closingRefusal())
         sr.live.pendingRenewal = nil
         sr.live = nil
-      sr.opening = false
+      sr.opening = 0
       wakeOpenWaiters(sr, closingRefusal())
     st.routes.clear()
     st.sessionRunByConn.clear()
@@ -4216,7 +4237,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     # unused ticket is available.
     r.fenceLiveIfClosed(st, sr)
     let hasLive = sr.live != nil and sr.live.open and not sr.live.liveBoundsElapsed()
-    if not hasLive and not sr.opening and (sr.ticketSpent or sr.ticket.len == 0):
+    if not hasLive and sr.opening == 0 and (sr.ticketSpent or sr.ticket.len == 0):
       answer(
         m.reply,
         SrcReply(
@@ -4235,7 +4256,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     let invBinding =
       if hasLive and sr.live.invBindingBytes.len > 0:
         sr.live.invBindingBytes
-      elif sr.opening:
+      elif sr.opening != 0:
         sr.popped.binding
       elif sr.invBindingBytes.len > 0:
         sr.invBindingBytes
@@ -4291,13 +4312,16 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         ),
       )
       return true
-    if sr.opening or hasLive:
+    if sr.opening != 0 or hasLive:
       # Coalesce concurrent `materialize_route` calls onto the single live
       # session once the first opener binds `tportConn`.
       sr.openWaiters.add(m.reply)
       m.reply = nil
+      when defined(lcnTestHooks):
+        discard openQueuedForTests.fetchAdd(1, moAcquireRelease)
       return true
-    sr.opening = true
+    inc st.openings
+    sr.opening = st.openings
     sr.popped = PoppedState(
       rev: sr.rev,
       binding: invBinding,
@@ -4328,6 +4352,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         access: sr.access,
         expiresAt: sr.expiresAt,
         rev: sr.rev,
+        opening: sr.opening,
         list: @[sr.descServerName],
       ),
     )
@@ -4337,10 +4362,18 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     if sr != nil and sr.state != rtReady:
       # [RUN-1049] The route ended while its session was being opened.
       r.sup.post(m.u64, [toMessage(LcnRchCloseConn(id: m.u64b))])
-      sr.opening = false
+      sr.opening = 0
       let f = sr.endedFailure
       wakeOpenWaiters(sr, SrcReply(ok: false, code: f.code, failure: f))
       answer(m.reply, SrcReply(ok: false, flag: true, code: f.code, failure: f))
+      return true
+    if sr != nil and sr.opening != m.opening:
+      # The route this session was opened for is gone, and another has its place.
+      r.sup.post(m.u64, [toMessage(LcnRchCloseConn(id: m.u64b))])
+      let f = InvocationFailure(
+        code: ecNotReady, message: Opt.some("the remote route was replaced")
+      )
+      answer(m.reply, SrcReply(ok: false, code: f.code, failure: f))
       return true
     var sessWall = Opt.none(uint64)
     var sessValid = Opt.none(uint64)
@@ -4448,6 +4481,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         certObservedMono: mNow,
         expiresAtWallMs: effWall,
         expiresAtMono: effMono,
+        opening: m.opening,
       )
       sr.live = live
       st.sessionByConn[(m.u64, m.u64b)] = sr
@@ -4464,19 +4498,18 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     )
   of smBindSessionConn:
     let sr = st.routes.getOrDefault((m.textA, m.textB))
-    if sr != nil:
-      sr.opening = false
+    if sr != nil and sr.opening == m.opening:
+      sr.opening = 0
       var closedEarlyRem = false
       if r.takeClosedConn(m.u64c, closedEarlyRem):
-        if sr.live != nil and sr.live.run == m.u64 and sr.live.connId == m.u64b:
+        if sr.live != nil and sr.live.opening == m.opening:
           r.closeLiveSession(st, sr, closeRemote = closedEarlyRem)
         let f = InvocationFailure(
           code: ecNotReady,
           message: Opt.some("the remote provider session closed before binding"),
         )
         wakeOpenWaiters(sr, SrcReply(ok: false, code: f.code, failure: f))
-      elif sr.live != nil and sr.live.open and sr.live.run == m.u64 and
-          sr.live.connId == m.u64b:
+      elif sr.live != nil and sr.live.open and sr.live.opening == m.opening:
         sr.live.tportConn = m.u64c
         sr.live.hosted = m.flag
         wakeOpenWaiters(
@@ -4504,19 +4537,18 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     answer(m.reply, SrcReply(ok: true))
   of smCancelOpenSession:
     let sr = st.routes.getOrDefault((m.textA, m.textB))
+    let claimed = sr != nil and sr.opening == m.opening
     # [SPEC RUNTIME §9.3.16; TRANSPORT §8.1.1] A renewal since the ticket was
     # taken left another one, and its Runtime refuses the older.
     let again =
-      sr != nil and sr.state == rtReady and sr.rev != sr.popped.rev and
-      not sr.ticketSpent
-    if sr != nil:
-      sr.opening = false
+      claimed and sr.state == rtReady and sr.rev != sr.popped.rev and not sr.ticketSpent
+    if claimed:
+      sr.opening = 0
       if m.bytesA.len > 0 and sr.state == rtReady and sr.rev == sr.popped.rev:
         # [SPEC TRANSPORT §8.1.1] A ticket nobody was offered is unused.
         sr.ticket = move m.bytesA
         sr.ticketSpent = false
-      if m.u64 != 0 and sr.live != nil and sr.live.run == m.u64 and
-          sr.live.connId == m.u64b:
+      if sr.live != nil and sr.live.opening == m.opening:
         r.closeLiveSession(st, sr, closeRemote = false)
       let code =
         if m.u64c != 0:
@@ -5649,8 +5681,6 @@ proc openRouteOnce(
   var openingClaimed = true
   var failCode = ecNotReady
   var failMsg = "remote session open failed"
-  var openedRun = 0'u64
-  var openedConn = 0'u64
   var ticket = move pop.bytes
   var offered = false
   defer:
@@ -5660,8 +5690,7 @@ proc openRouteOnce(
       let left = r.ask(
         SrcMsg(
           kind: smCancelOpenSession,
-          u64: openedRun,
-          u64b: openedConn,
+          opening: pop.opening,
           u64c: uint64(ord(failCode)),
           textA: consumer,
           textB: routeId,
@@ -5781,8 +5810,6 @@ proc openRouteOnce(
     failMsg = opened.msg
     return err(InvocationFailure(code: opened.code, message: Opt.some(opened.msg)))
   let connId = opened.u64
-  openedRun = run
-  openedConn = connId
   var hasLegFd = false
   var legFd: cint = -1
   if r.sup.isInProcess:
@@ -5810,6 +5837,7 @@ proc openRouteOnce(
       textB: routeId,
       textC: rt,
       textD: targetKey,
+      opening: pop.opening,
       authIssuedAt: auth.issuedAt,
       authUntil: auth.until,
     )
@@ -5842,6 +5870,7 @@ proc openRouteOnce(
       sessionValidForMs: recorded.sessionValidForMs,
       run: run,
       connId: connId,
+      opening: pop.opening,
     )
   )
 
@@ -5874,20 +5903,18 @@ proc openRouteSession*(
   )
 
 proc bindSessionConn*(
-    r: RemoteSrc,
-    consumer, routeId: string,
-    run, connId, tportConn: uint64,
-    hosted = false,
+    r: RemoteSrc, consumer, routeId: string, opening, tportConn: uint64, hosted = false
 ) =
   ## [SPEC RUNTIME §4.1 l.742-744] Publishes the local transport connection id
   ## for the newly opened shared remote provider session and wakes any
   ## concurrent `materialize_route` waiters.
+  when defined(lcnTestHooks):
+    atOpenStage(osAttached)
   if r != nil and r.enter():
     discard r.ask(
       SrcMsg(
         kind: smBindSessionConn,
-        u64: run,
-        u64b: connId,
+        opening: opening,
         u64c: tportConn,
         flag: hosted,
         textA: consumer,
@@ -5899,18 +5926,17 @@ proc bindSessionConn*(
 proc cancelOpenSession*(
     r: RemoteSrc,
     consumer, routeId: string,
-    run, connId: uint64,
+    opening: uint64,
     code = ecNotReady,
     msg = "remote session open failed",
 ) =
-  ## Clears `opening` state and wakes any coalesced `materialize_route` waiters
-  ## when the first opener fails before `bindSessionConn`.
+  ## Ends the claim `opening` and wakes any coalesced `materialize_route` waiters
+  ## when its opener fails before `bindSessionConn`.
   if r != nil and r.enter():
     discard r.ask(
       SrcMsg(
         kind: smCancelOpenSession,
-        u64: run,
-        u64b: connId,
+        opening: opening,
         u64c: uint64(ord(code)),
         textA: consumer,
         textB: routeId,

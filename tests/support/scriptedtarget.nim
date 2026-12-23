@@ -145,6 +145,8 @@ when defined(posix) or defined(windows):
         ## if > 0, the port a descriptor names from now on, before `descPort`
       holdProvHello*: Atomic[bool]
         ## a provider session's Hello is answered once this is off
+      endProvSession*: Atomic[bool]
+        ## for smProviderSession: the provider sessions end while it is set
       refuseProvHello*: Atomic[bool]
         ## for smProviderSession: from now on a provider session's Hello is refused
       holdProvSubscribe*: Atomic[bool]
@@ -352,6 +354,12 @@ when defined(posix) or defined(windows):
       while on[].load and not t.stopping.load:
         await sleepAsync(milliseconds(5))
 
+  proc endWhenTold(t: ScriptedTarget, s: TlsStream) {.async.} =
+    while not (t.endProvSession.load or t.stopping.load or s.isClosed):
+      await sleepAsync(milliseconds(5))
+    if t.endProvSession.load:
+      await s.close()
+
   proc awaitRefusal(t: ScriptedTarget, s: TlsStream) {.async.} =
     ## The connection stays open until the source ends it.
     while not t.stopping.load:
@@ -457,6 +465,7 @@ when defined(posix) or defined(windows):
           return
         if (await s.writeFrame(okHello)).isErr:
           return
+        asyncSpawn t.endWhenTold(s)
         var nextRev = 0'u64
         while not t.stopping.load:
           let rf = await s.readFrame()

@@ -4018,5 +4018,73 @@ when defined(posix) or defined(windows):
           check st.ticketOffers.load == 0
         o.leave()
 
+    test "[SPEC RUNTIME §4.1, §9.3.16] an opening whose session ended before it was bound takes nothing of the next one: its end answers no caller that waits for that one":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC)
+      defer:
+        p.finish()
+      let st = startScriptedTarget(
+        ScriptConfig(
+          server: partyB,
+          client: partyA,
+          mode: smProviderSession,
+          providerName: MeterModule,
+          providerRoot: p.meterRoot,
+          routeId: "r-claimed",
+        )
+      )
+      defer:
+        stopScriptedTarget(st)
+      let first = directOpener(p)
+      let next = directOpener(p)
+      let waiting = directOpener(p)
+      for o in [first, next, waiting]:
+        require o.connect(st.port) == Opt.some(ecOk)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      require establishOn(addr rb, "k-claimed", p.meterRoot, "p-scripted").code == ecOk
+      let pauses = openPausesForTests()
+      pauseOpenForTests(osAttached)
+      defer:
+        pauseOpenForTests(osNone)
+      first.begin("r-claimed")
+      require until(openPausesForTests() > pauses)
+      let ends = sessionEndsForTests()
+      st.endProvSession.store(true)
+      require until(sessionEndsForTests() > ends)
+      st.endProvSession.store(false)
+      check rcCall(
+        addr rb,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "k-claimed-renewal", route: "r-claimed"
+          )
+        ).tryGet,
+      ).code == ecOk
+      st.holdProvHello.store(true)
+      next.begin("r-claimed")
+      require until(st.held.load == 1)
+      let queues = openQueuesForTests()
+      waiting.begin("r-claimed")
+      require until(openQueuesForTests() > queues)
+      pauseOpenForTests(osNone)
+      check first.finish() == Opt.some(ecOk)
+      st.holdProvHello.store(false)
+      var opened = @[first]
+      for o in [next, waiting]:
+        let code = o.finish()
+        check code == Opt.some(ecOk)
+        if code == Opt.some(ecOk):
+          check o.call().alive
+          opened.add(o)
+      check st.ticketOffers.load == 2
+      for o in opened:
+        o.letGo()
+      for o in [first, next, waiting]:
+        o.leave()
+
   for p in [partyA, partyB, partyC]:
     p.free()
