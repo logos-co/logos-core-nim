@@ -5514,7 +5514,7 @@ proc releaseBinding*(r: RemoteSrc, bid: uint64, gate: ptr CbGate = nil) =
 # Materializing remote routes (C5; RUN-0532, RUN-0535, RUN-0538, TRN-0209/0222/0231) ---------
 
 const OpenTries = 8
-  ## [IMPL; G-TBD] How often one `materialize_route` starts over because the
+  ## [IMPL; G1345] How often one `materialize_route` starts over because the
   ## route or the authority changed under it (the engine's `MaxPasses`).
 
 proc closeEngineRoute(

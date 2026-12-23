@@ -42,7 +42,7 @@ type
     streams: seq[TlsStream]
 
   SharedUse = ref object
-    ## [SPEC TRANSPORT §8.6 (TRN-0379); G-TBD] What the connections of one
+    ## [SPEC TRANSPORT §8.6 (TRN-0379); G1344] What the connections of one
     ## listener hold together, against `TlsConfig.sharedLimit`.
     limit: int
     used: int
@@ -381,7 +381,7 @@ proc close*(s: TlsStream) {.async: (raises: []).}
 const
   MaxCertTimerStepMs = 86_400_000'i64 ## 24 h step so timers never overflow
   MaxCertLeftMs = 100 * 365 * 86_400_000'i64
-    ## [IMPL; G-TBD] the longest monotonic deadline set, 100 years: until a
+    ## [IMPL; G1340] the longest monotonic deadline set, 100 years: until a
     ## `notAfter` in the year 9999 there are more nanoseconds than an int64 holds
 
 when defined(lcnTestHooks):
@@ -574,7 +574,7 @@ proc wipe*(f: TlsFrame) =
     wipe(f.body)
 
 proc growBody(s: TlsStream): bool =
-  ## [SPEC TRANSPORT §8.6 (TRN-0381); G-TBD] Allocates the next piece of the body
+  ## [SPEC TRANSPORT §8.6 (TRN-0381); G1344] Allocates the next piece of the body
   ## being read: `FirstPieceLen` at first, then as much again as has arrived,
   ## and never past the declared length. The bytes move to it and the piece they
   ## were in is erased before it is released, so no unerased copy is left behind
@@ -663,7 +663,7 @@ proc readFrame*(
   ## nothing is read but its prefix. ProtocolError INVALID_PARAMS is the last
   ## frame sealed, which `close` sends.
   ##
-  ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0383); G-TBD] A body that `sharedLimit`
+  ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0383); G1344] A body that `sharedLimit`
   ## has no room for, or that stops arriving (`progressWaitMs`, counted while
   ## this waits for input), ends the stream the same way with TRANSPORT_ERROR,
   ## as the local carrier's bounds do.
@@ -723,7 +723,7 @@ proc readFrame*(
       return err(s.engine.failure)
 
 proc expectFrame*(s: TlsStream, len: int): bool =
-  ## [SPEC TRANSPORT §8.6 (TRN-0381); G-TBD] Counts a frame of `len` bytes that
+  ## [SPEC TRANSPORT §8.6 (TRN-0381); G1344] Counts a frame of `len` bytes that
   ## is about to be read elsewhere and written here, a local leg's, in place of
   ## the one before it. False: `sharedLimit` has no room for it, or the stream
   ## has ended and gives nothing back any more.

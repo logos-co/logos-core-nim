@@ -43,7 +43,7 @@ const
     ## [G740; lcnTestHooks builds only] when set, each leg expects another
     ## operating-system identity than the Runtime's, for the mismatch test
   VerdictVar* = "LCN_REMOTE_TEST_VERDICT_MS"
-    ## [G-TBD; lcnTestHooks builds only] the verdict wait in place of
+    ## [G1343; lcnTestHooks builds only] the verdict wait in place of
     ## `VerdictWaitMs`, for the test of a verdict that comes too late
 
 type

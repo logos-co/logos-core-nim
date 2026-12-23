@@ -22,15 +22,15 @@ const
     ## [SPEC TRANSPORT §2.1, §8.4.3] 8 KiB frame-body maximum for the first frame
     ## in each direction of every Open Admission session.
   FirstPieceLen* = 16 * 1024
-    ## [IMPL; G-TBD] the most a frame's declared length reserves by itself, one
+    ## [IMPL; G1344] the most a frame's declared length reserves by itself, one
     ## TLS record; past it the body grows as its bytes arrive. A connection holds
     ## this much without drawing on `sharedLimit`, so that small frames still
     ## pass when others have used that up.
   ProgressLen* = 64 * 1024
-    ## [IMPL; G-TBD] what `progressWaitMs` asks for, less only at a frame's end
-  OpenProgressWaitMs* = 10_000 ## [IMPL; G-TBD] an Open Admission listener's
+    ## [IMPL; G1344] what `progressWaitMs` asks for, less only at a frame's end
+  OpenProgressWaitMs* = 10_000 ## [IMPL; G1344] an Open Admission listener's
   OpenSharedLimit* = 128 * 1024 * 1024
-    ## [IMPL; G-TBD] an Open Admission listener's `sharedLimit`: four frames of
+    ## [IMPL; G1344] an Open Admission listener's `sharedLimit`: four frames of
     ## 16 MiB relayed at once
   SigAlgMlDsa65* = 0x0905'u16
     ## [SPEC TRANSPORT §8.4] `mldsa65` (draft-ietf-tls-mldsa-06 / FIPS 204): the
@@ -123,12 +123,12 @@ type
       ## (used for Open Admission Control connections so separate provider
       ## traffic does not allow an idle timeout to kill the admission).
     sharedLimit*: int
-      ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0379); G-TBD] When non-zero, the
+      ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0379); G1344] When non-zero, the
       ## bytes of Transport input and output that all connections of one listener
       ## may hold together, beyond `FirstPieceLen` each. A frame that does not
       ## fit ends its own connection.
     progressWaitMs*: int
-      ## [SPEC TRANSPORT §8.6 (TRN-0378); G-TBD] When non-zero, how long a frame
+      ## [SPEC TRANSPORT §8.6 (TRN-0378); G1344] When non-zero, how long a frame
       ## body being read, or output being sent, may take for its next
       ## `ProgressLen` bytes before the connection is given up: what holds
       ## `sharedLimit` has to move.

@@ -2105,6 +2105,79 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   sound and no D9 stop; built in part 5-2b (I99; `test_remote_tls` "[TRN-0220] … [IMPL-DECISION G328]"
   and "[TRN-0221] [IMPL-DECISION G328] a server sends no Transport data before its check passed").
 
+### G1340 — A TLS connection ends at `notAfter` by two clocks, and its peer is judged again when it is registered
+- **Kind:** IMPL · **Specs:** TRANSPORT §8.4 (TRN-0462 to TRN-0464). **Reports:** V7, V14. Beside G325 and D33.
+- **Decision:**
+  - The deadline of a connection is the earlier `notAfter` of the peer's chain and of this side's own certificate. It
+    is set once, when the connection starts, on the wall clock and on a monotonic one, and whichever ends first ends
+    the connection. A wall clock set back does not extend it. The monotonic deadline is at most 100 years away, so
+    that the timer does not overflow.
+  - The peer check runs a second time, on the chain the handshake authenticated, at the moment the stream enters the
+    registry that a trust update sweeps, with no wait between the two. A peer revoked during its handshake is refused.
+- **Tests:** `test_remote_tls`.
+- **Status:** built with fix round 513c, part 1 (I230).
+
+### G1341 — Each connection of a remote listener frees its own place
+- **Kind:** IMPL · **Specs:** TRANSPORT §8.6 (TRN-0379).
+- **Description:** the accept loops gave each connection's task a callback that named the loop's own variable, which all
+  of them share. A connection that ended freed the place of the one accepted last, and when that one ended nothing was
+  freed. Connections open at the same time so left places taken for good, until the listener had reached
+  `maxConnections` and refused everybody until a restart. No credentials are needed for it: plain TCP connections that
+  overlap during their handshakes are enough. Every version from v0.1.0 to v0.7.0-rc has it.
+- **Decision:** each callback has a task of its own. Released versions get the fix alone, as v0.6.3 and v0.6.1.1 (the
+  owner, 2026-12-23: "Patch now").
+- **Tests:** `test_remote_tls`: overlapping connections, and handshakes that fail, each free their own place.
+- **Status:** built with fix round 513c, part 1 (I230).
+
+### G1342 — A revocation begins every close before it waits for one
+- **Kind:** IMPL · **Specs:** TRANSPORT §8.4 (TRN-0463, TRN-0465). **Reports:** V8.
+- **Decision:** a trust update, the close of a peer and the registry's sweeps begin the close of every connection they
+  affect and then wait for all of them together. A peer that does not read delays no other close. A connection that is
+  closing hands over no frame it had already read, and a Runtime Control loop looks at the mark before it takes one.
+- **Tests:** `test_remote_tls`.
+- **Status:** built with fix round 513c, part 1 (I230).
+
+### G1343 — Every wait of a remote Hello before its admission has an end
+- **Kind:** IMPL · **Specs:** TRANSPORT §8.6 (TRN-0378, TRN-0383), §3.2 (TRN-0276, TRN-0420); RUN-1295. **Reports:** V3;
+  Fable's review of part 1, R1 and R5. On G1200.
+- **Decision:**
+  - **The first frame:** the connection has `handshake_timeout_ms` once more for the whole of it, on mutual and on Open
+    Admission listeners. No byte extends it. Past it the connection is closed without a ProtocolError.
+  - **The Runtime's verdict:** 90 s (`VerdictWaitMs`), longer than an authority evaluation can take (60 s at most, and
+    the wait for a worker). A shorter bound would cut honest peers whenever the authority is slow. Past it the
+    connection is closed, and an admission that comes later is dropped with it.
+  - **The code at that limit** is MODULE_ERROR, since the check could not be completed. The Hello of an Open Admission
+    Control connection alone gets the uniform NOT_AUTHORISED; the listener tells it by the Hello's module name.
+- **Limit:** this implementation's own caller waits `handshake_timeout_ms` for the answer, 10 s by default. The 90 s
+  serve other callers. The listener does not look at a connection while it waits for the verdict, so a caller that has
+  left keeps its place until then.
+- **Tests:** `test_remote_tls`, `test_remote_open_admission`.
+- **Status:** built with fix round 513c, part 1 (I230).
+
+### G1344 — What the connections of a remote listener may hold in memory
+- **Kind:** IMPL · **Specs:** TRANSPORT §8.6 (TRN-0378, TRN-0379, TRN-0381, TRN-0383). **Reports:** N1; Fable's review of
+  part 1, R2 and R4. On I99.
+- **Decision:**
+  - **A declared length reserves at most 16 KiB** (`FirstPieceLen`), on every listener. The body then grows with what has
+    arrived, at most doubling, and each piece it leaves is erased. One frame may still be 16 MiB.
+  - **The connections of an Open Admission listener share 128 MiB** (`sharedLimit`) over frame bodies being read or in
+    use, a local leg's frame, and sealed output. Each connection has `FirstPieceLen` of its own beside it, so small
+    frames pass when the limit is used up. The connection whose frame does not fit is closed.
+  - **An output buffer counts at its largest until it is empty,** because it keeps that size. An empty one that had grown
+    past 16 KiB is replaced.
+  - **What holds the limit has to move:** a frame body or output that does not bring its next 64 KiB in 10 s ends its
+    connection (`progressWaitMs`).
+  - **Mutual listeners** get neither the shared limit nor the progress bound: an enrolled peer on a slow link is an
+    honest one, and revocation is the tool against another.
+- **Limits:**
+  - Four slow readers of 16 MiB answers can hold the whole limit for about 43 minutes. Meanwhile every relayed answer
+    over 8 KiB fails on that listener; Runtime Control still passes. A limit per source prefix, and the defaults, go to
+    the owner with the settings for public providers.
+  - Not counted: a frame on its way between the listener and the Runtime, up to 64 KiB per connection on their way to the
+    socket, and what an allocator adds to an output buffer.
+- **Tests:** `test_remote_tls`; the operator's text is in REMOTE.md and CONFORMANCE.md.
+- **Status:** built with fix round 513c, part 1 (I230).
+
 ## 6. Runtime, lifecycle and system services
 
 ### G48 — Engine-originated calls that have no module consumer
@@ -4928,6 +5001,95 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Decision:** Retires `logos-core-nim`'s legacy `src/logos_core/host/view_host_sandbox.{c,h}`, `tests/test_view_host_sandbox.nim`, `tests/support/viewhostprobe.c`, Nix outputs `packages.view-host-sandbox` / `checks.view-host-sandbox-link`, and all Basecamp/Qt doc and test-fixture references from core (replaced by generic `lcn_member_sandbox` + `resource_folders` + `display`, `G1117`–`G1120`, `G1133`–`G1137`). Strictly honors the `D32` `98328ef0` boundary (`P6-C7`): `logosd-nim`'s `ui_views` / `basecamp_view` / `view-pairs` (and Basecamp's `ViewPairs` / `app-stage2` client half) remain intact in Stage R-B until the spec owner answers `98328ef0`.
 - **Tests:** `NC-P6-13` zero-Basecamp/Qt layering grep, full core lints & Nix checks.
 - **Status:** built 2026-12-18 (Phase 6 `WS6-6` Stage R-A, I225).
+
+### G1345 — Opening a remote route: what is read before a wait is checked again after it
+- **Kind:** IMPL · **Specs:** RUNTIME §9.3.8, §9.3.13, §9.3.16; CA §8 (an invalidated allow authorizes nothing);
+  TRANSPORT §8.1.1. **Reports:** V5, V21, V22, V26.
+- **Decision:** there are eleven waits between the look at the route and its first call. Three places hold the rule for
+  all of them.
+  - **Taking the ticket** is refused, with the ticket unspent and nothing claimed, when the route's revision, its
+    invocation binding or the authority changed since the evaluation. The opening then starts over, at most 8 times
+    (`OpenTries`, as the engine's `MaxPasses`), and ends in NOT_READY: a route that kept changing is no authorization
+    failure. Every try asks the authority again.
+  - **Entering the engine** (`rqEnterSrcRoute`) comes before the dial, so that a policy change, a revocation or the
+    route's end finds the route from there on. A decision that is overtaken already is queued for evaluation, and no
+    call passes before its answer.
+  - **Recording the session** binds it to the address dialed and to the bound its own ticket came with.
+- **After a refused dial** the opening starts over if a renewal left another ticket meanwhile: the target refuses the
+  older one, and the route stays ready.
+- **At the target** a ticket whose decision a renewal has replaced is refused at its first Hello.
+- **Limits:**
+  - With a decision overtaken between the ticket and the engine, the endpoint is contacted, and the ticket offered,
+    before the new decision is known.
+  - An opening that ends before its Hello loses its ticket; the consumer renews the route.
+  - The end of an opening is not told apart from that of a later one of the same route.
+  - The local Hello of a route in the same Runtime does not compare its ticket's decision.
+- **Tests:** `tests/support/openraces.nim`, one table of five waits by six changes, for a consumer in the Runtime's
+  process (`test_remote_source`) and for a hosted one (`test_hosted_routes`); the replaced ticket in
+  `test_remote_source`, `test_remote_routes` and `test_remote_open_admission`.
+- **Status:** built with fix round 513c, part 2 (I230).
+
+### G1346 — A remote route's expiry is that of its newest revision
+- **Kind:** IMPL · **Specs:** RUNTIME §9.3.16; TRANSPORT §3.5. **Reports:** V22.
+- **Decision:** the source actor numbers every replacement of a route's record, and every expiry it gives the engine
+  carries that number. The engine takes an expiry only if its revision is not older than the one it has, so an opening
+  that began before a renewal cannot put the old expiry back. The session opened with the older ticket keeps that
+  ticket's bound, unless a `SessionRenewal` continues it.
+- **Limit:** the record of a replayed renewal is taken with the revision held, so its older expiry can replace a newer
+  one until the next renewal.
+- **Tests:** `openraces.nim`, the renewal to a later expiry at all five waits.
+- **Status:** built with fix round 513c, part 2 (I230).
+
+### G1347 — What a remote result must hold before anything of it is kept or contacted
+- **Kind:** IMPL · **Specs:** RUNTIME §9.3.9.2, §9.3.10, §9.3.13, §9.3.16. **Reports:** V10, V23, V24.
+- **Decision:** every inconsistency is TRANSPORT_ERROR. Nothing of the result is kept, a route already held keeps its
+  record and its ticket, and no endpoint the result names is contacted. All routes of a result are checked first.
+  - **Against the binding:** the consumer reference, the responding Runtime as the provider's and the descriptor's, the
+    admission profile, and under Open Admission the admitted export.
+  - **Against what is held:** a route identifier held already must be the same route (provider, contract, access,
+    association). A route returned twice in one result is an inconsistent result.
+  - **Continuations:** a target names its Runtime and its provider, and its address uses Mutual Runtime Enrollment. A quic
+    address with Mutual Runtime Enrollment meets this; this implementation cannot reach it, so it stays NOT_READY
+    "remote-unreachable".
+  - **Open Admission replays:** a replayed record is kept with its association, so that a renewal over an association
+    that ended is NOT_AUTHORISED and not forwarded as a Mutual one.
+- **Not done:** a refused result does not close the routes at the target. The spec asks for no close, and the identifiers
+  come from the result just refused; they end with their expiry.
+- **Limit:** a result is not compared with its request: the contract, the provider and the number of routes asked for.
+- **Tests:** `test_remote_source`, `test_remote_continuations`, `test_remote_open_admission`.
+- **Status:** built with fix round 513c, part 2 (I230).
+
+### G1348 — What a lost connection and a local refusal answer
+- **Kind:** IMPL · **Specs:** TRANSPORT §3.2, §7; RUNTIME §7.5; INTERFACE §2.5. **Amends:** I54 and I83 (a refused
+  Subscribe or Unsubscribe is no `evLocalFailure`). **Reports:** V9, V25.
+- **Decision:**
+  - **Calls in flight** on an Open Admission association that ends, for whatever reason, get TRANSPORT_ERROR, as on a
+    Mutual binding: their connection closed and their outcome is not known. Its routes still end revoked, and a later
+    operation is NOT_AUTHORISED.
+  - **A Subscribe or Unsubscribe refused locally** is an `evSubscription` with a failure, which reaches its own
+    subscriber. A connection numbers calls and subscriptions apart, so the `evLocalFailure` used before could fail an
+    unrelated call.
+  - **A connection that is gone** when an admitted operation reaches the I/O thread is TRANSPORT_ERROR, not NOT_READY:
+    in the I/O layer for subscriptions (`refusedSub`, `transport/io/caller.nim`) and in the engine for calls
+    (`linkLocalFailure`, `runtime/engine.nim`).
+  - **An Unsubscribe refused because the provider had ended the subscription** is LOGOS_OK: the subscription is over,
+    as asked. Before, the caller waited for its deadline.
+- **Limit:** the crossing of an Unsubscribe with the provider's end has no test.
+- **Tests:** `test_remote_open_admission` (V9), `test_transported`, `test_hosted_routes`, `test_transport_io` (V25).
+- **Status:** built with fix round 513c, part 2 (I230).
+
+### G1349 — An admission that ends before its answer arrives
+- **Kind:** IMPL · **Specs:** RUNTIME §9.3.9.
+- **Decision:**
+  - The engine can end an admission while its answer is still on the way to the listener's connection. A close that finds
+    no connection with its token is kept by every connection still being admitted, until that connection's own answer.
+    If its own admission is among them it is closed, not answered as admitted. Only connections without an admission
+    hold such tokens, and each drops them at its answer, so the memory is bounded by them.
+  - The limits of live Open Admission associations are checked again after the evaluation, before the admission is made:
+    Hellos evaluated side by side cannot pass them together. The one refused gets the uniform NOT_AUTHORISED.
+- **Limit:** the lost close of a provider session has no test of its own; it is the same check as for the two others.
+- **Tests:** `test_remote_open_admission` (both).
+- **Status:** built with fix round 513c, part 2 (I230).
 
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
@@ -21448,6 +21610,16 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1315–G1319 | Phase 6 downstream Qt-host & Basecamp Windows decisions (cross-repo index) | IMPL | 6 |
 | G1320 | Mobile `direct_static` post-C3/Phase 6 verification & scope boundary | IMPL | 6 |
 | G1321 | Stage R-A legacy removal (`view_host_sandbox` retired from core; `98328ef0` Stage R-B boundary) | IMPL | 6 |
+| G1340 | A TLS connection ends at `notAfter` by two clocks, and its peer is judged again when it is registered | IMPL | 5 |
+| G1341 | Each connection of a remote listener frees its own place | IMPL | 5 |
+| G1342 | A revocation begins every close before it waits for one | IMPL | 5 |
+| G1343 | Every wait of a remote Hello before its admission has an end | IMPL | 5 |
+| G1344 | What the connections of a remote listener may hold in memory | IMPL | 5 |
+| G1345 | Opening a remote route: what is read before a wait is checked again after it | IMPL | 6 |
+| G1346 | A remote route's expiry is that of its newest revision | IMPL | 6 |
+| G1347 | What a remote result must hold before anything of it is kept or contacted | IMPL | 6 |
+| G1348 | What a lost connection and a local refusal answer | IMPL | 6 |
+| G1349 | An admission that ends before its answer arrives | IMPL | 6 |
 
 ---
 

@@ -200,7 +200,7 @@ proc readLeg*(
   ## The leg's next frame body; none at its end, a failure, or a length over
   ## `limit`. [SPEC TRANSPORT l.367-368 (TRN-0054, TRN-0055)] Nothing of such a
   ## body is read, and ProtocolError INVALID_PARAMS goes back; the caller closes.
-  ## [G-TBD] A frame to be written to `onward` is counted there before it is
+  ## [G1344] A frame to be written to `onward` is counted there before it is
   ## allocated; none when it has no room for it.
   if onward != nil:
     discard onward.expectFrame(0)

@@ -27,7 +27,7 @@ credential), §6c (durable disables) and §10 (remote surfaces).
   floor catches a clock reset to the epoch, not one a few days off. There is no skew tolerance, and
   `TlsStream.armCertExpiry` enforces continuous `notAfter` expiry on every open connection, closing it no
   later than own or peer certificate `notAfter` (`TRANSPORT §8.4`), by the wall clock or by a monotonic one
-  started with the connection, whichever ends first: a wall clock set back does not extend it (G-TBD).
+  started with the connection, whichever ends first: a wall clock set back does not extend it (G1340).
   Certificate validity, decision expiry and
   route deadlines rest on that one clock, each read on its own: the last two are also held on a monotonic
   clock ([HOST-CONFIG.md](HOST-CONFIG.md), "Under `capability-authority`"), and the floor is the

@@ -25,7 +25,7 @@ when defined(windows):
 export results, chronos, carrier, failfold, leg, stream, trust, params, signing
 
 const VerdictWaitMs* = 90_000
-  ## [IMPL; G-TBD] How long a Hello waits for the Runtime's verdict. Longer than
+  ## [IMPL; G1343] How long a Hello waits for the Runtime's verdict. Longer than
   ## an authority evaluation can take: its deadline is 60 s at most
   ## (`authority.evaluation_deadline_ms`), and the rest is for its wait for a
   ## worker. A shorter one would cut honest peers whenever the authority is slow.
@@ -56,7 +56,7 @@ type
     legLimit*: uint32 ## [G414] the largest frame a leg may relay: the peer's
     closeWaitMs*: int
     firstFrameMs: int
-      ## [SPEC TRANSPORT §8.6 (TRN-0378); G-TBD] how long a connection may take
+      ## [SPEC TRANSPORT §8.6 (TRN-0378); G1343] how long a connection may take
       ## for its whole first frame: `handshakeTimeoutMs` again
     verdictWaitMs*: int ## `VerdictWaitMs`; only a test sets another
     conns: Table[uint64, ListenerConn]
@@ -122,7 +122,7 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
   ## One accepted, authenticated connection: its Hello judged by the Runtime,
   ## then its frames relayed. The listener closes the stream when this returns.
   ##
-  ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0383); G-TBD] Until the Hello is
+  ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0383); G1343] Until the Hello is
   ## admitted each wait has an end, so that no peer holds a connection's place
   ## without one. The first frame's is one deadline for the whole of it, which
   ## no byte moves; past it the connection is closed without a ProtocolError
@@ -263,7 +263,7 @@ proc startAdopted*(
 ): Result[ListenerCore, string] =
   var cfg = cfg
   if openAdmission:
-    # [SPEC TRANSPORT §8.6 (TRN-0379); G-TBD] Strangers share one memory limit.
+    # [SPEC TRANSPORT §8.6 (TRN-0379); G1344] Strangers share one memory limit.
     if cfg.sharedLimit == 0:
       cfg.sharedLimit =
         max(OpenSharedLimit, 2 * int(max(cfg.frameLimit, cfg.peerFrameLimit)))
