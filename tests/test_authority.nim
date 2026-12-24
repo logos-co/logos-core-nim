@@ -692,6 +692,28 @@ suite "cap.policy: load, names and revisions":
     )
     check loadPolicy(issuedIssue).error.contains("issued")
 
+  test "[SPEC CA §3.4] a remote-trust rule without remote_runtime or profile covers every one; a named Runtime is a UUIDv4 and not this one":
+    const
+      Peer = "11111111-1111-4111-8111-111111111111"
+      Own = "22222222-2222-4222-8222-222222222222"
+    let refresh = @[LcnApRemoteTrustActionsLIChoiceKind.Refresh]
+
+    proc loads(r: LcnApRule): Result[Policy, string] =
+      loadPolicy(policyBytes(@[r]), runtimeId = Own)
+
+    check loads(allowRule(anyone(), @[rtPattern(refresh)])).isOk
+    check loads(allowRule(anyone(), @[rtPattern(refresh, runtime = Peer)])).isOk
+    check loads(allowRule(anyone(), @[rtPattern(refresh, runtime = "rt-9")])).error
+      .contains("UUIDv4")
+    check loads(allowRule(anyone(), @[rtPattern(refresh, runtime = Own)])).error
+      .contains("names this Runtime")
+    # A target-denied rule names its target: here the record's Runtime.
+    let targetDenied = Opt.some(LcnApDenyCodeChoiceKind.Target_denied)
+    check loads(denyRule(anyone(), @[rtPattern(refresh)], targetDenied)).error.contains(
+      "names no target"
+    )
+    check loads(denyRule(anyone(), @[rtPattern(refresh, runtime = Peer)], targetDenied)).isOk
+
   test "[CAP-0160] a restart with a changed digest is the next revision with one policy-change record at changed_at":
     let p1 = policyBytes(@[alphaCalls(), inspectRule(anyone(), policyChanges = true)])
     var e = open(p1)
@@ -1670,6 +1692,53 @@ suite "cap.evaluate: decisions":
     check e.evaluate("m-a", @[reqEvent(mscEv)]).decisionOf.denialOf ==
       DenialKind.Consumer_denied
     e.close()
+
+  test "[SPEC CA §3.4] remote trust changes: each decision is for one record and one action, a deny rule wins, and each is recorded":
+    const
+      Peer1 = "11111111-1111-4111-8111-111111111111"
+      Peer2 = "22222222-2222-4222-8222-222222222222"
+      Tls = "logos.remote.tls-tcp"
+      Open = "logos.remote.open.tls-tcp"
+    type Act = LcnApRemoteTrustActionsLIChoiceKind
+    let b = subject(instances = @["m-b"])
+    var e = open(
+      policyBytes(
+        @[
+          allowRule(b, @[rtPattern(@[Act.Refresh, Act.Revoke])]),
+          allowRule(b, @[rtPattern(@[Act.Provision], runtime = Peer1, profile = Tls)]),
+          denyRule(b, @[rtPattern(@[Act.Revoke], runtime = Peer2)]),
+          inspectRule(anyone(), audit = Opt.some(targetSelf())),
+        ]
+      )
+    )
+    defer:
+      e.close()
+
+    proc change(runtime, profile: string, action: RtActionKind): Scope =
+      toScope(
+        RemoteTrustScope(
+          remote_runtime: runtime, profile: profile, actions: @[RtAction(kind: action)]
+        )
+      )
+
+    for (runtime, profile, action, allow) in [
+      (Peer1, Tls, RtActionKind.Refresh, true),
+      (Peer2, Open, RtActionKind.Refresh, true),
+      (Peer1, Tls, RtActionKind.Provision, true),
+      (Peer1, Open, RtActionKind.Provision, false),
+      (Peer2, Tls, RtActionKind.Provision, false),
+      (Peer1, Tls, RtActionKind.Revoke, true),
+      (Peer2, Tls, RtActionKind.Revoke, false),
+    ]:
+      checkpoint runtime & " " & profile & " " & $action
+      let s = change(runtime, profile, action)
+      let d = e.evaluate("m-b", @[s]).decisionOf
+      check d.allowed == allow
+      if allow:
+        # The rule is wide, the decision is not: it names the record's key.
+        check same(d.allowed_scopes.get, @[s])
+    check e.query("m-b").len == 7
+    check not e.evaluate("m-a", @[change(Peer1, Tls, RtActionKind.Refresh)]).decisionOf.allowed
 
 # cap.permissions --------------------------------------------------------------------------
 

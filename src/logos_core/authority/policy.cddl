@@ -147,11 +147,13 @@ lcn.ap_permission = {
   ? constraints: bstr .size (1..1048576),
 }
 
-; [SPEC CA §3.4] Remote Runtime trust record management scope.
+; [SPEC CA §3.4] Changes to remote trust records. A rule without remote_runtime
+; covers every other Runtime, one without profile every transport profile; a
+; requested scope always names both.
 lcn.ap_remote_trust = {
   kind: "remote-trust",
-  remote_runtime: tstr .size (1..128),
-  profile: tstr .size (1..128),
+  ? remote_runtime: tstr .size (1..128),
+  ? profile: tstr .size (1..128),
   actions: [* ("provision" / "refresh" / "revoke")],
 }
 

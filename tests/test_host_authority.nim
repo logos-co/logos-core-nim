@@ -241,6 +241,93 @@ suite "run.host-api: under 8a's Capability Authority (I85; C9)":
     unwireAuthority(dir / "state" / CaAssignment)
     freeSharedFacts(f)
 
+# Remote trust changes ---------------------------------------------------------------------
+
+proc trustConfig(dir, runtimeId: string, peer2: string): LcnAppConfig =
+  ## The orchestrator may refresh and revoke any record except `peer2`'s, and
+  ## start the meter, which has no remote-trust rule.
+  type Act = policy_types.LcnApRemoteTrustActionsLIChoiceKind
+  let orch = subject(modules = @["client_module"])
+  let start = @[policy_types.LcnApModuleExecutionActionsLIChoiceKind.Start]
+  let bytes = policyBytes(
+    @[
+      allowRule(orch, @[rcPattern()]),
+      allowRule(orch, @[mePattern(subject(instances = @[Meter]), start)]),
+      allowRule(orch, @[rtPattern(@[Act.Refresh, Act.Revoke])]),
+      denyRule(orch, @[rtPattern(@[Act.Revoke], runtime = peer2)]),
+    ]
+  )
+  result = h4Config(dir)
+  result.runtime.runtime_instance_id = Opt.some(runtimeId)
+  result.policy.arm_Capability_authority.policy =
+    host_config_types.LcnAuthorityPolicy.fromCbor(decodeCbor(bytes).tryGet).tryGet
+
+suite "run.host-api: remote trust changes under 8a's Capability Authority (CA §3.4)":
+  test "[SPEC CA §3.4] [SPEC RUNTIME §9] runtimeAuthorizeRemoteTrust asks for each change, refuses all for one denial, and answers NOT_READY without an authority":
+    const
+      Own = "33333333-3333-4333-8333-333333333333"
+      Peer1 = "11111111-1111-4111-8111-111111111111"
+      Peer2 = "22222222-2222-4222-8222-222222222222"
+      Tls = "logos.remote.tls-tcp"
+    let dir = work / "trust"
+    let rt = create(trustConfig(dir, Own, Peer2))
+
+    proc change(
+        runtimeId: string, action: RemoteTrustAction, profile = Tls
+    ): RemoteTrustChange =
+      RemoteTrustChange(runtimeId: runtimeId, profile: profile, action: action)
+
+    proc ask(consumer: string, changes: varargs[RemoteTrustChange]): ErrorCode =
+      let r = runtimeAuthorizeRemoteTrust(rt, consumer, changes)
+      if r.isOk: ecOk else: r.error.code
+
+    check ask(Orch, change(Peer1, rtaRefresh)) == ecNotReady # not started
+    check rt.register("client", clientTable()) == ecOk
+    check rt.register("meter", meterModuleStaticSymbols()) == ecOk
+    check runtimeStart(rt).ec == ecOk
+    defer:
+      rt.shutDown()
+    let e = engineOf(rt)
+    let orch = latestClient()
+    # No authority is bound yet: nothing decides, nothing is allowed.
+    check ask(Orch, change(Peer1, rtaRefresh)) == ecNotReady
+    check orch.lifecycle("start_module", "logos_capability_authority", Opt.some(Ca)).code ==
+      ecOk
+    check e.authorityBound()[0]
+
+    check ask(Orch, change(Peer1, rtaRefresh)) == ecOk
+    check ask(Orch, change(Peer1, rtaRevoke), change(Peer2, rtaRefresh)) == ecOk
+    check ask(Orch, change(Peer1, rtaProvision)) == ecNotAuthorised # no rule
+    check ask(Orch, change(Peer2, rtaRevoke)) == ecNotAuthorised # denied
+    check ask(Orch, change(Peer1, rtaRefresh), change(Peer2, rtaRevoke)) ==
+      ecNotAuthorised
+
+    # Every change is a decision of the authority's own, never a kept one.
+    var ids: seq[string]
+    for a in e.answers():
+      if a.request.action == aaRemoteTrust and a.source == psAuthority and
+          a.outcome in {azAllow, azDeny}:
+        check a.decisionId notin ids
+        ids.add(a.decisionId)
+    check ids.len == 7
+
+    # The consumer is a running instance of this Runtime, never the host.
+    check ask("", change(Peer1, rtaRefresh)) == ecInvalidParams
+    check ask("nobody", change(Peer1, rtaRefresh)) == ecInvalidParams
+    check ask(Meter, change(Peer1, rtaRefresh)) == ecInvalidParams # not running
+    check orch.lifecycle("start_module", "meter_module", Opt.some(Meter)).code == ecOk
+    check e.reaches(Meter, msReady)
+    check ask(Meter, change(Peer1, rtaRefresh)) == ecNotAuthorised
+
+    check ask(Orch, change("rt-9", rtaRefresh)) == ecInvalidParams
+    check ask(Orch, change(Own, rtaRefresh)) == ecInvalidParams
+    check ask(Orch, change(Peer1, rtaRefresh, profile = "")) == ecInvalidParams
+    check ask(Orch) == ecOk # nothing to change
+
+    # The authority gone: no decision, so NOT_READY, and never an allow.
+    check e.stop(Ca).isOk
+    check ask(Orch, change(Peer1, rtaRefresh)) == ecNotReady
+
 # H6 -------------------------------------------------------------------------------------
 
 const Meter2 = "meter-2"

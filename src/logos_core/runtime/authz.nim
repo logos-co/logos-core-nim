@@ -66,6 +66,10 @@ type
     aaAdmission = "admission"
       ## [SPEC CA §3.6; RUNTIME §9.3.9.1; PLAN-C1] target-side Open Admission
       ## evaluation (`admission_scope` for an `admission_reference` consumer)
+    aaRemoteTrust = "remote-trust"
+      ## [SPEC CA §3.4; RUNTIME §9] one change to a remote trust record that a
+      ## module asks the host for: `operation` is `provision`, `refresh` or
+      ## `revoke`, `targetRuntime` and `profile` are the record's key
 
   PolicySource* = enum
     psInternal = "internal" ## host config `allow-all`, or the test rules
@@ -92,7 +96,9 @@ type
     provider*: string ## the provider record, when the request concerns one
     targetRuntime*: string
       ## [SPEC RUNTIME §9.3.8] outbound `connect_remote` / remote-use target
-      ## Runtime id; empty for local Runtime Control
+      ## Runtime id; empty for local Runtime Control. `aaRemoteTrust`: the
+      ## record's Runtime
+    profile*: string ## `aaRemoteTrust`: the record's transport profile
     binding*: seq[byte]
       ## [SPEC CA §3.7; PLAN-C1] canonical deterministic-CBOR
       ## `logos.capability_authority.remote_binding_input` for `aaRemoteUse`
@@ -284,7 +290,7 @@ func key*(q: AuthzRequest): string =
     hexOf(q.declaration) & "\x1F" & hexOf(q.access) & "\x1F" & $q.providerSelector &
     "\x1F" & $q.renewal & "\x1F" & $q.filters & "\x1F" & q.package & "\x1F" & q.version &
     "\x1F" & q.artifact & "\x1F" & q.placement & "\x1F" & q.hostGroup & "\x1F" &
-    $q.groupDefRev
+    $q.groupDefRev & "\x1F" & q.profile
 
 proc retain*(a: var Authorizer, answer: AuthzAnswer) =
   ## Keeps one answer for observation, the oldest dropped first.

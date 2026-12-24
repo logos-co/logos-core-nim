@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.authority-policy.v1: the Capability Authority\'s policy input\x0A; (BCP l.365; DECISIONS I84). One Logos deterministic-CBOR lcn.authority_policy\x0A; value. docs/AUTHORITY-POLICY.md documents each rule.\x0A;\x0A; Every array is a set: strictly ascending by its elements\' deterministic-CBOR\x0A; bytes, with no duplicates (CA l.133-140 applied to this input), and non-empty,\x0A; except a method or event list, which permits none of that kind when empty\x0A; (CA l.129). The checks the schema cannot express (order, non-empty arrays, the\x0A; source pattern, bounds, names that resolve, restricted declarations, a\x0A; target-denied rule that names no target) are applied when the policy is\x0A; loaded (authority/policy.nim).\x0A\x0Alcn.authority_policy = {\x0A  format: \"logos-core-nim.authority-policy.v1\",\x0A  source: tstr .size (1..128),\x0A  ? decision_validity_ms: uint64,\x0A  ? remote_use_decision_ttl_ms: uint64,\x0A  ? audit: { ? records: uint64, ? admission_records: uint64 },\x0A  rules: [* lcn.ap_rule],\x0A}\x0A\x0Alcn.ap_rule = lcn.ap_allow / lcn.ap_deny / lcn.ap_issue / lcn.ap_revoke / lcn.ap_inspect\x0A\x0Alcn.ap_allow = {\x0A  kind: \"allow\",\x0A  subject: lcn.ap_subject,\x0A  scopes: [* lcn.ap_scope],\x0A  ? commitment: lcn.ap_commitment,\x0A}\x0A\x0Alcn.ap_deny = {\x0A  kind: \"deny\",\x0A  subject: lcn.ap_subject,\x0A  scopes: [* lcn.ap_scope],\x0A  ? code: \"consumer-denied\" / \"target-denied\",\x0A}\x0A\x0Alcn.ap_issue = {\x0A  kind: \"issue\",\x0A  subject: lcn.ap_subject,\x0A  targets: lcn.ap_target,\x0A  scopes: [* lcn.ap_scope],\x0A  ? max_validity_ms: uint64,\x0A}\x0A\x0Alcn.ap_revoke = {\x0A  kind: \"revoke\",\x0A  subject: lcn.ap_subject,\x0A  targets: lcn.ap_target,\x0A}\x0A\x0Alcn.ap_inspect = {\x0A  kind: \"inspect\",\x0A  subject: lcn.ap_subject,\x0A  ? grants: lcn.ap_target,\x0A  ? audit: lcn.ap_target,\x0A  ? policy_changes: true,\x0A}\x0A\x0A; G47 facts. Fields AND, list entries OR. [G415; owner decision B5, item O1 (a)]\x0A; A subject that names no Runtime matches local instances only; a consumer of\x0A; another Runtime (a forwarded consumer, RUNTIME l.1685-1699) is matched only by\x0A; a subject whose runtimes names that Runtime, and only while that Runtime is\x0A; actively enrolled. So {} matches any local instance. runtimes holds lowercase\x0A; UUIDv4 Runtime ids, never this Runtime\'s own, and is never combined with\x0A; modules, signers or packages, which a forwarded consumer does not carry. In an\x0A; inspect rule\'s grants and audit, a subject naming no Runtime covers the\x0A; records of every consumer, local and forwarded (O1\'s inspect choice (x)).\x0Alcn.ap_subject = {\x0A  ? runtimes: [* tstr .size (1..128)],\x0A  ? instances: [* tstr .size (1..128)],\x0A  ? modules: [* tstr .size (1..64)],\x0A  ? signers: [* bstr .size 48],\x0A  ? packages: [* tstr .size (1..128)],\x0A  ? admission: true,\x0A}\x0A\x0A; [G415] What provider selectors and the targets of runtime-control and\x0A; module-execution scopes name: this Runtime\'s own instances and providers\x0A; (RUNTIME l.1829, l.2541-2542), so no runtimes.\x0Alcn.ap_selector = {\x0A  ? instances: [* tstr .size (1..128)],\x0A  ? modules: [* tstr .size (1..64)],\x0A  ? signers: [* bstr .size 48],\x0A  ? packages: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ap_target = lcn.ap_subject / \"self\" / \"issued\"\x0A\x0Alcn.ap_scope =\x0A  lcn.ap_provider_access / lcn.ap_runtime_control / lcn.ap_module_execution /\x0A  lcn.ap_remote_trust / lcn.ap_remote_use / lcn.ap_admission /\x0A  lcn.ap_permission\x0A\x0Alcn.ap_provider_access = {\x0A  kind: \"provider-access\",\x0A  contract: logos.schema_commitment / \"capability-authority\" / \"runtime-control\",\x0A  actions: [* lcn.ap_action],\x0A  ? providers: lcn.ap_selector,\x0A  ? access: lcn.ap_access,\x0A}\x0A\x0Alcn.ap_action =\x0A  \"discover\" / \"establish-route\" / \"renew-route\" / \"call\" / \"publish-event\" /\x0A  \"subscribe-event\"\x0A\x0Alcn.ap_access = {\x0A  ? methods: [* lcn.ap_decl],\x0A  ? publish_events: [* lcn.ap_decl],\x0A  ? subscribe_events: [* lcn.ap_decl],\x0A}\x0A\x0A; [G574] A runtime-control rule naming no `runtimes` covers this Runtime\x0A; only (never outbound connect_remote). `runtimes` holds lowercase UUIDv4\x0A; Runtime ids, never this Runtime\'s own, and permits outbound connect_remote\x0A; to those Runtimes when `methods`, `events` and `targets` are omitted\x0A; (a narrowed allow is refused by the source, and the load report names it;\x0A; a deny that specifies them is refused at load).\x0Alcn.ap_runtime_control = {\x0A  kind: \"runtime-control\",\x0A  ? methods: [* lcn.ap_decl],\x0A  ? events: [* lcn.ap_decl],\x0A  ? targets: lcn.ap_selector,\x0A  ? runtimes: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ap_module_execution = {\x0A  kind: \"module-execution\",\x0A  targets: lcn.ap_selector,\x0A  actions: [* (\"start\" / \"stop\")],\x0A  ? modes: [* (\"direct\" / \"local-transport\")],\x0A  ? placements: [* (\"process\" / \"sandbox\" / \"container\")],\x0A  ; [AMEND CA \xC2\xA73, \xC2\xA73.3] Absent = empty set on allow/issue (permits no host group);\x0A  ; absent on deny = matches both solo and host-group starts. When present,\x0A  ; modes MUST be [\"local-transport\"] and placements MUST be [\"process\"].\x0A  ? host_groups: [* tstr .size (1..128)],\x0A}\x0A\x0A; A permission scope (CA l.214-218; DECISIONS I93): the name, and the broadest\x0A; constraints allowed (one deterministic-CBOR value of the definition); without\x0A; constraints any conforming value. Both are checked against the selected\x0A; permission profile when the policy is loaded. A start is allowed only by one\x0A; rule holding its execution scope and every permission scope (G207).\x0Alcn.ap_permission = {\x0A  kind: \"permission\",\x0A  permission: tstr .size (1..128),\x0A  ? constraints: bstr .size (1..1048576),\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.4] Remote Runtime trust record management scope.\x0Alcn.ap_remote_trust = {\x0A  kind: \"remote-trust\",\x0A  remote_runtime: tstr .size (1..128),\x0A  profile: tstr .size (1..128),\x0A  actions: [* (\"provision\" / \"refresh\" / \"revoke\")],\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.6, \xC2\xA73.7; PLAN-C1; Owner A4] Exact remote listener address, export\x0A; reference, and remote binding input shapes matching logos.runtime / CA \xC2\xA73.\x0Alcn.ap_remote_address =\x0A  {\x0A    transport: \"tls-tcp\",\x0A    host: tstr .size (1..255),\x0A    port: uint16,\x0A    ? server_name: tstr .size (1..255),\x0A    profile: tstr .size (1..128),\x0A  } /\x0A  {\x0A    transport: \"quic\",\x0A    host: tstr .size (1..255),\x0A    port: uint16,\x0A    ? server_name: tstr .size (1..255),\x0A    profile: tstr .size (1..128),\x0A  }\x0A\x0Alcn.ap_export_reference = {\x0A  listener: lcn.ap_remote_address,\x0A  provider: tstr .size (1..128),\x0A}\x0A\x0Alcn.ap_remote_binding = {\x0A  runtime_instance_id: tstr .size (1..128),\x0A  address: lcn.ap_remote_address,\x0A  ? admission: lcn.ap_export_reference,\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.7; Owner A4] Source-side remote binding acquisition and continued\x0A; use. Containment is exact deterministic-CBOR equality of `binding`.\x0Alcn.ap_remote_use = {\x0A  kind: \"remote-use\",\x0A  binding: lcn.ap_remote_binding,\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.6] Target-side Open Admission scope (evaluate-only; prohibited in\x0A; issue rules and grants). `validity_ms` bounds the finite `valid_until` on allow.\x0Alcn.ap_admission = {\x0A  kind: \"admission\",\x0A  export: lcn.ap_export_reference,\x0A  ? validity_ms: uint64,\x0A}\x0A\x0A; a declaration root, or a name the contract\'s pinned schema resolves (only with\x0A; \"capability-authority\" or \"runtime-control\")\x0Alcn.ap_decl = bstr .size 32 / tstr .size (1..128)\x0A\x0A; logos.capability_authority.commitment_requirements, repeated (test_nimgen)\x0Alcn.ap_commitment = {\x0A  ? request: \"retain-root\",\x0A  ? response: \"retain-root\",\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.authority-policy.v1: the Capability Authority\'s policy input\x0A; (BCP l.365; DECISIONS I84). One Logos deterministic-CBOR lcn.authority_policy\x0A; value. docs/AUTHORITY-POLICY.md documents each rule.\x0A;\x0A; Every array is a set: strictly ascending by its elements\' deterministic-CBOR\x0A; bytes, with no duplicates (CA l.133-140 applied to this input), and non-empty,\x0A; except a method or event list, which permits none of that kind when empty\x0A; (CA l.129). The checks the schema cannot express (order, non-empty arrays, the\x0A; source pattern, bounds, names that resolve, restricted declarations, a\x0A; target-denied rule that names no target) are applied when the policy is\x0A; loaded (authority/policy.nim).\x0A\x0Alcn.authority_policy = {\x0A  format: \"logos-core-nim.authority-policy.v1\",\x0A  source: tstr .size (1..128),\x0A  ? decision_validity_ms: uint64,\x0A  ? remote_use_decision_ttl_ms: uint64,\x0A  ? audit: { ? records: uint64, ? admission_records: uint64 },\x0A  rules: [* lcn.ap_rule],\x0A}\x0A\x0Alcn.ap_rule = lcn.ap_allow / lcn.ap_deny / lcn.ap_issue / lcn.ap_revoke / lcn.ap_inspect\x0A\x0Alcn.ap_allow = {\x0A  kind: \"allow\",\x0A  subject: lcn.ap_subject,\x0A  scopes: [* lcn.ap_scope],\x0A  ? commitment: lcn.ap_commitment,\x0A}\x0A\x0Alcn.ap_deny = {\x0A  kind: \"deny\",\x0A  subject: lcn.ap_subject,\x0A  scopes: [* lcn.ap_scope],\x0A  ? code: \"consumer-denied\" / \"target-denied\",\x0A}\x0A\x0Alcn.ap_issue = {\x0A  kind: \"issue\",\x0A  subject: lcn.ap_subject,\x0A  targets: lcn.ap_target,\x0A  scopes: [* lcn.ap_scope],\x0A  ? max_validity_ms: uint64,\x0A}\x0A\x0Alcn.ap_revoke = {\x0A  kind: \"revoke\",\x0A  subject: lcn.ap_subject,\x0A  targets: lcn.ap_target,\x0A}\x0A\x0Alcn.ap_inspect = {\x0A  kind: \"inspect\",\x0A  subject: lcn.ap_subject,\x0A  ? grants: lcn.ap_target,\x0A  ? audit: lcn.ap_target,\x0A  ? policy_changes: true,\x0A}\x0A\x0A; G47 facts. Fields AND, list entries OR. [G415; owner decision B5, item O1 (a)]\x0A; A subject that names no Runtime matches local instances only; a consumer of\x0A; another Runtime (a forwarded consumer, RUNTIME l.1685-1699) is matched only by\x0A; a subject whose runtimes names that Runtime, and only while that Runtime is\x0A; actively enrolled. So {} matches any local instance. runtimes holds lowercase\x0A; UUIDv4 Runtime ids, never this Runtime\'s own, and is never combined with\x0A; modules, signers or packages, which a forwarded consumer does not carry. In an\x0A; inspect rule\'s grants and audit, a subject naming no Runtime covers the\x0A; records of every consumer, local and forwarded (O1\'s inspect choice (x)).\x0Alcn.ap_subject = {\x0A  ? runtimes: [* tstr .size (1..128)],\x0A  ? instances: [* tstr .size (1..128)],\x0A  ? modules: [* tstr .size (1..64)],\x0A  ? signers: [* bstr .size 48],\x0A  ? packages: [* tstr .size (1..128)],\x0A  ? admission: true,\x0A}\x0A\x0A; [G415] What provider selectors and the targets of runtime-control and\x0A; module-execution scopes name: this Runtime\'s own instances and providers\x0A; (RUNTIME l.1829, l.2541-2542), so no runtimes.\x0Alcn.ap_selector = {\x0A  ? instances: [* tstr .size (1..128)],\x0A  ? modules: [* tstr .size (1..64)],\x0A  ? signers: [* bstr .size 48],\x0A  ? packages: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ap_target = lcn.ap_subject / \"self\" / \"issued\"\x0A\x0Alcn.ap_scope =\x0A  lcn.ap_provider_access / lcn.ap_runtime_control / lcn.ap_module_execution /\x0A  lcn.ap_remote_trust / lcn.ap_remote_use / lcn.ap_admission /\x0A  lcn.ap_permission\x0A\x0Alcn.ap_provider_access = {\x0A  kind: \"provider-access\",\x0A  contract: logos.schema_commitment / \"capability-authority\" / \"runtime-control\",\x0A  actions: [* lcn.ap_action],\x0A  ? providers: lcn.ap_selector,\x0A  ? access: lcn.ap_access,\x0A}\x0A\x0Alcn.ap_action =\x0A  \"discover\" / \"establish-route\" / \"renew-route\" / \"call\" / \"publish-event\" /\x0A  \"subscribe-event\"\x0A\x0Alcn.ap_access = {\x0A  ? methods: [* lcn.ap_decl],\x0A  ? publish_events: [* lcn.ap_decl],\x0A  ? subscribe_events: [* lcn.ap_decl],\x0A}\x0A\x0A; [G574] A runtime-control rule naming no `runtimes` covers this Runtime\x0A; only (never outbound connect_remote). `runtimes` holds lowercase UUIDv4\x0A; Runtime ids, never this Runtime\'s own, and permits outbound connect_remote\x0A; to those Runtimes when `methods`, `events` and `targets` are omitted\x0A; (a narrowed allow is refused by the source, and the load report names it;\x0A; a deny that specifies them is refused at load).\x0Alcn.ap_runtime_control = {\x0A  kind: \"runtime-control\",\x0A  ? methods: [* lcn.ap_decl],\x0A  ? events: [* lcn.ap_decl],\x0A  ? targets: lcn.ap_selector,\x0A  ? runtimes: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ap_module_execution = {\x0A  kind: \"module-execution\",\x0A  targets: lcn.ap_selector,\x0A  actions: [* (\"start\" / \"stop\")],\x0A  ? modes: [* (\"direct\" / \"local-transport\")],\x0A  ? placements: [* (\"process\" / \"sandbox\" / \"container\")],\x0A  ; [AMEND CA \xC2\xA73, \xC2\xA73.3] Absent = empty set on allow/issue (permits no host group);\x0A  ; absent on deny = matches both solo and host-group starts. When present,\x0A  ; modes MUST be [\"local-transport\"] and placements MUST be [\"process\"].\x0A  ? host_groups: [* tstr .size (1..128)],\x0A}\x0A\x0A; A permission scope (CA l.214-218; DECISIONS I93): the name, and the broadest\x0A; constraints allowed (one deterministic-CBOR value of the definition); without\x0A; constraints any conforming value. Both are checked against the selected\x0A; permission profile when the policy is loaded. A start is allowed only by one\x0A; rule holding its execution scope and every permission scope (G207).\x0Alcn.ap_permission = {\x0A  kind: \"permission\",\x0A  permission: tstr .size (1..128),\x0A  ? constraints: bstr .size (1..1048576),\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.4] Changes to remote trust records. A rule without remote_runtime\x0A; covers every other Runtime, one without profile every transport profile; a\x0A; requested scope always names both.\x0Alcn.ap_remote_trust = {\x0A  kind: \"remote-trust\",\x0A  ? remote_runtime: tstr .size (1..128),\x0A  ? profile: tstr .size (1..128),\x0A  actions: [* (\"provision\" / \"refresh\" / \"revoke\")],\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.6, \xC2\xA73.7; PLAN-C1; Owner A4] Exact remote listener address, export\x0A; reference, and remote binding input shapes matching logos.runtime / CA \xC2\xA73.\x0Alcn.ap_remote_address =\x0A  {\x0A    transport: \"tls-tcp\",\x0A    host: tstr .size (1..255),\x0A    port: uint16,\x0A    ? server_name: tstr .size (1..255),\x0A    profile: tstr .size (1..128),\x0A  } /\x0A  {\x0A    transport: \"quic\",\x0A    host: tstr .size (1..255),\x0A    port: uint16,\x0A    ? server_name: tstr .size (1..255),\x0A    profile: tstr .size (1..128),\x0A  }\x0A\x0Alcn.ap_export_reference = {\x0A  listener: lcn.ap_remote_address,\x0A  provider: tstr .size (1..128),\x0A}\x0A\x0Alcn.ap_remote_binding = {\x0A  runtime_instance_id: tstr .size (1..128),\x0A  address: lcn.ap_remote_address,\x0A  ? admission: lcn.ap_export_reference,\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.7; Owner A4] Source-side remote binding acquisition and continued\x0A; use. Containment is exact deterministic-CBOR equality of `binding`.\x0Alcn.ap_remote_use = {\x0A  kind: \"remote-use\",\x0A  binding: lcn.ap_remote_binding,\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.6] Target-side Open Admission scope (evaluate-only; prohibited in\x0A; issue rules and grants). `validity_ms` bounds the finite `valid_until` on allow.\x0Alcn.ap_admission = {\x0A  kind: \"admission\",\x0A  export: lcn.ap_export_reference,\x0A  ? validity_ms: uint64,\x0A}\x0A\x0A; a declaration root, or a name the contract\'s pinned schema resolves (only with\x0A; \"capability-authority\" or \"runtime-control\")\x0Alcn.ap_decl = bstr .size 32 / tstr .size (1..128)\x0A\x0A; logos.capability_authority.commitment_requirements, repeated (test_nimgen)\x0Alcn.ap_commitment = {\x0A  ? request: \"retain-root\",\x0A  ? response: \"retain-root\",\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -232,8 +232,8 @@ type
   LcnApRemoteTrust* = object
     actions*: seq[LcnApRemoteTrustActionsLIChoice]
     kind*: string = "remote-trust"
-    profile*: string
-    remote_runtime*: string
+    profile*: Opt[string]
+    remote_runtime*: Opt[string]
 
   LcnApRemoteUse* = object
     binding*: LcnApRemoteBinding
@@ -1404,7 +1404,12 @@ proc fromChecked*(T: type LcnApRemoteTrustActionsLIChoice, v: CborValue): LcnApR
 
 proc stepEncLcnApRemoteTrust*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnApRemoteTrust](src)
-  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](4))
+  var n = 2
+  if x.profile.isSome:
+    inc n
+  if x.remote_runtime.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("actions")
@@ -1416,12 +1421,14 @@ proc stepEncLcnApRemoteTrust*(w: var EncWork, src: pointer, dst: ptr CborValue) 
   node.entries[k].key = cbor("kind")
   node.entries[k].value = cbor("remote-trust")
   inc k
-  node.entries[k].key = cbor("profile")
-  node.entries[k].value = cbor(x.profile)
-  inc k
-  node.entries[k].key = cbor("remote_runtime")
-  node.entries[k].value = cbor(x.remote_runtime)
-  inc k
+  if x.profile.isSome:
+    node.entries[k].key = cbor("profile")
+    node.entries[k].value = cbor(x.profile.get)
+    inc k
+  if x.remote_runtime.isSome:
+    node.entries[k].key = cbor("remote_runtime")
+    node.entries[k].value = cbor(x.remote_runtime.get)
+    inc k
 
 proc stepDecLcnApRemoteTrust*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnApRemoteTrust](dst)
@@ -1430,8 +1437,12 @@ proc stepDecLcnApRemoteTrust*(w: var DecWork, v: CborValue, dst: pointer) =
   r.actions.setLen(f72.items.len)
   for i73 in 0 ..< f72.items.len:
     w.later(stepDecLcnApRemoteTrustActionsLIChoice, f72.items[i73], addr r.actions[i73])
-  r.profile = v.lookup("profile").get.text
-  r.remote_runtime = v.lookup("remote_runtime").get.text
+  let f74 = v.lookup("profile")
+  if f74.isSome:
+    r.profile = Opt.some(f74.get.text)
+  let f75 = v.lookup("remote_runtime")
+  if f75.isSome:
+    r.remote_runtime = Opt.some(f75.get.text)
 
 proc toCbor*(x: LcnApRemoteTrust): CborValue =
   runEnc(stepEncLcnApRemoteTrust, addr x)
@@ -1456,8 +1467,8 @@ proc stepEncLcnApRemoteUse*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnApRemoteUse*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnApRemoteUse](dst)
   r[] = LcnApRemoteUse()
-  let f74 = v.lookup("binding").get
-  w.later(stepDecLcnApRemoteBinding, f74, addr r.binding)
+  let f76 = v.lookup("binding").get
+  w.later(stepDecLcnApRemoteBinding, f76, addr r.binding)
 
 proc toCbor*(x: LcnApRemoteUse): CborValue =
   runEnc(stepEncLcnApRemoteUse, addr x)
@@ -1485,10 +1496,10 @@ proc stepEncLcnApRevoke*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnApRevoke*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnApRevoke](dst)
   r[] = LcnApRevoke()
-  let f75 = v.lookup("subject").get
-  w.later(stepDecLcnApSubject, f75, addr r.subject)
-  let f76 = v.lookup("targets").get
-  w.later(stepDecLcnApTarget, f76, addr r.targets)
+  let f77 = v.lookup("subject").get
+  w.later(stepDecLcnApSubject, f77, addr r.subject)
+  let f78 = v.lookup("targets").get
+  w.later(stepDecLcnApTarget, f78, addr r.targets)
 
 proc toCbor*(x: LcnApRevoke): CborValue =
   runEnc(stepEncLcnApRevoke, addr x)
@@ -1557,27 +1568,27 @@ proc stepEncLcnApRuntimeControl*(w: var EncWork, src: pointer, dst: ptr CborValu
   var k = 0
   if x.events.isSome:
     node.entries[k].key = cbor("events")
-    let a77 = newCborArray(x.events.get.len)
-    node.entries[k].value = a77
-    for i78 in 0 ..< x.events.get.len:
-      w.later(stepEncLcnApDecl, addr x.events.get[i78], addr a77.items[i78])
+    let a79 = newCborArray(x.events.get.len)
+    node.entries[k].value = a79
+    for i80 in 0 ..< x.events.get.len:
+      w.later(stepEncLcnApDecl, addr x.events.get[i80], addr a79.items[i80])
     inc k
   node.entries[k].key = cbor("kind")
   node.entries[k].value = cbor("runtime-control")
   inc k
   if x.methods.isSome:
     node.entries[k].key = cbor("methods")
-    let a81 = newCborArray(x.methods.get.len)
-    node.entries[k].value = a81
-    for i82 in 0 ..< x.methods.get.len:
-      w.later(stepEncLcnApDecl, addr x.methods.get[i82], addr a81.items[i82])
+    let a83 = newCborArray(x.methods.get.len)
+    node.entries[k].value = a83
+    for i84 in 0 ..< x.methods.get.len:
+      w.later(stepEncLcnApDecl, addr x.methods.get[i84], addr a83.items[i84])
     inc k
   if x.runtimes.isSome:
     node.entries[k].key = cbor("runtimes")
-    let a85 = newCborArray(x.runtimes.get.len)
-    node.entries[k].value = a85
-    for i86 in 0 ..< x.runtimes.get.len:
-      a85.items[i86] = cbor(x.runtimes.get[i86])
+    let a87 = newCborArray(x.runtimes.get.len)
+    node.entries[k].value = a87
+    for i88 in 0 ..< x.runtimes.get.len:
+      a87.items[i88] = cbor(x.runtimes.get[i88])
     inc k
   if x.targets.isSome:
     node.entries[k].key = cbor("targets")
@@ -1587,28 +1598,28 @@ proc stepEncLcnApRuntimeControl*(w: var EncWork, src: pointer, dst: ptr CborValu
 proc stepDecLcnApRuntimeControl*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnApRuntimeControl](dst)
   r[] = LcnApRuntimeControl()
-  let f79 = v.lookup("events")
-  if f79.isSome:
+  let f81 = v.lookup("events")
+  if f81.isSome:
     r.events = Opt.some(default(seq[LcnApDecl]))
-    r.events.get.setLen(f79.get.items.len)
-    for i80 in 0 ..< f79.get.items.len:
-      w.later(stepDecLcnApDecl, f79.get.items[i80], addr r.events.get[i80])
-  let f83 = v.lookup("methods")
-  if f83.isSome:
+    r.events.get.setLen(f81.get.items.len)
+    for i82 in 0 ..< f81.get.items.len:
+      w.later(stepDecLcnApDecl, f81.get.items[i82], addr r.events.get[i82])
+  let f85 = v.lookup("methods")
+  if f85.isSome:
     r.methods = Opt.some(default(seq[LcnApDecl]))
-    r.methods.get.setLen(f83.get.items.len)
-    for i84 in 0 ..< f83.get.items.len:
-      w.later(stepDecLcnApDecl, f83.get.items[i84], addr r.methods.get[i84])
-  let f87 = v.lookup("runtimes")
-  if f87.isSome:
-    r.runtimes = Opt.some(default(seq[string]))
-    r.runtimes.get.setLen(f87.get.items.len)
-    for i88 in 0 ..< f87.get.items.len:
-      r.runtimes.get[i88] = f87.get.items[i88].text
-  let f89 = v.lookup("targets")
+    r.methods.get.setLen(f85.get.items.len)
+    for i86 in 0 ..< f85.get.items.len:
+      w.later(stepDecLcnApDecl, f85.get.items[i86], addr r.methods.get[i86])
+  let f89 = v.lookup("runtimes")
   if f89.isSome:
+    r.runtimes = Opt.some(default(seq[string]))
+    r.runtimes.get.setLen(f89.get.items.len)
+    for i90 in 0 ..< f89.get.items.len:
+      r.runtimes.get[i90] = f89.get.items[i90].text
+  let f91 = v.lookup("targets")
+  if f91.isSome:
     r.targets = Opt.some(default(LcnApSelector))
-    w.later(stepDecLcnApSelector, f89.get, addr r.targets.get)
+    w.later(stepDecLcnApSelector, f91.get, addr r.targets.get)
 
 proc toCbor*(x: LcnApRuntimeControl): CborValue =
   runEnc(stepEncLcnApRuntimeControl, addr x)
@@ -1687,60 +1698,60 @@ proc stepEncLcnApSelector*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   var k = 0
   if x.instances.isSome:
     node.entries[k].key = cbor("instances")
-    let a90 = newCborArray(x.instances.get.len)
-    node.entries[k].value = a90
-    for i91 in 0 ..< x.instances.get.len:
-      a90.items[i91] = cbor(x.instances.get[i91])
+    let a92 = newCborArray(x.instances.get.len)
+    node.entries[k].value = a92
+    for i93 in 0 ..< x.instances.get.len:
+      a92.items[i93] = cbor(x.instances.get[i93])
     inc k
   if x.modules.isSome:
     node.entries[k].key = cbor("modules")
-    let a94 = newCborArray(x.modules.get.len)
-    node.entries[k].value = a94
-    for i95 in 0 ..< x.modules.get.len:
-      a94.items[i95] = cbor(x.modules.get[i95])
+    let a96 = newCborArray(x.modules.get.len)
+    node.entries[k].value = a96
+    for i97 in 0 ..< x.modules.get.len:
+      a96.items[i97] = cbor(x.modules.get[i97])
     inc k
   if x.packages.isSome:
     node.entries[k].key = cbor("packages")
-    let a98 = newCborArray(x.packages.get.len)
-    node.entries[k].value = a98
-    for i99 in 0 ..< x.packages.get.len:
-      a98.items[i99] = cbor(x.packages.get[i99])
+    let a100 = newCborArray(x.packages.get.len)
+    node.entries[k].value = a100
+    for i101 in 0 ..< x.packages.get.len:
+      a100.items[i101] = cbor(x.packages.get[i101])
     inc k
   if x.signers.isSome:
     node.entries[k].key = cbor("signers")
-    let a102 = newCborArray(x.signers.get.len)
-    node.entries[k].value = a102
-    for i103 in 0 ..< x.signers.get.len:
-      a102.items[i103] = cbor(x.signers.get[i103])
+    let a104 = newCborArray(x.signers.get.len)
+    node.entries[k].value = a104
+    for i105 in 0 ..< x.signers.get.len:
+      a104.items[i105] = cbor(x.signers.get[i105])
     inc k
 
 proc stepDecLcnApSelector*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnApSelector](dst)
   r[] = LcnApSelector()
-  let f92 = v.lookup("instances")
-  if f92.isSome:
+  let f94 = v.lookup("instances")
+  if f94.isSome:
     r.instances = Opt.some(default(seq[string]))
-    r.instances.get.setLen(f92.get.items.len)
-    for i93 in 0 ..< f92.get.items.len:
-      r.instances.get[i93] = f92.get.items[i93].text
-  let f96 = v.lookup("modules")
-  if f96.isSome:
+    r.instances.get.setLen(f94.get.items.len)
+    for i95 in 0 ..< f94.get.items.len:
+      r.instances.get[i95] = f94.get.items[i95].text
+  let f98 = v.lookup("modules")
+  if f98.isSome:
     r.modules = Opt.some(default(seq[string]))
-    r.modules.get.setLen(f96.get.items.len)
-    for i97 in 0 ..< f96.get.items.len:
-      r.modules.get[i97] = f96.get.items[i97].text
-  let f100 = v.lookup("packages")
-  if f100.isSome:
+    r.modules.get.setLen(f98.get.items.len)
+    for i99 in 0 ..< f98.get.items.len:
+      r.modules.get[i99] = f98.get.items[i99].text
+  let f102 = v.lookup("packages")
+  if f102.isSome:
     r.packages = Opt.some(default(seq[string]))
-    r.packages.get.setLen(f100.get.items.len)
-    for i101 in 0 ..< f100.get.items.len:
-      r.packages.get[i101] = f100.get.items[i101].text
-  let f104 = v.lookup("signers")
-  if f104.isSome:
+    r.packages.get.setLen(f102.get.items.len)
+    for i103 in 0 ..< f102.get.items.len:
+      r.packages.get[i103] = f102.get.items[i103].text
+  let f106 = v.lookup("signers")
+  if f106.isSome:
     r.signers = Opt.some(default(seq[seq[byte]]))
-    r.signers.get.setLen(f104.get.items.len)
-    for i105 in 0 ..< f104.get.items.len:
-      r.signers.get[i105] = f104.get.items[i105].bytes
+    r.signers.get.setLen(f106.get.items.len)
+    for i107 in 0 ..< f106.get.items.len:
+      r.signers.get[i107] = f106.get.items[i107].bytes
 
 proc toCbor*(x: LcnApSelector): CborValue =
   runEnc(stepEncLcnApSelector, addr x)
@@ -1774,76 +1785,76 @@ proc stepEncLcnApSubject*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     inc k
   if x.instances.isSome:
     node.entries[k].key = cbor("instances")
-    let a107 = newCborArray(x.instances.get.len)
-    node.entries[k].value = a107
-    for i108 in 0 ..< x.instances.get.len:
-      a107.items[i108] = cbor(x.instances.get[i108])
+    let a109 = newCborArray(x.instances.get.len)
+    node.entries[k].value = a109
+    for i110 in 0 ..< x.instances.get.len:
+      a109.items[i110] = cbor(x.instances.get[i110])
     inc k
   if x.modules.isSome:
     node.entries[k].key = cbor("modules")
-    let a111 = newCborArray(x.modules.get.len)
-    node.entries[k].value = a111
-    for i112 in 0 ..< x.modules.get.len:
-      a111.items[i112] = cbor(x.modules.get[i112])
+    let a113 = newCborArray(x.modules.get.len)
+    node.entries[k].value = a113
+    for i114 in 0 ..< x.modules.get.len:
+      a113.items[i114] = cbor(x.modules.get[i114])
     inc k
   if x.packages.isSome:
     node.entries[k].key = cbor("packages")
-    let a115 = newCborArray(x.packages.get.len)
-    node.entries[k].value = a115
-    for i116 in 0 ..< x.packages.get.len:
-      a115.items[i116] = cbor(x.packages.get[i116])
+    let a117 = newCborArray(x.packages.get.len)
+    node.entries[k].value = a117
+    for i118 in 0 ..< x.packages.get.len:
+      a117.items[i118] = cbor(x.packages.get[i118])
     inc k
   if x.runtimes.isSome:
     node.entries[k].key = cbor("runtimes")
-    let a119 = newCborArray(x.runtimes.get.len)
-    node.entries[k].value = a119
-    for i120 in 0 ..< x.runtimes.get.len:
-      a119.items[i120] = cbor(x.runtimes.get[i120])
+    let a121 = newCborArray(x.runtimes.get.len)
+    node.entries[k].value = a121
+    for i122 in 0 ..< x.runtimes.get.len:
+      a121.items[i122] = cbor(x.runtimes.get[i122])
     inc k
   if x.signers.isSome:
     node.entries[k].key = cbor("signers")
-    let a123 = newCborArray(x.signers.get.len)
-    node.entries[k].value = a123
-    for i124 in 0 ..< x.signers.get.len:
-      a123.items[i124] = cbor(x.signers.get[i124])
+    let a125 = newCborArray(x.signers.get.len)
+    node.entries[k].value = a125
+    for i126 in 0 ..< x.signers.get.len:
+      a125.items[i126] = cbor(x.signers.get[i126])
     inc k
 
 proc stepDecLcnApSubject*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnApSubject](dst)
   r[] = LcnApSubject()
-  let f106 = v.lookup("admission")
-  if f106.isSome:
+  let f108 = v.lookup("admission")
+  if f108.isSome:
     r.admission = Opt.some(true)
-  let f109 = v.lookup("instances")
-  if f109.isSome:
+  let f111 = v.lookup("instances")
+  if f111.isSome:
     r.instances = Opt.some(default(seq[string]))
-    r.instances.get.setLen(f109.get.items.len)
-    for i110 in 0 ..< f109.get.items.len:
-      r.instances.get[i110] = f109.get.items[i110].text
-  let f113 = v.lookup("modules")
-  if f113.isSome:
+    r.instances.get.setLen(f111.get.items.len)
+    for i112 in 0 ..< f111.get.items.len:
+      r.instances.get[i112] = f111.get.items[i112].text
+  let f115 = v.lookup("modules")
+  if f115.isSome:
     r.modules = Opt.some(default(seq[string]))
-    r.modules.get.setLen(f113.get.items.len)
-    for i114 in 0 ..< f113.get.items.len:
-      r.modules.get[i114] = f113.get.items[i114].text
-  let f117 = v.lookup("packages")
-  if f117.isSome:
+    r.modules.get.setLen(f115.get.items.len)
+    for i116 in 0 ..< f115.get.items.len:
+      r.modules.get[i116] = f115.get.items[i116].text
+  let f119 = v.lookup("packages")
+  if f119.isSome:
     r.packages = Opt.some(default(seq[string]))
-    r.packages.get.setLen(f117.get.items.len)
-    for i118 in 0 ..< f117.get.items.len:
-      r.packages.get[i118] = f117.get.items[i118].text
-  let f121 = v.lookup("runtimes")
-  if f121.isSome:
+    r.packages.get.setLen(f119.get.items.len)
+    for i120 in 0 ..< f119.get.items.len:
+      r.packages.get[i120] = f119.get.items[i120].text
+  let f123 = v.lookup("runtimes")
+  if f123.isSome:
     r.runtimes = Opt.some(default(seq[string]))
-    r.runtimes.get.setLen(f121.get.items.len)
-    for i122 in 0 ..< f121.get.items.len:
-      r.runtimes.get[i122] = f121.get.items[i122].text
-  let f125 = v.lookup("signers")
-  if f125.isSome:
+    r.runtimes.get.setLen(f123.get.items.len)
+    for i124 in 0 ..< f123.get.items.len:
+      r.runtimes.get[i124] = f123.get.items[i124].text
+  let f127 = v.lookup("signers")
+  if f127.isSome:
     r.signers = Opt.some(default(seq[seq[byte]]))
-    r.signers.get.setLen(f125.get.items.len)
-    for i126 in 0 ..< f125.get.items.len:
-      r.signers.get[i126] = f125.get.items[i126].bytes
+    r.signers.get.setLen(f127.get.items.len)
+    for i128 in 0 ..< f127.get.items.len:
+      r.signers.get[i128] = f127.get.items[i128].bytes
 
 proc toCbor*(x: LcnApSubject): CborValue =
   runEnc(stepEncLcnApSubject, addr x)
@@ -1906,12 +1917,12 @@ proc stepEncLcnAuthorityPolicyAuditMap*(w: var EncWork, src: pointer, dst: ptr C
 proc stepDecLcnAuthorityPolicyAuditMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAuthorityPolicyAuditMap](dst)
   r[] = LcnAuthorityPolicyAuditMap()
-  let f127 = v.lookup("admission_records")
-  if f127.isSome:
-    r.admission_records = Opt.some(uint64(f127.get.uint))
-  let f128 = v.lookup("records")
-  if f128.isSome:
-    r.records = Opt.some(uint64(f128.get.uint))
+  let f129 = v.lookup("admission_records")
+  if f129.isSome:
+    r.admission_records = Opt.some(uint64(f129.get.uint))
+  let f130 = v.lookup("records")
+  if f130.isSome:
+    r.records = Opt.some(uint64(f130.get.uint))
 
 proc toCbor*(x: LcnAuthorityPolicyAuditMap): CborValue =
   runEnc(stepEncLcnAuthorityPolicyAuditMap, addr x)
@@ -1949,10 +1960,10 @@ proc stepEncLcnAuthorityPolicy*(w: var EncWork, src: pointer, dst: ptr CborValue
     node.entries[k].value = cbor(uint64(x.remote_use_decision_ttl_ms.get))
     inc k
   node.entries[k].key = cbor("rules")
-  let a132 = newCborArray(x.rules.len)
-  node.entries[k].value = a132
-  for i133 in 0 ..< x.rules.len:
-    w.later(stepEncLcnApRule, addr x.rules[i133], addr a132.items[i133])
+  let a134 = newCborArray(x.rules.len)
+  node.entries[k].value = a134
+  for i135 in 0 ..< x.rules.len:
+    w.later(stepEncLcnApRule, addr x.rules[i135], addr a134.items[i135])
   inc k
   node.entries[k].key = cbor("source")
   node.entries[k].value = cbor(x.source)
@@ -1961,20 +1972,20 @@ proc stepEncLcnAuthorityPolicy*(w: var EncWork, src: pointer, dst: ptr CborValue
 proc stepDecLcnAuthorityPolicy*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAuthorityPolicy](dst)
   r[] = LcnAuthorityPolicy()
-  let f129 = v.lookup("audit")
-  if f129.isSome:
-    r.audit = Opt.some(default(LcnAuthorityPolicyAuditMap))
-    w.later(stepDecLcnAuthorityPolicyAuditMap, f129.get, addr r.audit.get)
-  let f130 = v.lookup("decision_validity_ms")
-  if f130.isSome:
-    r.decision_validity_ms = Opt.some(uint64(f130.get.uint))
-  let f131 = v.lookup("remote_use_decision_ttl_ms")
+  let f131 = v.lookup("audit")
   if f131.isSome:
-    r.remote_use_decision_ttl_ms = Opt.some(uint64(f131.get.uint))
-  let f134 = v.lookup("rules").get
-  r.rules.setLen(f134.items.len)
-  for i135 in 0 ..< f134.items.len:
-    w.later(stepDecLcnApRule, f134.items[i135], addr r.rules[i135])
+    r.audit = Opt.some(default(LcnAuthorityPolicyAuditMap))
+    w.later(stepDecLcnAuthorityPolicyAuditMap, f131.get, addr r.audit.get)
+  let f132 = v.lookup("decision_validity_ms")
+  if f132.isSome:
+    r.decision_validity_ms = Opt.some(uint64(f132.get.uint))
+  let f133 = v.lookup("remote_use_decision_ttl_ms")
+  if f133.isSome:
+    r.remote_use_decision_ttl_ms = Opt.some(uint64(f133.get.uint))
+  let f136 = v.lookup("rules").get
+  r.rules.setLen(f136.items.len)
+  for i137 in 0 ..< f136.items.len:
+    w.later(stepDecLcnApRule, f136.items[i137], addr r.rules[i137])
   r.source = v.lookup("source").get.text
 
 proc toCbor*(x: LcnAuthorityPolicy): CborValue =

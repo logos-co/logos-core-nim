@@ -266,6 +266,20 @@ proc mePattern*(
     kind: LcnApScopeKind.lcn_Ap_module_execution, arm_lcn_Ap_module_execution: p
   )
 
+proc rtPattern*(
+    actions: seq[LcnApRemoteTrustActionsLIChoiceKind], runtime = "", profile = ""
+): LcnApScope =
+  ## A remote-trust pattern; an empty `runtime` or `profile` is left out.
+  var p = LcnApRemoteTrust()
+  if runtime.len > 0:
+    p.remote_runtime = Opt.some(runtime)
+  if profile.len > 0:
+    p.profile = Opt.some(profile)
+  for a in actions:
+    p.actions.add LcnApRemoteTrustActionsLIChoice(kind: a)
+  sortSet(p.actions)
+  LcnApScope(kind: LcnApScopeKind.lcn_Ap_remote_trust, arm_lcn_Ap_remote_trust: p)
+
 proc sorted*(xs: seq[LcnApScope]): seq[LcnApScope] =
   result = xs
   sortSet(result)

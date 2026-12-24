@@ -49,7 +49,7 @@ when InProcessRemote:
     ProcessSigning, SignCount, newProcessSigning, signWith, monoNs
   from ../transport/tls/x509 import readCertificate
 from ../remote/carrier import LcnRchMessage, LcnRchMessageKind, decode, snapshotOf
-from ../transport/tls/trust import RecordStatus, rsActive, runtimes, record
+from ../transport/tls/trust import RecordStatus, isRuntimeId, rsActive, runtimes, record
 from ./remoterecords import addressKey, addressText, isQuic, tlsTcp
 from ../transport/tls/params import defaultTlsConfig, TlsTcpProfile, TlsOpenTcpProfile
 from ../crypto/cose import MaxCoseKidBytes
@@ -1496,6 +1496,44 @@ proc runtimeRevokeProtectedGrant*(
   if dir.len == 0:
     return err(caError(CaCode.Authority_unavailable))
   revokeProtectedFor(dir, source, grantId, reason)
+
+type
+  RemoteTrustAction* = enum
+    ## [SPEC CA §3.4] What a change does to one remote trust record.
+    rtaProvision = "provision" ## active trust where no active record is in effect
+    rtaRefresh = "refresh" ## an active record replaces an active one
+    rtaRevoke = "revoke" ## a revoked record
+
+  RemoteTrustChange* = object
+    runtimeId*, profile*: string ## the record's key
+    action*: RemoteTrustAction
+
+proc runtimeAuthorizeRemoteTrust*(
+    rt: ptr LogosRuntimeHandle, consumer: string, changes: openArray[RemoteTrustChange]
+): Result[void, EngineError] =
+  ## [SPEC RUNTIME §9; CA §3.4] In-process hosts only: asks the authority once
+  ## per change, with its `remote_trust_scope`, for the running module instance
+  ## `consumer` of this Runtime. Changes nothing. The first refusal answers for
+  ## all: NOT_AUTHORISED when the authority does not allow the change,
+  ## NOT_READY when it gives no decision, INVALID_PARAMS for an instance that
+  ## is not running, a malformed key or a record of this Runtime.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  for c in changes:
+    if not isRuntimeId(c.runtimeId):
+      return err(
+        engineError(
+          ecInvalidParams, "not a lowercase UUIDv4 Runtime id: " & c.runtimeId
+        )
+      )
+    if c.profile.len notin 1 .. 128:
+      return err(engineError(ecInvalidParams, "a transport profile has 1..128 bytes"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  for c in changes:
+    ?e.authorizeRemoteTrust(consumer, c.runtimeId, c.profile, $c.action)
+  ok()
 
 proc runtimeUpdateRemoteTrust*(
     rt: ptr LogosRuntimeHandle, snapshot: openArray[byte]

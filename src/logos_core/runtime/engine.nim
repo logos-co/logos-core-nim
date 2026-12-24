@@ -15097,6 +15097,31 @@ proc connectRemoteAuth(st: State, q: Request) =
   st.requireReady(q)
   q.reply.answer(Reply(answers: d))
 
+proc authorizeRemoteTrust(st: State, q: Request) =
+  ## [SPEC CA §3.4; RUNTIME §9] The decisions on remote trust changes that a
+  ## running module of this Runtime asked the host for. The host is no
+  ## consumer, so one must be named.
+  let x = st.instances.getOrDefault(q.instance)
+  if x.isNil or x.state notin {msLoaded, msReady}:
+    q.reply.answerError(ecInvalidParams, "no running module instance " & q.instance)
+    return
+  for r in q.authz:
+    if r.targetRuntime == st.runtimeId:
+      q.reply.answerError(
+        ecInvalidParams, "a remote trust record cannot name this Runtime"
+      )
+      return
+  let d = st.decide(q.authz).valueOr:
+    return
+  for a in d:
+    if a.outcome == azEvaluationFailed:
+      q.reply.answerError(ecNotReady, "the authority gave no decision: " & a.reason)
+      return
+    if not a.allows:
+      q.reply.answerError(ecNotAuthorised, "not authorised")
+      return
+  q.reply.answer(Reply())
+
 proc adoptSrcExpiry(r: Route, q: Request) =
   ## [SPEC RUNTIME §9.3.16] The route's expiry as of the newest state of it that
   ## was reported here: an opening may still bring the one from before a renewal.
@@ -17795,6 +17820,8 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     q.reply.answer(Reply(ready: not st.openAdmissionDisabled))
   of rqUpdateRemoteEnrolled:
     st.updateRemoteEnrolled(q)
+  of rqAuthorizeRemoteTrust:
+    st.authorizeRemoteTrust(q)
   of rqInvalidatePackageTrust:
     st.invalidatePackageTrust(q)
   of rqAddFacade:
@@ -21574,6 +21601,33 @@ proc updateRemoteEnrolled*(e: Engine, enrolled: seq[string]) =
   ## [SPEC RUNTIME §9.3.7; RDC-F4] Updates the engine's forwarded-consumer
   ## state after a live remote trust enrollment update.
   discard e.call(Request(kind: rqUpdateRemoteEnrolled, enrolledRuntimes: enrolled))
+
+proc authorizeRemoteTrust*(
+    e: Engine, consumer, runtimeId, profile, action: string
+): Result[void, EngineError] =
+  ## [SPEC CA §3.4] Protected in-process host call: a new decision (never a
+  ## cached one) on one change to the remote trust record `(runtimeId,
+  ## profile)`, for the local instance `consumer`.
+  let r = e.call(
+    Request(
+      kind: rqAuthorizeRemoteTrust,
+      instance: consumer,
+      authz: @[
+        AuthzRequest(
+          action: aaRemoteTrust,
+          operation: action,
+          consumer: consumer,
+          target: runtimeId,
+          targetRuntime: runtimeId,
+          profile: profile,
+          fresh: true,
+        )
+      ],
+    )
+  )
+  if r.error.isSome:
+    return err(r.error.get)
+  ok()
 
 proc invalidatePackageTrust*(
     e: Engine, trustBytes: openArray[byte]

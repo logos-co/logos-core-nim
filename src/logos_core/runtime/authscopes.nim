@@ -34,8 +34,8 @@
 ## `covers`, alternatives never combined; a permission scope contained
 ## through its definition in the selected profile, CAP-0021); nothing allowed
 ## lacks an enforcement point here (placements, a mode other than direct,
-## remote-enrollment scopes, and permission scopes the selected profile does
-## not define with an active point; CAP-0084, CAP-0068); and an allow that
+## and permission scopes the selected profile does not define with an active
+## point; CAP-0084, CAP-0068); and an allow that
 ## keeps a route usable has `valid_until` (CAP-0049, RUN-0566; S8b-2 interim,
 ## TF-33).
 
@@ -256,6 +256,30 @@ proc admissionScope(q: AuthzRequest): Result[Scope, string] =
     return err("the admission export_reference does not decode: " & error)
   ok(toScope(AdmissionScope(`export`: exp)))
 
+proc remoteTrustScope(q: AuthzRequest): Result[Scope, string] =
+  ## [SPEC CA §3.4] The record's exact key and the one action.
+  let kind =
+    case q.operation
+    of "provision":
+      RtActionKind.Provision
+    of "refresh":
+      RtActionKind.Refresh
+    of "revoke":
+      RtActionKind.Revoke
+    else:
+      return err("no remote trust action " & q.operation)
+  if q.targetRuntime.len == 0 or q.profile.len == 0:
+    return err("a remote-trust request names no record")
+  ok(
+    toScope(
+      RemoteTrustScope(
+        remote_runtime: q.targetRuntime,
+        profile: q.profile,
+        actions: @[RtAction(kind: kind)],
+      )
+    )
+  )
+
 proc evaluateRequest*(
     q: AuthzRequest, runtimeId: string
 ): Result[EvaluateRequest, string] =
@@ -276,6 +300,8 @@ proc evaluateRequest*(
       ?remoteUseScope(q)
     of aaAdmission:
       ?admissionScope(q)
+    of aaRemoteTrust:
+      ?remoteTrustScope(q)
   var scopes = @[scope]
   if q.action == aaExecute:
     # [TF-32 interim; G217 amended] One permission scope per saved setting.
@@ -366,10 +392,10 @@ proc enforceable(s: Scope, profile: PermissionProfile, reqPlacement = ""): bool 
         @[PermissionSetting(permission: s.pm.permission, constraints: s.pm.constraints)]
       ).isOk
     true
-  of skRemoteUse, skAdmission:
+  of skRemoteUse, skAdmission, skRemoteTrust:
+    # A remote trust change is enforced by the host that applies it, which asks
+    # first (`host.runtimeAuthorizeRemoteTrust`).
     true
-  of skRemoteTrust:
-    false
   of skExecution:
     # [plan §2.11; G272; Track B] `direct`, `local-transport` with `process`,
     # and `local-transport` with `sandbox` when the OS sandbox probe succeeded;

@@ -169,11 +169,13 @@ lcn.ap_permission = {
   ? constraints: bstr .size (1..1048576),
 }
 
-; [SPEC CA §3.4] Remote Runtime trust record management scope.
+; [SPEC CA §3.4] Changes to remote trust records. A rule without remote_runtime
+; covers every other Runtime, one without profile every transport profile; a
+; requested scope always names both.
 lcn.ap_remote_trust = {
   kind: "remote-trust",
-  remote_runtime: tstr .size (1..128),
-  profile: tstr .size (1..128),
+  ? remote_runtime: tstr .size (1..128),
+  ? profile: tstr .size (1..128),
   actions: [* ("provision" / "refresh" / "revoke")],
 }
 
@@ -405,6 +407,13 @@ A pattern covers a requested scope when everything the scope asks for is inside 
   `logos.capability_authority.module_execution_scope` with `host_groups` changes the Capability
   Authority contract root. Opening a pre-overlay CA state directory (`meta.cbor` pinned to the
   pre-overlay `6cac8335` contract root) fails closed cleanly; start with a fresh state directory.
+- **`remote-trust`.** Changes to the Runtime's remote trust records (CA §3.4): `provision` establishes
+  active trust where no active record is in effect, `refresh` replaces an active record with another
+  active one, `revoke` installs a revoked record. Without `remote_runtime` the pattern covers every
+  other Runtime, and without `profile` every transport profile; this Runtime's own id is refused. A
+  request always names one record and one action, and so does the decision, however wide the rule is.
+  The host that applies a change for a module asks first (`runtimeAuthorizeRemoteTrust`), once per
+  record. An allow admits the change only: it validates no record and authorizes no remote use.
 - **`permission`.** A permission the selected permission profile defines (`docs/PERMISSIONS.md`), with
   the broadest `constraints` allowed. The pattern covers a requested permission scope of the same name
   whose constraints are contained in the pattern's under the definition's containment (CA l.132); with
@@ -494,7 +503,7 @@ order assigns the rest, and places the denials among the errors; the first that 
 | 1 | Wrong caller kind, or `consumer` is not the caller; for a module's `evaluate`, no rule or grant naming it, or `execution_renewal` | `not-authorised` | same | same | same | same | same |
 | 2 | Queue full, timed out before it ran, or authority closed | `authority-unavailable` | same | same | same | same | same |
 | 3 | Form: set order or duplicates, shape (a permission scope beside anything but a `start`, for `evaluate`), `expires_at` not in the future, limit, cursor, `since > until` | `invalid-request` | `invalid-request` | | | `invalid-request` | `invalid-request` |
-| 4 | A scope naming another Runtime's provider, or `remote-enrollment` (never evaluated, G415) | `unsupported-scope` | same | | | | |
+| 4 | A scope naming another Runtime's provider | `unsupported-scope` | same | | | | |
 | 5 | A permission the selected profile does not define; then constraints that do not conform to their definition | `unknown-permission`; `invalid-constraints` | same | | | | |
 | 6 | Facts unavailable, writes failing, out of ids or room, notification lost | `authority-unavailable` | same | same | same | same | same |
 | 6a | No `issue` rule matches the caller | | deny `not-granted` | | | | |

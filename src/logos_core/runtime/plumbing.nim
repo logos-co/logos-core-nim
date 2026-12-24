@@ -1238,6 +1238,9 @@ type
       ## [SPEC RUNTIME §9.3.7; RDC-F4] Updates engine view after remote trust
       ## enrollment changes: evicts forwarded-consumer cache & revokes inbound
       ## routes / remote RC subscriptions of revoked peer Runtimes
+    rqAuthorizeRemoteTrust
+      ## [SPEC CA §3.4] protected in-process host call: the decisions `authz`,
+      ## remote trust changes the local instance `instance` asked the host for
     rqInvalidatePackageTrust
       ## [SPEC PM §4.1 l.407-410; RDC-F3] Clears `activeSigner` for withdrawn
       ## `(package, signer)` pairs, enforces `[D32]` group admission, and
@@ -1732,6 +1735,7 @@ type
     facadeStops*: uint64 ## `RemoteWork.facadeStops`
     facadeRefresh*: FacadeRefreshCommit ## [5-7b] rqFacadeRefreshCommit
     enrolledRuntimes*: seq[string] ## [RDC-F4] rqUpdateRemoteEnrolled
+    authz*: seq[AuthzRequest] ## rqAuthorizeRemoteTrust
     facadeConfig*: RemoteFacadeConfig ## [RDC-F5] rqAddFacade
     routingRules*: seq[RoutingRule] ## [RDC-F5] rqSetRouting
     orderingPairs*: seq[(string, string)] ## [RDC-F5] rqSetOrdering

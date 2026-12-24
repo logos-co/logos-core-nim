@@ -92,8 +92,8 @@ type
       placements*: Opt[set[PlacementKind]]
       hostGroups*: Opt[seq[string]]
     of pkRemoteTrust:
-      rtRemoteRuntime*: string
-      rtProfile*: string
+      rtRemoteRuntime*: Opt[string] ## none: every other Runtime
+      rtProfile*: Opt[string] ## none: every transport profile
       rtActions*: set[RtActionKind]
     of pkRemoteUse:
       ruBindingCbor*: seq[byte]
@@ -255,7 +255,9 @@ func namesTarget(p: Pattern): bool =
     p.targets.isSome and p.targets.get.named
   of pkExecution:
     p.execTargets.named
-  of pkRemoteTrust, pkRemoteUse, pkAdmission:
+  of pkRemoteTrust:
+    p.rtRemoteRuntime.isSome
+  of pkRemoteUse, pkAdmission:
     true
   of pkPermission:
     false
@@ -513,12 +515,12 @@ proc compilePattern(
     ok(r)
   of LcnApScopeKind.lcn_Ap_remote_trust:
     let p = s.arm_lcn_Ap_remote_trust
-    if not isRuntimeIdV4(p.remote_runtime):
-      return err(
-        what & ".remote_runtime: not a lowercase UUIDv4 Runtime id: " & p.remote_runtime
-      )
-    if runtimeId.len > 0 and p.remote_runtime == runtimeId:
-      return err(what & ".remote_runtime names this Runtime")
+    if p.remote_runtime.isSome:
+      let id = p.remote_runtime.get
+      if not isRuntimeIdV4(id):
+        return err(what & ".remote_runtime: not a lowercase UUIDv4 Runtime id: " & id)
+      if runtimeId.len > 0 and id == runtimeId:
+        return err(what & ".remote_runtime names this Runtime")
     ?setOf(p.actions, true, what & ".actions")
     var acts: set[RtActionKind]
     for a in p.actions:
@@ -886,7 +888,8 @@ proc patternContains*(
     if r.kind != skRemoteTrust:
       return false
     let x = r.rt
-    if x.remote_runtime != p.rtRemoteRuntime or x.profile != p.rtProfile:
+    if x.remote_runtime != p.rtRemoteRuntime.get(x.remote_runtime) or
+        x.profile != p.rtProfile.get(x.profile):
       return false
     for a in x.actions:
       if a.kind notin p.rtActions:
