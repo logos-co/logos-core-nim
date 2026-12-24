@@ -485,7 +485,14 @@ proc handleListenerEmit(st: LoopState, lst: InProcListener, m: LcnRchMessage) =
   of K.lcn_Rch_handshake_failed:
     let r = failureOf(m.arm_lcn_Rch_handshake_failed)
     if r.isOk and st.sup.engine != nil:
-      st.sup.engine.diagnose(failedListenerText(lst.name, r.get.failure, r.get.count))
+      let text = failedListenerText(lst.name, r.get.failure, r.get.count)
+      if isOpenListenerKey(lst.key):
+        # [IMPL] Anyone can fail one here (`openlog.nim`).
+        st.sup.engine.diagnoseOpen(
+          onHandshakeFailed, $r.get.failure.cause, text, r.get.count
+        )
+      else:
+        st.sup.engine.diagnose(text)
   of K.lcn_Rch_hello_judge, K.lcn_Rch_rc_in, K.lcn_Rch_conn_closed,
       K.lcn_Rch_exported_key:
     if lst.stopping:

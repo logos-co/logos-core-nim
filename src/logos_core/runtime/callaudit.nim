@@ -30,8 +30,12 @@
 ##   Retention duration and storage are deployment policy (CA l.1202) and the
 ##   Runtime may retain call records directly (CA l.1374): [IMPL] the last
 ##   `call_audit.call_records` records (default 4096), in memory, lost at
-##   exit. Records hold no ticket, key or secret (CAP-0244, CAP-0257,
-##   CAP-0264): a capture holds ids, a scope and flags only.
+##   exit. The records of consumers without an enrollment (Open Admission),
+##   which can call as often as they like, have a ring of their own, of
+##   `call_audit.admission_call_records` (default 1024): they drop none of the
+##   others. One index counts the records of both. Records hold no ticket, key
+##   or secret (CAP-0244, CAP-0257, CAP-0264): a capture holds ids, a scope and
+##   flags only.
 ## - The sink (`setSink`; DECISIONS G301, G304). An in-process host may also
 ##   be handed each record as it is retained, to keep it elsewhere: logosd's
 ##   call-evidence store (`logos_daemon/evstore.nim`). `append` calls it after the
@@ -58,7 +62,9 @@ proc currentCommonSchema*(): SchemaCommitment =
 
 const
   DefaultCallRecords* = 4096 ## [IMPL] `call_audit.call_records` when absent
-  MaxCallRecords* = 1_000_000 ## [IMPL] its upper bound
+  DefaultAdmissionCallRecords* = 1024
+    ## [IMPL] `call_audit.admission_call_records` when absent
+  MaxCallRecords* = 1_000_000 ## [IMPL] the upper bound of both
 
 type
   CallCapture* = object
@@ -262,13 +268,17 @@ type
     commonSchemaRoot: array[32, byte]
     authoritySchemaRoot: array[32, byte]
 
-  AuditLogObj = object
-    lock: Lock
+  Ring = object
     capacity: int
     slots: ptr UncheckedArray[Slot]
     first: int ## the oldest record's slot
     count: int
-    next: uint64 ## the index the next record gets
+
+  AuditLogObj = object
+    lock: Lock
+    rings: array[bool, Ring]
+      ## `true`: the records of Open Admission consumers; `false`: all others
+    next: uint64 ## the index the next record gets, in either ring
     sink: CallRecordSink ## set before the engine runs; nil: none
     sinkData: pointer
 
@@ -283,14 +293,19 @@ type
     ## block, take an engine lock or call into the engine; `bytes` is valid
     ## during the call only.
 
-proc newAuditLog*(capacity: int): AuditLog =
-  ## A ring of `capacity` records (`DefaultCallRecords` when 0).
-  let n = (if capacity <= 0: DefaultCallRecords
-  else: min(capacity, MaxCallRecords))
+proc newRing(capacity, default: int): Ring =
+  let n = (if capacity <= 0: default else: min(capacity, MaxCallRecords))
+  Ring(
+    capacity: n, slots: cast[ptr UncheckedArray[Slot]](allocShared0(n * sizeof(Slot)))
+  )
+
+proc newAuditLog*(capacity: int, admissions = 0): AuditLog =
+  ## Rings of `capacity` records (`DefaultCallRecords` when 0) and, for Open
+  ## Admission consumers, of `admissions` (`DefaultAdmissionCallRecords`).
   result = createShared(AuditLogObj)
   initLock(result.lock)
-  result.capacity = n
-  result.slots = cast[ptr UncheckedArray[Slot]](allocShared0(n * sizeof(Slot)))
+  result.rings[false] = newRing(capacity, DefaultCallRecords)
+  result.rings[true] = newRing(admissions, DefaultAdmissionCallRecords)
 
 proc setSink*(log: AuditLog, sink: CallRecordSink, data: pointer) =
   ## Before any record is appended: the engine sets it at open.
@@ -301,17 +316,19 @@ proc setSink*(log: AuditLog, sink: CallRecordSink, data: pointer) =
 proc freeAuditLog*(log: AuditLog) =
   if log == nil:
     return
-  for i in 0 ..< log.capacity:
-    if log.slots[i].data != nil:
-      deallocShared(log.slots[i].data)
-  deallocShared(log.slots)
+  for ring in log.rings:
+    for i in 0 ..< ring.capacity:
+      if ring.slots[i].data != nil:
+        deallocShared(ring.slots[i].data)
+    deallocShared(ring.slots)
   deinitLock(log.lock)
   freeShared(log)
 
-proc append*(log: AuditLog, bytes: openArray[byte]): uint64 =
+proc append*(log: AuditLog, bytes: openArray[byte], admission = false): uint64 =
   ## Keeps `bytes` as the newest record along with the active `(common_schema,
-  ## authority_schema_root)` (`CA §9.1`), dropping the oldest when full; returns
-  ## its index. Then hands it to the sink, if one is set.
+  ## authority_schema_root)` (`CA §9.1`), dropping the oldest of its ring when
+  ## that is full; `admission`: it is an Open Admission consumer's. Returns its
+  ## index. Then hands it to the sink, if one is set.
   let data = cast[ptr UncheckedArray[byte]](allocShared0(max(bytes.len, 1)))
   for i, b in bytes:
     data[i] = b
@@ -325,15 +342,16 @@ proc append*(log: AuditLog, bytes: openArray[byte]): uint64 =
   withLock log.lock:
     result = log.next
     inc log.next
+    let ring = addr log.rings[admission]
     var at: int
-    if log.count < log.capacity:
-      at = (log.first + log.count) mod log.capacity
-      inc log.count
+    if ring.count < ring.capacity:
+      at = (ring.first + ring.count) mod ring.capacity
+      inc ring.count
     else:
-      at = log.first
-      gone = log.slots[at].data
-      log.first = (log.first + 1) mod log.capacity
-    log.slots[at] = Slot(
+      at = ring.first
+      gone = ring.slots[at].data
+      ring.first = (ring.first + 1) mod ring.capacity
+    ring.slots[at] = Slot(
       index: result,
       data: data,
       len: bytes.len,
@@ -363,35 +381,53 @@ proc records*(log: AuditLog): seq[RetainedRecord] =
   if log == nil:
     return
   withLock log.lock:
-    for k in 0 ..< log.count:
-      let s = log.slots[(log.first + k) mod log.capacity]
-      result.add(toRetained(s))
+    var at: array[bool, int] # how many of each ring are taken
+    while true:
+      var oldest = Opt.none((bool, Slot))
+      for which, ring in log.rings:
+        if at[which] < ring.count:
+          let s = ring.slots[(ring.first + at[which]) mod ring.capacity]
+          if oldest.isNone or s.index < oldest.get[1].index:
+            oldest = Opt.some((which, s))
+      if oldest.isNone:
+        break
+      inc at[oldest.get[0]]
+      result.add(toRetained(oldest.get[1]))
+
+proc find(log: AuditLog, index: uint64): Opt[Slot] =
+  ## The slot of record `index` while it is retained, under the lock: the
+  ## indices of each ring ascend.
+  for ring in log.rings:
+    var lo = 0
+    var hi = ring.count
+    while lo < hi:
+      let mid = (lo + hi) div 2
+      if ring.slots[(ring.first + mid) mod ring.capacity].index < index:
+        lo = mid + 1
+      else:
+        hi = mid
+    if lo < ring.count:
+      let s = ring.slots[(ring.first + lo) mod ring.capacity]
+      if s.index == index:
+        return Opt.some(s)
 
 proc recordAt*(log: AuditLog, index: uint64): Opt[seq[byte]] =
   ## The record appended as `index`, while it is retained.
   if log == nil:
     return Opt.none(seq[byte])
   withLock log.lock:
-    if log.count == 0:
-      return Opt.none(seq[byte])
-    let oldest = log.slots[log.first].index
-    if index < oldest or index >= log.next:
-      return Opt.none(seq[byte])
-    let s = log.slots[(log.first + int(index - oldest)) mod log.capacity]
-    return Opt.some(copyOut(s))
+    let s = log.find(index)
+    if s.isSome:
+      result = Opt.some(copyOut(s.get))
 
 proc retainedAt*(log: AuditLog, index: uint64): Opt[RetainedRecord] =
   ## [SPEC CA §9.1] The retained record and its bound schemas at `index`.
   if log == nil:
     return Opt.none(RetainedRecord)
   withLock log.lock:
-    if log.count == 0:
-      return Opt.none(RetainedRecord)
-    let oldest = log.slots[log.first].index
-    if index < oldest or index >= log.next:
-      return Opt.none(RetainedRecord)
-    let s = log.slots[(log.first + int(index - oldest)) mod log.capacity]
-    return Opt.some(toRetained(s))
+    let s = log.find(index)
+    if s.isSome:
+      result = Opt.some(toRetained(s.get))
 
 proc keep*(
     log: AuditLog, c: CallCapture, t: CallTrail, timestamp: uint64
@@ -402,4 +438,4 @@ proc keep*(
     return err("nothing to retain")
   let r = ?callRecord(c, t, timestamp)
   let bytes = ?encode(r)
-  ok(log.append(bytes))
+  ok(log.append(bytes, admission = c.admissionId.len == 32))

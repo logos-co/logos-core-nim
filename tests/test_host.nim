@@ -390,6 +390,12 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
       check c.decoded.rejects("call_audit.call_records must be 1 to 1000000")
     c.call_audit = Opt.some(LcnAppCallAudit(call_records: Opt.some(7'u32)))
     check c.decoded.get.callRecords == 7
+    check c.decoded.get.admissionCallRecords == DefaultAdmissionCallRecords
+    for n in [0'u32, 1_000_001]:
+      c.call_audit = Opt.some(LcnAppCallAudit(admission_call_records: Opt.some(n)))
+      check c.decoded.rejects("call_audit.admission_call_records must be 1 to 1000000")
+    c.call_audit = Opt.some(LcnAppCallAudit(admission_call_records: Opt.some(7'u32)))
+    check c.decoded.get.admissionCallRecords == 7
     let key = LcnAppEvidenceKey(kid: @[1'u8, 2], secret_key_file: "key")
     c.call_audit = Opt.some(LcnAppCallAudit(evidence: Opt.some(key)))
     check c.decoded.rejects(

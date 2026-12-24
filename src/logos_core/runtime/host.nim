@@ -760,6 +760,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
     endedRoutes: DefaultEndedRoutes,
     authority: c.authority,
     callRecords: c.callRecords,
+    admissionCallRecords: c.admissionCallRecords,
     routing: c.routing,
     transport: Opt.some(c.transport),
     endpointDir: c.endpointDir,

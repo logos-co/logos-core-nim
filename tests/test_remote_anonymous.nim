@@ -10,7 +10,9 @@
 ##   TRANSPORT l.1315), at each of the target's four checks;
 ## - what the Runtime keeps for them: nothing but audit records once an
 ##   admission ended, and within limits before (RUNTIME §9.3.9.2 l.2990, l.3000);
-## - how long it keeps an admission that nothing uses.
+## - how long it keeps an admission that nothing uses;
+## - what it records of them: diagnostics and call records with limits of their
+##   own, so that none of an enrolled Runtime or a local module goes for one.
 
 when defined(posix) or defined(windows):
   import std/[atomics, os, sequtils, strutils]
@@ -30,6 +32,7 @@ when defined(posix) or defined(windows):
     ../src/logos_core/runtime/[
       authz, engine, forwarded, invoke, plumbing, rcaddress, remotemarked, remoterecords
     ]
+  from ../src/logos_core/authority/scopes import AdmissionRoutePrefix
   from ../src/logos_core/runtime/routes import selectContract, methodRoot
   from ../src/logos_core/remote/leg import LegTransport, openLeg, readLeg, writeLeg
   import ../src/logos_core/transport/[boundary, session]
@@ -737,6 +740,186 @@ when defined(posix) or defined(windows):
       check f.admissions == 1
       clk.advance(1_500)
       check until(f.admissions == 0)
+      f.finish()
+  suite "run.remote_anonymous: what the Runtime records (RUNTIME l.3420-3440)":
+    var clk: Clock
+
+    setup:
+      clk = newTestClock()
+    teardown:
+      leftover()
+      useClock(systemClock())
+      clk.freeClock()
+
+    proc onTestClock(tune: proc(c: var EngineConfig) = nil): Fx =
+      newFx(
+        proc(c: var EngineConfig) =
+          c.clock = clk
+          useClock(clk)
+          if tune != nil:
+            tune(c)
+      )
+
+    proc prep(f: Fx, ticket: seq[byte]): bool =
+      ## A provider connection's Hello, before its proof is checked.
+      f.e.openRoutePrep(openKey, MeterModule, ticket, newSeq[byte](32)).isOk
+
+    proc settled(f: Fx): seq[string] =
+      ## The diagnostics once the Runtime thread has looked at its clock.
+      discard f.e.routes()
+      f.e.diagnostics()
+
+    test "[RUN-0584] [IMPL] whatever anonymous callers do, the diagnostics of enrolled Runtimes and local modules stay":
+      let f = newFx()
+      f.e.diagnose("a line about a local module")
+      let before = f.e.diagnostics()
+      for i in 1 .. 4_500:
+        doAssert f.hello("no-such-provider").isErr
+      for i in 1 .. 200:
+        let a = f.hello(f.meterP).tryGet
+        let r = f.establish(a, "k1").tryGet
+        doAssert not f.prep(newSeq[byte](32))
+        discard f.session(a, MeterModule, meterRoot, r.ticketOf).tryGet
+        f.e.remoteClosed(a.token)
+      let after = f.e.diagnostics()
+      check before.len > 1
+      for line in before:
+        check line in after
+      # Nor is an enrolled Runtime's next one counted among theirs.
+      f.e.diagnose("another line")
+      check f.e.diagnostics()[^1] == "another line"
+      check f.e.diagnosticsAfter(0).overwritten == 0
+      f.finish()
+
+    test "[RUN-1325] [RUN-1326] [RUN-1327] [RUN-1328] after the first lines one line an interval counts them, a refusal apart from an end, a denial from no decision, an exhausted limit from both, each with its cause":
+      let f = onTestClock(
+        proc(c: var EngineConfig) =
+          c.limits.openDiagnosticLines = 3
+          c.limits.openDiagnosticIntervalMs = 10_000
+          c.limits.openMaxAssociationsTotal = 2
+          c.limits.openMaxRoutesPerAdmission = 1
+      )
+      let start = f.e.diagnostics().len
+      proc news(f: Fx): seq[string] =
+        f.settled()[start .. ^1]
+
+      for i in 1 .. 5:
+        check f.hello("no-such-provider").isErr
+      check f.news.len == 3
+      for line in f.news:
+        check line ==
+          "Open Admission Hello refused: export or invocation listener is not enabled"
+      setScript(rule(vDeny, "admission"))
+      for i in 1 .. 4:
+        check f.hello(f.meterP).isErr
+      setScript(rule(vStatus, "admission"))
+      for i in 1 .. 3:
+        check f.hello(f.meterP).isErr
+      setScript()
+      let
+        a = f.hello(f.meterP).tryGet
+        b = f.hello(f.meterP).tryGet
+      check f.hello(f.meterP).isErr
+      discard f.establish(a, "k1").tryGet
+      check f.establish(a, "k2").isErr
+      for i in 1 .. 6:
+        check not f.prep(newSeq[byte](32))
+      f.e.remoteClosed(b.token)
+      check f.news.len == 3
+      clk.advance(10_000)
+      check f.news.len == 4
+      check f.news[^1] ==
+        "Open Admission, counted over 10 s: 10 refused Hellos (" &
+        "4: the Capability Authority denied the admission, " &
+        "3: no decision of the Capability Authority on the admission was obtained, " &
+        "2: export or invocation listener is not enabled, " &
+        "1: Open Admission live association limit exceeded); 2 admissions; " &
+        "1 ended admissions (1: authority-revoked: its connection closed); " &
+        "1 failed route requests (1: the admission holds its limit of live routes); " &
+        "6 refused provider connections (6: its ticket is unknown, used or revoked)"
+      # The next interval counts from its start.
+      for i in 1 .. 7:
+        check f.hello("no-such-provider").isErr
+      clk.advance(9_000)
+      check f.news.len == 4
+      clk.advance(1_000)
+      check f.news.len == 5
+      check f.news[^1] ==
+        "Open Admission, counted over 10 s: 7 refused Hellos (" &
+        "7: export or invocation listener is not enabled)"
+      # An interval without any, and the next one is a line of its own.
+      clk.advance(10_000)
+      check f.news.len == 5
+      check f.hello("no-such-provider").isErr
+      check f.news.len == 6
+      check "refused: " in f.news[^1]
+      f.finish()
+
+    test "[IMPL] their diagnostics drop one another only; a reader's cursor passes over both kinds in order and learns how many it missed":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openDiagnosticLines = 1000
+          c.limits.openDiagnosticsKept = 16
+      )
+      let at = f.e.diagnosticsAfter(0).entries[^1].serial
+      f.e.diagnose("first")
+      for i in 1 .. 20:
+        check f.hello("no-such-provider").isErr
+      f.e.diagnose("last")
+      let got = f.e.diagnosticsAfter(at)
+      check got.entries.len == 18
+      check got.overwritten == 4
+      check got.entries[0].text == "first"
+      check got.entries[^1].text == "last"
+      for i in 1 ..< got.entries.len:
+        check got.entries[i - 1].serial < got.entries[i].serial
+      check f.e.diagnosticsAfter(got.entries[^1].serial) ==
+        (entries: newSeq[Diagnostic](), overwritten: 0'u64)
+      f.finish()
+
+    test "[IMPL] the identifier of an anonymous consumer's route begins as no other's does: by it the authority knows whom an event's publication is for":
+      let f = newFx()
+      let theirs = f.establish(f.hello(f.meterP).tryGet, "k1").tryGet
+      let enrolled =
+        f.establish(Admission(token: f.peerToken, consumer: f.peer), "k1").tryGet
+      check theirs.route.startsWith(AdmissionRoutePrefix)
+      check not enrolled.route.startsWith(AdmissionRoutePrefix)
+      f.finish()
+
+    test "[CAP-0244] [IMPL] their call records have a ring of their own: any number of their calls drops none of an enrolled Runtime's":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.callRecords = 4
+          c.admissionCallRecords = 2
+      )
+      var keep = allow("rc:list_routes")
+      keep.retainRequest = true
+      var call = allow("call", validMs = 0)
+      call.retainRequest = true
+      setScript(keep, call)
+      for i in 1 .. 3:
+        check f.rc(
+          f.peer,
+          f.peerToken,
+          "list_routes",
+          encode(LogosNSRuntimeControlListRoutesRequest()).tryGet,
+        ).isOk
+      let theirs = f.e.audit.records()
+      check theirs.len == 3
+      let a = f.hello(f.meterP).tryGet
+      var s = f.opened(a, "k1")
+      for i in 1 .. 9:
+        check s.read(1)
+      check until(f.e.audit.records().len == 5)
+      check until(f.e.audit.records()[^1].index == theirs[^1].index + 9)
+      let all = f.e.audit.records()
+      check all[0 .. 2] == theirs
+      check all.mapIt(it.index) ==
+        theirs.mapIt(it.index) & @[theirs[^1].index + 8, theirs[^1].index + 9]
+      for r in all:
+        check f.e.audit.recordAt(r.index) == Opt.some(r.bytes)
+      check f.e.audit.recordAt(theirs[^1].index + 1).isNone
+      waitFor s.leg.closeWait()
       f.finish()
 else:
   echo "run.remote_anonymous: no remote transport on this platform"

@@ -37,7 +37,7 @@ lcn.authority_policy = {
   source: tstr .size (1..128),
   ? decision_validity_ms: uint64,
   ? remote_use_decision_ttl_ms: uint64,
-  ? audit: { ? records: uint64 },
+  ? audit: { ? records: uint64, ? admission_records: uint64 },
   rules: [* lcn.ap_rule],
 }
 
@@ -241,6 +241,7 @@ refused otherwise ("not a set").
 | `source` | `[a-z0-9][a-z0-9._-]{0,127}`. Names the policy in logs; not used for decisions. |
 | `decision_validity_ms` | How long an allow from a rule stays valid: 1,000 to 86,400,000 ms, default 3,600,000. An allow from a grant ends at the earlier of this and the grant's `expires_at`. |
 | `audit.records` | How many audit records are kept: 1,024 to 1,048,576, default 65,536 (below, "Retention"). |
+| `audit.admission_records` | How many of them are kept for what the consumers of Open Admission cause, beside the others: 1,024 to 1,048,576, default 16,384. |
 | `rules` | At least one rule. |
 
 ## Rules
@@ -647,8 +648,8 @@ records. It is a test input (`tests/test_authority.nim`): it loads as written.
 | Scopes per request | 64, and at most 4,194,304 encoded bytes for the array (CA l.1199); past either, `invalid-request` |
 | Queued module requests | 1,024; a request not started within 30 s is withdrawn (`authority-unavailable`) |
 | Grants kept | 16,384; past it the oldest revoked or expired grant goes, and with all active, issuance is `authority-unavailable` |
-| Audit records kept | `audit.records` (default 65,536) |
-| Unwritten audit records | 4,096; at it, or while a write of audit state is failing, evaluations are `authority-unavailable` until the backlog is written (Audit retention) |
+| Audit records kept | `audit.records` (default 65,536), and `audit.admission_records` (default 16,384) of Open Admission consumers |
+| Unwritten audit records | 4,096, of which at most 1,024 of Open Admission consumers, past which only their evaluations fail closed; at 4,096, or while a write of audit state is failing, evaluations are `authority-unavailable` until the backlog is written (Audit retention) |
 | Watches | 64, 8 per consumer, 256 queued notifications each |
 | `list_grants` | default 100, at most 1,000 per page; a cursor lives 600 s and dies at restart |
 | `query_audit` | at most 1,000 records; a result over the response budget is cut to the most recent records that fit (G51, UF-54) |
@@ -663,9 +664,9 @@ starts with no grants (RUNTIME l.3414).
 | File | Content | Written |
 |---|---|---|
 | `lock` | held while the authority runs: a second authority on the directory does not start | at start |
-| `meta.cbor` | format, Runtime id, authority contract root, policy digest, revision and time, the audit floor, the last 64 policy-change records | at start, at a policy change, when a segment is dropped |
+| `meta.cbor` | format, Runtime id, authority contract root, policy digest, revision and time, the two audit floors, the last 64 policy-change records | at start, at a policy change, when a segment is dropped |
 | `grants/<grant id>.cbor` | the grant, its target's facts, and its issue, revoke and expiry records | before each change takes effect |
-| `audit/<16 hex>.cbor` | up to 256 other records, from the named sequence number | in the background, once the request queues are empty (Audit retention) |
+| `audit/<16 hex>.cbor` | up to 256 other records, from the named sequence number; those of Open Admission consumers in files of their own | in the background, once the request queues are empty (Audit retention) |
 
 - **Durability.** A grant change or policy change is on disk before it takes effect, before its event
   and before the reply. Evaluation records are acknowledged before they are written: see Audit
@@ -683,16 +684,22 @@ starts with no grants (RUNTIME l.3414).
 - **Backup and rollback** (BCP l.399). Back up `state_root` and the Runtime store together, with the
   Runtime stopped. Restoring an older directory brings back every grant revoked since the backup, so
   never restore across a revocation.
-- **Retention is one count** (U6). `audit.records` bounds all consumers together, and the oldest go
-  first, in whole segments, and only once written: one consumer's evaluations can push others'
-  evaluation records out (CA l.1396 assumes otherwise). Grant records stay with their grant until the
-  grant itself goes.
+- **Retention is two counts** (U6). `audit.records` bounds all consumers but those of Open Admission
+  together, and the oldest go first, in whole segments, and only once written: one consumer's evaluations
+  can push others' evaluation records out (CA l.1396 assumes otherwise). `audit.admission_records` bounds
+  those of Open Admission consumers the same way. Whoever reaches such a listener causes an evaluation
+  with each connection, and pushes out only the records of others like it. An evaluation whether a
+  provider may publish an event to such a consumer's route is one of theirs too, though its consumer is
+  the provider: the Runtime's identifier for such a route begins with `route-open-`. Grant records stay
+  with their grant until the grant itself goes. State from before there were two counts may hold both kinds in one
+  file; `audit.records` bounds those files.
 
 **Audit retention** (CA l.1207-1214; DECISIONS G376). The point at which an evaluation's audit
 record counts as retained, as CA l.1208 asks the deployment to define:
 - **Acknowledged at the append.** The record is acknowledged when the authority appends it to its
   log in memory while fewer than 4,096 records (the backlog bound, Limits) wait to be written and no
-  write of audit state is failing. Only then does `evaluate` return its allow or deny. Otherwise the
+  write of audit state is failing; for an Open Admission consumer, also while fewer than 1,024 of theirs
+  wait. Only then does `evaluate` return its allow or deny. Otherwise the
   evaluation fails closed with `authority-unavailable` and no decision (CA l.1210, l.1214).
 - **Written later.** Records go to `audit/` in the background, once the request queues are empty.
   No time bound is promised.
@@ -701,7 +708,7 @@ record counts as retained, as CA l.1208 asks the deployment to define:
 - **A failed write closes evaluation.** From the first failed write of audit state until a later
   write succeeds, every evaluation fails closed. The failure record is still attempted: it is
   appended while the backlog is under the bound, and absent past it (CA l.1211-1212).
-- **Retention waits for the write.** No record is dropped by `audit.records` before it is on disk, so
+- **Retention waits for the write.** No record is dropped by either count before it is on disk, so
   while writes fail the backlog bound is reached instead.
 - **One point only.** This implementation offers this one acknowledgement point. A deployment that
   needs each record on disk before its decision cannot select that here.

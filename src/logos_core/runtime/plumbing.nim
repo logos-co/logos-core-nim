@@ -19,8 +19,8 @@ import std/monotimes
 import ../authority/facts
 import
   ./[
-    authz, bell, callaudit, configcheck, hostgroups, loaderbinding, records, realizer,
-    routes,
+    authz, bell, callaudit, configcheck, hostgroups, loaderbinding, openlog, records,
+    realizer, routes,
   ]
 import ./routing
 from ../transport/io/api import CallOutcome, TransportConfig, IoEvent
@@ -30,9 +30,10 @@ from ../loader/contract import LoaderInstanceId, LoaderModuleName, LoaderBinding
 from ../permissions import ProfileSource, PermissionSetting
 
 export
-  authz, callaudit, clock, configcheck, facts, hostgroups, loaderbinding, records,
-  realizer, routes, routing, outcome.ErrorCode, hashinput.Digest, LoaderInstanceId,
-  LoaderModuleName, LoaderBindingId, ProfileSource, PermissionSetting
+  authz, callaudit, clock, configcheck, facts, hostgroups, loaderbinding,
+  openlog.OpenNews, records, realizer, routes, routing, outcome.ErrorCode,
+  hashinput.Digest, LoaderInstanceId, LoaderModuleName, LoaderBindingId, ProfileSource,
+  PermissionSetting
 
 const
   DefaultStartupDeadline* = initDuration(seconds = 120)
@@ -453,6 +454,15 @@ type
       ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990-2992] an admission with no Runtime
       ## Control request and no traffic on a session for so long is withdrawn;
       ## default 300 000 ms
+    openDiagnosticLines*: int
+      ## [IMPL; SPEC RUNTIME l.3427-3440] so many diagnostics about consumers
+      ## without an enrollment are lines of their own; what follows is counted
+      ## (`openlog.nim`); default 16
+    openDiagnosticIntervalMs*: int
+      ## [IMPL] one line for what was counted in so long; default 60 000 ms
+    openDiagnosticsKept*: int
+      ## [IMPL] how many of these lines are kept for observation, beside and
+      ## never instead of the others; default 256
 
   OpenLimit* = enum
     ## [IMPL; SPEC RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6] The limits of
@@ -468,6 +478,9 @@ type
     olKept = "kept_per_admission"
     olKeptTotal = "kept_total"
     olIdle = "idle_ms"
+    olLines = "diagnostic_lines"
+    olLineInterval = "diagnostic_interval_ms"
+    olLinesKept = "diagnostics_kept"
 
   TerminationHook* =
     proc(data: pointer, unresolved: seq[string]) {.nimcall, gcsafe, raises: [].}
@@ -970,6 +983,9 @@ type
     callRecords*: int
       ## [IMPL] how many call audit records are retained (`callaudit.nim`); 0
       ## is `DefaultCallRecords`
+    admissionCallRecords*: int
+      ## [IMPL] the same for Open Admission consumers, apart from the others;
+      ## 0 is `DefaultAdmissionCallRecords`
     maxPayloadDepth*: int
       ## [SPEC INTERFACE §4.5.1 l.3104; IF-02, I88] the one payload depth
       ## setting: arrays and maps counted from each payload's root, for every
@@ -1937,6 +1953,11 @@ type
     of mkDiagnostic:
       text*: string
       warn*: bool ## [I95 amended 2026-11-16] logged as a warning
+      open*: bool ## about a consumer without an enrollment (`openlog.nim`)
+      ofRoute*: string ## the same, when this route's consumer is one
+      news*: OpenNews
+      cause*: string ## how a count names it, in the Runtime's own words
+      times*: uint64
     of mkAsync, mkCallJobDone, mkCompleted, mkDeferredIdle, mkRcHandled, mkSysCallDone:
       event*: AsyncEvent
       target*: pointer ## the asynchronous call, or the deferred invocation
@@ -2148,6 +2169,9 @@ const OpenLimitBounds*: array[OpenLimit, tuple[default, least, most: int]] = [
   olKept: (64, 1, 4096),
   olKeptTotal: (4096, 1, 65_536),
   olIdle: (300_000, 10_000, 86_400_000),
+  olLines: (16, 1, 1024),
+  olLineInterval: (60_000, 1_000, 3_600_000),
+  olLinesKept: (256, 16, 4096),
 ]
   ## [IMPL] Each limit's default and the range `remote.open_admission` takes.
   ## The engine's own setting takes any value above 0: tests set them small.
@@ -2175,6 +2199,12 @@ func open*(l: var EngineLimits, o: OpenLimit): var int =
     result = l.openKeptTotal
   of olIdle:
     result = l.openIdleMs
+  of olLines:
+    result = l.openDiagnosticLines
+  of olLineInterval:
+    result = l.openDiagnosticIntervalMs
+  of olLinesKept:
+    result = l.openDiagnosticsKept
 
 func effective*(l: EngineLimits): EngineLimits =
   ## The limits with every 0 replaced by its default.
@@ -2314,6 +2344,30 @@ proc insideStop*(deadline: MonoTime): MonoTime =
 proc diagnose*(s: ptr Shared, text: string, warn = false) =
   ## [SPEC RUNTIME l.1149] Records a diagnostic from any thread.
   s.post(Msg(kind: mkDiagnostic, text: text, warn: warn))
+
+proc diagnoseOpen*(
+    s: ptr Shared,
+    news: OpenNews,
+    cause, text: string,
+    count = 1'u64,
+    warn = false,
+    route = "",
+) =
+  ## [IMPL; SPEC RUNTIME l.3427-3440] The same for what a consumer without an
+  ## enrollment caused, or, with `route`, for what happened on that route,
+  ## whose consumer may be one: its own line, or counted (`openlog.nim`).
+  s.post(
+    Msg(
+      kind: mkDiagnostic,
+      text: text,
+      warn: warn,
+      open: route.len == 0,
+      ofRoute: route,
+      news: news,
+      cause: cause,
+      times: count,
+    )
+  )
 
 proc takeSlot(e: Engine): ptr ReplySlot =
   withLock e.slotLock:

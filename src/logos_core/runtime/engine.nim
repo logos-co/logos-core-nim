@@ -151,6 +151,7 @@ from ../package/trustdoc import
   decodeTrust, acceptedSigning, TrustInput, authorizesKey, authorizesPackage, PublicKey,
   PublicKeyBytes
 from ../authority/policy import isRuntimeIdV4
+from ../authority/scopes import AdmissionRoutePrefix
 from ./configcheck import checkValue
 from ../transport/io/endpoint import checkEndpointBase, protectEndpointBase
 from ../transport/io/sock import fdClose, unixStreamSupported
@@ -166,7 +167,7 @@ import
   ./[
     asynccall, authbinding, authscopes, bell, bindings, callside, dcache, events,
     execauth, facades, firstfresh, forwarded, handoffcheck, hostlock, hostsup,
-    inventory, invoke, loaderbinding, observe, plumbing, rcaddress, rcevents,
+    inventory, invoke, loaderbinding, observe, openlog, plumbing, rcaddress, rcevents,
     remotemarked, remoterecords, remoteroutes, served, servedroots, sessionauth,
     settings, sidetable, statexfer, store, subend, sysbind, transported,
   ]
@@ -769,7 +770,12 @@ type
       ## attempt tokens whose bindings are valid: from acceptance until the
       ## context they made is destroyed, or their outcome is final
     diagnostics: Deque[Diagnostic]
-    diagnosed: uint64 ## [I95 amended 2026-11-16] diagnostics recorded since start
+    openDiagnostics: Deque[Diagnostic]
+      ## [IMPL] those about consumers without an enrollment, who cause them at
+      ## will: they drop one another only
+    openLog: OpenLog ## which of them are lines of their own, and the count
+    diagnosed: uint64
+      ## [I95 amended 2026-11-16] diagnostics recorded since start, of both kinds
     store: Store ## [IMPL] the persistent state; in memory without `storeDir`
     epoch: uint64 ## the revision epoch of this start (I82)
     budget: uint64 ## `revisionBudget`
@@ -1301,6 +1307,47 @@ proc diagnose(st: State, text: string, warn = false) =
   st.diagnostics.addLast(
     Diagnostic(serial: st.diagnosed, warn: warn, text: oneLine(text))
   )
+
+proc monoNow(st: State): int64 {.gcsafe.}
+
+proc keepOpenDiagnostic(st: State, text: string, warn: bool) =
+  while st.openDiagnostics.len >= st.limits.openDiagnosticsKept:
+    # Nim 2.2.14 leaks the result of a call that is alone in a `while`.
+    discard st.openDiagnostics.popFirst()
+  inc st.diagnosed
+  st.openDiagnostics.addLast(
+    Diagnostic(serial: st.diagnosed, warn: warn, text: oneLine(text))
+  )
+
+func openInterval(st: State): int64 =
+  int64(st.limits.openDiagnosticIntervalMs) * 1_000_000
+
+proc endOpenInterval(st: State) =
+  ## Writes the count of an interval that ended (`openlog.nim`).
+  let line = st.openLog.ended(st.monoNow, st.openInterval)
+  if line.isSome:
+    st.keepOpenDiagnostic(line.get.text, line.get.warn)
+
+proc diagnoseOpen(
+    st: State, news: OpenNews, cause, text: string, count = 1'u64, warn = false
+) =
+  ## [IMPL; SPEC RUNTIME l.3427-3440] `diagnose` for what a consumer without
+  ## an enrollment (Open Admission) caused: a line of its own, or counted under
+  ## `news` and `cause`, which is the Runtime's own words.
+  st.endOpenInterval()
+  if st.openLog.note(
+    news, cause, count, st.monoNow, st.openInterval, st.limits.openDiagnosticLines, warn
+  ):
+    st.keepOpenDiagnostic(text, warn)
+
+proc diagnoseOf(
+    st: State, consumer: string, news: OpenNews, cause, text: string, warn = false
+) =
+  ## `diagnose` for what `consumer` caused, whoever it is.
+  if consumer.isAdmissionConsumer:
+    st.diagnoseOpen(news, cause, text, warn = warn)
+  else:
+    st.diagnose(text, warn)
 
 func moduleText(f: Failure): bool =
   ## [I95 amended 2026-11-16, G796] Whether `f`'s reason is text a module gave
@@ -1859,8 +1906,6 @@ proc linkRoute(st: State, l: Link): Route {.inline.} =
   else:
     st.route(l.route)
 
-proc monoNow(st: State): int64 {.gcsafe.}
-
 proc used(st: State, adm: OpenAdmission) =
   ## [IMPL] A Runtime Control request of `adm`, or traffic on one of its
   ## sessions: it is not idle.
@@ -2009,11 +2054,16 @@ proc refuseQueuedCall(st: State, stalled = false) =
           s.refusedAtForTests[n].store(getMonoTime().ticks)
           s.refusedTakeForTests[n].store(st.takeSeenAt)
         s.refusalsForTests.store(n + 1)
-      st.diagnose(
+      let why =
         if stalled:
-          "a queued call was refused: a call worker did not take a queued call"
+          "a call worker did not take a queued call"
         else:
-          "a queued call was refused: every call worker is busy"
+          "every call worker is busy"
+      st.diagnoseOf(
+        a.consumer,
+        onSessionFault,
+        "a queued call was refused: " & why,
+        "a queued call was refused: " & why,
       )
       st.asyncTerminal(a)
       return
@@ -2326,7 +2376,11 @@ proc endRemoteSession(st: State, rs: RemoteSession, why: string, close: bool) =
     )
   if close:
     st.closeRemote(@[rs.token])
-  st.diagnose("remote session " & rs.token & " of route " & rs.route & " ended: " & why)
+  let text = "remote session " & rs.token & " of route " & rs.route & " ended: " & why
+  if rs.binding.openAdmissionToken.len > 0:
+    st.diagnoseOpen(onSessionEnded, why, text)
+  else:
+    st.diagnose(text)
 
 proc endTransported(st: State, r: Route) =
   ## [plan §2.8 steps 1 and 4; owner batch B 7; G260] A transported route
@@ -2400,10 +2454,13 @@ proc endRoute(st: State, r: Route, state: RouteState, failure: Opt[RouteFailureC
     # [SPEC CA l.947-948; CAP-0193, CAP-0194; I85] Provider code already
     # running cannot be interrupted: its invocation is marked cancelled, no
     # response is committed through the route, and the limitation is kept.
-    st.diagnose(
+    st.diagnoseOf(
+      r.consumer,
+      onSessionFault,
+      "calls still running when the route's authority was withdrawn",
       $r.calls.len & " admitted call(s) were still running in provider " & r.provider &
         " when route " & r.id &
-        "'s authority was withdrawn; their invocations are marked cancelled and commit no response"
+        "'s authority was withdrawn; their invocations are marked cancelled and commit no response",
     )
   for t in r.calls:
     let ticket = cast[ptr CallTicket](t)
@@ -5243,6 +5300,7 @@ proc expireRoutes(st: State) =
     st.srcTimed.excl(k)
   for r in srcDue:
     st.srcExpireIfDue(r)
+  st.endOpenInterval()
 
 proc setValidity(st: State, r: Route, a: AuthzAnswer) =
   ## [SPEC RUNTIME l.3066-3070; RUN-0938] A Capability Authority route allow
@@ -5305,6 +5363,11 @@ proc nextExpiry(st: State): Opt[MonoTime] =
         )
       if t.isNone or d < t.get:
         t = Opt.some(d)
+  let counted = st.openLog.due
+  if counted.isSome:
+    let d = getMonoTime() + initDuration(nanoseconds = max(counted.get - st.monoNow, 0))
+    if t.isNone or d < t.get:
+      t = Opt.some(d)
   t
 
 # Execution authorization (RUNTIME §3.6 step 3; plan §2.9) ------------------------------
@@ -7178,6 +7241,9 @@ proc finishShutdown(st: State) =
     if st.shutdownResult.isSome:
       message = st.shutdownResult.get.message & "; " & message
     st.shutdownResult = Opt.some(engineError(ecModule, message))
+  let counted = st.openLog.rest(st.monoNow)
+  if counted.isSome:
+    st.keepOpenDiagnostic(counted.get.text, counted.get.warn)
   st.shutdownDone = true
   st.shared.shutdownCompleted.store(true, moRelease) # [G1001]
   for w in st.shutdownWaiters:
@@ -8110,11 +8176,11 @@ proc createModule(st: State, q: Request, x: Inst) =
     )
   )
 
-proc newRouteId(st: State): string =
+proc newRouteId(st: State, open: bool): string =
   ## [IMPL] Never reused by this engine; the random prefix keeps engines apart
-  ## (§9.3 l.3076-3079).
+  ## (§9.3 l.3076-3079). `open`: for an Open Admission consumer.
   inc st.routeCount
-  "route-" & st.prefix & "-" & $st.routeCount
+  (if open: AdmissionRoutePrefix else: "route-") & st.prefix & "-" & $st.routeCount
 
 func expects(y: Inst, root: Digest): bool =
   ## The instance's record expects `root` as its primary contract, an
@@ -8473,9 +8539,12 @@ proc establish(st: State, q: Request, x: Inst) =
   if remote and candidates.len == 0 and unexported > 0:
     # [SPEC RUNTIME l.3140-3145; G570] Kept for this Runtime's observation
     # only: the answer below discloses nothing.
-    st.diagnose(
+    st.diagnoseOf(
+      x.id,
+      onRouteFailed,
+      "no enabled export through an enabled listener",
       "no remote route for " & consumerLabel(st.runtimeId, x.id) & ": " & $unexported &
-        " provider(s) of the contract have no enabled export through an enabled listener"
+        " provider(s) of the contract have no enabled export through an enabled listener",
     )
   if not all and candidates.len > 1:
     # [SPEC RUNTIME l.1423-1424; re-pin P4c M7, RG-11] Ready/routable first.
@@ -8495,7 +8564,7 @@ proc establish(st: State, q: Request, x: Inst) =
     if st.op != nil:
       id = st.op.reserved.getOrDefault(c.providerId)
     if id.len == 0:
-      id = st.newRouteId()
+      id = st.newRouteId(x.id.isAdmissionConsumer)
       if st.op != nil:
         st.op.reserved[c.providerId] = id
     reqs.add(
@@ -8609,7 +8678,12 @@ proc establish(st: State, q: Request, x: Inst) =
     var answer: seq[byte]
     if y.realization.contracts.isEarlier(root):
       let input = earlierInput(y.realization.contracts, root).valueOr:
-        st.diagnose("no route to " & y.providerId & " was made: " & error)
+        st.diagnoseOf(
+          x.id,
+          onRouteFailed,
+          "the provider's earlier contract is not usable",
+          "no route to " & y.providerId & " was made: " & error,
+        )
         omitted = true
         continue
       answer = input.schema
@@ -8659,8 +8733,11 @@ proc establish(st: State, q: Request, x: Inst) =
     if mode in {rmLocalTransport, rmRemoteTransport}:
       let ep = st.servedEndpoint(y)
       if ep.isErr:
-        st.diagnose(
-          "no transported route to " & y.providerId & " was made: " & ep.error
+        st.diagnoseOf(
+          x.id,
+          onRouteFailed,
+          "the provider's endpoint cannot be served",
+          "no transported route to " & y.providerId & " was made: " & ep.error,
         )
         if all:
           omitted = true
@@ -8699,6 +8776,12 @@ proc establish(st: State, q: Request, x: Inst) =
       if not r.isTerminal and r.openAdmissionToken == openAdm.token:
         inc live
     if live + made.len > st.limits.openMaxRoutesPerAdmission:
+      st.diagnoseOpen(
+        onRouteFailed,
+        "the admission holds its limit of live routes",
+        "no route for Open Admission " & openAdm.token &
+          ": it holds its limit of live routes",
+      )
       q.reply.answerError(ecModule, "the admission holds its limit of live routes")
       return
   var response = LogosNSRuntimeControlEstablishRouteResponse(
@@ -8721,7 +8804,12 @@ proc establish(st: State, q: Request, x: Inst) =
     if r.mode == rmLocalTransport:
       let t = st.issueTicket(r)
       if t.isErr:
-        st.diagnose("no ticket was issued for route " & r.id & ": " & t.error)
+        st.diagnoseOf(
+          x.id,
+          onRouteFailed,
+          "no ticket could be issued",
+          "no ticket was issued for route " & r.id & ": " & t.error,
+        )
         issueFailed = true
       else:
         response.routes.add(rec.live(t.get.path, t.get.ticket))
@@ -8730,7 +8818,12 @@ proc establish(st: State, q: Request, x: Inst) =
     elif r.mode == rmRemoteTransport:
       let t = st.issueRemoteTicket(r)
       if t.isErr:
-        st.diagnose("no ticket was issued for route " & r.id & ": " & t.error)
+        st.diagnoseOf(
+          x.id,
+          onRouteFailed,
+          "no ticket could be issued",
+          "no ticket was issued for route " & r.id & ": " & t.error,
+        )
         issueFailed = true
       else:
         response.routes.add(rec.liveRemote(t.get.address, st.runtimeId, t.get.ticket))
@@ -9437,7 +9530,12 @@ proc renew(st: State, q: Request, x: Inst) =
     # [SPEC RUNTIME l.3341; plan §2.4] A fresh ticket; the earlier unused one
     # expires on its own [IMPL].
     let t = st.issueTicket(r).valueOr:
-      st.diagnose("no ticket was issued for route " & r.id & ": " & error)
+      st.diagnoseOf(
+        x.id,
+        onRouteFailed,
+        "no ticket could be issued",
+        "no ticket was issued for route " & r.id & ": " & error,
+      )
       q.reply.answerError(ecModule, "a route ticket cannot be issued")
       return
     answer = rec.live(t.path, t.ticket)
@@ -9456,7 +9554,12 @@ proc renew(st: State, q: Request, x: Inst) =
           b.route == route and b.leg.len == 0
       )
     let t = st.issueRemoteTicket(r).valueOr:
-      st.diagnose("no ticket was issued for route " & r.id & ": " & error)
+      st.diagnoseOf(
+        x.id,
+        onRouteFailed,
+        "no ticket could be issued",
+        "no ticket was issued for route " & r.id & ": " & error,
+      )
       q.reply.answerError(ecModule, "a route ticket cannot be issued")
       return
     answer = rec.liveRemote(t.address, st.runtimeId, t.ticket)
@@ -10336,13 +10439,16 @@ proc withdrawOpenAdmission(
   if closeConn:
     st.closeRemote(@[tok])
   st.releaseOpenReauthWaiters(tok)
-  st.diagnose(
-    "Open Admission " & tok & " for provider " & adm.provider & " ended (" & $cause &
-      (if why.len > 0: ": " & why else: "") & ")" & (
+  let ended = $cause & (if why.len > 0: ": " & why else: "")
+  st.diagnoseOpen(
+    onEnded,
+    ended,
+    "Open Admission " & tok & " for provider " & adm.provider & " ended (" & ended & ")" &
+    (
       if depRoutes.len > 0:
         ", with its routes " & depRoutes.mapIt(it.id).join(", ")
       else: ""
-    )
+    ),
   )
 
 proc withdrawOpenAdmissionsForProvider(
@@ -10531,7 +10637,7 @@ proc openAdmissionHello(st: State, q: Request) =
 
   proc refuse(why: string) =
     releaseEvalSlot()
-    st.diagnose("Open Admission Hello refused: " & why)
+    st.diagnoseOpen(onHelloRefused, why, "Open Admission Hello refused: " & why)
     q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
 
   proc associationsFull(): bool =
@@ -10660,9 +10766,19 @@ proc openAdmissionHello(st: State, q: Request) =
     return
   releaseEvalSlot()
   let ans = decided[0]
+  # [SPEC RUNTIME l.3436 (RUN-1327)] A denial is told from no decision.
+  case ans.outcome
+  of azDeny:
+    refuse("the Capability Authority denied the admission")
+    return
+  of azEvaluationFailed, azRefused:
+    refuse("no decision of the Capability Authority on the admission was obtained")
+    return
+  of azAllow:
+    discard
   if not ans.allows or ans.source != psAuthority or ans.validUntil.isNone or
       ans.validUntil.get <= ans.issuedAt or ans.validUntil.get <= st.wallNow:
-    refuse("Capability Authority denied or gave invalid admission_scope decision")
+    refuse("the decision of the Capability Authority on the admission is not valid")
     return
   # Re-verify all preconditions after async CA evaluation.
   if st.shuttingDown or st.openAdmissionDisabled or st.caInst.isNil or
@@ -10723,63 +10839,80 @@ proc openAdmissionHello(st: State, q: Request) =
   st.remoteConns[token] = RemoteConn(
     inst: Inst(id: consumer, state: msReady), key: recvKey, openAdmission: adm
   )
-  st.diagnose(
+  st.diagnoseOpen(
+    onAdmitted,
+    "",
     "Open Admission " & token & " admitted for provider " & adm.provider &
-      " valid_until=" & $validUntil
+      " valid_until=" & $validUntil,
   )
   q.reply.answer(Reply(id: token, name: consumer, bytes: resBytes))
+
+const
+  # [SPEC RUNTIME l.3427-3440 (RUN-1325, RUN-1328)] Why an Open Admission
+  # provider connection was refused, in its diagnostic; the caller learns none.
+  OpenOff = "Open Admission is disabled or Runtime is shutting down"
+  TicketElsewhere =
+    "its ticket is bound to another listener, provider or kind of consumer"
+  AdmissionEnded = "its admission ended or is being evaluated again"
+  RouteGone = "its route ended or is being evaluated again"
+
+func ticketFault(f: TicketFailure): string =
+  case f
+  of tfMalformed: "its ticket is malformed"
+  of tfUnknown: "its ticket is unknown, used or revoked"
+  of tfExpired: "its ticket expired"
 
 proc openRoutePrep(st: State, q: Request) =
   ## [SPEC TRANSPORT §8.4.3.4; PLAN-C3] Validates an Open Admission provider
   ## Hello ticket WITHOUT consuming it and builds the 32-byte
   ## `BLAKE3-256(cbor(open-provider-proof-context))` digest plus the live
   ## Control listener `(controlRun, controlConnId)`.
-  if st.shuttingDown or st.openAdmissionDisabled:
-    st.diagnose("openRoutePrep refused: shuttingDown or disabled")
+  proc refuse(why: string) =
+    # The proof of its ticket is not checked yet, so nothing it names is said.
+    st.diagnoseOpen(
+      onSessionRefused, why, "an Open Admission provider connection was refused: " & why
+    )
     q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+
+  if st.shuttingDown or st.openAdmissionDisabled:
+    refuse(OpenOff)
     return
   let key = q.payload
   let validated = st.tickets.validate(q.hello, st.monoNow)
   if validated.isErr:
-    st.diagnose("openRoutePrep refused: ticket validate err")
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(ticketFault(validated.error))
     return
   let tb = validated.get
   if tb.openAdmissionToken.len == 0 or tb.endpoint != listenerEndpoint(key) or
       tb.provider != q.module:
-    st.diagnose(
-      "openRoutePrep refused: binding mismatch tok=" & tb.openAdmissionToken &
-        " epMatch=" & $(tb.endpoint == listenerEndpoint(key)) & " prov=" & tb.provider &
-        " vs " & q.module
-    )
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(TicketElsewhere)
     return
   let adm = st.openAdmissions.getOrDefault(tb.openAdmissionToken)
   if adm.isNil or adm.closed:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(AdmissionEnded)
     return
   st.expireOpenAdmissionIfDue(adm)
   if adm.closed or adm.reauth != raNone:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(AdmissionEnded)
     return
   let r = st.route(tb.route)
   if r.isNil or r.mode != rmRemoteTransport or r.listener != key or
       r.openAdmissionToken != adm.token:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(RouteGone)
     return
   st.expireIfDue(r)
   if r.state != rtReady or r.reauth != raNone:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(RouteGone)
     return
   let admRefBytes = encode(
     LogosNSRuntimeAdmissionReference(
       target_runtime: st.runtimeId, admission_id: @(adm.admissionId)
     )
   ).valueOr:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse("the proof cannot be built")
     return
   let routeAccessBytes = encode(r.access).valueOr:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse("the proof cannot be built")
     return
   let ctxDigest = openProviderProofContextDigest(
     admRefBytes,
@@ -10790,7 +10923,7 @@ proc openRoutePrep(st: State, q: Request) =
     blake3(q.hello),
     q.channel,
   ).valueOr:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse("the proof cannot be built")
     return
   q.reply.answer(
     Reply(
@@ -10806,61 +10939,74 @@ proc openRouteAdmit(st: State, q: Request) =
   ## exporter proof verification succeeded: checks Hello `schema` (`VERSION_MISMATCH`
   ## without consuming ticket), rechecks live admission, route, export, and
   ## `accepts_admission_reference`, atomically redeems the ticket, and mints the leg.
+  proc refuse(why: string, route = "", code = ecNotAuthorised) =
+    st.diagnoseOpen(
+      onSessionRefused,
+      why,
+      "an Open Admission provider connection" &
+        (if route.len > 0: " for route " & route else: "") & " was refused: " & why,
+    )
+    q.reply.answerError(
+      code,
+      if code == ecVersionMismatch:
+        "the Hello schema is not the selected contract"
+      else:
+        NotAuthorisedMessage,
+    )
+
   if st.shuttingDown or st.openAdmissionDisabled:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(OpenOff)
     return
   let key = q.payload
   let validated = st.tickets.validate(q.hello, st.monoNow)
   if validated.isErr:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(ticketFault(validated.error))
     return
   let tb = validated.get
   if tb.openAdmissionToken.len == 0 or tb.openAdmissionToken != q.attempt or
       tb.endpoint != listenerEndpoint(key) or tb.provider != q.module:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(TicketElsewhere)
     return
   # [SPEC TRANSPORT §3.1] Schema check comes AFTER token/proof check and BEFORE
   # atomic redemption; schema mismatch fails VERSION_MISMATCH without consuming ticket!
   if not q.rebuilt or q.root != tb.contract:
-    q.reply.answerError(
-      ecVersionMismatch, "the Hello schema is not the selected contract"
-    )
+    refuse("the Hello schema is not the selected contract", tb.route, ecVersionMismatch)
     return
   let adm = st.openAdmissions.getOrDefault(tb.openAdmissionToken)
   if adm.isNil or adm.closed:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(AdmissionEnded, tb.route)
     return
   st.expireOpenAdmissionIfDue(adm)
   if adm.closed or adm.reauth != raNone:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(AdmissionEnded, tb.route)
     return
   let r = st.route(tb.route)
   if r.isNil or r.mode != rmRemoteTransport or r.listener != key or
       r.openAdmissionToken != adm.token:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(RouteGone, tb.route)
     return
   st.expireIfDue(r)
   if r.state != rtReady or r.reauth != raNone or
       (st.authorityMode and tb.decision != r.decisionId):
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(RouteGone, r.id)
     return
   let l = st.remote.listener(key)
   if l.isNone or not st.remote.enabledListener(key) or
       not st.remote.usableExport(key, r.provider):
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse("its export or its listener is disabled", r.id)
     return
   if refusesMarked(profileOf(l.get.record.address), r.access, r.selected):
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse("no remote profile carries its marked payload", r.id)
     return
   let p = st.instances.getOrDefault(r.providerInstance)
   let target = st.sv.endpoints.getOrDefault(r.endpoint.get(0))
   if p.isNil or p.state != msReady or not p.acceptsAdmissionReference or target.isNil or
       target.state != esServing or p.id & "/" & p.current != target.realization:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse("the provider is not ready", r.id)
     return
   let redeemed = st.tickets.redeem(q.hello, st.monoNow)
   if redeemed.isErr:
-    q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
+    refuse(ticketFault(redeemed.error), r.id)
     return
   inc st.remoteNext
   let token = "rs-" & $st.remoteNext
@@ -10879,8 +11025,10 @@ proc openRouteAdmit(st: State, q: Request) =
       proc(x: RouteBinding): bool =
         x.leg == token
     )
-    st.diagnose(
-      "no local leg could be made for Open Admission session of route " & r.id
+    st.diagnoseOpen(
+      onSessionRefused,
+      "no local leg could be made",
+      "no local leg could be made for Open Admission session of route " & r.id,
     )
     q.reply.answerError(ecModule, "the provider's endpoint cannot be reached")
     return
@@ -10897,9 +11045,11 @@ proc openRouteAdmit(st: State, q: Request) =
     expiresAtWallMs: Opt.some(wallExp),
   )
   st.used(adm)
-  st.diagnose(
+  st.diagnoseOpen(
+    onSession,
+    "",
     "Open Admission remote session " & token & " of route " & r.id & " admitted for " &
-      consumerLabel(st.runtimeId, b.consumer)
+      consumerLabel(st.runtimeId, b.consumer),
   )
   q.reply.answer(Reply(id: token, bytes: hello.get, legPath: target.ep.path))
 
@@ -11572,7 +11722,12 @@ proc remoteClosed(st: State, q: Request) =
           rfAuthorityExpired
         else:
           rfAuthorityRevoked
-      st.withdrawOpenAdmission(adm, cause, closeConn = false)
+      st.withdrawOpenAdmission(
+        adm,
+        cause,
+        closeConn = false,
+        why = (if cause == rfAuthorityRevoked: "its connection closed" else: ""),
+      )
     st.clearRemoteRcSubs(q.attempt)
     st.remoteConns.del(q.attempt)
   q.reply.answer(Reply())
@@ -17578,13 +17733,20 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     # [I95 amended 2026-11-16] Those after the cursor, and how many after it
     # the ring dropped.
     var r = Reply()
+    st.endOpenInterval()
     if q.cursor < st.diagnosed:
-      let first = st.diagnosed - uint64(st.diagnostics.len) + 1
-      if q.cursor + 1 < first:
-        r.overwritten = first - (q.cursor + 1)
+      # Both kinds, in the order they were recorded.
       for d in st.diagnostics:
         if d.serial > q.cursor:
           r.diagnostics.add(d)
+      for d in st.openDiagnostics:
+        if d.serial > q.cursor:
+          r.diagnostics.add(d)
+      r.diagnostics.sort(
+        proc(a, b: Diagnostic): int =
+          cmp(a.serial, b.serial)
+      )
+      r.overwritten = st.diagnosed - q.cursor - uint64(r.diagnostics.len)
     q.reply.answer(r)
   of rqAuthorityNotice:
     st.notice(q)
@@ -19108,9 +19270,12 @@ proc hello(st: State, ev: IoEvent) {.gcsafe.} =
         b.leg.len == 0 and x != nil and x.current == r.consumerAttempt and
         x.state in {msLoaded, msReady}
     if not ok:
-      st.diagnose(
+      st.diagnoseOf(
+        b.consumer,
+        onSessionRefused,
+        "its route or provider changed",
         "a Hello with a live ticket for route " & b.route &
-          " failed the Runtime's state checks"
+          " failed the Runtime's state checks",
       )
       return err(
         HelloFailure(
@@ -19282,6 +19447,14 @@ proc servedBy(st: State, conn: ConnId): string =
       return "the transport serving " & r.provider
   "the transport serving connection " & $conn
 
+proc servedConsumer(st: State, conn: ConnId): string =
+  ## The consumer of the route served connection `conn` belongs to, if any.
+  let s = st.sv.session(conn)
+  if s != nil:
+    let r = st.route(s.route)
+    if r != nil:
+      return r.consumer
+
 proc ioEvent(st: State, ev: sink IoEvent) =
   ## [I90; plan §2.1] An event of the transport I/O thread. Accepted
   ## connections are the provider half's; outbound ones are links (4b-2b).
@@ -19350,13 +19523,21 @@ proc ioEvent(st: State, ev: sink IoEvent) =
     # [SPEC RUNTIME §7.3 l.1148-1150] A failure for one subscriber route does
     # not change the publisher's result: it is recorded and the event dropped
     # for that route (G165: an oversized one closed that connection).
-    st.diagnose(
+    st.diagnoseOf(
+      st.servedConsumer(ev.conn),
+      onSessionFault,
+      "a publication was not delivered",
       "a publication of " & ev.pubFailEvent & " was not delivered on connection " &
-        $ev.conn & ": " & supplied(ev.pubFailMsg, st.servedBy(ev.conn))
+        $ev.conn & ": " & supplied(ev.pubFailMsg, st.servedBy(ev.conn)),
     )
   of IoEventKind.evLocalFailure:
     if isServed(ev.conn):
-      st.diagnose("transport: " & supplied(ev.localMsg, st.servedBy(ev.conn)))
+      st.diagnoseOf(
+        st.servedConsumer(ev.conn),
+        onSessionFault,
+        "a failure of the transport",
+        "transport: " & supplied(ev.localMsg, st.servedBy(ev.conn)),
+      )
     elif ev.conn in st.sysConns:
       st.sysLocalFailure(ev)
     else:
@@ -19404,7 +19585,11 @@ proc handle(st: State, m: sink Msg) =
   of mkCallDone:
     st.callLeft(m.provider, m.route, m.ticket)
   of mkDiagnostic:
-    st.diagnose(m.text, m.warn)
+    let r = (if m.ofRoute.len > 0: st.route(m.ofRoute) else: nil)
+    if m.open or (r != nil and r.consumer.isAdmissionConsumer):
+      st.diagnoseOpen(m.news, m.cause, m.text, m.times, m.warn)
+    else:
+      st.diagnose(m.text, m.warn)
   of mkAsync:
     st.asyncEvent(m)
   of mkCallJobDone:
@@ -20414,7 +20599,7 @@ proc openEngine*(cfg: EngineConfig): Result[Engine, EngineError] =
     return err(engineError(ecInvalidParams, "transport: " & error))
   let e = createShared(Shared)
   e.tport = tp
-  e.audit = newAuditLog(cfg.callRecords)
+  e.audit = newAuditLog(cfg.callRecords, cfg.admissionCallRecords)
   e.audit.setSink(cfg.callRecordSink, cfg.callRecordSinkData)
   e.clock = cfg.clock
   e.payloadDepth = depth

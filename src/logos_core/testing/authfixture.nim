@@ -325,21 +325,27 @@ proc policyValue*(
     source = Source,
     validityMs = Opt.none(uint64),
     records = Opt.none(uint64),
+    admissionRecords = Opt.none(uint64),
 ): LcnAuthorityPolicy =
   var rs = rules
   sortSet(rs)
   result =
     LcnAuthorityPolicy(source: source, rules: rs, decision_validity_ms: validityMs)
-  if records.isSome:
-    result.audit = Opt.some(LcnAuthorityPolicyAuditMap(records: records))
+  if records.isSome or admissionRecords.isSome:
+    result.audit = Opt.some(
+      LcnAuthorityPolicyAuditMap(records: records, admission_records: admissionRecords)
+    )
 
 proc policyBytes*(
     rules: seq[LcnApRule],
     source = Source,
     validityMs = Opt.none(uint64),
     records = Opt.none(uint64),
+    admissionRecords = Opt.none(uint64),
 ): seq[byte] =
-  encode(policyValue(rules, source, validityMs, records)).expect("a valid policy")
+  encode(policyValue(rules, source, validityMs, records, admissionRecords)).expect(
+    "a valid policy"
+  )
 
 # Scope builders ----------------------------------------------------------------------
 

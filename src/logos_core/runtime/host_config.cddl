@@ -164,9 +164,12 @@ lcn.app_policy =
   }
 
 ; Call audit (CA §9, §9.1): call_records is the in-memory ring's capacity,
-; 1..1000000, default 4096; evidence the call-evidence signing key.
+; 1..1000000, default 4096; admission_call_records that of the ring for Open
+; Admission consumers, the same range, default 1024; evidence the call-evidence
+; signing key.
 lcn.app_call_audit = {
   ? call_records: uint32,
+  ? admission_call_records: uint32,
   ? evidence: lcn.app_evidence_key,
 }
 
@@ -272,6 +275,9 @@ lcn.app_open_admission = {
   ? kept_per_admission: uint32,
   ? kept_total: uint32,
   ? idle_ms: uint32,
+  ? diagnostic_lines: uint32,
+  ? diagnostic_interval_ms: uint32,
+  ? diagnostics_kept: uint32,
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.

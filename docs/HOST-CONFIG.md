@@ -201,9 +201,12 @@ lcn.app_policy =
   }
 
 ; Call audit (CA §9, §9.1): call_records is the in-memory ring's capacity,
-; 1..1000000, default 4096; evidence the call-evidence signing key.
+; 1..1000000, default 4096; admission_call_records that of the ring for Open
+; Admission consumers, the same range, default 1024; evidence the call-evidence
+; signing key.
 lcn.app_call_audit = {
   ? call_records: uint32,
+  ? admission_call_records: uint32,
   ? evidence: lcn.app_evidence_key,
 }
 
@@ -309,6 +312,9 @@ lcn.app_open_admission = {
   ? kept_per_admission: uint32,
   ? kept_total: uint32,
   ? idle_ms: uint32,
+  ? diagnostic_lines: uint32,
+  ? diagnostic_interval_ms: uint32,
+  ? diagnostics_kept: uint32,
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.
@@ -651,7 +657,8 @@ assignment of its own (`s-…`), which needs `state_root`.
 ### `call_audit`
 
 Call audit (CA §9, §9.1; DECISIONS I85): `call_records` is the capacity of the in-memory ring of call
-records, 1 to 1000000, default 4096; `evidence` names the call-evidence signing key, a `kid` of 1 to
+records, 1 to 1000000, default 4096; `admission_call_records` is that of the ring for the calls of
+Open Admission consumers, the same range, default 1024; `evidence` names the call-evidence signing key, a `kid` of 1 to
 128 bytes and the absolute path of its secret key file. `evidence` needs `runtime.store_dir`, so the
 evidence names the same Runtime across starts.
 
@@ -661,7 +668,8 @@ evidence names the same Runtime across starts.
   and response commitments, computed by the Runtime from the typed values (CA §9). The other policy
   kinds retain nothing, so they leave no records.
 - **Retention.** The newest `call_records` records, in memory, the oldest dropped first, lost at
-  exit; the authority's own audit is separate. An in-process host reads them with `auditRecords(rt)`,
+  exit. The newest `admission_call_records` of Open Admission consumers are kept beside them: whoever
+  reaches such a listener can call as often as the policy lets them, and drops no other record by it; the authority's own audit is separate. An in-process host reads them with `auditRecords(rt)`,
   each with its index, which counts the records appended since `start`, from 0.
 - **Keeping them elsewhere.** An in-process Nim host can also be handed each record as it is retained:
   `runtimeSetCallRecordSink(rt, sink, data)`, set before `start` (`LOGOS_ERR_NOT_READY` once a start was
@@ -1247,6 +1255,9 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   | `kept_per_admission` | 64 | 1–4,096 | kept for one admission while it lives: so many replay answers, and as many ended route records; the oldest goes first, and a `request_key` whose answer went is evaluated afresh |
   | `kept_total` | 4,096 | 1–65,536 | the same for all admissions together; past it the admission that has the most loses its oldest |
   | `idle_ms` | 300,000 | 10,000–86,400,000 | an admission with no Runtime Control request and no traffic on a session for so long is withdrawn, and its connections are closed |
+  | `diagnostic_lines` | 16 | 1–1,024 | things these consumers cause that are diagnostics of their own; what follows is counted |
+  | `diagnostic_interval_ms` | 60,000 | 1,000–3,600,000 | one diagnostic for all that was counted in so long |
+  | `diagnostics_kept` | 256 | 16–4,096 | their diagnostics kept for observation, apart from the 4,096 of everything else; the oldest goes first |
 
   When an admission ends, its replay answers, its ended routes and its cached decisions go with it; only
   audit records stay. A route holds one unused ticket at a time: `renew_route` ends the one before, which
@@ -1257,6 +1268,17 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   until its authority ends, so what bounds an admission is the `valid_until` that the Capability Authority
   gives it. There is no limit for each source address: callers behind one address translator would share
   it, and a caller with many addresses would not notice it.
+
+  Whoever reaches such a listener can cause diagnostics at will: failed handshakes, refused Hellos,
+  admissions and their ends, failed route requests, provider connections refused, opened and ended. The
+  first `diagnostic_lines` of them are lines of their own, with everything known. What follows is counted
+  and becomes one line for each `diagnostic_interval_ms`: how many of each kind, and how many for each
+  cause, so that a refusal, an end, a denial and an exhausted limit stay apart (RUNTIME l.3427-3440). A
+  count names no admission and no route; the authority's audit records do. After an interval in which
+  nothing was counted there are lines again. They are counted and kept apart from all other diagnostics
+  and drop none of them. The records these consumers cause in the authority's audit log and among the
+  call records are kept apart as well (`audit.admission_records` in docs/AUTHORITY-POLICY.md;
+  `call_audit.admission_call_records`).
 - **Remote timeouts** (`remote.facade_refresh_timeout_ms`, `remote.handshake_timeout_ms`,
   `remote.open_timeout_ms`, `remote.process_start_timeout_ms`; DECISIONS G1200, G797, G61; [IMPL]). An
   absent field keeps its default; a value outside its range refuses the configuration, naming the range.
@@ -1882,10 +1904,11 @@ this file; the others are fixed (tests set the engine limits smaller).
 | ended route records kept per consumer | 4096; for a consumer without an enrollment "Open Admission limits" | fixed |
 | `request_key` answers kept per consumer (`MaxRetainedKeys`) | 4096; for a consumer without an enrollment "Open Admission limits" | fixed |
 | what consumers without an enrollment may use | "Open Admission limits" | here |
-| committed changes and diagnostics kept for observation | 4096 each | fixed |
+| committed changes and diagnostics kept for observation | 4096 each; diagnostics about consumers without an enrollment "Open Admission limits" | fixed |
 | payload depth (`max_payload_depth`) | 128 to 1024, default 1024 | here |
 | call records in memory (`call_audit.call_records`) | 1 to 1,000,000, default 4096 | here |
-| the Capability Authority's audit records (`audit.records`) | docs/AUTHORITY-POLICY.md | in the policy |
+| call records of Open Admission consumers in memory (`call_audit.admission_call_records`) | 1 to 1,000,000, default 1024 | here |
+| the Capability Authority's audit records (`audit.records`, `audit.admission_records`) | docs/AUTHORITY-POLICY.md | in the policy |
 | deadlines | `runtime` (Fields) | here |
 | transport aggregates | docs/CONFORMANCE.md, "Transport limits", on the Runtime's transport I/O thread (DECISIONS I90); the ones `transport` names are set here (next row) | fixed |
 | transported routes: I/O thread limits and Event output | `transport` (Fields) and "Event output" under `routing` | here |

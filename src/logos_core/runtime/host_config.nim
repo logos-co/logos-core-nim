@@ -90,6 +90,7 @@ type
       ## [I85; C9] its `lcn.authority_policy`, as deterministic CBOR, for the
       ## authority's wiring
     callRecords*: int ## [I85] the call-record ring's capacity
+    admissionCallRecords*: int ## the same for Open Admission consumers' records
     callAudit*: bool ## [I85] `call_audit` is configured
     evidence*: Opt[EvidenceKeySetting]
     orchestration*: string ## [G53] the instance holding the orchestration role
@@ -780,6 +781,11 @@ proc checkCallAudit(c: var HostConfig, a: LcnAppCallAudit): Result[void, ConfigE
     if v < 1 or v > uint32(MaxCallRecords):
       return err(configError("call_audit.call_records must be 1 to 1000000"))
     c.callRecords = int(v)
+  if a.admission_call_records.isSome:
+    let v = a.admission_call_records.get
+    if v < 1 or v > uint32(MaxCallRecords):
+      return err(configError("call_audit.admission_call_records must be 1 to 1000000"))
+    c.admissionCallRecords = int(v)
   if a.evidence.isSome:
     let k = a.evidence.get
     ?checkPath("call_audit.evidence.secret_key_file", k.secret_key_file)
@@ -1795,6 +1801,7 @@ proc decodeHostConfig*(
     policy: allowAll(),
     orchestration: cfg.orchestration,
     callRecords: DefaultCallRecords,
+    admissionCallRecords: DefaultAdmissionCallRecords,
   )
   ?checkPath("work_dir", c.workDir)
   if c.stateRoot.isSome:

@@ -54,7 +54,7 @@ import ../remote/carrier
 import ../transport/[boundary, envelope, hello, limits, openproof, session]
 import ../transport/tls/[params, trust]
 import ./[forwarded, invoke, rcaddress, remotesup]
-from ./plumbing import Engine
+from ./plumbing import Engine, OpenNews, diagnoseOpen
 from ./routing import RuntimeControlModule
 
 const MaxWorkers = 8 ## [IMPL] the engine calls in flight at once
@@ -194,10 +194,6 @@ func protocolError(code: ErrorCode): seq[byte] =
 
 func refusal(code: ErrorCode): HelloFailure =
   failure(code, hrToken, NotAuthorisedMessage)
-
-proc isOpenListenerKey(key: openArray[byte]): bool =
-  let a = LogosNSRuntimeRemoteListenerAddress.decode(key)
-  a.isOk and profileOf(a.get) == RemoteOpenTlsTcp
 
 # The Hello ---------------------------------------------------------------------------
 
@@ -553,6 +549,29 @@ proc act(r: RemoteRc, k: ConnKey, c: var Conn, acts: seq[CalleeAction]) =
     of caClose:
       r.endConn(k, c, a.close.send.get(newSeq[byte]()))
 
+proc refuseOpen(
+    r: RemoteRc, k: ConnKey, news: OpenNews, why: string, code: Opt[ErrorCode]
+) =
+  ## Refuses an Open Admission Hello this side judged. `why` is for the
+  ## Runtime's observation (RUNTIME l.3427-3440): the caller gets `code` alone,
+  ## or nothing.
+  r.engine.diagnoseOpen(
+    news,
+    why,
+    (
+      if news == onHelloRefused: "Open Admission Hello refused: "
+      else: "an Open Admission provider connection was refused: "
+    ) & why,
+  )
+  r.send(
+    k[0],
+    toMessage(
+      LcnRchHelloRefuse(
+        id: k[1], response: (if code.isSome: protocolError(code.get) else: @[])
+      )
+    ),
+  )
+
 proc onFrame(
     r: RemoteRc,
     conns: var Table[ConnKey, Conn],
@@ -573,13 +592,14 @@ proc onFrame(
       let parsed = readHello(h.hello, r.limits)
       if parsed.isErr:
         let f = parsed.error
-        r.send(
-          m.run,
-          toMessage(
-            LcnRchHelloRefuse(
-              id: h.id, response: (if f.peer: @[] else: protocolError(f.code))
-            )
-          ),
+        r.refuseOpen(
+          k,
+          onHelloRefused,
+          "malformed Hello",
+          if f.peer:
+            Opt.none(ErrorCode)
+          else:
+            Opt.some(f.code),
         )
         return
       let (hello, schemaOk) = parsed.get
@@ -587,20 +607,17 @@ proc onFrame(
         # Step 3b: token MUST be exact deterministic-CBOR export_reference BEFORE schema check.
         if hello.token.len == 0 or
             LogosNSRuntimeExportReference.decode(hello.token).isErr:
-          r.send(
-            m.run,
-            toMessage(
-              LcnRchHelloRefuse(id: h.id, response: protocolError(ecNotAuthorised))
-            ),
+          r.refuseOpen(
+            k, onHelloRefused, "malformed export_reference", Opt.some(ecNotAuthorised)
           )
           return
         # Step 3c: schema check BEFORE export validation.
         if not schemaOk or hello.schema != rcBoundary().selected:
-          r.send(
-            m.run,
-            toMessage(
-              LcnRchHelloRefuse(id: h.id, response: protocolError(ecVersionMismatch))
-            ),
+          r.refuseOpen(
+            k,
+            onHelloRefused,
+            "the Hello schema is not Runtime Control",
+            Opt.some(ecVersionMismatch),
           )
           return
         conns[k] = Conn(key: m.key, openAdmission: true)
@@ -617,11 +634,8 @@ proc onFrame(
         return
       # Separate Open Admission provider connection: token MUST be open-provider-token.
       var tok = decodeOpenProviderToken(hello.token).valueOr:
-        r.send(
-          m.run,
-          toMessage(
-            LcnRchHelloRefuse(id: h.id, response: protocolError(ecNotAuthorised))
-          ),
+        r.refuseOpen(
+          k, onSessionRefused, "its token is malformed", Opt.some(ecNotAuthorised)
         )
         return
       conns[k] = Conn(
@@ -723,9 +737,14 @@ proc onFrame(
     if proofMatched:
       r.queue(move admitJob)
     else:
-      r.send(
-        k[0],
-        toMessage(LcnRchHelloRefuse(id: k[1], response: protocolError(ecNotAuthorised))),
+      r.refuseOpen(
+        k,
+        onSessionRefused,
+        if ek.ok:
+          "the proof of its ticket does not match its Control connection"
+        else:
+          "its Control connection is gone",
+        Opt.some(ecNotAuthorised),
       )
       conns.del(k)
   of K.lcn_Rch_rc_in:
@@ -802,13 +821,11 @@ proc sessionMain(r: RemoteRc) {.thread.} =
             wipe(pc.openProof)
             wipe(pc.openTicket)
             wipe(pc.openChannel)
-            r.send(
-              pe.provKey[0],
-              toMessage(
-                LcnRchHelloRefuse(
-                  id: pe.provKey[1], response: protocolError(ecNotAuthorised)
-                )
-              ),
+            r.refuseOpen(
+              pe.provKey,
+              onSessionRefused,
+              "its Control connection is gone",
+              Opt.some(ecNotAuthorised),
             )
       var gone: seq[ConnKey]
       for k in conns.keys:

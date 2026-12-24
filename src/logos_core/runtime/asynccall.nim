@@ -604,8 +604,11 @@ proc completeOp(
     wipe(trail)
   else:
     releaseOwner(owner)
-    s.engine.diagnose(
-      "a second completion of " & $d.methodName & " from " & $s.provider & " was ignored"
+    s.engine.diagnoseOpen(
+      onSessionFault,
+      "a provider completed a call twice",
+      "a second completion of " & $d.methodName & " from " & $s.provider & " was ignored",
+      route = $s.route,
     )
   s.leaveGuard()
 
@@ -632,9 +635,12 @@ proc executionReleaseOp(inv: ptr LogosProviderInvocation) {.cdecl.} =
   if again:
     return
   if early:
-    s.engine.diagnose(
+    s.engine.diagnoseOpen(
+      onSessionFault,
+      "a provider released a call without completing it",
       "the provider " & $s.provider & " released " & $d.methodName &
-        " without completing it"
+        " without completing it",
+      route = $s.route,
     )
     d.call.offerCommitted(
       s.ticket,

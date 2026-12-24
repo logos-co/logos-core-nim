@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.authority-state.v1: the Capability Authority\'s state, in its\x0A; own state assignment (DECISIONS I84; docs/AUTHORITY-POLICY.md). Each file is\x0A; one Logos deterministic-CBOR value: meta.cbor an lcn.as_meta,\x0A; grants/<grant id>.cbor an lcn.as_grant, audit/<16 hex digits>.cbor an\x0A; lcn.as_segment. A grant and an audit record are embedded as the bytes the\x0A; generated Capability Authority codecs make, so this schema names no CA type.\x0A\x0Alcn.as_meta = {\x0A  format: \"logos-core-nim.authority-state.v1\",\x0A  runtime_instance_id: tstr .size (1..128),\x0A  contract: bstr .size 32,\x0A  policy: lcn.as_policy,\x0A  audit_floor: uint64,\x0A  policy_records: [* lcn.as_record],\x0A  ? clock_hwm: uint64,\x0A}\x0A\x0A; the active policy: its digest, revision and when it became active\x0Alcn.as_policy = {\x0A  digest: bstr .size 32,\x0A  revision: uint64,\x0A  changed_at: uint64,\x0A}\x0A\x0A; one audit record, its recording sequence number, and the facts of its\x0A; consumer (else its target) when it was recorded: local detail (CA l.1393)\x0Alcn.as_record = {\x0A  seq: uint64,\x0A  record: bstr,\x0A  ? subject: lcn.as_facts,\x0A}\x0A\x0A; module is absent when the facts could not be read: the instance id alone.\x0A; runtime: a forwarded consumer\'s Runtime (G415), whose facts are its instance\x0A; id and Runtime alone; absent for a local instance.\x0Alcn.as_facts = {\x0A  instance: tstr .size (1..128),\x0A  ? runtime: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  ? signer: bstr .size 48,\x0A  ? package: tstr .size (1..128),\x0A  ? admission: true,\x0A}\x0A\x0A; a grant as issued or as its last transition left it, the facts of its target\x0A; at issuance, and its issue, revoke and expiry records\x0Alcn.as_grant = {\x0A  grant: bstr,\x0A  target: lcn.as_facts,\x0A  records: [* lcn.as_record],\x0A}\x0A\x0A; up to 256 records written behind, from `first` on\x0Alcn.as_segment = {\x0A  first: uint64,\x0A  records: [* lcn.as_record],\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.authority-state.v1: the Capability Authority\'s state, in its\x0A; own state assignment (DECISIONS I84; docs/AUTHORITY-POLICY.md). Each file is\x0A; one Logos deterministic-CBOR value: meta.cbor an lcn.as_meta,\x0A; grants/<grant id>.cbor an lcn.as_grant, audit/<16 hex digits>.cbor an\x0A; lcn.as_segment. A grant and an audit record are embedded as the bytes the\x0A; generated Capability Authority codecs make, so this schema names no CA type.\x0A\x0Alcn.as_meta = {\x0A  format: \"logos-core-nim.authority-state.v1\",\x0A  runtime_instance_id: tstr .size (1..128),\x0A  contract: bstr .size 32,\x0A  policy: lcn.as_policy,\x0A  audit_floor: uint64,\x0A  policy_records: [* lcn.as_record],\x0A  ? clock_hwm: uint64,\x0A  ? admission_floor: uint64,\x0A}\x0A\x0A; admission_floor: audit_floor for the segments of Open Admission consumers\'\x0A; records, which a segment holds alone.\x0A\x0A; the active policy: its digest, revision and when it became active\x0Alcn.as_policy = {\x0A  digest: bstr .size 32,\x0A  revision: uint64,\x0A  changed_at: uint64,\x0A}\x0A\x0A; one audit record, its recording sequence number, and the facts of its\x0A; consumer (else its target) when it was recorded: local detail (CA l.1393)\x0Alcn.as_record = {\x0A  seq: uint64,\x0A  record: bstr,\x0A  ? subject: lcn.as_facts,\x0A}\x0A\x0A; module is absent when the facts could not be read: the instance id alone.\x0A; runtime: a forwarded consumer\'s Runtime (G415), whose facts are its instance\x0A; id and Runtime alone; absent for a local instance.\x0Alcn.as_facts = {\x0A  instance: tstr .size (1..128),\x0A  ? runtime: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  ? signer: bstr .size 48,\x0A  ? package: tstr .size (1..128),\x0A  ? admission: true,\x0A}\x0A\x0A; a grant as issued or as its last transition left it, the facts of its target\x0A; at issuance, and its issue, revoke and expiry records\x0Alcn.as_grant = {\x0A  grant: bstr,\x0A  target: lcn.as_facts,\x0A  records: [* lcn.as_record],\x0A}\x0A\x0A; up to 256 records written behind, from `first` on\x0Alcn.as_segment = {\x0A  first: uint64,\x0A  records: [* lcn.as_record],\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -40,6 +40,7 @@ type
     target*: LcnAsFacts
 
   LcnAsMeta* = object
+    admission_floor*: Opt[uint64]
     audit_floor*: uint64
     clock_hwm*: Opt[uint64]
     contract*: seq[byte]
@@ -195,11 +196,17 @@ proc fromChecked*(T: type LcnAsGrant, v: CborValue): LcnAsGrant =
 proc stepEncLcnAsMeta*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnAsMeta](src)
   var n = 6
+  if x.admission_floor.isSome:
+    inc n
   if x.clock_hwm.isSome:
     inc n
   let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
+  if x.admission_floor.isSome:
+    node.entries[k].key = cbor("admission_floor")
+    node.entries[k].value = cbor(uint64(x.admission_floor.get))
+    inc k
   node.entries[k].key = cbor("audit_floor")
   node.entries[k].value = cbor(uint64(x.audit_floor))
   inc k
@@ -217,10 +224,10 @@ proc stepEncLcnAsMeta*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   w.later(stepEncLcnAsPolicy, addr x.policy, addr node.entries[k].value)
   inc k
   node.entries[k].key = cbor("policy_records")
-  let a13 = newCborArray(x.policy_records.len)
-  node.entries[k].value = a13
-  for i14 in 0 ..< x.policy_records.len:
-    w.later(stepEncLcnAsRecord, addr x.policy_records[i14], addr a13.items[i14])
+  let a14 = newCborArray(x.policy_records.len)
+  node.entries[k].value = a14
+  for i15 in 0 ..< x.policy_records.len:
+    w.later(stepEncLcnAsRecord, addr x.policy_records[i15], addr a14.items[i15])
   inc k
   node.entries[k].key = cbor("runtime_instance_id")
   node.entries[k].value = cbor(x.runtime_instance_id)
@@ -229,17 +236,20 @@ proc stepEncLcnAsMeta*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnAsMeta*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAsMeta](dst)
   r[] = LcnAsMeta()
-  r.audit_floor = uint64(v.lookup("audit_floor").get.uint)
-  let f11 = v.lookup("clock_hwm")
+  let f11 = v.lookup("admission_floor")
   if f11.isSome:
-    r.clock_hwm = Opt.some(uint64(f11.get.uint))
+    r.admission_floor = Opt.some(uint64(f11.get.uint))
+  r.audit_floor = uint64(v.lookup("audit_floor").get.uint)
+  let f12 = v.lookup("clock_hwm")
+  if f12.isSome:
+    r.clock_hwm = Opt.some(uint64(f12.get.uint))
   r.contract = v.lookup("contract").get.bytes
-  let f12 = v.lookup("policy").get
-  w.later(stepDecLcnAsPolicy, f12, addr r.policy)
-  let f15 = v.lookup("policy_records").get
-  r.policy_records.setLen(f15.items.len)
-  for i16 in 0 ..< f15.items.len:
-    w.later(stepDecLcnAsRecord, f15.items[i16], addr r.policy_records[i16])
+  let f13 = v.lookup("policy").get
+  w.later(stepDecLcnAsPolicy, f13, addr r.policy)
+  let f16 = v.lookup("policy_records").get
+  r.policy_records.setLen(f16.items.len)
+  for i17 in 0 ..< f16.items.len:
+    w.later(stepDecLcnAsRecord, f16.items[i17], addr r.policy_records[i17])
   r.runtime_instance_id = v.lookup("runtime_instance_id").get.text
 
 proc toCbor*(x: LcnAsMeta): CborValue =
@@ -304,10 +314,10 @@ proc stepDecLcnAsRecord*(w: var DecWork, v: CborValue, dst: pointer) =
   r[] = LcnAsRecord()
   r.record = v.lookup("record").get.bytes
   r.seq = uint64(v.lookup("seq").get.uint)
-  let f17 = v.lookup("subject")
-  if f17.isSome:
+  let f18 = v.lookup("subject")
+  if f18.isSome:
     r.subject = Opt.some(default(LcnAsFacts))
-    w.later(stepDecLcnAsFacts, f17.get, addr r.subject.get)
+    w.later(stepDecLcnAsFacts, f18.get, addr r.subject.get)
 
 proc toCbor*(x: LcnAsRecord): CborValue =
   runEnc(stepEncLcnAsRecord, addr x)
@@ -326,20 +336,20 @@ proc stepEncLcnAsSegment*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   node.entries[k].value = cbor(uint64(x.first))
   inc k
   node.entries[k].key = cbor("records")
-  let a18 = newCborArray(x.records.len)
-  node.entries[k].value = a18
-  for i19 in 0 ..< x.records.len:
-    w.later(stepEncLcnAsRecord, addr x.records[i19], addr a18.items[i19])
+  let a19 = newCborArray(x.records.len)
+  node.entries[k].value = a19
+  for i20 in 0 ..< x.records.len:
+    w.later(stepEncLcnAsRecord, addr x.records[i20], addr a19.items[i20])
   inc k
 
 proc stepDecLcnAsSegment*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAsSegment](dst)
   r[] = LcnAsSegment()
   r.first = uint64(v.lookup("first").get.uint)
-  let f20 = v.lookup("records").get
-  r.records.setLen(f20.items.len)
-  for i21 in 0 ..< f20.items.len:
-    w.later(stepDecLcnAsRecord, f20.items[i21], addr r.records[i21])
+  let f21 = v.lookup("records").get
+  r.records.setLen(f21.items.len)
+  for i22 in 0 ..< f21.items.len:
+    w.later(stepDecLcnAsRecord, f21.items[i22], addr r.records[i22])
 
 proc toCbor*(x: LcnAsSegment): CborValue =
   runEnc(stepEncLcnAsSegment, addr x)

@@ -779,7 +779,16 @@ when defined(posix) or defined(windows):
       let r = failureOf(m.arm_lcn_Rch_handshake_failed).valueOr:
         return false
       if s.engine != nil:
-        s.engine.diagnose(failedText(p.name, r.failure, r.count))
+        if isOpenListenerKey(p.key):
+          # [IMPL] Anyone can fail one here (`openlog.nim`).
+          s.engine.diagnoseOpen(
+            onHandshakeFailed,
+            $r.failure.cause,
+            failedText(p.name, r.failure, r.count),
+            r.count,
+          )
+        else:
+          s.engine.diagnose(failedText(p.name, r.failure, r.count))
     of K.lcn_Rch_hello_judge, K.lcn_Rch_rc_in, K.lcn_Rch_conn_closed,
         K.lcn_Rch_exported_key:
       if p.state != psListening:

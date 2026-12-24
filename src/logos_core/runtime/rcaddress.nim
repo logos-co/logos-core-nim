@@ -61,6 +61,12 @@ func profileOf*(a: ca_types.LogosNSRuntimeRemoteListenerAddress): string =
   of ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
     a.arm_logos_NS_runtime_Tls_tcp_runtime_address.profile
 
+proc isOpenListenerKey*(key: openArray[byte]): bool =
+  ## Whether the listener of this address serves Open Admission: `key` is the
+  ## address's encoding (`remoterecords.addressKey`).
+  let a = rc_types.LogosNSRuntimeRemoteListenerAddress.decode(key)
+  a.isOk and profileOf(a.get) == RemoteOpenTlsTcp
+
 func isQuic(a: ca_types.LogosNSRuntimeRemoteListenerAddress): bool =
   a.kind ==
     ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address

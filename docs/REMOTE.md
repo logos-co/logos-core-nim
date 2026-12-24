@@ -327,6 +327,7 @@ hold a ticket or a channel binding (l.2919).
 | No exported provider | a forwarded `establish_route` that found only unexported providers, and its consumer |
 | A failed handshake at a listener | the listener, a count, the cause and, for `authentication` and `enrollment`, the TLS verifier's step (below); never the peer |
 | A connection closed unread over a bound | the listener and a count (`over_bound`): `maxHandshakes` or `maxConnections` was reached, and no handshake began |
+| Open Admission: a refused Hello, an admission and its end, a failed route request, a provider connection refused, opened or ended | its cause, and the admission and route once they are established; past the first 16 one line a minute with how many there were for each cause ("Open Admission limits" in [HOST-CONFIG.md](HOST-CONFIG.md)) |
 
 A deny and an evaluation failure of the authority are told apart in the decision records
 (`AuthzOutcome`), which name the forwarded consumer (G413).
@@ -563,6 +564,9 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | `openKeptPerAdmission` | Kept for one admission while it lives: replay answers, and as many ended route records | `64` | The oldest goes; its `request_key` is evaluated afresh. |
 | `openKeptTotal` | The same for all admissions together | `4096` | The admission that has the most loses its oldest. |
 | `openIdleMs` | An admission with no Runtime Control request and no traffic on a session | `300000` ms | It is withdrawn: its routes end `revoked` (`authority-revoked`) and its connections are closed. |
+| `openDiagnosticLines` | Things these consumers cause that are diagnostics of their own | `16` | What follows is counted, by what happened and why. |
+| `openDiagnosticIntervalMs` | One diagnostic for what was counted in so long | `60000` ms | After an interval in which nothing was counted there are lines again. |
+| `openDiagnosticsKept` | Their diagnostics kept, apart from all others | `256` | The oldest of them goes. |
 | First frame | Time for a connection's whole first frame | `remote.handshake_timeout_ms` (10 s) | Closed without a `ProtocolError`; its place is free again. |
 | `VerdictWaitMs` | Time a Hello waits for the Runtime's verdict | 90 s | Uniform `ProtocolError(NOT_AUTHORISED)` for a Control Hello, `ProtocolError(MODULE_ERROR)` for one that redeems a ticket, then close; a verdict that comes later leaves no admission. |
 | `sharedLimit` | Transport input and output held by all connections of one listener, beyond 16 KiB each | 128 MiB | The connection whose frame does not fit is closed ([CONFORMANCE.md](CONFORMANCE.md), "The tls-tcp carrier's limits"). |
@@ -593,6 +597,10 @@ replay answers, ended routes, tickets and cached decisions could never be used a
 when it ends. A route in which a provider's call still runs is dropped when that call returns. The
 forwarded consumers of an enrolled Runtime keep the ordinary limits, 4096 replay answers and 4096 ended
 routes each.
+
+No load of such callers pushes out what the Runtime records of enrolled Runtimes and local modules. Their
+diagnostics, their records in the authority's audit log (`audit.admission_records`) and their call
+records (`call_audit.admission_call_records`) each have a limit of their own.
 
 What `sharedLimit` means for a provider with many consumers:
 

@@ -46,7 +46,9 @@ type
     cursorLifetimeMs*: uint64 = 600_000
     responseBudget*: int = 15 * 1024 * 1024 ## encoded bytes per list or query response
     maxUnwritten*: int = 4_096
-      ## audit records not yet durable before evaluation fails closed
+      ## audit records not yet durable before evaluation fails closed; at a
+      ## quarter of it those of Open Admission consumers are written at once
+      ## (`writeAdmissions`)
     moduleTimeoutMs*: int = 30_000
     segmentRecords*: int = 256
     flushMs*: int64 = 1_000
@@ -463,9 +465,11 @@ type Ca = object
   cursorKey: CursorKey
   store: Store
   grants: GrantTable
-  log: AuditLog
+  log: AuditLog ## of every consumer but those of Open Admission
+  admissionLog: AuditLog ## of Open Admission consumers
   policyRecords: seq[StoredRecord]
-  auditFloor: uint64
+  auditFloor: uint64 ## `log`'s segments before it are gone
+  admissionFloor: uint64 ## the same for `admissionLog`
   nextSeq: uint64
   sinkLost: bool
   degraded: bool
@@ -550,6 +554,11 @@ proc metaDoc(ca: Ca): LcnAsMeta =
     audit_floor: ca.auditFloor,
     policy_records: toAs(ca.policyRecords),
     clock_hwm: Opt.some(ca.highWaterNow),
+    admission_floor:
+      if ca.admissionFloor > 0:
+        Opt.some(ca.admissionFloor)
+      else:
+        Opt.none(uint64),
   )
 
 proc newRecord(
@@ -562,46 +571,54 @@ proc newRecord(
   inc ca.nextSeq
 
 proc unwritten(ca: Ca): int =
-  ## Segment records not yet durable: always a suffix of the segments.
-  for i in countdown(ca.log.segments.len - 1, 0):
-    let s = ca.log.segments[i]
-    if s.written == s.records.len:
-      break
-    result += s.records.len - s.written
+  ## Segment records not yet durable.
+  ca.log.unwritten + ca.admissionLog.unwritten
+
+func backlogFull(ca: Ca): bool =
+  ## [G376] Whether one more evaluation record could not be acknowledged.
+  ca.unwritten >= ca.limits.maxUnwritten
+
+proc dropOver(log: var AuditLog, bound: uint64, floor: var uint64): seq[uint64] =
+  ## [G376] The segments `bound` no longer keeps, written ones only: an
+  ## acknowledged record is never dropped before it is on disk.
+  while log.overBound(int(bound)) and
+      log.segments.peekFirst.written == log.segments.peekFirst.records.len:
+    result.add(log.dropOldest().first)
+  if result.len > 0:
+    floor = log.segments.peekFirst.first
 
 proc enforceRetention(ca: var Ca) =
   ## [SPEC CA l.1202; §0.1 U6] At most `policy.audit.records` segment records,
-  ## across all consumers; the oldest whole segment goes first. [G376] Only a
-  ## written one: an acknowledged record is never dropped before it is on
-  ## disk, so while writes fail the backlog bound is reached instead.
-  var dropped: seq[uint64]
-  while ca.log.overBound(int(ca.policy.auditRecords)) and
-      ca.log.segments.peekFirst.written == ca.log.segments.peekFirst.records.len:
-    let seg = ca.log.dropOldest()
-    dropped.add seg.first
+  ## across all consumers but those of Open Admission, and at most
+  ## `policy.audit.admission_records` of these; the oldest whole segment goes
+  ## first. [G376] While writes fail the backlog bound is reached instead.
+  let dropped =
+    dropOver(ca.log, ca.policy.auditRecords, ca.auditFloor) &
+    dropOver(ca.admissionLog, ca.policy.admissionRecords, ca.admissionFloor)
   if dropped.len > 0:
-    ca.auditFloor = ca.log.segments.peekFirst.first
     if ca.store.writeMeta(ca.metaDoc).isErr:
       ca.metaPending = true
       if ca.flushDue.isNone:
         ca.flushDue = Opt.some(ca.cfg.clock.monoNs + ca.limits.flushMs * 1_000_000)
     for first in dropped:
-      # A segment below the floor is skipped at load if its removal fails.
+      # A segment below its log's floor is skipped at load if its removal fails.
       discard ca.store.removeSegment(first)
+
+proc writeSegments(store: var Store, log: var AuditLog): bool =
+  ## Every segment of `log` with unwritten records.
+  for i in 0 ..< log.segments.len:
+    if log.segments[i].written < log.segments[i].records.len:
+      let seg = LcnAsSegment(
+        first: log.segments[i].first, records: toAs(log.segments[i].records)
+      )
+      if store.writeSegment(seg).isErr:
+        return false
+      log.segments[i].written = log.segments[i].records.len
+  true
 
 proc flush(ca: var Ca): bool =
   ## Writes every segment with unwritten records, and pending meta.
-  var good = true
-  for i in 0 ..< ca.log.segments.len:
-    if ca.log.segments[i].written < ca.log.segments[i].records.len:
-      let seg = LcnAsSegment(
-        first: ca.log.segments[i].first, records: toAs(ca.log.segments[i].records)
-      )
-      if ca.store.writeSegment(seg).isOk:
-        ca.log.segments[i].written = ca.log.segments[i].records.len
-      else:
-        good = false
-        break
+  var good = ca.store.writeSegments(ca.log) and ca.store.writeSegments(ca.admissionLog)
   if good:
     # [G376] What waited for its write may go now.
     ca.enforceRetention()
@@ -617,20 +634,32 @@ proc flush(ca: var Ca): bool =
   ca.auditFailing = not good
   good
 
+proc writeAdmissions(ca: var Ca) =
+  ## [IMPL] Writes what is owed once the records of Open Admission consumers
+  ## are a quarter of the backlog, before their time has come: however many
+  ## evaluations strangers cause within `flushMs`, they leave the others room.
+  if not ca.auditFailing and
+      ca.admissionLog.unwritten >= max(ca.limits.maxUnwritten div 4, 1):
+    discard ca.flush()
+
 proc recordBehind(
     ca: var Ca, r: AuditRecord, subject: Opt[FactsSnapshot], bounded = false
 ): bool {.discardable.} =
   ## A record written behind (U6), flushed once `flushMs` has passed. [G376;
   ## SPEC CA l.1207-1208] An evaluation's record is acknowledged when it is
-  ## appended here while fewer than `maxUnwritten` records are unwritten
-  ## (`bounded`); past the bound nothing is appended (l.1212) and the caller
+  ## appended here while the backlog has room for it (`bounded`;
+  ## `backlogFull`); past that nothing is appended (l.1212) and the caller
   ## fails closed. False also when the record cannot be made.
-  if bounded and ca.unwritten >= ca.limits.maxUnwritten:
+  let admission = r.ofAdmission
+  if bounded and ca.backlogFull:
     return false
   let sr = ca.newRecord(r, subject).valueOr:
     return
       false # [IMPL] only under `failRecords`: every record built here matches its schema
-  ca.log.add(sr, ca.limits.segmentRecords)
+  if admission:
+    ca.admissionLog.add(sr, ca.limits.segmentRecords)
+  else:
+    ca.log.add(sr, ca.limits.segmentRecords)
   if ca.flushDue.isNone:
     ca.flushDue = Opt.some(ca.cfg.clock.monoNs + ca.limits.flushMs * 1_000_000)
   ca.enforceRetention()
@@ -798,7 +827,7 @@ proc resolveScopes(ca: Ca, scopes: openArray[Scope]): Result[void, CaError] =
 
 proc newDecisionId(ca: var Ca): Opt[string] =
   let id = ca.ids.nextId('d')
-  if id.isNone or id.get in ca.log.decisionIds:
+  if id.isNone or id.get in ca.log.decisionIds or id.get in ca.admissionLog.decisionIds:
     return Opt.none(string)
   id
 
@@ -1032,8 +1061,9 @@ proc doEvaluate(
   # [G376] No decision while the backlog is full or a write of audit state is
   # failing: its record could not be acknowledged, or would only add to what
   # a crash loses.
-  if not ca.view.available or ca.sinkLost or ca.auditFailing or
-      ca.unwritten >= ca.limits.maxUnwritten:
+  if ofAdmission(req.consumer, req.scopes):
+    ca.writeAdmissions()
+  if not ca.view.available or ca.sinkLost or ca.auditFailing or ca.backlogFull:
     fail(CaCode.Authority_unavailable)
   # [G415; CA §2] Resolve local, forwarded, or admission consumer.
   let cf = ca.knownConsumer(req.consumer)
@@ -1848,6 +1878,9 @@ proc doQuery(
   for s in ca.log.segments:
     for r in s.records:
       ca.consider(r, found)
+  for s in ca.admissionLog.segments:
+    for r in s.records:
+      ca.consider(r, found)
   for _, e in ca.grants.byId:
     for r in e.records:
       ca.consider(r, found)
@@ -2172,6 +2205,7 @@ proc open(
     if m.clock_hwm.isSome and m.clock_hwm.get > hwm:
       hwm = m.clock_hwm.get
     ca.auditFloor = m.audit_floor
+    ca.admissionFloor = m.admission_floor.get(0)
     for r in m.policy_records:
       let sr = fromAs(r).valueOr:
         refuse("meta.cbor: " & error)
@@ -2222,15 +2256,24 @@ proc open(
       cmp(a.first, b.first)
   )
   for s in segs:
-    if s.first < ca.auditFloor:
-      continue
+    # A segment holds the records of one log. State written before there were
+    # two may mix them: such a segment stays with `log`, whose bound drops it.
+    var records: seq[StoredRecord]
+    var admission = s.records.len > 0
     for r in s.records:
       let sr = fromAs(r).valueOr:
         refuse("an audit segment: " & error)
+      records.add(sr)
+      if not sr.record.ofAdmission:
+        admission = false
+    if s.first < (if admission: ca.admissionFloor else: ca.auditFloor):
+      continue
+    let log = (if admission: addr ca.admissionLog else: addr ca.log)
+    for sr in records:
       seen(sr.seq)
-      ca.log.add(sr, ca.limits.segmentRecords)
-    if ca.log.segments.len > 0:
-      ca.log.segments.peekLast.written = ca.log.segments.peekLast.records.len
+      log[].add(sr, ca.limits.segmentRecords)
+    if log[].segments.len > 0:
+      log[].segments.peekLast.written = log[].segments.peekLast.records.len
   ca.nextSeq =
     if any:
       maxSeq + 1

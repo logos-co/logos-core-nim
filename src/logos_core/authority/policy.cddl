@@ -15,7 +15,7 @@ lcn.authority_policy = {
   source: tstr .size (1..128),
   ? decision_validity_ms: uint64,
   ? remote_use_decision_ttl_ms: uint64,
-  ? audit: { ? records: uint64 },
+  ? audit: { ? records: uint64, ? admission_records: uint64 },
   rules: [* lcn.ap_rule],
 }
 

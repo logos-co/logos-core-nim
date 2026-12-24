@@ -4,7 +4,7 @@
 ## Runtime (`support/cafake.nim`). No engine and no dlopen: the engine suite
 ## is `test_authority_module`.
 
-import std/[atomics, monotimes, os, sets, strutils, tables, times]
+import std/[algorithm, atomics, monotimes, os, sequtils, sets, strutils, tables, times]
 when defined(windows):
   from ../src/logos_core/transport/io/sock import winProtectPath
 import unittest2
@@ -2938,6 +2938,231 @@ suite "cap.persist: state across restarts and failures":
     check e.query("m-a").len == 1_000
     e.close()
 
+proc tcpAddr(
+    host = "127.0.0.1", port = 4433'u16, profile = "logos.remote.tls-tcp"
+): RemoteListenerAddress =
+  RemoteListenerAddress(
+    kind: RemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+    arm_logos_NS_runtime_Tls_tcp_runtime_address:
+      LogosNSRuntimeTlsTcpRuntimeAddress(host: host, port: port, profile: profile),
+  )
+
+proc apTcpAddr(
+    host = "127.0.0.1", port = 4433'u16, profile = "logos.remote.tls-tcp"
+): LcnApRemoteAddress =
+  LcnApRemoteAddress(
+    kind: LcnApRemoteAddressKind.Tls_tcp,
+    arm_Tls_tcp: LcnApRemoteAddressARTlsTcpMap(host: host, port: port, profile: profile),
+  )
+
+# Open Admission consumers: anyone who reaches such a listener is one, and causes an
+# evaluation with each connection.
+
+proc admissionRule(): LcnApRule =
+  ## Every admission to `p-open`'s export is allowed for 15 s.
+  LcnApRule(
+    kind: LcnApRuleKind.lcn_Ap_allow,
+    arm_lcn_Ap_allow: LcnApAllow(
+      subject: LcnApSubject(admission: Opt.some(true)),
+      scopes: @[
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_admission,
+          arm_lcn_Ap_admission: LcnApAdmission(
+            `export`: LcnApExportReference(
+              listener: apTcpAddr(port = 4444, profile = "logos.remote.open.tls-tcp"),
+              provider: "p-open",
+            ),
+            validity_ms: Opt.some(15_000'u64),
+          ),
+        )
+      ],
+    ),
+  )
+
+proc admit(e: Env, n: int): EvaluateResponse =
+  ## The evaluation that the `n`th anonymous connection causes.
+  var id = newSeq[byte](32)
+  for i in 0 ..< 4:
+    id[i] = byte((n shr (8 * i)) and 255)
+  e.a.evaluate(
+    systemCaller(),
+    EvaluateRequest(
+      consumer: toConsumer(AdmissionRef(target_runtime: Rt, admission_id: id)),
+      scopes: @[
+        toScope(
+          AdmissionScope(
+            `export`: ExportRef(
+              listener: tcpAddr(port = 4444, profile = "logos.remote.open.tls-tcp"),
+              provider: "p-open",
+            )
+          )
+        )
+      ],
+    ),
+  )
+
+proc segments(e: Env): seq[LcnAsSegment] =
+  ## The audit segments on disk, by their first record.
+  for name in walkDir(e.dir / AuditDir, relative = true):
+    let data = readFile(e.dir / AuditDir / name.path)
+    result.add(decode(LcnAsSegment, data.toOpenArrayByte(0, data.high)).get)
+  result.sort(
+    proc(a, b: LcnAsSegment): int =
+      cmp(a.first, b.first)
+  )
+
+proc admissions(s: LcnAsSegment): int =
+  s.records.countIt(AuditRecord.decode(it.record).get.ofAdmission)
+
+proc meta(e: Env): LcnAsMeta =
+  let data = readFile(e.dir / MetaName)
+  decode(LcnAsMeta, data.toOpenArrayByte(0, data.high)).get
+
+suite "cap.audit: the records of Open Admission consumers are kept apart (CA §9 l.1202)":
+  test "[IMPL] any number of their evaluations pushes out no record of another consumer, also after a restart":
+    let p = policyBytes(
+      @[
+        alphaCalls(),
+        admissionRule(),
+        inspectRule(anyone(), audit = Opt.some(targetSelf())),
+      ],
+      records = Opt.some(1_024'u64),
+    )
+    var e = open(p)
+    let mine = e.evaluate("m-a", @[callM1()]).decisionOf.decision_id
+    for n in 1 .. 3_000:
+      doAssert e.admit(n).decisionOf.allowed
+    let q = QueryAuditRequest(decision_id: Opt.some(mine))
+    check e.query("m-a", q).len == 1
+    e.reopen(p)
+    check e.query("m-a", q).len == 1
+    # Their records and the others' never share a segment.
+    for s in e.segments():
+      check s.admissions in [0, s.records.len]
+    # The other consumers' own bound holds as before.
+    for _ in 1 .. 1_400:
+      doAssert e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    e.a.flushAudit() # only what is written goes
+    check e.query("m-a", q).len == 0
+    e.close()
+
+  test "[IMPL] an event's publication to their route is evaluated for the provider, and its record is one of theirs, allowed or not":
+    proc publish(route: string): Scope =
+      pa(
+        @[PaActionKind.Publish_event],
+        providers = Opt.some(@[providerAddr("p-a")]),
+        routes = Opt.some(@[route]),
+        access = access(publish = Opt.some(@[root(5)])),
+      )
+
+    var e =
+      open(policyBytes(@[alphaCalls(), admissionRule()], records = Opt.some(1_024'u64)))
+    let local = e.evaluate("m-a", @[publish("route-0123-1")]).decisionOf
+    let theirs =
+      e.evaluate("m-a", @[publish(AdmissionRoutePrefix & "0123-2")]).decisionOf
+    check local.allowed == theirs.allowed
+    e.a.flushAudit()
+    let parts = e.segments()
+    check parts.len == 2
+    for s in parts:
+      check s.records.len == 1
+    check parts.mapIt(it.admissions) == @[0, 1]
+    e.close()
+
+  test "[IMPL] audit.admission_records bounds them, 1,024 to 1,048,576, 16,384 without it; the oldest segment goes first":
+    let rules = @[
+      alphaCalls(),
+      admissionRule(),
+      inspectRule(anyone(), audit = Opt.some(targetSelf())),
+    ]
+    check loadPolicy(policyBytes(rules)).get.admissionRecords == 16_384
+    for n in [1_023'u64, 1_048_577]:
+      check loadPolicy(policyBytes(rules, admissionRecords = Opt.some(n))).error ==
+        "policy: audit.admission_records is outside 1024..1048576"
+    var limits = AuthorityLimits()
+    limits.segmentRecords = 4
+    let p = policyBytes(rules, admissionRecords = Opt.some(1_024'u64))
+    var e = open(p, limits)
+    let mine = e.evaluate("m-a", @[callM1()]).decisionOf.decision_id
+    for n in 1 .. 1_030:
+      doAssert e.admit(n).decisionOf.allowed
+    closeAuthority(e.a)
+    let m = e.meta()
+    check m.audit_floor == 0
+    check m.admission_floor.get(0) > 0
+    var kept = 0
+    for s in e.segments():
+      let n = s.admissions
+      kept += n
+      check n == 0 or s.first >= m.admission_floor.get(0)
+    check kept <= 1_024 and kept > 1_024 - 4
+    e.a = openTest(e.dir, p, e.facts, e.clock, e.sink.sink, limits)
+    check e.query("m-a", QueryAuditRequest(decision_id: Opt.some(mine))).len == 1
+    # What the next one drops is an admission's again.
+    for n in 1_031 .. 1_040:
+      doAssert e.admit(n).decisionOf.allowed
+    e.a.flushAudit()
+    check e.meta().admission_floor.get(0) > m.admission_floor.get(0)
+    check e.meta().audit_floor == 0
+    check e.query("m-a", QueryAuditRequest(decision_id: Opt.some(mine))).len == 1
+    e.close()
+
+  test "[CAP-0442] [IMPL] however fast their evaluations come, no backlog of their records closes evaluation: at a quarter of it they are written, before their time":
+    var limits = AuthorityLimits()
+    limits.maxUnwritten = 8
+    let onDisk = proc(e: Env): int =
+      for s in e.segments():
+        result += s.admissions
+    # The clock stands still: no write falls due.
+    var e = open(policyBytes(@[alphaCalls(), admissionRule()]), limits)
+    for n in 1 .. 20:
+      check e.admit(n).decisionOf.allowed
+      check n - e.onDisk <= 2
+    # The others have the rest of the backlog, and it is full for everyone.
+    for _ in 1 .. 6:
+      check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    check e.evaluate("m-a", @[callM1()]).errorOf == CaCode.Authority_unavailable
+    # A stranger's evaluation writes what everyone owes.
+    check e.admit(21).decisionOf.allowed
+    check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    e.close()
+
+  test "[IMPL] a segment written before they were kept apart holds both, and is still read":
+    let p = policyBytes(
+      @[
+        alphaCalls(),
+        admissionRule(),
+        inspectRule(anyone(), audit = Opt.some(targetSelf())),
+      ]
+    )
+    var e = open(p)
+    var mine: seq[string]
+    for n in 1 .. 3:
+      mine.add(e.evaluate("m-a", @[callM1()]).decisionOf.decision_id)
+      doAssert e.admit(n).decisionOf.allowed
+    closeAuthority(e.a)
+    let parts = e.segments()
+    check parts.len == 2
+    var both = LcnAsSegment(first: parts[0].first)
+    for s in parts:
+      both.records.add(s.records)
+    both.records.sort(
+      proc(a, b: LcnAsRecord): int =
+        cmp(a.seq, b.seq)
+    )
+    for s in parts:
+      removeFile(e.dir / AuditDir / segmentName(s.first))
+    writeFile(e.dir / AuditDir / segmentName(both.first), encode(both).get)
+    e.a = openTest(e.dir, p, e.facts, e.clock, e.sink.sink)
+    for id in mine:
+      check e.query("m-a", QueryAuditRequest(decision_id: Opt.some(id))).len == 1
+    # New records of the two kinds go apart.
+    doAssert e.admit(9).decisionOf.allowed
+    e.a.flushAudit()
+    let last = e.segments()[^1]
+    check last.admissions == 1 and last.records.len == 1
+    e.close()
+
 # cap.watch ------------------------------------------------------------------------------
 
 type ObservedChange = LogosNSCapabilityAuthorityObservedChangeEvent
@@ -3893,24 +4118,6 @@ suite "cap.phase3a: 513c8faa remote_use_scope, admission_scope, and clock-rollba
   const
     R1 = Rt
     R2 = "22222222-2222-4222-8222-222222222222"
-
-  proc tcpAddr(
-      host = "127.0.0.1", port = 4433'u16, profile = "logos.remote.tls-tcp"
-  ): RemoteListenerAddress =
-    RemoteListenerAddress(
-      kind: RemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
-      arm_logos_NS_runtime_Tls_tcp_runtime_address:
-        LogosNSRuntimeTlsTcpRuntimeAddress(host: host, port: port, profile: profile),
-    )
-
-  proc apTcpAddr(
-      host = "127.0.0.1", port = 4433'u16, profile = "logos.remote.tls-tcp"
-  ): LcnApRemoteAddress =
-    LcnApRemoteAddress(
-      kind: LcnApRemoteAddressKind.Tls_tcp,
-      arm_Tls_tcp:
-        LcnApRemoteAddressARTlsTcpMap(host: host, port: port, profile: profile),
-    )
 
   test "[SPEC CA §3.7; PLAN-C1; Owner A4] remote_use_scope: exact dCBOR binding equality, default 300_000 ms TTL, configurable remote_use_decision_ttl_ms, and commitment omitted":
     let b1 = RemoteBindingInput(runtime_instance_id: R2, address: tcpAddr(port = 4433))

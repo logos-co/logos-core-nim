@@ -9,13 +9,16 @@
 ## - an issue, revoke or expiry success: in its grant's document, retained
 ##   with the grant (`grants.nim`);
 ## - a policy change: in the state's meta file, the newest `policyRecords`;
-## - every other record: in segments of `segmentRecords`, written behind.
-##   `policy.audit.records` bounds them all together, across all consumers
-##   (§0.1 U6); the oldest whole segment goes first.
+## - every other record: in segments of `segmentRecords`, written behind, in
+##   one of two logs. The records of Open Admission consumers, which anyone
+##   who reaches such a listener can cause at will, have their own, bounded by
+##   `policy.audit.admission_records`; `policy.audit.records` bounds all the
+##   others together, across all consumers (§0.1 U6). In each the oldest whole
+##   segment goes first, so neither pushes out a record of the other.
 
 {.push raises: [].}
 
-import std/[algorithm, deques, sets]
+import std/[algorithm, deques, sets, strutils]
 import results
 import ./[policy, scopes]
 
@@ -91,6 +94,34 @@ func consumer*(r: AuditRecord): Opt[ConsumerRef] =
     else:
       Opt.none(ConsumerRef)
 
+func ofAdmission*(consumer: ConsumerRef, scopes: openArray[Scope]): bool =
+  ## Whether an Open Admission consumer causes this evaluation: it is the
+  ## consumer (CA §3.6), or an event goes to its route. That one's consumer is the
+  ## provider (CA §3.1 l.292-294), and there is one for each subscriber.
+  if consumer.isAdmission:
+    return true
+  for s in scopes:
+    if s.kind == skProvider and s.pa.hasAction(PaActionKind.Publish_event) and
+        s.pa.routes.isSome and s.pa.routes.get.len > 0:
+      for id in s.pa.routes.get:
+        if not id.startsWith(AdmissionRoutePrefix):
+          return false
+      return true
+  false
+
+func ofAdmission*(r: AuditRecord): bool =
+  ## Whether an Open Admission consumer caused `r`.
+  case r.kind
+  of AuditKind.Evaluate_allow:
+    ofAdmission(r.arm_Evaluate_allow.consumer, r.arm_Evaluate_allow.scopes)
+  of AuditKind.Evaluate_deny:
+    ofAdmission(r.arm_Evaluate_deny.consumer, r.arm_Evaluate_deny.scopes)
+  of AuditKind.Evaluate_failure:
+    ofAdmission(r.arm_Evaluate_failure.consumer, r.arm_Evaluate_failure.scopes.get(@[]))
+  else:
+    let c = r.consumer
+    c.isSome and c.get.isAdmission
+
 func target*(r: AuditRecord): Opt[Address] =
   case r.kind
   of AuditKind.Grant_expired_success:
@@ -137,7 +168,11 @@ func decisionId*(r: AuditRecord): Opt[string] =
 # Segments ---------------------------------------------------------------------------
 
 func unwritten*(log: AuditLog): int =
-  for s in log.segments:
+  ## Records not yet durable: always a suffix of the segments.
+  for i in countdown(log.segments.len - 1, 0):
+    let s = log.segments[i]
+    if s.written == s.records.len:
+      break
     result += s.records.len - s.written
 
 proc add*(log: var AuditLog, r: StoredRecord, segmentRecords: int) =

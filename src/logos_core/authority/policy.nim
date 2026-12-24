@@ -38,6 +38,7 @@ const
   MinValidityMs* = 1_000'u64
   MaxValidityMs* = 86_400_000'u64
   DefaultAuditRecords* = 65_536'u64
+  DefaultAdmissionRecords* = 16_384'u64
   MinAuditRecords* = 1_024'u64
   MaxAuditRecords* = 1_048_576'u64
 
@@ -138,6 +139,7 @@ type
     validityMs*: uint64
     remoteUseValidityMs*: uint64 ## [IMPL; Owner A4] default 300_000 ms
     auditRecords*: uint64
+    admissionRecords*: uint64 ## the same for the records of Open Admission consumers
     rules*: seq[Rule]
 
   FactsSnapshot* = object
@@ -700,6 +702,7 @@ proc loadPolicy*(
     validityMs: p.decision_validity_ms.get(DefaultValidityMs),
     remoteUseValidityMs: p.remote_use_decision_ttl_ms.get(DefaultRemoteUseValidityMs),
     auditRecords: DefaultAuditRecords,
+    admissionRecords: DefaultAdmissionRecords,
   )
   if r.validityMs < MinValidityMs or r.validityMs > MaxValidityMs:
     return err("policy: decision_validity_ms is outside 1000..86400000")
@@ -709,6 +712,10 @@ proc loadPolicy*(
     r.auditRecords = p.audit.get.records.get
     if r.auditRecords < MinAuditRecords or r.auditRecords > MaxAuditRecords:
       return err("policy: audit.records is outside 1024..1048576")
+  if p.audit.isSome and p.audit.get.admission_records.isSome:
+    r.admissionRecords = p.audit.get.admission_records.get
+    if r.admissionRecords < MinAuditRecords or r.admissionRecords > MaxAuditRecords:
+      return err("policy: audit.admission_records is outside 1024..1048576")
   ?setOf(p.rules, true, "policy: rules")
   for i, x in p.rules:
     let rule = compileRule(x, i, profile, runtimeId).valueOr:

@@ -138,7 +138,13 @@ proc record*(e: Engine, c: CallCapture, trail: var CallTrail) =
     if kept.isErr:
       # [SPEC RUNTIME l.1672; I95 amended 2026-11-16] a failed requirement:
       # logosd logs it as a warning
-      e.diagnose("a call record could not be kept: " & kept.error, warn = true)
+      let text = "a call record could not be kept: " & kept.error
+      if c.admissionId.len == 32:
+        e.diagnoseOpen(
+          onSessionFault, "a call record could not be kept", text, warn = true
+        )
+      else:
+        e.diagnose(text, warn = true)
   wipe(trail)
 
 proc notReadyAfter*(

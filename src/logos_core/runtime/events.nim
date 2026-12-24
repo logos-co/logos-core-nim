@@ -692,9 +692,12 @@ proc publishOp*(
       let c = checkPublication(blob, name, bytes)
       checked[root] = c.isOk
       if c.isErr:
-        e.diagnose(
+        e.diagnoseOpen(
+          onSessionFault,
+          "a publication was not delivered",
           "a publication of " & name & " from " & $a.instance &
-            " was not delivered on route " & t.route & ": " & describe(c.error)
+            " was not delivered on route " & t.route & ": " & describe(c.error),
+          route = t.route,
         )
     if not stopped and checked.getOrDefault(root, false):
       let r = e.call(
@@ -787,9 +790,12 @@ proc hostedDeliver*(
     drop(cast[ptr SchemaBlob](t.blob))
     for (conn, code) in dropped:
       if conn == t.conn:
-        e.diagnose(
+        e.diagnoseOpen(
+          onSessionFault,
+          "a publication was not delivered",
           "a publication of " & name & " from " & $a.instance &
-            " was not delivered on route " & t.route & ": " & $code
+            " was not delivered on route " & t.route & ": " & $code,
+          route = t.route,
         )
     if t.conn in conns:
       let r = e.call(
