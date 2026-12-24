@@ -1264,9 +1264,10 @@ type
     rqRegisterDeclaration
       ## [SPEC CFG §7; RDC-F5] Registers a new non-package declaration for
       ## future `create_module` calls without mutating existing declarations
-    rqUpdateOrchestratorConfig
-      ## [RDC-F5] Synchronizes the engine's stored orchestrator configuration
-      ## after a protected live `runtimeUpdateOrchestration` update
+    rqUpdateProvisionedConfig
+      ## [SPEC CONFIG §4; RDC-F5] The host's update (`payload`) of the stored
+      ## configuration of `instance`, or, with `instance` empty, of the
+      ## orchestration instance after a live `runtimeUpdateOrchestration`
     rqConnectRemoteAuth
       ## [G574] source-side `connect_remote` (or G572 once-only forward):
       ## checks consumer liveness and evaluates one unconstrained remote

@@ -1108,6 +1108,13 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   stage it through Runtime Control. A staged value takes effect at the module's next start or live
   apply. Provisioning is per instance and is not turned off by anything else in this format
   (DECISIONS G141).
+- **Updating it while the Runtime runs.** `runtimeUpdateProvisionedConfiguration` (`host.nim`; no
+  Runtime Control path) stages one complete value for an instance this configuration declares, as a
+  `start` with that value would (CONFIG §4). The running module keeps its current value; its next start
+  uses the new one, also the orchestrator's recovery after a failure, and makes it current. Write the
+  same value into this configuration first, or the next `start` stages the older one again.
+  `runtimeUpdateOrchestration`, which also tells the running orchestration module, records its value the
+  same way: staged until that module's next start.
 - **A changed declaration.** The binding is fixed for an instance's life (CONFIG §7): a retained
   instance whose configured declaration differs from its stored one, live flag included, makes
   `start` return `LOGOS_ERR_INVALID_PARAMS` naming it, before anything runs. Give the module a new

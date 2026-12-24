@@ -42,7 +42,7 @@ import ../src/logos_core/testing/generated/stopper_module_types
 import ../src/logos_core/testing/kittree
 import logos_sdk_common/crypto/blake3
 import logos_sdk_common/iface/accept
-import logos_sdk_common/testing/specdata, logos_sdk/testing/kitbuild
+import logos_sdk_common/testing/[specdata, tunerconfig], logos_sdk/testing/kitbuild
 import logos_sdk/testing/generated/meter_module_types
 import ../src/logos_core/testing/[modulehostbuild, sanitizerenv, shortdir]
 
@@ -340,6 +340,41 @@ proc crash(dir: string, ids: openArray[string]) =
   s.write(x).tryGet
   s.close()
 
+# A configurable module ----------------------------------------------------------------
+
+var
+  tunerLock: Lock
+  tunerRoot: Digest ## of the latest configuration input
+  tunerInits: Atomic[int]
+initLock(tunerLock)
+
+proc tunerName(): cstring {.cdecl.} =
+  "tuner_module"
+
+proc tunerInit(
+    input: ptr LogosModuleInitInput, outContext: ptr ptr LogosModuleContext
+): LogosResult {.cdecl.} =
+  withLock tunerLock:
+    tunerRoot = blake3(
+      input.configurationCbor.toOpenArray(0, int(input.configurationCborLen) - 1)
+    )
+  tunerInits += 1
+  outContext[] = cast[ptr LogosModuleContext](allocShared0(16))
+
+proc tunerDestroy(module: ptr LogosModuleContext) {.cdecl.} =
+  deallocShared(module)
+
+let TunerTable = [
+  ("logos_tuner_module_MODULE_name", cast[pointer](tunerName)),
+  ("logos_tuner_module_MODULE_init", cast[pointer](tunerInit)),
+  ("logos_tuner_module_MODULE_destroy", cast[pointer](tunerDestroy)),
+]
+
+proc tunerHolds(input: seq[byte]): bool =
+  ## Whether the latest `_MODULE_init` was given `input`.
+  withLock tunerLock:
+    result = tunerRoot == blake3(input)
+
 suite "orch.host: the reference orchestration module behind the Host Embedding API (I94) [IMPL-DECISION G288] [IMPL-DECISION G289] [IMPL-DECISION G290]":
   setup:
     resetFlaky()
@@ -590,6 +625,45 @@ suite "orch.host: the reference orchestration module behind the Host Embedding A
         "lcn_orchestrator: operational" in diagText()
     )
     check not setOrchestratorDiagnosticsIfNone(standardErrorDiagnostics)
+    rt.finish()
+
+  test "[RUN-1063] [SPEC CONFIG §4 l.141, §6] runtimeUpdateProvisionedConfiguration: the running instance keeps its value, and the orchestrator's recovery after a failure delivers the new one":
+    let dir = work / "provisioned"
+    let (a, b) = (tunerValue("a"), tunerValue("b"))
+    tunerInits.store(0)
+    var settings = value()
+    settings.defaults =
+      Opt.some(@[LcnOrchestratorDefault(module: "tuner_module", instance: "tuner-1")])
+    var c = deployment(dir, Opt.some(settings), @[])
+    var tuner = module("tuner-1", "tuner_module", "tuner")
+    tuner.configuration = Opt.some(tunerDeclBytes())
+    tuner.provisioned_configuration = Opt.some(a)
+    c.modules.add(tuner)
+    let rt = registered(c)
+    check rt.register("tuner", TunerTable) == ecOk
+    check runtimeUpdateProvisionedConfiguration(nil, "tuner-1", b).error.code ==
+      ecInvalidParams
+    check runtimeUpdateProvisionedConfiguration(rt, "", b).error.code == ecInvalidParams
+    check runtimeUpdateProvisionedConfiguration(rt, "tuner-1", b).error.code ==
+      ecNotReady # not started
+    check runtimeStart(rt).ec == ecOk
+    let e = engineOf(rt)
+    check waitUntil(e.isReady("tuner-1"))
+    check tunerInits.load == 1 and tunerHolds(tunerInput(a, 1))
+    let attempt = e.view("tuner-1").tryGet.attempt
+    check runtimeUpdateProvisionedConfiguration(rt, Orch, b).error.code ==
+      ecInvalidParams
+    check runtimeUpdateProvisionedConfiguration(rt, "tuner-1", b).isOk
+    check runtimeUpdateProvisionedConfiguration(rt, "tuner-1", b).isOk
+    sleep(50)
+    check e.view("tuner-1").tryGet.attempt == attempt and tunerInits.load == 1
+    e.reportFailure("tuner-1")
+    check waitUntil(
+      proc(): bool =
+        tunerInits.load == 2 and e.state("tuner-1") == msReady
+    )
+    check recovers("tuner-1") == 1
+    check tunerHolds(tunerInput(b, 3))
     rt.finish()
 
   test "docs/HOST-CONFIG.md carries the module's configuration schema verbatim":

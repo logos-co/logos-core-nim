@@ -1297,6 +1297,115 @@ suite "cfg.sources: configuration state across restarts (CONFIG §4, §7; G141; 
     check s.state_revision == 2 and s.staged.isNone
     e.finish()
 
+  test "[SPEC CONFIG §3, §4 l.141, §6] a host's update of a declared instance is staged beside the current value; the recovery after a failure delivers and promotes it":
+    let dir = work / "store-provision"
+    let (a, b) = (tunerValue("a"), tunerValue("b"))
+    var e = storeEngine(dir)
+    check e.boot(@[tunerAt("t1", tunerAccepted(provisioned = Opt.some(a)))]).isOk
+    var rc = latestClient()
+    let t = e.target("t1")
+    check e.start("t1").tryGet.state == msReady
+    check rc.state(t).state_revision == 2
+    # The value already accepted, which the next start would use: nothing.
+    check e.updateProvisionedConfig("t1", a).isOk
+    check rc.state(t).state_revision == 2
+    for again in [false, true]:
+      check e.updateProvisionedConfig("t1", b).isOk
+      let st = rc.state(t)
+      check st.state_revision == 3
+      check st.current.get.value == a and st.current.get.value_revision == 1
+      check st.staged.get.value == b and st.staged.get.value_revision == 3
+      check provenanceOf(st.staged.get.provenance) == pvProtectedProvisioning
+    # The running realization saw nothing of it.
+    check tunerInits.load == 1 and lastInput() == Opt.some(inputFor(a, 1))
+    check e.view("t1").tryGet.state == msReady
+    let v = e.view("t1").tryGet
+    check e.reportFailure("t1", v.attempt, "test").isOk
+    check waitUntil(
+      proc(): bool =
+        not e.cleanupPending("t1")
+    )
+    let failed = e.view("t1").tryGet.execution.revision
+    check e.recover("t1", failed).tryGet.state == msReady
+    check tunerInits.load == 2 and lastInput() == Opt.some(inputFor(b, 3))
+    var st = rc.state(t)
+    check st.state_revision == 4 and st.staged.isNone
+    check st.current.get.value == b and st.current.get.value_revision == 3
+    check e.updateProvisionedConfig("t1", b).isOk
+    check rc.state(t).state_revision == 4
+    # A Runtime Control replacement would be used next: the host's value is
+    # accepted again, after it.
+    check rc.stage(t, 4, a).code == ecOk
+    check rc.state(t).staged.get.value == a
+    check e.updateProvisionedConfig("t1", b).isOk
+    st = rc.state(t)
+    check st.state_revision == 6 and st.staged.get.value == b
+    check provenanceOf(st.staged.get.provenance) == pvProtectedProvisioning
+    e.finish()
+    # The host's configuration holds the new value too: not staged again.
+    e = storeEngine(dir)
+    check e.boot(@[tunerAt("t1", tunerAccepted(provisioned = Opt.some(b)))]).isOk
+    rc = latestClient()
+    check rc.state(e.target("t1")).state_revision == 6
+    check e.start("t1").tryGet.state == msReady
+    check lastInput() == Opt.some(inputFor(b, 6))
+    e.finish()
+
+  test "[SPEC CONFIG §4 l.141, l.148] a host's update is refused, and changes nothing, for an instance the host does not declare, a value the schema does not admit, a failed write or a Runtime shutting down":
+    let dir = work / "store-provision-refused"
+    let (a, b) = (tunerValue("a"), tunerValue("b"))
+    let accepted = tunerAccepted(provisioned = Opt.some(a))
+    let e = storeEngine(dir)
+    check e.boot(@[tunerAt("t1", accepted)]).isOk
+    let rc = latestClient()
+    discard e.createTuner("t2", accepted) # as Runtime Control creates one
+    for id in ["t2", "c", "t3", LoaderInstanceId]:
+      checkpoint id
+      let r = e.updateProvisionedConfig(id, b)
+      check r.isErr and r.error.code == ecInvalidParams
+    for bad in [
+      newSeq[byte](),
+      @[0x01'u8],
+      b & @[0x00'u8],
+      encodeCbor(cborMap((cbor("station"), cbor("x")))),
+    ]:
+      let r = e.updateProvisionedConfig("t1", bad)
+      check r.isErr and r.error.code == ecInvalidParams
+    if not asRoot():
+      setMode(dir, 0o500)
+      let r = e.updateProvisionedConfig("t1", b)
+      setMode(dir, 0o700)
+      check r.isErr and r.error.code == ecModule
+    for id in ["t1", "t2"]:
+      let st = rc.state(e.target(id))
+      check st.state_revision == 1 and st.staged.get.value == a
+    e.requestShutdown()
+    check e.updateProvisionedConfig("t1", b).error.code == ecNotReady
+    e.finish()
+
+  test "[SPEC CONFIG §3 l.106, §4 l.141] [RDC-F5] the orchestration instance's settings, updated while it runs, are its staged value, and current once a start delivered them":
+    let dir = work / "store-provision-orch"
+    let (a, b) = (tunerValue("a"), tunerValue("b"))
+    var e = storeEngine(dir)
+    check e.bootstrap(@[tunerAt("t1", tunerAccepted(provisioned = Opt.some(a)))], "t1").isOk
+    proc own(): ptr LogosRuntimeControlBinding =
+      cast[ptr LogosRuntimeControlBinding](tunerRc.load)
+
+    check own().state(e.target("t1")).state_revision == 2
+    check e.updateProvisionedConfig("", b).isOk
+    var st = own().state(e.target("t1"))
+    check st.state_revision == 3
+    check st.current.get.value == a
+    check st.staged.isSome and st.staged.get.value == b
+    check tunerInits.load == 1
+    e.finish()
+    e = storeEngine(dir)
+    check e.bootstrap(@[tunerAt("t1", tunerAccepted(provisioned = Opt.some(b)))], "t1").isOk
+    check lastInput() == Opt.some(inputFor(b, 3))
+    st = own().state(e.target("t1"))
+    check st.state_revision == 4 and st.current.get.value == b and st.staged.isNone
+    e.finish()
+
   test "[RUN-1201] an orchestration instance with no configuration value fails the bootstrap with MODULE_ERROR (an other failure, l.3955)":
     let e = tunerEngine()
     let r = e.bootstrap(@[tunerAt("t1", tunerAccepted())], "t1")

@@ -1793,8 +1793,9 @@ proc runtimeUpdateOrchestration*(
 ): Result[void, EngineError] =
   ## [RDC-F5] Protected live orchestration update: validates `settings`, pushes
   ## them directly to the operational `lcn_orchestrator` worker, and
-  ## synchronizes the engine's stored orchestrator configuration (keeping S5's
-  ## denial of raw RC `update_configuration` on `OrchestratorModule` intact).
+  ## stages the same value as the stored orchestrator configuration, for its next
+  ## start (keeping S5's denial of raw RC `update_configuration` on
+  ## `OrchestratorModule` intact).
   if rt == nil:
     return err(engineError(ecInvalidParams, "runtime is null"))
   let bytes = encodeSettings(settings).valueOr:
@@ -1805,4 +1806,30 @@ proc runtimeUpdateOrchestration*(
   let rid = e.runtimeInstanceId()
   updateOrchestratorSettings(rid, settings).isOkOr:
     return err(engineError(ecNotReady, error))
-  e.updateOrchestratorConfig(bytes)
+  e.updateProvisionedConfig("", bytes)
+
+proc runtimeUpdateProvisionedConfiguration*(
+    rt: ptr LogosRuntimeHandle, instance: string, configuration: openArray[byte]
+): Result[void, EngineError] =
+  ## [SPEC CONFIG §4 l.139-142, §6] Protected host input (no Runtime Control
+  ## path): one complete value for `instance`, which the host configuration
+  ## declares. It is stored as the staged value, `protected-provisioning`: the
+  ## running realization keeps the current one, and the next start of the
+  ## instance, whoever requests it and for whatever reason, uses the new one
+  ## without any `apply_configuration`. The value given last, while the next
+  ## start would still use it, changes nothing. The host writes its own
+  ## configuration file first: a value there that differs from the last one
+  ## accepted is staged at the next start of the Runtime (G141).
+  ## INVALID_PARAMS: a null handle, an instance the host configuration does not
+  ## declare (or the orchestration instance, which has
+  ## `runtimeUpdateOrchestration`), one without a configuration, or a value its
+  ## schema does not admit. NOT_READY: not started, or shutting down.
+  ## MODULE_ERROR: not written, or no room for it; nothing changed.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  if instance.len == 0:
+    return err(engineError(ecInvalidParams, "no instance is named"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.updateProvisionedConfig(instance, configuration)

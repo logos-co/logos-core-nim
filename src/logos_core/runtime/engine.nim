@@ -11799,54 +11799,94 @@ proc registerDeclaration(st: State, q: Request) =
   st.cfg.declarations.add(d)
   q.reply.answer(Reply())
 
-proc updateOrchestratorConfig(st: State, q: Request) =
-  ## [RDC-F5] Synchronizes the engine's stored orchestrator configuration after
-  ## a protected live `runtimeUpdateOrchestration` update so any future restart
-  ## of `lcn_orchestrator` keeps the updated settings, while S5's denial of raw
-  ## RC `update_configuration` remains intact.
+proc provisionConfig(st: State, x: Inst, value: openArray[byte]): Opt[EngineError] =
+  ## [SPEC CONFIG §4 l.141; G141] A protected provisioning input accepted while
+  ## `x` exists: a complete staged-value mutation, written before it counts.
+  ## It is not promoted, whatever the running realization was told in another
+  ## way: the current value is the one a startup or an `apply_configuration`
+  ## applied (§3 l.106), and a staged one changes no running behavior (l.120).
+  ## The next startup selects it and promotes it once ready (§6), also after a
+  ## crash. The value accepted last is not staged again while it is still what
+  ## the next startup would use; after a Runtime Control replacement it is.
+  let b = x.config.binding
+  let root = checkValue(
+    b.digest, b.document, b.root, b.commitment.subtreeRoot, value,
+    st.shared.payloadDepth,
+  ).valueOr:
+    return Opt.some(
+      engineError(
+        ecInvalidParams,
+        "instance " & x.id & ": the configuration is not a complete value of " & b.root,
+      )
+    )
+  let next =
+    case x.config.select
+    of selStaged:
+      x.config.staged
+    of selCurrent:
+      x.config.current
+    of selNone, selIneligible:
+      Opt.none(ValueRecord)
+  if x.config.lastProvisioned == Opt.some(root) and next.isSome and
+      next.get.valueRoot == root:
+    return Opt.none(EngineError)
+  if not x.config.canMutate:
+    return Opt.some(
+      engineError(
+        ecModule, "the configuration revision of instance " & x.id & " is exhausted"
+      )
+    )
+  let blob = newBlob(value)
+  defer:
+    drop(blob)
+  var staged = x.config.withStaged(blob, root, pvProtectedProvisioning)
+  staged.lastProvisioned = Opt.some(root)
+  if not staged.admissible:
+    return Opt.some(
+      engineError(
+        ecModule,
+        "the provisioned configuration of instance " & x.id &
+          " would not fit a get_configuration response",
+      )
+    )
+  st.persistConfig(x, staged)
+
+proc updateProvisionedConfig(st: State, q: Request) =
+  ## The host's own update of a provisioned configuration. `instance` empty:
+  ## the orchestration instance's, after `runtimeUpdateOrchestration` told the
+  ## running one its new settings (RDC-F5; nothing to keep when it has no
+  ## configuration), while S5's denial of `update_configuration` stays. Any
+  ## other instance is one the host configuration declares: what Runtime
+  ## Control created keeps to Runtime Control's own operations.
   if st.shuttingDown:
     q.reply.answerError(ecNotReady, "the Runtime is shutting down")
     return
-  let x = st.orchestrator
-  if x.isNil or not x.configurable:
-    q.reply.answer(Reply())
+  var x = st.orchestrator
+  if q.instance.len == 0:
+    if x.isNil or not x.configurable:
+      q.reply.answer(Reply())
+      return
+  else:
+    let named = st.instances.getOrDefault(q.instance)
+    let refusal =
+      if named.isNil or not named.configured:
+        "is not an instance of the host configuration"
+      elif named == x:
+        "is the orchestration instance, whose settings have their own update"
+      elif named.mismatched:
+        "is retained under another declaration"
+      elif not named.configurable:
+        "has no configuration"
+      else:
+        ""
+    if refusal.len > 0:
+      q.reply.answerError(ecInvalidParams, q.instance & " " & refusal)
+      return
+    x = named
+  let failed = st.provisionConfig(x, q.payload)
+  if failed.isSome:
+    q.reply.answerError(failed.get.code, failed.get.message)
     return
-  let b = x.config.binding
-  let vRoot = checkValue(
-    b.digest, b.document, b.root, b.commitment.subtreeRoot, q.payload,
-    st.shared.payloadDepth,
-  ).valueOr:
-    q.reply.answerError(
-      ecInvalidParams, "orchestrator configuration does not match schema"
-    )
-    return
-  if x.config.current.isSome and x.config.current.get.valueRoot == vRoot and
-      x.config.staged.isNone:
-    q.reply.answer(Reply())
-    return
-  if not x.config.canMutate or x.config.revision >= high(uint64) - 1:
-    q.reply.answerError(ecModule, "the configuration revision is exhausted")
-    return
-  let blob = newBlob(q.payload)
-  defer:
-    drop(blob)
-  let staged = x.config.withStaged(blob, vRoot, pvProtectedProvisioning)
-  var next = staged.withAttempt(staged.staged.get).promoted()
-  next.lastProvisioned = Opt.some(vRoot)
-  if not next.admissible:
-    q.reply.answerError(
-      ecModule, "the configuration state would not fit a get_configuration response"
-    )
-    return
-  let bytes = configBytes(next).valueOr:
-    q.reply.answerError(ecModule, "the configuration state cannot be encoded")
-    return
-  st.store.putSide(ConfigSide, x.id, bytes).isOkOr:
-    st.diagnose("the configuration of " & x.id & " was not written: " & error)
-    q.reply.answerError(ecModule, ConfigNotPersisted)
-    return
-  x.config.adopt(next)
-  st.publishConfig(x)
   q.reply.answer(Reply())
 
 proc remoteHello(st: State, q: Request) =
@@ -17840,8 +17880,8 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     st.setStopDeadline(q)
   of rqRegisterDeclaration:
     st.registerDeclaration(q)
-  of rqUpdateOrchestratorConfig:
-    st.updateOrchestratorConfig(q)
+  of rqUpdateProvisionedConfig:
+    st.updateProvisionedConfig(q)
   of rqConnectRemoteAuth:
     st.connectRemoteAuth(q)
   of rqEnterSrcRoute:
@@ -21725,11 +21765,15 @@ proc registerDeclaration*(
     return err(r.error.get)
   ok()
 
-proc updateOrchestratorConfig*(
-    e: Engine, configBytes: openArray[byte]
+proc updateProvisionedConfig*(
+    e: Engine, instance: string, value: openArray[byte]
 ): Result[void, EngineError] =
-  ## [RDC-F5] Synchronizes the engine's stored orchestrator configuration.
-  let r = e.call(Request(kind: rqUpdateOrchestratorConfig, payload: @configBytes))
+  ## [SPEC CONFIG §4 l.141; RDC-F5] The stored configuration of a declared
+  ## instance for its next startup; `instance` empty: the orchestration
+  ## instance's.
+  let r = e.call(
+    Request(kind: rqUpdateProvisionedConfig, instance: instance, payload: @value)
+  )
   if r.error.isSome:
     return err(r.error.get)
   ok()
