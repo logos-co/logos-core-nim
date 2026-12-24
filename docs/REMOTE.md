@@ -394,13 +394,14 @@ process in the `target` role (`runtime/remotesup.nim`; `remote/target.nim`):
   (IFC-0508). When the hosted consumer materializes a remote route, the host connects directly to the
   target process's local-leg unix socket using the returned path and one-time local ticket; no module
   payload passes through `logosd`.
-- **Source-side authority and its cost (G574):** Before dialing, the source Runtime checks that the
-  target Runtime is enrolled and asks its own Capability Authority for one unconstrained
-  `runtime-control` scope naming the target Runtime (`runtimes` in `AUTHORITY-POLICY.md`). Any
-  narrowed allow is refused, and a policy load reports a warning if the remote `runtime-control` scope
-  of an allow or an issue rule has `methods`, `events`, or `targets`; a deny rule with such a scope is
-  refused at load. A `runtime-control` rule without `runtimes` still applies only to this Runtime.
-  **Cost:** the source operator can limit which remote Runtimes a local
+- **Source-side authority and its cost (G574, G1395):** Before dialing, the source Runtime checks that
+  the target Runtime is enrolled and asks its own Capability Authority for the remote use of one exact
+  binding: the target Runtime and the address (`remote-use` in `AUTHORITY-POLICY.md`). An allow rule or
+  a grant therefore names each address. A deny rule needs no address: a `runtime-control` pattern with
+  `runtimes` alone refuses every remote use of those Runtimes, over Open Admission too, and when it
+  arrives in a running Runtime it ends what is open to them. The same pattern in an allow or an issue
+  rule allows nothing, and the policy's load report says so.
+  **Cost:** under Mutual Runtime Enrollment the source operator can limit which remote Runtimes a local
   module may connect to, not which providers on those Runtimes it may reach; provider-level
   enforcement belongs to the target Runtime's Capability Authority (RUN-0577, RUN-0578). A policy or
   grant change, or the end of the trust in a module's package signer, is applied to open bindings too:

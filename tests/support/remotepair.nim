@@ -328,7 +328,10 @@ when defined(posix) or defined(windows):
       targetPort: uint16 = 0,
       remoteUseBindings: seq[LcnApRemoteBinding] = @[],
       remoteUseTtlMs = Opt.none(uint64),
+      denyRuntimes: seq[string] = @[],
   ): seq[byte] =
+    ## `denyRuntimes`: a rule denies the use of these Runtimes, whatever the
+    ## bindings allowed.
     var localScopes: seq[LcnApScope] = @[
       LcnApScope(
         kind: LcnApScopeKind.lcn_Ap_module_execution,
@@ -417,6 +420,22 @@ when defined(posix) or defined(windows):
           ),
         )
       )
+    if denyRuntimes.len > 0:
+      rules.add(
+        LcnApRule(
+          kind: LcnApRuleKind.lcn_Ap_deny,
+          arm_lcn_Ap_deny: LcnApDeny(
+            subject: LcnApSubject(),
+            scopes: @[
+              LcnApScope(
+                kind: LcnApScopeKind.lcn_Ap_runtime_control,
+                arm_lcn_Ap_runtime_control:
+                  LcnApRuntimeControl(runtimes: Opt.some(denyRuntimes)),
+              )
+            ],
+          ),
+        )
+      )
     sortRules(rules)
     let pol = LcnAuthorityPolicy(
       source: "test-source",
@@ -444,6 +463,9 @@ when defined(posix) or defined(windows):
       srcMaxContinuationHops*: uint8
       srcWithLocalMeter*: bool
       dstPort*: uint16
+      dstInvPort*: uint16
+        ## the target exports its providers on a second listener there, which has no
+        ## Runtime Control; 0: on `dstPort`
       dstDenyMeter*: bool
       dstDenyMeterTo*: string ## one consumer instance of the source
       dstDenyDescribeTo*: string ## the same, for `describe_provider`
@@ -561,6 +583,7 @@ when defined(posix) or defined(windows):
         opts.dstPort
       else:
         freePort()
+    let invPort = if opts.dstInvPort > 0: opts.dstInvPort else: dstPort
     let dstDir = workDir / "dst"
     createDir(dstDir / "state" / "ca")
     let dstSnap = snapshotMessage(
@@ -612,20 +635,24 @@ when defined(posix) or defined(windows):
       )
     )
     dstCfg.facts = dstFacts
-    dstCfg.remote = Opt.some(
-      RemoteSetup(
-        listeners: @[
-          LogosNSRuntimeControlRemoteListenerRecord(
-            address: tlsAt(dstPort), enabled: true, runtime_control_enabled: true
-          )
-        ],
-        driver: dstSup.driver,
+    var listeners = @[
+      LogosNSRuntimeControlRemoteListenerRecord(
+        address: tlsAt(dstPort), enabled: true, runtime_control_enabled: true
       )
-    )
+    ]
+    if invPort != dstPort:
+      listeners.add(
+        LogosNSRuntimeControlRemoteListenerRecord(
+          address: tlsAt(invPort), enabled: true, runtime_control_enabled: false
+        )
+      )
+    dstCfg.remote = Opt.some(RemoteSetup(listeners: listeners, driver: dstSup.driver))
     let dst = newEngine(dstCfg)
     let dstRrc = newRemoteRc(dst, dstSup, dstSnap)
     doAssert dstRrc != nil
     dstSup.startListener(addressKey(tlsAt(dstPort)), "127.0.0.1", dstPort).tryGet
+    if invPort != dstPort:
+      dstSup.startListener(addressKey(tlsAt(invPort)), "127.0.0.1", invPort).tryGet
     discard dst.create(caRecord(), CaInstance).tryGet
     let caStart = dst.start(CaInstance).tryGet
     doAssert caStart.state == msReady, "dst CA failed: " & $caStart.failure
@@ -649,7 +676,7 @@ when defined(posix) or defined(windows):
       VaultId,
     ).tryGet.providerId
     doAssert dst.start(VaultId).tryGet.state == msReady
-    # Export both meter and vault through dstPort using a local admin consumer
+    # Export both meter and vault through invPort using a local admin consumer
     discard dst.create(
       ModuleRecord(module: ClientModule, strategy: stDirectStatic, binding: "client"),
       "dst-admin",
@@ -668,7 +695,7 @@ when defined(posix) or defined(windows):
       let expReq = encode(
         LogosNSRuntimeControlSetProviderExportRequest(
           `export`: LogosNSRuntimeControlProviderExportRecord(
-            listener: tlsAt(dstPort),
+            listener: tlsAt(invPort),
             provider: rc_types.LogosNSRuntimeModuleProviderAddress(provider: prov),
             enabled: true,
           )

@@ -110,12 +110,12 @@ lcn.ap_access = {
   ? subscribe_events: [* lcn.ap_decl],
 }
 
-; [G574] A runtime-control rule naming no `runtimes` covers this Runtime
-; only (never outbound connect_remote). `runtimes` holds lowercase UUIDv4
-; Runtime ids, never this Runtime's own, and permits outbound connect_remote
-; to those Runtimes when `methods`, `events` and `targets` are omitted
-; (a narrowed allow is refused by the source, and the load report names it;
-; a deny that specifies them is refused at load).
+; [G574, G1395] A runtime-control rule naming no `runtimes` covers this
+; Runtime only. `runtimes` holds lowercase UUIDv4 Runtime ids, never this
+; Runtime's own. In a deny rule such a pattern refuses every remote use of
+; those Runtimes, at any address, and has no `methods`, `events` or `targets`.
+; In an allow or issue rule it allows nothing, and the load report names it:
+; remote use is allowed for one address at a time, with `remote-use`.
 lcn.ap_runtime_control = {
   kind: "runtime-control",
   ? methods: [* lcn.ap_decl],

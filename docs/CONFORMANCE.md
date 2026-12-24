@@ -558,8 +558,8 @@ step and never by its peer (RUN-0587, for a listener; the dial's side is 5-7a-4'
 Part 5-7a-4 completes the source side of `logos.remote.tls-tcp` (G416, G572 to G575;
 `tests/test_remote_source.nim`, `tests/test_hosted_routes.nim`, `tests/test_boundary_invariance.nim`,
 `tests/test_runtime_authority.nim`, `tests/test_host.nim`, and the SDK's `test_kit_remote.nim`):
-`connect_remote` checks endpoint shape, enrollment, and an unconstrained remote `runtime-control`
-authority decision (G574; narrowed allows refused), then opens one TLS 1.3 connection per binding
+`connect_remote` checks endpoint shape, enrollment, and the authority's decision on the remote use of
+that exact binding (G574, G1395), then opens one TLS 1.3 connection per binding
 through a supervised `logos_remote target` process (G572), presenting the caller's own module-instance
 address token and verifying the peer's expected Runtime id and Hello (TRN-0222, RUN-0337, RUN-0339,
 RUN-0341, RUN-0508, IFC-0493 to IFC-0500, IFC-0502, IFC-0941). Materialized remote routes open one

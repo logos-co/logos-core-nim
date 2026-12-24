@@ -132,12 +132,12 @@ lcn.ap_access = {
   ? subscribe_events: [* lcn.ap_decl],
 }
 
-; [G574] A runtime-control rule naming no `runtimes` covers this Runtime
-; only (never outbound connect_remote). `runtimes` holds lowercase UUIDv4
-; Runtime ids, never this Runtime's own, and permits outbound connect_remote
-; to those Runtimes when `methods`, `events` and `targets` are omitted
-; (a narrowed allow is refused by the source, and the load report names it;
-; a deny that specifies them is refused at load).
+; [G574, G1395] A runtime-control rule naming no `runtimes` covers this
+; Runtime only. `runtimes` holds lowercase UUIDv4 Runtime ids, never this
+; Runtime's own. In a deny rule such a pattern refuses every remote use of
+; those Runtimes, at any address, and has no `methods`, `events` or `targets`.
+; In an allow or issue rule it allows nothing, and the load report names it:
+; remote use is allowed for one address at a time, with `remote-use`.
 lcn.ap_runtime_control = {
   kind: "runtime-control",
   ? methods: [* lcn.ap_decl],
@@ -376,15 +376,19 @@ A pattern covers a requested scope when everything the scope asks for is inside 
   `events` beside it, an empty list too, would refuse none of its methods: it is refused at load (DECISIONS G1381).
   Write two patterns. *A policy from before G701:* a `deny` with `methods` and no `events` refused
   event subscriptions too, and no longer does; add that scope to keep it so.
-  A pattern that names no `runtimes` covers this Runtime only
-  (existing local admin rules never grant outbound `connect_remote`, DECISIONS G574). A pattern with
-  `runtimes` (lowercase UUIDv4 ids, never this Runtime's own) covers outbound `connect_remote` to
-  those actively enrolled Runtimes: the source asks its authority once at `connect_remote` (and
-  again for a post-release once-only forwarded `renew_route`/`close_route`, G572) with unconstrained
-  `methods`, `events`, and `targets`, and treats any narrowed allow as a refusal; the load report
-  warns on an `allow` or `issue` rule whose remote `runtime-control` scope has `methods`, `events`, or
-  `targets`. A `deny` rule with such a scope is refused at load, since it would refuse nothing: deny
-  the Runtime whole, with `runtimes` alone, or write the rule in the target Runtime's policy. A
+  A pattern that names no `runtimes` covers this Runtime only (DECISIONS G574). One with `runtimes`
+  (lowercase UUIDv4 ids, never this Runtime's own) is for `deny` rules (DECISIONS G1395): it refuses
+  every remote use of those Runtimes, that is `connect_remote` and what goes on over a connection, at
+  any address, under Mutual Runtime Enrollment and Open Admission, whatever an allow rule or a grant
+  permits. The Runtimes need no enrollment. When it arrives in a running Runtime, what is open to them
+  ends. It refuses remote use only, not a change to their trust records: deny that with `remote-trust`.
+  A `deny` that has `methods`, `events` or `targets` beside `runtimes` is refused at load: to refuse a
+  part, write the rule in the target Runtime's policy.
+  In an `allow` or `issue` rule a pattern with `runtimes` allows nothing, whatever else it has. Until
+  spec revision `513c8faa` it allowed `connect_remote`; now each address of the other Runtime, that of
+  its Runtime Control and each at which its providers are reached, needs a `remote-use` pattern. The
+  old rule still loads, and the load report has a line for each of these patterns. The report is made
+  when the configuration is read: a policy that replaces it in a running Runtime is not reported. A
   pattern with `targets` covers only a request that names its
   subjects (instances, modules or providers) and no route. So it never covers a request that names no
   subject: a list method (`list_modules`, `list_routes`, `list_remote_listeners`), a Runtime Control

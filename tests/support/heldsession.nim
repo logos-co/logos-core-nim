@@ -248,6 +248,14 @@ when defined(posix) or defined(windows):
     )
     ended()
 
+  proc awaitEvents*(s: HeldSession, n: int): bool =
+    ## Whether its handler got `n` events, waiting for them if needed.
+    let events = s.events
+    until(
+      proc(): bool =
+        events() == n
+    )
+
   proc newPolicy(s: var HeldSession) =
     ## The authority says that its policy changed: every decision is asked again.
     discard publish(

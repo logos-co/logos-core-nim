@@ -5660,6 +5660,45 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   is refused at load, and at a replacement; the same lists in two patterns refuse both").
 - **Status:** built with the fixes to online configuration, phases 3 and 4 (I238).
 
+### G1395 — A runtime-control deny that names `runtimes` refuses every remote use of those Runtimes
+- **Kind:** IMPL, amends G574 · **Specs** (`513c8faa`): RUNTIME §9.3.8 (l.2821, l.2824, l.2834-2841), §9.3.9; CA l.55-56
+  (the policy language is ours), l.151-152, l.489, l.564, l.624, l.861, l.1021. **Report:** seen between two Runtimes
+  with the real authority; decided in `tier5-plans/fable-checks/runtime-control-deny-runtimes.md`.
+- **What was wrong:** with spec revision `513c8faa` (core `0ccdbf7f`) the source Runtime asks for the remote use of one
+  exact binding, and no longer for `runtime-control` of the target Runtime. A `runtime-control` pattern covered a
+  `runtime-control` scope only. So a deny with `runtimes`, the only way to deny a Runtime whole and what the guides
+  teach, loaded and refused nothing: beside an allow for the address the connection opened. The test of it kept its
+  hand-written request of the old form, and passed.
+- **Decision:** such a deny matches every remote-use request whose binding names one of the Runtimes: at any address,
+  whether the Runtime is enrolled or only trusted for Open Admission, before allow rules and grants
+  (`policy.patternContains`). An exact deny could not replace it: the operator does not know every address in advance,
+  and under Open Admission a binding names the provider's export as well (l.2821).
+  - **On the deny path only.** An allow or an issue rule still needs one `remote-use` pattern for each address.
+  - **Remote use only,** neither a change to the Runtime's trust record (`remote-trust`) nor an admission here.
+  - The code is `consumer-denied` (CA l.861). `target-denied` stays refused at load, since the pattern names no target.
+  - **When it arrives in a running Runtime,** what depends on a decision for that Runtime is asked for again, as after
+    every change of the policy (CA l.1021; G574, G1368), so open sessions, bindings and associations end.
+  - A module that reaches the Runtime through a facade or a continuation is refused as well: the requests for that hop
+    name its Runtime.
+- **An allow or issue rule with `runtimes` allows nothing** and loads as before: each deployment from before `513c8faa`
+  with a remote connection has one, and a refused policy would stop its daemon. The load report has one line for each such
+  pattern, with the `remote-use` form that takes its place. It takes the place of G574's line about `methods`, `events`
+  and `targets`, which suggested that the plain form works. The Runtimes of a `runtime-control` pattern are no longer in
+  G415's report of Runtimes without an enrollment: an allow would have two lines, and "it matches no consumer" is false
+  for a deny. **Limit:** the report is made when the configuration is read; `replacePolicy` has none.
+- **Every other kind of pattern has its request.** A test takes each kind that the format has, with each of its optional
+  fields, as a deny and as an allow, against a request that the Runtime's own function builds
+  (`authscopes.evaluateRequest`). `runtimes` was the only field without one. A new kind or field without a case fails it.
+- **Open:** `evaluate` and `issue_grant` still accept a `runtime-control` scope that names an enrolled Runtime
+  (`scopes.checkLocality`), so a grant of the old form can be issued and is never used. `unsupported-scope` would be
+  allowed there (CA l.881). How stored grants of that form load was not looked at.
+- **Tests:** `test_authority` ([IMPL-DECISION G1395]: the deny against an allow and against a grant, at two addresses and
+  over Open Admission, with and without an enrollment; what it leaves alone; an unknown signer; the allow side and the
+  report; the walk over all kinds); `test_remote_source` and `test_remote_open_admission`, two Runtimes over TLS with the
+  real authority: the deny refuses `connect_remote`, and ends what is open when it arrives, also after the module
+  released its binding; `test_host` (the report of a configuration).
+- **Status:** built with fix round 513c.
+
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
 - **Description:** a host shares an address space with module code, so what authority it may hold
@@ -13929,6 +13968,10 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   (`runtime/remotesrc.nim` `closeMain`). Test: `tests/test_remote_source.nim` ([IMPL-DECISION G574] "an answered
   close_route completes while an evaluation of connect_remote still waits for its decision").
 - **The record of a refused `connect_remote`** is in G571's amendment of 2026-12-03 (`RUN-0587`, `RUN-0589`).
+- **Amended with spec revision `513c8faa`, by G1395:** the source asks for the `remote_use_scope` of the exact binding
+  (CA §3.7) in place of the `runtime-control` scope described above, for each address and again while the use lasts. A
+  pattern with `runtimes` is for a deny rule: it refuses every remote use of those Runtimes. In an allow or an issue
+  rule it allows nothing, with or without `methods`, `events` or `targets`, and the load report says so.
 
 ### G575 — Stop-deadline abort of in-flight calls on remote bindings
 - **Kind:** IMPL · **Amends:** G260 · **Specs:** RUNTIME §10.1, l.225-232 (RUN-0045).
@@ -22211,6 +22254,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1368 | A remote session follows the remote-use decision, not the one it was opened under | IMPL, SPEC | 5 |
 | G1370 | What others are told of strangers' routes costs them nothing | IMPL | 5 |
 | G1381 | A deny of Runtime Control methods has no event list beside them | IMPL | 5 |
+| G1395 | A runtime-control deny that names `runtimes` refuses every remote use of those Runtimes | IMPL | 5 |
 
 ---
 

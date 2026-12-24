@@ -3831,6 +3831,67 @@ when defined(posix) or defined(windows):
       require p.c1Rc.connectOpen(epOpen, p.rcRoot, rbOpen3, vuOpen3).code == ecOk
       rbOpen3.vtable.release(addr rbOpen3)
 
+    test "[SPEC RUNTIME §9.3.8, §9.3.9] [IMPL-DECISION G1395] under the real authority a runtime-control deny that names a Runtime reached over Open Admission, which has no enrollment, refuses connect_remote though the binding is allowed, and ends the association with its session when it arrives, also after the module released the binding":
+      let p = newOpenPair(separateListeners = true, publisher = OpenMeterId)
+      defer:
+        p.close()
+      proc denying(runtime: string): seq[byte] =
+        buildSourcePolicy(
+          partyB.id,
+          remoteUseBindings =
+            @[openApBinding(partyB.id, p.ctrlPort, p.invPort, p.meterProv)],
+          denyRuntimes = @[runtime],
+        )
+
+      let
+        authority = authorityFor(p.srcCaDir).get
+        ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+      for released in [false, true]:
+        checkpoint "binding released: " & $released
+        # What is denied to another Runtime leaves this one as it was.
+        require authority.replacePolicy(denying(IdC)).isOk
+        var
+          rb: LogosRuntimeControlBinding
+          until = 0'u64
+        require p.c1Rc.connectOpen(ep, p.rcRoot, rb, until).code == ecOk
+        let est = rcCall(
+          addr rb, "establish_route", p.establishReq(p.meterProv, "k-deny-" & $released)
+        )
+        require est.code == ecOk
+        let route =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[0].route
+        let d = DirectHold()
+        require materializeRoute(addr rb, route, p.meterRoot, p.meterSchema, d.handle).code ==
+          ecOk
+        let session = d.held("c1")
+        if released:
+          rb.vtable.release(addr rb)
+        check session.call(15) == Opt.some(ecOk)
+        check session.awaitEvents(1)
+
+        require authority.replacePolicy(denying(partyB.id)).isOk
+        check session.awaitEnd == Opt.some(ecNotAuthorised)
+        check session.call(1) == Opt.some(ecNotAuthorised)
+        # The association is gone at the target too, though the module still holds
+        # its binding in one case.
+        check waitUntil(
+          proc(): bool =
+            p.dst.openKeptForTests().connections == 0
+        )
+        let renewal = encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            route: route, request_key: "k-deny-renew-" & $released
+          )
+        ).tryGet
+        check p.c1Rc.rcCall("renew_route", renewal).code == ecNotAuthorised
+        if not released:
+          check rcCall(addr rb, "list_routes", @[0xA0'u8]).code == ecNotAuthorised
+          rb.vtable.release(addr rb)
+        d.letGo()
+        var other: LogosRuntimeControlBinding
+        check p.c1Rc.connectOpen(ep, p.rcRoot, other, until).code == ecNotAuthorised
+        check other.vtable == nil
+
     proc heldPair(withModuleHost = false): OpenPair =
       ## Its admissions and the target's own decisions outlast `heldCase`.
       newOpenPair(

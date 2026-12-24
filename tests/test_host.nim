@@ -525,6 +525,50 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
     ).decoded
       .rejects("does not provision the orchestration instance")
 
+  test "[IMPL-DECISION G415] [IMPL-DECISION G1395] the policy's load report has a line for each Runtime it names as a consumer without an enrollment, and one for each allow pattern in the old form of a remote use; none for a deny's":
+    const
+      Consumer = "2b1c7a7e-5a1f-4c3e-9d2a-0f6b8e4d1c2a"
+      Target = "7d0e3f1a-9b2c-4a5d-8e6f-1a2b3c4d5e6f"
+
+    proc rule(kind, consumer, target: string): CborValue =
+      ## `kind` for the modules of `consumer`, on Runtime Control of `target`; an
+      ## empty one is left out.
+      proc runtimes(id: string): seq[(CborValue, CborValue)] =
+        if id.len > 0:
+          @[(cbor("runtimes"), cborArray(cbor(id)))]
+        else:
+          @[]
+
+      let scope = cborMap(@[(cbor("kind"), cbor("runtime-control"))] & runtimes(target))
+      cborMap(
+        (cbor("kind"), cbor(kind)),
+        (cbor("scopes"), cborArray(scope)),
+        (cbor("subject"), cborMap(runtimes(consumer))),
+      )
+
+    var c = caConfig()
+    c.authorityArm.policy = LcnAuthorityPolicy.fromCbor(
+      cborMap(
+        (
+          cbor("rules"),
+          cborArray(
+            rule("deny", "", Target),
+            rule("allow", Consumer, ""),
+            rule("allow", "", Target),
+          ),
+        ),
+        (cbor("format"), cbor("logos-core-nim.authority-policy.v1")),
+        (cbor("source"), cbor("test")),
+      )
+    ).tryGet
+    let report = c.decoded.tryGet.policyReport
+    check report.len == 2
+    if report.len == 2:
+      check report[0].startsWith("rules[1].subject names Runtime " & Consumer)
+      check report[1].startsWith("rules[2].scopes[0] names Runtime " & Target)
+      check "allows nothing" in report[1]
+    check caConfig().decoded.tryGet.policyReport.len == 0
+
   test "[IMPL-DECISION G279] [I93] under capability-authority the authority instance is provisioned too, and the policy is loaded against the selected profile":
     let amb = LcnAppPermissionSetting(permission: HostAmbient, constraints: @[0xA0'u8])
     var c = caConfig()

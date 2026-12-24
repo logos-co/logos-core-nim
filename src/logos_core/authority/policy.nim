@@ -84,7 +84,8 @@ type
       methods*, events*: Opt[seq[Root]]
       targets*: Opt[Subject]
       runtimes*: Opt[seq[string]]
-        ## [G574] none: this Runtime only; some: outbound connect_remote to those Runtimes
+        ## [G574, G1395] none: this Runtime only; some: in a deny rule every remote
+        ## use of those Runtimes, in an allow or issue rule nothing
     of pkExecution:
       execTargets*: Subject
       meActions*: set[MeActionKind]
@@ -629,8 +630,9 @@ proc compileRule(
     # module beside the instance, and only modules-only targets hold a module
     # (`patternContains`). Such a deny would refuse none that names an instance
     # or a module, so it is refused here: a deny must not fail open.
-    # [G574] The source asks about a remote Runtime once, with no list, so a
-    # deny that lists anything there would never match. It is refused too.
+    # [G574, G1395] A deny with `runtimes` refuses every remote use of those
+    # Runtimes. Such a request names a binding and no method, event or target, so
+    # a deny that lists any of them promises less than it does. It is refused too.
     # [G1381] A method request carries no event list, so a deny with an event
     # list, an empty one too, refuses no method. One that names a method beside
     # it says what it does not do, and is refused as well.
@@ -769,7 +771,8 @@ proc patternContains*(
   ## constraints conform and, when the pattern has constraints, are contained
   ## in them (CA l.132; I93). When `deny` is true, a `runtime-control`
   ## method-only deny (`methods` non-empty, `events` omitted) does not match
-  ## a Runtime Control event request (`methods: []`, non-empty `events`; G161).
+  ## a Runtime Control event request (`methods: []`, non-empty `events`; G161),
+  ## and one with `runtimes` matches every remote use of those Runtimes (G1395).
   ## When `possible` is true, whether it could contain it once the missing
   ## signers are known (`factsMatch`; G727).
   case p.kind
@@ -801,6 +804,11 @@ proc patternContains*(
         return false
     true
   of pkControl:
+    if deny and p.runtimes.isSome and r.kind == skRemoteUse:
+      # [G1395] Whatever the binding's address, and whether the Runtime is enrolled
+      # or takes this one over Open Admission. Never for an allow, which names
+      # each address itself (`pkRemoteUse`).
+      return r.ru.binding.runtime_instance_id in p.runtimes.get
     if r.kind != skControl:
       return false
     let x = r.rc
@@ -1119,34 +1127,27 @@ func issueCoversAction*(
       return true
   false
 
-# The load report (G415, G574) ---------------------------------------------------------
+# The load report (G415, G1395) --------------------------------------------------------
 
 func runtimeRefs*(p: Policy): seq[tuple[what, id: string]] =
-  ## [G415, G574] Every Runtime a rule subject, `issue`/`revoke`/`inspect`
-  ## target, or remote `runtime-control` scope names, with where.
+  ## [G415] Every Runtime a rule subject or an `issue`, `revoke` or `inspect`
+  ## target names, with where. Not those of a runtime-control pattern: a deny
+  ## needs no enrollment, and an allow has its line in `remoteControlReport`
+  ## (G1395).
   template check(where: string, s: Subject) =
     if s.runtimes.isSome:
       for id in s.runtimes.get:
         result.add((where, id))
 
-  template checkScopes(where: string, ps: seq[Pattern]) =
-    for j, pat in ps:
-      if pat.kind == pkControl and pat.runtimes.isSome:
-        for id in pat.runtimes.get:
-          result.add((where & ".scopes[" & $j & "]", id))
-
   for i, r in p.rules:
     let what = "rules[" & $i & "]"
     check(what & ".subject", r.subject)
     case r.kind
-    of rkAllow:
-      checkScopes(what, r.allow)
-    of rkDeny:
-      checkScopes(what, r.deny)
+    of rkAllow, rkDeny:
+      discard
     of rkIssue:
       if r.issueTargets.kind == tkSubject:
         check(what & ".targets", r.issueTargets.subject)
-      checkScopes(what, r.issue)
     of rkRevoke:
       if r.revokeTargets.kind == tkSubject:
         check(what & ".targets", r.revokeTargets.subject)
@@ -1156,20 +1157,23 @@ func runtimeRefs*(p: Policy): seq[tuple[what, id: string]] =
       if r.audit.isSome and r.audit.get.kind == tkSubject:
         check(what & ".audit", r.audit.get.subject)
 
-func narrowedRemoteControlReport*(p: Policy): seq[string] =
-  ## [G574] One line per remote `runtime-control` scope that lists `methods`,
-  ## `events`, or `targets`: the source asks its authority once at
-  ## `connect_remote` with unconstrained lists and refuses any narrowed allow,
-  ## so such a rule never grants `connect_remote`. A deny of that form does not
-  ## load (`compileRule`).
+func remoteControlReport*(p: Policy): seq[string] =
+  ## [G1395] One line for each runtime-control pattern with `runtimes` in an
+  ## allow or issue rule, whatever else it has: it loads and allows nothing,
+  ## since the Runtime asks for the remote use of one binding and never for
+  ## Runtime Control of another Runtime. The line gives the form that does.
   template checkScopes(where: string, ps: seq[Pattern]) =
     for j, pat in ps:
-      if pat.kind == pkControl and pat.runtimes.isSome and
-          (pat.methods.isSome or pat.events.isSome or pat.targets.isSome):
+      if pat.kind == pkControl and pat.runtimes.isSome:
+        let ids = pat.runtimes.get
         result.add(
-          where & ".scopes[" & $j &
-            "] is a remote runtime-control rule with methods, events, or targets: " &
-            "connect_remote requests unconstrained access and treats narrowed allows as refused (G574)"
+          where & ".scopes[" & $j & "] names " &
+            (if ids.len == 1: "Runtime " else: "Runtimes ") & ids.join(", ") &
+            " in a runtime-control pattern: it allows nothing, since the use of " &
+            "another Runtime needs a remote-use pattern for each of its addresses: " &
+            "{\"kind\": \"remote-use\", \"binding\": {\"runtime_instance_id\": \"" &
+            ids[0] & "\", \"address\": {\"transport\": \"tls-tcp\", \"host\": " &
+            "\"<host>\", \"port\": <port>, \"profile\": \"logos.remote.tls-tcp\"}}}"
         )
 
   for i, r in p.rules:

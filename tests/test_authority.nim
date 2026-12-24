@@ -18,6 +18,9 @@ import
 import logos_sdk_common/iface/accept
 import logos_sdk_common/commitment
 import logos_sdk_common/iface/names
+from ../src/logos_core/runtime/authscopes import evaluateRequest
+from ../src/logos_core/runtime/authz import AuthzAction, AuthzRequest
+from ../src/logos_core/runtime/forwarded import admissionConsumerId
 from logos_sdk_common/contracts/rc_types import
   rcDocuments, LogosNSRuntimeControlExecutionSelectionImplementationChoice,
   LogosNSRuntimeControlExecutionSelectionImplementationChoiceKind,
@@ -126,6 +129,36 @@ proc same[T](a, b: T): bool =
 
 func statusKind(g: Grant): GrantStatusKind =
   g.status.kind
+
+# Instances from a package ----------------------------------------------------------------
+
+let hostedImpl = LogosNSRuntimeControlExecutionSelectionImplementationChoice(
+  kind: LogosNSRuntimeControlExecutionSelectionImplementationChoiceKind.Hosted_dynamic,
+  arm_Hosted_dynamic: LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicMap(
+    placement: LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoice(
+      kind:
+        LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoiceKind.Process
+    )
+  ),
+)
+proc pkgFacts(
+    module = "pkg_mod",
+    pkg = "pkg.one",
+    ver = "1.0.0",
+    sig = Opt.none(seq[byte]),
+    impl = hostedImpl,
+): InstanceFacts =
+  ## A hosted instance started from a package, signed by `sig` when that is known.
+  var sel = ExecutionSelection(
+    implementation: impl,
+    package: Opt.some(
+      LogosNSRuntimeControlExecutionSelectionPackageMap(package: pkg, version: ver)
+    ),
+  )
+  if sig.isSome:
+    sel.signer =
+      Opt.some(LogosNSRuntimeControlExecutionSelectionSignerMap(public_key: sig.get))
+  InstanceFacts(module: module, selection: Opt.some(sel))
 
 # Common policies -----------------------------------------------------------------------
 
@@ -1024,35 +1057,6 @@ suite "cap.evaluate: decisions":
     var signer2 = newSeq[byte](48)
     for i in 0 ..< 48:
       signer2[i] = byte(0xA0 + i)
-    let hostedImpl = LogosNSRuntimeControlExecutionSelectionImplementationChoice(
-      kind:
-        LogosNSRuntimeControlExecutionSelectionImplementationChoiceKind.Hosted_dynamic,
-      arm_Hosted_dynamic: LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicMap(
-        placement: LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoice(
-          kind:
-            LogosNSRuntimeControlExecutionSelectionImplementationARHostedDynamicPlacementChoiceKind.Process
-        )
-      ),
-    )
-    proc pkgFacts(
-        module = "pkg_mod",
-        pkg = "pkg.one",
-        ver = "1.0.0",
-        sig = Opt.none(seq[byte]),
-        impl = hostedImpl,
-    ): InstanceFacts =
-      var sel = ExecutionSelection(
-        implementation: impl,
-        package: Opt.some(
-          LogosNSRuntimeControlExecutionSelectionPackageMap(package: pkg, version: ver)
-        ),
-      )
-      if sig.isSome:
-        sel.signer = Opt.some(
-          LogosNSRuntimeControlExecutionSelectionSignerMap(public_key: sig.get)
-        )
-      InstanceFacts(module: module, selection: Opt.some(sel))
-
     let pattern = paPattern(@[LcnApActionKind.Call], exact = testContract())
     var e = open(
       policyBytes(
@@ -1344,7 +1348,7 @@ suite "cap.evaluate: decisions":
       )
     ).isOk
 
-  test "[IMPL-DECISION G574] a runtime-control deny with runtimes that lists methods, events or targets is refused at load, and at a replacement; one with runtimes alone refuses connect_remote, and an allow that lists them loads and is reported":
+  test "[IMPL-DECISION G574] a runtime-control deny with runtimes that lists methods, events or targets is refused at load, and at a replacement; one with runtimes alone loads":
     const Far = "3f0c2f4e-2f51-4d55-8a0e-6c0c1c9b7a11"
 
     proc far(p: LcnApScope): LcnApScope =
@@ -1352,37 +1356,24 @@ suite "cap.evaluate: decisions":
       result.arm_lcn_Ap_runtime_control.runtimes = Opt.some(@[Far])
 
     proc policyWith(deny: LcnApScope): seq[byte] =
-      policyBytes(
-        @[allowRule(anyone(), @[far(rcPattern())]), denyRule(anyone(), @[deny])]
-      )
+      policyBytes(@[allowRule(anyone(), @[rcPattern()]), denyRule(anyone(), @[deny])])
 
-    # What the source asks before it connects: no list (`authscopes.controlScope`).
-    let request = toScope(RuntimeControlScope(runtime: Far, contract: rcContract()))
-    var e =
-      open(policyBytes(@[allowRule(anyone(), @[far(rcPattern())])]), enrolled = @[Far])
-    check e.evaluate("m-a", @[request]).decisionOf.allowed
-    check e.a.replacePolicy(policyWith(far(rcPattern()))).isOk
-    check not e.evaluate("m-a", @[request]).decisionOf.allowed
-    let listed = [
+    var e = open(policyBytes(@[allowRule(anyone(), @[rcPattern()])]), enrolled = @[Far])
+    check e.a.replacePolicy(policyWith(far(rcPattern()))).get == 2
+    for deny in [
       far(rcPattern(methods = decls(@[declName("retire_module")]))),
       far(rcPattern(methods = Opt.some(newSeq[LcnApDecl]()))),
       far(rcPattern(events = decls(@[declName("module_state_changed")]))),
       far(rcPattern(targets = Opt.some(subject(modules = @["beta"])))),
-    ]
-    for deny in listed:
+    ]:
       let refused = loadPolicy(policyWith(deny))
       check refused.isErr
       if refused.isErr:
         check refused.error.contains("has no methods, events or targets")
       check e.a.replacePolicy(policyWith(deny)).isErr
     # The policy in force is still the deny of the whole Runtime.
-    check not e.evaluate("m-a", @[request]).decisionOf.allowed
+    check e.a.policyRevision == 2
     e.close()
-    for allow in listed:
-      let loaded = loadPolicy(policyBytes(@[allowRule(anyone(), @[allow])]))
-      check loaded.isOk
-      if loaded.isOk:
-        check loaded.get.narrowedRemoteControlReport.len == 1
 
   test "[CAP-0093] [CAP-0094] the commitment is the union of request, rule and grant":
     let retain = LcnApCommitment(response: Opt.some("retain-root"))
@@ -4290,6 +4281,8 @@ suite "cap.phase3a: 513c8faa remote_use_scope, admission_scope, and clock-rollba
   const
     R1 = Rt
     R2 = "22222222-2222-4222-8222-222222222222"
+    R3 = "33333333-3333-4333-8333-333333333333"
+    Mutual = "logos.remote.tls-tcp"
 
   test "[SPEC CA §3.7; PLAN-C1; Owner A4] remote_use_scope: exact dCBOR binding equality, default 300_000 ms TTL, configurable remote_use_decision_ttl_ms, and commitment omitted":
     let b1 = RemoteBindingInput(runtime_instance_id: R2, address: tcpAddr(port = 4433))
@@ -4345,6 +4338,369 @@ suite "cap.phase3a: 513c8faa remote_use_scope, admission_scope, and clock-rollba
     let dCustom = e2.evaluate("m-a", @[ruScope1]).decisionOf
     check dCustom.allowed and dCustom.valid_until == Opt.some(t1 + 12_000'u64)
     e2.close()
+
+  # What the Runtime itself asks about another Runtime (`authscopes.evaluateRequest`):
+  # a scope written here by hand would hide a change of the request (G1395).
+
+  const OpenProfile = "logos.remote.open.tls-tcp"
+
+  proc remoteUseOf(
+      target: string, port: uint16, consumer = "m-a", exported = ""
+  ): AuthzRequest =
+    ## Before `connect_remote` and while a session lasts: the use of `target` at one
+    ## address; with `exported`, of that provider over Open Admission.
+    var b = RemoteBindingInput(
+      runtime_instance_id: target,
+      address:
+        tcpAddr(port = port, profile = if exported.len > 0: OpenProfile else: Mutual),
+    )
+    if exported.len > 0:
+      b.admission = Opt.some(
+        ExportRef(
+          listener: tcpAddr(port = port + 1, profile = OpenProfile), provider: exported
+        )
+      )
+    AuthzRequest(
+      action: aaRemoteUse,
+      operation: "connect_remote",
+      consumer: consumer,
+      target: target,
+      targetRuntime: target,
+      binding: encode(b).get,
+      contract: rcContract().schema_root,
+    )
+
+  proc allowUse(target: string, port: uint16, exported = ""): LcnApScope =
+    ## The remote-use pattern of the same binding.
+    var b = LcnApRemoteBinding(
+      runtime_instance_id: target,
+      address:
+        apTcpAddr(port = port, profile = if exported.len > 0: OpenProfile else: Mutual),
+    )
+    if exported.len > 0:
+      b.admission = Opt.some(
+        LcnApExportReference(
+          listener: apTcpAddr(port = port + 1, profile = OpenProfile),
+          provider: exported,
+        )
+      )
+    LcnApScope(
+      kind: LcnApScopeKind.lcn_Ap_remote_use,
+      arm_lcn_Ap_remote_use: LcnApRemoteUse(binding: b),
+    )
+
+  proc ofRuntimes(runtimes: varargs[string]): LcnApScope =
+    ## A runtime-control pattern with `runtimes`.
+    result = rcPattern()
+    result.arm_lcn_Ap_runtime_control.runtimes = Opt.some(@runtimes)
+
+  proc asks(e: Env, q: AuthzRequest): EvaluateResponse =
+    e.a.evaluate(systemCaller(), evaluateRequest(q, R1).get)
+
+  proc answerTo(e: Env, q: AuthzRequest): string =
+    ## `allow`, the denial's code, or the code of the evaluation failure.
+    let r = e.asks(q)
+    if r.kind == LogosNSCapabilityAuthorityEvaluateResponseKind.Map_error:
+      return "failure " & $r.errorOf
+    let d = r.decisionOf
+    if d.allowed:
+      "allow"
+    else:
+      $d.denialOf
+
+  const Denied = $DenialKind.Consumer_denied
+
+  test "[IMPL-DECISION G1395] a runtime-control deny that names a Runtime refuses every remote use of it, at each address, with an enrollment or without, over Open Admission too, against an allow and against a grant":
+    let uses = [
+      remoteUseOf(R2, 4433),
+      remoteUseOf(R2, 4434),
+      remoteUseOf(R2, 4435, exported = "p-open"),
+    ]
+    let patterns =
+      @[allowUse(R2, 4433), allowUse(R2, 4434), allowUse(R2, 4435, exported = "p-open")]
+    for enrolled in [@[R2], @[]]:
+      for granted in [false, true]:
+        checkpoint "enrolled " & $enrolled.len & ", granted " & $granted
+        let rules =
+          if granted:
+            @[
+              issueRule(subject(modules = @["beta"]), targetSubject(anyone()), patterns)
+            ]
+          else:
+            @[allowRule(anyone(), patterns)]
+        var e = open(policyBytes(rules), enrolled = enrolled)
+        if granted:
+          check e.answerTo(uses[0]) == $DenialKind.Not_granted
+          for q in uses:
+            discard e.issue("m-b", "m-a", evaluateRequest(q, R1).get.scopes).grantOf
+        for q in uses:
+          check e.answerTo(q) == "allow"
+        check e.a.replacePolicy(
+          policyBytes(rules & denyRule(anyone(), @[ofRuntimes(R2)]))
+        ).isOk
+        for q in uses:
+          check e.answerTo(q) == Denied
+        e.close()
+
+  test "[IMPL-DECISION G1395] a runtime-control deny that names a Runtime refuses neither another Runtime, nor Runtime Control here, nor a change to its trust record, nor a consumer that its subject leaves out":
+    let
+      list = AuthzRequest(
+        action: aaRuntimeControl, operation: "list_modules", consumer: "m-a"
+      )
+      refresh = AuthzRequest(
+        action: aaRemoteTrust,
+        operation: "refresh",
+        consumer: "m-a",
+        targetRuntime: R2,
+        profile: Mutual,
+      )
+    var e = open(
+      policyBytes(
+        @[
+          allowRule(
+            anyone(),
+            @[
+              allowUse(R2, 4433),
+              allowUse(R3, 4433),
+              rcPattern(),
+              rtPattern(@[LcnApRemoteTrustActionsLIChoiceKind.Refresh]),
+            ],
+          ),
+          denyRule(subject(instances = @["m-a"]), @[ofRuntimes(R2)]),
+        ]
+      ),
+      enrolled = @[R2, R3],
+    )
+    check e.answerTo(remoteUseOf(R2, 4433)) == Denied
+    check e.answerTo(remoteUseOf(R3, 4433)) == "allow"
+    check e.answerTo(list) == "allow"
+    check e.answerTo(refresh) == "allow"
+    check e.answerTo(remoteUseOf(R2, 4433, consumer = "m-b")) == "allow"
+    e.close()
+
+  test "[SPEC CA l.109] [IMPL-DECISION G1395] a runtime-control deny that names a Runtime for a signer's modules: no decision on a remote use while the consumer's signer is unknown, then the deny for that signer alone":
+    let signer1 = gammaSigner()
+    var signer2 = signer1
+    signer2[0] = signer2[0] xor 1
+    var e = open(
+      policyBytes(
+        @[
+          allowRule(anyone(), @[allowUse(R2, 4433)]),
+          denyRule(subject(signers = @[signer1]), @[ofRuntimes(R2)]),
+        ]
+      ),
+      enrolled = @[R2],
+    )
+    let use = remoteUseOf(R2, 4433, consumer = "m-p")
+    check e.facts.updateInstanceSelection("m-p", pkgFacts()).isOk
+    check e.answerTo(use) == "failure " & $CaCode.Authority_unavailable
+    check e.facts.updateInstanceSelection("m-p", pkgFacts(sig = Opt.some(signer2))).isOk
+    check e.answerTo(use) == "allow"
+    check e.facts.updateInstanceSelection("m-p", pkgFacts(sig = Opt.some(signer1))).isOk
+    check e.answerTo(use) == Denied
+    e.close()
+
+  test "[IMPL-DECISION G1395] a runtime-control pattern with runtimes in an allow or an issue rule allows no remote use, and the load report has one line for each, with the form that does":
+    let list = decls(@[declName("retire_module")])
+    var narrowed = ofRuntimes(R2)
+    narrowed.arm_lcn_Ap_runtime_control.methods = list
+    let bytes = policyBytes(
+      @[
+        allowRule(anyone(), @[ofRuntimes(R2, R3), narrowed, rcPattern()]),
+        issueRule(
+          subject(modules = @["beta"]), targetSubject(anyone()), @[ofRuntimes(R2)]
+        ),
+      ]
+    )
+    var e = open(bytes, enrolled = @[R2])
+    let use = remoteUseOf(R2, 4433)
+    check e.answerTo(use) == $DenialKind.Not_granted
+    check e.issue("m-b", "m-a", evaluateRequest(use, R1).get.scopes).kind ==
+      LogosNSCapabilityAuthorityIssueGrantResponseKind.Map_denial
+    e.close()
+    let p = loadPolicy(bytes, NoProfile, R1).get
+    let report = p.remoteControlReport
+    check report.len == 3
+    # In the order of the policy, whose arrays are sorted: the local pattern first.
+    for i, start in [
+      "rules[0].scopes[1] names Runtimes " & R2 & ", " & R3 & " in a",
+      "rules[0].scopes[2] names Runtime " & R2 & " in a",
+      "rules[1].scopes[0] names Runtime " & R2 & " in a",
+    ]:
+      if i < report.len:
+        checkpoint report[i]
+        check report[i].startsWith(start)
+        check "allows nothing" in report[i]
+        check "\"remote-use\"" in report[i] and "\"address\"" in report[i]
+    # Not a second line for the same pattern, enrolled or not; none for a deny's.
+    check p.unenrolledRuntimes(newSeq[string]()).len == 0
+    let deny = loadPolicy(
+      policyBytes(@[denyRule(anyone(), @[ofRuntimes(R2)])]), NoProfile, R1
+    ).get
+    check deny.unenrolledRuntimes(newSeq[string]()).len == 0
+    check deny.remoteControlReport.len == 0
+
+  test "[IMPL-DECISION G1395] every kind of pattern that a policy can hold, and each field of it, decides a request that the Runtime makes: a deny refuses it and an allow permits it, except the runtimes of a runtime-control pattern, which only refuse":
+    type Case = object
+      pattern: LcnApScope
+      ask: AuthzRequest
+      subject: LcnApSubject
+      beside: seq[LcnApScope] ## what an allow rule needs with the pattern
+      onlyDenies: bool
+
+    func optionals[T](x: T): tuple[known, given: seq[string]] =
+      ## The names of the optional fields of a pattern, and those that it has.
+      for name, value in x.fieldPairs:
+        when value is Opt:
+          result.known.add(name)
+          if value.isSome:
+            result.given.add(name)
+
+    let
+      start = AuthzRequest(
+        action: aaExecute,
+        operation: "start_module",
+        consumer: "m-b",
+        module: "alpha",
+        instance: "m-a",
+        hosted: true,
+        placement: "process",
+        permissions: @[setting(Quota, quota(5))],
+      )
+      starts = @[LcnApModuleExecutionActionsLIChoiceKind.Start]
+      exp = ExportRef(
+        listener: tcpAddr(port = 4444, profile = OpenProfile), provider: "p-a"
+      )
+    var placed = mePattern(subject(modules = @["alpha"]), starts)
+    placed.arm_lcn_Ap_module_execution.modes = Opt.some(
+      @[
+        LcnApModuleExecutionModesLIChoice(
+          kind: LcnApModuleExecutionModesLIChoiceKind.Local_transport
+        )
+      ]
+    )
+    placed.arm_lcn_Ap_module_execution.placements = Opt.some(
+      @[
+        LcnApModuleExecutionPlacementsLIChoice(
+          kind: LcnApModuleExecutionPlacementsLIChoiceKind.Process
+        )
+      ]
+    )
+    var grouped = placed
+    grouped.arm_lcn_Ap_module_execution.host_groups = Opt.some(@["g1"])
+    var inGroup = start
+    inGroup.hostGroup = "g1"
+    let cases = [
+      Case(
+        pattern: paPattern(
+          @[LcnApActionKind.Call],
+          exact = testContract(),
+          providers = Opt.some(subject(modules = @["alpha"])),
+          access = Opt.some(LcnApAccess(methods: decls(@[declRoot(root(M1))]))),
+        ),
+        ask: AuthzRequest(
+          action: aaCall,
+          operation: "read",
+          consumer: "m-b",
+          provider: "p-a",
+          route: "r-1",
+          contract: testContract().schema_root,
+          declaration: root(M1),
+        ),
+      ),
+      Case(
+        pattern: rcPattern(
+          methods = decls(@[declName("stop_module")]),
+          targets = Opt.some(subject(modules = @["alpha"])),
+        ),
+        ask: AuthzRequest(
+          action: aaLifecycle,
+          operation: "stop_module",
+          consumer: "m-b",
+          module: "alpha",
+          instance: "m-a",
+        ),
+      ),
+      Case(
+        pattern: rcPattern(events = decls(@[declName("inventory_changed")])),
+        ask: AuthzRequest(
+          action: aaObserveEvent, operation: "inventory_changed", consumer: "m-b"
+        ),
+      ),
+      Case(pattern: ofRuntimes(R2), ask: remoteUseOf(R2, 4433), onlyDenies: true),
+      Case(pattern: placed, ask: start, beside: @[permPattern(Quota)]),
+      Case(pattern: grouped, ask: inGroup, beside: @[permPattern(Quota)]),
+      Case(
+        pattern: permPattern(Quota, Opt.some(quota(9))), ask: start, beside: @[placed]
+      ),
+      Case(
+        pattern: rtPattern(
+          @[LcnApRemoteTrustActionsLIChoiceKind.Refresh], runtime = R2, profile = Mutual
+        ),
+        ask: AuthzRequest(
+          action: aaRemoteTrust,
+          operation: "refresh",
+          consumer: "m-b",
+          targetRuntime: R2,
+          profile: Mutual,
+        ),
+      ),
+      Case(pattern: allowUse(R2, 4433), ask: remoteUseOf(R2, 4433)),
+      Case(
+        pattern: LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_admission,
+          arm_lcn_Ap_admission: LcnApAdmission(
+            `export`: LcnApExportReference(
+              listener: apTcpAddr(port = 4444, profile = OpenProfile), provider: "p-a"
+            ),
+            validity_ms: Opt.some(15_000'u64),
+          ),
+        ),
+        ask: AuthzRequest(
+          action: aaAdmission,
+          operation: "admission",
+          consumer: admissionConsumerId(R1, newSeq[byte](32)),
+          binding: encode(exp).get,
+        ),
+        subject: LcnApSubject(admission: Opt.some(true)),
+      ),
+    ]
+    var known, given: array[LcnApScopeKind, HashSet[string]]
+    for c in cases:
+      checkpoint $c.pattern.kind & ", " & $c.ask.action & " " & c.ask.operation
+      let (all, has) =
+        case c.pattern.kind
+        of LcnApScopeKind.lcn_Ap_provider_access:
+          c.pattern.arm_lcn_Ap_provider_access.optionals
+        of LcnApScopeKind.lcn_Ap_runtime_control:
+          c.pattern.arm_lcn_Ap_runtime_control.optionals
+        of LcnApScopeKind.lcn_Ap_module_execution:
+          c.pattern.arm_lcn_Ap_module_execution.optionals
+        of LcnApScopeKind.lcn_Ap_permission:
+          c.pattern.arm_lcn_Ap_permission.optionals
+        of LcnApScopeKind.lcn_Ap_remote_trust:
+          c.pattern.arm_lcn_Ap_remote_trust.optionals
+        of LcnApScopeKind.lcn_Ap_remote_use:
+          c.pattern.arm_lcn_Ap_remote_use.optionals
+        of LcnApScopeKind.lcn_Ap_admission:
+          c.pattern.arm_lcn_Ap_admission.optionals
+      known[c.pattern.kind].incl(toHashSet(all & "kind"))
+      given[c.pattern.kind].incl(toHashSet(has & "kind"))
+      for (rule, answer) in {
+        denyRule(c.subject, @[c.pattern]): Denied,
+        allowRule(c.subject, c.beside & c.pattern):
+          if c.onlyDenies:
+            $DenialKind.Not_granted
+          else:
+            "allow",
+      }:
+        var e = open(policyBytes(@[rule]), enrolled = @[R2], profile = testProfile)
+        check e.answerTo(c.ask) == answer
+        e.close()
+    for kind in LcnApScopeKind:
+      checkpoint $kind
+      check "kind" in given[kind]
+      check known[kind] - given[kind] == initHashSet[string]()
 
   test "[SPEC CA §3.6; PLAN-C1] admission_scope: evaluate-only for admission_reference targeting owning Runtime, finite valid_until, rejected in issue_grant and issueProtected":
     let exp = ExportRef(

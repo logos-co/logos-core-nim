@@ -24,6 +24,8 @@ when defined(posix) or defined(windows):
   import
     ../src/logos_core/runtime/
       [authz, engine, plumbing, remoterecords, remotesrc, remotesup]
+  from ../src/logos_core/authority/provider import authorityFor
+  from ../src/logos_core/authority/core import replacePolicy
   from ../src/logos_core/authority/scopes import GrantStatusKind
   from ../src/logos_core/runtime/remoterc import setCloseRouteDelayForTests
   import
@@ -4310,6 +4312,72 @@ when defined(posix) or defined(windows):
 
     proc renewal(key, route: string): seq[byte] =
       encode(LogosNSRuntimeControlRenewRouteRequest(request_key: key, route: route)).tryGet
+
+    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1395] under the real authority a runtime-control deny that names the target Runtime refuses connect_remote though every address is allowed, and ends what is open when it arrives: a binding at the Control address, and a session at the invocation address, also after the module released the binding":
+      let (w, s) = nextCaseDir()
+      let (control, invocation) = (freePort(), freePort())
+      proc denying(runtime: string): seq[byte] =
+        buildSourcePolicy(
+          partyB.id,
+          remoteUseBindings = @[
+            remoteUseBinding(partyB.id, control),
+            remoteUseBinding(partyB.id, invocation),
+          ],
+          denyRuntimes = @[runtime],
+        )
+
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(
+          dstPort: control,
+          dstInvPort: invocation,
+          srcCaPolicy: Opt.some(denying(partyC.id)),
+          dstAllowVault: true,
+        ),
+      )
+      defer:
+        p.finish()
+      let authority = authorityFor(p.srcCaDir).get
+      for released in [false, true]:
+        checkpoint "binding released: " & $released
+        # What is denied to another Runtime leaves this one as it was.
+        require authority.replacePolicy(denying(partyC.id)).isOk
+        var rb: LogosRuntimeControlBinding
+        require connectRem(p.c1Rc, partyB.id, control, p.rcRoot, rb).code == ecOk
+        let est = establishOn(addr rb, "k-deny-" & $released, p.meterRoot, p.meterP)
+        require est.code == ecOk
+        let route = est.routes[0]
+        check route.invocation.get.arm_1.endpoint.tlsTcp.port == invocation
+        let d = DirectHold()
+        require materializeOn(
+          addr rb, route.route, p.meterRoot, p.meterSchema, d.handle
+        ).code == ecOk
+        let session = d.held("c1")
+        if released:
+          rb.vtable.release(addr rb)
+        check session.call(15) == Opt.some(ecOk)
+        check session.awaitEvents(1)
+        let ends = sessionEndsForTests()
+
+        # The session depends on the decision for its invocation address, and the
+        # binding on the one for the address of Runtime Control.
+        require authority.replacePolicy(denying(partyB.id)).isOk
+        check session.awaitEnd == Opt.some(ecNotAuthorised)
+        check until(sessionEndsForTests() == ends + 1)
+        check session.call(1) == Opt.some(ecNotAuthorised)
+        check until(p.src.srcRouteForTests("c1", route.route).startsWith("revoked"))
+        if not released:
+          check rcCall(addr rb, "list_routes", @[0xA0'u8]).code == ecNotAuthorised
+          rb.vtable.release(addr rb)
+        d.letGo()
+        var other: LogosRuntimeControlBinding
+        check connectRem(p.c1Rc, partyB.id, control, p.rcRoot, other).code ==
+          ecNotAuthorised
+        check other.noBinding
 
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session of a consumer in this process lives on over several remote-use decisions, each replaced in time, once after an evaluation that failed; it ends at once when the policy denies, and at the last decision's end when the authority gives no other":
       resetFake()

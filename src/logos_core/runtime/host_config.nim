@@ -30,7 +30,7 @@ from ../transport/tls/params import
 from ../transport/io/sock import unixStreamSupported
 from ../transport/framing import MinFrameLimit
 from ../authority/policy import
-  isRuntimeIdV4, loadPolicy, narrowedRemoteControlReport, runtimeRefs, unenrolledReport
+  isRuntimeIdV4, loadPolicy, remoteControlReport, runtimeRefs, unenrolledReport
 from logos_sdk_common/iface/names import checkModuleName
 from ./authscopes import AuthorityModule, caRoots
 import ../permissions
@@ -140,11 +140,12 @@ type
     remote*: Opt[RemoteConfig] ## [G412] `remote`
     policyRuntimes: seq[tuple[what, id: string]]
       ## [G415] the Runtimes the authority policy names, with where
-    policyNarrowed: seq[string]
-      ## [G574] remote runtime-control rules with methods/events/targets
+    policyRemoteControl: seq[string]
+      ## [G1395] its runtime-control patterns with `runtimes` that allow nothing
     policyReport*: seq[string]
-      ## [G415] the policy's load report: each Runtime it names that is not
-      ## actively enrolled
+      ## [G415, G1395] the policy's load report, made when the configuration is
+      ## read: each Runtime it names that is not actively enrolled, and each allow
+      ## or issue pattern in the old form of a remote use
     protectedInputs*: seq[ProtectedInput]
       ## [IMPL-DECISION G400] `protected_inputs`, in configuration order: each
       ## names a listed instance with a state assignment, at most once
@@ -509,7 +510,7 @@ proc checkAuthority(
   let loaded = loadPolicy(bytes, profile, c.runtimeInstanceId).valueOr:
     return err(configError(error))
   c.policyRuntimes = loaded.runtimeRefs
-  c.policyNarrowed = loaded.narrowedRemoteControlReport
+  c.policyRemoteControl = loaded.remoteControlReport
   c.authority = Opt.some(
     AuthorityPolicy(
       instance: p.authority,
@@ -1995,7 +1996,7 @@ proc decodeHostConfig*(
     else:
       @[],
   )
-  c.policyReport.add(c.policyNarrowed)
+  c.policyReport.add(c.policyRemoteControl)
   ok(c)
 
 proc parseHostConfig*(
