@@ -329,8 +329,9 @@ when defined(posix) or defined(windows):
       expect atMost <= SoonMs, "it took " & $atMost & " ms to end"
     else:
       # Not before the last decision's end, and not after it: an evaluation
-      # that is not answered goes on for a minute in these fixtures.
-      expect atLeast >= DecisionMs, "it ended after " & $atLeast & " ms"
+      # that is not answered goes on for a minute in these fixtures. The end is
+      # counted from the whole millisecond in which the decision was made.
+      expect atLeast >= DecisionMs - 1, "it ended after " & $atLeast & " ms"
       expect atMost <= DecisionMs + SoonMs, "it ended after " & $atMost & " ms"
       let n = asked(s.consumer)
       expect n in 1 .. 40, $n & " decisions were asked for"
