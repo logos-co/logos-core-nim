@@ -2000,7 +2000,7 @@ when defined(posix) or defined(windows):
 
     test "[TRN-0378] [TRN-0420] [TRN-0421] [RUN-1295] an Open Admission Hello whose evaluation outlasts the verdict limit is refused NOT_AUTHORISED while the authority still works, and the allow that comes later leaves no admission":
       resetFake()
-      putEnv("LCN_REMOTE_TEST_VERDICT_MS", "1000")
+      putEnv("LCN_REMOTE_TEST_VERDICT_MS", $(1_000 * Slow))
       let p = newOpenPair(openAssocLimit = 1, dstFakeCa = true)
       delEnv("LCN_REMOTE_TEST_VERDICT_MS")
       defer:
@@ -2033,6 +2033,11 @@ when defined(posix) or defined(windows):
       setScript(rule(vHang, "admission"))
       hold()
       let late = hello()
+      # The limit can end first on a slow host; the evaluation is still made.
+      check waitUntil(
+        proc(): bool =
+          hanging.load == 1
+      )
       let refused = late.answer()
       check hanging.load == 1 # the authority still works on it
       check refused.isSome
