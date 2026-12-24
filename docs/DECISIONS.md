@@ -7003,6 +7003,48 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_host_orchestrator` (a failing instance under the override, its twin under back-off).
 - **Status:** built (C1, stage 1); the phone's value is stage 2's (lcn-node).
 
+### G1397 — During a shutdown the changes of one pass share one state write
+- **Kind:** IMPL, amends I82 for the time of a shutdown · **Specs** (`513c8faa`): RUNTIME §9.3 l.3668, l.3670, l.3672,
+  §10.1 l.3943, §10.2. **Report:** shutdowns that ended with "cleanup unresolved or failed: `logos_module_loader`" on a
+  slow disk; the design is checked in `tier5-plans/fable-checks/shutdown-state-writes-answer.md`.
+- **What was wrong:** each change was written on its own, by the Runtime thread, before that thread did anything else. A
+  shutdown of N modules, the Module Loader counted, made 2N + 1 writes with two flushes each, inside the one grace. With
+  flushes of 0.3 to 0.4 s, which a busy disk has at times, eight modules needed more than the 10 s. The result then
+  named the Module Loader, and the Capability Authority, because these two are released last, although every module had
+  stopped at once.
+- **Decision:** while a shutdown runs, a change that records what has happened (`commit`) is marked, and one write at the
+  end of the pass of the Runtime thread covers all of them. A pass handles every message that waits. What a change
+  withdraws is still withdrawn at once, and a release no longer waits for the write either (l.3670).
+  - **One write then stands for several revisions of an instance.** The store holds the latest of them, so never less
+    than what was exposed. That is our reading of "persist the revision with the corresponding state before exposing the
+    change" (l.3668): the state written includes each earlier change, and a restart goes on past every revision exposed.
+  - **Each change is exposed on its own,** after the write and in the order of the commits (l.3672), two of one instance
+    too: in the change log, in `module_state_changed` and in `execution_state_changed`.
+  - **An answer exposes the state as an event does.** One that carries a view waits for the write of that view's change:
+    a stop accepted before the shutdown, and a start whose attempt the shutdown ends. So does the answer to a stale
+    expected revision, which names the new one. If the write fails, each is MODULE_ERROR as before.
+  - **The bound:** a write is due 100 ms after the oldest change it covers, also while messages still arrive.
+  - **The locks of ended shared Module Hosts,** which are pruned from the records then, are part of the same write.
+  - **A pending permission setting** settles after the changes before it are written and exposed, as before, so it causes
+    a write of its own.
+  - **A failed write** is I82's: what it covered is held back, one exposure for each instance, and tried each second.
+  - **Unchanged:** a change that accepts an operation (`accept`) has its own write, before what it permits. So has every
+    change outside a shutdown (`sharesWrites` is the one condition).
+- **If the process ends in the middle,** the store may lack the changes of one pass instead of one change. At the next
+  start the instance is `error` with `host-terminated`, as after any unclean end (l.3943).
+- **What an observer may notice:** a subscription ends with its subscriber's own stop, at once. Changes of the same pass
+  are exposed after that, so it does not get them. Before, it could get those that its worker had asked for in time.
+- **The message of an expired grace** says how many state writes the shutdown made and how long they took.
+- **Measured** with twelve modules that stop at once and the Module Loader, medians of ten shutdowns: 27 writes became 4
+  on a Mac's internal disk (275 ms became 39 to 53 ms), and 5 to 7 on Linux (64 to 74 ms became 20 to 30 ms). Modules
+  that end one after another, 20 ms apart, still cause a write each: 14 instead of 27, and on Linux no less time.
+- **Limits:** a flush still runs on the Runtime thread, and one slower than the grace still ends it. The side records
+  (configuration, permission settings) keep their own writes.
+- **Tests:** `test_persist`, the suite of this row: twelve modules on a store with slow flushes; two changes of one
+  instance after one write; the answers; a stale revision; a write that fails, for good and for a while; the bound.
+  `test_rcevents` ([IMPL-DECISION G1397]): a subscriber that still runs.
+- **Status:** built.
+
 ## 7. Capability Authority
 
 ### G46 — A running module loses its execution authorization
@@ -22810,6 +22852,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1394 | A replacement can name the revision it was made from | IMPL | 5 |
 | G1395 | A runtime-control deny that names `runtimes` refuses every remote use of those Runtimes | IMPL | 5 |
 | G1396 | Without a daemon, `logosctl` looks beside the logosd that would start | IMPL | 5 |
+| G1397 | During a shutdown the changes of one pass share one state write | IMPL | 6 |
 | G1399 | An Open Admission and its routes end by one reading of the clocks | IMPL | 5 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 

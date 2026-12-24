@@ -106,6 +106,12 @@
 ## succeeds exposes every change held back (U6 option (b); l.3371). Without a
 ## `storeDir` nothing is written and every commit is exposed at once.
 ##
+## [IMPL-DECISION G1397] During a shutdown the changes that `commit` records in
+## one pass of the Runtime thread share one write, at the end of the pass or
+## after `SharedWriteBound` (`writeShared`). Until then they are not exposed: not
+## to observers, and an answer that would carry one waits as well. Then each is
+## exposed on its own, in the order of the commits.
+##
 ## Not yet built: the other Runtime Control methods, Runtime Control
 ## subscriptions (G178), remote Runtimes, and persistence of routes.
 
@@ -272,6 +278,15 @@ type
     reply: ReplyChannel
     origin: string
 
+  OwedAnswer = object
+    ## [G1397] What a caller gets once the change its answer shows is written.
+    reply: ReplyChannel
+    given: Reply
+
+  WaitingChange = object ## [G1397] A change that waits for a shared state write.
+    inst: Inst
+    view: InstanceView ## as that change left the instance
+
   Inst = ref object
     id: string
     record: ModuleRecord
@@ -314,6 +329,10 @@ type
       ## (`staticMismatches`): never realized in this run
     pending: bool ## [IMPL] a committed change not yet written, so not yet exposed (I82)
     shown: InstanceView ## the view last exposed, which observers see while `pending`
+    awaitsWrite: bool
+      ## [G1397] its changes wait for a shared write (`State.waiting`), which has
+      ## not failed: they are `pending` only until that write
+    owedAnswers: seq[OwedAnswer] ## [G1397] given after that write, or refused
     pendingExec: PendingExec
       ## [I85] an accepted start or recovery waiting for its execution decision
     exec: Opt[ExecAuth]
@@ -817,6 +836,12 @@ type
     epoch: uint64 ## the revision epoch of this start (I82)
     budget: uint64 ## `revisionBudget`
     storeFailed: bool ## the last write failed: changes are held back
+    waiting: seq[WaitingChange]
+      ## [G1397] the changes that the next shared write covers, as committed
+    writeOwed: bool ## [G1397] a shared write is due: for `waiting`, or pruned locks
+    writeOwedSince: MonoTime
+    shutdownWrites: int ## [G1397] state writes since the shutdown began
+    shutdownWriteTime: Duration ## how long they took together
     nextStoreTry: MonoTime
     nextLockTry: MonoTime ## [G275] when the held restart locks are tried again
     tombstones: OrderedTable[string, Opt[string]]
@@ -1039,6 +1064,9 @@ const
     ## [IMPL; I93] a settings status change whose write failed is tried again
     ## after this long, held back meanwhile
   StoreRetry = initDuration(seconds = 1)
+  SharedWriteBound = initDuration(milliseconds = 100)
+    ## [IMPL; G1397] how long a change may wait for the write it shares while the
+    ## Runtime thread still has messages to handle
   RevisionMask = 0xFFFF_FFFF'u64
 
 func hosted(x: Inst): bool =
@@ -1526,8 +1554,11 @@ proc answerTyped(r: ReplyChannel, code: RcErrorCode, current = Opt.none(uint64))
 
 proc answerView(r: ReplyChannel, x: Inst) =
   ## The state an operation reached; MODULE_ERROR while that state is not
-  ## written (I82; RUNTIME l.3300).
-  if x.pending:
+  ## written (I82; RUNTIME l.3300). [G1397] An answer exposes the state as an
+  ## event does: while the change waits for a shared write, the answer waits too.
+  if x.awaitsWrite:
+    x.owedAnswers.add(OwedAnswer(reply: r, given: Reply(view: x.view)))
+  elif x.pending:
     r.answerError(ecModule, NotPersisted)
   else:
     r.answer(Reply(view: x.view))
@@ -1557,7 +1588,7 @@ proc offerHint(
   st: State, rec: RcRec, blob: RcBlob, collection: InvKind, subject: Subject
 ) {.gcsafe.}
 
-proc observedRc(st: State, x: Inst) {.gcsafe.}
+proc observedRc(st: State, x: Inst, v: InstanceView) {.gcsafe.}
 
 proc deactivateRc(st: State, rec: RcRec) =
   ## Nothing is judged, queued or admitted for it again.
@@ -2723,7 +2754,12 @@ proc snapshot(st: State): Snapshot =
 proc persist(st: State): Result[void, string] =
   if not st.store.isPersistent:
     return ok()
-  st.store.write(st.snapshot())
+  let began = getMonoTime()
+  result = st.store.write(st.snapshot())
+  inc st.shutdownWrites
+  st.shutdownWriteTime += getMonoTime() - began
+
+proc settleWaiting(st: State, isWritten: bool) {.gcsafe.}
 
 proc storeFailure(st: State, error: string) =
   ## [IMPL] Changes are held back until a write succeeds (I82).
@@ -2731,30 +2767,85 @@ proc storeFailure(st: State, error: string) =
     st.diagnose(NotPersisted & ": " & error, warn = true)
   st.storeFailed = true
   st.nextStoreTry = getMonoTime() + StoreRetry
+  st.settleWaiting(isWritten = false)
 
-proc expose(st: State, x: Inst) =
-  ## The change joins the ordered log (§9.1 l.1748).
-  x.pending = false
+proc expose(st: State, x: Inst, v: InstanceView) =
+  ## The change that left `x` as `v` joins the ordered log (§9.1 l.1748).
+  # [G1397] A later change of `x` may still wait for its own turn.
+  x.pending = v.execution.revision != x.revision
   if st.store.isPersistent:
-    x.shown = x.view
+    x.shown = v
   inc st.serial
   if st.changes.len >= MaxRetainedChanges:
     st.changes.delete(0)
-  st.changes.add(StateChange(serial: st.serial, view: x.view))
+  st.changes.add(StateChange(serial: st.serial, view: v))
   # [C19; G178] The one point where a committed change becomes observable.
-  st.observedRc(x)
+  st.observedRc(x, v)
+
+proc settleWaiting(st: State, isWritten: bool) =
+  ## [G1397] A state write succeeded or failed, for the changes that waited for
+  ## one: whichever write it was, as each holds the whole state. Written, they are
+  ## exposed one by one, in the order of their commits, and the answers put aside
+  ## are given. Otherwise they are held back as after any failed write, and those
+  ## answers are MODULE_ERROR (I82).
+  st.writeOwed = false
+  let waiting = move st.waiting
+  for c in waiting:
+    c.inst.awaitsWrite = false
+  if isWritten:
+    for c in waiting:
+      st.expose(c.inst, c.view)
+  for c in waiting:
+    let owed = move c.inst.owedAnswers
+    for a in owed:
+      if isWritten:
+        a.reply.answer(a.given)
+      else:
+        a.reply.answerError(ecModule, NotPersisted)
 
 proc written(st: State, x: Inst) =
   ## A write succeeded: every change held back is exposed, one entry per
-  ## instance, then `x`'s own (nil: none).
+  ## instance, then those that waited for a shared write, then `x`'s own (nil:
+  ## none).
   if st.storeFailed:
     st.storeFailed = false
     st.diagnose("the execution state is persisted again")
     for y in st.instances.values:
-      if y.pending and y != x:
-        st.expose(y)
+      if y.pending and not y.awaitsWrite and y != x:
+        st.expose(y, y.view)
+  st.settleWaiting(isWritten = true)
   if x != nil and x.pending:
-    st.expose(x)
+    st.expose(x, x.view)
+
+func sharesWrites(st: State): bool =
+  ## [IMPL-DECISION G1397] Whether the changes committed in one pass of the
+  ## Runtime thread share one state write: while a shutdown runs, never else.
+  st.shuttingDown and not st.shutdownDone and st.store.isPersistent
+
+proc oweWrite(st: State) =
+  if not st.writeOwed:
+    st.writeOwed = true
+    st.writeOwedSince = getMonoTime()
+
+proc writeShared(st: State) =
+  ## [G1397] The state write of a pass, if one is due.
+  if not st.writeOwed:
+    return
+  let w = st.persist()
+  if w.isOk:
+    st.written(nil)
+  elif st.waiting.len > 0:
+    st.storeFailure(w.error)
+  else:
+    st.writeOwed = false # only pruned locks, as `locksPruned` alone
+
+proc locksPruned(st: State) =
+  ## Group locks left the record of an instance: written, now or with what else
+  ## this pass changed [G1397]. Nobody waits for it, so a failure is not reported.
+  if st.sharesWrites:
+    st.oweWrite()
+  else:
+    discard st.persist()
 
 proc retryStore(st: State) =
   ## [IMPL] While writes fail: every second, and before every lifecycle
@@ -2835,7 +2926,8 @@ proc commit(st: State, x: Inst) =
   ## routes that depend on the instance follow it and its callers are
   ## released, at once (withdrawal never waits for a write, l.3371); then the
   ## store is written, then the change is exposed. When the write fails the
-  ## change is held back (I82).
+  ## change is held back (I82). [G1397] During a shutdown the write is the one
+  ## that all changes of the pass share (`writeShared`).
   inc x.revision
   st.stepCommitted.incl(x.id)
   when defined(lcnTestHooks):
@@ -2847,6 +2939,11 @@ proc commit(st: State, x: Inst) =
   if x.state notin {msLoaded, msReady}:
     st.releaseCallers(x)
     st.endRcSubs(x)
+  if st.sharesWrites:
+    st.waiting.add(WaitingChange(inst: x, view: x.view))
+    x.awaitsWrite = true
+    st.oweWrite()
+    return
   let w = st.persist()
   if w.isErr:
     st.storeFailure(w.error)
@@ -3052,6 +3149,7 @@ proc settleSettings(st: State, x: Inst) =
     return
   let to = x.settings.settled(st.remainsOf(x), st.profile, x.record.placement).valueOr:
     return
+  st.writeShared() # [G1397] what settles them is exposed before they are
   var next = x.settings
   next.application = to
   if st.persistSettings(x, next).isSome:
@@ -6416,15 +6514,20 @@ proc joinExec(st: State, x: Inst): bool =
   x.pendingExec.joined.add(st.op)
   true
 
-proc staleExecution(x: Inst): EngineError =
+proc staleExecution(x: Inst, reply: ReplyChannel): EngineError =
   ## [SPEC RUNTIME l.1818-1819] A stale expected execution revision. While the
   ## write of a committed transition is held back (I82), the revision held is
   ## not yet written: MODULE_ERROR then, as `answerView` answers (row 7; re-pin
-  ## P4 §0.2).
-  if x.pending:
+  ## P4 §0.2). [G1397] While that write is only due, `reply` gets its answer after
+  ## it, and `Parked` says so.
+  let stale = typedError(recStaleRevision, Opt.some(x.revision))
+  if x.awaitsWrite:
+    x.owedAnswers.add(OwedAnswer(reply: reply, given: Reply(error: Opt.some(stale))))
+    Parked
+  elif x.pending:
     engineError(ecModule, NotPersisted)
   else:
-    typedError(recStaleRevision, Opt.some(x.revision))
+    stale
 
 proc lookup(st: State, q: Request, operation: string): Result[Inst, EngineError] =
   ## [SPEC RUNTIME §9.3 l.3528-3529] For a module consumer, an unknown target
@@ -6476,7 +6579,7 @@ proc lookup(st: State, q: Request, operation: string): Result[Inst, EngineError]
     return err(engineError(ecInvalidParams, "the module name does not match"))
   if q.expectedRevision.isSome and q.expectedRevision.get != x.revision:
     # [SPEC RUNTIME §9.1 l.1727-1728] compared atomically with acceptance
-    return err(x.staleExecution)
+    return err(x.staleExecution(q.reply))
   ok(x)
 
 proc originReady(st: State, q: Request): Opt[EngineError] =
@@ -7610,6 +7713,14 @@ proc shutdownOutcome(st: State): Opt[EngineError] =
   if st.ldr.termination.len > 0:
     # [IMPL-DECISION G249; plan §2.11 step 6] S4b1-1 (a): a C host learns here.
     message.add("; the Module Loader failed: the host process must end")
+  if st.shutdownWrites > 0:
+    # [G1397] The Runtime thread writes the state itself: a slow store shows as
+    # modules that did not stop in time.
+    let ran = getMonoTime() - (st.shutdownDeadline - st.cfg.shutdownGrace)
+    message.add(
+      "; " & $st.shutdownWrites & " state write(s) took " &
+        $st.shutdownWriteTime.inMilliseconds & " of its " & $ran.inMilliseconds & " ms"
+    )
   Opt.some(engineError(ecModule, message))
 
 proc shutdownComplete(st: State): bool =
@@ -7675,6 +7786,8 @@ proc beginShutdown(st: State) =
   if not st.shuttingDown:
     st.shuttingDown = true
     st.shutdownDeadline = getMonoTime() + st.cfg.shutdownGrace
+    st.shutdownWrites = 0
+    st.shutdownWriteTime = DurationZero
     # [I85] No evaluation begins after this: parked operations and pending
     # executions are NOT_READY and the cache is cleared. The binding is not
     # lost by it.
@@ -8097,14 +8210,13 @@ func rcExecution(v: InstanceView): LogosNSRuntimeControlExecutionState =
     intent_revision: v.execution.intentRevision,
   )
 
-proc observedRc(st: State, x: Inst) {.gcsafe.} =
+proc observedRc(st: State, x: Inst, v: InstanceView) {.gcsafe.} =
   ## [SPEC RUNTIME l.3373, l.3578-3579, l.3275; G178] What one exposure of
-  ## `x` produces, in this order: `module_state_changed` from the state last
+  ## `x`, as `v`, produces, in this order: `module_state_changed` from the state last
   ## exposed to the new one, with the new state's failure and never
   ## `provider` (l.3360); `execution_state_changed`; a `modules` hint. Changes
   ## held back by a failed write collapse into this one exposure. The first
   ## exposure, the instance's creation, produces only the hint (C7).
-  let v = x.view
   let subject = instanceSubject(v.module, v.instance)
   if x.seen:
     if v.state != x.seenState and st.rcByEvent[reModuleState].len > 0:
@@ -8309,7 +8421,7 @@ proc retire(st: State, q: Request, x: Inst) =
     return
   if req.expected_execution_revision != y.revision:
     # [SPEC RUNTIME l.3424-3425] no mutation
-    q.answerFailure(y.staleExecution)
+    q.answerFailure(y.staleExecution(q.reply))
     return
   if not st.ownsNothing(y):
     q.reply.answerError(ecNotReady, "the module instance still has a realization")
@@ -18476,7 +18588,7 @@ proc teardownDone(st: State, x: Inst) =
   x.activeGroupDefRev = 0
   x.forcedForPeer = false
   if st.pruneGroupHosts(x):
-    discard st.persist()
+    st.locksPruned()
   if st.isLoader(x):
     st.unwire() # after the Loader's `_MODULE_destroy` returned
   st.endServices(x.services, x.id, reportLeaked = true)
@@ -18619,7 +18731,7 @@ proc hostGone(st: State, x: Inst) =
   x.activeGroupDefRev = 0
   x.forcedForPeer = false
   if st.pruneGroupHosts(x):
-    discard st.persist()
+    st.locksPruned()
   st.endServices(x.services, x.id)
   freeAttemptServices(x.services)
   x.services = nil
@@ -18694,7 +18806,7 @@ proc hostEnded(st: State, h: Host, e: HostEndNote) =
       if st.pruneGroupHosts(y):
         prunedAny = true
     if prunedAny:
-      discard st.persist()
+      st.locksPruned()
     return # nothing uses the host any more
   block:
     var prunedAny = false
@@ -18702,7 +18814,7 @@ proc hostEnded(st: State, h: Host, e: HostEndNote) =
       if st.pruneGroupHosts(y):
         prunedAny = true
     if prunedAny:
-      discard st.persist()
+      st.locksPruned()
   let a = x.attempt
   if e.memberAlone:
     # [AMEND RUNTIME §9.3.19, §10.2; Rule 5] This member's carrier ended while
@@ -20446,9 +20558,9 @@ proc retryLocks(st: State, now: MonoTime) =
           st.commit(x)
         freed.add(x)
       elif pruned:
-        discard st.persist()
+        st.locksPruned()
     elif pruned:
-      discard st.persist()
+      st.locksPruned()
   for x in freed:
     st.settleSettings(x)
 
@@ -21084,6 +21196,8 @@ proc runtimeLoop(s: ptr Shared) =
       st.followRealizations()
       if st.done:
         break
+      if st.writeOwed and getMonoTime() - st.writeOwedSince >= SharedWriteBound:
+        st.writeShared() # [G1397] a steady stream of messages does not put it off
     if st.done:
       break
     st.checkDeadlines()
@@ -21093,6 +21207,7 @@ proc runtimeLoop(s: ptr Shared) =
     st.checkSystemBinding()
     st.checkLoader()
     st.checkBootstrap()
+    st.writeShared()
     # [G1370] After what may change the answer to a hint that waits: nothing
     # wakes this thread again for a change made in this pass.
     st.checkHeldHints()

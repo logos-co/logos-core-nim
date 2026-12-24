@@ -1535,6 +1535,42 @@ suite "run.rc: realization changes (G227)":
   teardown:
     leftover()
 
+  test "[RUN-1183] [RUN-0363] [IMPL-DECISION G1397] during a shutdown a subscriber that still runs gets each change of an instance, in the order of the commits, two that share a state write too":
+    when declared(caParity):
+      skip() # an event needs a decision, and no evaluation begins in a shutdown (I85)
+    else:
+      var cfg = rcConfig()
+      cfg.runtimeInstanceId = "" # the store has its own
+      cfg.storeDir = Opt.some(work / "g1397-store")
+      cfg.ordering = @[("c", "h")] # `c` runs until `h` has stopped
+      let e = openEngine(cfg).tryGet
+      live = e
+      let (_, rc) = e.startClient("c")
+      discard e.startClient("h")
+      const ids = ["m1", "m2", "m3"]
+      var revisions: array[ids.len, uint64]
+      for i, id in ids:
+        revisions[i] = e.started(meter(), id).execution.revision
+      var states, executions: LogosSubscriptionId
+      check rc.subscribe(ModuleState, addr watches[0], states) == ecOk
+      check rc.subscribe(ExecutionState, addr watches[1], executions) == ecOk
+      clientDestroyGate.store(true)
+      e.shutdownInOnePass()
+      # Two of each meter, and the `stopping` of `h`.
+      check watches[0].reached(2 * ids.len + 1)
+      check watches[1].reached(2 * ids.len + 1)
+      for i, id in ids:
+        check watches[0].transitions(id) == @["ready>stopping", "stopping>unloaded"]
+        var seen: seq[uint64]
+        for k in 0 ..< watches[1].count.load:
+          let ev = watches[1].execEv(k)
+          if ev.instance == id:
+            seen.add(ev.execution.revision)
+        check seen == @[revisions[i] + 1, revisions[i] + 2]
+      clientDestroyGate.store(false)
+      check e.awaitShutdown().isOk
+      e.finish()
+
   test "[RUN-1183] [IMPL-DECISION G227] the late end of a cleanup gives `execution_state_changed` at a new revision and no state change":
     let e = fixtureEngine(rcConfig())
     let (_, rc) = e.startClient("c")

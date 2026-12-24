@@ -13,6 +13,8 @@ when defined(posix):
 import unittest2
 import logos_sdk_common/testing/[hosttools, repopaths]
 from ../src/logos_core/directstatic import DirectStaticOnly
+from ../src/logos_core/durable import
+  refuseWritesForTests, setFlushDelayForTests, writesForTests
 import ../src/logos_core/runtime/[engine, store, store_types]
 from logos_sdk_common/base/logtext import ForeignTextLimit
 from logos_sdk_common/pins import HashSuiteId
@@ -174,7 +176,10 @@ proc asRoot(): bool =
 proc diagnosed(e: Engine, text: string): bool =
   e.diagnostics.anyIt(text in it)
 
-var startReply: Atomic[int] ## the state `startOn` got, or -1; -2 while it waits
+var
+  startReply: Atomic[int] ## the state `startOn` got, or -1; -2 while it waits
+  recovered: Atomic[int] ## what `recoverOn` got [G1397]
+  streaming: Atomic[bool] ## the streams of the [G1397] bound go on
 
 proc startOn(arg: (Engine, string)) {.thread.} =
   let r = arg[0].start(arg[1])
@@ -1249,4 +1254,251 @@ suite "run.persist: the completed-shutdown record (RUNTIME l.3634-3637, l.3702, 
     let back = readFile(storeOf(base) / SnapshotName)
     check LcnRsState.decode(back.toOpenArrayByte(0, back.high)).tryGet.format.kind ==
       LcnRsStateFormatChoiceKind.Case1
+    e.finish()
+
+suite "run.persist: the changes of one pass share a state write during a shutdown (RUNTIME l.3668, l.3670, l.3672) [IMPL-DECISION G1397]":
+  setup:
+    keeperHold.store(false)
+    keeperDestroys.store(0)
+
+  teardown:
+    setFlushDelayForTests(0)
+    refuseWritesForTests(false)
+    keeperHold.store(false)
+    slowGate.store(false)
+
+  proc openWith(base: string, grace: Duration): Engine =
+    var cfg = pconfig(base)
+    cfg.shutdownGrace = grace
+    openEngine(cfg).tryGet
+
+  proc roomy(): Duration =
+    ## A grace that only bounds a wait.
+    initDuration(seconds = 20 * Slow)
+
+  proc recoverOn(arg: (Engine, string, uint64)) {.thread.} =
+    ## `recovered`: the revision a stale answer names, 0 for any other.
+    let r = arg[0].recover(arg[1], arg[2])
+    recovered.store(
+      if r.isErr and r.error.typed.isSome and r.error.typed.get.code == recStaleRevision:
+        int(r.error.typed.get.currentRevision.get(0))
+      else:
+        0
+    )
+
+  proc seenOf(e: Engine, instance: string, after: int): seq[InstanceView] =
+    ## The changes of `instance` exposed after the first `after` ones.
+    for c in e.changes[after ..^ 1]:
+      if c.view.instance == instance:
+        result.add(c.view)
+
+  test "twelve modules stop within the grace on a store whose every flush takes 100 ms longer, with fewer state writes than modules":
+    # A write for each change would take 5 s.
+    const n = 12
+    let base = freshBase()
+    var e = openWith(base, initDuration(milliseconds = 4000 * Slow))
+    for i in 1 .. n:
+      discard e.started(keeper(), "k" & $i)
+    # Outside a shutdown each change has its own write: the intent, `stopping`
+    # and `unloaded`.
+    discard e.started(keeper(), "other")
+    var writes = writesForTests()
+    check e.stop("other").tryGet.state == msUnloaded
+    check writesForTests() - writes == 3
+    writes = writesForTests()
+    setFlushDelayForTests(100 * Slow)
+    e.shutdown()
+    setFlushDelayForTests(0)
+    let r = e.awaitShutdown()
+    checkpoint((if r.isErr: r.error.message else: "ok"))
+    check r.isOk
+    check writesForTests() - writes < n
+    for i in 1 .. n:
+      let k = storedOf(base, "k" & $i)
+      check k.state == msUnloaded and k.intent == inRequested
+      check e.view("k" & $i).tryGet.execution.revision == k.revision
+    check stored(base).completedShutdown
+    e.finish()
+
+  test "two changes of one instance in one pass are exposed one by one, in the order of their commits, after one write":
+    const n = 12
+    let base = freshBase()
+    var e = openWith(base, roomy())
+    for i in 1 .. n:
+      discard e.started(keeper(), "k" & $i)
+    let before = e.changes.len
+    let writes = writesForTests()
+    e.shutdownInOnePass()
+    check e.awaitShutdown().isOk
+    check writesForTests() - writes < n
+    let all = e.changes[before ..^ 1]
+    for i in 1 ..< all.len:
+      check all[i].serial == all[i - 1].serial + 1
+    for i in 1 .. n:
+      let v = e.seenOf("k" & $i, before)
+      check v.mapIt(it.state) == @[msStopping, msUnloaded]
+      check v[1].execution.revision == v[0].execution.revision + 1
+      check storedOf(base, "k" & $i).revision == v[1].execution.revision
+    # All stops were committed before any ended.
+    check all.filterIt(it.view.module == "keeper_module").mapIt(it.view.state) ==
+      msStopping.repeat(n) & msUnloaded.repeat(n)
+    e.finish()
+
+  test "a stop accepted before the shutdown is answered with the state it reached, and a start that the shutdown ends with `stopping`":
+    var e = openWith(freshBase(), roomy())
+    discard e.started(keeper(), "k1")
+    discard e.started(keeper(), "k2")
+    discard e.create(slow(), "s").tryGet
+    slowGate.store(true)
+    startReply.store(-2)
+    var starter: Thread[(Engine, string)]
+    createThread(starter, startOn, (e, "s"))
+    check waitUntil(
+      proc(): bool =
+        e.view("s").tryGet.state == msLoaded
+    )
+    keeperHold.store(true)
+    var stopper: Thread[(Engine, string)]
+    check e.stopping("k1", stopper)
+    e.requestShutdown()
+    joinThread(starter)
+    check startReply.load == ord(msStopping)
+    check stopReply.load == -2
+    keeperHold.store(false)
+    joinThread(stopper)
+    check stopReply.load == ord(msUnloaded)
+    slowGate.store(false)
+    check e.awaitShutdown().isOk
+    e.finish()
+
+  test "a stop accepted before the shutdown is answered with `stopping` when the grace ends, and the result says how long the state writes took":
+    var e = openWith(freshBase(), initDuration(milliseconds = 400 * Slow))
+    discard e.started(keeper(), "k1")
+    keeperHold.store(true)
+    var stopper: Thread[(Engine, string)]
+    check e.stopping("k1", stopper)
+    setFlushDelayForTests(50 * Slow)
+    discard e.started(slow(), "s")
+    e.shutdown()
+    setFlushDelayForTests(0)
+    joinThread(stopper)
+    check stopReply.load == ord(msStopping)
+    check e.view("k1").tryGet.failure.get.kind == fkCleanupTimeout
+    let r = e.awaitShutdown()
+    checkpoint((if r.isErr: r.error.message else: "ok"))
+    check r.isErr and "k1" in r.error.message
+    check " state write(s) took " in r.error.message
+    keeperHold.store(false)
+    e.finish()
+
+  test "a request with a stale revision is answered with the revision that is written, not as after a failed write":
+    let base = freshBase()
+    var e = openWith(base, roomy())
+    let old = e.started(keeper(), "k1").execution.revision
+    # The stops are written while the destroys end and `recover` is sent: the
+    # next pass handles `unloaded`, then the request.
+    setFlushDelayForTests(150 * Slow)
+    e.requestShutdown()
+    check waitUntil(
+      proc(): bool =
+        keeperDestroys.load == 1
+    )
+    sleep(50 * Slow)
+    recovered.store(-1)
+    var asking: Thread[(Engine, string, uint64)]
+    createThread(asking, recoverOn, (e, "k1", old))
+    joinThread(asking)
+    setFlushDelayForTests(0)
+    # `unloaded`, or `stopping` when the end of the destroy came later still.
+    check recovered.load in [int(old) + 1, int(old) + 2]
+    check e.awaitShutdown().isOk
+    check storedOf(base, "k1").revision == old + 2
+    e.finish()
+
+  test "[RUN-0633] while the shared write fails nothing is exposed, who waits is told so, and the modules stop all the same":
+    let base = freshBase()
+    var e = openWith(base, roomy())
+    let v = e.started(keeper(), "k1")
+    discard e.started(keeper(), "k2")
+    keeperHold.store(true)
+    var stopper: Thread[(Engine, string)]
+    check e.stopping("k2", stopper)
+    let before = e.changes.len
+    refuseWritesForTests(true)
+    e.requestShutdown()
+    check waitUntil(
+      proc(): bool =
+        e.diagnosed(NotPersisted)
+    )
+    check stopReply.load == -2
+    keeperHold.store(false)
+    joinThread(stopper)
+    check stopReply.load == -1
+    let r = e.awaitShutdown()
+    check r.isErr and r.error.code == ecModule and NotPersisted in r.error.message
+    check keeperDestroys.load == 2
+    check e.changes.len == before
+    check e.view("k1").tryGet.execution == v.execution
+    check storedOf(base, "k1").state == msReady
+    refuseWritesForTests(false)
+    # The next write exposes each instance's last change, once.
+    check waitUntil(
+      proc(): bool =
+        e.view("k1").tryGet.state == msUnloaded
+    )
+    check e.seenOf("k1", before).len == 1
+    check e.seenOf("k2", before).len == 1
+    e.finish()
+
+  test "[RUN-0633] a shared write that succeeds after one that failed exposes what was held back, and the shutdown ends clean":
+    var e = openWith(freshBase(), roomy())
+    discard e.started(keeper(), "k1")
+    keeperHold.store(true)
+    let before = e.changes.len
+    refuseWritesForTests(true)
+    e.requestShutdown()
+    check waitUntil(
+      proc(): bool =
+        e.diagnosed(NotPersisted)
+    )
+    check e.view("k1").tryGet.state == msReady
+    refuseWritesForTests(false)
+    check waitUntil(
+      proc(): bool =
+        e.view("k1").tryGet.state == msStopping
+    )
+    check e.diagnosed("persisted again")
+    keeperHold.store(false)
+    check e.awaitShutdown().isOk
+    check e.seenOf("k1", before).mapIt(it.state) == @[msStopping, msUnloaded]
+    e.finish()
+
+  test "messages that never cease do not put the shared write off":
+    var e = openWith(freshBase(), roomy())
+    discard e.started(keeper(), "k1")
+    keeperHold.store(true)
+    # Two threads keep the Runtime thread in one pass: while the message of one
+    # is handled, that of the other waits.
+    streaming.store(true)
+    var streams: array[2, Thread[Engine]]
+    for t in streams.mitems:
+      createThread(
+        t,
+        proc(e: Engine) {.thread.} =
+          while streaming.load:
+            e.occupyForTests(20),
+        e,
+      )
+    sleep(50 * Slow)
+    e.requestShutdown()
+    let exposed = waitUntil(
+      proc(): bool =
+        e.view("k1").tryGet.state == msStopping,
+      3 * Slow,
+    )
+    streaming.store(false)
+    joinThreads(streams)
+    check exposed
+    keeperHold.store(false)
+    check e.awaitShutdown().isOk
     e.finish()
