@@ -1266,6 +1266,32 @@ Identity make_identity() {
     };
 }
 
+// A Runtime that is configured elsewhere (Step 9): its certificate is its own trust anchor, and
+// its private key stays where it is.
+Identity peer_identity(const std::string& id, const fs::path& cert_file) {
+    std::vector<std::uint8_t> cert = read_file_bytes(cert_file);
+    const unsigned char* in = cert.data();
+    X509* x = d2i_X509(nullptr, &in, static_cast<long>(cert.size()));
+    if (x == nullptr) die("not a DER certificate: " + cert_file.string());
+    const int spki_len = i2d_PUBKEY(X509_get0_pubkey(x), nullptr);
+    if (spki_len <= 0) die("i2d_PUBKEY failed");
+    std::vector<std::uint8_t> spki(static_cast<std::size_t>(spki_len));
+    {
+        unsigned char* p = spki.data();
+        i2d_PUBKEY(X509_get0_pubkey(x), &p);
+    }
+    X509_free(x);
+
+    const auto cert_hash = blake3_digest(cert);
+    return Identity{
+        .id = id,
+        .pkcs8 = {},
+        .cert = std::move(cert),
+        .spki = std::move(spki),
+        .anchor_id = to_hex(cert_hash),
+    };
+}
+
 std::vector<std::uint8_t> snapshot_for_peer(const Identity& peer) {
     Value snap = cbor_map({
         {"kind", Value::text("snapshot")},
@@ -1305,7 +1331,8 @@ int main(int argc, char** argv) {
     if (argc < 2 || (std::strcmp(argv[1], "local") != 0 && std::strcmp(argv[1], "remote") != 0)) {
         die("usage: gen_config <local|remote> --out DIR --state-base DIR "
             "--counter-lib PATH --tally-lib PATH [--module-host PATH] "
-            "[--module-host-env V1,V2] [--host IP --port PORT]");
+            "[--module-host-env V1,V2] [--host IP --port PORT] "
+            "[--server-id UUID --server-cert FILE]");
     }
 
     const std::string mode = argv[1];
@@ -1317,6 +1344,8 @@ int main(int argc, char** argv) {
     std::vector<Value> module_host_env;
     std::string host = "127.0.0.1";
     std::uint16_t port = 19443;
+    std::string server_runtime_id;
+    std::string server_cert;
 
     for (int i = 2; i < argc; ++i) {
         auto next_val = [&](const char* flag) -> std::string {
@@ -1342,11 +1371,16 @@ int main(int argc, char** argv) {
         }
         else if (arg == "--host") host = next_val("--host");
         else if (arg == "--port") port = static_cast<std::uint16_t>(std::stoul(next_val("--port")));
+        else if (arg == "--server-id") server_runtime_id = next_val("--server-id");
+        else if (arg == "--server-cert") server_cert = next_val("--server-cert");
         else die("unknown flag: " + std::string(arg));
     }
 
     if (out_dir.empty() || state_base.empty() || counter_lib.empty() || tally_lib.empty()) {
         die("missing required --out, --state-base, --counter-lib, or --tally-lib");
+    }
+    if (server_runtime_id.empty() != server_cert.empty()) {
+        die("--server-id and --server-cert go together");
     }
 
     fs::create_directories(out_dir);
@@ -1414,15 +1448,13 @@ int main(int argc, char** argv) {
     }
 
     const Identity client_id = make_identity();
-    const Identity server_id = make_identity();
+    const bool own_server = server_cert.empty();
+    const Identity server_id =
+        own_server ? make_identity() : peer_identity(server_runtime_id, server_cert);
     const fs::path srv_dir = out_abs / "server";
     const fs::path cli_dir = out_abs / "client";
     const fs::path srv_base = base_abs / "server";
     const fs::path cli_base = base_abs / "client";
-
-    write_file_mode(srv_dir / "key.p8", server_id.pkcs8, 0600);
-    write_file_mode(srv_dir / "cert.der", server_id.cert, 0644);
-    write_file_mode(srv_dir / "trust.cbor", snapshot_for_peer(client_id), 0600);
 
     write_file_mode(cli_dir / "key.p8", client_id.pkcs8, 0600);
     write_file_mode(cli_dir / "cert.der", client_id.cert, 0644);
@@ -1434,53 +1466,6 @@ int main(int argc, char** argv) {
         {"host", Value::text(host)},
         {"port", Value::uint(port)},
     });
-
-    auto srv_rules = base_ca_and_orch_rules({"bridge", "counter"});
-    srv_rules.push_back(allow_rule(
-        cbor_map({{"instances", cbor_text_set({"counter"})}}),
-        {pa_scope(schema_commitment(counter_root), {"publish-event"})}));
-    srv_rules.push_back(allow_rule(
-        cbor_map({{"instances", cbor_text_set({"bridge"})}}),
-        {rc_methods_scope({"list_modules", "set_provider_export"})}));
-    srv_rules.push_back(allow_rule(
-        cbor_map({{"runtimes", cbor_text_set({client_id.id})},
-                  {"instances", cbor_text_set({"bridge", "tally"})}}),
-        {rc_methods_scope({"close_route", "describe_provider", "establish_route",
-                           "get_readiness", "get_self", "list_modules", "renew_route"}),
-         pa_scope(schema_commitment(counter_root),
-                  {"call", "discover", "establish-route", "renew-route", "subscribe-event"})}));
-
-    Value srv_cfg = cbor_map({
-        {"runtime",
-         cbor_map({
-             {"work_dir", Value::text((srv_base / "work").string())},
-             {"state_root", Value::text((srv_base / "state").string())},
-             {"store_dir", Value::text((srv_base / "store").string())},
-             {"runtime_instance_id", Value::text(server_id.id)},
-         })},
-        {"policy", authority_policy("tutorial.remote-server", std::move(srv_rules))},
-        {"orchestration", Value::text("orch")},
-        {"builtin_orchestrator", Value::boolean(true)},
-        {"modules",
-         Value::array({
-             orch_module({{"app_bridge_module", "bridge"}, {"counter_module", "counter"}}),
-             static_module("ca", "logos_capability_authority", "logos_capability_authority"),
-             static_module("bridge", "app_bridge_module", "app_bridge_module"),
-             dynamic_module("counter", "counter_module", counter_lib, counter_root, false),
-         })},
-        {"remote",
-         cbor_map({
-             {"snapshot_file", Value::text((srv_dir / "trust.cbor").string())},
-             {"in_process",
-              cbor_map({{"key_file", Value::text((srv_dir / "key.p8").string())},
-                        {"certificate_file", Value::text((srv_dir / "cert.der").string())}})},
-             {"listeners",
-              Value::array({cbor_map({{"address", tls_addr},
-                                      {"enabled", Value::boolean(true)},
-                                      {"runtime_control_enabled", Value::boolean(true)}})})},
-         })},
-    });
-    write_file_mode(srv_dir / "app-config.cbor", ::logos::sdk::cbor::encode(srv_cfg), 0644);
 
     auto cli_rules = base_ca_and_orch_rules({"bridge", "tally"});
     cli_rules.push_back(allow_rule(
@@ -1537,10 +1522,62 @@ int main(int argc, char** argv) {
     });
     write_file_mode(cli_dir / "app-config.cbor", ::logos::sdk::cbor::encode(cli_cfg), 0644);
 
-    std::cout << "Wrote " << (srv_dir / "app-config.cbor").string()
-              << " (Runtime " << server_id.id << ")\n";
     std::cout << "Wrote " << (cli_dir / "app-config.cbor").string()
               << " (Runtime " << client_id.id << ")\n";
+    if (!own_server) return 0;
+
+    write_file_mode(srv_dir / "key.p8", server_id.pkcs8, 0600);
+    write_file_mode(srv_dir / "cert.der", server_id.cert, 0644);
+    write_file_mode(srv_dir / "trust.cbor", snapshot_for_peer(client_id), 0600);
+
+    auto srv_rules = base_ca_and_orch_rules({"bridge", "counter"});
+    srv_rules.push_back(allow_rule(
+        cbor_map({{"instances", cbor_text_set({"counter"})}}),
+        {pa_scope(schema_commitment(counter_root), {"publish-event"})}));
+    srv_rules.push_back(allow_rule(
+        cbor_map({{"instances", cbor_text_set({"bridge"})}}),
+        {rc_methods_scope({"list_modules", "set_provider_export"})}));
+    srv_rules.push_back(allow_rule(
+        cbor_map({{"runtimes", cbor_text_set({client_id.id})},
+                  {"instances", cbor_text_set({"bridge", "tally"})}}),
+        {rc_methods_scope({"close_route", "describe_provider", "establish_route",
+                           "get_readiness", "get_self", "list_modules", "renew_route"}),
+         pa_scope(schema_commitment(counter_root),
+                  {"call", "discover", "establish-route", "renew-route", "subscribe-event"})}));
+
+    Value srv_cfg = cbor_map({
+        {"runtime",
+         cbor_map({
+             {"work_dir", Value::text((srv_base / "work").string())},
+             {"state_root", Value::text((srv_base / "state").string())},
+             {"store_dir", Value::text((srv_base / "store").string())},
+             {"runtime_instance_id", Value::text(server_id.id)},
+         })},
+        {"policy", authority_policy("tutorial.remote-server", std::move(srv_rules))},
+        {"orchestration", Value::text("orch")},
+        {"builtin_orchestrator", Value::boolean(true)},
+        {"modules",
+         Value::array({
+             orch_module({{"app_bridge_module", "bridge"}, {"counter_module", "counter"}}),
+             static_module("ca", "logos_capability_authority", "logos_capability_authority"),
+             static_module("bridge", "app_bridge_module", "app_bridge_module"),
+             dynamic_module("counter", "counter_module", counter_lib, counter_root, false),
+         })},
+        {"remote",
+         cbor_map({
+             {"snapshot_file", Value::text((srv_dir / "trust.cbor").string())},
+             {"in_process",
+              cbor_map({{"key_file", Value::text((srv_dir / "key.p8").string())},
+                        {"certificate_file", Value::text((srv_dir / "cert.der").string())}})},
+             {"listeners",
+              Value::array({cbor_map({{"address", tls_addr},
+                                      {"enabled", Value::boolean(true)},
+                                      {"runtime_control_enabled", Value::boolean(true)}})})},
+         })},
+    });
+    write_file_mode(srv_dir / "app-config.cbor", ::logos::sdk::cbor::encode(srv_cfg), 0644);
+    std::cout << "Wrote " << (srv_dir / "app-config.cbor").string()
+              << " (Runtime " << server_id.id << ")\n";
     return 0;
 }
 ```
@@ -2022,19 +2059,92 @@ To run the two Runtimes across two separate machines (`Machine A` for the client
 
 ## Step 9: Connecting Your Standalone C++20 Host App to a `logosd` Node
 
-Because `remote.facades` speaks the standard `logos.remote.tls-tcp` wire protocol, your standalone C++20 `host_app` can consume modules exported by a full **`logosd`** daemon (`logosd-nim`) without changing a line of C++20 code (see also the [logosd-nim Tutorial](https://github.com/logos-co/logosd-nim/blob/master/docs/TUTORIAL.md)):
+Because `remote.facades` speaks the standard `logos.remote.tls-tcp` wire protocol, your standalone C++20 `host_app` can consume modules exported by a full **`logosd`** daemon (`logosd-nim`) without changing a line of C++20 code (see also the [logosd-nim Tutorial](https://github.com/logos-co/logosd-nim/blob/master/docs/TUTORIAL.md)). Here `logosd` takes the place of the provider Runtime of Step 8, on the same machine.
 
-1. **Load, start, and export `counter_module` on `logosd`:**
+1. **Build `logosd` and `logosctl`**, and describe the node. `logosctl` checks the configuration before it writes it, so the configuration names the two programs that come with `logosd`:
    ```sh
-   logosctl listener add --host 0.0.0.0 --port 19443 --enable-rc
-   logosctl module load --module counter_module --instance counter \
-     --lib /path/to/libcounter_module.${LIB_EXT} --cddl /path/to/counter_module.cddl
-   logosctl module start --instance counter
-   logosctl export enable --instance counter --host 0.0.0.0 --port 19443
-   logosctl runtime show
+   nix build 'github:logos-co/logosd-nim#logosd' -o out/logosd
+   nix build 'github:logos-co/logosd-nim#logosctl' -o out/logosctl
+   export PATH="$PWD/out/logosctl/bin:$PATH"
+   export LOGOSCTL_SESSION_DIR=/tmp/logos-tutorial-node
+
+   PROGRAMS="$(realpath out/logosd)/libexec/logos-core"
+   cat > node.diag <<EOF
+   {
+     "format": "logos-core-nim.daemon-config.v1",
+     "runtime": {
+       "runtime_instance_id": "assigned-by-init",
+       "module_host": "$PROGRAMS/logos-module-host",
+       "remote_program": "$PROGRAMS/logos_remote"
+     },
+     "policy": {"kind": "capability-authority", "source": "tutorial.node", "recovery": true, "rules": []},
+     "remote": {
+       "enabled": true,
+       "listeners": [
+         {
+           "address": {"transport": "tls-tcp", "profile": "logos.remote.tls-tcp", "host": "127.0.0.1", "port": 19443},
+           "enabled": true,
+           "runtime_control_enabled": true
+         }
+       ]
+     }
+   }
+   EOF
    ```
-   Record the `logosd` node's `runtime_instance_id` and its ML-DSA-65 certificate / SPKI key.
-2. **Establish mutual trust and policy:**
-   - Apply an `lcn.rch.snapshot` on `logosd` (`logosctl trust apply ...`) containing your standalone app's `clientId` (`cert.der` + SPKI), and authorize `runtimes: [clientId]` on `logosd`'s Capability Authority for `counter_module` (`call`, `discover`, `establish_route`, `renew_route`, `subscribe_event`) plus remote `logos_runtime_control` session methods (`get_self`, `get_readiness`, `list_modules`, `describe_provider`, `establish_route`, `renew_route`, `close_route`).
-   - Write `logosd`'s `runtime_instance_id`, anchor certificate, and SPKI into your standalone app's `client/trust.cbor`.
-3. **Point `remote.facades` at `logosd`:** Set `target.runtime_instance_id` to `logosd`'s `runtime_instance_id` and `target.address` to `logosd`'s `host:port` in `client/app-config.cbor`, then launch `./out/bundle/bin/host_app ./deploy/remote/client/app-config.cbor`.
+2. **Create the session**, add `counter_module`, and create the node's ML-DSA-65 credential and its empty trust file. `init` prints the node's `runtime_instance_id`:
+   ```sh
+   logosctl init --config @node.diag
+   logosctl daemon config add-module --instance counter --module counter_module \
+     --lib "$(realpath "out/bundle/lib/libcounter_module.${LIB_EXT}")" \
+     --contract @contracts/counter_module.cddl --auto-start
+   logosctl remote credential new
+   logosctl remote trust init
+   ```
+3. **Generate the app's configuration for this node.** With `--server-id` and `--server-cert`, `gen_config` writes `client/` only: its trust file, its `remote-use` scopes and its facade name the node instead of a generated server. It prints the client's `runtime_instance_id`:
+   ```sh
+   NODE_ID=...     # printed by logosctl init
+   ./out/bundle/bin/gen_config remote \
+     --out ./deploy/logosd \
+     --state-base /tmp/logos-tutorial-logosd-client \
+     --counter-lib "./out/bundle/lib/libcounter_module.${LIB_EXT}" \
+     --tally-lib "./out/bundle/lib/libtally_module.${LIB_EXT}" \
+     --host 127.0.0.1 \
+     --port 19443 \
+     --server-id "$NODE_ID" \
+     --server-cert "$LOGOSCTL_SESSION_DIR/remote/credential/cert.der"
+   ```
+4. **Let the node trust the app, and grant it `counter_module`.** The rules are those of `server/app-config.cbor` in Step 8: the module publishes its event, and the app's `bridge` and `tally` instances use the route methods and the module's contract:
+   ```sh
+   CLIENT_ID=...   # printed by gen_config
+   CERT=./deploy/logosd/client/cert.der
+   logosctl remote trust build-record --runtime "$CLIENT_ID" --profile logos.remote.tls-tcp \
+     --revision 1 --anchor "@$CERT" --spki "@$CERT" --out client-record.cbor
+   logosctl remote trust anchor add "$CERT"
+   logosctl remote trust enroll add @client-record.cbor
+
+   NODE_CONFIG="$LOGOSCTL_SESSION_DIR/daemon-config.cbor"
+   logosctl policy add-rule --file "$NODE_CONFIG" --subject-instance counter \
+     --scope provider-access --contract @contracts/counter_module.cddl --action publish-event
+   logosctl policy add-rule --file "$NODE_CONFIG" \
+     --subject-runtime "$CLIENT_ID" --subject-instance bridge,tally --scope runtime-control \
+     --method get_self,get_readiness,list_modules,describe_provider,establish_route,renew_route,close_route
+   logosctl policy add-rule --file "$NODE_CONFIG" \
+     --subject-runtime "$CLIENT_ID" --subject-instance bridge,tally \
+     --scope provider-access --contract @contracts/counter_module.cddl \
+     --action call,discover,establish-route,renew-route,subscribe-event
+   ```
+5. **Start the node and export the module.** `module ls` prints the provider ID of `counter`, which starts with `p-`:
+   ```sh
+   logosctl daemon start --wait-ready
+   logosctl module ls
+   PROVIDER=p-...  # the provider of instance counter
+   logosctl remote export enable --listener 127.0.0.1:19443 --provider "$PROVIDER" --persist
+   ```
+6. **Run the app twice**, as in Step 8. The totals are the same, `40` and then `80`, because the counter now lives in the node:
+   ```sh
+   ./out/bundle/bin/host_app ./deploy/logosd/client/app-config.cbor
+   ./out/bundle/bin/host_app ./deploy/logosd/client/app-config.cbor
+   logosctl daemon stop --wait
+   ```
+
+For a node on another machine, put its address in `node.diag` and in `--host`, build this project there for `counter_module`, and copy only the two `cert.der` files between the machines: each private key stays where it was made.
