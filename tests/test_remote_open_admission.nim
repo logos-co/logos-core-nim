@@ -692,10 +692,12 @@ when defined(posix) or defined(windows):
       srcLimits: proc(l: var EngineLimits) = nil,
       mutualPort: uint16 = 0,
       publisher = "",
+      openIdleMs = 0,
   ): OpenPair =
     ## `dstFakeCa`: `support/fakeca` as the target's Capability Authority, whose
     ## evaluations a test can hold. `mutualPort`: the target also has a listener
-    ## for enrolled Runtimes there, and `partyA` is one.
+    ## for enrolled Runtimes there, and `partyA` is one. `openIdleMs`: the
+    ## target's limit, with a keep-alive probe on each connection every second.
     resetClientSlots()
     resetOpenMeterObs()
     let (w, s) = nextCaseDir()
@@ -712,6 +714,9 @@ when defined(posix) or defined(windows):
         ctrlPort
     var pairTls = defaultTlsConfig()
     pairTls.handshakeTimeoutMs = 10_000 * Slow
+    if openIdleMs > 0:
+      pairTls.keepAliveIdleMs = 1_000
+      pairTls.keepAliveIntervalMs = 1_000
 
     let openMeterStatic = openMeterStaticReg()
     let plainMeterStatic =
@@ -786,6 +791,8 @@ when defined(posix) or defined(windows):
     if openAssocLimit > 0:
       dstCfg.limits.openMaxAssociationsPerListener = openAssocLimit
       dstCfg.limits.openMaxAssociationsTotal = openAssocLimit
+    if openIdleMs > 0:
+      dstCfg.limits.openIdleMs = openIdleMs
     dstCfg.remote = Opt.some(RemoteSetup(listeners: listeners, driver: dstSup.driver))
     let dst = newEngine(dstCfg)
     let dstRrc = newRemoteRc(dst, dstSup, dstSnap)
@@ -2938,6 +2945,84 @@ when defined(posix) or defined(windows):
         check srv.accepts.load == 1
         if not released:
           rb.vtable.release(addr rb)
+
+    test "[RUN-1165] [SPEC RUNTIME §7.5, §9.3.9.2] what the consumer's Runtime sees when the target ends its idle admission, whose routes the target lists as failed with route-timeout: a later use is NOT_AUTHORISED, close_route says revoked, and the next connect_remote gets a new admission; TCP keep-alive is no use":
+      # On Windows a session alone can take seconds to open.
+      const idleMs = (when defined(windows): 10_000 else: 3_000) * Slow
+      for released in [false, true]:
+        checkpoint "the binding is released first: " & $released
+        let p = newOpenPair(openIdleMs = idleMs)
+        defer:
+          p.close()
+        let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+
+        proc open(
+            rb: var LogosRuntimeControlBinding, rh: var LogosRouteHandle
+        ): string =
+          ## A connection, a route and a session over it.
+          var vu = 0'u64
+          doAssert p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+          let est =
+            rcCall(addr rb, "establish_route", p.establishReq(p.meterProv, "k-idle"))
+          doAssert est.code == ecOk
+          result =
+            LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[
+              0
+            ].route
+          doAssert materializeRoute(addr rb, result, p.meterRoot, p.meterSchema, rh).code ==
+            ecOk
+
+        var
+          rb: LogosRuntimeControlBinding
+          rh: LogosRouteHandle
+        let route = open(rb, rh)
+        check callRouteRead(addr rh, 3).code == ecOk
+        if released:
+          rb.vtable.release(addr rb)
+        check waitUntil(
+          proc(): bool =
+            p.dstAdminRc.failureCodeOf(route) == "route-timeout",
+          ms = idleMs + 9_000,
+        )
+        # The loss of the connection arrives a moment later; until then a
+        # request ends with the connection it was sent on.
+        proc renew(key: string): ErrorCode =
+          p.c1Rc.rcCall(
+            "renew_route",
+            encode(
+              LogosNSRuntimeControlRenewRouteRequest(route: route, request_key: key)
+            ).tryGet,
+          ).code
+
+        var
+          n = 0
+          seen: set[ErrorCode]
+        check waitUntil(
+          proc(): bool =
+            inc n
+            let code = renew("k-late-" & $n)
+            seen.incl(code)
+            code == ecNotAuthorised
+        )
+        check seen <= {ecTransport, ecNotAuthorised}
+        check callRouteRead(addr rh, 3).code == ecNotAuthorised
+        let closed = p.c1Rc.rcCall(
+          "close_route",
+          encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet,
+        )
+        require closed.code == ecOk
+        check LogosNSRuntimeControlCloseRouteResponse.decode(closed.bytes).tryGet.state.kind ==
+          LogosNSRuntimeControlRouteStateKind.Revoked
+        rh.vtable.release(addr rh)
+        if not released:
+          rb.vtable.release(addr rb)
+        var
+          rb2: LogosRuntimeControlBinding
+          rh2: LogosRouteHandle
+        check open(rb2, rh2) != route
+        check callRouteRead(addr rh2, 3).code == ecOk
+        rh2.vtable.release(addr rh2)
+        rb2.vtable.release(addr rb2)
 
     test "[SPEC INTERFACE l.2036] [IMPL-DECISION G1352] a close_route the target does not answer ends within 5 s, on every path, and ends the route here: nothing holds the association, and the next connect_remote opens a new connection":
       let srv = startMockOpenServer(partyB, shareControlConn = false)
