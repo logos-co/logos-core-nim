@@ -38,6 +38,7 @@ when defined(posix) or defined(windows):
   from ../src/logos_core/runtime/routes import selectContract, methodRoot
   from ../src/logos_core/remote/leg import LegTransport, openLeg, readLeg, writeLeg
   import ../src/logos_core/transport/[boundary, session]
+  from ../src/logos_core/transport/hello import helloRequest
   when defined(windows):
     from ../src/logos_core/transport/io/winasync import closeWait
   import ../src/logos_core/transport/io/peercred
@@ -1147,7 +1148,7 @@ when defined(posix) or defined(windows):
       check f.e.openKeptForTests.admissions == all.len
       f.finish()
 
-    test "[IMPL] max_reevaluations of them are evaluated again at once; what the others ask for meanwhile waits for their turn and is then served, and is no way past it":
+    test "[IMPL] max_reevaluations admissions are evaluated again at once; what the others ask for meanwhile waits for their turn and is then served, and is no way past it":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openMaxReevals = 2
@@ -1173,6 +1174,69 @@ when defined(posix) or defined(windows):
       release()
       for x in asks:
         check x.granted
+      f.finish()
+
+    test "[IMPL] a route whose admission had its turn does not wait for its own: one that is used is evaluated then, past max_reevaluations":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openMaxReevals = 1
+          c.limits.openEvalWorkers = 3
+      )
+      var sessions: seq[Served]
+      for i in 1 .. 3:
+        sessions.add(f.opened(f.hello(f.meterP).tryGet, "k1"))
+      setScript(rule(vHang, "renew-route"))
+      hold()
+      check publish(PolicyChangedName, policyChanged(1, 2))
+      # The admissions are decided, and one route has its turn.
+      check until(hanging.load == 1)
+      var calls: seq[uint64]
+      for s in sessions.mitems:
+        calls.add(s.send(1))
+      check until(hanging.load == 3)
+      release()
+      for i, s in sessions.mpairs:
+        check s.answered(calls[i])
+        waitFor s.leg.closeWait()
+      f.finish()
+
+    test "[IMPL] a provider's publication does not wait behind the strangers in the queue: the admission of one that subscribed is evaluated then":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openMaxReevals = 1
+          c.limits.openEvalWorkers = 3
+      )
+      let first = f.hello(f.meterP).tryGet
+      let its = f.establish(first, "k1").tryGet.route
+      var hearing = f.opened(f.hello(f.meterP).tryGet, "k1")
+      check hearing.subscribe(1)
+      # The enrolled Runtime's session, whose call makes the meter publish.
+      let ticket = f.establish(Admission(token: f.peerToken, consumer: f.peer), "peer").tryGet.ticketOf
+      var enrolled = f.e.remoteRouteAdmit(
+        mutualKey,
+        PeerRuntime,
+        newSeq[byte](32),
+        helloRequest(MeterModule, ticket, meterRoot).tryGet,
+      ).tryGet.open
+      # Neither admission is decided any more, and none is in the queue.
+      setScript(rule(vStatus, "admission"))
+      check publish(PolicyChangedName, policyChanged(1, 2))
+      check f.renew(first, "k2", its).isErr
+      check not hearing.read(1)
+      # What the first asks for takes the one place there is.
+      setScript(rule(vHang, "admission"))
+      hold()
+      let ask = f.askRenew(first, "k3", its)
+      check until(hanging.load == 1)
+      let call = enrolled.send(15)
+      check until(hanging.load == 2)
+      release()
+      check ask.granted
+      check enrolled.answered(call)
+      check hearing.take().len > 0
+      check hearing.events == @[150'u64]
+      for s in [hearing, enrolled]:
+        waitFor s.leg.closeWait()
       f.finish()
 
     test "[RUN-1300] an admission that waits for its turn still ends at its authority's deadline":

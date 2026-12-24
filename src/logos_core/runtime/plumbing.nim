@@ -474,7 +474,8 @@ type
       ## the connection's next frame is not read; default 64 KiB
     openMaxReevals*: int
       ## [IMPL; SPEC CA §8] live admissions, and routes of theirs, evaluated
-      ## again at once after a policy change; the rest wait their turn; default 16
+      ## again at once after a policy change; the rest wait their turn, a route
+      ## until it is used; default 16
     openMaxOutgoing*: int
       ## [IMPL; SPEC TRANSPORT §8.6] Open Admission associations this Runtime
       ## has with others for its own consumers, live or being opened; default 256

@@ -569,7 +569,7 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | `openDiagnosticIntervalMs` | Such an interval, from the first thing that happens in it | `60000` ms | One diagnostic for what was counted in it. |
 | `openDiagnosticsKept` | Their diagnostics kept, apart from all others | `256` | The oldest of them goes. |
 | `openPendingBytes` | Runtime Control requests of one admission that wait or run in the Runtime, each counted with 1 KiB of its own | `65536` bytes (64 KiB) | Its connection's next frame is not read until enough of them have ended. The frame that passed the limit stays counted in `sharedLimit`. |
-| `openMaxReevals` | Live admissions, and routes of theirs, evaluated again at once after a policy change | `16` | The others wait their turn. What they ask for waits with them; one whose deadline passes meanwhile ends. |
+| `openMaxReevals` | Live admissions, and routes of theirs, evaluated again at once after a policy change | `16` | The other admissions wait their turn. What they ask for waits with them; one whose deadline passes meanwhile ends. A route of one that had its turn is evaluated when it is used. |
 | `openControlWorkers` | Of the 8 threads that serve remote Runtime Control, those that Open Admission connections may keep busy | `4` | What else they ask for waits. |
 | `openEvalWorkers` | Of the 4 threads that ask the Capability Authority, those that evaluations for Open Admission consumers may keep busy | `2` | Up to 256 more wait apart from the others; one more is an evaluation failure. |
 | `openMaxOutgoing` | Associations this Runtime opens to others for its own consumers, live or being opened | `256` | One more `connect_remote` is `MODULE_ERROR`; nothing is contacted. |

@@ -9380,7 +9380,10 @@ proc routeAuthorized(st: State, r: Route): Opt[EngineError] =
   ## re-authorization parks the operation (`Parked`) until it answers; one
   ## that needs it, or whose last one failed, is re-authorized now. An
   ## operation that already waited for the re-authorization that failed, or
-  ## has no passes left, is NOT_AUTHORISED.
+  ## has no passes left, is NOT_AUTHORISED. [IMPL] A route of an Open Admission
+  ## that is still queued is re-authorized now as well, once its admission had
+  ## its turn: `openMaxReevals` bounds the admissions, and what bounds the
+  ## evaluations of routes that are asked for is `openEvalWorkers`.
   if r.openAdmissionToken.len > 0 and not r.isTerminal:
     let adm = st.openAdmissions.getOrDefault(r.openAdmissionToken)
     let admRefused = st.openAdmissionAuthorized(adm)
@@ -10739,7 +10742,13 @@ proc openAdmissionAuthorized(st: State, adm: OpenAdmission): Opt[EngineError] =
   if op.isNil or op.passes >= MaxPasses or
       (adm.reauth == raFailed and op.waited.getOrDefault(waitKey, -1) == adm.reauthTry):
     return Opt.some(notAuthorised())
-  if adm.reauth in {raNeeded, raFailed}:
+  if op.q.kind == rqDeliverConn:
+    # [IMPL] A provider publishes, and has others to deliver to: it does not wait
+    # for the turns of other strangers. It asks about one subscriber at a time,
+    # and what it asks still needs one of `openEvalWorkers`.
+    if adm.reauth in {raNeeded, raFailed, raQueued}:
+      st.startOpenAdmissionReauth(adm)
+  elif adm.reauth in {raNeeded, raFailed}:
     # In its turn too: what strangers ask for is no way past the others.
     st.queueOpenReauth(adm)
     st.pumpOpenReauth()
