@@ -4921,6 +4921,37 @@ when defined(posix) or defined(windows):
       check d.held("c1").call(1) == Opt.some(ecOk)
       d.letGo()
 
+    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a route whose remote-use decision ends while a handle connects, with no Capability Authority left to give its last one, ends with that: the consumer gets no handle, and the session ends":
+      resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true, dstAllowVault: true)
+      )
+      defer:
+        p.finish()
+      let o = directOpener(p)
+      require o.connect(p.dstPort) == Opt.some(ecOk)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      let est = establishOn(addr rb, "k-no-authority", p.meterRoot, p.meterP)
+      rb.vtable.release(addr rb)
+      require est.code == ecOk
+      let route = est.routes[0].route
+      let ends = sessionEndsForTests()
+      let pauses = openPausesForTests()
+      pauseOpenForTests(osOpened)
+      defer:
+        pauseOpenForTests(osNone)
+      o.begin(route)
+      require until(openPausesForTests() > pauses)
+      require p.src.stop(CaInstance).tryGet.state == msUnloaded
+      check p.src.endConnectingForTests().isOk
+      pauseOpenForTests(osNone)
+      check o.finish() == Opt.some(ecNotAuthorised)
+      check p.src.srcRouteForTests("c1", route) == "revoked authority-expired"
+      check until(sessionEndsForTests() == ends + 1)
+      o.leave()
+
     test "[SPEC CA §5] [IMPL-DECISION G1368] a remote-use decision whose valid_until the wall clock has passed carries no call of a session and no call of a remote binding, though the monotonic clock stood still":
       resetFake()
       const ValidMs = 120_000
