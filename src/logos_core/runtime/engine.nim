@@ -670,6 +670,9 @@ type
     authorityGen: uint64 ## CA binding generation under which admission was granted
     validUntilWallMs: uint64 ## finite CA `valid_until` (never extended on re-eval)
     monoDeadline: int64 ## monotonic deadline immune to wall-clock rollback
+    lastUsed: int64
+      ## [IMPL] monotonic ns: its last Runtime Control request, or traffic on a
+      ## session of one of its routes (`used`)
     reauth: RouteReauth
     reauthTry: int
     closed: bool
@@ -1856,6 +1859,23 @@ proc linkRoute(st: State, l: Link): Route {.inline.} =
   else:
     st.route(l.route)
 
+proc monoNow(st: State): int64 {.gcsafe.}
+
+proc used(st: State, adm: OpenAdmission) =
+  ## [IMPL] A Runtime Control request of `adm`, or traffic on one of its
+  ## sessions: it is not idle.
+  if adm != nil and not adm.closed:
+    adm.lastUsed = st.monoNow
+
+proc usedRoute(st: State, r: Route) =
+  ## [IMPL] `used`, for traffic on a session of route `r`.
+  if r != nil and r.openAdmissionToken.len > 0:
+    st.used(st.openAdmissions.getOrDefault(r.openAdmissionToken))
+
+func idleEnd(st: State, adm: OpenAdmission): int64 =
+  ## When `adm` ends if nothing uses it before (`openIdleMs`).
+  adm.lastUsed + int64(st.limits.openIdleMs) * 1_000_000
+
 proc maybeForget(st: State, a: AsyncRec) =
   ## The record goes, with its reference to the call, once nothing of the
   ## call runs any more.
@@ -1869,6 +1889,8 @@ proc maybeForget(st: State, a: AsyncRec) =
       let r = st.route(a.route)
       if r != nil:
         dec r.pending
+        if a.session:
+          st.usedRoute(r)
         st.settle(r)
       else:
         let sr = st.srcRoutes.getOrDefault((a.consumer, a.route))
@@ -3830,7 +3852,7 @@ when defined(lcnTestHooks):
   proc sysTestHook(st: State, q: Request) {.gcsafe.}
 
 proc withdrawOpenAdmission(
-  st: State, adm: OpenAdmission, cause: RouteFailureCode, closeConn = true
+  st: State, adm: OpenAdmission, cause: RouteFailureCode, closeConn = true, why = ""
 ) {.gcsafe.}
 
 proc withdrawOpenAdmissionsForProvider(
@@ -5277,8 +5299,9 @@ proc nextExpiry(st: State): Opt[MonoTime] =
   for adm in st.openAdmissions.values:
     if not adm.closed:
       let d =
-        getMonoTime() + initDuration(
-          nanoseconds = max(adm.monoDeadline - st.monoNow, 0)
+        getMonoTime() +
+        initDuration(
+          nanoseconds = max(min(adm.monoDeadline, st.idleEnd(adm)) - st.monoNow, 0)
         )
       if t.isNone or d < t.get:
         t = Opt.some(d)
@@ -7219,6 +7242,7 @@ proc caller(st: State, q: Request): Result[Inst, EngineError] =
     let c = st.remoteConns.getOrDefault(q.attempt)
     if c.isNil or c.inst.id != q.origin.instance:
       return err(engineError(ecNotAuthorised, "no authenticated module consumer"))
+    st.used(c.openAdmission)
     return ok(c.inst)
   let x = st.instances.getOrDefault(q.origin.instance)
   if x.isNil or q.attempt notin x.tokens:
@@ -10274,12 +10298,13 @@ proc releaseOpenReauthWaiters(st: State, token: string) =
       st.rerun(op)
 
 proc withdrawOpenAdmission(
-    st: State, adm: OpenAdmission, cause: RouteFailureCode, closeConn = true
+    st: State, adm: OpenAdmission, cause: RouteFailureCode, closeConn = true, why = ""
 ) =
   ## [SPEC RUNTIME §9.3.9.2; PLAN-C4] Atomically ends an Open Admission:
   ## invalidates unredeemed tickets, revokes dependent routes with exact `cause`
   ## (`authority-expired`, `listener-disabled`, `export-disabled`, `authority-revoked`),
   ## closes dependent provider sessions, and closes the Control association.
+  ## `why` says more than the cause, in the diagnostic.
   if adm.isNil or adm.closed:
     return
   adm.closed = true
@@ -10312,8 +10337,8 @@ proc withdrawOpenAdmission(
     st.closeRemote(@[tok])
   st.releaseOpenReauthWaiters(tok)
   st.diagnose(
-    "Open Admission " & tok & " for provider " & adm.provider & " ended (" & $cause & ")" &
-    (
+    "Open Admission " & tok & " for provider " & adm.provider & " ended (" & $cause &
+      (if why.len > 0: ": " & why else: "") & ")" & (
       if depRoutes.len > 0:
         ", with its routes " & depRoutes.mapIt(it.id).join(", ")
       else: ""
@@ -10357,13 +10382,34 @@ proc expireOpenAdmissionIfDue(st: State, adm: OpenAdmission) =
       st.withdrawOpenAdmission(adm, rfAuthorityExpired)
 
 proc expireOpenAdmissions(st: State) =
-  var due: seq[OpenAdmission]
+  ## [SPEC RUNTIME §9.3.9.2 l.2990-2992] The admissions that end now: at the
+  ## authority's deadline, and [IMPL] as a withdrawal those that nothing used
+  ## for `openIdleMs`. A connection that only stays open holds a place among
+  ## the live associations (`openMaxAssociationsTotal`) that others then do
+  ## not get. This ends the cheapest way to hold one, and no more: a caller
+  ## that sends a request now and then keeps its place until its authority
+  ## ends. A call that still runs is use.
+  var due: seq[(OpenAdmission, bool)]
   for adm in st.openAdmissions.values:
-    if not adm.closed and
-        (st.wallNow >= adm.validUntilWallMs or st.monoNow >= adm.monoDeadline):
-      due.add(adm)
-  for adm in due:
-    st.withdrawOpenAdmission(adm, rfAuthorityExpired)
+    if not adm.closed:
+      if st.wallNow >= adm.validUntilWallMs or st.monoNow >= adm.monoDeadline:
+        due.add((adm, false))
+      elif st.monoNow >= st.idleEnd(adm):
+        due.add((adm, true))
+  var running: HashSet[string]
+  if due.anyIt(it[1]):
+    for r in st.routes.values:
+      if r.openAdmissionToken.len > 0 and r.pending > 0:
+        running.incl(r.openAdmissionToken)
+  for (adm, idle) in due:
+    if not idle:
+      st.withdrawOpenAdmission(adm, rfAuthorityExpired)
+    elif adm.token in running:
+      st.used(adm)
+    else:
+      st.withdrawOpenAdmission(
+        adm, rfAuthorityRevoked, why = "idle for " & $st.limits.openIdleMs & " ms"
+      )
 
 proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
   ## [SPEC CA §8; PLAN-C1] Re-evaluates `admission_scope` under the SAME CA
@@ -10669,6 +10715,7 @@ proc openAdmissionHello(st: State, q: Request) =
     authorityGen: st.gen,
     validUntilWallMs: validUntil,
     monoDeadline: monoDeadline,
+    lastUsed: st.monoNow,
     reauth: raNone,
   )
   st.openAdmissions[token] = adm
@@ -10849,6 +10896,7 @@ proc openRouteAdmit(st: State, q: Request) =
     certDeadlineMs: q.certDeadlineMs,
     expiresAtWallMs: Opt.some(wallExp),
   )
+  st.used(adm)
   st.diagnose(
     "Open Admission remote session " & token & " of route " & r.id & " admitted for " &
       consumerLabel(st.runtimeId, b.consumer)
@@ -16024,6 +16072,7 @@ proc servedSubscribe(st: State, ev: IoEvent) =
       ),
     )
     return
+  st.usedRoute(st.route(s.route))
   st.sendCallJob(
     CallJob(
       kind: cjActivate, conn: ev.conn, subId: ev.subscribeId, event: ev.subscribeEvent
@@ -16095,6 +16144,7 @@ proc servedUnsubscribe(st: State, ev: IoEvent) =
   let s = st.sv.session(ev.conn)
   if s != nil:
     s.subs.del(ev.subscribeId)
+    st.usedRoute(st.route(s.route))
   st.subscriptionResult(ev.conn, ev.subscribeId, Opt.none(InvocationFailure))
 
 proc endServed(st: State, s: Session, event: string) =
@@ -16215,6 +16265,7 @@ proc deliverConn(st: State, q: Request) =
     if s != nil:
       st.endServed(s, name)
     skip()
+  st.usedRoute(r)
   var reply = Reply(admitted: true)
   if q.scoped:
     inc st.nextPubTag
@@ -19154,6 +19205,7 @@ proc servedDispatch(st: State, ev: IoEvent) =
   )
   st.asyncCalls[c] = a
   inc r.pending
+  st.usedRoute(r)
   s.addCall(ev.requestId, c)
   st.dispatchCall(a)
 

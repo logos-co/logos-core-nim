@@ -562,6 +562,7 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | `openMaxRoutesPerAdmission` | Live routes of one admission | `16` | One more `establish_route` is `MODULE_ERROR`, after its decision. |
 | `openKeptPerAdmission` | Kept for one admission while it lives: replay answers, and as many ended route records | `64` | The oldest goes; its `request_key` is evaluated afresh. |
 | `openKeptTotal` | The same for all admissions together | `4096` | The admission that has the most loses its oldest. |
+| `openIdleMs` | An admission with no Runtime Control request and no traffic on a session | `300000` ms | It is withdrawn: its routes end `revoked` (`authority-revoked`) and its connections are closed. |
 | First frame | Time for a connection's whole first frame | `remote.handshake_timeout_ms` (10 s) | Closed without a `ProtocolError`; its place is free again. |
 | `VerdictWaitMs` | Time a Hello waits for the Runtime's verdict | 90 s | Uniform `ProtocolError(NOT_AUTHORISED)` for a Control Hello, `ProtocolError(MODULE_ERROR)` for one that redeems a ticket, then close; a verdict that comes later leaves no admission. |
 | `sharedLimit` | Transport input and output held by all connections of one listener, beyond 16 KiB each | 128 MiB | The connection whose frame does not fit is closed ([CONFORMANCE.md](CONFORMANCE.md), "The tls-tcp carrier's limits"). |

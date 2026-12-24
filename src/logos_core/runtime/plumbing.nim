@@ -449,6 +449,10 @@ type
       ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990] the same for all admissions
       ## together; past it the admission that has the most loses its oldest;
       ## default 4096
+    openIdleMs*: int
+      ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990-2992] an admission with no Runtime
+      ## Control request and no traffic on a session for so long is withdrawn;
+      ## default 300 000 ms
 
   OpenLimit* = enum
     ## [IMPL; SPEC RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6] The limits of
@@ -463,6 +467,7 @@ type
     olRoutes = "max_routes_per_admission"
     olKept = "kept_per_admission"
     olKeptTotal = "kept_total"
+    olIdle = "idle_ms"
 
   TerminationHook* =
     proc(data: pointer, unresolved: seq[string]) {.nimcall, gcsafe, raises: [].}
@@ -2142,6 +2147,7 @@ const OpenLimitBounds*: array[OpenLimit, tuple[default, least, most: int]] = [
   olRoutes: (16, 1, 1024),
   olKept: (64, 1, 4096),
   olKeptTotal: (4096, 1, 65_536),
+  olIdle: (300_000, 10_000, 86_400_000),
 ]
   ## [IMPL] Each limit's default and the range `remote.open_admission` takes.
   ## The engine's own setting takes any value above 0: tests set them small.
@@ -2167,6 +2173,8 @@ func open*(l: var EngineLimits, o: OpenLimit): var int =
     result = l.openKeptPerAdmission
   of olKeptTotal:
     result = l.openKeptTotal
+  of olIdle:
+    result = l.openIdleMs
 
 func effective*(l: EngineLimits): EngineLimits =
   ## The limits with every 0 replaced by its default.

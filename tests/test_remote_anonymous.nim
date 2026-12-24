@@ -9,15 +9,17 @@
 ## - marked methods: no remote profile's route permits one (RUNTIME l.3196;
 ##   TRANSPORT l.1315), at each of the target's four checks;
 ## - what the Runtime keeps for them: nothing but audit records once an
-##   admission ended, and within limits before (RUNTIME §9.3.9.2 l.2990, l.3000).
+##   admission ended, and within limits before (RUNTIME §9.3.9.2 l.2990, l.3000);
+## - how long it keeps an admission that nothing uses.
 
 when defined(posix) or defined(windows):
-  import std/[os, sequtils, strutils]
+  import std/[atomics, os, sequtils, strutils]
   from std/times import initDuration
   import chronos except milliseconds
   import unittest2
   import results
   import ./support/requirelog
+  import logos_sdk_common/base/clock
   import logos_sdk_common/cbor
   import logos_sdk_common/contracts/rc_types
   import logos_sdk_common/iface/[accept, outcome]
@@ -29,7 +31,8 @@ when defined(posix) or defined(windows):
       authz, engine, forwarded, invoke, plumbing, rcaddress, remotemarked, remoterecords
     ]
   from ../src/logos_core/runtime/routes import selectContract, methodRoot
-  from ../src/logos_core/remote/leg import openLeg, readLeg, writeLeg
+  from ../src/logos_core/remote/leg import LegTransport, openLeg, readLeg, writeLeg
+  import ../src/logos_core/transport/[boundary, session]
   when defined(windows):
     from ../src/logos_core/transport/io/winasync import closeWait
   import ../src/logos_core/transport/io/peercred
@@ -44,6 +47,7 @@ when defined(posix) or defined(windows):
     PeerRuntime = "0b6f3c3e-9d0f-4c1a-8f43-7a8f2b9b1a01" ## an enrolled one
     Peer = "m1" ## its consumer
     MeterModule = "meter_module"
+    MeterChanged = "meter.changed_event" ## its event, `{value: uint64}`
     VaultModule = "vault_module"
     MeterId = "meter-1"
     VaultId = "vault-1"
@@ -54,6 +58,7 @@ when defined(posix) or defined(windows):
     shortBase = makeShortBase("lcnan", "/c999/12345678/logos_meter_module.sock")
     meterSet = acceptContractSet(mirror("IFC/3.9.1.module.cddl")).tryGet
     meterRoot = meterSet.primary.root
+    meterB = boundary(meterSet, meterRoot).tryGet
     vaultSet = acceptContractSet(readFile(coreKitDir / "vault_module.cddl")).tryGet
     vaultRoot = vaultSet.primary.root
     vault = selectContract(
@@ -294,6 +299,72 @@ when defined(posix) or defined(windows):
     f.e.openRouteAdmit(
       openKey, a.token, module, true, root, ticket, newSeq[byte](32), Opt.none(uint64)
     )
+
+  type Served = object
+    ## A meter session of an admission: what its connection relays, spoken on
+    ## the leg.
+    leg: LegTransport
+    c: CallerConn
+    events: seq[uint64] ## the values of the events that came
+
+  proc open(s: RouteSessionAdmit): Served =
+    var mine = selfPeerIdentity().tryGet
+    defer:
+      closePeerIdentity(mine)
+    result = Served(leg: (waitFor openLeg(s.path, mine)).tryGet, c: callerConn(meterB))
+    doAssert waitFor result.leg.writeLeg(s.hello)
+    doAssert (waitFor result.leg.readLeg(1'u32 shl 20)).isSome
+
+  proc opened(f: Fx, a: Admission, key: string): Served =
+    ## A new route of `a` to the meter and its session.
+    f.session(a, MeterModule, meterRoot, f.establish(a, key).tryGet.ticketOf).tryGet.open
+
+  proc take(k: var Served, withinMs = 20_000 * Slow): seq[CallerEvent] =
+    ## What the next frame says; nothing when none comes in time, or the
+    ## session closed.
+    let next = k.leg.readLeg(1'u32 shl 20)
+    if not (waitFor next.withTimeout(chronos.milliseconds(withinMs))):
+      return @[]
+    let frame = next.value
+    if frame.isNone:
+      return @[]
+    result = k.c.receive(frame.get)
+    for ev in result:
+      if ev.kind == ceEvent:
+        k.events.add(ev.data.entries[0].value.uint)
+
+  proc send(k: var Served, channel: uint32): uint64 =
+    let params = encode(MeterReadRequest(channel: channel)).tryGet
+    let (id, bytes) = k.c.request("read", decodeCbor(params).tryGet).tryGet
+    doAssert waitFor k.leg.writeLeg(bytes)
+    id
+
+  proc answerOf(k: var Served, id: uint64): Opt[ErrorCode] =
+    ## The outcome of request `id`; none when the connection says no more.
+    while true:
+      let got = k.take()
+      if got.len == 0:
+        return Opt.none(ErrorCode)
+      for ev in got:
+        if ev.kind == ceResponse and ev.id == id:
+          return Opt.some(if ev.outcome.ok: ecOk else: ev.outcome.failure.code)
+
+  proc answered(k: var Served, id: uint64): bool =
+    ## Whether request `id` succeeded.
+    k.answerOf(id) == Opt.some(ecOk)
+
+  proc read(k: var Served, channel: uint32): bool =
+    k.answered(k.send(channel))
+
+  proc subscribe(k: var Served, id: uint64): bool =
+    doAssert waitFor k.leg.writeLeg(k.c.subscribe(id, MeterChanged).tryGet)
+    while true:
+      let got = k.take()
+      if got.len == 0:
+        return false
+      for ev in got:
+        if ev.kind == ceSubscription and ev.id == id:
+          return ev.failure.isNone
 
   suite "run.remote_anonymous: marked methods (RUNTIME l.3196-3201; TRANSPORT l.1315-1319)":
     teardown:
@@ -547,6 +618,125 @@ when defined(posix) or defined(windows):
       for x in all:
         f.hangUp(x)
       check until(f.kept == OpenKept())
+      f.finish()
+
+  suite "run.remote_anonymous: an admission that nothing uses (RUNTIME §9.3.9.2 l.2990-2992)":
+    const Hour = 3_600_000'i64
+    var clk: Clock
+
+    setup:
+      clk = newTestClock()
+    teardown:
+      leftover()
+      useClock(systemClock())
+      clk.freeClock()
+
+    proc timed(idleMs = 60_000): Fx =
+      ## A Runtime on the test clock, whose authority admits for an hour.
+      result = newFx(
+        proc(c: var EngineConfig) =
+          c.clock = clk
+          c.limits.openIdleMs = idleMs
+          useClock(clk)
+      )
+      setScript(allow(validMs = Hour))
+
+    proc admissions(f: Fx): int =
+      ## A look is a request, before which the Runtime thread checks its
+      ## deadlines on the test clock.
+      discard f.e.routes()
+      f.e.openKeptForTests.admissions
+
+    proc ended(f: Fx, a: Admission): seq[string] =
+      f.e.diagnostics().filterIt(
+        ("Open Admission " & a.token & " ") in it and "ended" in it
+      )
+
+    test "[RUN-1299] [IMPL] an admission with no Runtime Control request and no traffic on a session for idle_ms is withdrawn: one that asked for nothing, one whose only request made a route it never used, one whose session says nothing":
+      let f = timed()
+      let
+        mute = f.hello(f.meterP).tryGet
+        unused = f.hello(f.meterP).tryGet
+        silent = f.hello(f.meterP).tryGet
+      let route = f.establish(unused, "k1").tryGet.route
+      let session = f.opened(silent, "k1")
+      clk.advance(59_000)
+      check f.admissions == 3
+      clk.advance(1_500)
+      check until(f.admissions == 0)
+      for a in [mute, unused, silent]:
+        f.e.remoteClosed(a.token) # the carrier's report: it closed them
+      check f.e.openKeptForTests == OpenKept()
+      check route notin f.e.routes().mapIt(it.route)
+      for a in [mute, unused, silent]:
+        let line = f.ended(a)
+        check line.len == 1
+        # Withdrawn, not expired: the authority's deadline is far.
+        check line.anyIt("authority-revoked: idle for 60000 ms" in it)
+      check f.establish(mute, "k1").isErr
+      waitFor session.leg.closeWait()
+      f.finish()
+
+    test "[RUN-1299] [IMPL] use keeps an admission: a Runtime Control request, a call, an event, and a call that still runs; it ends idle_ms after the last of them, and its authority's deadline is not moved":
+      let f = timed()
+      var
+        asks = f.hello(f.meterP).tryGet
+        calls = f.hello(f.meterP).tryGet
+        hears = f.hello(f.meterP).tryGet
+        waits = f.hello(f.meterP).tryGet
+        speaks = f.hello(f.meterP).tryGet
+      var
+        calling = f.opened(calls, "k1")
+        hearing = f.opened(hears, "k1")
+        waiting = f.opened(waits, "k1")
+        speaking = f.opened(speaks, "k1")
+      let theirs = f.establish(asks, "k1").tryGet.route
+      check hearing.subscribe(1)
+      gate.store(true)
+      defer:
+        gate.store(false)
+      let running = waiting.send(19)
+      check until(meter_impl.held.load == 1)
+      for i in 1 .. 5:
+        clk.advance(45_000)
+        check f.renew(asks, "r" & $i, theirs).isOk
+        check calling.read(1)
+        # `speaks` publishes the event `hears` receives.
+        check speaking.read(15)
+        check hearing.take().len > 0
+        check f.admissions == 5
+      check hearing.events == @[150'u64, 150, 150, 150, 150]
+      gate.store(false)
+      # Channel 19 answers with its caller's id, which is longer than a label
+      # may be: the answer the call waited for is the kit's refusal of it.
+      check waiting.answerOf(running) == Opt.some(ecModule)
+      clk.advance(59_000)
+      check f.admissions == 5
+      # A call's end counts when the Runtime hears of it, a moment after its
+      # answer came: more than idle_ms from there.
+      clk.advance(61_000)
+      check until(f.admissions == 0)
+      for k in [calling, hearing, waiting, speaking]:
+        waitFor k.leg.closeWait()
+
+      # Used every 45 s, it still ends when the authority said.
+      let last = f.hello(f.meterP).tryGet
+      var turns = 0
+      while f.admissions == 1 and turns < 200:
+        inc turns
+        clk.advance(45_000)
+        discard f.establish(last, "k" & $(turns mod 2))
+      check turns == int(Hour div 45_000)
+      check f.ended(last).anyIt("ended (authority-expired" in it)
+      f.finish()
+
+    test "[IMPL] without a setting an admission may be idle for five minutes":
+      let f = timed(idleMs = 0)
+      discard f.hello(f.meterP).tryGet
+      clk.advance(299_000)
+      check f.admissions == 1
+      clk.advance(1_500)
+      check until(f.admissions == 0)
       f.finish()
 else:
   echo "run.remote_anonymous: no remote transport on this platform"

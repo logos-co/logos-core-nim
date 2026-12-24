@@ -308,6 +308,7 @@ lcn.app_open_admission = {
   ? max_routes_per_admission: uint32,
   ? kept_per_admission: uint32,
   ? kept_total: uint32,
+  ? idle_ms: uint32,
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.
@@ -1245,10 +1246,17 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   | `max_routes_per_admission` | 16 | 1–1,024 | live routes of one admission; one more `establish_route` is `MODULE_ERROR` |
   | `kept_per_admission` | 64 | 1–4,096 | kept for one admission while it lives: so many replay answers, and as many ended route records; the oldest goes first, and a `request_key` whose answer went is evaluated afresh |
   | `kept_total` | 4,096 | 1–65,536 | the same for all admissions together; past it the admission that has the most loses its oldest |
+  | `idle_ms` | 300,000 | 10,000–86,400,000 | an admission with no Runtime Control request and no traffic on a session for so long is withdrawn, and its connections are closed |
 
   When an admission ends, its replay answers, its ended routes and its cached decisions go with it; only
   audit records stay. A route holds one unused ticket at a time: `renew_route` ends the one before, which
   the replaced decision had made useless.
+
+  `idle_ms` ends the cheapest way to hold a place among the live admissions, a connection that only stays
+  open. It does not end the others: a caller that sends one request before each `idle_ms` keeps its place
+  until its authority ends, so what bounds an admission is the `valid_until` that the Capability Authority
+  gives it. There is no limit for each source address: callers behind one address translator would share
+  it, and a caller with many addresses would not notice it.
 - **Remote timeouts** (`remote.facade_refresh_timeout_ms`, `remote.handshake_timeout_ms`,
   `remote.open_timeout_ms`, `remote.process_start_timeout_ms`; DECISIONS G1200, G797, G61; [IMPL]). An
   absent field keeps its default; a value outside its range refuses the configuration, naming the range.
