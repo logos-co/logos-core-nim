@@ -21,7 +21,9 @@
 ##    subscription;
 ## 5. `discover` of C, naming no provider: without it a provider that does not
 ##    exist yet is NOT_AUTHORISED, like a refusal, and not NOT_READY;
-## 6. for P itself, `publish-event` of C with E: without it no event arrives, and
+## 6. a deny of every Runtime Control event: an allow of 1's methods covers the
+##    events too, about every module, and no allow says "and no event";
+## 7. for P itself, `publish-event` of C with E: without it no event arrives, and
 ##    neither side sees an error.
 
 {.push raises: [].}
@@ -43,9 +45,6 @@ export results, bridge
 const
   AppBridgeFormat* = "logos-core-nim.app-bridge.v1"
   AppProviderFormat* = "logos-core-nim.app-provider.v1"
-  FacadeStateMethods* = ["describe_provider", "list_modules"]
-    ## [IMPL-DECISION G1424] What a Runtime calls on the provider's Runtime by
-    ## itself to keep a facade's state exact. A call and a route need neither.
 
 type
   BridgeProvider* = object ## Where one binding's provider is.
@@ -143,13 +142,16 @@ proc bindingScopes(b: BridgeBinding, provider: LcnApSelector): seq[LcnApScope] =
     )
   result.add(b.access(@[LcnApActionKind.Discover]))
 
-proc runtimeControl(methods: openArray[string]): LcnApScope =
+proc runtimeControl(
+    methods: openArray[string], targets = Opt.none(LcnApSelector)
+): LcnApScope =
   LcnApScope(
     kind: LcnApScopeKind.lcn_Ap_runtime_control,
     arm_lcn_Ap_runtime_control: LcnApRuntimeControl(
       methods: Opt.some(
         asSet(methods.mapIt(LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: it)))
-      )
+      ),
+      targets: targets,
     ),
   )
 
@@ -167,8 +169,16 @@ proc allow(subject: LcnApSubject, scopes: seq[LcnApScope]): LcnApRule =
     arm_lcn_Ap_allow: LcnApAllow(subject: subject, scopes: asSet(scopes)),
   )
 
+proc noControlEvent(subject: LcnApSubject): LcnApRule =
+  ## Rule 6 for a bridge. A pattern with an empty method list and no event list
+  ## matches each request for an event and none for a method (G701).
+  LcnApRule(
+    kind: LcnApRuleKind.lcn_Ap_deny,
+    arm_lcn_Ap_deny: LcnApDeny(subject: subject, scopes: @[runtimeControl([])]),
+  )
+
 proc publishes(b: BridgeBinding, instance: string): seq[LcnApRule] =
-  ## Rule 6 of `b`, whose provider is `instance` in the policy's own Runtime.
+  ## Rule 7 of `b`, whose provider is `instance` in the policy's own Runtime.
   ## The contract is the route's, which is the binding's own, also where the
   ## provider's is a later one that extends it.
   if b.events.len > 0:
@@ -239,6 +249,7 @@ proc check(b: Bridge, at: BridgePlace): Result[void, string] =
 
 type Asked = object ## What one other Runtime's operator is asked for.
   runtime: string
+  instances: seq[string] ## the providers
   scopes: seq[LcnApScope] ## the bridge's
   publishers: seq[LcnApRule] ## the providers'
 
@@ -251,6 +262,7 @@ proc bridgeNeeds*(b: Bridge, at: BridgePlace): Result[LcnAppBridge, string] =
     rules: seq[LcnApRule]
     asked: seq[Asked]
     requires: seq[LcnAppRequirement]
+    facades: seq[LcnAppBridgeFacade]
   for x in b.bindings:
     requires.add(
       LcnAppRequirement(
@@ -272,6 +284,15 @@ proc bridgeNeeds*(b: Bridge, at: BridgePlace): Result[LcnAppBridge, string] =
     let there = p.provider.runtime_instance_id
     for address in [p.provider.control, p.provider.listener]:
       scopes.add(remoteUse(there, address))
+    facades.add(
+      LcnAppBridgeFacade(
+        module: p.module,
+        target: LcnAppRemoteFacadeTarget(
+          runtime_instance_id: there,
+          address: ?LcnRtRemoteListenerAddress.fromCbor(toCbor(p.provider.control)),
+        ),
+      )
+    )
     # The provider's Runtime decides for itself, about the app's instance.
     var i = asked.mapIt(it.runtime).find(there)
     if i < 0:
@@ -281,7 +302,11 @@ proc bridgeNeeds*(b: Bridge, at: BridgePlace): Result[LcnAppBridge, string] =
       x.bindingScopes(LcnApSelector(instances: Opt.some(@[p.provider.instance])))
     )
     asked[i].publishers.add(x.publishes(p.provider.instance))
-  rules.add(allow(LcnApSubject(instances: Opt.some(@[at.instance])), scopes))
+    if p.provider.instance notin asked[i].instances:
+      asked[i].instances.add(p.provider.instance)
+      sortSet(asked[i].instances)
+  let here = LcnApSubject(instances: Opt.some(@[at.instance]))
+  rules.add(@[allow(here, scopes), noControlEvent(here)])
   asked.sort(
     proc(x, y: Asked): int =
       cmp(x.runtime, y.runtime)
@@ -291,8 +316,25 @@ proc bridgeNeeds*(b: Bridge, at: BridgePlace): Result[LcnAppBridge, string] =
   let operators = asked.mapIt(
     LcnAppBridgeOperator(
       runtime_instance_id: it.runtime,
-      rules: asSet(@[allow(caller, it.scopes)] & it.publishers),
-      optional: @[allow(caller, @[runtimeControl(FacadeStateMethods)])],
+      rules: asSet(@[allow(caller, it.scopes), noControlEvent(caller)] & it.publishers),
+      # [IMPL-DECISION G1424] What the app's Runtime calls by itself for a facade.
+      # One rule each, so that an operator can give the first alone: only that one
+      # can be held to the providers, since a list method names no target
+      # (docs/AUTHORITY-POLICY.md, `runtime-control`).
+      optional: asSet(
+        @[
+          allow(
+            caller,
+            @[
+              runtimeControl(
+                ["describe_provider"],
+                Opt.some(LcnApSelector(instances: Opt.some(it.instances))),
+              )
+            ],
+          ),
+          allow(caller, @[runtimeControl(["list_modules"])]),
+        ]
+      ),
     )
   )
   let needs = LcnAppBridge(
@@ -322,8 +364,20 @@ proc bridgeNeeds*(b: Bridge, at: BridgePlace): Result[LcnAppBridge, string] =
             kind: LcnApModuleExecutionActionsLIChoiceKind.Start
           )
         ],
+        modes: Opt.some(
+          @[
+            LcnApModuleExecutionModesLIChoice(
+              kind: LcnApModuleExecutionModesLIChoiceKind.Direct
+            )
+          ]
+        ),
       ),
     ),
+    facades:
+      if facades.len > 0:
+        Opt.some(asSet(facades))
+      else:
+        Opt.none(seq[LcnAppBridgeFacade]),
     operators:
       if operators.len > 0:
         Opt.some(operators)

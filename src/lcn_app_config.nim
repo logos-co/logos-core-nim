@@ -3,7 +3,7 @@
 ## The rules are `orchestration/bridgeneeds`'; this program reads the files,
 ## writes one, and prints what the operator of another Runtime must be told.
 
-import std/[parseopt, strutils]
+import std/[parseopt, sequtils, strutils]
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/codegen/descnames
@@ -21,13 +21,14 @@ Usage:
 
 bridge    writes what an app's configuration needs for the bridge module that
           MODULE.bridge describes (lcn-common bridge): core_version, the
-          module's entry, the policy's rules, and the orchestrator's default and
-          scope for it. --instance is the bridge's instance id. Every binding
-          takes one --local, the provider's instance id, or one --facade, the
-          module name of the app's remote.facades entry and the file made by
-          "provider" on the other Runtime's side. With a --facade, --runtime is
-          the app's own runtime_instance_id, and the rules that the other
-          Runtime's operator must add are printed too
+          module's entry, the policy's rules, the orchestrator's default and
+          scope for it, and the target of each facade. --instance is the
+          bridge's instance id. Every binding takes one --local, the provider's
+          instance id, or one --facade, the module name of the app's
+          remote.facades entry and the file made by "provider" on the other
+          Runtime's side. With a --facade, --runtime is the app's own
+          runtime_instance_id, and the rules that the other Runtime's operator
+          must add are printed too
 provider  writes the file that an app's --facade needs for one instance of the
           Runtime that APP_CONFIG.cbor configures: the Runtime's id and the
           exact addresses of two listeners, that of its Runtime Control and the
@@ -35,6 +36,12 @@ provider  writes the file that an app's --facade needs for one instance of the
           them with --control and --listener"""
 
 const operatorNotes = """
+- describe_provider shows the app what its own providers here offer.
+- list_modules shows the app every module of your Runtime: a list cannot be
+  limited. Without it the app does not find a provider that has a new id until
+  the app starts again. A provider keeps its id when your Runtime restarts. It
+  gets a new one if your Runtime's stored state is lost or the instance is made
+  again.
 - The rules hold for the addresses in the provider file. If you add, remove or
   change a listener, make that file again and send it: a route may then use an
   address the app has no rule for, and the app is refused.
@@ -77,7 +84,7 @@ proc operatorText*(o: LcnAppBridgeOperator): string =
 
   "For the operator of the Runtime " & o.runtime_instance_id &
     ". Add these rules to its authority policy:\n" & rules(o.rules) &
-    "Calls work without these; they keep what the app knows of the provider's state exact:\n" &
+    "Calls work without the next rules. The app's Runtime makes these requests by itself:\n" &
     rules(o.optional) & operatorNotes & "\n"
 
 proc bridgeCmd*(
@@ -118,11 +125,17 @@ proc providerCmd*(
     return err(file & " is not a logos-core-nim.app-config.v1 configuration: " & error)
   let p = ?providerOf(c, instance, listener, control)
   ?writeBytes(output, ?encodeProvider(p))
-  ok(
+  var text =
     "wrote " & output & "\n  Runtime          " & p.runtime_instance_id &
-      "\n  instance         " & p.instance & "\n  Runtime Control  " & p.control.hostPort &
-      "\n  exported through " & p.listener.hostPort & "\n"
-  )
+    "\n  instance         " & p.instance & "\n  Runtime Control  " & p.control.hostPort &
+    "\n  exported through " & p.listener.hostPort & "\n"
+  if not c.modules.anyIt(it.instance == instance):
+    # Not an error: an instance can also be created while the Runtime runs.
+    text.add(
+      "note: the configuration has no module instance " & shown(instance) &
+        ". If the id is wrong, the rules made from this file allow nothing.\n"
+    )
+  ok(text)
 
 proc main(): int =
   var

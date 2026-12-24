@@ -35,6 +35,7 @@ the instance id of its provider. The output has a value for each of these places
 | `rules` | `policy.policy.rules`, together with the app's own. The array stays sorted by encoding, without duplicates ([AUTHORITY-POLICY.md](AUTHORITY-POLICY.md)) |
 | `orchestrator_default` | `defaults` in the value of the reference orchestration module (`lcn_orchestrator.config`), after its providers' |
 | `orchestrator_scope` | One more scope of the app's allow rule for its orchestrator, sorted likewise. It is no rule of its own, because the authority covers a start and the permissions it needs from one rule only |
+| `facades` | With a provider behind a facade: the `target` of the entry of `remote.facades` that has this `module` |
 
 `core_revision` is for people. Nothing compares it.
 
@@ -54,12 +55,16 @@ For one binding, with contract C, methods M, events E and provider P, the bridge
 4. `subscribe-event` of C on P, with E;
 5. `discover` of C, for no provider by name.
 
-And P gets a rule of its own: `publish-event` of C with E.
+A second rule denies the bridge every Runtime Control event. And P gets a rule of its own: `publish-event` of C
+with E.
 
 - **2, 3 and 4 are three scopes.** The authority compares every list of a request. A call names only a method, so
   a scope that also has event lists refuses it.
 - **Without 5,** a provider that does not exist yet looks the same as one that is forbidden: `NOT_AUTHORISED` at
   once, and not `NOT_READY`, after which an app would wait.
+- **The deny is there** because an allow of Runtime Control methods covers the events too, about every module, and
+  no allow can say "and no event" ([AUTHORITY-POLICY.md](AUTHORITY-POLICY.md)). A deny wins over every allow. So if
+  the app's own code in the bridge is to observe Runtime Control events, leave this rule out.
 - **Without P's rule** every call answers OK, the subscription too, and no event arrives. Neither side sees an
   error. C is the *route's* contract here: if the provider's own is a later one that extends it, a rule with the
   provider's contract allows nothing for this bridge.
@@ -95,22 +100,33 @@ for byte, its `profile` and `server_name` included. So nobody types one:
 
    The bridge's rule then names the provider by the facade's *module*, the one name the app's Runtime has for it,
    and has a `remote-use` scope for each of the two addresses. If the listener's is missing, the route opens and
-   its handle is refused.
+   its handle is refused. The facade's own `target` must have the same address as the rule, so it is in the
+   output too, as `facades`.
 
 3. **Back on the provider's side**, its operator adds the rules that the program prints, also in the output as
-   `operators`. Each names the app's Runtime and the bridge's instance as its subject. The ones in `optional` are
-   not needed for a call. They let the app's Runtime read the provider's state (`describe_provider`,
-   `list_modules`), so that the facade's state stays exact.
+   `operators`. Each names the app's Runtime and the bridge's instance as its subject. The two in `optional` are
+   not needed for a call. They are for requests that the app's Runtime makes by itself:
+
+   - `describe_provider`, for the bridge's own providers alone: what each of them offers.
+   - `list_modules` shows the app **every module** of the provider's Runtime, because a list cannot be limited
+     ([AUTHORITY-POLICY.md](AUTHORITY-POLICY.md)). Without it, a provider that has a new id stays `NOT_READY` for the
+     app until the app's Runtime starts again. A provider keeps its id when its Runtime restarts. It gets a new one if
+     that Runtime's stored state is lost, or if the instance is made again.
+
    Leave out a rule that the policy already has: two bridges that use one provider's events ask for the same rule
    P, and a policy that has a rule twice does not load.
 
 **Know this about the module's name:** a rule that names the provider by the facade's module holds for every
 provider of that module in the app's Runtime. If the app also has an instance of it, the bridge may use that one too.
+The name is the app's own choice, and one that no module of the app has avoids this. Give the entry's `target` a
+`module` too then, the module's name on the other Runtime.
 
 **What these rules do not cover:**
 
 - *Another listener.* If the provider's operator adds, removes or changes one, make the provider file again and
   the rules after it. A route may use a listener the app has no rule for, and the app is then refused.
+- *A listener that was disabled while the Runtime ran.* It stays disabled after a restart, and the configuration
+  still has it as enabled. The program reads only the configuration, so it can write such a listener into the file.
 - *A provider that the other Runtime only passes on*, a facade of its own. The app would need `remote-use` for
   the third Runtime, and that one's operator a rule for the app.
 - *Open Admission.* `lcn-common bridge` knows the reach `open-admission`, and this version makes no rules for it.
@@ -143,6 +159,8 @@ lcn.app_bridge = {
   orchestrator_default: lcn.app_bridge_default,
   ; for the scopes of the orchestrator's own allow rule
   orchestrator_scope: lcn.ap_scope,
+  ; for the entries of remote.facades
+  ? facades: [* lcn.app_bridge_facade],
   ; what each other Runtime's operator is asked for
   ? operators: [* lcn.app_bridge_operator],
 }
@@ -152,10 +170,17 @@ lcn.app_bridge_default = {
   instance: lcn.app_instance_id,
 }
 
+; The target of the entry with this module, from its provider's file. It names no
+; provider: the app's Runtime learns that id from the other one.
+lcn.app_bridge_facade = {
+  module: tstr .size (1..64),
+  target: lcn.app_remote_facade_target,
+}
+
 lcn.app_bridge_operator = {
   runtime_instance_id: tstr .size 36,
   rules: [* lcn.ap_rule],
-  ; not needed by a call: with them the facade's state stays exact
+  ; what the app's Runtime asks for by itself, one rule for each method
   optional: [* lcn.ap_rule],
 }
 

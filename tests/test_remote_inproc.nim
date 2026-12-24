@@ -8,7 +8,9 @@
 
 when defined(posix):
   import
-    std/[algorithm, atomics, locks, monotimes, os, posix, sequtils, strutils, times]
+    std/[
+      algorithm, atomics, locks, monotimes, os, posix, sequtils, strutils, tables, times
+    ]
   import unittest2
   import results
   import logos_sdk_common/abi/[host, types]
@@ -3033,11 +3035,18 @@ when defined(posix):
       validityMs: uint64
       edit: proc(n: var LcnAppBridge)
       beside: bool ## a second bridge in the app, with what the function gives for it
+      facadeModule: string ## of the entry, where it is not the provider's module
+      another: bool ## B exports a provider that the bridge has no binding for
 
     Bridged = object
       app, provider: ptr LogosRuntimeHandle
       bridge, beside: ptr LogosRuntimeControlBinding
       rules: seq[LcnApRule] ## of the app's Runtime
+      bindings: seq[BridgeBinding]
+      near, far: LcnAppConfig ## the app's Runtime's, and the provider's
+      defaults: seq[LcnAppBridgeDefault] ## of the bridges
+      through: LcnRtRemoteListenerAddress ## where its providers are exported
+      ids: Table[string, string] ## of its providers, by instance
 
   const
     BridgeId = "bridge"
@@ -3066,11 +3075,53 @@ when defined(posix):
     else:
       (MeterModule, MeterId)
 
+  func nameOr(name, other: string): string =
+    if name.len > 0: name else: other
+
   var lastControlPort = 0'u16 ## of B's Runtime Control listener in the latest `up`
 
   proc down(w: Bridged) =
     stopAndDestroy(w.app)
     stopAndDestroy(w.provider)
+
+  proc startProvider(w: var Bridged) =
+    ## B's Runtime with its providers, each exported under the id it has this time.
+    let withVault = w.far.modules.anyIt(it.instance == VaultId)
+    let (rt, rc) = startInProcRuntime(w.far, withMeter = true, withVault = withVault)
+    w.provider = rt
+    for (module, instance) in [(MeterModule, MeterId), (VaultModule, VaultId)]:
+      if not w.far.modules.anyIt(it.instance == instance):
+        continue
+      doAssert startInst(rc, module, instance) == ecOk
+      w.ids[instance] = providerIdOf(rc, instance)
+      let exported = rcCall(
+        rc,
+        "set_provider_export",
+        encode(
+          LogosNSRuntimeControlSetProviderExportRequest(
+            `export`: LogosNSRuntimeControlProviderExportRecord(
+              listener:
+                LogosNSRuntimeRemoteListenerAddress.fromCbor(toCbor(w.through)).tryGet,
+              provider: LogosNSRuntimeModuleProviderAddress(provider: w.ids[instance]),
+              enabled: true,
+            )
+          )
+        ).tryGet,
+      )
+      doAssert exported.code == ecOk, exported.msg
+
+  proc startApp(w: var Bridged) =
+    ## A's Runtime with its bridges.
+    let (rt, orch) = startInProcRuntime(w.near, withBridge = true)
+    w.app = rt
+    for i, d in w.defaults:
+      doAssert startInst(orch, d.module, d.instance) == ecOk
+      let rc = lastClientRc()
+      doAssert rc != orch
+      if i == 0:
+        w.bridge = rc
+      else:
+        w.beside = rc
 
   proc up(tag: string, c: BridgeCase): Bridged =
     resetClients()
@@ -3084,7 +3135,7 @@ when defined(posix):
           controlPort
       control = addressOf(controlPort, c.serverName)
       through = addressOf(listenerPort, c.serverName)
-      withVault = c.bindings.anyIt(it.contract == vaultRoot)
+      withVault = c.another or c.bindings.anyIt(it.contract == vaultRoot)
     lastControlPort = controlPort
     var listeners = @[
       LcnRcRemoteListenerRecord(
@@ -3110,9 +3161,7 @@ when defined(posix):
       facadeBounds = true,
     )
 
-    var
-      providers: seq[BridgeProvider]
-      facades: seq[LcnAppRemoteFacade]
+    var providers: seq[BridgeProvider]
     for b in c.bindings:
       let (module, instance) = placeOf(b)
       let file = providerOf(
@@ -3120,18 +3169,7 @@ when defined(posix):
         instance,
         listener = (if c.two: "127.0.0.1:" & $listenerPort else: ""),
       ).tryGet
-      providers.add(facadeProvider(b.alias, module, file))
-      facades.add(
-        LcnAppRemoteFacade(
-          provider: "remote-" & b.alias,
-          module: module,
-          primary_contract: SchemaCommitment(schema_root: @(b.contract)),
-          target: LcnAppRemoteFacadeTarget(
-            runtime_instance_id: partyB.id, address: control, module: Opt.some(module)
-          ),
-          started: Opt.some(true),
-        )
-      )
+      providers.add(facadeProvider(b.alias, c.facadeModule.nameOr(module), file))
     proc needsOf(instance: string): LcnAppBridge =
       bridgeNeeds(
         makeBridge(ClientModule, c.bindings, @[]).tryGet,
@@ -3144,6 +3182,23 @@ when defined(posix):
     var bridges = @[needs]
     if c.beside:
       bridges.add(needsOf(BesideId))
+    var facades: seq[LcnAppRemoteFacade]
+    for b in c.bindings:
+      let
+        (there, _) = placeOf(b)
+        module = c.facadeModule.nameOr(there)
+      var target = needs.facades.get.filterIt(it.module == module)[0].target
+      if module != there:
+        target.module = Opt.some(there)
+      facades.add(
+        LcnAppRemoteFacade(
+          provider: "remote-" & b.alias,
+          module: module,
+          primary_contract: SchemaCommitment(schema_root: @(b.contract)),
+          target: target,
+          started: Opt.some(true),
+        )
+      )
 
     let validity = if c.validityMs > 0: c.validityMs else: Validity
     var operatorRules: seq[LcnApRule]
@@ -3158,29 +3213,10 @@ when defined(posix):
       operatorRules & orchestratorRule(OrchId, @[mayStart(@[MeterId, VaultId])], @[]),
       validity,
     )
-    let (rtB, rcB) =
-      startInProcRuntime(providerConfig, withMeter = true, withVault = withVault)
-    result.provider = rtB
-    for b in c.bindings:
-      let (module, instance) = placeOf(b)
-      doAssert startInst(rcB, module, instance) == ecOk
-      let exported = rcCall(
-        rcB,
-        "set_provider_export",
-        encode(
-          LogosNSRuntimeControlSetProviderExportRequest(
-            `export`: LogosNSRuntimeControlProviderExportRecord(
-              listener:
-                LogosNSRuntimeRemoteListenerAddress.fromCbor(toCbor(through)).tryGet,
-              provider: LogosNSRuntimeModuleProviderAddress(
-                provider: providerIdOf(rcB, instance)
-              ),
-              enabled: true,
-            )
-          )
-        ).tryGet,
-      )
-      doAssert exported.code == ecOk, exported.msg
+    result.bindings = c.bindings
+    result.far = providerConfig
+    result.through = through
+    result.startProvider()
 
     result.rules =
       bridges.mapIt(it.rules).concat &
@@ -3197,17 +3233,9 @@ when defined(posix):
     appConfig.core_version = Opt.some(needs.core_version)
     for n in bridges:
       appConfig.modules.add(n.module)
-    let (rtA, rcA) = startInProcRuntime(appConfig, withBridge = true)
-    result.app = rtA
-    for i, n in bridges:
-      let d = n.orchestrator_default
-      doAssert startInst(rcA, d.module, d.instance) == ecOk
-      let rc = lastClientRc()
-      doAssert rc != rcA
-      if i == 0:
-        result.bridge = rc
-      else:
-        result.beside = rc
+    result.near = appConfig
+    result.defaults = bridges.mapIt(it.orchestrator_default)
+    result.startApp()
     withLock meterEvCap.lock:
       meterEvCap.count = 0
 
@@ -3265,7 +3293,7 @@ when defined(posix):
       arm_lcn_Ap_runtime_control: LcnApRuntimeControl(runtimes: Opt.some(@[runtime])),
     )
     for r in rules:
-      if r.arm_lcn_Ap_allow.subject.instances == Opt.some(@[instance]):
+      if r.isAllow and r.arm_lcn_Ap_allow.subject.instances == Opt.some(@[instance]):
         return r.denying(@[there])
     raiseAssert "no rule for " & instance
 
@@ -3290,11 +3318,13 @@ when defined(posix):
 
   const PublishingChannel = 15'u32
 
+  proc names(r: LcnApRule, meth: string): bool =
+    ## An allow rule whose first scope has the Runtime Control method `meth` alone.
+    let xs = r.arm_lcn_Ap_allow.scopes[0].arm_lcn_Ap_runtime_control.methods.get
+    xs.len == 1 and xs[0].kind == LcnApDeclKind.Tstr and xs[0].arm_Tstr == meth
+
   proc uses(n: LcnAppBridge): seq[LcnApScope] =
-    for r in n.rules:
-      for s in r.arm_lcn_Ap_allow.scopes:
-        if s.kind == LcnApScopeKind.lcn_Ap_remote_use:
-          result.add(s)
+    n.rules.allowed.filterIt(it.kind == LcnApScopeKind.lcn_Ap_remote_use)
 
   suite "app bridge: the rules for a provider behind a facade (DECISIONS G1422, G1424)":
     test "[IMPL-DECISION G1424] one address: a route, a call, an event, a renewal and the close, and no more; the optional rules are not needed":
@@ -3336,6 +3366,64 @@ when defined(posix):
           encode(LogosNSRuntimeControlCloseRouteRequest(route: r.route)).tryGet,
         ).code == ecOk
         h.vtable.release(addr h)
+
+    test "[IMPL-DECISION G1424] the bridge's own connection to the provider's Runtime: no Runtime Control event, and with the optional rules the description of its own provider alone, but a list of every module":
+      for i in 0 .. 1:
+        let denied = i == 0
+        checkpoint("with the deny: " & $denied)
+        let w = up(
+          "bridge-control",
+          BridgeCase(
+            bindings: @[farMeter],
+            optional: true,
+            another: true,
+            edit: proc(n: var LcnAppBridge) =
+              var o = n.operators.get
+              if not denied:
+                o[0].rules.keepItIf(it.isAllow)
+              # It may discover the other provider's contract too, so what refuses
+              # that one's description is the rule's targets.
+              o[0].rules = o[0].rules.withScopes(
+                proc(s: LcnApScope): seq[LcnApScope] =
+                  result = @[s]
+                  if s.has(LcnApActionKind.Discover):
+                    var other = s
+                    other.arm_lcn_Ap_provider_access.contract.arm_logos_Schema_commitment =
+                      SchemaCommitment(schema_root: @vaultRoot)
+                    result.add(other)
+              )
+              n.operators = Opt.some(o),
+          ),
+        )
+        defer:
+          w.down()
+        var there: LogosRuntimeControlBinding
+        let c = w.bridge.connectRem(partyB.id, lastControlPort, there)
+        require c.code == ecOk
+        for event in [ModuleStateEvent, InventoryEvent]:
+          var id: LogosSubscriptionId
+          check ErrorCode(
+            there.vtable.subscribe(addr there, cstring(event), onRcEvent, nil, addr id).code
+          ) == (if denied: ecNotAuthorised else: ecOk)
+        proc describes(instance: string): ErrorCode =
+          let req = LogosNSRuntimeControlDescribeProviderRequest(
+            provider: LogosNSRuntimeModuleProviderAddress(provider: w.ids[instance])
+          )
+          rcCall(addr there, "describe_provider", encode(req).tryGet).code
+
+        check describes(MeterId) == ecOk
+        check describes(VaultId) == ecNotAuthorised
+        # A list cannot be held to one provider, which the operator is told.
+        let listed = rcCall(
+          addr there,
+          "list_modules",
+          encode(LogosNSRuntimeControlListModulesRequest()).tryGet,
+        )
+        require listed.code == ecOk
+        check LogosNSRuntimeControlListModulesResponse
+          .decode(listed.bytes).tryGet.modules
+          .anyIt(it.instance == Opt.some(VaultId))
+        there.vtable.release(addr there)
 
     test "[IMPL-DECISION G1424] two addresses: both are needed. Without the listener's the route opens and its handle is refused; without Runtime Control's there is no route":
       type Left = enum
@@ -3439,7 +3527,8 @@ when defined(posix):
           "a remote-use deny",
           proc(n: var LcnAppBridge) =
             for r in n.rules:
-              if r.arm_lcn_Ap_allow.subject.instances == Opt.some(@[BridgeId]):
+              if r.isAllow and
+                  r.arm_lcn_Ap_allow.subject.instances == Opt.some(@[BridgeId]):
                 n.rules.add(r.denying(n.uses))
                 break
           ,
@@ -3497,6 +3586,60 @@ when defined(posix):
       for h in handles.mitems:
         h.vtable.release(addr h)
 
+    test "[IMPL-DECISION G1424] the provider's Runtime starts again: with the id it had its provider needs no optional rule; one with a new id is found again with list_modules, and without it only once the app's Runtime starts again too":
+      type Again = enum
+        sameId
+        newIdListed
+        newIdNotListed
+
+      for i in 0 .. ord(high(Again)):
+        let again = Again(i)
+        checkpoint($again)
+        var w = up(
+          "bridge-again",
+          BridgeCase(
+            bindings: @[farMeter],
+            optional: true,
+            edit: proc(n: var LcnAppBridge) =
+              var o = n.operators.get
+              o[0].optional.keepItIf(
+                case again
+                of sameId:
+                  false
+                of newIdListed:
+                  it.names("list_modules")
+                of newIdNotListed:
+                  it.names("describe_provider")
+              )
+              doAssert o[0].optional.len == (if again == sameId: 0 else: 1)
+              n.operators = Opt.some(o),
+          ),
+        )
+        defer:
+          w.down()
+        require w.opens(farMeter).code == ecOk
+        let before = w.ids[MeterId]
+        stopAndDestroy(w.provider)
+        if again != sameId:
+          # A provider's id is in its Runtime's store.
+          removeDir(w.far.runtime.state_root.get)
+          removeDir(w.far.runtime.store_dir.get)
+        w.startProvider()
+        check (w.ids[MeterId] == before) == (again == sameId)
+        if again == newIdNotListed:
+          for n in 1 .. 4:
+            check establishOn(w.bridge, "lost-" & $n, meterRoot, access = farMeter.asks).code ==
+              ecNotReady
+            sleep(250)
+          stopAndDestroy(w.app)
+          w.startApp()
+        let r = w.opens(farMeter, "again")
+        require r.code == ecOk
+        var h: LogosRouteHandle
+        require w.handleOf(r.route, h) == ecOk
+        check h.reads == ecOk
+        h.vtable.release(addr h)
+
     test "[IMPL-DECISION G1424] the provider's Runtime decides for itself: without its publish rule no event arrives, with one scope for all its calls are refused, and without the route's scope there is no route":
       type Left = enum
         noPublish
@@ -3543,6 +3686,19 @@ when defined(posix):
           sleep(1_500)
           check not eventsAre(1)
         h.vtable.release(addr h)
+
+    test "[IMPL-DECISION G1424] the facade's module may have a name that no module of the app has":
+      let w = up(
+        "bridge-module", BridgeCase(bindings: @[farMeter], facadeModule: "far_meter")
+      )
+      defer:
+        w.down()
+      let r = w.opens(farMeter)
+      require r.code == ecOk
+      var h: LogosRouteHandle
+      require w.handleOf(r.route, h) == ecOk
+      check h.reads == ecOk
+      h.vtable.release(addr h)
 
     test "[IMPL-DECISION G1424] a listener's server_name is part of its address: the rules carry it, and rules without it allow nothing":
       for i in 0 .. 1:

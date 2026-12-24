@@ -305,12 +305,12 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
     check parse(c).isOk
     c.core_version = Opt.some("0.0.1")
     let refused = parse(c)
-    check refused.rejects("core_version is 0.0.1")
+    check refused.rejects("core_version is \"0.0.1\"")
     check refused.rejects("this library is logos-core-nim " & CoreVersion)
     check refused.rejects("lcn-app-config")
     # A longer version that starts with this one's is another version.
     c.core_version = Opt.some(CoreVersion & "-rc.1")
-    check parse(c).rejects("core_version is " & CoreVersion & "-rc.1")
+    check parse(c).rejects("core_version is \"" & CoreVersion & "-rc.1\"")
     # It answers before the schema, which would only say that something in the
     # other version's configuration does not match.
     c.core_version = Opt.some("0.0.1")

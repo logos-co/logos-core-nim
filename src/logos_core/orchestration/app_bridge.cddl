@@ -19,6 +19,8 @@ lcn.app_bridge = {
   orchestrator_default: lcn.app_bridge_default,
   ; for the scopes of the orchestrator's own allow rule
   orchestrator_scope: lcn.ap_scope,
+  ; for the entries of remote.facades
+  ? facades: [* lcn.app_bridge_facade],
   ; what each other Runtime's operator is asked for
   ? operators: [* lcn.app_bridge_operator],
 }
@@ -28,10 +30,17 @@ lcn.app_bridge_default = {
   instance: lcn.app_instance_id,
 }
 
+; The target of the entry with this module, from its provider's file. It names no
+; provider: the app's Runtime learns that id from the other one.
+lcn.app_bridge_facade = {
+  module: tstr .size (1..64),
+  target: lcn.app_remote_facade_target,
+}
+
 lcn.app_bridge_operator = {
   runtime_instance_id: tstr .size 36,
   rules: [* lcn.ap_rule],
-  ; not needed by a call: with them the facade's state stays exact
+  ; what the app's Runtime asks for by itself, one rule for each method
   optional: [* lcn.ap_rule],
 }
 

@@ -47,6 +47,15 @@ proc withScopes*(
       x.arm_lcn_Ap_allow.scopes = scopes
     result.add(x)
 
+func isAllow*(r: LcnApRule): bool =
+  r.kind == LcnApRuleKind.lcn_Ap_allow
+
+func allowed*(rules: seq[LcnApRule]): seq[LcnApScope] =
+  ## The scopes of the allow rules in `rules`.
+  for r in rules:
+    if r.isAllow:
+      result.add(r.arm_lcn_Ap_allow.scopes)
+
 func has*(s: LcnApScope, action: LcnApActionKind): bool =
   ## A provider-access scope that allows `action`.
   s.kind == LcnApScopeKind.lcn_Ap_provider_access and

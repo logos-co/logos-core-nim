@@ -1052,8 +1052,8 @@ error at `create`.
 
 - **`create` compares it with the library's own version**, the `version` in `logos_core.nimble`, as text.
   If they differ it refuses the configuration with `LOGOS_ERR_INVALID_PARAMS` before it checks anything
-  else in it: "core_version is 0.6.3, but this library is logos-core-nim 0.7.0: make the generated rules
-  again with this version's lcn-app-config".
+  else in it: `core_version is "0.6.3", but this library is logos-core-nim 0.7.0: make the generated rules
+  again with this version's lcn-app-config`.
 - **Copy it, do not write it.** `lcn-app-config bridge` ([APP-BRIDGE.md](APP-BRIDGE.md)) writes it beside
   the rules it makes, and the app's generator copies it. A configuration whose rules are written by hand
   leaves it out, and nothing is compared.

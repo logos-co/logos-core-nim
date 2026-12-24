@@ -3,7 +3,7 @@
 ## as text beside each contract's own names, the refusals, and the provider file. That
 ## the rules work is `test_bridge_rules`' to show and, for a facade, `test_remote_inproc`'s.
 
-import std/[os, sequtils, strutils]
+import std/[algorithm, os, sequtils, strutils]
 import unittest2
 import results
 import logos_sdk_common/base/hex
@@ -96,14 +96,21 @@ proc named(text: string): string =
 proc shownNeeds(n: LcnAppBridge): string =
   ## Without the version and revision, which are the build's.
   proc rule(r: LcnApRule): string =
-    # Every rule the function makes is an allow rule; another has no such arm.
-    result = "allow " & toDiag(toCbor(r.arm_lcn_Ap_allow.subject)) & "\n"
-    for s in r.arm_lcn_Ap_allow.scopes:
+    # The function makes allow and deny rules; an issue rule has neither arm.
+    let (kind, subject, scopes) =
+      if r.isAllow:
+        ("allow ", r.arm_lcn_Ap_allow.subject, r.arm_lcn_Ap_allow.scopes)
+      else:
+        ("deny ", r.arm_lcn_Ap_deny.subject, r.arm_lcn_Ap_deny.scopes)
+    result = kind & toDiag(toCbor(subject)) & "\n"
+    for s in scopes:
       result.add("    " & toDiag(toCbor(s)) & "\n")
 
   var text = "module " & toDiag(toCbor(n.module)) & "\n"
   text.add("orchestrator_default " & toDiag(toCbor(n.orchestrator_default)) & "\n")
   text.add("orchestrator_scope " & toDiag(toCbor(n.orchestrator_scope)) & "\n")
+  for f in n.facades.get(@[]):
+    text.add("facade " & toDiag(toCbor(f)) & "\n")
   for r in n.rules:
     text.add(rule(r))
   for o in n.operators.get(@[]):
@@ -188,7 +195,7 @@ suite "app bridge: what its configuration needs (DECISIONS G1422, G1424)":
         bridgeOf([bound(text, meterDescription)]),
         place([localProvider("meter", "meter-1")]),
       ).tryGet.rules
-      let scopes = rules.mapIt(it.arm_lcn_Ap_allow.scopes).concat
+      let scopes = rules.allowed
       check scopes.anyIt(it.has(LcnApActionKind.Call)) == methods
       check scopes.anyIt(it.has(LcnApActionKind.Subscribe_event)) == events
       check scopes.anyIt(it.has(LcnApActionKind.Publish_event)) == events
@@ -200,10 +207,7 @@ suite "app bridge: what its configuration needs (DECISIONS G1422, G1424)":
 
   test "one address needs one scope; two providers behind it do not repeat it":
     proc uses(n: LcnAppBridge): seq[LcnApScope] =
-      for r in n.rules:
-        for s in r.arm_lcn_Ap_allow.scopes:
-          if s.kind == LcnApScopeKind.lcn_Ap_remote_use:
-            result.add(s)
+      n.rules.allowed.filterIt(it.kind == LcnApScopeKind.lcn_Ap_remote_use)
 
     let same = providerFile(listener = address(7001))
     check bridgeNeeds(
@@ -239,6 +243,15 @@ suite "app bridge: what its configuration needs (DECISIONS G1422, G1424)":
     let second = named(o[1].rules.mapIt(toDiag(toCbor(it))).join)
     check "contract conform_probe" in first and "ledger" notin first
     check "contract ledger" in second and "conform_probe" notin second
+    # What the app may read of a provider's state is held to that provider.
+    check "probe-1" in first and "ledger-1" notin first
+    for (i, own, other) in [(0, "probe-1", "ledger-1"), (1, "ledger-1", "probe-1")]:
+      let text = o[i].optional.mapIt(toDiag(toCbor(it))).join
+      check own in text and other notin text
+    # Each facade's target is its own provider's.
+    let targets = needs.facades.get
+    check targets.mapIt((it.module, it.target.runtime_instance_id)).sorted ==
+      @[("conform_probe_module", Runtime1), ("ledger_module", Runtime2)]
 
   test "a place that does not fit the file is refused, naming the binding":
     let
@@ -385,6 +398,9 @@ suite "lcn-app-config (DECISIONS G1422, G1424)":
     writeFile(file, encodeBridge(b).tryGet)
     let said = providerCmd(config, "ledger-1", "", "", provider).tryGet
     check Runtime1 in said and "provider.example:7001" in said
+    # The configuration does not have that instance, which may be created later.
+    check "no module instance \"ledger-1\"" in said
+    check "note" notin providerCmd(config, "orch", "", "", work / "orch.provider").tryGet
     let text = bridgeCmd(
       file,
       "bridge",
@@ -411,6 +427,7 @@ suite "lcn-app-config (DECISIONS G1422, G1424)":
       check toDiag(toCbor(r)) in text
     # What the rules do not cover is said.
     check "make that file again" in text and "third Runtime" in text
+    check "every module of your Runtime" in text
 
   test "a bridge with local providers alone prints nothing for an operator":
     let file = work / "local.bridge"

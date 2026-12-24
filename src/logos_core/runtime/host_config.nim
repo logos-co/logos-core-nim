@@ -31,6 +31,7 @@ from ../transport/io/sock import unixStreamSupported
 from ../transport/framing import MinFrameLimit
 from ../authority/policy import
   isRuntimeIdV4, loadPolicy, remoteControlReport, runtimeRefs, unenrolledReport
+from logos_sdk_common/codegen/descnames import shown
 from logos_sdk_common/iface/names import checkModuleName
 from ./authscopes import AuthorityModule, caRoots
 import ../permissions
@@ -1794,7 +1795,7 @@ proc decodeHostConfig*(
       madeFor.get.text != CoreVersion:
     return err(
       configError(
-        "core_version is " & madeFor.get.text & ", but this library is " &
+        "core_version is " & shown(madeFor.get.text) & ", but this library is " &
           "logos-core-nim " & CoreVersion & ": make the generated rules again with " &
           "this version's lcn-app-config"
       )

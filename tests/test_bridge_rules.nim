@@ -308,6 +308,28 @@ suite "app bridge: the rules in one Runtime (DECISIONS G1422)":
     check w.opens(meterAll).code == ecOk
     w.down()
 
+  test "no Runtime Control event: the deny refuses each, and without it the methods' allow rule permits them all":
+    for denied in [true, false]:
+      var needs = meterNeeds()
+      if not denied:
+        needs.rules = needs.rules.filterIt(it.isAllow)
+        check needs.rules.len == meterNeeds().rules.len - 1
+      let w = world(needs, @[meterSite])
+      for event in ["module_state_changed", "inventory_changed"]:
+        var id: LogosSubscriptionId
+        let r = w.bridge.vtable.subscribe(
+          w.bridge,
+          cstring("logos.runtime_control." & event & "_event"),
+          onAny,
+          nil,
+          addr id,
+        )
+        check toResult(r).code == (if denied: ecNotAuthorised else: ecOk)
+        if not denied:
+          check toResult(w.bridge.vtable.unsubscribe(w.bridge, id)).code == ecOk
+      check w.opens(meterAll).code == ecOk
+      w.down()
+
   test "scopes 2 to 4 as one: the route opens, and each call and subscription is refused":
     var needs = meterNeeds()
     needs.rules = needs.rules.merged
@@ -375,7 +397,8 @@ suite "app bridge: the rules in one Runtime (DECISIONS G1422)":
         needs.rules = needs.rules.edited(
           proc(r: LcnApRule): seq[LcnApRule] =
             result = @[r]
-            if r.arm_lcn_Ap_allow.scopes[0].has(LcnApActionKind.Publish_event):
+            if r.isAllow and
+                r.arm_lcn_Ap_allow.scopes[0].has(LcnApActionKind.Publish_event):
               var twin = r
               twin.arm_lcn_Ap_allow.subject =
                 LcnApSubject(modules: Opt.some(@["meter_module"]))
