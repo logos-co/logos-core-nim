@@ -56,8 +56,8 @@ type
     flushMs*: int64 = 1_000
     policyRecords*: int = 64 ## retained policy-change records
     groupedExecutions*: int = 4_096
-      ## `GroupedExecution`s remembered; past it a policy change that takes a
-      ## host group away ends every execution
+      ## [IMPL; G1367] `GroupedExecution`s remembered; past it a policy change
+      ## that takes a host group away ends every execution
     listDefault*: int = 100
     listMax*: int = 1_000
     queryMax*: int = 1_000
@@ -2127,7 +2127,7 @@ proc computeAffectedExecutions*(
     runtimeId: string,
     grouped = Opt.none(HashSet[GroupedExecution]),
 ): Opt[seq[Address]] =
-  ## [SPEC CA §8 l.945-960; RDC-F1] Computes a provably complete
+  ## [SPEC CA §8 l.945-960; RDC-F1; G1367] Computes a provably complete
   ## `affected_executions` set for a live policy transition, or returns
   ## `Opt.none` (fail closed) whenever completeness cannot be proved.
   ##

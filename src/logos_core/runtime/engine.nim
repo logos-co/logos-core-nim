@@ -11802,14 +11802,15 @@ proc registerDeclaration(st: State, q: Request) =
   q.reply.answer(Reply())
 
 proc provisionConfig(st: State, x: Inst, value: openArray[byte]): Opt[EngineError] =
-  ## [SPEC CONFIG §4 l.141; G141] A protected provisioning input accepted while
-  ## `x` exists: a complete staged-value mutation, written before it counts.
-  ## It is not promoted, whatever the running realization was told in another
-  ## way: the current value is the one a startup or an `apply_configuration`
-  ## applied (§3 l.106), and a staged one changes no running behavior (l.120).
-  ## The next startup selects it and promotes it once ready (§6), also after a
-  ## crash. The value accepted last is not staged again while it is still what
-  ## the next startup would use; after a Runtime Control replacement it is.
+  ## [SPEC CONFIG §4 l.141; G141, G1366] A protected provisioning input accepted
+  ## while `x` exists: a complete staged-value mutation, written before it
+  ## counts. It is not promoted, whatever the running realization was told in
+  ## another way: the current value is the one a startup or an
+  ## `apply_configuration` applied (§3 l.106), and a staged one changes no
+  ## running behavior (l.120). The next startup selects it and promotes it once
+  ## ready (§6), also after a crash. The value accepted last is not staged again
+  ## while it is still what the next startup would use; after a Runtime Control
+  ## replacement it is.
   let b = x.config.binding
   let root = checkValue(
     b.digest, b.document, b.root, b.commitment.subtreeRoot, value,
@@ -15144,8 +15145,8 @@ proc connectRemoteAuth(st: State, q: Request) =
   q.reply.answer(Reply(answers: d))
 
 proc authorizeRemoteTrust(st: State, q: Request) =
-  ## [SPEC CA §3.4; RUNTIME §9] The decisions on remote trust changes that a
-  ## running module of this Runtime asked the host for. The host is no
+  ## [SPEC CA §3.4; RUNTIME l.1733; G1363] The decisions on remote trust changes
+  ## that a running module of this Runtime asked the host for. The host is no
   ## consumer, so one must be named.
   let x = st.instances.getOrDefault(q.instance)
   if x.isNil or x.state notin {msLoaded, msReady}:

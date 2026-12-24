@@ -1525,12 +1525,12 @@ type
 proc runtimeAuthorizeRemoteTrust*(
     rt: ptr LogosRuntimeHandle, consumer: string, changes: openArray[RemoteTrustChange]
 ): Result[void, EngineError] =
-  ## [SPEC RUNTIME §9; CA §3.4] In-process hosts only: asks the authority once
-  ## per change, with its `remote_trust_scope`, for the running module instance
-  ## `consumer` of this Runtime. Changes nothing. The first refusal answers for
-  ## all: NOT_AUTHORISED when the authority does not allow the change,
-  ## NOT_READY when it gives no decision, INVALID_PARAMS for an instance that
-  ## is not running, a malformed key or a record of this Runtime.
+  ## [SPEC RUNTIME l.1733; CA §3.4; G1363] In-process hosts only: asks the
+  ## authority once per change, with its `remote_trust_scope`, for the running
+  ## module instance `consumer` of this Runtime. Changes nothing. The first
+  ## refusal answers for all: NOT_AUTHORISED when the authority does not allow
+  ## the change, NOT_READY when it gives no decision, INVALID_PARAMS for an
+  ## instance that is not running, a malformed key or a record of this Runtime.
   if rt == nil:
     return err(engineError(ecInvalidParams, "runtime is null"))
   for c in changes:
@@ -1556,10 +1556,10 @@ proc runtimeUpdateRemoteTrust*(
   ## applies a live protected `lcn.rch_snapshot` trust update to the running
   ## remote listeners, targets, inbound RC verifier, and outbound source actor,
   ## immediately closing open connections whose peer SPKI or trust anchor is no
-  ## longer authorized while preserving unaffected connections. An error of one
-  ## part (the authority, the engine) is reported once every part was told: the
-  ## others apply the new trust, and what the failed one still holds admits
-  ## nothing they refuse. The caller must not go back to the old trust.
+  ## longer authorized while preserving unaffected connections. [G1364] An error
+  ## of one part (the authority, the engine) is reported once every part was
+  ## told: the others apply the new trust, and what the failed one still holds
+  ## admits nothing they refuse. The caller must not go back to the old trust.
   if rt == nil:
     return err(engineError(ecInvalidParams, "runtime is null"))
   let msg = LcnRchMessage.decode(snapshot).valueOr:
@@ -1704,7 +1704,7 @@ proc runtimeSetOpenAdmissionEnabled*(
   ## [SPEC RUNTIME §9.3.9 l.2901-2904] Toggles the Runtime-wide Open Admission
   ## switch live; turning off immediately blocks new admissions and withdraws
   ## active ones (`authority-revoked`) without affecting Mutual Enrollment.
-  ## Before `start` the value is kept, and is in force before any listener
+  ## [G1365] Before `start` the value is kept, and is in force before any listener
   ## opens. An error means that the switch did not change.
   if rt == nil:
     return err(engineError(ecInvalidParams, "runtime is null"))
@@ -1816,7 +1816,8 @@ proc runtimeUpdateOrchestration*(
   ## them directly to the operational `lcn_orchestrator` worker, and
   ## stages the same value as the stored orchestrator configuration, for its next
   ## start (keeping S5's denial of raw RC `update_configuration` on
-  ## `OrchestratorModule` intact).
+  ## `OrchestratorModule` intact). [G1366] The running orchestrator so follows a
+  ## staged value: a known deviation from CONFIG l.120.
   if rt == nil:
     return err(engineError(ecInvalidParams, "runtime is null"))
   let bytes = encodeSettings(settings).valueOr:
@@ -1832,15 +1833,15 @@ proc runtimeUpdateOrchestration*(
 proc runtimeUpdateProvisionedConfiguration*(
     rt: ptr LogosRuntimeHandle, instance: string, configuration: openArray[byte]
 ): Result[void, EngineError] =
-  ## [SPEC CONFIG §4 l.139-142, §6] Protected host input (no Runtime Control
-  ## path): one complete value for `instance`, which the host configuration
-  ## declares. It is stored as the staged value, `protected-provisioning`: the
-  ## running realization keeps the current one, and the next start of the
-  ## instance, whoever requests it and for whatever reason, uses the new one
-  ## without any `apply_configuration`. The value given last, while the next
-  ## start would still use it, changes nothing. The host writes its own
-  ## configuration file first: a value there that differs from the last one
-  ## accepted is staged at the next start of the Runtime (G141).
+  ## [SPEC CONFIG §4 l.139-142, §6; G1366] Protected host input (no Runtime
+  ## Control path): one complete value for `instance`, which the host
+  ## configuration declares. It is stored as the staged value,
+  ## `protected-provisioning`: the running realization keeps the current one,
+  ## and the next start of the instance, whoever requests it and for whatever
+  ## reason, uses the new one without any `apply_configuration`. The value given
+  ## last, while the next start would still use it, changes nothing. The host
+  ## writes its own configuration file first: a value there that differs from
+  ## the last one accepted is staged at the next start of the Runtime (G141).
   ## INVALID_PARAMS: a null handle, an instance the host configuration does not
   ## declare (or the orchestration instance, which has
   ## `runtimeUpdateOrchestration`), one without a configuration, or a value its
