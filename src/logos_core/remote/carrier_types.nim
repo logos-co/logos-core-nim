@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.remote-carrier.v1: the private control channel between logosd\x0A; and one remote process (logos_remote, Tier 5 step 5-7a-2), and between logosd\x0A; and its key holder (logos_keyholder) (DECISIONS G410, G411; Tier 5 step\x0A; 5-7a-1). Never in a public record, a store or a configuration file. No module\x0A; payload crosses it: what it carries is control (5-7a plan \xC2\xA73.16).\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; lcn.rch_message (remote/carrier.nim). Its kind fixes its lane:\x0A;   lane 0, control:   snapshot, test_key, listen, target_init, hello_admit,\x0A;                      hello_refuse, open_rc, open_session, rc_out, close_conn,\x0A;                      stop (to the remote process) /\x0A;                      listening, target_ready, hello_judge, rc_opened,\x0A;                      session_ready, open_failed, rc_in, conn_closed,\x0A;                      handshake_failed\x0A;   lane 1, signing:   sign (from the remote process) / signed, sign_refused\x0A;   the key holder\'s:  holder_sign (from logosd) / signed, sign_refused\x0A; A provider session (step 5-7a-3; G414) uses the same messages: its\x0A; hello_admit names the local leg. Step 5-7a-4 adds the target-side messages\x0A; (target_init, target_ready, open_rc, rc_opened, open_session, session_ready,\x0A; open_failed; G416, G572).\x0A; A frame that does not decode to one message, or one a side does not expect,\x0A; ends the channel, and the process with it.\x0A;\x0A; Each side numbers its own requests (id); a reply names the request it\x0A; answers. A sign request names no role: the role is the one logosd fixed for\x0A; the process (a listener process signs as a TLS server, a target process as a\x0A; client), and logosd names it to the key holder.\x0A\x0Alcn.rch_message =\x0A  lcn.rch_snapshot /\x0A  lcn.rch_test_key /\x0A  lcn.rch_sign /\x0A  lcn.rch_holder_sign /\x0A  lcn.rch_signed /\x0A  lcn.rch_sign_refused /\x0A  lcn.rch_listen /\x0A  lcn.rch_listening /\x0A  lcn.rch_target_init /\x0A  lcn.rch_target_ready /\x0A  lcn.rch_open_rc /\x0A  lcn.rch_rc_opened /\x0A  lcn.rch_open_session /\x0A  lcn.rch_session_ready /\x0A  lcn.rch_open_failed /\x0A  lcn.rch_hello_judge /\x0A  lcn.rch_hello_admit /\x0A  lcn.rch_hello_refuse /\x0A  lcn.rch_rc_in /\x0A  lcn.rch_rc_out /\x0A  lcn.rch_close_conn /\x0A  lcn.rch_conn_closed /\x0A  lcn.rch_handshake_failed /\x0A  lcn.rch_export_key /\x0A  lcn.rch_exported_key /\x0A  lcn.rch_stop\x0A\x0A; The trust snapshot of this logosd start (owner decision B3; DECISIONS G324,\x0A; G408): the remote trust-anchor set at its revision, each anchor named by its\x0A; identifier in lowercase hex, and the current logos.remote.tls-tcp record of\x0A; each enrolled Runtime. Sent once, first, and never changed afterwards.\x0Alcn.rch_snapshot = {\x0A  kind: \"snapshot\",\x0A  revision: uint64,\x0A  anchors: [* lcn.rch_anchor],\x0A  records: [* lcn.rch_record],\x0A}\x0A\x0Alcn.rch_anchor = {\x0A  id: tstr .size (1..128),\x0A  certificate: bstr .size (1..16384),\x0A}\x0A\x0A; status active: anchor and one or two ML-DSA-65 SPKIs (RFC 9881, ~1974 B);\x0A; revoked: no key; conflicting: every key the conflicting records name.\x0Alcn.rch_record = {\x0A  runtime_instance_id: tstr .size 36,\x0A  ? profile: tstr .size (1..128),\x0A  revision: uint64,\x0A  status: \"active\" / \"revoked\" / \"conflicting\",\x0A  ? anchor: tstr .size (1..128),\x0A  keys: [* bstr .size (1..8192)],\x0A}\x0A\x0A; remote.signing = \"process-copy\" only, which a logosd accepts only when built\x0A; with -d:logosTestSigning: the ML-DSA-65 TLS key for the process to sign with\x0A; itself (owner decision B1: tests only). A process built without that define\x0A; takes this message as the channel\'s end.\x0Alcn.rch_test_key = {\x0A  kind: \"test_key\",\x0A  pkcs8: bstr .size (1..8192),\x0A}\x0A\x0A; One TLS 1.3 CertificateVerify input to sign with the Runtime\'s TLS key\x0A; (transport/tls/signing.nim checkSignInput): alg is the TLS SignatureScheme.\x0Alcn.rch_sign = {\x0A  kind: \"sign\",\x0A  id: uint64,\x0A  alg: uint16,\x0A  input: bstr .size (1..256),\x0A}\x0A\x0A; logosd to its key holder: a sign request relayed unchanged, under logosd\'s own\x0A; id, with the role logosd fixed for the process that asked.\x0Alcn.rch_holder_sign = {\x0A  kind: \"holder_sign\",\x0A  id: uint64,\x0A  role: \"client\" / \"server\",\x0A  alg: uint16,\x0A  input: bstr .size (1..256),\x0A}\x0A\x0A; An ML-DSA-65 signature (3309 bytes).\x0Alcn.rch_signed = {\x0A  kind: \"signed\",\x0A  id: uint64,\x0A  signature: bstr .size (1..4096),\x0A}\x0A\x0A; refused: the signer will not sign this input (checkSignInput, the rate\x0A; limit); unavailable: no signer could answer.\x0Alcn.rch_sign_refused = {\x0A  kind: \"sign_refused\",\x0A  id: uint64,\x0A  reason: \"refused\" / \"unavailable\",\x0A}\x0A\x0A; [5-7a-2; G411] logosd to a listener process, once, after the snapshot (and\x0A; the test key): what it serves. Its TCP listener is fd 4, which logosd bound;\x0A; certificate is the Runtime\'s TLS certificate (DER), whose key the process\x0A; never holds unless the test copy gave it. The limits are the TLS carrier\'s\x0A; (transport/tls/params.nim), which the process checks as its own. It answers\x0A; listening once it accepts.\x0Alcn.rch_listen = {\x0A  kind: \"listen\",\x0A  certificate: bstr .size (1..16384),\x0A  limits: lcn.rch_tls_limits,\x0A  ? profile: tstr .size (1..128),\x0A}\x0A\x0Alcn.rch_tls_limits = {\x0A  handshake_timeout_ms: uint64,\x0A  max_handshakes: uint64,\x0A  max_connections: uint64,\x0A  read_bound: uint64,\x0A  write_bound: uint64,\x0A  frame_limit: uint64,\x0A  peer_frame_limit: uint64,\x0A  close_wait_ms: uint64,\x0A  keep_alive_idle_ms: uint64,\x0A  keep_alive_interval_ms: uint64,\x0A  keep_alive_probes: uint64,\x0A  unacknowledged_ms: uint64,\x0A}\x0A\x0Alcn.rch_listening = {\x0A  kind: \"listening\",\x0A}\x0A\x0A; [5-7a-4; G416, G572] logosd to a target process, once, after the snapshot\x0A; (and the test key): the remote Runtime this process authenticates every\x0A; outbound TLS connection as (`runtime`), this Runtime\'s TLS certificate\x0A; (DER), and the TLS limits. Its local-leg unix-stream listener is fd 4,\x0A; which logosd created and validated (`createEndpoint`, `validateEndpoint`).\x0A; It answers `target_ready` once fd 4 is adopted and serving.\x0Alcn.rch_target_init = {\x0A  kind: \"target_init\",\x0A  runtime: tstr .size 36,\x0A  certificate: bstr .size (1..16384),\x0A  limits: lcn.rch_tls_limits,\x0A}\x0A\x0Alcn.rch_target_ready = {\x0A  kind: \"target_ready\",\x0A}\x0A\x0A; [5-7a-4; G416, G572; RUN-0339, RUN-0341, RUN-0508, IFC-0497] logosd to a\x0A; target process: open one outbound TLS connection to host:port, authenticate\x0A; the peer as this process\'s target Runtime, send `hello` (carrying the\x0A; consumer\'s module_instance_address token), and validate the Hello answer\x0A; (module logos_runtime_control, empty token, schema == expected_root).\x0A; `once` marks G572\'s once-only connection for a post-release forwarded\x0A; renew_route or close_route. Answers `rc_opened` or `open_failed`.\x0Alcn.rch_open_rc = {\x0A  kind: \"open_rc\",\x0A  id: uint64,\x0A  host: tstr .size (1..256),\x0A  port: uint16,\x0A  ? server_name: tstr .size (1..255),\x0A  expected_root: bstr .size 32,\x0A  hello: bstr .size (1..65536),\x0A  once: bool,\x0A  ? profile: tstr .size (1..128),\x0A  ? expected_export: bstr .size (1..8192),\x0A}\x0A\x0Alcn.rch_rc_opened = {\x0A  kind: \"rc_opened\",\x0A  id: uint64,\x0A  ? token: bstr .size (0..8192),\x0A  ? cert_deadline_ms: uint64,\x0A}\x0A\x0A; [SPEC TRANSPORT \xC2\xA78.4.3.4; PLAN-C3] Inputs for TargetCore to build\x0A; `logos.transport.open-provider-proof-context` once the new provider TLS\x0A; connection yields its RFC 9266 `provider_channel_binding` and export the\x0A; 32-byte proof from `control_conn_id`.\x0Alcn.rch_open_proof = {\x0A  admission: bstr .size (1..1024),\x0A  export_ref: bstr .size (1..4096),\x0A  route: tstr .size (1..128),\x0A  access: bstr .size (1..65536),\x0A  raw_ticket: bstr .size 32,\x0A}\x0A\x0A; [5-7a-4; G416; RUN-0532, RUN-0535, TRN-0209, TRN-0222, TRN-0231] logosd to a\x0A; target process: open one outbound TLS connection to host:port, authenticate\x0A; the peer as this process\'s target Runtime, obtain RFC 9266 `tls-exporter`,\x0A; send `hello` (carrying the one-time remote route ticket, or built from\x0A; `open_proof` under Open Admission), validate the Hello answer (module ==\x0A; provider, empty token, schema == expected_root), and bind `local_ticket`\x0A; (one-time) on fd 4 to this TLS connection and its channel binding. Answers\x0A; `session_ready` or `open_failed`.\x0Alcn.rch_open_session = {\x0A  kind: \"open_session\",\x0A  id: uint64,\x0A  host: tstr .size (1..256),\x0A  port: uint16,\x0A  ? server_name: tstr .size (1..255),\x0A  provider: tstr .size (1..64),\x0A  expected_root: bstr .size 32,\x0A  hello: bstr .size (0..65536),\x0A  local_ticket: bstr .size 32,\x0A  ? profile: tstr .size (1..128),\x0A  ? control_conn_id: uint64,\x0A  ? open_proof: lcn.rch_open_proof,\x0A}\x0A\x0Alcn.rch_session_ready = {\x0A  kind: \"session_ready\",\x0A  id: uint64,\x0A  ? cert_deadline_ms: uint64,\x0A}\x0A\x0A; [5-7a-4; IFC-0941, RUN-0508] The target process\'s refusal of `open_rc` or\x0A; `open_session`: `code` is the ErrorCode ordinal (preserving authentication,\x0A; version-mismatch, protocol or transport failure class).\x0Alcn.rch_open_failed = {\x0A  kind: \"open_failed\",\x0A  id: uint64,\x0A  code: uint8,\x0A  message: tstr .size (0..512),\x0A}\x0A\x0A; [G413, G414] A listener process to logosd: the first frame of connection id\x0A; (the process\'s own number) from the peer the TLS handshake authenticated as\x0A; runtime, under revision, its 32-byte tls-exporter binding (RFC 9266), and\x0A; the frame\'s body: a Hello for Runtime Control or for a provider session.\x0A; logosd answers hello_admit or hello_refuse; until then the process reads\x0A; nothing more from that connection. The binding is never logged or kept past\x0A; the connection.\x0Alcn.rch_hello_judge = {\x0A  kind: \"hello_judge\",\x0A  id: uint64,\x0A  runtime: tstr .size (0..128),\x0A  revision: uint64,\x0A  binding: bstr .size 32,\x0A  hello: bstr .size (0..16842752),\x0A  ? cert_deadline_ms: uint64,\x0A}\x0A\x0A; Without leg (Runtime Control): response is the frame body to send (the Hello\x0A; response). From then on the process relays each frame of the connection as\x0A; rc_in.\x0A; [G414] With leg (a provider session, its ticket redeemed): the process\x0A; connects to the provider\'s local endpoint at path, sends hello there as the\x0A; first frame, and from then on relays every frame of the connection to the\x0A; leg and every frame of the leg back to the connection, the leg\'s answer to\x0A; hello first; neither reaches logosd. The end of either ends both, and the\x0A; process reports conn_closed. response is then the ProtocolError to send\x0A; when the leg cannot be opened. hello carries a one-time local ticket: it is\x0A; sent only on the leg and never logged.\x0Alcn.rch_hello_admit = {\x0A  kind: \"hello_admit\",\x0A  id: uint64,\x0A  response: bstr .size (1..16842752),\x0A  ? leg: lcn.rch_leg,\x0A}\x0A\x0Alcn.rch_leg = {\x0A  path: tstr .size (1..1024),\x0A  hello: bstr .size (1..65536),\x0A}\x0A\x0A; response: the ProtocolError frame body to send, or empty to send nothing (the\x0A; peer refused first); the process then closes the connection.\x0Alcn.rch_hello_refuse = {\x0A  kind: \"hello_refuse\",\x0A  id: uint64,\x0A  response: bstr .size (0..16842752),\x0A}\x0A\x0A; [G413] One frame of an admitted Runtime Control connection, relayed as it\x0A; came; logosd answers with zero or more rc_out frames for it, and close\x0A; when the connection must end (its listener disabled, Runtime Control off, a\x0A; framing fault).\x0Alcn.rch_rc_in = {\x0A  kind: \"rc_in\",\x0A  id: uint64,\x0A  frame: bstr .size (1..16842752),\x0A}\x0A\x0Alcn.rch_rc_out = {\x0A  kind: \"rc_out\",\x0A  id: uint64,\x0A  frame: bstr .size (1..16842752),\x0A}\x0A\x0A; logosd to the process: end connection id (no further frame is sent on it),\x0A; and its leg with it.\x0Alcn.rch_close_conn = {\x0A  kind: \"close_conn\",\x0A  id: uint64,\x0A}\x0A\x0A; The process to logosd: connection id ended.\x0Alcn.rch_conn_closed = {\x0A  kind: \"conn_closed\",\x0A  id: uint64,\x0A}\x0A\x0A; [RUN-0587; G571] A listener process to logosd: count handshakes that failed\x0A; for the fold key (cause, step) since its last report of that key; for\x0A; over_bound, count connections closed unread over max_handshakes or\x0A; max_connections, where no handshake began. step is the TLS verifier\'s\x0A; (transport/tls/verify.nim) and comes with authentication (0: no\x0A; certificate; 1, 2, 4 to 9; 10: a failure after the certificate passed the\x0A; check) and enrollment (3) only. The message names no peer: no handshake that\x0A; fails authenticates one, and an address is no identity (TRANSPORT l.1254).\x0A; The process sends a key\'s first failure at once, then folds later ones into\x0A; a window of 1 s that doubles to 60 s while the key keeps failing\x0A; (remote/failfold.nim). logosd ends the process on a count of 0, a step over\x0A; 10, or a step its cause does not take or lacks (an integer range has no\x0A; Logos mapping here); it records each report and changes nothing else, while\x0A; listening or stopping.\x0Alcn.rch_handshake_failed = {\x0A  kind: \"handshake_failed\",\x0A  cause: \"authentication\" / \"enrollment\" / \"version_mismatch\" / \"timeout\" / \"tls\" / \"local\" / \"over_bound\",\x0A  ? step: uint8,\x0A  count: uint64,\x0A}\x0A\x0A; [SPEC TRANSPORT \xC2\xA78.4.3.4; PLAN-C3] logosd to the listener process holding a\x0A; live Open Admission Control TLS connection: derive the 32-byte RFC 8446 \xC2\xA77.5\x0A; exporter proof (`EXPERIMENTAL-Logos-Open-Provider-v1`) using `context`\x0A; (BLAKE3-256 of deterministic-CBOR `open-provider-proof-context`).\x0Alcn.rch_export_key = {\x0A  kind: \"export_key\",\x0A  id: uint64,\x0A  conn_id: uint64,\x0A  context: bstr .size 32,\x0A}\x0A\x0Alcn.rch_exported_key = {\x0A  kind: \"exported_key\",\x0A  id: uint64,\x0A  ok: bool,\x0A  ? key: bstr .size 32,\x0A}\x0A\x0A; logosd to the process: stop accepting, send what is queued, and exit.\x0Alcn.rch_stop = {\x0A  kind: \"stop\",\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.remote-carrier.v1: the private control channel between logosd\x0A; and one remote process (logos_remote, Tier 5 step 5-7a-2), and between logosd\x0A; and its key holder (logos_keyholder) (DECISIONS G410, G411; Tier 5 step\x0A; 5-7a-1). Never in a public record, a store or a configuration file. No module\x0A; payload crosses it: what it carries is control (5-7a plan \xC2\xA73.16).\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; lcn.rch_message (remote/carrier.nim). Its kind fixes its lane:\x0A;   lane 0, control:   snapshot, test_key, listen, target_init, hello_admit,\x0A;                      hello_refuse, open_rc, open_session, rc_out, rc_taken,\x0A;                      close_conn, stop (to the remote process) /\x0A;                      listening, target_ready, hello_judge, rc_opened,\x0A;                      session_ready, open_failed, rc_in, conn_closed,\x0A;                      handshake_failed\x0A;   lane 1, signing:   sign (from the remote process) / signed, sign_refused\x0A;   the key holder\'s:  holder_sign (from logosd) / signed, sign_refused\x0A; A provider session (step 5-7a-3; G414) uses the same messages: its\x0A; hello_admit names the local leg. Step 5-7a-4 adds the target-side messages\x0A; (target_init, target_ready, open_rc, rc_opened, open_session, session_ready,\x0A; open_failed; G416, G572).\x0A; A frame that does not decode to one message, or one a side does not expect,\x0A; ends the channel, and the process with it.\x0A;\x0A; Each side numbers its own requests (id); a reply names the request it\x0A; answers. A sign request names no role: the role is the one logosd fixed for\x0A; the process (a listener process signs as a TLS server, a target process as a\x0A; client), and logosd names it to the key holder.\x0A\x0Alcn.rch_message =\x0A  lcn.rch_snapshot /\x0A  lcn.rch_test_key /\x0A  lcn.rch_sign /\x0A  lcn.rch_holder_sign /\x0A  lcn.rch_signed /\x0A  lcn.rch_sign_refused /\x0A  lcn.rch_listen /\x0A  lcn.rch_listening /\x0A  lcn.rch_target_init /\x0A  lcn.rch_target_ready /\x0A  lcn.rch_open_rc /\x0A  lcn.rch_rc_opened /\x0A  lcn.rch_open_session /\x0A  lcn.rch_session_ready /\x0A  lcn.rch_open_failed /\x0A  lcn.rch_hello_judge /\x0A  lcn.rch_hello_admit /\x0A  lcn.rch_hello_refuse /\x0A  lcn.rch_rc_in /\x0A  lcn.rch_rc_out /\x0A  lcn.rch_rc_taken /\x0A  lcn.rch_close_conn /\x0A  lcn.rch_conn_closed /\x0A  lcn.rch_handshake_failed /\x0A  lcn.rch_export_key /\x0A  lcn.rch_exported_key /\x0A  lcn.rch_stop\x0A\x0A; The trust snapshot of this logosd start (owner decision B3; DECISIONS G324,\x0A; G408): the remote trust-anchor set at its revision, each anchor named by its\x0A; identifier in lowercase hex, and the current logos.remote.tls-tcp record of\x0A; each enrolled Runtime. Sent once, first, and never changed afterwards.\x0Alcn.rch_snapshot = {\x0A  kind: \"snapshot\",\x0A  revision: uint64,\x0A  anchors: [* lcn.rch_anchor],\x0A  records: [* lcn.rch_record],\x0A}\x0A\x0Alcn.rch_anchor = {\x0A  id: tstr .size (1..128),\x0A  certificate: bstr .size (1..16384),\x0A}\x0A\x0A; status active: anchor and one or two ML-DSA-65 SPKIs (RFC 9881, ~1974 B);\x0A; revoked: no key; conflicting: every key the conflicting records name.\x0Alcn.rch_record = {\x0A  runtime_instance_id: tstr .size 36,\x0A  ? profile: tstr .size (1..128),\x0A  revision: uint64,\x0A  status: \"active\" / \"revoked\" / \"conflicting\",\x0A  ? anchor: tstr .size (1..128),\x0A  keys: [* bstr .size (1..8192)],\x0A}\x0A\x0A; remote.signing = \"process-copy\" only, which a logosd accepts only when built\x0A; with -d:logosTestSigning: the ML-DSA-65 TLS key for the process to sign with\x0A; itself (owner decision B1: tests only). A process built without that define\x0A; takes this message as the channel\'s end.\x0Alcn.rch_test_key = {\x0A  kind: \"test_key\",\x0A  pkcs8: bstr .size (1..8192),\x0A}\x0A\x0A; One TLS 1.3 CertificateVerify input to sign with the Runtime\'s TLS key\x0A; (transport/tls/signing.nim checkSignInput): alg is the TLS SignatureScheme.\x0Alcn.rch_sign = {\x0A  kind: \"sign\",\x0A  id: uint64,\x0A  alg: uint16,\x0A  input: bstr .size (1..256),\x0A}\x0A\x0A; logosd to its key holder: a sign request relayed unchanged, under logosd\'s own\x0A; id, with the role logosd fixed for the process that asked.\x0Alcn.rch_holder_sign = {\x0A  kind: \"holder_sign\",\x0A  id: uint64,\x0A  role: \"client\" / \"server\",\x0A  alg: uint16,\x0A  input: bstr .size (1..256),\x0A}\x0A\x0A; An ML-DSA-65 signature (3309 bytes).\x0Alcn.rch_signed = {\x0A  kind: \"signed\",\x0A  id: uint64,\x0A  signature: bstr .size (1..4096),\x0A}\x0A\x0A; refused: the signer will not sign this input (checkSignInput, the rate\x0A; limit); unavailable: no signer could answer.\x0Alcn.rch_sign_refused = {\x0A  kind: \"sign_refused\",\x0A  id: uint64,\x0A  reason: \"refused\" / \"unavailable\",\x0A}\x0A\x0A; [5-7a-2; G411] logosd to a listener process, once, after the snapshot (and\x0A; the test key): what it serves. Its TCP listener is fd 4, which logosd bound;\x0A; certificate is the Runtime\'s TLS certificate (DER), whose key the process\x0A; never holds unless the test copy gave it. The limits are the TLS carrier\'s\x0A; (transport/tls/params.nim), which the process checks as its own. It answers\x0A; listening once it accepts.\x0Alcn.rch_listen = {\x0A  kind: \"listen\",\x0A  certificate: bstr .size (1..16384),\x0A  limits: lcn.rch_tls_limits,\x0A  ? profile: tstr .size (1..128),\x0A}\x0A\x0Alcn.rch_tls_limits = {\x0A  handshake_timeout_ms: uint64,\x0A  max_handshakes: uint64,\x0A  max_connections: uint64,\x0A  read_bound: uint64,\x0A  write_bound: uint64,\x0A  frame_limit: uint64,\x0A  peer_frame_limit: uint64,\x0A  close_wait_ms: uint64,\x0A  keep_alive_idle_ms: uint64,\x0A  keep_alive_interval_ms: uint64,\x0A  keep_alive_probes: uint64,\x0A  unacknowledged_ms: uint64,\x0A}\x0A\x0Alcn.rch_listening = {\x0A  kind: \"listening\",\x0A}\x0A\x0A; [5-7a-4; G416, G572] logosd to a target process, once, after the snapshot\x0A; (and the test key): the remote Runtime this process authenticates every\x0A; outbound TLS connection as (`runtime`), this Runtime\'s TLS certificate\x0A; (DER), and the TLS limits. Its local-leg unix-stream listener is fd 4,\x0A; which logosd created and validated (`createEndpoint`, `validateEndpoint`).\x0A; It answers `target_ready` once fd 4 is adopted and serving.\x0Alcn.rch_target_init = {\x0A  kind: \"target_init\",\x0A  runtime: tstr .size 36,\x0A  certificate: bstr .size (1..16384),\x0A  limits: lcn.rch_tls_limits,\x0A}\x0A\x0Alcn.rch_target_ready = {\x0A  kind: \"target_ready\",\x0A}\x0A\x0A; [5-7a-4; G416, G572; RUN-0339, RUN-0341, RUN-0508, IFC-0497] logosd to a\x0A; target process: open one outbound TLS connection to host:port, authenticate\x0A; the peer as this process\'s target Runtime, send `hello` (carrying the\x0A; consumer\'s module_instance_address token), and validate the Hello answer\x0A; (module logos_runtime_control, empty token, schema == expected_root).\x0A; `once` marks G572\'s once-only connection for a post-release forwarded\x0A; renew_route or close_route. Answers `rc_opened` or `open_failed`.\x0Alcn.rch_open_rc = {\x0A  kind: \"open_rc\",\x0A  id: uint64,\x0A  host: tstr .size (1..256),\x0A  port: uint16,\x0A  ? server_name: tstr .size (1..255),\x0A  expected_root: bstr .size 32,\x0A  hello: bstr .size (1..65536),\x0A  once: bool,\x0A  ? profile: tstr .size (1..128),\x0A  ? expected_export: bstr .size (1..8192),\x0A}\x0A\x0Alcn.rch_rc_opened = {\x0A  kind: \"rc_opened\",\x0A  id: uint64,\x0A  ? token: bstr .size (0..8192),\x0A  ? cert_deadline_ms: uint64,\x0A}\x0A\x0A; [SPEC TRANSPORT \xC2\xA78.4.3.4; PLAN-C3] Inputs for TargetCore to build\x0A; `logos.transport.open-provider-proof-context` once the new provider TLS\x0A; connection yields its RFC 9266 `provider_channel_binding` and export the\x0A; 32-byte proof from `control_conn_id`.\x0Alcn.rch_open_proof = {\x0A  admission: bstr .size (1..1024),\x0A  export_ref: bstr .size (1..4096),\x0A  route: tstr .size (1..128),\x0A  access: bstr .size (1..65536),\x0A  raw_ticket: bstr .size 32,\x0A}\x0A\x0A; [5-7a-4; G416; RUN-0532, RUN-0535, TRN-0209, TRN-0222, TRN-0231] logosd to a\x0A; target process: open one outbound TLS connection to host:port, authenticate\x0A; the peer as this process\'s target Runtime, obtain RFC 9266 `tls-exporter`,\x0A; send `hello` (carrying the one-time remote route ticket, or built from\x0A; `open_proof` under Open Admission), validate the Hello answer (module ==\x0A; provider, empty token, schema == expected_root), and bind `local_ticket`\x0A; (one-time) on fd 4 to this TLS connection and its channel binding. Answers\x0A; `session_ready` or `open_failed`.\x0Alcn.rch_open_session = {\x0A  kind: \"open_session\",\x0A  id: uint64,\x0A  host: tstr .size (1..256),\x0A  port: uint16,\x0A  ? server_name: tstr .size (1..255),\x0A  provider: tstr .size (1..64),\x0A  expected_root: bstr .size 32,\x0A  hello: bstr .size (0..65536),\x0A  local_ticket: bstr .size 32,\x0A  ? profile: tstr .size (1..128),\x0A  ? control_conn_id: uint64,\x0A  ? open_proof: lcn.rch_open_proof,\x0A}\x0A\x0Alcn.rch_session_ready = {\x0A  kind: \"session_ready\",\x0A  id: uint64,\x0A  ? cert_deadline_ms: uint64,\x0A}\x0A\x0A; [5-7a-4; IFC-0941, RUN-0508] The target process\'s refusal of `open_rc` or\x0A; `open_session`: `code` is the ErrorCode ordinal (preserving authentication,\x0A; version-mismatch, protocol or transport failure class).\x0Alcn.rch_open_failed = {\x0A  kind: \"open_failed\",\x0A  id: uint64,\x0A  code: uint8,\x0A  message: tstr .size (0..512),\x0A}\x0A\x0A; [G413, G414] A listener process to logosd: the first frame of connection id\x0A; (the process\'s own number) from the peer the TLS handshake authenticated as\x0A; runtime, under revision, its 32-byte tls-exporter binding (RFC 9266), and\x0A; the frame\'s body: a Hello for Runtime Control or for a provider session.\x0A; logosd answers hello_admit or hello_refuse; until then the process reads\x0A; nothing more from that connection. The binding is never logged or kept past\x0A; the connection.\x0Alcn.rch_hello_judge = {\x0A  kind: \"hello_judge\",\x0A  id: uint64,\x0A  runtime: tstr .size (0..128),\x0A  revision: uint64,\x0A  binding: bstr .size 32,\x0A  hello: bstr .size (0..16842752),\x0A  ? cert_deadline_ms: uint64,\x0A}\x0A\x0A; Without leg (Runtime Control): response is the frame body to send (the Hello\x0A; response). From then on the process relays each frame of the connection as\x0A; rc_in.\x0A; [G414] With leg (a provider session, its ticket redeemed): the process\x0A; connects to the provider\'s local endpoint at path, sends hello there as the\x0A; first frame, and from then on relays every frame of the connection to the\x0A; leg and every frame of the leg back to the connection, the leg\'s answer to\x0A; hello first; neither reaches logosd. The end of either ends both, and the\x0A; process reports conn_closed. response is then the ProtocolError to send\x0A; when the leg cannot be opened. hello carries a one-time local ticket: it is\x0A; sent only on the leg and never logged.\x0Alcn.rch_hello_admit = {\x0A  kind: \"hello_admit\",\x0A  id: uint64,\x0A  response: bstr .size (1..16842752),\x0A  ? leg: lcn.rch_leg,\x0A}\x0A\x0Alcn.rch_leg = {\x0A  path: tstr .size (1..1024),\x0A  hello: bstr .size (1..65536),\x0A}\x0A\x0A; response: the ProtocolError frame body to send, or empty to send nothing (the\x0A; peer refused first); the process then closes the connection.\x0Alcn.rch_hello_refuse = {\x0A  kind: \"hello_refuse\",\x0A  id: uint64,\x0A  response: bstr .size (0..16842752),\x0A}\x0A\x0A; [G413] One frame of an admitted Runtime Control connection, relayed as it\x0A; came; logosd answers with zero or more rc_out frames for it, and close\x0A; when the connection must end (its listener disabled, Runtime Control off, a\x0A; framing fault).\x0Alcn.rch_rc_in = {\x0A  kind: \"rc_in\",\x0A  id: uint64,\x0A  frame: bstr .size (1..16842752),\x0A}\x0A\x0Alcn.rch_rc_out = {\x0A  kind: \"rc_out\",\x0A  id: uint64,\x0A  frame: bstr .size (1..16842752),\x0A}\x0A\x0A; logosd to an Open Admission listener\'s process: the last rc_in of connection\x0A; id is dealt with, and its next frame may be read. Sent once for each rc_in, at\x0A; once or, while the Runtime holds more of the connection\'s requests than\x0A; remote.open_admission.pending_request_bytes, once it holds less. So of each\x0A; such connection one frame at most is on its way.\x0Alcn.rch_rc_taken = {\x0A  kind: \"rc_taken\",\x0A  id: uint64,\x0A}\x0A\x0A; logosd to the process: end connection id (no further frame is sent on it),\x0A; and its leg with it.\x0Alcn.rch_close_conn = {\x0A  kind: \"close_conn\",\x0A  id: uint64,\x0A}\x0A\x0A; The process to logosd: connection id ended.\x0Alcn.rch_conn_closed = {\x0A  kind: \"conn_closed\",\x0A  id: uint64,\x0A}\x0A\x0A; [RUN-0587; G571] A listener process to logosd: count handshakes that failed\x0A; for the fold key (cause, step) since its last report of that key; for\x0A; over_bound, count connections closed unread over max_handshakes or\x0A; max_connections, where no handshake began. step is the TLS verifier\'s\x0A; (transport/tls/verify.nim) and comes with authentication (0: no\x0A; certificate; 1, 2, 4 to 9; 10: a failure after the certificate passed the\x0A; check) and enrollment (3) only. The message names no peer: no handshake that\x0A; fails authenticates one, and an address is no identity (TRANSPORT l.1254).\x0A; The process sends a key\'s first failure at once, then folds later ones into\x0A; a window of 1 s that doubles to 60 s while the key keeps failing\x0A; (remote/failfold.nim). logosd ends the process on a count of 0, a step over\x0A; 10, or a step its cause does not take or lacks (an integer range has no\x0A; Logos mapping here); it records each report and changes nothing else, while\x0A; listening or stopping.\x0Alcn.rch_handshake_failed = {\x0A  kind: \"handshake_failed\",\x0A  cause: \"authentication\" / \"enrollment\" / \"version_mismatch\" / \"timeout\" / \"tls\" / \"local\" / \"over_bound\",\x0A  ? step: uint8,\x0A  count: uint64,\x0A}\x0A\x0A; [SPEC TRANSPORT \xC2\xA78.4.3.4; PLAN-C3] logosd to the listener process holding a\x0A; live Open Admission Control TLS connection: derive the 32-byte RFC 8446 \xC2\xA77.5\x0A; exporter proof (`EXPERIMENTAL-Logos-Open-Provider-v1`) using `context`\x0A; (BLAKE3-256 of deterministic-CBOR `open-provider-proof-context`).\x0Alcn.rch_export_key = {\x0A  kind: \"export_key\",\x0A  id: uint64,\x0A  conn_id: uint64,\x0A  context: bstr .size 32,\x0A}\x0A\x0Alcn.rch_exported_key = {\x0A  kind: \"exported_key\",\x0A  id: uint64,\x0A  ok: bool,\x0A  ? key: bstr .size 32,\x0A}\x0A\x0A; logosd to the process: stop accepting, send what is queued, and exit.\x0Alcn.rch_stop = {\x0A  kind: \"stop\",\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -151,6 +151,7 @@ type
     lcn_Rch_rc_in
     lcn_Rch_rc_opened
     lcn_Rch_rc_out
+    lcn_Rch_rc_taken
     lcn_Rch_session_ready
     lcn_Rch_sign
     lcn_Rch_sign_refused
@@ -197,6 +198,8 @@ type
       arm_lcn_Rch_rc_opened*: LcnRchRcOpened
     of LcnRchMessageKind.lcn_Rch_rc_out:
       arm_lcn_Rch_rc_out*: LcnRchRcOut
+    of LcnRchMessageKind.lcn_Rch_rc_taken:
+      arm_lcn_Rch_rc_taken*: LcnRchRcTaken
     of LcnRchMessageKind.lcn_Rch_session_ready:
       arm_lcn_Rch_session_ready*: LcnRchSessionReady
     of LcnRchMessageKind.lcn_Rch_sign:
@@ -270,6 +273,10 @@ type
     frame*: seq[byte]
     id*: uint64
     kind*: string = "rc_out"
+
+  LcnRchRcTaken* = object
+    id*: uint64
+    kind*: string = "rc_taken"
 
   LcnRchRecordStatusChoiceKind* {.pure.} = enum
     Active
@@ -453,6 +460,10 @@ proc toCbor*(x: LcnRchRcOut): CborValue
 proc fromChecked*(T: type LcnRchRcOut, v: CborValue): LcnRchRcOut
 proc stepEncLcnRchRcOut*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnRchRcOut*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnRchRcTaken): CborValue
+proc fromChecked*(T: type LcnRchRcTaken, v: CborValue): LcnRchRcTaken
+proc stepEncLcnRchRcTaken*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnRchRcTaken*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnRchRecord): CborValue
 proc fromChecked*(T: type LcnRchRecord, v: CborValue): LcnRchRecord
 proc toCbor*(x: LcnRchRecordStatusChoice): CborValue
@@ -1048,6 +1059,8 @@ proc stepEncLcnRchMessage*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     w.later(stepEncLcnRchRcOpened, addr x.arm_lcn_Rch_rc_opened, addr dst[])
   of LcnRchMessageKind.lcn_Rch_rc_out:
     w.later(stepEncLcnRchRcOut, addr x.arm_lcn_Rch_rc_out, addr dst[])
+  of LcnRchMessageKind.lcn_Rch_rc_taken:
+    w.later(stepEncLcnRchRcTaken, addr x.arm_lcn_Rch_rc_taken, addr dst[])
   of LcnRchMessageKind.lcn_Rch_session_ready:
     w.later(stepEncLcnRchSessionReady, addr x.arm_lcn_Rch_session_ready, addr dst[])
   of LcnRchMessageKind.lcn_Rch_sign:
@@ -1092,60 +1105,63 @@ proc stepDecLcnRchMessage*(w: var DecWork, v: CborValue, dst: pointer) =
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_open_rc)
     w.later(stepDecLcnRchOpenRc, v, addr r.arm_lcn_Rch_open_rc)
   of 7:
+    r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_rc_taken)
+    w.later(stepDecLcnRchRcTaken, v, addr r.arm_lcn_Rch_rc_taken)
+  of 8:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_snapshot)
     w.later(stepDecLcnRchSnapshot, v, addr r.arm_lcn_Rch_snapshot)
-  of 8:
+  of 9:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_test_key)
     w.later(stepDecLcnRchTestKey, v, addr r.arm_lcn_Rch_test_key)
-  of 9:
+  of 10:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_listening)
     w.later(stepDecLcnRchListening, v, addr r.arm_lcn_Rch_listening)
-  of 10:
+  of 11:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_rc_opened)
     w.later(stepDecLcnRchRcOpened, v, addr r.arm_lcn_Rch_rc_opened)
-  of 11:
+  of 12:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_close_conn)
     w.later(stepDecLcnRchCloseConn, v, addr r.arm_lcn_Rch_close_conn)
-  of 12:
+  of 13:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_export_key)
     w.later(stepDecLcnRchExportKey, v, addr r.arm_lcn_Rch_export_key)
-  of 13:
+  of 14:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_conn_closed)
     w.later(stepDecLcnRchConnClosed, v, addr r.arm_lcn_Rch_conn_closed)
-  of 14:
+  of 15:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_hello_admit)
     w.later(stepDecLcnRchHelloAdmit, v, addr r.arm_lcn_Rch_hello_admit)
-  of 15:
+  of 16:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_hello_judge)
     w.later(stepDecLcnRchHelloJudge, v, addr r.arm_lcn_Rch_hello_judge)
-  of 16:
+  of 17:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_holder_sign)
     w.later(stepDecLcnRchHolderSign, v, addr r.arm_lcn_Rch_holder_sign)
-  of 17:
+  of 18:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_open_failed)
     w.later(stepDecLcnRchOpenFailed, v, addr r.arm_lcn_Rch_open_failed)
-  of 18:
+  of 19:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_target_init)
     w.later(stepDecLcnRchTargetInit, v, addr r.arm_lcn_Rch_target_init)
-  of 19:
+  of 20:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_exported_key)
     w.later(stepDecLcnRchExportedKey, v, addr r.arm_lcn_Rch_exported_key)
-  of 20:
+  of 21:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_hello_refuse)
     w.later(stepDecLcnRchHelloRefuse, v, addr r.arm_lcn_Rch_hello_refuse)
-  of 21:
+  of 22:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_open_session)
     w.later(stepDecLcnRchOpenSession, v, addr r.arm_lcn_Rch_open_session)
-  of 22:
+  of 23:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_sign_refused)
     w.later(stepDecLcnRchSignRefused, v, addr r.arm_lcn_Rch_sign_refused)
-  of 23:
+  of 24:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_target_ready)
     w.later(stepDecLcnRchTargetReady, v, addr r.arm_lcn_Rch_target_ready)
-  of 24:
+  of 25:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_session_ready)
     w.later(stepDecLcnRchSessionReady, v, addr r.arm_lcn_Rch_session_ready)
-  of 25:
+  of 26:
     r[] = LcnRchMessage(kind: LcnRchMessageKind.lcn_Rch_handshake_failed)
     w.later(stepDecLcnRchHandshakeFailed, v, addr r.arm_lcn_Rch_handshake_failed)
   else:
@@ -1490,6 +1506,31 @@ proc toCbor*(x: LcnRchRcOut): CborValue =
 proc fromChecked*(T: type LcnRchRcOut, v: CborValue): LcnRchRcOut =
   var r: LcnRchRcOut
   runDec(stepDecLcnRchRcOut, v, addr r)
+  r
+
+proc stepEncLcnRchRcTaken*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnRchRcTaken](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](2))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("id")
+  node.entries[k].value = cbor(uint64(x.id))
+  inc k
+  node.entries[k].key = cbor("kind")
+  node.entries[k].value = cbor("rc_taken")
+  inc k
+
+proc stepDecLcnRchRcTaken*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnRchRcTaken](dst)
+  r[] = LcnRchRcTaken()
+  r.id = uint64(v.lookup("id").get.uint)
+
+proc toCbor*(x: LcnRchRcTaken): CborValue =
+  runEnc(stepEncLcnRchRcTaken, addr x)
+
+proc fromChecked*(T: type LcnRchRcTaken, v: CborValue): LcnRchRcTaken =
+  var r: LcnRchRcTaken
+  runDec(stepDecLcnRchRcTaken, v, addr r)
   r
 
 proc stepEncLcnRchRecordStatusChoice*(w: var EncWork, src: pointer, dst: ptr CborValue) =
@@ -2239,6 +2280,20 @@ proc encode*(x: LcnRchRcOut): Result[seq[byte], string] =
 proc decode*(T: type LcnRchRcOut, data: openArray[byte]): Result[LcnRchRcOut, string] =
   ## One deterministic-CBOR `lcn.rch_rc_out` value.
   let v = ?generatedSchema().decodeChecked("lcn.rch_rc_out", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnRchRcTaken, v: CborValue): Result[LcnRchRcTaken, string] =
+  ## A value checked against `lcn.rch_rc_taken`.
+  ?generatedSchema().check("lcn.rch_rc_taken", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnRchRcTaken): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.rch_rc_taken`.
+  generatedSchema().encodeChecked("lcn.rch_rc_taken", toCbor(x))
+
+proc decode*(T: type LcnRchRcTaken, data: openArray[byte]): Result[LcnRchRcTaken, string] =
+  ## One deterministic-CBOR `lcn.rch_rc_taken` value.
+  let v = ?generatedSchema().decodeChecked("lcn.rch_rc_taken", data)
   ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnRchRecord, v: CborValue): Result[LcnRchRecord, string] =

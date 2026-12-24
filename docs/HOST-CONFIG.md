@@ -315,6 +315,7 @@ lcn.app_open_admission = {
   ? diagnostic_lines: uint32,
   ? diagnostic_interval_ms: uint32,
   ? diagnostics_kept: uint32,
+  ? pending_request_bytes: uint32,
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.
@@ -1258,6 +1259,7 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   | `diagnostic_lines` | 16 | 1–1,024 | things these consumers cause that are diagnostics of their own; what follows is counted |
   | `diagnostic_interval_ms` | 60,000 | 1,000–3,600,000 | one diagnostic for all that was counted in so long |
   | `diagnostics_kept` | 256 | 16–4,096 | their diagnostics kept for observation, apart from the 4,096 of everything else; the oldest goes first |
+  | `pending_request_bytes` | 65,536 | 1,024–16,777,216 | the Runtime Control requests of one admission that wait or run, each counted with 1 KiB of its own; past it nothing more is read from its connection until enough of them have ended |
 
   When an admission ends, its replay answers, its ended routes and its cached decisions go with it; only
   audit records stay. A route holds one unused ticket at a time: `renew_route` ends the one before, which

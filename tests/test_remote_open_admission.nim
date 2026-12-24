@@ -2109,6 +2109,68 @@ when defined(posix) or defined(windows):
       check admitted
       waitFor late.close()
 
+    proc rcCaller(): CallerConn =
+      ## The caller's side of a Runtime Control connection past its Hello.
+      let docs = rcDocuments()
+      let set =
+        acceptContractSet(docs[0], docs[1], docs[2], AcceptOptions(system: true)).tryGet
+      callerConn(boundary(set, set.primary.root).tryGet)
+
+    test "[TRN-0378] [TRN-0379] the Runtime holds a caller's Runtime Control requests up to pending_request_bytes and the one that passes it, however fast they come; every one is answered, and small ones wait for nothing":
+      const
+        Size = 1024 * 1024
+        Many = 12
+      resetFake()
+      let p = newOpenPair(dstFakeCa = true)
+      defer:
+        setCloseRouteDelayForTests(0)
+        p.close()
+      let s = p.sentOpenHello()
+      check s.openAnswer().get.kind == mkHello
+      var conn = rcCaller()
+      proc ask(conn: var CallerConn, route: string, padding = 0): seq[byte] =
+        ## A `close_route`; with `padding`, one whose route is longer than its
+        ## schema allows, which no stranger checks before it sends it.
+        proc params(route: string): CborValue =
+          parseDiag("{\"route\": \"" & route & "\"}").tryGet
+
+        let sent = session.request(conn, "close_route", params(route)).tryGet[1]
+        if padding == 0:
+          return sent
+        var m = envelope.decodeMessage(sent, defaultLimits().payloadDepth).tryGet
+        m.request.params = params("r".repeat(padding))
+        envelope.encodeMessage(m).tryGet
+
+      # Each takes a while on a worker, as on a loaded Runtime.
+      setCloseRouteDelayForTests(200)
+      discard mostHeldForTests()
+      var writes: seq[Future[Result[void, string]].Raising([CancelledError])]
+      for i in 1 .. Many:
+        writes.add(s.writeFrame(conn.ask("r" & $i, padding = Size)))
+      proc answers(n: int): seq[uint64] =
+        while result.len < n:
+          let frame = (waitFor s.readFrame().wait(chronos.seconds(60 * Slow))).valueOr:
+            break
+          if frame.isNone:
+            break
+          let m =
+            envelope.decodeMessage(frame.get.body, defaultLimits().payloadDepth).tryGet
+          doAssert m.kind == mkResponse
+          if m.response.id notin result:
+            result.add(m.response.id)
+
+      check answers(Many).len == Many
+      for w in writes:
+        check (waitFor w).isOk
+      check mostHeldForTests() in Size .. 64 * 1024 + Size + 2 * 1024
+
+      # Within the limit they all run at once: a Cancel for one could be read.
+      for i in 1 .. 20:
+        check (waitFor s.writeFrame(conn.ask("r" & $i))).isOk
+      check answers(20).len == 20
+      check mostHeldForTests() > 10 * 1024
+      waitFor s.close()
+
     test "[CAP-0523] [CAP-0525] [CAP-0526] [CAP-0527] [RUN-1278] [RUN-1279] [RUN-1287] [RUN-1297] [RUN-1298] [RUN-1299] [RUN-1300] [RUN-1329] [SPEC RUNTIME §9.3.9.2] [PLAN-C4] association sharing, conflicting-address NOT_READY with 0 accepts, Control keepalive after binding release, CA §8 non-extending re-evaluation, and exact revocation causes":
       # Part A: Sharing + Conflicting-address NOT_READY with 0 network accepts
       #         (Planted Negative Control #5) + Control keepalive after binding release!

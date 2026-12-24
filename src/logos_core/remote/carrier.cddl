@@ -7,8 +7,8 @@
 ; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR
 ; lcn.rch_message (remote/carrier.nim). Its kind fixes its lane:
 ;   lane 0, control:   snapshot, test_key, listen, target_init, hello_admit,
-;                      hello_refuse, open_rc, open_session, rc_out, close_conn,
-;                      stop (to the remote process) /
+;                      hello_refuse, open_rc, open_session, rc_out, rc_taken,
+;                      close_conn, stop (to the remote process) /
 ;                      listening, target_ready, hello_judge, rc_opened,
 ;                      session_ready, open_failed, rc_in, conn_closed,
 ;                      handshake_failed
@@ -47,6 +47,7 @@ lcn.rch_message =
   lcn.rch_hello_refuse /
   lcn.rch_rc_in /
   lcn.rch_rc_out /
+  lcn.rch_rc_taken /
   lcn.rch_close_conn /
   lcn.rch_conn_closed /
   lcn.rch_handshake_failed /
@@ -313,6 +314,16 @@ lcn.rch_rc_out = {
   kind: "rc_out",
   id: uint64,
   frame: bstr .size (1..16842752),
+}
+
+; logosd to an Open Admission listener's process: the last rc_in of connection
+; id is dealt with, and its next frame may be read. Sent once for each rc_in, at
+; once or, while the Runtime holds more of the connection's requests than
+; remote.open_admission.pending_request_bytes, once it holds less. So of each
+; such connection one frame at most is on its way.
+lcn.rch_rc_taken = {
+  kind: "rc_taken",
+  id: uint64,
 }
 
 ; logosd to the process: end connection id (no further frame is sent on it),

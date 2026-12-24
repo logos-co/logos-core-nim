@@ -2239,6 +2239,7 @@ when defined(posix):
     ended: seq[uint64]
     rcIn: seq[(uint64, byte)] ## each `rc_in`: its connection and first byte
     said: seq[string]
+    slow: bool ## the Runtime is slow: no frame is taken until the test says so
 
   const Large = 16 * 1024 * 1024 ## the largest frame body
 
@@ -2276,6 +2277,8 @@ when defined(posix):
       of K.lcn_Rch_rc_in:
         let x = m.arm_lcn_Rch_rc_in
         l.rcIn.add((x.id, (if x.frame.len > 0: x.frame[0] else: 0'u8)))
+        if l.open and not l.slow:
+          l.core.takenRc(x.id)
       else:
         discard
     let openLeg: ListenerOpenLegFn = proc(
@@ -2522,6 +2525,60 @@ when defined(posix):
         waitFor s.close()
       l.stop()
       check l.core.listener.sharedUsed == 0
+
+    test "[TRN-0378] [TRN-0379] an Open Admission connection has one frame at most on its way to the Runtime: the next is read once that one is taken, which counts against the shared limit until then, whatever others do; a connection that ends waits for nothing":
+      const Frame = 1024 * 1024
+      let l = newBench(true, [], fastConfig(), admits = true)
+      l.slow = true
+      let greedy = l.admitted()
+      let other = l.admitted()
+      proc of1(l: Bench): int =
+        l.rcIn.countIt(it[0] == 1)
+
+      var writes: seq[Future[Result[void, string]].Raising([CancelledError])]
+      for i in 1 .. 4:
+        writes.add(greedy.writeFrame(newSeqWith(Frame, uint8(i))))
+      check waitUntil(
+        proc(): bool =
+          l.of1 == 1,
+        4_000,
+      )
+      waitFor sleepAsync(milliseconds(500 * Slow))
+      check l.of1 == 1
+      check l.core.listener.sharedUsed == Frame - FirstPieceLen
+      # Another connection's frames are not held up by it.
+      check (waitFor other.writeFrame(@[9'u8])).isOk
+      check waitUntil(
+        proc(): bool =
+          l.rcIn.len == 2,
+        4_000,
+      )
+      for i in 2 .. 3:
+        l.core.takenRc(1)
+        let n = i
+        check waitUntil(
+          proc(): bool =
+            l.of1 == n,
+          4_000,
+        )
+        waitFor sleepAsync(milliseconds(200 * Slow))
+        check l.of1 == n
+      check l.rcIn.filterIt(it[0] == 1).mapIt(it[1]) == @[1'u8, 2, 3]
+      l.core.closeConn(1)
+      check waitUntil(
+        proc(): bool =
+          l.ended == @[1'u64],
+        4_000,
+      )
+      check l.of1 == 3
+      check l.core.listener.sharedUsed == 0
+      for w in writes:
+        discard waitFor w.withTimeout(milliseconds(2_000 * Slow))
+      let began = Moment.now()
+      l.stop() # `other` still waits
+      check Moment.now() - began < milliseconds(4_000 * Slow)
+      for s in [greedy, other]:
+        waitFor s.close()
 
     test "[TRN-0378] [TRN-0379] [TRN-0383] output waiting for peers that do not read counts against the same limit, and a peer that takes nothing for the progress time is closed":
       var cfg = fastConfig()

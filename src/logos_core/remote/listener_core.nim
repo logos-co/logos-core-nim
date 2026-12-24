@@ -47,6 +47,9 @@ type
     refusal: seq[byte] ## the ProtocolError to send when refused; empty: none
     leg: Opt[LcnRchLeg] ## [G414] the local leg an admit named, until opened
     legConn: LegTransport ## [G414] the open leg; nil: none
+    taken: AsyncEvent
+      ## Open Admission: the Runtime took the last frame handed to it, or the
+      ## connection ended
     ended: bool ## `close_conn` arrived
 
   ListenerCore* = ref object
@@ -123,6 +126,23 @@ proc asksForControl(frame: openArray[byte]): bool =
   wipe(hello.token)
   hello.module == RuntimeControlModule
 
+proc handOver(
+    core: ListenerCore, c: ListenerConn, frame: sink seq[byte]
+): Future[void] {.async: (raises: [CancelledError], raw: true).} =
+  ## One frame of an admitted connection for the Runtime; no copy of it stays
+  ## here. The connection's next frame is read once the result completes.
+  ##
+  ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0379); IMPL] A stranger's next frame is
+  ## read once the Runtime has taken this one (`rc_taken`). Until then it stays
+  ## counted in `sharedLimit`, as the last frame `readFrame` gave, and what
+  ## follows it waits in the caller's own network. An enrolled Runtime's frames
+  ## are not held back here.
+  c.taken.clear()
+  core.emit(toMessage(LcnRchRcIn(id: c.id, frame: frame)))
+  if not core.openAdmission:
+    c.taken.fire()
+  c.taken.wait()
+
 proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
   ## One accepted, authenticated connection: its Hello judged by the Runtime,
   ## then its frames relayed. The listener closes the stream when this returns.
@@ -137,6 +157,7 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
     id: core.next,
     s: s,
     verdict: Future[Opt[seq[byte]]].Raising([CancelledError]).init("remote.verdict"),
+    taken: newAsyncEvent(),
   )
   core.conns[c.id] = c
   if core.openAdmission:
@@ -213,10 +234,11 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
         await t.get.closeWait()
         break serve
       c.legConn = t.get
-      let connId = c.id
-      let onCtrl: RelayControlFn = proc(body: seq[byte]) {.gcsafe, raises: [].} =
+      let onCtrl: RelayControlFn = proc(
+          body: seq[byte]
+      ): Future[void] {.async: (raises: [CancelledError]), gcsafe.} =
         if not c.ended and not core.closing:
-          core.emit(toMessage(LcnRchRcIn(id: connId, frame: body)))
+          await core.handOver(c, body)
       await relay(
         s, t.get, l.hello, core.legLimit, onTlsControl = onCtrl, rejectLegControl = true
       )
@@ -240,7 +262,10 @@ proc serveConn(core: ListenerCore, s: TlsStream) {.async: (raises: []).} =
       # ended is not taken after it.
       if f.isErr or f.get.isNone or c.ended:
         break
-      core.emit(toMessage(LcnRchRcIn(id: c.id, frame: f.get.get.body)))
+      try:
+        await core.handOver(c, move f.get.get.body)
+      except CancelledError:
+        break
   if c.legConn != nil:
     let lc = c.legConn
     c.legConn = nil
@@ -334,6 +359,12 @@ proc sendRcOut*(core: ListenerCore, a: LcnRchRcOut) =
   if c != nil and not c.s.isClosed:
     asyncSpawn relayOut(c.s, a.frame)
 
+proc takenRc*(core: ListenerCore, id: uint64) =
+  ## `rc_taken`: the Runtime has dealt with the last frame of connection `id`.
+  let c = core.conns.getOrDefault(id)
+  if c != nil:
+    c.taken.fire()
+
 proc endTogether(victims: seq[ListenerConn]) {.async: (raises: []).} =
   ## [SPEC TRANSPORT §8.4 (TRN-0465); A-C7] Ends each connection, its TLS stream
   ## and its local leg. All of them stop taking frames, Runtime Control's and a
@@ -343,6 +374,7 @@ proc endTogether(victims: seq[ListenerConn]) {.async: (raises: []).} =
   var ends: seq[FutureBase]
   for c in victims:
     c.ended = true
+    c.taken.fire()
     if not c.verdict.finished:
       c.verdict.complete(Opt.none(seq[byte]))
     if c.legConn != nil:
@@ -415,6 +447,7 @@ proc stop*(core: ListenerCore) {.async: (raises: []).} =
     conns.add(c)
   for c in conns:
     c.ended = true
+    c.taken.fire()
     if not c.verdict.finished:
       c.verdict.complete(Opt.none(seq[byte]))
     if c.legConn != nil:

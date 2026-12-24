@@ -566,7 +566,9 @@ proc serveLeg*(r: TargetCore, legConn: LegTransport) {.async: (raises: []).} =
     sent = false
   if sent and not c.ended and not r.closing:
     let connId = p.id
-    let onCtrl: RelayControlFn = proc(body: seq[byte]) {.gcsafe, raises: [].} =
+    let onCtrl: RelayControlFn = proc(
+        body: seq[byte]
+    ): Future[void] {.async: (raises: [CancelledError]), gcsafe.} =
       if not c.ended and not r.closing:
         r.emit(toMessage(LcnRchRcIn(id: connId, frame: body)))
     await relayStreams(

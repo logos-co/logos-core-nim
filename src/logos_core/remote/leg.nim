@@ -64,10 +64,12 @@ type
     mismatch*: bool ## the connected peer is not `LegPeer`: TRANSPORT_ERROR (TRN-0190)
     msg*: string
 
-  RelayControlFn* = proc(body: seq[byte]) {.gcsafe, raises: [].}
+  RelayControlFn* =
+    proc(body: seq[byte]): Future[void] {.async: (raises: [CancelledError]), gcsafe.}
     ## [SPEC TRANSPORT §3.5] Intercepts established remote provider session
     ## renewal control frames (`SessionRenewal` / `SessionRenewalResult`) so
     ## they go to the Runtime control plane rather than the local provider/module leg.
+    ## The next frame is read once it returns.
 
 func isRenewalControlFrame*(body: openArray[byte]): bool =
   let k = peekKind(body)
@@ -241,7 +243,10 @@ proc up(
       break
     let body = f.get.get.body
     if onTlsControl != nil and isRenewalControlFrame(body):
-      onTlsControl(body)
+      try:
+        await onTlsControl(body)
+      except CancelledError:
+        break
       continue
     var sent = false
     try:

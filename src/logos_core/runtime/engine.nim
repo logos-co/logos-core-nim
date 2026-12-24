@@ -20602,6 +20602,7 @@ proc openEngine*(cfg: EngineConfig): Result[Engine, EngineError] =
   e.audit = newAuditLog(cfg.callRecords, cfg.admissionCallRecords)
   e.audit.setSink(cfg.callRecordSink, cfg.callRecordSinkData)
   e.clock = cfg.clock
+  e.limits = cfg.limits.effective
   e.payloadDepth = depth
   e.inbox.open()
   e.jobs.open()

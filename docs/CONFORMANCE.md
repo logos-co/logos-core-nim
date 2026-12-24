@@ -1229,9 +1229,14 @@ A listener's connections hold at most `maxConnections` × (`readBound` + `writeB
 bytes of Transport input and output, and each listener process has one listener (owner decision B1).
 An Open Admission listener's hold at most `sharedLimit` + `maxConnections` × (`readBound` + twice
 `FirstPieceLen` + `ProgressLen`), 288 MiB by default: a connection's own piece, an empty output buffer
-that is kept, and the 64 KiB on their way to its socket. Not counted: a frame on its way between the
-listener and the Runtime, the copy made while a buffer grows (one at a time), and what an allocator
+that is kept, and the 64 KiB on their way to its socket. A frame on its way to the Runtime counts as one
+in use: its connection has no other until the Runtime has taken it (`rc_taken`). Not counted: a frame on
+its way from the Runtime, the copy made while a buffer grows (one at a time), and what an allocator
 rounds up, for an output buffer a third.
+What the Runtime then holds of these connections' Runtime Control requests is bounded beside it: for each
+admission `remote.open_admission.pending_request_bytes` (64 KiB, a request counted with 1 KiB of its own),
+and the one frame that passed it, which stays counted here. An enrolled Runtime's connection has the
+session's own limits alone (`maxInFlight`, `maxDelayedBytes`, `maxPastCapBytes`).
 A caller's outbound connections have no count here: the facade process opens one for each consumer
 route and bounds them with its routes (5-7b).
 

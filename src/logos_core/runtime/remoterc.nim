@@ -57,7 +57,11 @@ import ./[forwarded, invoke, rcaddress, remotesup]
 from ./plumbing import Engine, OpenNews, diagnoseOpen
 from ./routing import RuntimeControlModule
 
-const MaxWorkers = 8 ## [IMPL] the engine calls in flight at once
+const
+  MaxWorkers = 8 ## [IMPL] the engine calls in flight at once
+  RequestCost = 1024
+    ## [IMPL] what a request counts beside its params: its job, its place in the
+    ## session, its answer
 
 type RcOutcome = outcome.Outcome ## (not `choice.Outcome`)
 
@@ -97,6 +101,7 @@ type
     response: seq[byte] ## ikDone: the encoded response value
     failure: InvocationFailure ## ikDone, ikSubResult
     closeConn: bool ## ikDone: the payload check ends the connection
+    cost: int ## ikDone, ikSubResult, ikUnsubResult: the job's `cost`
 
   JobKind = enum
     jbAdmit
@@ -127,6 +132,7 @@ type
     certDeadlineMs: Opt[uint64] ## jbRouteAdmit: TLS certificate `notAfter` (Unix ms)
     schemaOk: bool ## jbOpenRouteAdmit: Hello schema well-formed
     schemaRoot: Digest ## jbOpenRouteAdmit: Hello schema root
+    cost: int ## what an Open Admission request holds here (`Conn.held`)
 
   ConnKey = (uint64, uint64) ## the process run, its connection number
 
@@ -156,6 +162,10 @@ type
     openSchema: Digest
     openChannel: seq[byte]
     openCertDeadlineMs: Opt[uint64]
+    held: int
+      ## Open Admission: what its requests hold here from their dispatch to
+      ## their answer, each its params and `RequestCost`
+    owesTaken: bool ## `rc_taken` waits until `held` is within `openPendingBytes` again
 
   PendingExport = object
     provKey: ConnKey
@@ -251,6 +261,7 @@ when defined(lcnTestHooks):
     closeRouteDelayMs: Atomic[int]
     holdAdmitted: Atomic[bool]
     heldAdmitted: Atomic[int]
+    mostHeld: Atomic[int]
 
   proc setCloseRouteDelayForTests*(ms: int) =
     ## [IMPL; G573] Each `close_route` a forwarded consumer sends here waits
@@ -267,6 +278,11 @@ when defined(lcnTestHooks):
     ## The answers waiting.
     heldAdmitted.load
 
+  proc mostHeldForTests*(): int =
+    ## [IMPL] The most one Open Admission connection held here (`Conn.held`)
+    ## since the last call.
+    mostHeld.exchange(0)
+
   proc awaitAdmittedForTests() =
     heldAdmitted += 1
     while holdAdmitted.load:
@@ -276,7 +292,7 @@ when defined(lcnTestHooks):
 proc invoke(r: RemoteRc, j: var Job): Inbox =
   ## One Runtime Control Request of a forwarded consumer, in RUNTIME's order
   ## of checks (l.1824-1835).
-  result = Inbox(kind: ikDone, run: j.run, conn: j.conn, id: j.id)
+  result = Inbox(kind: ikDone, run: j.run, conn: j.conn, id: j.id, cost: j.cost)
   let bare = j.methodName
   let marked = rcBoundary().marked(bare).request
   defer:
@@ -434,13 +450,16 @@ proc workerMain(r: RemoteRc) {.thread.} =
           run: j.run,
           conn: j.conn,
           id: j.id,
+          cost: j.cost,
           ok: res.isOk,
           failure: (if res.isErr: res.error else: InvocationFailure()),
         )
       )
     of jbUnsubscribe:
       r.engine.remoteRcUnsubscribe(j.consumer, j.token, j.id)
-      r.inbox.send(Inbox(kind: ikUnsubResult, run: j.run, conn: j.conn, id: j.id))
+      r.inbox.send(
+        Inbox(kind: ikUnsubResult, run: j.run, conn: j.conn, id: j.id, cost: j.cost)
+      )
 
 # The session thread ------------------------------------------------------------------------
 
@@ -466,6 +485,25 @@ proc endConn(r: RemoteRc, k: ConnKey, c: var Conn, last: openArray[byte]) =
   if last.len > 0:
     r.send(k[0], toMessage(LcnRchRcOut(id: k[1], frame: @last)))
   r.send(k[0], toMessage(LcnRchCloseConn(id: k[1])))
+
+proc hold(c: var Conn, params: int): int =
+  ## Counts a request of an Open Admission connection as held here; what
+  ## `letGo` takes off again. An enrolled Runtime's is not counted.
+  if c.openAdmission:
+    result = params + RequestCost
+    c.held += result
+    when defined(lcnTestHooks):
+      if c.held > mostHeld.load: # the session thread alone
+        mostHeld.store(c.held)
+
+proc letGo(r: RemoteRc, k: ConnKey, c: var Conn, cost: int) =
+  ## A request of `c` ended. The listener reads on once the rest is within the
+  ## limit.
+  c.held -= cost
+  if c.owesTaken and c.held <= r.engine.limits.openPendingBytes:
+    c.owesTaken = false
+    if not c.ending:
+      r.send(k[0], toMessage(LcnRchRcTaken(id: k[1])))
 
 proc overtaken(r: RemoteRc, k: ConnKey, c: var Conn, token: string): bool =
   ## Whether the engine ended admission `token` before its answer came here
@@ -500,6 +538,7 @@ proc act(r: RemoteRc, k: ConnKey, c: var Conn, acts: seq[CalleeAction]) =
         var params = encodeCbor(a.request.params)
         if c.session.marked(a.request.methodName).request:
           wipe(a.request.params) # [DECISIONS G276] encoded: the tree is done
+        let cost = c.hold(params.len)
         r.queue(
           Job(
             kind: jbCall,
@@ -511,6 +550,7 @@ proc act(r: RemoteRc, k: ConnKey, c: var Conn, acts: seq[CalleeAction]) =
             methodName: a.request.methodName,
             params: move params,
             commitment: a.request.commitment,
+            cost: cost,
           )
         )
     of caSend:
@@ -529,6 +569,7 @@ proc act(r: RemoteRc, k: ConnKey, c: var Conn, acts: seq[CalleeAction]) =
           token: c.token,
           id: a.subId,
           methodName: a.event,
+          cost: c.hold(0),
         )
       )
     of caUnsubscribe:
@@ -540,6 +581,7 @@ proc act(r: RemoteRc, k: ConnKey, c: var Conn, acts: seq[CalleeAction]) =
           consumer: c.consumer,
           token: c.token,
           id: a.id,
+          cost: c.hold(0),
         )
       )
     of caSessionRenewal:
@@ -750,6 +792,10 @@ proc onFrame(
   of K.lcn_Rch_rc_in:
     let x = msg.arm_lcn_Rch_rc_in
     let k = (m.run, x.id)
+    # [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0379); IMPL] An Open Admission
+    # listener reads the connection's next frame once this one is answered with
+    # `rc_taken`: a caller faster than the Runtime waits, and fills nothing.
+    var taken = isOpenListenerKey(m.key)
     conns.withValue(k, c):
       if c.admitted and not c.ending:
         if c.route:
@@ -772,6 +818,11 @@ proc onFrame(
             )
         else:
           r.act(k, c[], c.session.receive(x.frame))
+      if c.held > r.engine.limits.openPendingBytes:
+        c.owesTaken = true
+        taken = false
+    if taken:
+      r.send(m.run, toMessage(LcnRchRcTaken(id: x.id)))
   of K.lcn_Rch_conn_closed:
     let k = (m.run, msg.arm_lcn_Rch_conn_closed.id)
     var c: Conn
@@ -1006,6 +1057,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
       dec r.busy
       let k = (m.run, m.conn)
       conns.withValue(k, c):
+        r.letGo(k, c[], m.cost)
         if m.closeConn:
           r.endConn(k, c[], protocolError(m.code))
         else:
@@ -1025,6 +1077,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
       dec r.busy
       let k = (m.run, m.conn)
       conns.withValue(k, c):
+        r.letGo(k, c[], m.cost)
         if not c.ending:
           let fail =
             if m.ok:
@@ -1038,6 +1091,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
       dec r.busy
       let k = (m.run, m.conn)
       conns.withValue(k, c):
+        r.letGo(k, c[], m.cost)
         if not c.ending:
           let res = c.session.subscriptionResult(m.id, Opt.none(InvocationFailure))
           if res.isSome:

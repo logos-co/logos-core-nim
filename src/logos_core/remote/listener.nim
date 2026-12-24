@@ -257,6 +257,8 @@ proc handle(r: Remote, m: LcnRchMessage): bool =
       r.core.refuseHello(m.arm_lcn_Rch_hello_refuse)
     of K.lcn_Rch_rc_out:
       r.core.sendRcOut(m.arm_lcn_Rch_rc_out)
+    of K.lcn_Rch_rc_taken:
+      r.core.takenRc(m.arm_lcn_Rch_rc_taken.id)
     of K.lcn_Rch_close_conn:
       r.core.closeConn(m.arm_lcn_Rch_close_conn.id)
     of K.lcn_Rch_export_key:

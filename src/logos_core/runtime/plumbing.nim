@@ -464,6 +464,11 @@ type
       ## [IMPL] how many of these lines are kept for observation, beside and
       ## never instead of the others; default 256
 
+    openPendingBytes*: int
+      ## [IMPL; SPEC TRANSPORT §8.6] the Runtime Control requests of one
+      ## admission that wait or run, each counted with 1 KiB of its own; past it
+      ## the connection's next frame is not read; default 64 KiB
+
   OpenLimit* = enum
     ## [IMPL; SPEC RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6] The limits of
     ## Open Admission that the application configuration sets, as its
@@ -481,6 +486,7 @@ type
     olLines = "diagnostic_lines"
     olLineInterval = "diagnostic_interval_ms"
     olLinesKept = "diagnostics_kept"
+    olPending = "pending_request_bytes"
 
   TerminationHook* =
     proc(data: pointer, unresolved: seq[string]) {.nimcall, gcsafe, raises: [].}
@@ -2062,6 +2068,9 @@ type
       ## from its phase 1 to its end, so their work never interleaves
     remote*: RemoteDriver
       ## [G411] `EngineConfig.remote`'s, written before any thread starts
+    limits*: EngineLimits
+      ## `EngineConfig.limits` with the defaults filled in, for the remote side's
+      ## threads; written before any thread starts
     remoteSrc*: pointer
       ## [G416, G572] `remotesrc.RemoteSrc`, set by `host.nim` before bootstrap
     remoteSrcHooks*: RemoteSrcHooks
@@ -2172,6 +2181,7 @@ const OpenLimitBounds*: array[OpenLimit, tuple[default, least, most: int]] = [
   olLines: (16, 1, 1024),
   olLineInterval: (60_000, 1_000, 3_600_000),
   olLinesKept: (256, 16, 4096),
+  olPending: (64 * 1024, 1024, 16 * 1024 * 1024),
 ]
   ## [IMPL] Each limit's default and the range `remote.open_admission` takes.
   ## The engine's own setting takes any value above 0: tests set them small.
@@ -2205,6 +2215,8 @@ func open*(l: var EngineLimits, o: OpenLimit): var int =
     result = l.openDiagnosticIntervalMs
   of olLinesKept:
     result = l.openDiagnosticsKept
+  of olPending:
+    result = l.openPendingBytes
 
 func effective*(l: EngineLimits): EngineLimits =
   ## The limits with every 0 replaced by its default.
