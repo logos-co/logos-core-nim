@@ -420,6 +420,13 @@ process in the `target` role (`runtime/remotesup.nim`; `remote/target.nim`):
   authority does not answer. After a `renew_route` that continued a session, the text gives the session a
   fixed end: that of the decision in force then, in `session.expires_at` and `valid_for_ms`. A module that
   renews has to go on renewing within them.
+- **Two addresses, two rules (G1379):** under Mutual Runtime Enrollment a session needs a `remote-use` decision
+  for the target's Runtime Control address and one for the address of the provider's listener, which the target
+  names in the route. Where they are the same address, one decision serves. A policy with the Control address
+  alone lets a module connect and establish a route, and refuses the session with `NOT_AUTHORISED`. When the
+  policy denies either one, the route's sessions end, also after the module released its binding. Addresses are
+  compared as written: another spelling of the host, or a `server_name` in one of them only, is another address
+  and needs its own rule.
 - **Stop deadline enforcement (G575):** When a module instance begins stopping, admission closes on
   its remote bindings and in-flight calls are signalled to cancel. Before the instance's stop
   deadline (`cleanup-timeout`), any remaining in-flight synchronous remote calls are aborted with

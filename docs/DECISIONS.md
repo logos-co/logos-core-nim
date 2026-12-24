@@ -5570,8 +5570,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   renewed, unless its consumer renews it again before `valid_for_ms` is over. A module learns that bound from the result.
   The finding for the spec owner is drafted in the report, section 6; if the text changes, `smInstallRenewal` is the
   place.
-- **Open deviation:** under Mutual Runtime Enrollment a route is held to the decision for its invocation address only.
-  That for its Control address, which RUNTIME l.2834-2841 ask for too, follows with G1379.
+- **Of a route with two addresses** all of this holds for both decisions together (G1379).
 - **Limits:** `renew_route`'s own exchange with the provider goes out under the Control binding's decision; that for the
   invocation address follows before the installation. `unsubscribe`, `cancel` and the registration of observers ask for no
   decision; they only end things or are local. A prepared `renew_route` whose provider is slow to answer the
@@ -5648,6 +5647,48 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_remote_anonymous` ("what others are told of their routes", "what the Runtime keeps"), `test_authority`
   ("cap.audit").
 - **Status:** built after fix round 513c, part 3.
+
+### G1379 — A remote route depends on the decisions for its Control address and for its invocation address
+- **Kind:** SPEC, IMPL for which Control address, with a finding · **Specs** (lines of the plain file): RUNTIME §9.3.8
+  (l.2818, l.2832-2841), §9.3.13 (l.3243, l.3249, l.3274-3276), §9.3.16 (l.3614); CA §3.7 (l.480, l.487-489), §5.
+  **Report:** `tier5-plans/fable-checks/remote-use-address.md`. On G1368.
+- **What was wrong:** under Mutual Runtime Enrollment a route was held to the `remote_use_scope` decision for its
+  invocation address alone. A policy that no longer allowed the Runtime Control address ended the binding, and the
+  sessions of its routes went on.
+- **Decision:** a route has two inputs when the `remote_binding_input` of its Control address and that of its invocation
+  address differ as encoded (l.489), and one when they are equal. Both must be allowed before the ticket is spent and
+  before the dial. What G1368 says of a route's decision holds for the two together: a denial or a narrowed allow of
+  either one revokes the route; without a decision for either one nothing new passes; the one that ends first is the end
+  of both, ahead of which both are asked for again; and it bounds a continued session and `valid_for_ms`. A grant that
+  either one used counts as the route's.
+- **Two evaluations,** asked at the same time, and not one with two scopes: core's policy allows a request only when one
+  rule or one grant holds every scope of it (G207), so an operator with a rule for each address would be refused.
+- **Which Control address** `[IMPL]`: that of the binding which returned the route last, by `establish_route` or
+  `renew_route`. The text has no rule for a route that came back through another binding. The route is then evaluated at
+  once with that address in place of the first, also when the renewal did not continue its session. A replayed answer
+  without `invocation` changes nothing. The address stays the route's when the binding is released (l.2837).
+- **A facade's route and one behind a continuation** depend on the Control address of the hop that returned them, for
+  the module that asked (l.2832, l.3243). An earlier hop is no condition.
+- **Open Admission** has one input, the association's, which covers its invocation listener (CA l.487).
+- **Cost:** two evaluations per validity instead of one, and only where the addresses differ. When a session is opened,
+  a decision the binding got for the same consumer and address serves while it is valid (CA §5).
+- **No fault, but new to an operator:** a policy with a Runtime's Control address alone refuses the first session with a
+  provider at another address (l.3276), as before. Another spelling of the host, or a `server_name` in one of the two
+  only, is another address.
+- **Limits:**
+  - A target Runtime that returns a route this Runtime already holds from an `establish_route` with a new `invocation`
+    is not conforming; the Control address of that answer counts from the next opening or renewal only.
+  - `remote-use` rules name an address without its use, so one written for a provider's address also allows
+    `connect_remote` to it.
+- **Finding** (low weight, for the owner): the text says neither which Control address counts for a route returned
+  through several, nor that l.2839-2841 hold for the invocation address's decision.
+- **Tests:** `tests/support/openraces.nim` (`addressCase`, `returnedCase`), for a consumer in the Runtime's process and
+  a hosted one (`test_remote_source`, `test_hosted_routes`): each address without a decision and refused, the Control
+  address also after the binding was released, and a renewal through another binding that continued the session or not.
+  `test_remote_source`: the same during an opening; the first of the two ends. `test_remote_facades`: a facade's own
+  target and that of a continuation. The Control address alone is refused in `test_remote_source` (Part A of
+  `connect_remote`'s order).
+- **Status:** built with fix round 513c.
 
 ### G1381 — A deny of Runtime Control methods has no event list beside them
 - **Kind:** IMPL, beside G295 and G574 (the load refuses a deny that would refuse nothing) · **Specs:** CA l.126-129,
@@ -22263,6 +22304,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1367 | What a policy change ends: containment as the proof | IMPL | 5 |
 | G1368 | A remote session follows the remote-use decision, not the one it was opened under | IMPL, SPEC | 5 |
 | G1370 | What others are told of strangers' routes costs them nothing | IMPL | 5 |
+| G1379 | A remote route depends on the decisions for its Control address and for its invocation address | SPEC, IMPL | 5 |
 | G1381 | A deny of Runtime Control methods has no event list beside them | IMPL | 5 |
 | G1395 | A runtime-control deny that names `runtimes` refuses every remote use of those Runtimes | IMPL | 5 |
 
