@@ -36,7 +36,7 @@ Example 1: All-Local Standalone C++20 App
 
 Example 2: Hybrid Local + Remote Runtime (Zero Code Changes)
 ┌───────────────────────────────────────────┐       logos.remote.tls-tcp       ┌──────────────────────────────────────┐
-│ host_app (Machine A / Terminal 2, C++20)  │      (Mutual TLS 1.3, P-256)     │ Remote Runtime (Machine B / Term 1)  │
+│ host_app (Machine A / Terminal 2, C++20)  │    (Mutual TLS 1.3, ML-DSA-65)   │ Remote Runtime (Machine B / Term 1)  │
 │   ├── AppBridgeModule (direct_static)     │                                  │   (host_app --serve or logosd)       │
 │   ├── tally_module (direct_dynamic, C++)  │                                  │   └── counter_module (Rust, exported)│
 │   └── remote.facades: "remote-counter" ───┼──────────────────────────────────┼──────► counter.increment / get       │
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "logos-sdk"
-version = "0.1.0"
+version = "0.2.0"
 ```
 
 Create **`rust-counter/src/lib.rs`**:
@@ -614,9 +614,10 @@ public:
                         if (m.module == "counter_module" &&
                             m.state == ::logos::runtime_control::State::Ready &&
                             m.provider.has_value()) {
-                            ::logos::runtime_control::Tls_tcp_runtime_address tls_addr;
+                            ::logos::runtime::Tls_tcp_runtime_address tls_addr;
                             tls_addr.host = std::string(listen_host);
                             tls_addr.port = port;
+                            tls_addr.profile = "logos.remote.tls-tcp";
 
                             ::logos::runtime_control::Set_provider_export_request exp_req;
                             exp_req.export_.enabled = true;
@@ -840,8 +841,8 @@ int main(int argc, char** argv) {
 
 - **Runtime paths & `logos-module-host`:** `work_dir`, `state_root`, `store_dir`, and (when isolating `hosted_dynamic` modules in child processes) `module_host`. Because Logos Core rejects symbolic links for `module_host` and module artifacts, `gen_config` canonicalizes paths via `std::filesystem::canonical` (`realpath`).
 - **Module inventory, compiled-in contract roots & BLAKE3 digests:** Every dynamic library's exact 32-byte BLAKE3 digest and contract commitment root (`::logos::sdk::gen::doc_counter::document.root` and `::logos::sdk::gen::doc_tally::document.root` from the generated C++20 headers), plus static binding names for `ca`, `orch` (configured via typed `lcn_orchestrator.hpp`), and `bridge`.
-- **Least-privilege Capability Authority policy ([AUTHORITY-POLICY.md](AUTHORITY-POLICY.md)):** Explicit `allow` grants for `orch`, `ca`, `counter`, `tally`, and `bridge` (with `decision_validity_ms` set so remote decisions carry a valid expiry).
-- **Remote mutual-TLS 1.3 & `remote.facades` ([REMOTE.md](REMOTE.md)):** In `remote` mode, `gen_config` mints two P-256 X.509 Runtime identities (`server` and `client`) with OpenSSL `libcrypto`, writes mutual trust snapshots (`trust.cbor`), configures a `logos.remote.tls-tcp` listener on `server/app-config.cbor`, and registers a **`remote.facades`** entry on `client/app-config.cbor` targeting `module: "counter_module"` on the server Runtime.
+- **Least-privilege Capability Authority policy ([AUTHORITY-POLICY.md](AUTHORITY-POLICY.md)):** Explicit `allow` grants for `orch`, `ca`, `counter`, `tally`, and `bridge` (with `decision_validity_ms` set so remote decisions carry a valid expiry). In `remote` mode the client's `bridge` and `tally` also need a `remote-use` scope: it names the one server Runtime they may use and its exact address, `logos.remote.tls-tcp` profile included.
+- **Remote mutual-TLS 1.3 & `remote.facades` ([REMOTE.md](REMOTE.md)):** In `remote` mode, `gen_config` mints two ML-DSA-65 X.509 Runtime identities (`server` and `client`) with OpenSSL `libcrypto` (3.5 or newer), writes mutual trust snapshots (`trust.cbor`), configures a `logos.remote.tls-tcp` listener on `server/app-config.cbor`, and registers a **`remote.facades`** entry on `client/app-config.cbor` targeting `module: "counter_module"` on the server Runtime.
 
 > **Tip — Assembling configuration in-memory at startup:** `gen_config.cpp` is written in C++20 using the exact same header-only `<logos/sdk/cbor.hpp>` deterministic-CBOR encoder and generated headers as `host_app.cpp`. In a desktop or mobile app where `work_dir`, `state_root`, or peer Runtime addresses are resolved at launch time, you can run the same `logos::sdk::cbor::encode(...)` builder directly inside `host_app` and pass the in-memory `std::vector<std::uint8_t>` buffer straight to `logos_runtime_create`.
 
@@ -860,6 +861,7 @@ extern "C" {
 }
 
 #include <openssl/bn.h>
+#include <openssl/core_names.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/x509.h>
@@ -1019,10 +1021,13 @@ Value rc_methods_scope(std::initializer_list<std::string_view> methods) {
     });
 }
 
-Value rc_runtimes_scope(std::string_view peer_runtime_id) {
+// Lets a local module use the Runtime `peer_runtime_id` at exactly this address.
+// The address must equal the facade's target and the provider's listener, byte for byte.
+Value remote_use_scope(std::string_view peer_runtime_id, Value address) {
     return cbor_map({
-        {"kind", Value::text("runtime-control")},
-        {"runtimes", cbor_text_set({peer_runtime_id})},
+        {"kind", Value::text("remote-use")},
+        {"binding", cbor_map({{"runtime_instance_id", Value::text(peer_runtime_id)},
+                              {"address", std::move(address)}})},
     });
 }
 
@@ -1181,27 +1186,23 @@ std::string new_uuid_v4() {
 Identity make_identity() {
     const std::string id = new_uuid_v4();
 
-    EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr);
-    if (pctx == nullptr) die("EVP_PKEY_CTX_new_id failed");
-    EVP_PKEY* pkey = nullptr;
-    if (EVP_PKEY_keygen_init(pctx) != 1 ||
-        EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, NID_X9_62_prime256v1) != 1 ||
-        EVP_PKEY_keygen(pctx, &pkey) != 1 || pkey == nullptr) {
-        EVP_PKEY_CTX_free(pctx);
-        die("P-256 keygen failed");
-    }
-    EVP_PKEY_CTX_free(pctx);
+    EVP_PKEY* pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-65");
+    if (pkey == nullptr) die("ML-DSA-65 keygen failed (OpenSSL 3.5 or newer is needed)");
 
-    PKCS8_PRIV_KEY_INFO* p8 = EVP_PKEY2PKCS8(pkey);
-    if (p8 == nullptr) die("EVP_PKEY2PKCS8 failed");
-    const int p8_len = i2d_PKCS8_PRIV_KEY_INFO(p8, nullptr);
-    if (p8_len <= 0) die("i2d_PKCS8_PRIV_KEY_INFO failed");
-    std::vector<std::uint8_t> pkcs8(static_cast<std::size_t>(p8_len));
-    {
-        unsigned char* p = pkcs8.data();
-        i2d_PKCS8_PRIV_KEY_INFO(p8, &p);
+    // The Runtime reads the private key as PKCS#8 that holds the 32-byte seed alone (RFC 9881).
+    // OpenSSL's own PKCS#8 encoder adds the expanded key by default, so the fixed DER header
+    // is written here: version 0, the algorithm id-ml-dsa-65, and the seed as [0].
+    std::vector<std::uint8_t> pkcs8{0x30, 0x34, 0x02, 0x01, 0x00, 0x30, 0x0b, 0x06,
+                                    0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                                    0x03, 0x12, 0x04, 0x22, 0x80, 0x20};
+    std::array<std::uint8_t, 32> seed{};
+    std::size_t seed_len = 0;
+    if (EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_ML_DSA_SEED, seed.data(),
+                                        seed.size(), &seed_len) != 1 ||
+        seed_len != seed.size()) {
+        die("reading the ML-DSA-65 seed failed");
     }
-    PKCS8_PRIV_KEY_INFO_free(p8);
+    pkcs8.insert(pkcs8.end(), seed.begin(), seed.end());
 
     const int spki_len = i2d_PUBKEY(pkey, nullptr);
     if (spki_len <= 0) die("i2d_PUBKEY failed");
@@ -1243,7 +1244,8 @@ Identity make_identity() {
     if (ku == nullptr || X509_add_ext(x, ku, -1) != 1) die("X509 keyUsage failed");
     X509_EXTENSION_free(ku);
 
-    if (X509_sign(x, pkey, EVP_sha256()) <= 0) die("X509_sign failed");
+    // ML-DSA signs the certificate itself: there is no separate digest.
+    if (X509_sign(x, pkey, nullptr) <= 0) die("X509_sign failed");
     const int cert_len = i2d_X509(x, nullptr);
     if (cert_len <= 0) die("i2d_X509 failed");
     std::vector<std::uint8_t> cert(static_cast<std::size_t>(cert_len));
@@ -1428,6 +1430,7 @@ int main(int argc, char** argv) {
 
     Value tls_addr = cbor_map({
         {"transport", Value::text("tls-tcp")},
+        {"profile", Value::text("logos.remote.tls-tcp")},
         {"host", Value::text(host)},
         {"port", Value::uint(port)},
     });
@@ -1483,13 +1486,13 @@ int main(int argc, char** argv) {
     cli_rules.push_back(allow_rule(
         cbor_map({{"instances", cbor_text_set({"tally"})}}),
         {rc_methods_scope({"close_route", "establish_route", "renew_route"}),
-         rc_runtimes_scope(server_id.id),
+         remote_use_scope(server_id.id, tls_addr),
          pa_scope(schema_commitment(counter_root),
                   {"call", "discover", "establish-route", "renew-route"})}));
     cli_rules.push_back(allow_rule(
         cbor_map({{"instances", cbor_text_set({"bridge"})}}),
         {rc_methods_scope({"close_route", "establish_route", "renew_route"}),
-         rc_runtimes_scope(server_id.id),
+         remote_use_scope(server_id.id, tls_addr),
          pa_scope(schema_commitment(counter_root),
                   {"call", "discover", "establish-route", "renew-route", "subscribe-event"}),
          pa_scope(schema_commitment(tally_root),
@@ -1639,7 +1642,7 @@ Create **`flake.nix`**:
             // {
               logos_core = {
                 name = "logos_core";
-                version = "0.6.0";
+                version = "0.7.0";
                 dirName = "logos_core-local";
                 src = logos-core-nim;
               };
@@ -1658,7 +1661,7 @@ Create **`flake.nix`**:
             in
             nimDerivation {
               pname = "liblogos-runtime-inproc";
-              version = "0.6.0";
+              version = "0.7.0";
               src = logos-core-nim;
               buildPhase = ''
                 runHook preBuild
@@ -1957,7 +1960,7 @@ Now we run the **exact same `host_app`, `libtally_module`, and `libcounter_modul
 
 ### Running Both Runtimes on the Same Machine (`127.0.0.1`)
 
-Generate the paired server and client configurations and mutual P-256 trust snapshots:
+Generate the paired server and client configurations and mutual ML-DSA-65 trust snapshots:
 
 ```sh
 rm -rf /tmp/logos-tutorial-remote ./deploy/remote
@@ -2013,7 +2016,7 @@ To run the two Runtimes across two separate machines (`Machine A` for the client
 
 1. Build `./out/bundle` on each machine (or cross-build via Nix) so `--counter-lib` and `--tally-lib` match each machine's `/nix/store` path and BLAKE3 digest.
 2. Run `gen_config remote ... --host <MACHINE_B_IP> --port 19443`, copy `deploy/remote/server/` (`app-config.cbor`, `key.p8` with mode `0600`, `cert.der`, `trust.cbor` with mode `0600`) to `Machine B`, and copy `deploy/remote/client/` to `Machine A`.
-3. Ensure TCP port `19443` is reachable on `Machine B`, run `host_app --serve <MACHINE_B_IP> 19443 .../server/app-config.cbor` on `Machine B`, and run `host_app .../client/app-config.cbor` on `Machine A`. Mutual TLS 1.3 authenticates both Runtimes strictly by their pinned P-256 `RuntimeInstanceId` and SPKI keys in `trust.cbor` ([REMOTE.md](REMOTE.md)).
+3. Ensure TCP port `19443` is reachable on `Machine B`, run `host_app --serve <MACHINE_B_IP> 19443 .../server/app-config.cbor` on `Machine B`, and run `host_app .../client/app-config.cbor` on `Machine A`. Mutual TLS 1.3 authenticates both Runtimes strictly by their pinned `RuntimeInstanceId` and ML-DSA-65 SPKI keys in `trust.cbor` ([REMOTE.md](REMOTE.md)).
 
 ---
 
@@ -2030,7 +2033,7 @@ Because `remote.facades` speaks the standard `logos.remote.tls-tcp` wire protoco
    logosctl export enable --instance counter --host 0.0.0.0 --port 19443
    logosctl runtime show
    ```
-   Record the `logosd` node's `runtime_instance_id` and its P-256 certificate / SPKI key.
+   Record the `logosd` node's `runtime_instance_id` and its ML-DSA-65 certificate / SPKI key.
 2. **Establish mutual trust and policy:**
    - Apply an `lcn.rch.snapshot` on `logosd` (`logosctl trust apply ...`) containing your standalone app's `clientId` (`cert.der` + SPKI), and authorize `runtimes: [clientId]` on `logosd`'s Capability Authority for `counter_module` (`call`, `discover`, `establish_route`, `renew_route`, `subscribe_event`) plus remote `logos_runtime_control` session methods (`get_self`, `get_readiness`, `list_modules`, `describe_provider`, `establish_route`, `renew_route`, `close_route`).
    - Write `logosd`'s `runtime_instance_id`, anchor certificate, and SPKI into your standalone app's `client/trust.cbor`.

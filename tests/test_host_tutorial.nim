@@ -12,12 +12,14 @@
 ##    Host Embedding ABI consistency, and runs `lcn-common describe` (including
 ##    `lcn_orchestrator.config`), `lcn-common exports`,
 ##    `lcn-common static-table`, `lcn-common logos-types`, and
-##    `lcn-common logos-runtime` against the extracted contracts.
+##    `lcn-common logos-runtime` against the extracted contracts. The guide's
+##    generator is compared with the stand-in that writes the configurations here:
+##    the words both use, the scopes of each rule, and the kind of key.
 ## 2. Builds `liblogos_runtime` (`-d:lcnInProcessRemote`), builds
 ##    contract-identical `counter_module`, `tally_module`, and
 ##    `app_bridge_module` binaries plus a strict C++20 (`-std=c++20`) `host_app`
 ##    linking `liblogos_runtime` and `app_bridge_module_static.o`, generates the
-##    tutorial's `app-config.cbor` and P-256 `trust.cbor` bundles, and executes
+##    tutorial's `app-config.cbor` and ML-DSA-65 `trust.cbor` bundles, and executes
 ##    both tutorial topologies:
 ##    - Example 1 (All-Local): `app_bridge_module` (`direct_static`),
 ##      `tally_module` (`direct_dynamic`), and `counter_module`
@@ -29,7 +31,8 @@
 ##      clean `SIGTERM` shutdown.
 
 when defined(linux) or defined(macosx):
-  import std/[algorithm, os, osproc, posix, streams, strutils, tables, times]
+  import
+    std/[algorithm, os, osproc, posix, sequtils, sets, streams, strutils, tables, times]
   import results
   import unittest2
   import ./support/[requirelog, roomytransport]
@@ -241,13 +244,10 @@ when defined(linux) or defined(macosx):
         LcnApProviderAccess(contract: contract, actions: cset(acts), access: access),
     )
 
-  proc rcScope(
-      methods = Opt.none(seq[LcnApDecl]), runtimes = Opt.none(seq[string])
-  ): LcnApScope =
+  proc rcScope(methods: seq[LcnApDecl]): LcnApScope =
     LcnApScope(
       kind: LcnApScopeKind.lcn_Ap_runtime_control,
-      arm_lcn_Ap_runtime_control:
-        LcnApRuntimeControl(methods: methods, runtimes: runtimes),
+      arm_lcn_Ap_runtime_control: LcnApRuntimeControl(methods: Opt.some(methods)),
     )
 
   proc allowRule(subject: LcnApSubject, scopes: openArray[LcnApScope]): LcnApRule =
@@ -289,7 +289,7 @@ when defined(linux) or defined(macosx):
       allowRule(
         LcnApSubject(instances: Opt.some(@["orch"])),
         [
-          rcScope(methods = Opt.some(cset(orchMethods))),
+          rcScope(cset(orchMethods)),
           LcnApScope(
             kind: LcnApScopeKind.lcn_Ap_module_execution,
             arm_lcn_Ap_module_execution: LcnApModuleExecution(
@@ -437,17 +437,14 @@ when defined(linux) or defined(macosx):
     rules.add(
       allowRule(
         LcnApSubject(instances: Opt.some(@["tally"])),
-        [
-          rcScope(methods = Opt.some(rcRoutes)),
-          paScope(exactContract(counterRoot), callOnly),
-        ],
+        [rcScope(rcRoutes), paScope(exactContract(counterRoot), callOnly)],
       )
     )
     rules.add(
       allowRule(
         LcnApSubject(instances: Opt.some(@["bridge"])),
         [
-          rcScope(methods = Opt.some(rcRoutes)),
+          rcScope(rcRoutes),
           paScope(exactContract(counterRoot), callAndSub),
           paScope(exactContract(tallyRoot), callOnly),
         ],
@@ -553,13 +550,7 @@ when defined(linux) or defined(macosx):
     srvRules.add(
       allowRule(
         LcnApSubject(instances: Opt.some(@["bridge"])),
-        [
-          rcScope(
-            methods = Opt.some(
-              cset([declName("list_modules"), declName("set_provider_export")])
-            )
-          )
-        ],
+        [rcScope(cset([declName("list_modules"), declName("set_provider_export")]))],
       )
     )
     srvRules.add(
@@ -570,18 +561,16 @@ when defined(linux) or defined(macosx):
         ),
         [
           rcScope(
-            methods = Opt.some(
-              cset(
-                [
-                  declName("close_route"),
-                  declName("describe_provider"),
-                  declName("establish_route"),
-                  declName("get_readiness"),
-                  declName("get_self"),
-                  declName("list_modules"),
-                  declName("renew_route"),
-                ]
-              )
+            cset(
+              [
+                declName("close_route"),
+                declName("describe_provider"),
+                declName("establish_route"),
+                declName("get_readiness"),
+                declName("get_self"),
+                declName("list_modules"),
+                declName("renew_route"),
+              ]
             )
           ),
           paScope(exactContract(counterRoot), callAndSub),
@@ -669,8 +658,7 @@ when defined(linux) or defined(macosx):
       allowRule(
         LcnApSubject(instances: Opt.some(@["tally"])),
         [
-          rcScope(methods = Opt.some(rcRoutes)),
-          rcScope(runtimes = Opt.some(@[serverId.id])),
+          rcScope(rcRoutes),
           remoteUseServer,
           paScope(exactContract(counterRoot), callOnly),
         ],
@@ -680,8 +668,7 @@ when defined(linux) or defined(macosx):
       allowRule(
         LcnApSubject(instances: Opt.some(@["bridge"])),
         [
-          rcScope(methods = Opt.some(rcRoutes)),
-          rcScope(runtimes = Opt.some(@[serverId.id])),
+          rcScope(rcRoutes),
           remoteUseServer,
           paScope(exactContract(counterRoot), callAndSub),
           paScope(exactContract(tallyRoot), callOnly),
@@ -748,6 +735,105 @@ when defined(linux) or defined(macosx):
       ),
     )
     writeFileMode(cliDir / "app-config.cbor", cliCfg.encode().tryGet, Mode(0o644))
+
+  proc cppStrings(source: string): HashSet[string] =
+    ## The string literals of a C++ source, without its `//` comments. The guide's
+    ## sources have no raw strings and no quote character literals.
+    for raw in source.splitLines:
+      var i = 0
+      while i < raw.len:
+        if raw[i] == '/' and i + 1 < raw.len and raw[i + 1] == '/':
+          break
+        if raw[i] == '"':
+          var word = ""
+          inc i
+          while i < raw.len and raw[i] != '"':
+            if raw[i] == '\\':
+              inc i
+            if i < raw.len:
+              word.add(raw[i])
+            inc i
+          result.incl(word)
+        inc i
+
+  proc field(v: CborValue, name: string): CborValue =
+    for (key, value) in v.entries:
+      if key.text == name:
+        return value
+    raiseAssert "no field " & name
+
+  proc hasField(v: CborValue, name: string): bool =
+    v.entries.anyIt(it.key.text == name)
+
+  proc fixedWords(config: CborValue): HashSet[string] =
+    ## The map keys and text values of a stand-in's file that the guide's generator must
+    ## write too. Left out: what differs per run (paths, ids, digests, the host), the
+    ## commitment's three names, which the generator takes from its generated header, and
+    ## the settings that only this test needs (longer waits, the sanitizers' variables).
+    const own = [
+      "hello_timeout_ms", "facade_refresh_timeout_ms", "commitment_model",
+      "hash_profile",
+    ]
+    var words: HashSet[string]
+    var todo = @[config]
+    while todo.len > 0:
+      let v = todo.pop()
+      case v.kind
+      of ckArray:
+        todo.add(v.items)
+      of ckMap:
+        for (key, value) in v.entries:
+          if key.text notin own:
+            words.incl(key.text)
+            todo.add(value)
+      of ckText:
+        if '/' notin v.text and v.text notin SanitizerEnv and v.text != "127.0.0.1" and
+            v.text.count('-') != 4 and not v.text.allCharsInSet(HexDigits):
+          words.incl(v.text)
+      else:
+        discard
+    words
+
+  type RuleScopes = tuple[instances, kinds: string]
+
+  proc standinRules(config: CborValue): seq[RuleScopes] =
+    ## The scope kinds of each rule for a module of the example, in the rules' order by
+    ## instance names. The rules of the authority and the orchestrator are built alike
+    ## in all files and are left to `fixedWords` and to the run.
+    for rule in config.field("policy").field("policy").field("rules").items:
+      let subject = rule.field("subject")
+      if not subject.hasField("instances"):
+        continue
+      let instances = subject.field("instances").items.mapIt(it.text)
+      if instances != @["orch"]:
+        let kinds = rule.field("scopes").items.mapIt(it.field("kind").text)
+        result.add((sorted(instances).join(" "), sorted(kinds).join(" ")))
+    result.sort()
+
+  proc between(s, first, last: string, start = 0): string =
+    let a = s.find(first, start)
+    doAssert a >= 0, "the guide no longer has " & first
+    let b = s.find(last, a + first.len)
+    doAssert b >= 0, "the guide has no " & last & " after " & first
+    s[a + first.len ..< b]
+
+  proc guideRules(genCfg, name: string): seq[RuleScopes] =
+    ## The same of the rules `gen_config.cpp` adds to the vector `name`: a scope's kind is
+    ## the one its helper function writes.
+    let opening = " " & name & ".push_back(allow_rule("
+    var at = genCfg.find(opening)
+    while at >= 0:
+      let rule = genCfg.between(opening, ";\n", at)
+      let instances = rule.between("{\"instances\", cbor_text_set({", "})")
+      var kinds: seq[string]
+      for piece in rule.split({' ', '(', '{', '\n', ','}):
+        if piece.endsWith("_scope"):
+          let helper = genCfg.between("\nValue " & piece & "(", "\n}\n")
+          kinds.add(helper.between("{\"kind\", Value::text(\"", "\")"))
+      let names = instances.split(", ").mapIt(it.strip(chars = {'"'}))
+      result.add((sorted(names).join(" "), sorted(kinds).join(" ")))
+      at = genCfg.find(opening, at + opening.len)
+    result.sort()
 
   const
     CounterStandinNim = """
@@ -1417,6 +1503,66 @@ int main(int argc, char** argv) {
     teardown:
       endCaseBases(testStatusIMPL == TestStatus.FAILED)
 
+    test "[IMPL] the guide's gen_config writes what the stand-in configurations hold, with the key type the Runtime takes":
+      when defined(msan):
+        skip()
+      else:
+        let guide = readFile(guidePath).toLowerAscii
+        let blocks = extractBlocks(guidePath)
+        let genCfg = blocks["cpp host-app/src/gen_config.cpp"]
+        var wrong: seq[string]
+
+        # [SPEC TRANSPORT §8.4; D33] The Runtime takes ML-DSA-65 credentials only.
+        for word in ["P-256", "prime256", "EVP_PKEY_EC", "EVP_sha", "Ed25519"]:
+          if word.toLowerAscii in guide:
+            wrong.add("the guide names " & word)
+
+        let dir = work & "-words"
+        removeDir(dir)
+        createDir(dir)
+        for name in ["counter", "tally"]:
+          writeFile(
+            dir / name & ".cddl", blocks["cddl contracts/" & name & "_module.cddl"]
+          )
+          writeFile(dir / name & ".lib", name)
+        writeFile(dir / "module-host", "")
+        writeLocalTutorialConfig(
+          outDir = dir / "local",
+          stateBase = dir / "base",
+          counterCddl = dir / "counter.cddl",
+          tallyCddl = dir / "tally.cddl",
+          counterLib = dir / "counter.lib",
+          tallyLib = dir / "tally.lib",
+          moduleHost = dir / "module-host",
+        )
+        writeRemoteTutorialConfigs(
+          outDir = dir / "remote",
+          stateBase = dir / "base",
+          counterCddl = dir / "counter.cddl",
+          tallyCddl = dir / "tally.cddl",
+          counterLib = dir / "counter.lib",
+          tallyLib = dir / "tally.lib",
+          host = "127.0.0.1",
+          port = 19443,
+        )
+
+        let written = genCfg.cppStrings()
+        for (file, rulesOf) in [
+          ("local" / "app-config.cbor", "rules"),
+          ("remote" / "server" / "app-config.cbor", "srv_rules"),
+          ("remote" / "client" / "app-config.cbor", "cli_rules"),
+          ("remote" / "client" / "trust.cbor", ""),
+        ]:
+          let config = decodeCbor(fileBytes(dir / file)).tryGet
+          for word in config.fixedWords():
+            if word notin written:
+              wrong.add(file & ": gen_config.cpp never writes \"" & word & "\"")
+          if rulesOf.len > 0:
+            let (guides, standins) = (genCfg.guideRules(rulesOf), config.standinRules())
+            if guides != standins:
+              wrong.add(file & ": rules " & $guides & ", the stand-in's " & $standins)
+        check wrong == newSeq[string]()
+
     test "[IMPL] docs/STANDALONE-APP.md contracts, Nix/Rust/C++20 sources, gen_config, and local + two-Runtime remote.facades examples pass end-to-end":
       when defined(msan):
         skip()
@@ -1465,7 +1611,7 @@ int main(int argc, char** argv) {
         for sym in [
           "#include <logos/sdk/cbor.hpp>", "desc_lcn_orchestrator::configuration_roots",
           "::logos::sdk::encode(cfg)", "doc_counter::document.root",
-          "doc_tally::document.root", "NID_X9_62_prime256v1", "blake3_hasher",
+          "doc_tally::document.root", "\"ML-DSA-65\"", "blake3_hasher",
           "logos-core-nim.authority-policy.v1", "remote-counter", "fs::canonical(",
         ]:
           check sym in genCfgCpp
