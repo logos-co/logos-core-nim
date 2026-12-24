@@ -5538,12 +5538,20 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     revokes it with `authority-denied`, no answer or a failed evaluation with `authority-expired`.
   - **The end is by either clock,** whichever comes first (CA §5): the monotonic one may stand still while the machine
     sleeps. This holds in the engine and for the decisions of Runtime Control bindings and Open Admission associations.
-  - **Ahead of the end** the next decision is asked as before (a fifth of the validity, 5 s at most). The engine asks
-    again for a route's decision if that evaluation fails: after half of what is left, down to 50 ms. An authority that
-    does not answer counts as failed after half of what is left, so with the default settings, where the evaluation
-    deadline is those 5 s, it is asked four times. None of these is the last evaluation above, which is asked at the end
-    and has the whole evaluation deadline. The decisions of Runtime Control bindings and Open Admission associations are
-    asked for once ahead of their end, then with their next operation or event.
+  - **Ahead of the end** a route's next decision is asked for twice the evaluation deadline earlier, but a fifth of the
+    validity at most. The engine asks again if that evaluation fails: after half of what is left, down to 50 ms. An
+    authority that does not answer counts as failed after half of what is left, or after the evaluation deadline if that
+    is less. So the first evaluation has the whole deadline, within a moment, and with the default settings (5 s, for a
+    validity of five minutes) a silent authority is asked four times: 10 s, 2.5 s, 0.6 s and 0.16 s ahead. For a
+    decision valid for less than ten deadlines the first one has a tenth of the validity. An authority that always needs
+    longer than that loses the sessions at each decision's end, and the last evaluation keeps the route.
+    - None of these is that last evaluation, which has the whole deadline: not even one that had it too and failed
+      before the end. The last one is asked at the end, unless one with the whole deadline is under way then: one asked
+      less than 50 ms ahead, or one whose decision the wall clock ended early.
+    - What waits for an evaluation after a policy or grant change this shortly before the end is refused when the
+      evaluation's shorter time is over.
+    - The decisions of Runtime Control bindings and Open Admission associations are asked for as before: once, a fifth
+      of the validity ahead (5 s at most) and with the whole deadline, then with their next operation or event.
   - **A binding or an association is held** where a session is ended: past its decision's end its operations wait and its
     events are kept, and it ends only when the last evaluation gives no allow. For the session l.2841 is read by the
     letter ("expires without replacement"); the binding keeps the older reading, and nothing passes on it meanwhile.
@@ -5573,9 +5581,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   Runtime Enrollment (`test_remote_source`, `test_hosted_routes`) and Open Admission (`test_remote_open_admission`):
   calls and events over several short decisions and one failed evaluation, then the end by a denial, by an authority
   that is silent and by one that fails. `test_remote_source` and `test_hosted_routes`: a decision that ends while the
-  handle connects. `test_remote_source`: one unanswered evaluation; the last one after it; the wall clock; the validity
-  of a continued session with a fresh, a new, a failed and an unanswered decision; a prepared `renew_route` with its own
-  limit.
+  handle connects. `test_remote_source`: one unanswered evaluation; an authority that always needs more than half of the
+  deadline; the four evaluations of a silent one and the last after them; the wall clock; the validity of a continued
+  session with a fresh, a new, a failed and an unanswered decision; a prepared `renew_route` with its own limit.
 - **Status:** built with fix round 513c, N5.
 
 ### G1370 — What others are told of strangers' routes costs them nothing

@@ -408,10 +408,14 @@ process in the `target` role (`runtime/remotesup.nim`; `remote/target.nim`):
   each is evaluated again before its next operation, and a deny or a narrowed allow fails it with
   `NOT_AUTHORISED` (CA l.929-943).
 - **Remote use and an open session (G1368):** a provider session does not end with the `remote_use_scope`
-  decision it was opened under. The Runtime asks for the route's next one ahead of its end (5 s at most), and
-  again if that evaluation fails or gets no answer; for that of a Runtime Control binding or an Open Admission
-  association it asks once, and then with its next operation or event. When a route's decision ends without
-  another, the route's sessions end with `NOT_AUTHORISED` at that time; when the policy denies, at once.
+  decision it was opened under. The Runtime asks for the route's next one ahead of its end: twice
+  `evaluation_deadline_ms`, but a fifth of the decision's validity at most. It asks again if that evaluation
+  fails or gets no answer. For that of a Runtime Control binding or an Open Admission association it asks once,
+  and then with its next operation or event. When a route's decision ends without another, the route's sessions
+  end with `NOT_AUTHORISED` at that time; when the policy denies, at once. So an authority has for its answer
+  `evaluation_deadline_ms`, or a tenth of the validity where that is less: with `remote_use_decision_ttl_ms`
+  at 20 s and the default deadline of 5 s, that is 2 s. One that always needs longer loses the open sessions at
+  the end of each decision.
   `remote_use_decision_ttl_ms` (five minutes by default) is so the longest time a session goes on while the
   authority does not answer. After a `renew_route` that continued a session, the text gives the session a
   fixed end: that of the decision in force then, in `session.expires_at` and `valid_for_ms`. A module that
