@@ -240,6 +240,14 @@ proc check(b: Bridge, at: BridgePlace): Result[void, string] =
         )
       if given[0].provider.runtime_instance_id == at.runtime:
         refuse("its provider file is of the app's own Runtime")
+      # One entry of remote.facades has one target, and its module names it here.
+      for p in at.providers:
+        if p.facade and p.module == given[0].module and
+            p.provider.encode != given[0].provider.encode:
+          refuse(
+            "its facade's module " & given[0].module & " is that of the binding " &
+              p.alias & " too, with another provider file: name each facade apart"
+          )
   if b.runtimeControl.len > 0:
     let known = ?runtimeControlMethods()
     for m in b.runtimeControl:
@@ -290,6 +298,7 @@ proc bridgeNeeds*(b: Bridge, at: BridgePlace): Result[LcnAppBridge, string] =
         target: LcnAppRemoteFacadeTarget(
           runtime_instance_id: there,
           address: ?LcnRtRemoteListenerAddress.fromCbor(toCbor(p.provider.control)),
+          module: p.provider.module,
         ),
       )
     )
@@ -409,6 +418,9 @@ proc encodeProvider*(p: LcnAppProvider): Result[seq[byte], string] =
     if isOpenAdmissionProfile(a.parts.profile):
       return
         err("the address " & a.hostPort & " is of Open Admission, which no facade uses")
+  if p.module.isSome:
+    checkModuleName(p.module.get).isOkOr:
+      return err("the module: " & error)
   p.encode()
 
 proc readProvider*(data: openArray[byte]): Result[LcnAppProvider, string] =
@@ -473,9 +485,14 @@ proc providerOf*(
       "with Runtime Control for enrolled Runtimes", "--control:HOST:PORT", withControl,
       control,
     )
+  var module = Opt.none(string)
+  for m in c.modules:
+    if m.instance == instance:
+      module = Opt.some(m.module)
   let p = LcnAppProvider(
     runtime_instance_id: c.runtime.runtime_instance_id.get,
     instance: instance,
+    module: module,
     control: target,
     listener: through,
   )

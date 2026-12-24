@@ -64,7 +64,8 @@ with E.
   once, and not `NOT_READY`, after which an app would wait.
 - **The deny is there** because an allow of Runtime Control methods covers the events too, about every module, and
   no allow can say "and no event" ([AUTHORITY-POLICY.md](AUTHORITY-POLICY.md)). A deny wins over every allow. So if
-  the app's own code in the bridge is to observe Runtime Control events, leave this rule out.
+  the app's own code in the bridge is to observe a Runtime Control event, give this rule an `events` list of those
+  it must not see. Without the rule it sees all.
 - **Without P's rule** every call answers OK, the subscription too, and no event arrives. Neither side sees an
   error. C is the *route's* contract here: if the provider's own is a later one that extends it, a rule with the
   provider's contract allows nothing for this bridge.
@@ -104,8 +105,10 @@ for byte, its `profile` and `server_name` included. So nobody types one:
    output too, as `facades`.
 
 3. **Back on the provider's side**, its operator adds the rules that the program prints, also in the output as
-   `operators`. Each names the app's Runtime and the bridge's instance as its subject. The two in `optional` are
-   not needed for a call. They are for requests that the app's Runtime makes by itself:
+   `operators`. Their subject is the bridge, by the app's Runtime and its instance; that of `publish-event` is the
+   provider. One of them is the deny of Runtime Control events, as in the app's own policy. Here it matters most: the
+   app's deny does not reach the provider's Runtime, and without this one the bridge can observe every module there.
+   The two rules in `optional` are not needed for a call. They are for requests that the app's Runtime makes by itself:
 
    - `describe_provider`, for the bridge's own providers alone: what each of them offers.
    - `list_modules` shows the app **every module** of the provider's Runtime, because a list cannot be limited
@@ -118,8 +121,9 @@ for byte, its `profile` and `server_name` included. So nobody types one:
 
 **Know this about the module's name:** a rule that names the provider by the facade's module holds for every
 provider of that module in the app's Runtime. If the app also has an instance of it, the bridge may use that one too.
-The name is the app's own choice, and one that no module of the app has avoids this. Give the entry's `target` a
-`module` too then, the module's name on the other Runtime.
+The name is the app's own choice, and one that no module of the app has avoids this. The entry's `target` then needs
+a `module`, the module's name on the other Runtime. The program puts it there when the provider's configuration has
+the instance; otherwise add it by hand.
 
 **What these rules do not cover:**
 
@@ -189,6 +193,9 @@ lcn.app_provider = {
   format: "logos-core-nim.app-provider.v1",
   runtime_instance_id: tstr .size 36,
   instance: lcn.app_instance_id,
+  ; the instance's, where the configuration has the instance: for the module of a
+  ; facade's target, whose own name the app may choose
+  ? module: tstr .size (1..64),
   ; the listener of its Runtime Control: a facade's target address
   control: lcn.ap_remote_address,
   ; the listener its provider is exported through

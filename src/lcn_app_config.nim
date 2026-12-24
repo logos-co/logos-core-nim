@@ -36,6 +36,11 @@ provider  writes the file that an app's --facade needs for one instance of the
           them with --control and --listener"""
 
 const operatorNotes = """
+- The deny rule goes with the allow rule for the same module. An allow of Runtime
+  Control methods also lets that module observe every Runtime Control event of
+  your Runtime, about every module, and no allow can leave them out. The deny
+  refuses those events and no method. It wins over any other rule you have for
+  that module.
 - describe_provider shows the app what its own providers here offer.
 - list_modules shows the app every module of your Runtime: a list cannot be
   limited. Without it the app does not find a provider that has a new id until
@@ -83,7 +88,8 @@ proc operatorText*(o: LcnAppBridgeOperator): string =
       result.add("  " & toDiag(toCbor(r)) & "\n")
 
   "For the operator of the Runtime " & o.runtime_instance_id &
-    ". Add these rules to its authority policy:\n" & rules(o.rules) &
+    ". Add these rules to its authority policy. They are written for logos-core-nim " &
+    CoreVersion & ", and another version may read them differently:\n" & rules(o.rules) &
     "Calls work without the next rules. The app's Runtime makes these requests by itself:\n" &
     rules(o.optional) & operatorNotes & "\n"
 

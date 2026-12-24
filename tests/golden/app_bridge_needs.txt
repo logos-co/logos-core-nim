@@ -1,7 +1,7 @@
 module {"implementation": {"binding": "app_bridge", "strategy": "direct_static"}, "instance": "bridge", "module": "app_bridge", "requires": [{"cardinality": "single", "contract": contract meter}, {"cardinality": "single", "contract": contract conform_probe}, {"cardinality": "single", "contract": contract ledger}]}
 orchestrator_default {"instance": "bridge", "module": "app_bridge"}
 orchestrator_scope {"actions": ["start"], "kind": "module-execution", "modes": ["direct"], "targets": {"instances": ["bridge"]}}
-facade {"module": "ledger_module", "target": {"address": {"host": "provider.example", "port": 7001, "profile": "logos.remote.tls-tcp", "transport": "tls-tcp"}, "runtime_instance_id": "1b1b1b1b-0000-4000-8000-00000000000b"}}
+facade {"module": "far_ledger", "target": {"address": {"host": "provider.example", "port": 7001, "profile": "logos.remote.tls-tcp", "transport": "tls-tcp"}, "module": "ledger_module", "runtime_instance_id": "1b1b1b1b-0000-4000-8000-00000000000b"}}
 facade {"module": "conform_probe_module", "target": {"address": {"host": "provider.example", "port": 7001, "profile": "logos.remote.tls-tcp", "transport": "tls-tcp"}, "runtime_instance_id": "1b1b1b1b-0000-4000-8000-00000000000b"}}
 deny {"instances": ["bridge"]}
     {"kind": "runtime-control", "methods": []}
@@ -16,12 +16,12 @@ allow {"instances": ["bridge"]}
     {"actions": ["discover"], "contract": contract meter, "kind": "provider-access"}
     {"access": {"methods": [<meter.read>]}, "actions": ["call"], "contract": contract meter, "kind": "provider-access", "providers": {"instances": ["meter-1"]}}
     {"access": {"methods": [<conform_probe.counts>]}, "actions": ["call"], "contract": contract conform_probe, "kind": "provider-access", "providers": {"modules": ["conform_probe_module"]}}
-    {"access": {"methods": [<ledger.probe>, <ledger.wait>, <ledger.post>]}, "actions": ["call"], "contract": contract ledger, "kind": "provider-access", "providers": {"modules": ["ledger_module"]}}
-    {"access": {"subscribe_events": [<ledger.posted_event>]}, "actions": ["subscribe-event"], "contract": contract ledger, "kind": "provider-access", "providers": {"modules": ["ledger_module"]}}
+    {"access": {"methods": [<ledger.probe>, <ledger.wait>, <ledger.post>]}, "actions": ["call"], "contract": contract ledger, "kind": "provider-access", "providers": {"modules": ["far_ledger"]}}
+    {"access": {"subscribe_events": [<ledger.posted_event>]}, "actions": ["subscribe-event"], "contract": contract ledger, "kind": "provider-access", "providers": {"modules": ["far_ledger"]}}
     {"access": {"subscribe_events": [<meter.changed_event>]}, "actions": ["subscribe-event"], "contract": contract meter, "kind": "provider-access", "providers": {"instances": ["meter-1"]}}
     {"access": {"methods": [<meter.read>], "publish_events": [<meter.changed_event>], "subscribe_events": [<meter.changed_event>]}, "actions": ["renew-route", "establish-route"], "contract": contract meter, "kind": "provider-access", "providers": {"instances": ["meter-1"]}}
     {"access": {"methods": [<conform_probe.counts>], "publish_events": [], "subscribe_events": []}, "actions": ["renew-route", "establish-route"], "contract": contract conform_probe, "kind": "provider-access", "providers": {"modules": ["conform_probe_module"]}}
-    {"access": {"methods": [<ledger.probe>, <ledger.wait>, <ledger.post>], "publish_events": [<ledger.posted_event>], "subscribe_events": [<ledger.posted_event>]}, "actions": ["renew-route", "establish-route"], "contract": contract ledger, "kind": "provider-access", "providers": {"modules": ["ledger_module"]}}
+    {"access": {"methods": [<ledger.probe>, <ledger.wait>, <ledger.post>], "publish_events": [<ledger.posted_event>], "subscribe_events": [<ledger.posted_event>]}, "actions": ["renew-route", "establish-route"], "contract": contract ledger, "kind": "provider-access", "providers": {"modules": ["far_ledger"]}}
 operator of 1b1b1b1b-0000-4000-8000-00000000000b
   deny {"instances": ["bridge"], "runtimes": ["0a0a0a0a-0000-4000-8000-00000000000a"]}
     {"kind": "runtime-control", "methods": []}

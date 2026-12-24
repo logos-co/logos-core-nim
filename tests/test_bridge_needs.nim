@@ -49,10 +49,12 @@ proc providerFile(
     instance = "ledger-1",
     control = address(7001),
     listener = address(7002),
+    module = Opt.none(string),
 ): LcnAppProvider =
   LcnAppProvider(
     runtime_instance_id: runtime,
     instance: instance,
+    module: module,
     control: control,
     listener: listener,
   )
@@ -137,7 +139,10 @@ proc goldenNeeds(): LcnAppBridge =
     place(
       [
         localProvider("meter", "meter-1"),
-        facadeProvider("ledger", "ledger_module", providerFile()),
+        # The app's own name for the facade; the target has the other Runtime's.
+        facadeProvider(
+          "ledger", "far_ledger", providerFile(module = Opt.some("ledger_module"))
+        ),
         facadeProvider(
           "probe",
           "conform_probe_module",
@@ -279,6 +284,17 @@ suite "app bridge: what its configuration needs (DECISIONS G1422, G1424)":
       bridgeNeeds(far, place([there], runtime = Runtime1)).refusalOf
     check "facade's module" in
       bridgeNeeds(far, place([facadeProvider("ledger", "Ledger", providerFile())])).refusalOf
+    # One facade has one target.
+    let both = bridgeOf([ledgerFar, bound("probe=x,reach=facade", probeDescription)])
+    proc behind(module: string, p: LcnAppProvider): BridgePlace =
+      place([there, facadeProvider("probe", module, p)])
+
+    let other = providerFile(instance = "probe-1")
+    check "another provider file" in
+      bridgeNeeds(both, behind("ledger_module", other)).refusalOf
+    check bridgeNeeds(both, behind("probe_module", other)).tryGet.facades.get.len == 2
+    check bridgeNeeds(both, behind("ledger_module", providerFile())).tryGet.facades.get.len ==
+      1
     # Only a facade's rules name the app's Runtime.
     check bridgeNeeds(local, place([here], runtime = "")).isOk
 
@@ -372,6 +388,8 @@ suite "app bridge: the provider file (DECISIONS G1424)":
     check readProvider(@[0xff'u8]).isErr
     let id = providerFile(runtime = Runtime1.toUpperAscii)
     check "version 4" in readProvider(id.encode.tryGet).refusalOf
+    let module = providerFile(module = Opt.some("Ledger"))
+    check "the module" in readProvider(module.encode.tryGet).refusalOf
 
 # The program --------------------------------------------------------------------------
 
@@ -401,6 +419,10 @@ suite "lcn-app-config (DECISIONS G1422, G1424)":
     # The configuration does not have that instance, which may be created later.
     check "no module instance \"ledger-1\"" in said
     check "note" notin providerCmd(config, "orch", "", "", work / "orch.provider").tryGet
+    for (path, module) in [
+      (provider, Opt.none(string)), (work / "orch.provider", Opt.some("m"))
+    ]:
+      check readProvider(bytesOf(readFile(path))).tryGet.module == module
     let text = bridgeCmd(
       file,
       "bridge",
@@ -425,7 +447,8 @@ suite "lcn-app-config (DECISIONS G1422, G1424)":
     check Runtime1 in text
     for r in needs.operators.get[0].rules & needs.operators.get[0].optional:
       check toDiag(toCbor(r)) in text
-    # What the rules do not cover is said.
+    # What the deny is for, and what the rules do not cover, is said.
+    check "The deny rule" in text and CoreVersion in text
     check "make that file again" in text and "third Runtime" in text
     check "every module of your Runtime" in text
 

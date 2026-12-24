@@ -3187,9 +3187,9 @@ when defined(posix):
       let
         (there, _) = placeOf(b)
         module = c.facadeModule.nameOr(there)
-      var target = needs.facades.get.filterIt(it.module == module)[0].target
-      if module != there:
-        target.module = Opt.some(there)
+      # The other Runtime's name of the module is in the target, from its own side.
+      let target = needs.facades.get.filterIt(it.module == module)[0].target
+      doAssert target.module == Opt.some(there)
       facades.add(
         LcnAppRemoteFacade(
           provider: "remote-" & b.alias,

@@ -49,6 +49,9 @@ lcn.app_provider = {
   format: "logos-core-nim.app-provider.v1",
   runtime_instance_id: tstr .size 36,
   instance: lcn.app_instance_id,
+  ; the instance's, where the configuration has the instance: for the module of a
+  ; facade's target, whose own name the app may choose
+  ? module: tstr .size (1..64),
   ; the listener of its Runtime Control: a facade's target address
   control: lcn.ap_remote_address,
   ; the listener its provider is exported through
