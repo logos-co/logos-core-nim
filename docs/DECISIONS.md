@@ -5590,14 +5590,24 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   its hint is about to be, not when it happens.
   - **Strangers' changes** of one list make one hint for each subscription in `hint_interval_ms` (1,000), the last change
     included. It takes one of the 256 places while it waits for its decisions, and waits outside when there is none, so
-    strangers end nobody's subscription with it. A change that is not theirs is told at once, as before.
+    strangers end nobody's subscription with it.
+  - **A change that is not theirs** is judged at once, as before, also while the authority fails: it is asked for each
+    such change then, and each failure lengthens the wait of the hint that is held. Any change that need not wait takes
+    the held hint along, so that what the subscriber may see in it is not passed over.
   - **After a deny** of the list method nothing is asked until something changed that the answer depends on. The deny is
     not used again: the changes are kept, joined, and are judged by a decision of their own then.
   - **What the deny is about:** the question for a hint is the list method's own. It names the subscriber and the method
     and no record; its allow is applied to each record afterwards. So a deny is about the whole list, as it is for a
     caller of the method, and one place for each subscription and list holds the whole question.
-  - **After no decision** (a failure is no deny) the hint is asked about again after an interval, which doubles up to 256
-    times while it goes on failing.
+  - **After no decision** (a failure is no deny) the hint is kept and asked about again. Before, it was dropped without a
+    word, and the subscriber never knew. The wait is one interval, and doubles while it goes on failing up to 256
+    intervals: about four minutes at the default, over four hours at the longest `hint_interval_ms`. A decision ends it,
+    and so does a change of what the answer depends on.
+  - **The end of the Authority binding** ends the subscription, so no hint waits for a new binding: the authority's own
+    end changes the list of modules, and without a binding that event is not allowed (G225).
+  - **The module of an enrolled Runtime** is told of a listener or an export only when `list_remote_listeners` or
+    `list_provider_exports` shows it that record: the hint asks the method's question and applies the answer to the same
+    subject.
 - **What the answer depends on, besides the question:** the policy (`policy_changed`); each grant, issued, revoked or
   expired (`grant_changed`); the enrolled Runtimes; the host groups; the trust in package signers; the attribute source
   (each instance with its module, selection, package and signer, each provider, each facade); and the Authority binding,
@@ -5608,10 +5618,11 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   by time alone. The authority's own condition (a full backlog, a log that cannot be written) makes failures and no
   denies. No stranger's action is among them.
 - **What a hint keeps** (G178's 1,024 records): strangers' routes have half of the places. Of a further one the module, the
-  instance and the provider are kept without the route, by which every decision that names no single route judges it as
-  well. So a flood does not crowd out the record a subscriber may see. **Limit:** when the subscriber's rule names single
-  routes, and more than 512 of strangers' routes changed behind one hint, none of those kept being admitted, the
-  subscription is lost, as G178 says: silence would hide what it may be owed.
+  instance and the provider are kept without the route, by which every decision of the authority that names no single
+  route judges it as well. (Rules of the internal policy may name a route, but it never meets strangers: a remote consumer
+  is decided by an authority only, G415.) So a flood does not crowd out the record a subscriber may see. **Limit:** when
+  the subscriber's rule names single routes, and more than 512 of strangers' routes changed behind one hint, none of those
+  kept being admitted, the subscription is lost, as G178 says: silence would hide what it may be owed.
 - **An older fault, corrected first:** the subscriber of an enrolled Runtime got no hint at all. The pending hint was
   judged for the remote side before its record was in it, was dropped, and then swallowed every later one.
 - **Allowed subscribers** get one hint for each list in an interval, and cost one evaluation in each validity period.
@@ -5622,8 +5633,10 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     `diagnostics_kept`), so that these drop nobody else's;
   - an audit record in a full segment that is on disk is no longer held in its encoded form beside the decoded one.
 - **Not solved:** `route_state_changed` tells of each route that ends, and an event that was admitted may be neither dropped
-  nor joined (INTERFACE l.1476-1481). A subscriber gets one for each stranger's route that ends, and loses its
-  subscription when 256 wait for its handler or for a decision. No module of core or logosd subscribes to it.
+  nor joined (INTERFACE l.1476-1481). This concerns a subscriber whose rule covers strangers' routes: it gets one for each
+  of these that ends, and loses its subscription when 256 wait for its handler. An event that the decision does not admit
+  takes no place there. While a decision is awaited, at most 256 events wait for it, those of any route (G178). No module
+  of core or logosd subscribes to it.
 - **Tests:** `test_remote_anonymous` ("what others are told of their routes", "what the Runtime keeps"), `test_authority`
   ("cap.audit").
 - **Status:** built after fix round 513c, part 3.

@@ -142,6 +142,18 @@ when defined(posix) or defined(windows):
   var observed: Channel[seq[byte]] ## the events of the enrolled Runtime's observer
   observed.open()
 
+  var ended: Channel[(uint64, ErrorCode)] ## and the ends of its subscriptions
+  ended.open()
+
+  proc subEndHook(
+      data: pointer, token: string, subId: uint64, code: ErrorCode
+  ) {.nimcall, gcsafe, raises: [].} =
+    try:
+      {.cast(gcsafe).}:
+        ended.send((subId, code))
+    except Exception:
+      discard
+
   proc eventHook(
       data: pointer, token: string, subId: uint64, event: string, bytes: seq[byte]
   ) {.nimcall, gcsafe, raises: [].} =
@@ -215,7 +227,11 @@ when defined(posix) or defined(windows):
           ),
         ],
         driver: RemoteDriver(
-          start: startHook, stop: stopHook, close: closeHook, rcEvent: eventHook
+          start: startHook,
+          stop: stopHook,
+          close: closeHook,
+          rcEvent: eventHook,
+          rcSubEnd: subEndHook,
         ),
       )
     )
@@ -1346,6 +1362,8 @@ when defined(posix) or defined(windows):
     setup:
       while observed.tryRecv().dataAvailable:
         discard
+      while ended.tryRecv().dataAvailable:
+        discard
       told = 0
 
     teardown:
@@ -1672,6 +1690,207 @@ when defined(posix) or defined(windows):
           f.visit(f.vaultP)
       check until(hints() >= 1)
       check not f.e.diagnostics().anyIt("Runtime Control subscription" in it)
+      f.finish()
+
+    func only(xs: varargs[string]): Opt[seq[string]] =
+      Opt.some(@xs)
+
+    func narrowed(what: string, to: RcNarrow): fakeca.Rule =
+      ## An allow for the observer that covers `to` and nothing else.
+      fakeca.Rule(
+        what: what,
+        consumer: Peer,
+        verdict: vAllow,
+        validMs: Everything,
+        narrowControl: @[to],
+      )
+
+    proc endedWith(code: ErrorCode): bool =
+      ## Whether the observer's subscription ends, with `code`.
+      if not until(ended.peek() > 0):
+        return false
+      ended.recv() == (1'u64, code)
+
+    proc newMeter(f: Fx, id: string) =
+      ## A change of the list of modules: no stranger's.
+      discard f.e.create(
+        ModuleRecord(
+          module: MeterModule,
+          strategy: stDirectStatic,
+          binding: "meter",
+          primaryContract: Opt.some(meterRoot),
+        ),
+        id,
+      ).tryGet
+
+    test "[RUN-0977] [RUN-0979] [IMPL-DECISION G1370] a change of theirs that need not wait takes the hint that does with it, so that what the observer may see is told at that turn":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openHintIntervalMs = 600_000
+          c.limits.rcUnjudged = 1
+      )
+      setScript(
+        rule(vHang, "rc:list_modules", Peer),
+        narrowed(ListRoutes, RcNarrow(providers: only(f.vaultP))),
+      )
+      hold()
+      f.watch()
+      f.newMeter("meter-2")
+      check until(hanging.load == 1)
+      # The one place is taken, so this waits, and its next turn is put off.
+      f.visit(f.vaultP)
+      check f.settled
+      release()
+      check until(hanging.load == 0)
+      check f.settled # what was decided is handled
+      check hints() == 0
+      f.visit()
+      check until(hints() == 1)
+      check not ended.tryRecv().dataAvailable
+      f.finish()
+
+    test "[RUN-0981] [IMPL-DECISION G178] [IMPL-DECISION G1370] with a rule that names single routes, a hint for more of theirs than it keeps ends the subscription when none of those kept is one, instead of saying nothing":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openHintIntervalMs = 600_000
+      )
+      check f.e.limits.rcHintFacts == 1_024
+      setScript(narrowed(ListRoutes, RcNarrow(routes: only("route-elsewhere"))))
+      f.watch()
+      let own = Admission(token: f.peerToken, consumer: f.peer)
+      # Two routes each. The first change is a hint of its own.
+      for i in 1 .. 250:
+        f.visit()
+      check f.settled
+      discard f.establish(own, "one").tryGet # sends what waits
+      check until(asked() == 1)
+      check f.settled
+      check hints() == 0
+      check not ended.tryRecv().dataAvailable
+      for i in 1 .. 260:
+        f.visit()
+      check f.settled
+      discard f.establish(own, "two").tryGet
+      check endedWith(ecModule)
+      check hints() == 0
+      f.finish()
+
+    test "[IMPL-DECISION G225] [IMPL-DECISION G1370] the end of the authority's binding ends the subscription, also when every hint of it waits after a deny: none waits for a new binding":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openHintIntervalMs = 600_000
+      )
+      setScript(
+        rule(vDeny, ListRoutes, Peer),
+        rule(vDeny, "rc:list_modules", Peer),
+        rule(vDeny, "rc:list_host_groups", Peer),
+      )
+      f.watch()
+      f.visit()
+      f.newMeter("meter-2")
+      check until(asked() == 1)
+      check f.settled
+      check not ended.tryRecv().dataAvailable
+      check f.e.stop(Ca).isOk
+      check endedWith(ecNotAuthorised)
+      check hints() == 0
+      f.finish()
+
+    test "[RUN-0677] [RUN-0979] [RUN-0981] an enrolled Runtime's observer is told of a listener or an export only when the list method shows it that record":
+      let f = newFx()
+      const
+        ListExports = "rc:list_provider_exports"
+        ListListeners = "rc:list_remote_listeners"
+      var toldOf: CountTable[string]
+      proc news(collection: string): int =
+        while true:
+          let (ok, bytes) = observed.tryRecv()
+          if not ok:
+            return toldOf.getOrDefault(collection)
+          toldOf.inc(
+            $LogosNSRuntimeControlInventoryChangedEvent.decode(bytes).tryGet.collection.kind
+          )
+
+      proc shown(): seq[string] =
+        ## The providers whose exports the list method shows the observer.
+        let r = f.rc(
+          f.peer,
+          f.peerToken,
+          "list_provider_exports",
+          encode(LogosNSRuntimeControlListProviderExportsRequest()).tryGet,
+        )
+        if r.isErr:
+          return
+        for x in LogosNSRuntimeControlListProviderExportsResponse.decode(r.get).tryGet.exports:
+          result.add(x.provider.provider)
+
+      proc listeners(): int =
+        let r = f.rc(
+          f.peer,
+          f.peerToken,
+          "list_remote_listeners",
+          encode(LogosNSRuntimeControlListRemoteListenersRequest()).tryGet,
+        )
+        if r.isErr:
+          return
+        LogosNSRuntimeControlListRemoteListenersResponse.decode(r.get).tryGet.listeners.len
+
+      proc putExport(provider: string, enabled: bool) =
+        check f.rc(
+          f.peer,
+          f.peerToken,
+          "set_provider_export",
+          encode(
+            LogosNSRuntimeControlSetProviderExportRequest(
+              `export`: LogosNSRuntimeControlProviderExportRecord(
+                listener: openAt,
+                provider: LogosNSRuntimeModuleProviderAddress(provider: provider),
+                enabled: enabled,
+              )
+            )
+          ).tryGet,
+        ).isOk
+
+      proc putListener(control: bool) =
+        check f.rc(
+          f.peer,
+          f.peerToken,
+          "set_remote_listener",
+          encode(
+            LogosNSRuntimeControlSetRemoteListenerRequest(
+              listener: LogosNSRuntimeControlRemoteListenerRecord(
+                address: openAt, enabled: true, runtime_control_enabled: control
+              )
+            )
+          ).tryGet,
+        ).isOk
+
+      let (exports, places) = ("Provider_exports", "Remote_listeners")
+      setScript(
+        narrowed(ListExports, RcNarrow(providers: only(f.vaultP))),
+        rule(vDeny, ListListeners, Peer),
+      )
+      f.watch()
+      check shown() == @[f.vaultP, f.vaultP] # one for each listener
+      check listeners() == 0
+      putExport(f.meterP, false)
+      putListener(false)
+      putExport(f.vaultP, false)
+      check until(news(exports) == 1)
+      os.sleep(100 * Slow)
+      check news(exports) == 1
+      check news(places) == 0
+      # The other way round.
+      setScript(narrowed(ListExports, RcNarrow(providers: only("elsewhere"))))
+      check publish(PolicyChangedName, policyChanged(1, 2))
+      check until(listeners() == 2)
+      check shown().len == 0
+      let before = (news(exports), news(places))
+      putExport(f.vaultP, true)
+      putListener(true)
+      check until(news(places) == before[1] + 1)
+      os.sleep(100 * Slow)
+      check news(exports) == before[0]
       f.finish()
 
   suite "run.remote_anonymous: slow evaluations (TRANSPORT §8.6)":

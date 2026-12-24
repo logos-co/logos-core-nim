@@ -4867,6 +4867,9 @@ proc offerHint(
   ## - a stranger's, at the strangers' next turn. A turn takes one place in
   ##   `unjudged`, and waits while there is none, so strangers never cost anyone
   ##   a subscription.
+  ##
+  ## A change that need not wait takes what waits along: a hint of its own would
+  ## go first each time, and tell nothing of what the held one has.
   if not rec.active:
     return
   let stranger = subject.ofStranger
@@ -4877,12 +4880,15 @@ proc offerHint(
         rec.unjudged.len >= st.limits.rcUnjudged
       )
     )
-  var e = (if wait: rec.held[collection] else: nil)
+  var e = rec.held[collection]
   if e.isNil:
     e = RcEntry(blob: blob, hint: true, collection: collection)
     if wait:
       rec.held[collection] = e
       inc st.heldHints
+  elif not wait:
+    rec.held[collection] = nil
+    dec st.heldHints
   e.keep(subject, st.limits.rcHintFacts)
   if wait:
     let due = rec.turns[collection].get(st.monoNow)
@@ -20366,7 +20372,6 @@ proc checkDeadlines(st: State) =
   if now >= st.nextLockTry:
     st.retryLocks(now)
   st.checkEvaluations(now)
-  st.checkHeldHints()
   st.checkStarvation(now)
   st.snapshots.reclaim(now)
   st.expireRoutes()
@@ -21000,6 +21005,9 @@ proc runtimeLoop(s: ptr Shared) =
     st.checkSystemBinding()
     st.checkLoader()
     st.checkBootstrap()
+    # [G1370] After what may change the answer to a hint that waits: nothing
+    # wakes this thread again for a change made in this pass.
+    st.checkHeldHints()
     if st.done:
       break
     st.compactRoutes()

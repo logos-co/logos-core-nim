@@ -1316,9 +1316,11 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   What these consumers do also reaches the modules and Runtimes that watch this one. A subscriber to
   `inventory_changed` gets one hint for all routes they opened and closed within `hint_interval_ms`, the
   last change included; a change that is not theirs is told at once. While the authority denies the
-  subscriber the list method, it is asked again only after something changed that its answer depends on
-  (DECISIONS G1370). A `route_state_changed` event cannot be joined with another: a subscriber gets one for
-  each of these consumers' routes that ends, and loses its subscription when 256 of them wait for it
+  subscriber the list method, it is asked again only after something changed that its answer depends on.
+  While the authority fails, it is asked again after `hint_interval_ms`, and the wait doubles up to 256
+  times that: about four minutes at the default (DECISIONS G1370). A `route_state_changed` event cannot be
+  joined with another: a subscriber whose rule covers these consumers' routes gets one for each of them
+  that ends, and loses its subscription when 256 of them wait for it
   ("Runtime Control subscriptions", below). Who only wants to know that the list changed subscribes to
   `inventory_changed`.
 - **Remote timeouts** (`remote.facade_refresh_timeout_ms`, `remote.handshake_timeout_ms`,
