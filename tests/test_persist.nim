@@ -1266,6 +1266,7 @@ suite "run.persist: the changes of one pass share a state write during a shutdow
     refuseWritesForTests(false)
     keeperHold.store(false)
     slowGate.store(false)
+    clientDestroyGate.store(false)
 
   proc openWith(base: string, grace: Duration): Engine =
     var cfg = pconfig(base)
@@ -1472,6 +1473,61 @@ suite "run.persist: the changes of one pass share a state write during a shutdow
     check e.awaitShutdown().isOk
     check e.seenOf("k1", before).mapIt(it.state) == @[msStopping, msUnloaded]
     e.finish()
+
+  test "[RUN-0633] the changes that a failed shared write held back are exposed in the order of the commits: a module's after that of the one that needs it, which stopped first":
+    var cfg = pconfig(freshBase())
+    cfg.shutdownGrace = roomy()
+    cfg.ordering = @[("k1", "k2")] # `k1` runs until `k2` has stopped
+    var e = openEngine(cfg).tryGet
+    discard e.started(keeper(), "k1")
+    discard e.started(keeper(), "k2")
+    let before = e.changes.len
+    refuseWritesForTests(true)
+    e.shutdown()
+    check e.awaitShutdown().isErr
+    check keeperDestroys.load == 2
+    refuseWritesForTests(false)
+    check waitUntil(
+      proc(): bool =
+        e.view("k1").tryGet.state == msUnloaded
+    )
+    check e.changes[before ..^ 1].withoutLoader.mapIt(it.view.instance) == @["k2", "k1"]
+    e.finish()
+
+  test "[RUN-0633] after a failed write an instance is exposed where its last change stands in the order of the commits, in a shutdown and outside one":
+    for during in [false, true]:
+      checkpoint "in a shutdown: " & $during
+      var e = openWith(freshBase(), roomy())
+      discard e.startClient("c") # created first, and it ends last
+      discard e.started(keeper(), "k")
+      clientDestroyGate.store(true)
+      keeperHold.store(true)
+      var stopC, stopK: Thread[(Engine, string)]
+      check e.stopping("k", stopK)
+      if not during:
+        check e.stopping("c", stopC)
+      let before = e.changes.len
+      refuseWritesForTests(true)
+      if during:
+        e.requestShutdown()
+        check waitUntil(
+          proc(): bool =
+            e.diagnosed(NotPersisted) # that `c` is `stopping` was not written
+        )
+      keeperHold.store(false)
+      joinThread(stopK) # answered once `unloaded` is committed
+      clientDestroyGate.store(false)
+      if during:
+        check e.awaitShutdown().isErr
+      else:
+        joinThread(stopC)
+      refuseWritesForTests(false)
+      check waitUntil(
+        proc(): bool =
+          e.view("c").tryGet.state == msUnloaded
+      )
+      check e.changes[before ..^ 1].withoutLoader.mapIt(it.view.instance) == @["k", "c"]
+      e.finish()
 
   test "messages that never cease do not put the shared write off":
     var e = openWith(freshBase(), roomy())

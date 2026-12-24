@@ -7027,7 +7027,10 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - **The locks of ended shared Module Hosts,** which are pruned from the records then, are part of the same write.
   - **A pending permission setting** settles after the changes before it are written and exposed, as before, so it causes
     a write of its own.
-  - **A failed write** is I82's: what it covered is held back, one exposure for each instance, and tried each second.
+  - **A failed write** is I82's: what it covered is held back, one exposure for each instance, and tried each second. The
+    instances are then exposed in the order of the commits (l.3672), no longer in that of their creation, each where its
+    last change stands (`State.held`), because the view of that change is what is shown. An instance that the write
+    retires is not exposed.
   - **Unchanged:** a change that accepts an operation (`accept`) has its own write, before what it permits. So has every
     change outside a shutdown (`sharesWrites` is the one condition).
 - **If the process ends in the middle,** the store may lack the changes of one pass instead of one change. At the next
@@ -7041,8 +7044,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Limits:** a flush still runs on the Runtime thread, and one slower than the grace still ends it. The side records
   (configuration, permission settings) keep their own writes.
 - **Tests:** `test_persist`, the suite of this row: twelve modules on a store with slow flushes; two changes of one
-  instance after one write; the answers; a stale revision; a write that fails, for good and for a while; the bound.
-  `test_rcevents` ([IMPL-DECISION G1397]): a subscriber that still runs.
+  instance after one write; the answers; a stale revision; a write that fails, for good and for a while; the order after
+  it, in a shutdown and outside one; the bound. `test_rcevents` ([IMPL-DECISION G1397]): a subscriber that still runs.
 - **Status:** built.
 
 ## 7. Capability Authority

@@ -836,6 +836,8 @@ type
     epoch: uint64 ## the revision epoch of this start (I82)
     budget: uint64 ## `revisionBudget`
     storeFailed: bool ## the last write failed: changes are held back
+    held: seq[Inst]
+      ## [G1397] those with a change held back, in the order of each one's last
     waiting: seq[WaitingChange]
       ## [G1397] the changes that the next shared write covers, as committed
     writeOwed: bool ## [G1397] a shared write is due: for `waiting`, or pruned locks
@@ -2782,6 +2784,14 @@ proc expose(st: State, x: Inst, v: InstanceView) =
   # [C19; G178] The one point where a committed change becomes observable.
   st.observedRc(x, v)
 
+proc holdBack(st: State, x: Inst) =
+  ## [I82; G1397] A failed write left `x`'s change unexposed. The next exposure of
+  ## `x` shows it as its last change left it, so that one gives it its place.
+  let i = st.held.find(x)
+  if i >= 0:
+    st.held.delete(i)
+  st.held.add(x)
+
 proc settleWaiting(st: State, isWritten: bool) =
   ## [G1397] A state write succeeded or failed, for the changes that waited for
   ## one: whichever write it was, as each holds the whole state. Written, they are
@@ -2792,6 +2802,8 @@ proc settleWaiting(st: State, isWritten: bool) =
   let waiting = move st.waiting
   for c in waiting:
     c.inst.awaitsWrite = false
+    if not isWritten:
+      st.holdBack(c.inst)
   if isWritten:
     for c in waiting:
       st.expose(c.inst, c.view)
@@ -2805,13 +2817,16 @@ proc settleWaiting(st: State, isWritten: bool) =
 
 proc written(st: State, x: Inst) =
   ## A write succeeded: every change held back is exposed, one entry per
-  ## instance, then those that waited for a shared write, then `x`'s own (nil:
-  ## none).
+  ## instance, in the order of the commits, then those that waited for a shared
+  ## write, then `x`'s own (nil: none).
   if st.storeFailed:
     st.storeFailed = false
     st.diagnose("the execution state is persisted again")
-    for y in st.instances.values:
-      if y.pending and not y.awaitsWrite and y != x:
+    let held = move st.held
+    for y in held:
+      # Not one that this write retires (RUN-1012).
+      if y.pending and not y.awaitsWrite and y != x and
+          st.instances.getOrDefault(y.id) == y:
         st.expose(y, y.view)
   st.settleWaiting(isWritten = true)
   if x != nil and x.pending:
@@ -2947,6 +2962,7 @@ proc commit(st: State, x: Inst) =
   let w = st.persist()
   if w.isErr:
     st.storeFailure(w.error)
+    st.holdBack(x)
     return
   st.written(x)
 
