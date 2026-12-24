@@ -4295,11 +4295,10 @@ proc monoNow(st: State): int64 =
 
 proc clocks(st: State): (uint64, int64) =
   ## [G1399] One reading of the wall and the monotonic clock, for an Open
-  ## Admission and its routes: they have the same deadline, and read twice it
-  ## could pass in between, for the routes alone. The monotonic clock first: a
-  ## route whose own decision ends at its admission's `valid_until` has its
-  ## deadline on that clock no earlier (`setValidity`), so when it has passed, the
-  ## wall clock shows the admission as over too.
+  ## Admission and its routes: they have the same deadlines (`boundBy`), and read
+  ## twice one could pass in between, for the routes alone. The monotonic clock
+  ## first: a deadline that `monoEnd` set, by the wall clock's reading first,
+  ## passes no earlier than that clock reaches the end.
   let mono = st.monoNow
   (st.wallNow, mono)
 
@@ -5734,6 +5733,17 @@ proc setValidity(st: State, r: Route, a: AuthzAnswer) =
   else:
     r.expiresAt = Opt.none(uint64)
     r.monoDeadline = Opt.none(int64)
+
+proc boundBy(r: Route, adm: OpenAdmission) =
+  ## [SPEC RUNTIME §9.3.9.2; G1399] A route of `adm` ends no later than `adm`. One
+  ## with the same end has the same deadline on the monotonic clock too: its own
+  ## was computed at another moment, may come a moment earlier, and would end the
+  ## route alone when the wall clock was set back.
+  if r.expiresAt.isNone or adm.validUntilWallMs <= r.expiresAt.get:
+    r.expiresAt = Opt.some(adm.validUntilWallMs)
+    r.monoDeadline = Opt.some(adm.monoDeadline)
+  elif r.monoDeadline.isNone or adm.monoDeadline < r.monoDeadline.get:
+    r.monoDeadline = Opt.some(adm.monoDeadline)
 
 proc nextExpiry(st: State): Opt[MonoTime] =
   ## When the Runtime thread next checks route validity, on the real
@@ -9204,10 +9214,7 @@ proc establish(st: State, q: Request, x: Inst) =
     st.setValidity(r, ans)
     if isOpen:
       # [SPEC RUNTIME §9.3.9.2] Route validity cannot outlive its Open Admission.
-      if r.expiresAt.isNone or openAdm.validUntilWallMs < r.expiresAt.get:
-        r.expiresAt = Opt.some(openAdm.validUntilWallMs)
-      if r.monoDeadline.isNone or openAdm.monoDeadline < r.monoDeadline.get:
-        r.monoDeadline = Opt.some(openAdm.monoDeadline)
+      r.boundBy(openAdm)
       st.timed.incl(r.id)
     let rec = r.record(st.runtimeId)
     redacted.routes.add(rec)
@@ -9316,6 +9323,9 @@ proc shorten(st: State, r: Route, a: AuthzAnswer) =
   let d = monoEnd(a.validUntil.get, wall, mono)
   if r.monoDeadline.isNone or d < r.monoDeadline.get:
     r.monoDeadline = Opt.some(d)
+  let adm = st.openAdmissions.getOrDefault(r.openAdmissionToken)
+  if adm != nil:
+    r.boundBy(adm)
   st.timed.incl(r.id)
 
 proc pumpReauth(st: State) {.gcsafe.}
@@ -9966,10 +9976,7 @@ proc renew(st: State, q: Request, x: Inst) =
   st.setValidity(r, ans)
   if isOpen:
     # [SPEC RUNTIME §9.3.9.2] Route renewal cannot extend Open Admission.
-    if r.expiresAt.isNone or openAdm.validUntilWallMs < r.expiresAt.get:
-      r.expiresAt = Opt.some(openAdm.validUntilWallMs)
-    if r.monoDeadline.isNone or openAdm.monoDeadline < r.monoDeadline.get:
-      r.monoDeadline = Opt.some(openAdm.monoDeadline)
+    r.boundBy(openAdm)
     st.timed.incl(r.id)
   st.routeChangedRc(r, decision, expires)
   if r.reauth != raNone:
@@ -11071,10 +11078,16 @@ proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
         if newWall <= wall:
           st.withdrawOpenAdmission(adm, rfAuthorityExpired)
           return
+        let shorter = newWall < adm.validUntilWallMs
         # [SPEC CA §8; PLAN-C1] NEVER extend original admission deadline!
         adm.validUntilWallMs = min(adm.validUntilWallMs, newWall)
         let newMono = monoEnd(newWall, wall, mono, atMost = newWall - a.issuedAt)
         adm.monoDeadline = min(adm.monoDeadline, newMono)
+        if shorter:
+          for r in st.routes.values:
+            if not r.isTerminal and r.openAdmissionToken == adm.token and
+                r.expiresAt == Opt.some(adm.validUntilWallMs):
+              r.boundBy(adm) # decided first, with the same new end
         adm.decisionId = a.decisionId
         adm.reauth = raNone
         st.releaseOpenReauthWaiters(adm.token)

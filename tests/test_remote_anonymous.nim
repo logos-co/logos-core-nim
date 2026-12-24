@@ -887,6 +887,11 @@ when defined(posix) or defined(windows):
         ("Open Admission " & a.token & " ") in it and "ended" in it
       )
 
+    proc endOf(f: Fx, route: string): uint64 =
+      for r in f.e.routes():
+        if r.route == route:
+          return r.expires_at.get(0)
+
     test "[RUN-1165] [RUN-1299] [IMPL-DECISION G1356] an admission with no Runtime Control request and no traffic on a session for idle_ms ends, and its routes before it as failed with route-timeout: one that asked for nothing, one whose only request made a route it never used, one whose session says nothing":
       let f = timed()
       let
@@ -957,6 +962,87 @@ when defined(posix) or defined(windows):
         for r in routes:
           check seen.getOrDefault(r) ==
             (LogosNSRuntimeControlRouteStateKind.Revoked, "authority-expired")
+        f.hangUp(a)
+        f.finish()
+
+    test "[RUN-0584] [IMPL-DECISION G1399] a route whose own decision has its admission's valid_until ends with it also by the monotonic clock, after the wall clock was set back":
+      # The wall clock is a second ahead when the route's decision is timed, and
+      # right when its admission's is: for the same end the route's deadline would
+      # come a second sooner. By how the clocks tick it is a part of a millisecond.
+      type Timed = enum
+        atOpening
+        atRenewal
+        afterItsAdmission ## both ends moved by a policy change
+        beforeItsAdmission
+
+      proc held(what: string, validMs: int64): Rule =
+        result = rule(vHang, what)
+        result.validMs = validMs
+
+      for how in Timed:
+        checkpoint($how)
+        let f = newFx(
+          proc(c: var EngineConfig) =
+            c.clock = clk
+            c.limits.openIdleMs = 2 * int(Hour)
+            c.limits.openMaxReevals = (if how == beforeItsAdmission: 2 else: 1)
+            c.limits.openEvalWorkers = 3
+            useClock(clk)
+        )
+        let wall = clk.wallMs
+        let life =
+          if how in {atOpening, atRenewal}:
+            Hour
+          else:
+            Hour div 2
+        setScript(allow(validMs = Hour))
+        let a = f.hello(f.meterP).tryGet
+        var route: string
+        if how != atOpening:
+          route = f.establish(a, "k1").tryGet.route
+        case how
+        of atOpening:
+          clk.setWall(wall + 1000)
+          setScript(allow(validMs = life - 1000))
+          route = f.establish(a, "k1").tryGet.route
+        of atRenewal:
+          clk.setWall(wall + 1000)
+          setScript(allow(validMs = life - 1000))
+          check f.renew(a, "k2", route).isOk
+        of afterItsAdmission:
+          setScript(
+            allow("admission", validMs = life), held("renew-route", life - 1000)
+          )
+          hold()
+          check publish(PolicyChangedName, policyChanged(1, 2))
+          check until(hanging.load == 1) # one at a time: the admission is through
+          clk.setWall(wall + 1000)
+          release()
+        of beforeItsAdmission:
+          setScript(
+            held("admission", life), allow("renew-route", validMs = life - 1000)
+          )
+          hold()
+          clk.setWall(wall + 1000)
+          check publish(PolicyChangedName, policyChanged(1, 2))
+          check until(f.endOf(route) == uint64(wall + life))
+          clk.setWall(wall)
+          release()
+        check until(f.endOf(route) == uint64(wall + life))
+        # Answered once the admission is through: the same request again.
+        check f.establish(a, "k1").tryGet.route == route
+        clk.setWall(wall - 60_000)
+        clk.advance(life - 1000)
+        check f.admissions == 1
+        check f.listed.getOrDefault(route) ==
+          (LogosNSRuntimeControlRouteStateKind.Ready, "")
+        clk.advance(1000)
+        check until(f.admissions == 0)
+        let line = f.ended(a)
+        check line.len == 1 and
+          line[0].endsWith("ended (authority-expired), with its routes " & route)
+        check f.listed.getOrDefault(route) ==
+          (LogosNSRuntimeControlRouteStateKind.Revoked, "authority-expired")
         f.hangUp(a)
         f.finish()
 

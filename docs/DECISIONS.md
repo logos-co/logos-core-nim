@@ -5796,13 +5796,17 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Decision:** one reading of both clocks for an admission and its routes, in the pass over all deadlines
   (`expireRoutes`) and in the look at the one route that a request is about (`expireIfDue`), which had the same second
   reading. A deadline that passes after it is found by the next look, for both.
-  - **The monotonic clock is read first.** A policy can give a route's decision the same `valid_until` as its
-    admission's. Then the route's monotonic deadline is no earlier than that moment, and the wall clock, read after it,
-    has reached it.
+  - **The same end is the same deadline** (`boundBy`). A policy can give a route's decision the `valid_until` of its
+    admission's. Each was timed by a reading of its own, so on the monotonic clock their deadlines were up to a
+    millisecond apart. While the wall clock keeps pace it reaches the end first, for both. When it was set back, or
+    falls behind, the route could end alone by the earlier deadline. Such a route now has its admission's: when it is
+    made and renewed, when a re-evaluation brings its end down to its admission's, and when one brings the admission's
+    end down to that of its route.
 - **Unchanged:** a route whose own decision ends before its admission ends alone. The routes in the consumer's own
   Runtime have no admission there: each is judged by itself, and what bounds them gives one code.
 - **Tests:** `test_remote_anonymous` ([IMPL-DECISION G1399]): the test clock reaches the deadline between the two
-  judgements, in both looks.
+  judgements, in both looks; and the wall clock is set back, with a route timed a second apart from its admission, at
+  each of the four places.
 - **Status:** built with fix round 513c.
 
 ### G1450 — When a decision ends on the monotonic clock: one reading, and no end too far
