@@ -2448,6 +2448,7 @@ when defined(posix) or defined(windows):
         proc state(): string =
           p.src.srcRouteForTests("c1", "r-undecided")
 
+        let cancelled = sawCancel.load
         if ending in ["under way", "failed before"]:
           setScript(rule(vHang, Use, "c1"))
           hold()
@@ -2457,7 +2458,6 @@ when defined(posix) or defined(windows):
           setScript(rule(vError, Use, "c1"))
         else:
           setScript()
-        let cancelled = sawCancel.load
         check p.distrustSigner("c1")
         case ending
         of "ready", "under way":
