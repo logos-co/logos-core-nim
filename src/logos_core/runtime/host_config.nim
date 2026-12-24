@@ -43,6 +43,7 @@ from ./rcaddress import
 from ./remoterecords import addressKey, isQuic
 from ./remotepersist import MaxRemoteTrustBytes, readPrivateFile
 from ../directstatic import DirectStaticOnly, DirectStaticRule, InProcessRemote
+from ../version import CoreVersion
 from ../sandbox import isAllowedPmResourceDir
 
 export results, HostGroupDef, HostGroupMember
@@ -1786,6 +1787,18 @@ proc decodeHostConfig*(
   # [SPEC RUNTIME §8 l.1336-1337] One deterministic-CBOR value, nothing after it.
   let v = decodeCbor(data).valueOr:
     return err(cborFailure(error))
+  # [IMPL-DECISION G1423] Before the schema: a configuration made for another
+  # version may not match this one's, and that answer would not say why.
+  let madeFor = v.lookup("core_version")
+  if madeFor.isSome and madeFor.get.kind == ckText and madeFor.get.text.len in 1 .. 64 and
+      madeFor.get.text != CoreVersion:
+    return err(
+      configError(
+        "core_version is " & madeFor.get.text & ", but this library is " &
+          "logos-core-nim " & CoreVersion & ": make the generated rules again with " &
+          "this version's lcn-app-config"
+      )
+    )
   # [S5] Name an unknown policy kind before the schema's generic answer.
   let policy = v.lookup("policy")
   if policy.isSome:

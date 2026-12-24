@@ -43,6 +43,10 @@ lcn.app_config = {
   ; that binding is refused. It selects code only: the role is orchestration's,
   ; the grants the policy's. false is the same as absent.
   ? builtin_orchestrator: bool,
+  ; [G1423] The version of logos-core-nim that this configuration's generated
+  ; rules were made for, as lcn-app-config prints it. A library of another
+  ; version refuses the configuration. Absent: nothing is compared.
+  ? core_version: tstr .size (1..64),
   ; [G1121, G1122] The host program each module's (or instance's) Module Host
   ; runs: the entry naming the instance (with its module), else the module's
   ; entry, else runtime.module_host. Each module's entry once and each

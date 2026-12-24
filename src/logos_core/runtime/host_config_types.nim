@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.app-config.v1: the Host Embedding API configuration (RUNTIME\x0A; \xC2\xA713.3 configuration_format; decision G76). One Logos deterministic-CBOR\x0A; lcn.app_config value. docs/HOST-CONFIG.md documents each field.\x0A;\x0A; An array that is present is non-empty, and the checks the schema cannot\x0A; express (unique ids, ordering, the orchestration instance, the authority\x0A; instance, the package manager instance, the artifact adoption list, the\x0A; stop deadlines) are applied at logos_runtime_create (runtime/host_config.nim).\x0A; lcn.authority_policy is the Capability Authority\'s policy input,\x0A; authority/policy.cddl (docs/AUTHORITY-POLICY.md).\x0A\x0Alcn.app_config = {\x0A  runtime: lcn.app_runtime,\x0A  policy: lcn.app_policy,\x0A  orchestration: lcn.app_instance_id,\x0A  modules: [* lcn.app_module],\x0A  ? ordering: [* lcn.app_ordering],\x0A  ? declarations: [* lcn.app_declaration],\x0A  ? call_audit: lcn.app_call_audit,\x0A  ? routing: [* lcn.app_routing_rule],\x0A  ? transport: lcn.app_transport,\x0A  ? remote: lcn.app_remote,\x0A  ? permissions: lcn.app_permissions,\x0A  ? state_transfers: [* lcn.app_state_transfer],\x0A  ? protected_inputs: [* lcn.app_protected_input],\x0A  ; [G490] The instance that holds the Package Manager responsibility (RUNTIME\x0A  ; l.293): the hosted_dynamic logos_package_manager, the one hosted module\x0A  ; whose reserved name the Module Host accepts.\x0A  ? package_manager: lcn.app_instance_id,\x0A  ; [G505] Instances whose retained record may take a new artifact hash at a\x0A  ; start, all other facts equal: the host\'s assertion that the instance keeps\x0A  ; its state, grants and settings across a new library. logosd lists its own\x0A  ; composed instances (package_manager, lcn_call), never an operator\'s.\x0A  ? artifact_adoption: [* lcn.app_instance_id],\x0A  ; [G561] Stop deadlines per module or instance (RUNTIME l.3699): an\x0A  ; instance\'s explicit and enforcement stops, and their route drains, take\x0A  ; the entry naming the instance, else its module\'s entry, else\x0A  ; runtime.stop_deadline_ms. A release inside a Runtime shutdown has none:\x0A  ; shutdown_grace_ms alone bounds it (RUNTIME l.3700, l.3723).\x0A  ? stop_deadlines: [* lcn.app_stop_deadline],\x0A  ; [G954] true: this library registers the static binding lcn_orchestrator,\x0A  ; its reference orchestration module, at start, and a host\'s registration of\x0A  ; that binding is refused. It selects code only: the role is orchestration\'s,\x0A  ; the grants the policy\'s. false is the same as absent.\x0A  ? builtin_orchestrator: bool,\x0A  ; [G1121, G1122] The host program each module\'s (or instance\'s) Module Host\x0A  ; runs: the entry naming the instance (with its module), else the module\'s\x0A  ; entry, else runtime.module_host. Each module\'s entry once and each\x0A  ; instance\'s entry once (a listed instance under its own module), each\x0A  ; program one runtime.host_programs defines, never the Module Loader.\x0A  ? host_program_assignments: [* lcn.app_host_program_assignment],\x0A  ; [G1130, G1131] Protected named AF_UNIX SOCK_STREAM channels between two\x0A  ; modules\' running Module Hosts (POSIX only; refused elsewhere).\x0A  ? host_channels: [* lcn.app_host_channel],\x0A  ; [G1133; PM l.1181-1190] Protected read-only packaged resource folders for\x0A  ; sandboxed modules (canonical absolute directories, no execute).\x0A  ? resource_folders: [* lcn.app_resource_folder],\x0A  ; [AMEND LOADER \xC2\xA76.1, RUNTIME \xC2\xA75.3; G1311-G1314] Protected host-group\x0A  ; definitions: one Module Host in `process` placement shared by admitted\x0A  ; members (POSIX and Windows; refused under `-d:lcnDirectStaticOnly`).\x0A  ? host_groups: [* lcn.app_host_group],\x0A}\x0A\x0Alcn.app_host_group = {\x0A  name: tstr .size (1..128),\x0A  placement: \"process\",\x0A  ? program: tstr .size (1..64),\x0A  ? controls: [* lcn.app_permission_setting],\x0A  members: [* lcn.app_host_group_member],\x0A  ? allow_solo_fallback: bool,\x0A}\x0A\x0A; Exactly one of `signer` (package-backed modules: SLH-DSA-SHA2-192s 48-byte\x0A; public key) and `bootstrap_digest` (configured non-package modules: 32-byte\x0A; BLAKE3-256 artifact hash) MUST be present.\x0Alcn.app_host_group_member = {\x0A  module: tstr .size (1..64),\x0A  ? signer: bstr .size 48,\x0A  ? bootstrap_digest: bstr .size 32,\x0A}\x0A\x0Alcn.app_host_program_assignment = {\x0A  module: tstr .size (1..64),\x0A  ? instance: lcn.app_instance_id,\x0A  program: tstr .size (1..64),\x0A}\x0A\x0Alcn.app_host_channel = {\x0A  name: tstr .size (1..64),\x0A  module: tstr .size (1..64),\x0A  ? instance: lcn.app_instance_id,\x0A  target_module: tstr .size (1..64),\x0A  ? target_instance: lcn.app_instance_id,\x0A  ? require_display: bool,\x0A}\x0A\x0Alcn.app_resource_folder = {\x0A  module: tstr .size (1..64),\x0A  ? instance: lcn.app_instance_id,\x0A  path: lcn.app_path,\x0A}\x0A\x0Alcn.app_runtime = {\x0A  work_dir: lcn.app_path,\x0A  ? state_root: lcn.app_path,\x0A  ? store_dir: lcn.app_path,\x0A  ? runtime_instance_id: tstr .size (1..128),\x0A  ? startup_deadline_ms: uint32,\x0A  ? stop_deadline_ms: uint32,\x0A  ? shutdown_grace_ms: uint32,\x0A  ? cancelled_start_ms: uint32,\x0A  ? apply_deadline_ms: uint32,\x0A  ? max_payload_depth: uint16,\x0A  ? endpoint_dir: lcn.app_path,\x0A  ? module_host: lcn.app_path,\x0A  ? module_host_env: [* lcn.app_env_name],\x0A  ? remote_program: lcn.app_path,\x0A  ? allow_core_dumps: bool,\x0A  ? host_programs: [* lcn.app_host_program],\x0A  ? require_host_assignment: true,\x0A}\x0A\x0A; [G1121, G1123] A host program a Module Host may run in place of\x0A; module_host (docs/HOST-PROGRAM.md \xC2\xA77): names unique, the path checked as\x0A; module_host is, env the names it gets in place of module_host_env (absent:\x0A; module_host_env\'s). disclaim_responsibility (macOS only, refused elsewhere):\x0A; the program is spawned responsible for itself, so the system asks for its\x0A; privacy permissions in its own name.\x0Alcn.app_host_program = {\x0A  name: tstr .size (1..64),\x0A  path: lcn.app_path,\x0A  ? env: [* lcn.app_env_name],\x0A  ? disclaim_responsibility: true,\x0A}\x0A\x0A; module_host: the logos-module-host program, an absolute path (Tier 4b step\x0A; 4b-3); without it hosted_dynamic is refused. module_host_env: the names of\x0A; the variables every Module Host gets from the daemon\'s environment.\x0A; remote_program: the logos_remote program, an absolute path (Tier 5 step\x0A; 5-7a-2; DECISIONS G411); without it no remote profile is enabled here, and\x0A; enabling a remote listener is MODULE_ERROR (G412).\x0A; allow_core_dumps: Module Hosts and remote processes may dump core (DECISIONS\x0A; G795); absent or false: they turn it off.\x0A; host_programs: the named host programs host_program_assignments choose from;\x0A; they need module_host. require_host_assignment (G1127): a package-backed\x0A; instance in the process placement needs an assignment, or the Runtime\x0A; refuses its start before the Module Loader is called (classification\x0A; other, the reason naming the module).\x0Alcn.app_env_name = tstr .size (1..128)\x0A\x0Alcn.app_path = tstr .size (1..4096)\x0A\x0A; allow-all: every operation is allowed (RUNTIME l.1547).\x0A; capability-authority: the named logos_capability_authority instance decides\x0A; (RUNTIME \xC2\xA79; DECISIONS I85). evaluation_deadline_ms: 1..60000, default 5000;\x0A; recovery: the derived rules also apply after a binding loss (RUN-0860).\x0Alcn.app_policy =\x0A  { kind: \"allow-all\" } /\x0A  {\x0A    kind: \"capability-authority\",\x0A    authority: lcn.app_instance_id,\x0A    policy: lcn.authority_policy,\x0A    ? evaluation_deadline_ms: uint32,\x0A    ? recovery: bool,\x0A  }\x0A\x0A; Call audit (CA \xC2\xA79, \xC2\xA79.1): call_records is the in-memory ring\'s capacity,\x0A; 1..1000000, default 4096; admission_call_records that of the ring for Open\x0A; Admission consumers, the same range, default 1024; evidence the call-evidence\x0A; signing key.\x0Alcn.app_call_audit = {\x0A  ? call_records: uint32,\x0A  ? admission_call_records: uint32,\x0A  ? evidence: lcn.app_evidence_key,\x0A}\x0A\x0A; kid: the logos.capability_authority.evidence_key_id verifiers map to this\x0A; Runtime; secret_key_file: a 96-byte SLH-DSA-SHA2-192s secret key, mode 0600.\x0Alcn.app_evidence_key = {\x0A  kid: bstr .size (1..128),\x0A  secret_key_file: lcn.app_path,\x0A}\x0A\x0A; Routing selection (RUNTIME l.846-856; DECISIONS I90, G254): a route\x0A; from a module named caller (absent: any) to the module named callee is\x0A; direct or uses local transport. The rule naming the caller wins; with no\x0A; rule a route is direct. No rule names logos_module_loader, no callee is\x0A; logos_runtime_control, and local-transport is refused where the platform\x0A; has no unix-stream profile (TRANSPORT \xC2\xA78.2.1).\x0Alcn.app_routing_rule = {\x0A  ? caller: tstr .size (1..64),\x0A  callee: tstr .size (1..64),\x0A  mode: \"direct\" / \"local-transport\",\x0A}\x0A\x0A; The transport I/O thread\'s limits (TRANSPORT \xC2\xA75.2, \xC2\xA78.6; DECISIONS I90);\x0A; an absent field keeps its default. docs/HOST-CONFIG.md lists every limit.\x0A; frame_limit is at least 16 MiB (TRANSPORT l.371).\x0Alcn.app_transport = {\x0A  ? frame_limit: uint32,\x0A  ? hello_timeout_ms: uint32,\x0A  ? write_stall_timeout_ms: uint32,\x0A  ? max_pending_output_bytes: uint64,\x0A  ? conn_output_bytes: uint32,\x0A  ? caller_undelivered_bytes: uint32,\x0A  ? max_inbound: uint16,\x0A  ? max_outbound: uint16,\x0A  ? max_calls: uint32,\x0A  ? max_in_flight: uint32,\x0A}\x0A\x0A; Remote transport (RUNTIME \xC2\xA79.3.9; Tier 5 step 5-7a-2; DECISIONS G125 (b),\x0A; G408, G412, G415; docs/REMOTE.md). Only the embedding host sets it (logosd\'s\x0A; compose, or a mobile/direct-static app configuring in_process).\x0A; Exactly one of snapshot and snapshot_file is required: one deterministic-CBOR\x0A; lcn.rch_snapshot (remote/carrier.cddl); its Runtimes with an active record\x0A; are the enrolled ones. snapshot_file names a regular non-symlink file owned\x0A; by the current effective user with mode 0600.\x0A; in_process configures the in-process logos.remote.tls-tcp realization inside\x0A; liblogos_runtime (mutually exclusive with runtime.remote_program; requires\x0A; lcnInProcessRemote, policy.kind == \"capability-authority\", runtime.store_dir,\x0A; and an explicit canonical lowercase UUIDv4 runtime.runtime_instance_id).\x0A; listeners and exports: the deployment\'s records (RUNTIME l.3319-3321), held\x0A; as Runtime Control holds them (lcn.rc_x is logos.runtime_control.x and\x0A; lcn.rt_x is logos.runtime.x, generated from the mirrored contract), each\x0A; address at most once and each export naming a listener here, validated as\x0A; Runtime Control validates them.\x0A; The four timeouts (DECISIONS G1200, [IMPL]; an absent field keeps its\x0A; default; docs/HOST-CONFIG.md): facade_refresh_timeout_ms caps each call of\x0A; a facade\'s refresh (5 s; 500 to 600000; G797); handshake_timeout_ms is each\x0A; remote handshake\'s deadline, a dial\'s connect, handshake and Hello reply\x0A; being three, on both the dialing and the listening side (10 s; 1000 to\x0A; 120000); open_timeout_ms bounds a target\'s open_rc or open_session, a dial\x0A; included (15 s; 1000 to 600000); process_start_timeout_ms bounds a remote\x0A; listener or target process\'s start (10 s; 1000 to 600000; no effect with\x0A; in_process).\x0A; How a peer that no longer answers is noticed on this end of an Open Admission\x0A; connection (DECISIONS G1353, [IMPL]; docs/HOST-CONFIG.md): keep_alive_idle_ms\x0A; of silence before the first TCP keep-alive probe (15 s), keep_alive_interval_ms\x0A; between probes (5 s), keep_alive_probes without an answer (3; 1 to 20), and, on\x0A; the Control connection, unacknowledged_ms for data sent (30 s). The times are\x0A; 1000 to 600000 and count in whole seconds, rounded up.\x0A; open_admission bounds what callers without an enrollment may use.\x0Alcn.app_remote = {\x0A  ? snapshot: bstr .size (1..16842752),\x0A  ? snapshot_file: lcn.app_path,\x0A  ? in_process: lcn.app_remote_in_process,\x0A  ? listeners: [* lcn.rc_remote_listener_record],\x0A  ? exports: [* lcn.rc_provider_export_record],\x0A  ? facades: [* lcn.app_remote_facade],\x0A  ? facade_freshness_ms: uint32,\x0A  ? max_continuation_hops: uint8,\x0A  ? facade_refresh_timeout_ms: uint32,\x0A  ? handshake_timeout_ms: uint32,\x0A  ? open_timeout_ms: uint32,\x0A  ? process_start_timeout_ms: uint32,\x0A  ? keep_alive_idle_ms: uint32,\x0A  ? keep_alive_interval_ms: uint32,\x0A  ? keep_alive_probes: uint32,\x0A  ? unacknowledged_ms: uint32,\x0A  ? open_admission: lcn.app_open_admission,\x0A}\x0A\x0A; [IMPL; DECISIONS G1355 to G1361, G1370] The limits of Open Admission: what consumers\x0A; without an enrollment may use of this Runtime (RUNTIME \xC2\xA79.3.9.1, \xC2\xA79.3.9.2;\x0A; TRANSPORT \xC2\xA78.6). An absent field keeps its default; the defaults, the ranges and what happens at\x0A; each limit are in docs/HOST-CONFIG.md, \"Open Admission limits\".\x0Alcn.app_open_admission = {\x0A  ? max_evaluations: uint32,\x0A  ? max_evaluations_per_listener: uint32,\x0A  ? evaluations_per_second: uint32,\x0A  ? evaluations_per_second_per_listener: uint32,\x0A  ? max_associations: uint32,\x0A  ? max_associations_per_listener: uint32,\x0A  ? max_routes_per_admission: uint32,\x0A  ? kept_per_admission: uint32,\x0A  ? kept_total: uint32,\x0A  ? ended_routes_kept: uint32,\x0A  ? idle_ms: uint32,\x0A  ? diagnostic_lines: uint32,\x0A  ? diagnostic_interval_ms: uint32,\x0A  ? diagnostics_kept: uint32,\x0A  ? hint_interval_ms: uint32,\x0A  ? pending_request_bytes: uint32,\x0A  ? max_reevaluations: uint32,\x0A  ? control_workers: uint32,\x0A  ? evaluation_workers: uint32,\x0A  ? max_outgoing_associations: uint32,\x0A  ? max_outgoing_per_consumer: uint32,\x0A}\x0A\x0A; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.\x0A; key_file: PKCS#8 DER ML-DSA-65 private key (regular non-symlink, mode 0600,\x0A; owned by current uid, SPKI matching certificate). Exactly one of certificate\x0A; and certificate_file (DER X.509 certificate) is required.\x0A; trust_reestablish_revision [G1002]: read only when\x0A; <store_dir>/remote-trust-mark.cbor is missing from a store that is not new;\x0A; it must equal the snapshot\'s revision, and the start then writes the mark\x0A; from the snapshot. Remove it after that start.\x0Alcn.app_remote_in_process = {\x0A  key_file: lcn.app_path,\x0A  ? certificate: bstr .size (1..16384),\x0A  ? certificate_file: lcn.app_path,\x0A  ? trust_reestablish_revision: uint64,\x0A}\x0A\x0A; [5-7b; RUN-0286, RUN-0529, RUN-0530, RUN-0603, RUN-0604, RUN-1175]\x0A; One remote-module facade provider record, from protected configuration:\x0A; routing state, never a local module instance, and carries no instance,\x0A; implementation, artifact, state_assignment or configuration.\x0Alcn.app_remote_facade = {\x0A  provider: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  primary_contract: logos.schema_commitment,\x0A  ? implements: [* logos.schema_commitment],\x0A  ? extends: [* logos.schema_commitment],\x0A  target: lcn.app_remote_facade_target,\x0A  ? started: bool,\x0A}\x0A\x0Alcn.app_remote_facade_target = {\x0A  runtime_instance_id: tstr .size 36,\x0A  address: lcn.rt_remote_listener_address,\x0A  ? provider: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A}\x0A\x0A; The permission profile (RUNTIME l.1511, l.2450-2532; DECISIONS G110, G279,\x0A; I93; docs/PERMISSIONS.md). Absent: no profile is selected and permission\x0A; settings have the constant form (G229). profile names a profile this library\x0A; ships. initial is the protected provisioning of a new instance\'s settings\x0A; (RUNTIME l.2470): the entry naming the instance, else its module\'s entry,\x0A; else revision 1 with no permission (l.2468). It never names the Module\x0A; Loader, whose settings are its construction\'s (G253). Each permissions array\x0A; is ascending by permission name and names only defined permissions the\x0A; Runtime enforces; it may be empty.\x0Alcn.app_permissions = {\x0A  profile: \"logos-core-nim.permission-profile.v1\" / \"logos-core-nim.permission-profile.v2\" / \"logos-core-nim.permission-profile.v3\",\x0A  ? initial: [* lcn.app_initial_settings],\x0A  ; [5-8] Protected fallback initial settings for package-backed instances that\x0A  ; have no instance or module entry in `initial` (R l.2468-2470; Batch D4/D1).\x0A  ? default_package_permissions: [* lcn.app_permission_setting],\x0A}\x0A\x0Alcn.app_initial_settings = {\x0A  module: tstr .size (1..64),\x0A  ? instance: lcn.app_instance_id,\x0A  permissions: [* lcn.app_permission_setting],\x0A}\x0A\x0A; logos.runtime_control.permission_setting (RUNTIME l.2265-2268)\x0Alcn.app_permission_setting = {\x0A  permission: tstr .size (1..128),\x0A  constraints: bstr .size (1..1048576),\x0A}\x0A\x0A; One state transfer (RUNTIME l.3411-3418; DECISIONS I96, G305-G307),\x0A; applied once, when start bootstraps, before anything starts. to is a listed\x0A; instance new to the Runtime with its own state_assignment; from is an\x0A; instance the Runtime retains or retired, not listed in modules. from is\x0A; stopped and retired in the same write that creates to, which then gets\x0A; from\'s state: move renames from\'s state directory to to\'s; copy copies it\x0A; (at most max_bytes, default 1 GiB) and leaves it as it was. The entry is the\x0A; deployment\'s assertion that to can use that state: the Runtime infers none\x0A; from names, versions or contracts (RUN-0999). docs/HOST-CONFIG.md, \"State\x0A; transfer\".\x0Alcn.app_state_transfer = {\x0A  from: lcn.app_instance_id,\x0A  to: lcn.app_instance_id,\x0A  mode: \"move\" / \"copy\",\x0A  ? max_bytes: uint64,\x0A}\x0A\x0A; logos.runtime.module_instance_id (RUNTIME \xC2\xA79.2)\x0Alcn.app_instance_id = tstr .size (1..128)\x0A\x0Alcn.app_module = {\x0A  instance: lcn.app_instance_id,\x0A  module: tstr .size (1..64),\x0A  implementation: lcn.app_implementation,\x0A  ? primary_contract: logos.schema_commitment,\x0A  ? implements: [* logos.schema_commitment],\x0A  ? extends: [* logos.schema_commitment],\x0A  ? requires: [* lcn.app_requirement],\x0A  ? requested_permissions: [* lcn.app_permission],\x0A  ? state_assignment: tstr .size (1..128),\x0A  ? configuration: lcn.app_configuration,\x0A  ? provisioned_configuration: bstr .size (1..8388608),\x0A}\x0A\x0A; One deterministic-CBOR logos.module_configuration.configuration_declaration\x0A; (CONFIG \xC2\xA72): the module\'s schema binding and its optional package default.\x0A; provisioned_configuration is this instance\'s protected value (CONFIG l.142;\x0A; decision G141), a complete value of the binding\'s root; it needs\x0A; configuration. docs/HOST-CONFIG.md says when a changed value takes effect.\x0Alcn.app_configuration = bstr .size (1..16777216)\x0A\x0A; logos.module_loader.direct_static, direct_dynamic and hosted_dynamic with\x0A; the process or sandbox placement (LOADER \xC2\xA73), or package-backed\x0A; hosted_dynamic selection pinned to an exact installed package identity\x0A; (RUNTIME l.3483, PM \xC2\xA712; 5-8).\x0Alcn.app_implementation =\x0A  { strategy: \"direct_static\", binding: tstr .size (1..128) } /\x0A  { strategy: \"direct_dynamic\", artifact: lcn.app_artifact } /\x0A  { strategy: \"hosted_dynamic\", placement: \"process\", artifact: lcn.app_artifact } /\x0A  { strategy: \"hosted_dynamic\", placement: \"sandbox\", artifact: lcn.app_artifact } /\x0A  { strategy: \"package\", placement: \"process\", package: lcn.app_package_pin } /\x0A  { strategy: \"package\", placement: \"sandbox\", package: lcn.app_package_pin }\x0A\x0A; Exact package pin (PM \xC2\xA75, \xC2\xA712): package name and exact SemVer 2.0.0 version.\x0Alcn.app_package_pin = {\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A}\x0A\x0A; logos.module_loader.artifact (LOADER \xC2\xA73)\x0Alcn.app_artifact = {\x0A  id: tstr .size (1..128),\x0A  local_path: lcn.app_path,\x0A  hash: bstr .size 32,\x0A  hash_suite: \"logos.hash-suite.blake3-256\",\x0A}\x0A\x0A; logos.package_manifest.provider_requirement (PACKAGE MANAGER \xC2\xA74)\x0Alcn.app_requirement = {\x0A  contract: logos.schema_commitment,\x0A  cardinality: \"single\" / \"all-runtime-visible\",\x0A}\x0A\x0A; logos.package_manifest.requested_permission (PACKAGE MANAGER \xC2\xA74)\x0Alcn.app_permission = {\x0A  permission: tstr .size (1..128),\x0A  constraints: bstr .size (1..1048576),\x0A  ? reason: tstr .size (1..512),\x0A}\x0A\x0A; one lifecycle-ordering constraint (RUNTIME \xC2\xA73.7)\x0Alcn.app_ordering = {\x0A  prerequisite: lcn.app_instance_id,\x0A  dependent: lcn.app_instance_id,\x0A}\x0A\x0A; One stop deadline (decision G561): exactly one of module and instance, each\x0A; module and instance at most once, an instance listed in modules, never the\x0A; Module Loader; deadline_ms 1..3600000.\x0Alcn.app_stop_deadline = {\x0A  ? module: tstr .size (1..64),\x0A  ? instance: lcn.app_instance_id,\x0A  deadline_ms: uint32,\x0A}\x0A\x0A; One accepted declaration per module name, for create_module (decision G55;\x0A; RUNTIME l.3481-3490): lcn.app_module without instance, state_assignment and\x0A; provisioned_configuration (a provisioned value belongs to an instance, never\x0A; to a module name: RUN-0923). With persistent_state, each created instance\x0A; gets a fresh state assignment.\x0Alcn.app_declaration = {\x0A  module: tstr .size (1..64),\x0A  implementation: lcn.app_implementation,\x0A  ? primary_contract: logos.schema_commitment,\x0A  ? implements: [* logos.schema_commitment],\x0A  ? extends: [* logos.schema_commitment],\x0A  ? requires: [* lcn.app_requirement],\x0A  ? requested_permissions: [* lcn.app_permission],\x0A  ? persistent_state: true,\x0A  ? configuration: lcn.app_configuration,\x0A}\x0A\x0A; The protected realization input of one instance (decision G400): protected\x0A; construction input (RUNTIME l.1600-1601) that only the embedding host sets.\x0A; At each realization attempt the Module Loader writes `input` to\x0A; `<state_dir>/.lcn-protected-input`, and removes it when initialization\x0A; returns, at release and at retirement (docs/HOST-CONFIG.md). The instance is\x0A; listed in `modules`, has a state_assignment, and has at most one entry. Not\x0A; for secrets: the file passes through a directory that backups and state\x0A; copies may read.\x0Alcn.app_protected_input = {\x0A  instance: lcn.app_instance_id,\x0A  input: bstr .size (1..16777216),\x0A}\x0A\x0A; logos-core-nim.authority-policy.v1: the Capability Authority\'s policy input\x0A; (BCP l.365; DECISIONS I84). One Logos deterministic-CBOR lcn.authority_policy\x0A; value. docs/AUTHORITY-POLICY.md documents each rule.\x0A;\x0A; Every array is a set: strictly ascending by its elements\' deterministic-CBOR\x0A; bytes, with no duplicates (CA l.133-140 applied to this input), and non-empty,\x0A; except a method or event list, which permits none of that kind when empty\x0A; (CA l.129). The checks the schema cannot express (order, non-empty arrays, the\x0A; source pattern, bounds, names that resolve, restricted declarations, a\x0A; target-denied rule that names no target) are applied when the policy is\x0A; loaded (authority/policy.nim).\x0A\x0Alcn.authority_policy = {\x0A  format: \"logos-core-nim.authority-policy.v1\",\x0A  source: tstr .size (1..128),\x0A  ? decision_validity_ms: uint64,\x0A  ? remote_use_decision_ttl_ms: uint64,\x0A  ? audit: { ? records: uint64, ? admission_records: uint64 },\x0A  rules: [* lcn.ap_rule],\x0A}\x0A\x0Alcn.ap_rule = lcn.ap_allow / lcn.ap_deny / lcn.ap_issue / lcn.ap_revoke / lcn.ap_inspect\x0A\x0Alcn.ap_allow = {\x0A  kind: \"allow\",\x0A  subject: lcn.ap_subject,\x0A  scopes: [* lcn.ap_scope],\x0A  ? commitment: lcn.ap_commitment,\x0A}\x0A\x0Alcn.ap_deny = {\x0A  kind: \"deny\",\x0A  subject: lcn.ap_subject,\x0A  scopes: [* lcn.ap_scope],\x0A  ? code: \"consumer-denied\" / \"target-denied\",\x0A}\x0A\x0Alcn.ap_issue = {\x0A  kind: \"issue\",\x0A  subject: lcn.ap_subject,\x0A  targets: lcn.ap_target,\x0A  scopes: [* lcn.ap_scope],\x0A  ? max_validity_ms: uint64,\x0A}\x0A\x0Alcn.ap_revoke = {\x0A  kind: \"revoke\",\x0A  subject: lcn.ap_subject,\x0A  targets: lcn.ap_target,\x0A}\x0A\x0Alcn.ap_inspect = {\x0A  kind: \"inspect\",\x0A  subject: lcn.ap_subject,\x0A  ? grants: lcn.ap_target,\x0A  ? audit: lcn.ap_target,\x0A  ? policy_changes: true,\x0A}\x0A\x0A; G47 facts. Fields AND, list entries OR. [G415; owner decision B5, item O1 (a)]\x0A; A subject that names no Runtime matches local instances only; a consumer of\x0A; another Runtime (a forwarded consumer, RUNTIME l.1685-1699) is matched only by\x0A; a subject whose runtimes names that Runtime, and only while that Runtime is\x0A; actively enrolled. So {} matches any local instance. runtimes holds lowercase\x0A; UUIDv4 Runtime ids, never this Runtime\'s own, and is never combined with\x0A; modules, signers or packages, which a forwarded consumer does not carry. In an\x0A; inspect rule\'s grants and audit, a subject naming no Runtime covers the\x0A; records of every consumer, local and forwarded (O1\'s inspect choice (x)).\x0Alcn.ap_subject = {\x0A  ? runtimes: [* tstr .size (1..128)],\x0A  ? instances: [* tstr .size (1..128)],\x0A  ? modules: [* tstr .size (1..64)],\x0A  ? signers: [* bstr .size 48],\x0A  ? packages: [* tstr .size (1..128)],\x0A  ? admission: true,\x0A}\x0A\x0A; [G415] What provider selectors and the targets of runtime-control and\x0A; module-execution scopes name: this Runtime\'s own instances and providers\x0A; (RUNTIME l.1829, l.2541-2542), so no runtimes.\x0Alcn.ap_selector = {\x0A  ? instances: [* tstr .size (1..128)],\x0A  ? modules: [* tstr .size (1..64)],\x0A  ? signers: [* bstr .size 48],\x0A  ? packages: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ap_target = lcn.ap_subject / \"self\" / \"issued\"\x0A\x0Alcn.ap_scope =\x0A  lcn.ap_provider_access / lcn.ap_runtime_control / lcn.ap_module_execution /\x0A  lcn.ap_remote_trust / lcn.ap_remote_use / lcn.ap_admission /\x0A  lcn.ap_permission\x0A\x0Alcn.ap_provider_access = {\x0A  kind: \"provider-access\",\x0A  contract: logos.schema_commitment / \"capability-authority\" / \"runtime-control\",\x0A  actions: [* lcn.ap_action],\x0A  ? providers: lcn.ap_selector,\x0A  ? access: lcn.ap_access,\x0A}\x0A\x0Alcn.ap_action =\x0A  \"discover\" / \"establish-route\" / \"renew-route\" / \"call\" / \"publish-event\" /\x0A  \"subscribe-event\"\x0A\x0Alcn.ap_access = {\x0A  ? methods: [* lcn.ap_decl],\x0A  ? publish_events: [* lcn.ap_decl],\x0A  ? subscribe_events: [* lcn.ap_decl],\x0A}\x0A\x0A; [G574, G1395] A runtime-control rule naming no `runtimes` covers this\x0A; Runtime only. `runtimes` holds lowercase UUIDv4 Runtime ids, never this\x0A; Runtime\'s own. In a deny rule such a pattern refuses every remote use of\x0A; those Runtimes, at any address, and has no `methods`, `events` or `targets`.\x0A; In an allow or issue rule it allows nothing, and the load report names it:\x0A; remote use is allowed for one address at a time, with `remote-use`.\x0Alcn.ap_runtime_control = {\x0A  kind: \"runtime-control\",\x0A  ? methods: [* lcn.ap_decl],\x0A  ? events: [* lcn.ap_decl],\x0A  ? targets: lcn.ap_selector,\x0A  ? runtimes: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ap_module_execution = {\x0A  kind: \"module-execution\",\x0A  targets: lcn.ap_selector,\x0A  actions: [* (\"start\" / \"stop\")],\x0A  ? modes: [* (\"direct\" / \"local-transport\")],\x0A  ? placements: [* (\"process\" / \"sandbox\" / \"container\")],\x0A  ; [AMEND CA \xC2\xA73, \xC2\xA73.3] Absent = empty set on allow/issue (permits no host group);\x0A  ; absent on deny = matches both solo and host-group starts. When present,\x0A  ; modes MUST be [\"local-transport\"] and placements MUST be [\"process\"].\x0A  ? host_groups: [* tstr .size (1..128)],\x0A}\x0A\x0A; A permission scope (CA l.214-218; DECISIONS I93): the name, and the broadest\x0A; constraints allowed (one deterministic-CBOR value of the definition); without\x0A; constraints any conforming value. Both are checked against the selected\x0A; permission profile when the policy is loaded. A start is allowed only by one\x0A; rule holding its execution scope and every permission scope (G207).\x0Alcn.ap_permission = {\x0A  kind: \"permission\",\x0A  permission: tstr .size (1..128),\x0A  ? constraints: bstr .size (1..1048576),\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.4] Changes to remote trust records. A rule without remote_runtime\x0A; covers every other Runtime, one without profile every transport profile; a\x0A; requested scope always names both.\x0Alcn.ap_remote_trust = {\x0A  kind: \"remote-trust\",\x0A  ? remote_runtime: tstr .size (1..128),\x0A  ? profile: tstr .size (1..128),\x0A  actions: [* (\"provision\" / \"refresh\" / \"revoke\")],\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.6, \xC2\xA73.7; PLAN-C1; Owner A4] Exact remote listener address, export\x0A; reference, and remote binding input shapes matching logos.runtime / CA \xC2\xA73.\x0Alcn.ap_remote_address =\x0A  {\x0A    transport: \"tls-tcp\",\x0A    host: tstr .size (1..255),\x0A    port: uint16,\x0A    ? server_name: tstr .size (1..255),\x0A    profile: tstr .size (1..128),\x0A  } /\x0A  {\x0A    transport: \"quic\",\x0A    host: tstr .size (1..255),\x0A    port: uint16,\x0A    ? server_name: tstr .size (1..255),\x0A    profile: tstr .size (1..128),\x0A  }\x0A\x0Alcn.ap_export_reference = {\x0A  listener: lcn.ap_remote_address,\x0A  provider: tstr .size (1..128),\x0A}\x0A\x0Alcn.ap_remote_binding = {\x0A  runtime_instance_id: tstr .size (1..128),\x0A  address: lcn.ap_remote_address,\x0A  ? admission: lcn.ap_export_reference,\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.7; Owner A4] Source-side remote binding acquisition and continued\x0A; use. Containment is exact deterministic-CBOR equality of `binding`.\x0Alcn.ap_remote_use = {\x0A  kind: \"remote-use\",\x0A  binding: lcn.ap_remote_binding,\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.6] Target-side Open Admission scope (evaluate-only; prohibited in\x0A; issue rules and grants). `validity_ms` bounds the finite `valid_until` on allow.\x0Alcn.ap_admission = {\x0A  kind: \"admission\",\x0A  export: lcn.ap_export_reference,\x0A  ? validity_ms: uint64,\x0A}\x0A\x0A; a declaration root, or a name the contract\'s pinned schema resolves (only with\x0A; \"capability-authority\" or \"runtime-control\")\x0Alcn.ap_decl = bstr .size 32 / tstr .size (1..128)\x0A\x0A; logos.capability_authority.commitment_requirements, repeated (test_nimgen)\x0Alcn.ap_commitment = {\x0A  ? request: \"retain-root\",\x0A  ? response: \"retain-root\",\x0A}\x0A\x0Alcn.rc_remote_listener_record = {\x0A    address: lcn.rt_remote_listener_address,\x0A    enabled: bool,\x0A    runtime_control_enabled: bool,\x0A}\x0A\x0Alcn.rc_provider_export_record = {\x0A    listener: lcn.rt_remote_listener_address,\x0A    provider: lcn.rt_module_provider_address,\x0A    enabled: bool,\x0A}\x0A\x0Alcn.rt_runtime_instance_id = tstr .size (1..128)\x0A\x0Alcn.rt_module_provider_id = tstr .size (1..128)\x0A\x0Alcn.rt_module_provider_address = {\x0A    ? runtime_instance_id: lcn.rt_runtime_instance_id,\x0A    provider: lcn.rt_module_provider_id,\x0A}\x0A\x0Alcn.rt_address_profile = tstr .size (1..128)\x0A\x0Alcn.rt_host_name = tstr .size (1..255)\x0A\x0Alcn.rt_port = uint16\x0A\x0Alcn.rt_server_name = tstr .size (1..255)\x0A\x0Alcn.rt_tls_tcp_runtime_address = {\x0A    transport: \"tls-tcp\",\x0A    host: lcn.rt_host_name,\x0A    port: lcn.rt_port,\x0A    ? server_name: lcn.rt_server_name,\x0A    profile: lcn.rt_address_profile,\x0A}\x0A\x0Alcn.rt_quic_runtime_address = {\x0A    transport: \"quic\",\x0A    host: lcn.rt_host_name,\x0A    port: lcn.rt_port,\x0A    ? server_name: lcn.rt_server_name,\x0A    profile: lcn.rt_address_profile,\x0A}\x0A\x0Alcn.rt_remote_listener_address =\x0A    lcn.rt_tls_tcp_runtime_address /\x0A    lcn.rt_quic_runtime_address\x0A"
+  primaryDocument = "; logos-core-nim.app-config.v1: the Host Embedding API configuration (RUNTIME\x0A; \xC2\xA713.3 configuration_format; decision G76). One Logos deterministic-CBOR\x0A; lcn.app_config value. docs/HOST-CONFIG.md documents each field.\x0A;\x0A; An array that is present is non-empty, and the checks the schema cannot\x0A; express (unique ids, ordering, the orchestration instance, the authority\x0A; instance, the package manager instance, the artifact adoption list, the\x0A; stop deadlines) are applied at logos_runtime_create (runtime/host_config.nim).\x0A; lcn.authority_policy is the Capability Authority\'s policy input,\x0A; authority/policy.cddl (docs/AUTHORITY-POLICY.md).\x0A\x0Alcn.app_config = {\x0A  runtime: lcn.app_runtime,\x0A  policy: lcn.app_policy,\x0A  orchestration: lcn.app_instance_id,\x0A  modules: [* lcn.app_module],\x0A  ? ordering: [* lcn.app_ordering],\x0A  ? declarations: [* lcn.app_declaration],\x0A  ? call_audit: lcn.app_call_audit,\x0A  ? routing: [* lcn.app_routing_rule],\x0A  ? transport: lcn.app_transport,\x0A  ? remote: lcn.app_remote,\x0A  ? permissions: lcn.app_permissions,\x0A  ? state_transfers: [* lcn.app_state_transfer],\x0A  ? protected_inputs: [* lcn.app_protected_input],\x0A  ; [G490] The instance that holds the Package Manager responsibility (RUNTIME\x0A  ; l.293): the hosted_dynamic logos_package_manager, the one hosted module\x0A  ; whose reserved name the Module Host accepts.\x0A  ? package_manager: lcn.app_instance_id,\x0A  ; [G505] Instances whose retained record may take a new artifact hash at a\x0A  ; start, all other facts equal: the host\'s assertion that the instance keeps\x0A  ; its state, grants and settings across a new library. logosd lists its own\x0A  ; composed instances (package_manager, lcn_call), never an operator\'s.\x0A  ? artifact_adoption: [* lcn.app_instance_id],\x0A  ; [G561] Stop deadlines per module or instance (RUNTIME l.3699): an\x0A  ; instance\'s explicit and enforcement stops, and their route drains, take\x0A  ; the entry naming the instance, else its module\'s entry, else\x0A  ; runtime.stop_deadline_ms. A release inside a Runtime shutdown has none:\x0A  ; shutdown_grace_ms alone bounds it (RUNTIME l.3700, l.3723).\x0A  ? stop_deadlines: [* lcn.app_stop_deadline],\x0A  ; [G954] true: this library registers the static binding lcn_orchestrator,\x0A  ; its reference orchestration module, at start, and a host\'s registration of\x0A  ; that binding is refused. It selects code only: the role is orchestration\'s,\x0A  ; the grants the policy\'s. false is the same as absent.\x0A  ? builtin_orchestrator: bool,\x0A  ; [G1423] The version of logos-core-nim that this configuration\'s generated\x0A  ; rules were made for, as lcn-app-config prints it. A library of another\x0A  ; version refuses the configuration. Absent: nothing is compared.\x0A  ? core_version: tstr .size (1..64),\x0A  ; [G1121, G1122] The host program each module\'s (or instance\'s) Module Host\x0A  ; runs: the entry naming the instance (with its module), else the module\'s\x0A  ; entry, else runtime.module_host. Each module\'s entry once and each\x0A  ; instance\'s entry once (a listed instance under its own module), each\x0A  ; program one runtime.host_programs defines, never the Module Loader.\x0A  ? host_program_assignments: [* lcn.app_host_program_assignment],\x0A  ; [G1130, G1131] Protected named AF_UNIX SOCK_STREAM channels between two\x0A  ; modules\' running Module Hosts (POSIX only; refused elsewhere).\x0A  ? host_channels: [* lcn.app_host_channel],\x0A  ; [G1133; PM l.1181-1190] Protected read-only packaged resource folders for\x0A  ; sandboxed modules (canonical absolute directories, no execute).\x0A  ? resource_folders: [* lcn.app_resource_folder],\x0A  ; [AMEND LOADER \xC2\xA76.1, RUNTIME \xC2\xA75.3; G1311-G1314] Protected host-group\x0A  ; definitions: one Module Host in `process` placement shared by admitted\x0A  ; members (POSIX and Windows; refused under `-d:lcnDirectStaticOnly`).\x0A  ? host_groups: [* lcn.app_host_group],\x0A}\x0A\x0Alcn.app_host_group = {\x0A  name: tstr .size (1..128),\x0A  placement: \"process\",\x0A  ? program: tstr .size (1..64),\x0A  ? controls: [* lcn.app_permission_setting],\x0A  members: [* lcn.app_host_group_member],\x0A  ? allow_solo_fallback: bool,\x0A}\x0A\x0A; Exactly one of `signer` (package-backed modules: SLH-DSA-SHA2-192s 48-byte\x0A; public key) and `bootstrap_digest` (configured non-package modules: 32-byte\x0A; BLAKE3-256 artifact hash) MUST be present.\x0Alcn.app_host_group_member = {\x0A  module: tstr .size (1..64),\x0A  ? signer: bstr .size 48,\x0A  ? bootstrap_digest: bstr .size 32,\x0A}\x0A\x0Alcn.app_host_program_assignment = {\x0A  module: tstr .size (1..64),\x0A  ? instance: lcn.app_instance_id,\x0A  program: tstr .size (1..64),\x0A}\x0A\x0Alcn.app_host_channel = {\x0A  name: tstr .size (1..64),\x0A  module: tstr .size (1..64),\x0A  ? instance: lcn.app_instance_id,\x0A  target_module: tstr .size (1..64),\x0A  ? target_instance: lcn.app_instance_id,\x0A  ? require_display: bool,\x0A}\x0A\x0Alcn.app_resource_folder = {\x0A  module: tstr .size (1..64),\x0A  ? instance: lcn.app_instance_id,\x0A  path: lcn.app_path,\x0A}\x0A\x0Alcn.app_runtime = {\x0A  work_dir: lcn.app_path,\x0A  ? state_root: lcn.app_path,\x0A  ? store_dir: lcn.app_path,\x0A  ? runtime_instance_id: tstr .size (1..128),\x0A  ? startup_deadline_ms: uint32,\x0A  ? stop_deadline_ms: uint32,\x0A  ? shutdown_grace_ms: uint32,\x0A  ? cancelled_start_ms: uint32,\x0A  ? apply_deadline_ms: uint32,\x0A  ? max_payload_depth: uint16,\x0A  ? endpoint_dir: lcn.app_path,\x0A  ? module_host: lcn.app_path,\x0A  ? module_host_env: [* lcn.app_env_name],\x0A  ? remote_program: lcn.app_path,\x0A  ? allow_core_dumps: bool,\x0A  ? host_programs: [* lcn.app_host_program],\x0A  ? require_host_assignment: true,\x0A}\x0A\x0A; [G1121, G1123] A host program a Module Host may run in place of\x0A; module_host (docs/HOST-PROGRAM.md \xC2\xA77): names unique, the path checked as\x0A; module_host is, env the names it gets in place of module_host_env (absent:\x0A; module_host_env\'s). disclaim_responsibility (macOS only, refused elsewhere):\x0A; the program is spawned responsible for itself, so the system asks for its\x0A; privacy permissions in its own name.\x0Alcn.app_host_program = {\x0A  name: tstr .size (1..64),\x0A  path: lcn.app_path,\x0A  ? env: [* lcn.app_env_name],\x0A  ? disclaim_responsibility: true,\x0A}\x0A\x0A; module_host: the logos-module-host program, an absolute path (Tier 4b step\x0A; 4b-3); without it hosted_dynamic is refused. module_host_env: the names of\x0A; the variables every Module Host gets from the daemon\'s environment.\x0A; remote_program: the logos_remote program, an absolute path (Tier 5 step\x0A; 5-7a-2; DECISIONS G411); without it no remote profile is enabled here, and\x0A; enabling a remote listener is MODULE_ERROR (G412).\x0A; allow_core_dumps: Module Hosts and remote processes may dump core (DECISIONS\x0A; G795); absent or false: they turn it off.\x0A; host_programs: the named host programs host_program_assignments choose from;\x0A; they need module_host. require_host_assignment (G1127): a package-backed\x0A; instance in the process placement needs an assignment, or the Runtime\x0A; refuses its start before the Module Loader is called (classification\x0A; other, the reason naming the module).\x0Alcn.app_env_name = tstr .size (1..128)\x0A\x0Alcn.app_path = tstr .size (1..4096)\x0A\x0A; allow-all: every operation is allowed (RUNTIME l.1547).\x0A; capability-authority: the named logos_capability_authority instance decides\x0A; (RUNTIME \xC2\xA79; DECISIONS I85). evaluation_deadline_ms: 1..60000, default 5000;\x0A; recovery: the derived rules also apply after a binding loss (RUN-0860).\x0Alcn.app_policy =\x0A  { kind: \"allow-all\" } /\x0A  {\x0A    kind: \"capability-authority\",\x0A    authority: lcn.app_instance_id,\x0A    policy: lcn.authority_policy,\x0A    ? evaluation_deadline_ms: uint32,\x0A    ? recovery: bool,\x0A  }\x0A\x0A; Call audit (CA \xC2\xA79, \xC2\xA79.1): call_records is the in-memory ring\'s capacity,\x0A; 1..1000000, default 4096; admission_call_records that of the ring for Open\x0A; Admission consumers, the same range, default 1024; evidence the call-evidence\x0A; signing key.\x0Alcn.app_call_audit = {\x0A  ? call_records: uint32,\x0A  ? admission_call_records: uint32,\x0A  ? evidence: lcn.app_evidence_key,\x0A}\x0A\x0A; kid: the logos.capability_authority.evidence_key_id verifiers map to this\x0A; Runtime; secret_key_file: a 96-byte SLH-DSA-SHA2-192s secret key, mode 0600.\x0Alcn.app_evidence_key = {\x0A  kid: bstr .size (1..128),\x0A  secret_key_file: lcn.app_path,\x0A}\x0A\x0A; Routing selection (RUNTIME l.846-856; DECISIONS I90, G254): a route\x0A; from a module named caller (absent: any) to the module named callee is\x0A; direct or uses local transport. The rule naming the caller wins; with no\x0A; rule a route is direct. No rule names logos_module_loader, no callee is\x0A; logos_runtime_control, and local-transport is refused where the platform\x0A; has no unix-stream profile (TRANSPORT \xC2\xA78.2.1).\x0Alcn.app_routing_rule = {\x0A  ? caller: tstr .size (1..64),\x0A  callee: tstr .size (1..64),\x0A  mode: \"direct\" / \"local-transport\",\x0A}\x0A\x0A; The transport I/O thread\'s limits (TRANSPORT \xC2\xA75.2, \xC2\xA78.6; DECISIONS I90);\x0A; an absent field keeps its default. docs/HOST-CONFIG.md lists every limit.\x0A; frame_limit is at least 16 MiB (TRANSPORT l.371).\x0Alcn.app_transport = {\x0A  ? frame_limit: uint32,\x0A  ? hello_timeout_ms: uint32,\x0A  ? write_stall_timeout_ms: uint32,\x0A  ? max_pending_output_bytes: uint64,\x0A  ? conn_output_bytes: uint32,\x0A  ? caller_undelivered_bytes: uint32,\x0A  ? max_inbound: uint16,\x0A  ? max_outbound: uint16,\x0A  ? max_calls: uint32,\x0A  ? max_in_flight: uint32,\x0A}\x0A\x0A; Remote transport (RUNTIME \xC2\xA79.3.9; Tier 5 step 5-7a-2; DECISIONS G125 (b),\x0A; G408, G412, G415; docs/REMOTE.md). Only the embedding host sets it (logosd\'s\x0A; compose, or a mobile/direct-static app configuring in_process).\x0A; Exactly one of snapshot and snapshot_file is required: one deterministic-CBOR\x0A; lcn.rch_snapshot (remote/carrier.cddl); its Runtimes with an active record\x0A; are the enrolled ones. snapshot_file names a regular non-symlink file owned\x0A; by the current effective user with mode 0600.\x0A; in_process configures the in-process logos.remote.tls-tcp realization inside\x0A; liblogos_runtime (mutually exclusive with runtime.remote_program; requires\x0A; lcnInProcessRemote, policy.kind == \"capability-authority\", runtime.store_dir,\x0A; and an explicit canonical lowercase UUIDv4 runtime.runtime_instance_id).\x0A; listeners and exports: the deployment\'s records (RUNTIME l.3319-3321), held\x0A; as Runtime Control holds them (lcn.rc_x is logos.runtime_control.x and\x0A; lcn.rt_x is logos.runtime.x, generated from the mirrored contract), each\x0A; address at most once and each export naming a listener here, validated as\x0A; Runtime Control validates them.\x0A; The four timeouts (DECISIONS G1200, [IMPL]; an absent field keeps its\x0A; default; docs/HOST-CONFIG.md): facade_refresh_timeout_ms caps each call of\x0A; a facade\'s refresh (5 s; 500 to 600000; G797); handshake_timeout_ms is each\x0A; remote handshake\'s deadline, a dial\'s connect, handshake and Hello reply\x0A; being three, on both the dialing and the listening side (10 s; 1000 to\x0A; 120000); open_timeout_ms bounds a target\'s open_rc or open_session, a dial\x0A; included (15 s; 1000 to 600000); process_start_timeout_ms bounds a remote\x0A; listener or target process\'s start (10 s; 1000 to 600000; no effect with\x0A; in_process).\x0A; How a peer that no longer answers is noticed on this end of an Open Admission\x0A; connection (DECISIONS G1353, [IMPL]; docs/HOST-CONFIG.md): keep_alive_idle_ms\x0A; of silence before the first TCP keep-alive probe (15 s), keep_alive_interval_ms\x0A; between probes (5 s), keep_alive_probes without an answer (3; 1 to 20), and, on\x0A; the Control connection, unacknowledged_ms for data sent (30 s). The times are\x0A; 1000 to 600000 and count in whole seconds, rounded up.\x0A; open_admission bounds what callers without an enrollment may use.\x0Alcn.app_remote = {\x0A  ? snapshot: bstr .size (1..16842752),\x0A  ? snapshot_file: lcn.app_path,\x0A  ? in_process: lcn.app_remote_in_process,\x0A  ? listeners: [* lcn.rc_remote_listener_record],\x0A  ? exports: [* lcn.rc_provider_export_record],\x0A  ? facades: [* lcn.app_remote_facade],\x0A  ? facade_freshness_ms: uint32,\x0A  ? max_continuation_hops: uint8,\x0A  ? facade_refresh_timeout_ms: uint32,\x0A  ? handshake_timeout_ms: uint32,\x0A  ? open_timeout_ms: uint32,\x0A  ? process_start_timeout_ms: uint32,\x0A  ? keep_alive_idle_ms: uint32,\x0A  ? keep_alive_interval_ms: uint32,\x0A  ? keep_alive_probes: uint32,\x0A  ? unacknowledged_ms: uint32,\x0A  ? open_admission: lcn.app_open_admission,\x0A}\x0A\x0A; [IMPL; DECISIONS G1355 to G1361, G1370] The limits of Open Admission: what consumers\x0A; without an enrollment may use of this Runtime (RUNTIME \xC2\xA79.3.9.1, \xC2\xA79.3.9.2;\x0A; TRANSPORT \xC2\xA78.6). An absent field keeps its default; the defaults, the ranges and what happens at\x0A; each limit are in docs/HOST-CONFIG.md, \"Open Admission limits\".\x0Alcn.app_open_admission = {\x0A  ? max_evaluations: uint32,\x0A  ? max_evaluations_per_listener: uint32,\x0A  ? evaluations_per_second: uint32,\x0A  ? evaluations_per_second_per_listener: uint32,\x0A  ? max_associations: uint32,\x0A  ? max_associations_per_listener: uint32,\x0A  ? max_routes_per_admission: uint32,\x0A  ? kept_per_admission: uint32,\x0A  ? kept_total: uint32,\x0A  ? ended_routes_kept: uint32,\x0A  ? idle_ms: uint32,\x0A  ? diagnostic_lines: uint32,\x0A  ? diagnostic_interval_ms: uint32,\x0A  ? diagnostics_kept: uint32,\x0A  ? hint_interval_ms: uint32,\x0A  ? pending_request_bytes: uint32,\x0A  ? max_reevaluations: uint32,\x0A  ? control_workers: uint32,\x0A  ? evaluation_workers: uint32,\x0A  ? max_outgoing_associations: uint32,\x0A  ? max_outgoing_per_consumer: uint32,\x0A}\x0A\x0A; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.\x0A; key_file: PKCS#8 DER ML-DSA-65 private key (regular non-symlink, mode 0600,\x0A; owned by current uid, SPKI matching certificate). Exactly one of certificate\x0A; and certificate_file (DER X.509 certificate) is required.\x0A; trust_reestablish_revision [G1002]: read only when\x0A; <store_dir>/remote-trust-mark.cbor is missing from a store that is not new;\x0A; it must equal the snapshot\'s revision, and the start then writes the mark\x0A; from the snapshot. Remove it after that start.\x0Alcn.app_remote_in_process = {\x0A  key_file: lcn.app_path,\x0A  ? certificate: bstr .size (1..16384),\x0A  ? certificate_file: lcn.app_path,\x0A  ? trust_reestablish_revision: uint64,\x0A}\x0A\x0A; [5-7b; RUN-0286, RUN-0529, RUN-0530, RUN-0603, RUN-0604, RUN-1175]\x0A; One remote-module facade provider record, from protected configuration:\x0A; routing state, never a local module instance, and carries no instance,\x0A; implementation, artifact, state_assignment or configuration.\x0Alcn.app_remote_facade = {\x0A  provider: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  primary_contract: logos.schema_commitment,\x0A  ? implements: [* logos.schema_commitment],\x0A  ? extends: [* logos.schema_commitment],\x0A  target: lcn.app_remote_facade_target,\x0A  ? started: bool,\x0A}\x0A\x0Alcn.app_remote_facade_target = {\x0A  runtime_instance_id: tstr .size 36,\x0A  address: lcn.rt_remote_listener_address,\x0A  ? provider: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A}\x0A\x0A; The permission profile (RUNTIME l.1511, l.2450-2532; DECISIONS G110, G279,\x0A; I93; docs/PERMISSIONS.md). Absent: no profile is selected and permission\x0A; settings have the constant form (G229). profile names a profile this library\x0A; ships. initial is the protected provisioning of a new instance\'s settings\x0A; (RUNTIME l.2470): the entry naming the instance, else its module\'s entry,\x0A; else revision 1 with no permission (l.2468). It never names the Module\x0A; Loader, whose settings are its construction\'s (G253). Each permissions array\x0A; is ascending by permission name and names only defined permissions the\x0A; Runtime enforces; it may be empty.\x0Alcn.app_permissions = {\x0A  profile: \"logos-core-nim.permission-profile.v1\" / \"logos-core-nim.permission-profile.v2\" / \"logos-core-nim.permission-profile.v3\",\x0A  ? initial: [* lcn.app_initial_settings],\x0A  ; [5-8] Protected fallback initial settings for package-backed instances that\x0A  ; have no instance or module entry in `initial` (R l.2468-2470; Batch D4/D1).\x0A  ? default_package_permissions: [* lcn.app_permission_setting],\x0A}\x0A\x0Alcn.app_initial_settings = {\x0A  module: tstr .size (1..64),\x0A  ? instance: lcn.app_instance_id,\x0A  permissions: [* lcn.app_permission_setting],\x0A}\x0A\x0A; logos.runtime_control.permission_setting (RUNTIME l.2265-2268)\x0Alcn.app_permission_setting = {\x0A  permission: tstr .size (1..128),\x0A  constraints: bstr .size (1..1048576),\x0A}\x0A\x0A; One state transfer (RUNTIME l.3411-3418; DECISIONS I96, G305-G307),\x0A; applied once, when start bootstraps, before anything starts. to is a listed\x0A; instance new to the Runtime with its own state_assignment; from is an\x0A; instance the Runtime retains or retired, not listed in modules. from is\x0A; stopped and retired in the same write that creates to, which then gets\x0A; from\'s state: move renames from\'s state directory to to\'s; copy copies it\x0A; (at most max_bytes, default 1 GiB) and leaves it as it was. The entry is the\x0A; deployment\'s assertion that to can use that state: the Runtime infers none\x0A; from names, versions or contracts (RUN-0999). docs/HOST-CONFIG.md, \"State\x0A; transfer\".\x0Alcn.app_state_transfer = {\x0A  from: lcn.app_instance_id,\x0A  to: lcn.app_instance_id,\x0A  mode: \"move\" / \"copy\",\x0A  ? max_bytes: uint64,\x0A}\x0A\x0A; logos.runtime.module_instance_id (RUNTIME \xC2\xA79.2)\x0Alcn.app_instance_id = tstr .size (1..128)\x0A\x0Alcn.app_module = {\x0A  instance: lcn.app_instance_id,\x0A  module: tstr .size (1..64),\x0A  implementation: lcn.app_implementation,\x0A  ? primary_contract: logos.schema_commitment,\x0A  ? implements: [* logos.schema_commitment],\x0A  ? extends: [* logos.schema_commitment],\x0A  ? requires: [* lcn.app_requirement],\x0A  ? requested_permissions: [* lcn.app_permission],\x0A  ? state_assignment: tstr .size (1..128),\x0A  ? configuration: lcn.app_configuration,\x0A  ? provisioned_configuration: bstr .size (1..8388608),\x0A}\x0A\x0A; One deterministic-CBOR logos.module_configuration.configuration_declaration\x0A; (CONFIG \xC2\xA72): the module\'s schema binding and its optional package default.\x0A; provisioned_configuration is this instance\'s protected value (CONFIG l.142;\x0A; decision G141), a complete value of the binding\'s root; it needs\x0A; configuration. docs/HOST-CONFIG.md says when a changed value takes effect.\x0Alcn.app_configuration = bstr .size (1..16777216)\x0A\x0A; logos.module_loader.direct_static, direct_dynamic and hosted_dynamic with\x0A; the process or sandbox placement (LOADER \xC2\xA73), or package-backed\x0A; hosted_dynamic selection pinned to an exact installed package identity\x0A; (RUNTIME l.3483, PM \xC2\xA712; 5-8).\x0Alcn.app_implementation =\x0A  { strategy: \"direct_static\", binding: tstr .size (1..128) } /\x0A  { strategy: \"direct_dynamic\", artifact: lcn.app_artifact } /\x0A  { strategy: \"hosted_dynamic\", placement: \"process\", artifact: lcn.app_artifact } /\x0A  { strategy: \"hosted_dynamic\", placement: \"sandbox\", artifact: lcn.app_artifact } /\x0A  { strategy: \"package\", placement: \"process\", package: lcn.app_package_pin } /\x0A  { strategy: \"package\", placement: \"sandbox\", package: lcn.app_package_pin }\x0A\x0A; Exact package pin (PM \xC2\xA75, \xC2\xA712): package name and exact SemVer 2.0.0 version.\x0Alcn.app_package_pin = {\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A}\x0A\x0A; logos.module_loader.artifact (LOADER \xC2\xA73)\x0Alcn.app_artifact = {\x0A  id: tstr .size (1..128),\x0A  local_path: lcn.app_path,\x0A  hash: bstr .size 32,\x0A  hash_suite: \"logos.hash-suite.blake3-256\",\x0A}\x0A\x0A; logos.package_manifest.provider_requirement (PACKAGE MANAGER \xC2\xA74)\x0Alcn.app_requirement = {\x0A  contract: logos.schema_commitment,\x0A  cardinality: \"single\" / \"all-runtime-visible\",\x0A}\x0A\x0A; logos.package_manifest.requested_permission (PACKAGE MANAGER \xC2\xA74)\x0Alcn.app_permission = {\x0A  permission: tstr .size (1..128),\x0A  constraints: bstr .size (1..1048576),\x0A  ? reason: tstr .size (1..512),\x0A}\x0A\x0A; one lifecycle-ordering constraint (RUNTIME \xC2\xA73.7)\x0Alcn.app_ordering = {\x0A  prerequisite: lcn.app_instance_id,\x0A  dependent: lcn.app_instance_id,\x0A}\x0A\x0A; One stop deadline (decision G561): exactly one of module and instance, each\x0A; module and instance at most once, an instance listed in modules, never the\x0A; Module Loader; deadline_ms 1..3600000.\x0Alcn.app_stop_deadline = {\x0A  ? module: tstr .size (1..64),\x0A  ? instance: lcn.app_instance_id,\x0A  deadline_ms: uint32,\x0A}\x0A\x0A; One accepted declaration per module name, for create_module (decision G55;\x0A; RUNTIME l.3481-3490): lcn.app_module without instance, state_assignment and\x0A; provisioned_configuration (a provisioned value belongs to an instance, never\x0A; to a module name: RUN-0923). With persistent_state, each created instance\x0A; gets a fresh state assignment.\x0Alcn.app_declaration = {\x0A  module: tstr .size (1..64),\x0A  implementation: lcn.app_implementation,\x0A  ? primary_contract: logos.schema_commitment,\x0A  ? implements: [* logos.schema_commitment],\x0A  ? extends: [* logos.schema_commitment],\x0A  ? requires: [* lcn.app_requirement],\x0A  ? requested_permissions: [* lcn.app_permission],\x0A  ? persistent_state: true,\x0A  ? configuration: lcn.app_configuration,\x0A}\x0A\x0A; The protected realization input of one instance (decision G400): protected\x0A; construction input (RUNTIME l.1600-1601) that only the embedding host sets.\x0A; At each realization attempt the Module Loader writes `input` to\x0A; `<state_dir>/.lcn-protected-input`, and removes it when initialization\x0A; returns, at release and at retirement (docs/HOST-CONFIG.md). The instance is\x0A; listed in `modules`, has a state_assignment, and has at most one entry. Not\x0A; for secrets: the file passes through a directory that backups and state\x0A; copies may read.\x0Alcn.app_protected_input = {\x0A  instance: lcn.app_instance_id,\x0A  input: bstr .size (1..16777216),\x0A}\x0A\x0A; logos-core-nim.authority-policy.v1: the Capability Authority\'s policy input\x0A; (BCP l.365; DECISIONS I84). One Logos deterministic-CBOR lcn.authority_policy\x0A; value. docs/AUTHORITY-POLICY.md documents each rule.\x0A;\x0A; Every array is a set: strictly ascending by its elements\' deterministic-CBOR\x0A; bytes, with no duplicates (CA l.133-140 applied to this input), and non-empty,\x0A; except a method or event list, which permits none of that kind when empty\x0A; (CA l.129). The checks the schema cannot express (order, non-empty arrays, the\x0A; source pattern, bounds, names that resolve, restricted declarations, a\x0A; target-denied rule that names no target) are applied when the policy is\x0A; loaded (authority/policy.nim).\x0A\x0Alcn.authority_policy = {\x0A  format: \"logos-core-nim.authority-policy.v1\",\x0A  source: tstr .size (1..128),\x0A  ? decision_validity_ms: uint64,\x0A  ? remote_use_decision_ttl_ms: uint64,\x0A  ? audit: { ? records: uint64, ? admission_records: uint64 },\x0A  rules: [* lcn.ap_rule],\x0A}\x0A\x0Alcn.ap_rule = lcn.ap_allow / lcn.ap_deny / lcn.ap_issue / lcn.ap_revoke / lcn.ap_inspect\x0A\x0Alcn.ap_allow = {\x0A  kind: \"allow\",\x0A  subject: lcn.ap_subject,\x0A  scopes: [* lcn.ap_scope],\x0A  ? commitment: lcn.ap_commitment,\x0A}\x0A\x0Alcn.ap_deny = {\x0A  kind: \"deny\",\x0A  subject: lcn.ap_subject,\x0A  scopes: [* lcn.ap_scope],\x0A  ? code: \"consumer-denied\" / \"target-denied\",\x0A}\x0A\x0Alcn.ap_issue = {\x0A  kind: \"issue\",\x0A  subject: lcn.ap_subject,\x0A  targets: lcn.ap_target,\x0A  scopes: [* lcn.ap_scope],\x0A  ? max_validity_ms: uint64,\x0A}\x0A\x0Alcn.ap_revoke = {\x0A  kind: \"revoke\",\x0A  subject: lcn.ap_subject,\x0A  targets: lcn.ap_target,\x0A}\x0A\x0Alcn.ap_inspect = {\x0A  kind: \"inspect\",\x0A  subject: lcn.ap_subject,\x0A  ? grants: lcn.ap_target,\x0A  ? audit: lcn.ap_target,\x0A  ? policy_changes: true,\x0A}\x0A\x0A; G47 facts. Fields AND, list entries OR. [G415; owner decision B5, item O1 (a)]\x0A; A subject that names no Runtime matches local instances only; a consumer of\x0A; another Runtime (a forwarded consumer, RUNTIME l.1685-1699) is matched only by\x0A; a subject whose runtimes names that Runtime, and only while that Runtime is\x0A; actively enrolled. So {} matches any local instance. runtimes holds lowercase\x0A; UUIDv4 Runtime ids, never this Runtime\'s own, and is never combined with\x0A; modules, signers or packages, which a forwarded consumer does not carry. In an\x0A; inspect rule\'s grants and audit, a subject naming no Runtime covers the\x0A; records of every consumer, local and forwarded (O1\'s inspect choice (x)).\x0Alcn.ap_subject = {\x0A  ? runtimes: [* tstr .size (1..128)],\x0A  ? instances: [* tstr .size (1..128)],\x0A  ? modules: [* tstr .size (1..64)],\x0A  ? signers: [* bstr .size 48],\x0A  ? packages: [* tstr .size (1..128)],\x0A  ? admission: true,\x0A}\x0A\x0A; [G415] What provider selectors and the targets of runtime-control and\x0A; module-execution scopes name: this Runtime\'s own instances and providers\x0A; (RUNTIME l.1829, l.2541-2542), so no runtimes.\x0Alcn.ap_selector = {\x0A  ? instances: [* tstr .size (1..128)],\x0A  ? modules: [* tstr .size (1..64)],\x0A  ? signers: [* bstr .size 48],\x0A  ? packages: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ap_target = lcn.ap_subject / \"self\" / \"issued\"\x0A\x0Alcn.ap_scope =\x0A  lcn.ap_provider_access / lcn.ap_runtime_control / lcn.ap_module_execution /\x0A  lcn.ap_remote_trust / lcn.ap_remote_use / lcn.ap_admission /\x0A  lcn.ap_permission\x0A\x0Alcn.ap_provider_access = {\x0A  kind: \"provider-access\",\x0A  contract: logos.schema_commitment / \"capability-authority\" / \"runtime-control\",\x0A  actions: [* lcn.ap_action],\x0A  ? providers: lcn.ap_selector,\x0A  ? access: lcn.ap_access,\x0A}\x0A\x0Alcn.ap_action =\x0A  \"discover\" / \"establish-route\" / \"renew-route\" / \"call\" / \"publish-event\" /\x0A  \"subscribe-event\"\x0A\x0Alcn.ap_access = {\x0A  ? methods: [* lcn.ap_decl],\x0A  ? publish_events: [* lcn.ap_decl],\x0A  ? subscribe_events: [* lcn.ap_decl],\x0A}\x0A\x0A; [G574, G1395] A runtime-control rule naming no `runtimes` covers this\x0A; Runtime only. `runtimes` holds lowercase UUIDv4 Runtime ids, never this\x0A; Runtime\'s own. In a deny rule such a pattern refuses every remote use of\x0A; those Runtimes, at any address, and has no `methods`, `events` or `targets`.\x0A; In an allow or issue rule it allows nothing, and the load report names it:\x0A; remote use is allowed for one address at a time, with `remote-use`.\x0Alcn.ap_runtime_control = {\x0A  kind: \"runtime-control\",\x0A  ? methods: [* lcn.ap_decl],\x0A  ? events: [* lcn.ap_decl],\x0A  ? targets: lcn.ap_selector,\x0A  ? runtimes: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ap_module_execution = {\x0A  kind: \"module-execution\",\x0A  targets: lcn.ap_selector,\x0A  actions: [* (\"start\" / \"stop\")],\x0A  ? modes: [* (\"direct\" / \"local-transport\")],\x0A  ? placements: [* (\"process\" / \"sandbox\" / \"container\")],\x0A  ; [AMEND CA \xC2\xA73, \xC2\xA73.3] Absent = empty set on allow/issue (permits no host group);\x0A  ; absent on deny = matches both solo and host-group starts. When present,\x0A  ; modes MUST be [\"local-transport\"] and placements MUST be [\"process\"].\x0A  ? host_groups: [* tstr .size (1..128)],\x0A}\x0A\x0A; A permission scope (CA l.214-218; DECISIONS I93): the name, and the broadest\x0A; constraints allowed (one deterministic-CBOR value of the definition); without\x0A; constraints any conforming value. Both are checked against the selected\x0A; permission profile when the policy is loaded. A start is allowed only by one\x0A; rule holding its execution scope and every permission scope (G207).\x0Alcn.ap_permission = {\x0A  kind: \"permission\",\x0A  permission: tstr .size (1..128),\x0A  ? constraints: bstr .size (1..1048576),\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.4] Changes to remote trust records. A rule without remote_runtime\x0A; covers every other Runtime, one without profile every transport profile; a\x0A; requested scope always names both.\x0Alcn.ap_remote_trust = {\x0A  kind: \"remote-trust\",\x0A  ? remote_runtime: tstr .size (1..128),\x0A  ? profile: tstr .size (1..128),\x0A  actions: [* (\"provision\" / \"refresh\" / \"revoke\")],\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.6, \xC2\xA73.7; PLAN-C1; Owner A4] Exact remote listener address, export\x0A; reference, and remote binding input shapes matching logos.runtime / CA \xC2\xA73.\x0Alcn.ap_remote_address =\x0A  {\x0A    transport: \"tls-tcp\",\x0A    host: tstr .size (1..255),\x0A    port: uint16,\x0A    ? server_name: tstr .size (1..255),\x0A    profile: tstr .size (1..128),\x0A  } /\x0A  {\x0A    transport: \"quic\",\x0A    host: tstr .size (1..255),\x0A    port: uint16,\x0A    ? server_name: tstr .size (1..255),\x0A    profile: tstr .size (1..128),\x0A  }\x0A\x0Alcn.ap_export_reference = {\x0A  listener: lcn.ap_remote_address,\x0A  provider: tstr .size (1..128),\x0A}\x0A\x0Alcn.ap_remote_binding = {\x0A  runtime_instance_id: tstr .size (1..128),\x0A  address: lcn.ap_remote_address,\x0A  ? admission: lcn.ap_export_reference,\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.7; Owner A4] Source-side remote binding acquisition and continued\x0A; use. Containment is exact deterministic-CBOR equality of `binding`.\x0Alcn.ap_remote_use = {\x0A  kind: \"remote-use\",\x0A  binding: lcn.ap_remote_binding,\x0A}\x0A\x0A; [SPEC CA \xC2\xA73.6] Target-side Open Admission scope (evaluate-only; prohibited in\x0A; issue rules and grants). `validity_ms` bounds the finite `valid_until` on allow.\x0Alcn.ap_admission = {\x0A  kind: \"admission\",\x0A  export: lcn.ap_export_reference,\x0A  ? validity_ms: uint64,\x0A}\x0A\x0A; a declaration root, or a name the contract\'s pinned schema resolves (only with\x0A; \"capability-authority\" or \"runtime-control\")\x0Alcn.ap_decl = bstr .size 32 / tstr .size (1..128)\x0A\x0A; logos.capability_authority.commitment_requirements, repeated (test_nimgen)\x0Alcn.ap_commitment = {\x0A  ? request: \"retain-root\",\x0A  ? response: \"retain-root\",\x0A}\x0A\x0Alcn.rc_remote_listener_record = {\x0A    address: lcn.rt_remote_listener_address,\x0A    enabled: bool,\x0A    runtime_control_enabled: bool,\x0A}\x0A\x0Alcn.rc_provider_export_record = {\x0A    listener: lcn.rt_remote_listener_address,\x0A    provider: lcn.rt_module_provider_address,\x0A    enabled: bool,\x0A}\x0A\x0Alcn.rt_runtime_instance_id = tstr .size (1..128)\x0A\x0Alcn.rt_module_provider_id = tstr .size (1..128)\x0A\x0Alcn.rt_module_provider_address = {\x0A    ? runtime_instance_id: lcn.rt_runtime_instance_id,\x0A    provider: lcn.rt_module_provider_id,\x0A}\x0A\x0Alcn.rt_address_profile = tstr .size (1..128)\x0A\x0Alcn.rt_host_name = tstr .size (1..255)\x0A\x0Alcn.rt_port = uint16\x0A\x0Alcn.rt_server_name = tstr .size (1..255)\x0A\x0Alcn.rt_tls_tcp_runtime_address = {\x0A    transport: \"tls-tcp\",\x0A    host: lcn.rt_host_name,\x0A    port: lcn.rt_port,\x0A    ? server_name: lcn.rt_server_name,\x0A    profile: lcn.rt_address_profile,\x0A}\x0A\x0Alcn.rt_quic_runtime_address = {\x0A    transport: \"quic\",\x0A    host: lcn.rt_host_name,\x0A    port: lcn.rt_port,\x0A    ? server_name: lcn.rt_server_name,\x0A    profile: lcn.rt_address_profile,\x0A}\x0A\x0Alcn.rt_remote_listener_address =\x0A    lcn.rt_tls_tcp_runtime_address /\x0A    lcn.rt_quic_runtime_address\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -340,6 +340,7 @@ type
     artifact_adoption*: Opt[seq[LcnAppInstanceId]]
     builtin_orchestrator*: Opt[bool]
     call_audit*: Opt[LcnAppCallAudit]
+    core_version*: Opt[string]
     declarations*: Opt[seq[LcnAppDeclaration]]
     host_channels*: Opt[seq[LcnAppHostChannel]]
     host_groups*: Opt[seq[LcnAppHostGroup]]
@@ -2626,6 +2627,8 @@ proc stepEncLcnAppConfig*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     inc n
   if x.call_audit.isSome:
     inc n
+  if x.core_version.isSome:
+    inc n
   if x.declarations.isSome:
     inc n
   if x.host_channels.isSome:
@@ -2672,49 +2675,53 @@ proc stepEncLcnAppConfig*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     node.entries[k].key = cbor("call_audit")
     w.later(stepEncLcnAppCallAudit, addr x.call_audit.get, addr node.entries[k].value)
     inc k
+  if x.core_version.isSome:
+    node.entries[k].key = cbor("core_version")
+    node.entries[k].value = cbor(x.core_version.get)
+    inc k
   if x.declarations.isSome:
     node.entries[k].key = cbor("declarations")
-    let a138 = newCborArray(x.declarations.get.len)
-    node.entries[k].value = a138
-    for i139 in 0 ..< x.declarations.get.len:
-      w.later(stepEncLcnAppDeclaration, addr x.declarations.get[i139], addr a138.items[i139])
+    let a139 = newCborArray(x.declarations.get.len)
+    node.entries[k].value = a139
+    for i140 in 0 ..< x.declarations.get.len:
+      w.later(stepEncLcnAppDeclaration, addr x.declarations.get[i140], addr a139.items[i140])
     inc k
   if x.host_channels.isSome:
     node.entries[k].key = cbor("host_channels")
-    let a142 = newCborArray(x.host_channels.get.len)
-    node.entries[k].value = a142
-    for i143 in 0 ..< x.host_channels.get.len:
-      w.later(stepEncLcnAppHostChannel, addr x.host_channels.get[i143], addr a142.items[i143])
+    let a143 = newCborArray(x.host_channels.get.len)
+    node.entries[k].value = a143
+    for i144 in 0 ..< x.host_channels.get.len:
+      w.later(stepEncLcnAppHostChannel, addr x.host_channels.get[i144], addr a143.items[i144])
     inc k
   if x.host_groups.isSome:
     node.entries[k].key = cbor("host_groups")
-    let a146 = newCborArray(x.host_groups.get.len)
-    node.entries[k].value = a146
-    for i147 in 0 ..< x.host_groups.get.len:
-      w.later(stepEncLcnAppHostGroup, addr x.host_groups.get[i147], addr a146.items[i147])
+    let a147 = newCborArray(x.host_groups.get.len)
+    node.entries[k].value = a147
+    for i148 in 0 ..< x.host_groups.get.len:
+      w.later(stepEncLcnAppHostGroup, addr x.host_groups.get[i148], addr a147.items[i148])
     inc k
   if x.host_program_assignments.isSome:
     node.entries[k].key = cbor("host_program_assignments")
-    let a150 = newCborArray(x.host_program_assignments.get.len)
-    node.entries[k].value = a150
-    for i151 in 0 ..< x.host_program_assignments.get.len:
-      w.later(stepEncLcnAppHostProgramAssignment, addr x.host_program_assignments.get[i151], addr a150.items[i151])
+    let a151 = newCborArray(x.host_program_assignments.get.len)
+    node.entries[k].value = a151
+    for i152 in 0 ..< x.host_program_assignments.get.len:
+      w.later(stepEncLcnAppHostProgramAssignment, addr x.host_program_assignments.get[i152], addr a151.items[i152])
     inc k
   node.entries[k].key = cbor("modules")
-  let a154 = newCborArray(x.modules.len)
-  node.entries[k].value = a154
-  for i155 in 0 ..< x.modules.len:
-    w.later(stepEncLcnAppModule, addr x.modules[i155], addr a154.items[i155])
+  let a155 = newCborArray(x.modules.len)
+  node.entries[k].value = a155
+  for i156 in 0 ..< x.modules.len:
+    w.later(stepEncLcnAppModule, addr x.modules[i156], addr a155.items[i156])
   inc k
   node.entries[k].key = cbor("orchestration")
   node.entries[k].value = encLcnAppInstanceId(x.orchestration)
   inc k
   if x.ordering.isSome:
     node.entries[k].key = cbor("ordering")
-    let a158 = newCborArray(x.ordering.get.len)
-    node.entries[k].value = a158
-    for i159 in 0 ..< x.ordering.get.len:
-      w.later(stepEncLcnAppOrdering, addr x.ordering.get[i159], addr a158.items[i159])
+    let a159 = newCborArray(x.ordering.get.len)
+    node.entries[k].value = a159
+    for i160 in 0 ..< x.ordering.get.len:
+      w.later(stepEncLcnAppOrdering, addr x.ordering.get[i160], addr a159.items[i160])
     inc k
   if x.package_manager.isSome:
     node.entries[k].key = cbor("package_manager")
@@ -2729,10 +2736,10 @@ proc stepEncLcnAppConfig*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   inc k
   if x.protected_inputs.isSome:
     node.entries[k].key = cbor("protected_inputs")
-    let a165 = newCborArray(x.protected_inputs.get.len)
-    node.entries[k].value = a165
-    for i166 in 0 ..< x.protected_inputs.get.len:
-      w.later(stepEncLcnAppProtectedInput, addr x.protected_inputs.get[i166], addr a165.items[i166])
+    let a166 = newCborArray(x.protected_inputs.get.len)
+    node.entries[k].value = a166
+    for i167 in 0 ..< x.protected_inputs.get.len:
+      w.later(stepEncLcnAppProtectedInput, addr x.protected_inputs.get[i167], addr a166.items[i167])
     inc k
   if x.remote.isSome:
     node.entries[k].key = cbor("remote")
@@ -2740,34 +2747,34 @@ proc stepEncLcnAppConfig*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     inc k
   if x.resource_folders.isSome:
     node.entries[k].key = cbor("resource_folders")
-    let a170 = newCborArray(x.resource_folders.get.len)
-    node.entries[k].value = a170
-    for i171 in 0 ..< x.resource_folders.get.len:
-      w.later(stepEncLcnAppResourceFolder, addr x.resource_folders.get[i171], addr a170.items[i171])
+    let a171 = newCborArray(x.resource_folders.get.len)
+    node.entries[k].value = a171
+    for i172 in 0 ..< x.resource_folders.get.len:
+      w.later(stepEncLcnAppResourceFolder, addr x.resource_folders.get[i172], addr a171.items[i172])
     inc k
   if x.routing.isSome:
     node.entries[k].key = cbor("routing")
-    let a174 = newCborArray(x.routing.get.len)
-    node.entries[k].value = a174
-    for i175 in 0 ..< x.routing.get.len:
-      w.later(stepEncLcnAppRoutingRule, addr x.routing.get[i175], addr a174.items[i175])
+    let a175 = newCborArray(x.routing.get.len)
+    node.entries[k].value = a175
+    for i176 in 0 ..< x.routing.get.len:
+      w.later(stepEncLcnAppRoutingRule, addr x.routing.get[i176], addr a175.items[i176])
     inc k
   node.entries[k].key = cbor("runtime")
   w.later(stepEncLcnAppRuntime, addr x.runtime, addr node.entries[k].value)
   inc k
   if x.state_transfers.isSome:
     node.entries[k].key = cbor("state_transfers")
-    let a179 = newCborArray(x.state_transfers.get.len)
-    node.entries[k].value = a179
-    for i180 in 0 ..< x.state_transfers.get.len:
-      w.later(stepEncLcnAppStateTransfer, addr x.state_transfers.get[i180], addr a179.items[i180])
+    let a180 = newCborArray(x.state_transfers.get.len)
+    node.entries[k].value = a180
+    for i181 in 0 ..< x.state_transfers.get.len:
+      w.later(stepEncLcnAppStateTransfer, addr x.state_transfers.get[i181], addr a180.items[i181])
     inc k
   if x.stop_deadlines.isSome:
     node.entries[k].key = cbor("stop_deadlines")
-    let a183 = newCborArray(x.stop_deadlines.get.len)
-    node.entries[k].value = a183
-    for i184 in 0 ..< x.stop_deadlines.get.len:
-      w.later(stepEncLcnAppStopDeadline, addr x.stop_deadlines.get[i184], addr a183.items[i184])
+    let a184 = newCborArray(x.stop_deadlines.get.len)
+    node.entries[k].value = a184
+    for i185 in 0 ..< x.stop_deadlines.get.len:
+      w.later(stepEncLcnAppStopDeadline, addr x.stop_deadlines.get[i185], addr a184.items[i185])
     inc k
   if x.transport.isSome:
     node.entries[k].key = cbor("transport")
@@ -2790,90 +2797,93 @@ proc stepDecLcnAppConfig*(w: var DecWork, v: CborValue, dst: pointer) =
   if f137.isSome:
     r.call_audit = Opt.some(default(LcnAppCallAudit))
     w.later(stepDecLcnAppCallAudit, f137.get, addr r.call_audit.get)
-  let f140 = v.lookup("declarations")
-  if f140.isSome:
+  let f138 = v.lookup("core_version")
+  if f138.isSome:
+    r.core_version = Opt.some(f138.get.text)
+  let f141 = v.lookup("declarations")
+  if f141.isSome:
     r.declarations = Opt.some(default(seq[LcnAppDeclaration]))
-    r.declarations.get.setLen(f140.get.items.len)
-    for i141 in 0 ..< f140.get.items.len:
-      w.later(stepDecLcnAppDeclaration, f140.get.items[i141], addr r.declarations.get[i141])
-  let f144 = v.lookup("host_channels")
-  if f144.isSome:
+    r.declarations.get.setLen(f141.get.items.len)
+    for i142 in 0 ..< f141.get.items.len:
+      w.later(stepDecLcnAppDeclaration, f141.get.items[i142], addr r.declarations.get[i142])
+  let f145 = v.lookup("host_channels")
+  if f145.isSome:
     r.host_channels = Opt.some(default(seq[LcnAppHostChannel]))
-    r.host_channels.get.setLen(f144.get.items.len)
-    for i145 in 0 ..< f144.get.items.len:
-      w.later(stepDecLcnAppHostChannel, f144.get.items[i145], addr r.host_channels.get[i145])
-  let f148 = v.lookup("host_groups")
-  if f148.isSome:
+    r.host_channels.get.setLen(f145.get.items.len)
+    for i146 in 0 ..< f145.get.items.len:
+      w.later(stepDecLcnAppHostChannel, f145.get.items[i146], addr r.host_channels.get[i146])
+  let f149 = v.lookup("host_groups")
+  if f149.isSome:
     r.host_groups = Opt.some(default(seq[LcnAppHostGroup]))
-    r.host_groups.get.setLen(f148.get.items.len)
-    for i149 in 0 ..< f148.get.items.len:
-      w.later(stepDecLcnAppHostGroup, f148.get.items[i149], addr r.host_groups.get[i149])
-  let f152 = v.lookup("host_program_assignments")
-  if f152.isSome:
+    r.host_groups.get.setLen(f149.get.items.len)
+    for i150 in 0 ..< f149.get.items.len:
+      w.later(stepDecLcnAppHostGroup, f149.get.items[i150], addr r.host_groups.get[i150])
+  let f153 = v.lookup("host_program_assignments")
+  if f153.isSome:
     r.host_program_assignments = Opt.some(default(seq[LcnAppHostProgramAssignment]))
-    r.host_program_assignments.get.setLen(f152.get.items.len)
-    for i153 in 0 ..< f152.get.items.len:
-      w.later(stepDecLcnAppHostProgramAssignment, f152.get.items[i153], addr r.host_program_assignments.get[i153])
-  let f156 = v.lookup("modules").get
-  r.modules.setLen(f156.items.len)
-  for i157 in 0 ..< f156.items.len:
-    w.later(stepDecLcnAppModule, f156.items[i157], addr r.modules[i157])
+    r.host_program_assignments.get.setLen(f153.get.items.len)
+    for i154 in 0 ..< f153.get.items.len:
+      w.later(stepDecLcnAppHostProgramAssignment, f153.get.items[i154], addr r.host_program_assignments.get[i154])
+  let f157 = v.lookup("modules").get
+  r.modules.setLen(f157.items.len)
+  for i158 in 0 ..< f157.items.len:
+    w.later(stepDecLcnAppModule, f157.items[i158], addr r.modules[i158])
   r.orchestration = decLcnAppInstanceId(v.lookup("orchestration").get)
-  let f160 = v.lookup("ordering")
-  if f160.isSome:
+  let f161 = v.lookup("ordering")
+  if f161.isSome:
     r.ordering = Opt.some(default(seq[LcnAppOrdering]))
-    r.ordering.get.setLen(f160.get.items.len)
-    for i161 in 0 ..< f160.get.items.len:
-      w.later(stepDecLcnAppOrdering, f160.get.items[i161], addr r.ordering.get[i161])
-  let f162 = v.lookup("package_manager")
-  if f162.isSome:
-    r.package_manager = Opt.some(decLcnAppInstanceId(f162.get))
-  let f163 = v.lookup("permissions")
+    r.ordering.get.setLen(f161.get.items.len)
+    for i162 in 0 ..< f161.get.items.len:
+      w.later(stepDecLcnAppOrdering, f161.get.items[i162], addr r.ordering.get[i162])
+  let f163 = v.lookup("package_manager")
   if f163.isSome:
+    r.package_manager = Opt.some(decLcnAppInstanceId(f163.get))
+  let f164 = v.lookup("permissions")
+  if f164.isSome:
     r.permissions = Opt.some(default(LcnAppPermissions))
-    w.later(stepDecLcnAppPermissions, f163.get, addr r.permissions.get)
-  let f164 = v.lookup("policy").get
-  w.later(stepDecLcnAppPolicy, f164, addr r.policy)
-  let f167 = v.lookup("protected_inputs")
-  if f167.isSome:
+    w.later(stepDecLcnAppPermissions, f164.get, addr r.permissions.get)
+  let f165 = v.lookup("policy").get
+  w.later(stepDecLcnAppPolicy, f165, addr r.policy)
+  let f168 = v.lookup("protected_inputs")
+  if f168.isSome:
     r.protected_inputs = Opt.some(default(seq[LcnAppProtectedInput]))
-    r.protected_inputs.get.setLen(f167.get.items.len)
-    for i168 in 0 ..< f167.get.items.len:
-      w.later(stepDecLcnAppProtectedInput, f167.get.items[i168], addr r.protected_inputs.get[i168])
-  let f169 = v.lookup("remote")
-  if f169.isSome:
+    r.protected_inputs.get.setLen(f168.get.items.len)
+    for i169 in 0 ..< f168.get.items.len:
+      w.later(stepDecLcnAppProtectedInput, f168.get.items[i169], addr r.protected_inputs.get[i169])
+  let f170 = v.lookup("remote")
+  if f170.isSome:
     r.remote = Opt.some(default(LcnAppRemote))
-    w.later(stepDecLcnAppRemote, f169.get, addr r.remote.get)
-  let f172 = v.lookup("resource_folders")
-  if f172.isSome:
+    w.later(stepDecLcnAppRemote, f170.get, addr r.remote.get)
+  let f173 = v.lookup("resource_folders")
+  if f173.isSome:
     r.resource_folders = Opt.some(default(seq[LcnAppResourceFolder]))
-    r.resource_folders.get.setLen(f172.get.items.len)
-    for i173 in 0 ..< f172.get.items.len:
-      w.later(stepDecLcnAppResourceFolder, f172.get.items[i173], addr r.resource_folders.get[i173])
-  let f176 = v.lookup("routing")
-  if f176.isSome:
+    r.resource_folders.get.setLen(f173.get.items.len)
+    for i174 in 0 ..< f173.get.items.len:
+      w.later(stepDecLcnAppResourceFolder, f173.get.items[i174], addr r.resource_folders.get[i174])
+  let f177 = v.lookup("routing")
+  if f177.isSome:
     r.routing = Opt.some(default(seq[LcnAppRoutingRule]))
-    r.routing.get.setLen(f176.get.items.len)
-    for i177 in 0 ..< f176.get.items.len:
-      w.later(stepDecLcnAppRoutingRule, f176.get.items[i177], addr r.routing.get[i177])
-  let f178 = v.lookup("runtime").get
-  w.later(stepDecLcnAppRuntime, f178, addr r.runtime)
-  let f181 = v.lookup("state_transfers")
-  if f181.isSome:
+    r.routing.get.setLen(f177.get.items.len)
+    for i178 in 0 ..< f177.get.items.len:
+      w.later(stepDecLcnAppRoutingRule, f177.get.items[i178], addr r.routing.get[i178])
+  let f179 = v.lookup("runtime").get
+  w.later(stepDecLcnAppRuntime, f179, addr r.runtime)
+  let f182 = v.lookup("state_transfers")
+  if f182.isSome:
     r.state_transfers = Opt.some(default(seq[LcnAppStateTransfer]))
-    r.state_transfers.get.setLen(f181.get.items.len)
-    for i182 in 0 ..< f181.get.items.len:
-      w.later(stepDecLcnAppStateTransfer, f181.get.items[i182], addr r.state_transfers.get[i182])
-  let f185 = v.lookup("stop_deadlines")
-  if f185.isSome:
+    r.state_transfers.get.setLen(f182.get.items.len)
+    for i183 in 0 ..< f182.get.items.len:
+      w.later(stepDecLcnAppStateTransfer, f182.get.items[i183], addr r.state_transfers.get[i183])
+  let f186 = v.lookup("stop_deadlines")
+  if f186.isSome:
     r.stop_deadlines = Opt.some(default(seq[LcnAppStopDeadline]))
-    r.stop_deadlines.get.setLen(f185.get.items.len)
-    for i186 in 0 ..< f185.get.items.len:
-      w.later(stepDecLcnAppStopDeadline, f185.get.items[i186], addr r.stop_deadlines.get[i186])
-  let f187 = v.lookup("transport")
-  if f187.isSome:
+    r.stop_deadlines.get.setLen(f186.get.items.len)
+    for i187 in 0 ..< f186.get.items.len:
+      w.later(stepDecLcnAppStopDeadline, f186.get.items[i187], addr r.stop_deadlines.get[i187])
+  let f188 = v.lookup("transport")
+  if f188.isSome:
     r.transport = Opt.some(default(LcnAppTransport))
-    w.later(stepDecLcnAppTransport, f187.get, addr r.transport.get)
+    w.later(stepDecLcnAppTransport, f188.get, addr r.transport.get)
 
 proc toCbor*(x: LcnAppConfig): CborValue =
   runEnc(stepEncLcnAppConfig, addr x)
@@ -2915,20 +2925,20 @@ proc stepEncLcnAppDeclaration*(w: var EncWork, src: pointer, dst: ptr CborValue)
     inc k
   if x.extends.isSome:
     node.entries[k].key = cbor("extends")
-    let a189 = newCborArray(x.extends.get.len)
-    node.entries[k].value = a189
-    for i190 in 0 ..< x.extends.get.len:
-      w.later(stepEncSchemaCommitment, addr x.extends.get[i190], addr a189.items[i190])
+    let a190 = newCborArray(x.extends.get.len)
+    node.entries[k].value = a190
+    for i191 in 0 ..< x.extends.get.len:
+      w.later(stepEncSchemaCommitment, addr x.extends.get[i191], addr a190.items[i191])
     inc k
   node.entries[k].key = cbor("implementation")
   w.later(stepEncLcnAppImplementation, addr x.implementation, addr node.entries[k].value)
   inc k
   if x.implements.isSome:
     node.entries[k].key = cbor("implements")
-    let a194 = newCborArray(x.implements.get.len)
-    node.entries[k].value = a194
-    for i195 in 0 ..< x.implements.get.len:
-      w.later(stepEncSchemaCommitment, addr x.implements.get[i195], addr a194.items[i195])
+    let a195 = newCborArray(x.implements.get.len)
+    node.entries[k].value = a195
+    for i196 in 0 ..< x.implements.get.len:
+      w.later(stepEncSchemaCommitment, addr x.implements.get[i196], addr a195.items[i196])
     inc k
   node.entries[k].key = cbor("module")
   node.entries[k].value = cbor(x.module)
@@ -2943,59 +2953,59 @@ proc stepEncLcnAppDeclaration*(w: var EncWork, src: pointer, dst: ptr CborValue)
     inc k
   if x.requested_permissions.isSome:
     node.entries[k].key = cbor("requested_permissions")
-    let a200 = newCborArray(x.requested_permissions.get.len)
-    node.entries[k].value = a200
-    for i201 in 0 ..< x.requested_permissions.get.len:
-      w.later(stepEncLcnAppPermission, addr x.requested_permissions.get[i201], addr a200.items[i201])
+    let a201 = newCborArray(x.requested_permissions.get.len)
+    node.entries[k].value = a201
+    for i202 in 0 ..< x.requested_permissions.get.len:
+      w.later(stepEncLcnAppPermission, addr x.requested_permissions.get[i202], addr a201.items[i202])
     inc k
   if x.requires.isSome:
     node.entries[k].key = cbor("requires")
-    let a204 = newCborArray(x.requires.get.len)
-    node.entries[k].value = a204
-    for i205 in 0 ..< x.requires.get.len:
-      w.later(stepEncLcnAppRequirement, addr x.requires.get[i205], addr a204.items[i205])
+    let a205 = newCborArray(x.requires.get.len)
+    node.entries[k].value = a205
+    for i206 in 0 ..< x.requires.get.len:
+      w.later(stepEncLcnAppRequirement, addr x.requires.get[i206], addr a205.items[i206])
     inc k
 
 proc stepDecLcnAppDeclaration*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppDeclaration](dst)
   r[] = LcnAppDeclaration()
-  let f188 = v.lookup("configuration")
-  if f188.isSome:
-    r.configuration = Opt.some(decLcnAppConfiguration(f188.get))
-  let f191 = v.lookup("extends")
-  if f191.isSome:
+  let f189 = v.lookup("configuration")
+  if f189.isSome:
+    r.configuration = Opt.some(decLcnAppConfiguration(f189.get))
+  let f192 = v.lookup("extends")
+  if f192.isSome:
     r.extends = Opt.some(default(seq[SchemaCommitment]))
-    r.extends.get.setLen(f191.get.items.len)
-    for i192 in 0 ..< f191.get.items.len:
-      w.later(stepDecSchemaCommitment, f191.get.items[i192], addr r.extends.get[i192])
-  let f193 = v.lookup("implementation").get
-  w.later(stepDecLcnAppImplementation, f193, addr r.implementation)
-  let f196 = v.lookup("implements")
-  if f196.isSome:
+    r.extends.get.setLen(f192.get.items.len)
+    for i193 in 0 ..< f192.get.items.len:
+      w.later(stepDecSchemaCommitment, f192.get.items[i193], addr r.extends.get[i193])
+  let f194 = v.lookup("implementation").get
+  w.later(stepDecLcnAppImplementation, f194, addr r.implementation)
+  let f197 = v.lookup("implements")
+  if f197.isSome:
     r.implements = Opt.some(default(seq[SchemaCommitment]))
-    r.implements.get.setLen(f196.get.items.len)
-    for i197 in 0 ..< f196.get.items.len:
-      w.later(stepDecSchemaCommitment, f196.get.items[i197], addr r.implements.get[i197])
+    r.implements.get.setLen(f197.get.items.len)
+    for i198 in 0 ..< f197.get.items.len:
+      w.later(stepDecSchemaCommitment, f197.get.items[i198], addr r.implements.get[i198])
   r.module = v.lookup("module").get.text
-  let f198 = v.lookup("persistent_state")
-  if f198.isSome:
-    r.persistent_state = Opt.some(true)
-  let f199 = v.lookup("primary_contract")
+  let f199 = v.lookup("persistent_state")
   if f199.isSome:
+    r.persistent_state = Opt.some(true)
+  let f200 = v.lookup("primary_contract")
+  if f200.isSome:
     r.primary_contract = Opt.some(default(SchemaCommitment))
-    w.later(stepDecSchemaCommitment, f199.get, addr r.primary_contract.get)
-  let f202 = v.lookup("requested_permissions")
-  if f202.isSome:
+    w.later(stepDecSchemaCommitment, f200.get, addr r.primary_contract.get)
+  let f203 = v.lookup("requested_permissions")
+  if f203.isSome:
     r.requested_permissions = Opt.some(default(seq[LcnAppPermission]))
-    r.requested_permissions.get.setLen(f202.get.items.len)
-    for i203 in 0 ..< f202.get.items.len:
-      w.later(stepDecLcnAppPermission, f202.get.items[i203], addr r.requested_permissions.get[i203])
-  let f206 = v.lookup("requires")
-  if f206.isSome:
+    r.requested_permissions.get.setLen(f203.get.items.len)
+    for i204 in 0 ..< f203.get.items.len:
+      w.later(stepDecLcnAppPermission, f203.get.items[i204], addr r.requested_permissions.get[i204])
+  let f207 = v.lookup("requires")
+  if f207.isSome:
     r.requires = Opt.some(default(seq[LcnAppRequirement]))
-    r.requires.get.setLen(f206.get.items.len)
-    for i207 in 0 ..< f206.get.items.len:
-      w.later(stepDecLcnAppRequirement, f206.get.items[i207], addr r.requires.get[i207])
+    r.requires.get.setLen(f207.get.items.len)
+    for i208 in 0 ..< f207.get.items.len:
+      w.later(stepDecLcnAppRequirement, f207.get.items[i208], addr r.requires.get[i208])
 
 proc toCbor*(x: LcnAppDeclaration): CborValue =
   runEnc(stepEncLcnAppDeclaration, addr x)
@@ -3074,17 +3084,17 @@ proc stepEncLcnAppHostChannel*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnAppHostChannel*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppHostChannel](dst)
   r[] = LcnAppHostChannel()
-  let f208 = v.lookup("instance")
-  if f208.isSome:
-    r.instance = Opt.some(decLcnAppInstanceId(f208.get))
+  let f209 = v.lookup("instance")
+  if f209.isSome:
+    r.instance = Opt.some(decLcnAppInstanceId(f209.get))
   r.module = v.lookup("module").get.text
   r.name = v.lookup("name").get.text
-  let f209 = v.lookup("require_display")
-  if f209.isSome:
-    r.require_display = Opt.some(asBool(f209.get))
-  let f210 = v.lookup("target_instance")
+  let f210 = v.lookup("require_display")
   if f210.isSome:
-    r.target_instance = Opt.some(decLcnAppInstanceId(f210.get))
+    r.require_display = Opt.some(asBool(f210.get))
+  let f211 = v.lookup("target_instance")
+  if f211.isSome:
+    r.target_instance = Opt.some(decLcnAppInstanceId(f211.get))
   r.target_module = v.lookup("target_module").get.text
 
 proc toCbor*(x: LcnAppHostChannel): CborValue =
@@ -3113,16 +3123,16 @@ proc stepEncLcnAppHostGroup*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     inc k
   if x.controls.isSome:
     node.entries[k].key = cbor("controls")
-    let a212 = newCborArray(x.controls.get.len)
-    node.entries[k].value = a212
-    for i213 in 0 ..< x.controls.get.len:
-      w.later(stepEncLcnAppPermissionSetting, addr x.controls.get[i213], addr a212.items[i213])
+    let a213 = newCborArray(x.controls.get.len)
+    node.entries[k].value = a213
+    for i214 in 0 ..< x.controls.get.len:
+      w.later(stepEncLcnAppPermissionSetting, addr x.controls.get[i214], addr a213.items[i214])
     inc k
   node.entries[k].key = cbor("members")
-  let a216 = newCborArray(x.members.len)
-  node.entries[k].value = a216
-  for i217 in 0 ..< x.members.len:
-    w.later(stepEncLcnAppHostGroupMember, addr x.members[i217], addr a216.items[i217])
+  let a217 = newCborArray(x.members.len)
+  node.entries[k].value = a217
+  for i218 in 0 ..< x.members.len:
+    w.later(stepEncLcnAppHostGroupMember, addr x.members[i218], addr a217.items[i218])
   inc k
   node.entries[k].key = cbor("name")
   node.entries[k].value = cbor(x.name)
@@ -3138,23 +3148,23 @@ proc stepEncLcnAppHostGroup*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnAppHostGroup*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppHostGroup](dst)
   r[] = LcnAppHostGroup()
-  let f211 = v.lookup("allow_solo_fallback")
-  if f211.isSome:
-    r.allow_solo_fallback = Opt.some(asBool(f211.get))
-  let f214 = v.lookup("controls")
-  if f214.isSome:
+  let f212 = v.lookup("allow_solo_fallback")
+  if f212.isSome:
+    r.allow_solo_fallback = Opt.some(asBool(f212.get))
+  let f215 = v.lookup("controls")
+  if f215.isSome:
     r.controls = Opt.some(default(seq[LcnAppPermissionSetting]))
-    r.controls.get.setLen(f214.get.items.len)
-    for i215 in 0 ..< f214.get.items.len:
-      w.later(stepDecLcnAppPermissionSetting, f214.get.items[i215], addr r.controls.get[i215])
-  let f218 = v.lookup("members").get
-  r.members.setLen(f218.items.len)
-  for i219 in 0 ..< f218.items.len:
-    w.later(stepDecLcnAppHostGroupMember, f218.items[i219], addr r.members[i219])
+    r.controls.get.setLen(f215.get.items.len)
+    for i216 in 0 ..< f215.get.items.len:
+      w.later(stepDecLcnAppPermissionSetting, f215.get.items[i216], addr r.controls.get[i216])
+  let f219 = v.lookup("members").get
+  r.members.setLen(f219.items.len)
+  for i220 in 0 ..< f219.items.len:
+    w.later(stepDecLcnAppHostGroupMember, f219.items[i220], addr r.members[i220])
   r.name = v.lookup("name").get.text
-  let f220 = v.lookup("program")
-  if f220.isSome:
-    r.program = Opt.some(f220.get.text)
+  let f221 = v.lookup("program")
+  if f221.isSome:
+    r.program = Opt.some(f221.get.text)
 
 proc toCbor*(x: LcnAppHostGroup): CborValue =
   runEnc(stepEncLcnAppHostGroup, addr x)
@@ -3189,13 +3199,13 @@ proc stepEncLcnAppHostGroupMember*(w: var EncWork, src: pointer, dst: ptr CborVa
 proc stepDecLcnAppHostGroupMember*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppHostGroupMember](dst)
   r[] = LcnAppHostGroupMember()
-  let f221 = v.lookup("bootstrap_digest")
-  if f221.isSome:
-    r.bootstrap_digest = Opt.some(f221.get.bytes)
-  r.module = v.lookup("module").get.text
-  let f222 = v.lookup("signer")
+  let f222 = v.lookup("bootstrap_digest")
   if f222.isSome:
-    r.signer = Opt.some(f222.get.bytes)
+    r.bootstrap_digest = Opt.some(f222.get.bytes)
+  r.module = v.lookup("module").get.text
+  let f223 = v.lookup("signer")
+  if f223.isSome:
+    r.signer = Opt.some(f223.get.bytes)
 
 proc toCbor*(x: LcnAppHostGroupMember): CborValue =
   runEnc(stepEncLcnAppHostGroupMember, addr x)
@@ -3221,10 +3231,10 @@ proc stepEncLcnAppHostProgram*(w: var EncWork, src: pointer, dst: ptr CborValue)
     inc k
   if x.env.isSome:
     node.entries[k].key = cbor("env")
-    let a224 = newCborArray(x.env.get.len)
-    node.entries[k].value = a224
-    for i225 in 0 ..< x.env.get.len:
-      a224.items[i225] = encLcnAppEnvName(x.env.get[i225])
+    let a225 = newCborArray(x.env.get.len)
+    node.entries[k].value = a225
+    for i226 in 0 ..< x.env.get.len:
+      a225.items[i226] = encLcnAppEnvName(x.env.get[i226])
     inc k
   node.entries[k].key = cbor("name")
   node.entries[k].value = cbor(x.name)
@@ -3236,15 +3246,15 @@ proc stepEncLcnAppHostProgram*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnAppHostProgram*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppHostProgram](dst)
   r[] = LcnAppHostProgram()
-  let f223 = v.lookup("disclaim_responsibility")
-  if f223.isSome:
+  let f224 = v.lookup("disclaim_responsibility")
+  if f224.isSome:
     r.disclaim_responsibility = Opt.some(true)
-  let f226 = v.lookup("env")
-  if f226.isSome:
+  let f227 = v.lookup("env")
+  if f227.isSome:
     r.env = Opt.some(default(seq[LcnAppEnvName]))
-    r.env.get.setLen(f226.get.items.len)
-    for i227 in 0 ..< f226.get.items.len:
-      r.env.get[i227] = decLcnAppEnvName(f226.get.items[i227])
+    r.env.get.setLen(f227.get.items.len)
+    for i228 in 0 ..< f227.get.items.len:
+      r.env.get[i228] = decLcnAppEnvName(f227.get.items[i228])
   r.name = v.lookup("name").get.text
   r.path = decLcnAppPath(v.lookup("path").get)
 
@@ -3278,9 +3288,9 @@ proc stepEncLcnAppHostProgramAssignment*(w: var EncWork, src: pointer, dst: ptr 
 proc stepDecLcnAppHostProgramAssignment*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppHostProgramAssignment](dst)
   r[] = LcnAppHostProgramAssignment()
-  let f228 = v.lookup("instance")
-  if f228.isSome:
-    r.instance = Opt.some(decLcnAppInstanceId(f228.get))
+  let f229 = v.lookup("instance")
+  if f229.isSome:
+    r.instance = Opt.some(decLcnAppInstanceId(f229.get))
   r.module = v.lookup("module").get.text
   r.program = v.lookup("program").get.text
 
@@ -3307,8 +3317,8 @@ proc stepEncLcnAppImplementationARDirectDynamicMap*(w: var EncWork, src: pointer
 proc stepDecLcnAppImplementationARDirectDynamicMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppImplementationARDirectDynamicMap](dst)
   r[] = LcnAppImplementationARDirectDynamicMap()
-  let f229 = v.lookup("artifact").get
-  w.later(stepDecLcnAppArtifact, f229, addr r.artifact)
+  let f230 = v.lookup("artifact").get
+  w.later(stepDecLcnAppArtifact, f230, addr r.artifact)
 
 proc toCbor*(x: LcnAppImplementationARDirectDynamicMap): CborValue =
   runEnc(stepEncLcnAppImplementationARDirectDynamicMap, addr x)
@@ -3361,8 +3371,8 @@ proc stepEncLcnAppImplementationARProcessHostedDynamicMap*(w: var EncWork, src: 
 proc stepDecLcnAppImplementationARProcessHostedDynamicMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppImplementationARProcessHostedDynamicMap](dst)
   r[] = LcnAppImplementationARProcessHostedDynamicMap()
-  let f230 = v.lookup("artifact").get
-  w.later(stepDecLcnAppArtifact, f230, addr r.artifact)
+  let f231 = v.lookup("artifact").get
+  w.later(stepDecLcnAppArtifact, f231, addr r.artifact)
 
 proc toCbor*(x: LcnAppImplementationARProcessHostedDynamicMap): CborValue =
   runEnc(stepEncLcnAppImplementationARProcessHostedDynamicMap, addr x)
@@ -3390,8 +3400,8 @@ proc stepEncLcnAppImplementationARProcessPackageMap*(w: var EncWork, src: pointe
 proc stepDecLcnAppImplementationARProcessPackageMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppImplementationARProcessPackageMap](dst)
   r[] = LcnAppImplementationARProcessPackageMap()
-  let f231 = v.lookup("package").get
-  w.later(stepDecLcnAppPackagePin, f231, addr r.package)
+  let f232 = v.lookup("package").get
+  w.later(stepDecLcnAppPackagePin, f232, addr r.package)
 
 proc toCbor*(x: LcnAppImplementationARProcessPackageMap): CborValue =
   runEnc(stepEncLcnAppImplementationARProcessPackageMap, addr x)
@@ -3419,8 +3429,8 @@ proc stepEncLcnAppImplementationARSandboxHostedDynamicMap*(w: var EncWork, src: 
 proc stepDecLcnAppImplementationARSandboxHostedDynamicMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppImplementationARSandboxHostedDynamicMap](dst)
   r[] = LcnAppImplementationARSandboxHostedDynamicMap()
-  let f232 = v.lookup("artifact").get
-  w.later(stepDecLcnAppArtifact, f232, addr r.artifact)
+  let f233 = v.lookup("artifact").get
+  w.later(stepDecLcnAppArtifact, f233, addr r.artifact)
 
 proc toCbor*(x: LcnAppImplementationARSandboxHostedDynamicMap): CborValue =
   runEnc(stepEncLcnAppImplementationARSandboxHostedDynamicMap, addr x)
@@ -3448,8 +3458,8 @@ proc stepEncLcnAppImplementationARSandboxPackageMap*(w: var EncWork, src: pointe
 proc stepDecLcnAppImplementationARSandboxPackageMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppImplementationARSandboxPackageMap](dst)
   r[] = LcnAppImplementationARSandboxPackageMap()
-  let f233 = v.lookup("package").get
-  w.later(stepDecLcnAppPackagePin, f233, addr r.package)
+  let f234 = v.lookup("package").get
+  w.later(stepDecLcnAppPackagePin, f234, addr r.package)
 
 proc toCbor*(x: LcnAppImplementationARSandboxPackageMap): CborValue =
   runEnc(stepEncLcnAppImplementationARSandboxPackageMap, addr x)
@@ -3523,23 +3533,23 @@ proc stepEncLcnAppInitialSettings*(w: var EncWork, src: pointer, dst: ptr CborVa
   node.entries[k].value = cbor(x.module)
   inc k
   node.entries[k].key = cbor("permissions")
-  let a235 = newCborArray(x.permissions.len)
-  node.entries[k].value = a235
-  for i236 in 0 ..< x.permissions.len:
-    w.later(stepEncLcnAppPermissionSetting, addr x.permissions[i236], addr a235.items[i236])
+  let a236 = newCborArray(x.permissions.len)
+  node.entries[k].value = a236
+  for i237 in 0 ..< x.permissions.len:
+    w.later(stepEncLcnAppPermissionSetting, addr x.permissions[i237], addr a236.items[i237])
   inc k
 
 proc stepDecLcnAppInitialSettings*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppInitialSettings](dst)
   r[] = LcnAppInitialSettings()
-  let f234 = v.lookup("instance")
-  if f234.isSome:
-    r.instance = Opt.some(decLcnAppInstanceId(f234.get))
+  let f235 = v.lookup("instance")
+  if f235.isSome:
+    r.instance = Opt.some(decLcnAppInstanceId(f235.get))
   r.module = v.lookup("module").get.text
-  let f237 = v.lookup("permissions").get
-  r.permissions.setLen(f237.items.len)
-  for i238 in 0 ..< f237.items.len:
-    w.later(stepDecLcnAppPermissionSetting, f237.items[i238], addr r.permissions[i238])
+  let f238 = v.lookup("permissions").get
+  r.permissions.setLen(f238.items.len)
+  for i239 in 0 ..< f238.items.len:
+    w.later(stepDecLcnAppPermissionSetting, f238.items[i239], addr r.permissions[i239])
 
 proc toCbor*(x: LcnAppInitialSettings): CborValue =
   runEnc(stepEncLcnAppInitialSettings, addr x)
@@ -3583,20 +3593,20 @@ proc stepEncLcnAppModule*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     inc k
   if x.extends.isSome:
     node.entries[k].key = cbor("extends")
-    let a240 = newCborArray(x.extends.get.len)
-    node.entries[k].value = a240
-    for i241 in 0 ..< x.extends.get.len:
-      w.later(stepEncSchemaCommitment, addr x.extends.get[i241], addr a240.items[i241])
+    let a241 = newCborArray(x.extends.get.len)
+    node.entries[k].value = a241
+    for i242 in 0 ..< x.extends.get.len:
+      w.later(stepEncSchemaCommitment, addr x.extends.get[i242], addr a241.items[i242])
     inc k
   node.entries[k].key = cbor("implementation")
   w.later(stepEncLcnAppImplementation, addr x.implementation, addr node.entries[k].value)
   inc k
   if x.implements.isSome:
     node.entries[k].key = cbor("implements")
-    let a245 = newCborArray(x.implements.get.len)
-    node.entries[k].value = a245
-    for i246 in 0 ..< x.implements.get.len:
-      w.later(stepEncSchemaCommitment, addr x.implements.get[i246], addr a245.items[i246])
+    let a246 = newCborArray(x.implements.get.len)
+    node.entries[k].value = a246
+    for i247 in 0 ..< x.implements.get.len:
+      w.later(stepEncSchemaCommitment, addr x.implements.get[i247], addr a246.items[i247])
     inc k
   node.entries[k].key = cbor("instance")
   node.entries[k].value = encLcnAppInstanceId(x.instance)
@@ -3614,17 +3624,17 @@ proc stepEncLcnAppModule*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     inc k
   if x.requested_permissions.isSome:
     node.entries[k].key = cbor("requested_permissions")
-    let a251 = newCborArray(x.requested_permissions.get.len)
-    node.entries[k].value = a251
-    for i252 in 0 ..< x.requested_permissions.get.len:
-      w.later(stepEncLcnAppPermission, addr x.requested_permissions.get[i252], addr a251.items[i252])
+    let a252 = newCborArray(x.requested_permissions.get.len)
+    node.entries[k].value = a252
+    for i253 in 0 ..< x.requested_permissions.get.len:
+      w.later(stepEncLcnAppPermission, addr x.requested_permissions.get[i253], addr a252.items[i253])
     inc k
   if x.requires.isSome:
     node.entries[k].key = cbor("requires")
-    let a255 = newCborArray(x.requires.get.len)
-    node.entries[k].value = a255
-    for i256 in 0 ..< x.requires.get.len:
-      w.later(stepEncLcnAppRequirement, addr x.requires.get[i256], addr a255.items[i256])
+    let a256 = newCborArray(x.requires.get.len)
+    node.entries[k].value = a256
+    for i257 in 0 ..< x.requires.get.len:
+      w.later(stepEncLcnAppRequirement, addr x.requires.get[i257], addr a256.items[i257])
     inc k
   if x.state_assignment.isSome:
     node.entries[k].key = cbor("state_assignment")
@@ -3634,47 +3644,47 @@ proc stepEncLcnAppModule*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnAppModule*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppModule](dst)
   r[] = LcnAppModule()
-  let f239 = v.lookup("configuration")
-  if f239.isSome:
-    r.configuration = Opt.some(decLcnAppConfiguration(f239.get))
-  let f242 = v.lookup("extends")
-  if f242.isSome:
+  let f240 = v.lookup("configuration")
+  if f240.isSome:
+    r.configuration = Opt.some(decLcnAppConfiguration(f240.get))
+  let f243 = v.lookup("extends")
+  if f243.isSome:
     r.extends = Opt.some(default(seq[SchemaCommitment]))
-    r.extends.get.setLen(f242.get.items.len)
-    for i243 in 0 ..< f242.get.items.len:
-      w.later(stepDecSchemaCommitment, f242.get.items[i243], addr r.extends.get[i243])
-  let f244 = v.lookup("implementation").get
-  w.later(stepDecLcnAppImplementation, f244, addr r.implementation)
-  let f247 = v.lookup("implements")
-  if f247.isSome:
+    r.extends.get.setLen(f243.get.items.len)
+    for i244 in 0 ..< f243.get.items.len:
+      w.later(stepDecSchemaCommitment, f243.get.items[i244], addr r.extends.get[i244])
+  let f245 = v.lookup("implementation").get
+  w.later(stepDecLcnAppImplementation, f245, addr r.implementation)
+  let f248 = v.lookup("implements")
+  if f248.isSome:
     r.implements = Opt.some(default(seq[SchemaCommitment]))
-    r.implements.get.setLen(f247.get.items.len)
-    for i248 in 0 ..< f247.get.items.len:
-      w.later(stepDecSchemaCommitment, f247.get.items[i248], addr r.implements.get[i248])
+    r.implements.get.setLen(f248.get.items.len)
+    for i249 in 0 ..< f248.get.items.len:
+      w.later(stepDecSchemaCommitment, f248.get.items[i249], addr r.implements.get[i249])
   r.instance = decLcnAppInstanceId(v.lookup("instance").get)
   r.module = v.lookup("module").get.text
-  let f249 = v.lookup("primary_contract")
-  if f249.isSome:
-    r.primary_contract = Opt.some(default(SchemaCommitment))
-    w.later(stepDecSchemaCommitment, f249.get, addr r.primary_contract.get)
-  let f250 = v.lookup("provisioned_configuration")
+  let f250 = v.lookup("primary_contract")
   if f250.isSome:
-    r.provisioned_configuration = Opt.some(f250.get.bytes)
-  let f253 = v.lookup("requested_permissions")
-  if f253.isSome:
+    r.primary_contract = Opt.some(default(SchemaCommitment))
+    w.later(stepDecSchemaCommitment, f250.get, addr r.primary_contract.get)
+  let f251 = v.lookup("provisioned_configuration")
+  if f251.isSome:
+    r.provisioned_configuration = Opt.some(f251.get.bytes)
+  let f254 = v.lookup("requested_permissions")
+  if f254.isSome:
     r.requested_permissions = Opt.some(default(seq[LcnAppPermission]))
-    r.requested_permissions.get.setLen(f253.get.items.len)
-    for i254 in 0 ..< f253.get.items.len:
-      w.later(stepDecLcnAppPermission, f253.get.items[i254], addr r.requested_permissions.get[i254])
-  let f257 = v.lookup("requires")
-  if f257.isSome:
+    r.requested_permissions.get.setLen(f254.get.items.len)
+    for i255 in 0 ..< f254.get.items.len:
+      w.later(stepDecLcnAppPermission, f254.get.items[i255], addr r.requested_permissions.get[i255])
+  let f258 = v.lookup("requires")
+  if f258.isSome:
     r.requires = Opt.some(default(seq[LcnAppRequirement]))
-    r.requires.get.setLen(f257.get.items.len)
-    for i258 in 0 ..< f257.get.items.len:
-      w.later(stepDecLcnAppRequirement, f257.get.items[i258], addr r.requires.get[i258])
-  let f259 = v.lookup("state_assignment")
-  if f259.isSome:
-    r.state_assignment = Opt.some(f259.get.text)
+    r.requires.get.setLen(f258.get.items.len)
+    for i259 in 0 ..< f258.get.items.len:
+      w.later(stepDecLcnAppRequirement, f258.get.items[i259], addr r.requires.get[i259])
+  let f260 = v.lookup("state_assignment")
+  if f260.isSome:
+    r.state_assignment = Opt.some(f260.get.text)
 
 proc toCbor*(x: LcnAppModule): CborValue =
   runEnc(stepEncLcnAppModule, addr x)
@@ -3820,69 +3830,69 @@ proc stepEncLcnAppOpenAdmission*(w: var EncWork, src: pointer, dst: ptr CborValu
 proc stepDecLcnAppOpenAdmission*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppOpenAdmission](dst)
   r[] = LcnAppOpenAdmission()
-  let f260 = v.lookup("control_workers")
-  if f260.isSome:
-    r.control_workers = Opt.some(uint32(f260.get.uint))
-  let f261 = v.lookup("diagnostic_interval_ms")
+  let f261 = v.lookup("control_workers")
   if f261.isSome:
-    r.diagnostic_interval_ms = Opt.some(uint32(f261.get.uint))
-  let f262 = v.lookup("diagnostic_lines")
+    r.control_workers = Opt.some(uint32(f261.get.uint))
+  let f262 = v.lookup("diagnostic_interval_ms")
   if f262.isSome:
-    r.diagnostic_lines = Opt.some(uint32(f262.get.uint))
-  let f263 = v.lookup("diagnostics_kept")
+    r.diagnostic_interval_ms = Opt.some(uint32(f262.get.uint))
+  let f263 = v.lookup("diagnostic_lines")
   if f263.isSome:
-    r.diagnostics_kept = Opt.some(uint32(f263.get.uint))
-  let f264 = v.lookup("ended_routes_kept")
+    r.diagnostic_lines = Opt.some(uint32(f263.get.uint))
+  let f264 = v.lookup("diagnostics_kept")
   if f264.isSome:
-    r.ended_routes_kept = Opt.some(uint32(f264.get.uint))
-  let f265 = v.lookup("evaluation_workers")
+    r.diagnostics_kept = Opt.some(uint32(f264.get.uint))
+  let f265 = v.lookup("ended_routes_kept")
   if f265.isSome:
-    r.evaluation_workers = Opt.some(uint32(f265.get.uint))
-  let f266 = v.lookup("evaluations_per_second")
+    r.ended_routes_kept = Opt.some(uint32(f265.get.uint))
+  let f266 = v.lookup("evaluation_workers")
   if f266.isSome:
-    r.evaluations_per_second = Opt.some(uint32(f266.get.uint))
-  let f267 = v.lookup("evaluations_per_second_per_listener")
+    r.evaluation_workers = Opt.some(uint32(f266.get.uint))
+  let f267 = v.lookup("evaluations_per_second")
   if f267.isSome:
-    r.evaluations_per_second_per_listener = Opt.some(uint32(f267.get.uint))
-  let f268 = v.lookup("hint_interval_ms")
+    r.evaluations_per_second = Opt.some(uint32(f267.get.uint))
+  let f268 = v.lookup("evaluations_per_second_per_listener")
   if f268.isSome:
-    r.hint_interval_ms = Opt.some(uint32(f268.get.uint))
-  let f269 = v.lookup("idle_ms")
+    r.evaluations_per_second_per_listener = Opt.some(uint32(f268.get.uint))
+  let f269 = v.lookup("hint_interval_ms")
   if f269.isSome:
-    r.idle_ms = Opt.some(uint32(f269.get.uint))
-  let f270 = v.lookup("kept_per_admission")
+    r.hint_interval_ms = Opt.some(uint32(f269.get.uint))
+  let f270 = v.lookup("idle_ms")
   if f270.isSome:
-    r.kept_per_admission = Opt.some(uint32(f270.get.uint))
-  let f271 = v.lookup("kept_total")
+    r.idle_ms = Opt.some(uint32(f270.get.uint))
+  let f271 = v.lookup("kept_per_admission")
   if f271.isSome:
-    r.kept_total = Opt.some(uint32(f271.get.uint))
-  let f272 = v.lookup("max_associations")
+    r.kept_per_admission = Opt.some(uint32(f271.get.uint))
+  let f272 = v.lookup("kept_total")
   if f272.isSome:
-    r.max_associations = Opt.some(uint32(f272.get.uint))
-  let f273 = v.lookup("max_associations_per_listener")
+    r.kept_total = Opt.some(uint32(f272.get.uint))
+  let f273 = v.lookup("max_associations")
   if f273.isSome:
-    r.max_associations_per_listener = Opt.some(uint32(f273.get.uint))
-  let f274 = v.lookup("max_evaluations")
+    r.max_associations = Opt.some(uint32(f273.get.uint))
+  let f274 = v.lookup("max_associations_per_listener")
   if f274.isSome:
-    r.max_evaluations = Opt.some(uint32(f274.get.uint))
-  let f275 = v.lookup("max_evaluations_per_listener")
+    r.max_associations_per_listener = Opt.some(uint32(f274.get.uint))
+  let f275 = v.lookup("max_evaluations")
   if f275.isSome:
-    r.max_evaluations_per_listener = Opt.some(uint32(f275.get.uint))
-  let f276 = v.lookup("max_outgoing_associations")
+    r.max_evaluations = Opt.some(uint32(f275.get.uint))
+  let f276 = v.lookup("max_evaluations_per_listener")
   if f276.isSome:
-    r.max_outgoing_associations = Opt.some(uint32(f276.get.uint))
-  let f277 = v.lookup("max_outgoing_per_consumer")
+    r.max_evaluations_per_listener = Opt.some(uint32(f276.get.uint))
+  let f277 = v.lookup("max_outgoing_associations")
   if f277.isSome:
-    r.max_outgoing_per_consumer = Opt.some(uint32(f277.get.uint))
-  let f278 = v.lookup("max_reevaluations")
+    r.max_outgoing_associations = Opt.some(uint32(f277.get.uint))
+  let f278 = v.lookup("max_outgoing_per_consumer")
   if f278.isSome:
-    r.max_reevaluations = Opt.some(uint32(f278.get.uint))
-  let f279 = v.lookup("max_routes_per_admission")
+    r.max_outgoing_per_consumer = Opt.some(uint32(f278.get.uint))
+  let f279 = v.lookup("max_reevaluations")
   if f279.isSome:
-    r.max_routes_per_admission = Opt.some(uint32(f279.get.uint))
-  let f280 = v.lookup("pending_request_bytes")
+    r.max_reevaluations = Opt.some(uint32(f279.get.uint))
+  let f280 = v.lookup("max_routes_per_admission")
   if f280.isSome:
-    r.pending_request_bytes = Opt.some(uint32(f280.get.uint))
+    r.max_routes_per_admission = Opt.some(uint32(f280.get.uint))
+  let f281 = v.lookup("pending_request_bytes")
+  if f281.isSome:
+    r.pending_request_bytes = Opt.some(uint32(f281.get.uint))
 
 proc toCbor*(x: LcnAppOpenAdmission): CborValue =
   runEnc(stepEncLcnAppOpenAdmission, addr x)
@@ -3974,9 +3984,9 @@ proc stepDecLcnAppPermission*(w: var DecWork, v: CborValue, dst: pointer) =
   r[] = LcnAppPermission()
   r.constraints = v.lookup("constraints").get.bytes
   r.permission = v.lookup("permission").get.text
-  let f281 = v.lookup("reason")
-  if f281.isSome:
-    r.reason = Opt.some(f281.get.text)
+  let f282 = v.lookup("reason")
+  if f282.isSome:
+    r.reason = Opt.some(f282.get.text)
 
 proc toCbor*(x: LcnAppPermission): CborValue =
   runEnc(stepEncLcnAppPermission, addr x)
@@ -4054,17 +4064,17 @@ proc stepEncLcnAppPermissions*(w: var EncWork, src: pointer, dst: ptr CborValue)
   var k = 0
   if x.default_package_permissions.isSome:
     node.entries[k].key = cbor("default_package_permissions")
-    let a282 = newCborArray(x.default_package_permissions.get.len)
-    node.entries[k].value = a282
-    for i283 in 0 ..< x.default_package_permissions.get.len:
-      w.later(stepEncLcnAppPermissionSetting, addr x.default_package_permissions.get[i283], addr a282.items[i283])
+    let a283 = newCborArray(x.default_package_permissions.get.len)
+    node.entries[k].value = a283
+    for i284 in 0 ..< x.default_package_permissions.get.len:
+      w.later(stepEncLcnAppPermissionSetting, addr x.default_package_permissions.get[i284], addr a283.items[i284])
     inc k
   if x.initial.isSome:
     node.entries[k].key = cbor("initial")
-    let a286 = newCborArray(x.initial.get.len)
-    node.entries[k].value = a286
-    for i287 in 0 ..< x.initial.get.len:
-      w.later(stepEncLcnAppInitialSettings, addr x.initial.get[i287], addr a286.items[i287])
+    let a287 = newCborArray(x.initial.get.len)
+    node.entries[k].value = a287
+    for i288 in 0 ..< x.initial.get.len:
+      w.later(stepEncLcnAppInitialSettings, addr x.initial.get[i288], addr a287.items[i288])
     inc k
   node.entries[k].key = cbor("profile")
   w.later(stepEncLcnAppPermissionsProfileChoice, addr x.profile, addr node.entries[k].value)
@@ -4073,20 +4083,20 @@ proc stepEncLcnAppPermissions*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnAppPermissions*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppPermissions](dst)
   r[] = LcnAppPermissions()
-  let f284 = v.lookup("default_package_permissions")
-  if f284.isSome:
+  let f285 = v.lookup("default_package_permissions")
+  if f285.isSome:
     r.default_package_permissions = Opt.some(default(seq[LcnAppPermissionSetting]))
-    r.default_package_permissions.get.setLen(f284.get.items.len)
-    for i285 in 0 ..< f284.get.items.len:
-      w.later(stepDecLcnAppPermissionSetting, f284.get.items[i285], addr r.default_package_permissions.get[i285])
-  let f288 = v.lookup("initial")
-  if f288.isSome:
+    r.default_package_permissions.get.setLen(f285.get.items.len)
+    for i286 in 0 ..< f285.get.items.len:
+      w.later(stepDecLcnAppPermissionSetting, f285.get.items[i286], addr r.default_package_permissions.get[i286])
+  let f289 = v.lookup("initial")
+  if f289.isSome:
     r.initial = Opt.some(default(seq[LcnAppInitialSettings]))
-    r.initial.get.setLen(f288.get.items.len)
-    for i289 in 0 ..< f288.get.items.len:
-      w.later(stepDecLcnAppInitialSettings, f288.get.items[i289], addr r.initial.get[i289])
-  let f290 = v.lookup("profile").get
-  w.later(stepDecLcnAppPermissionsProfileChoice, f290, addr r.profile)
+    r.initial.get.setLen(f289.get.items.len)
+    for i290 in 0 ..< f289.get.items.len:
+      w.later(stepDecLcnAppInitialSettings, f289.get.items[i290], addr r.initial.get[i290])
+  let f291 = v.lookup("profile").get
+  w.later(stepDecLcnAppPermissionsProfileChoice, f291, addr r.profile)
 
 proc toCbor*(x: LcnAppPermissions): CborValue =
   runEnc(stepEncLcnAppPermissions, addr x)
@@ -4149,14 +4159,14 @@ proc stepDecLcnAppPolicyARCapabilityAuthorityMap*(w: var DecWork, v: CborValue, 
   let r = cast[ptr LcnAppPolicyARCapabilityAuthorityMap](dst)
   r[] = LcnAppPolicyARCapabilityAuthorityMap()
   r.authority = decLcnAppInstanceId(v.lookup("authority").get)
-  let f291 = v.lookup("evaluation_deadline_ms")
-  if f291.isSome:
-    r.evaluation_deadline_ms = Opt.some(uint32(f291.get.uint))
-  let f292 = v.lookup("policy").get
-  w.later(stepDecLcnAuthorityPolicy, f292, addr r.policy)
-  let f293 = v.lookup("recovery")
-  if f293.isSome:
-    r.recovery = Opt.some(asBool(f293.get))
+  let f292 = v.lookup("evaluation_deadline_ms")
+  if f292.isSome:
+    r.evaluation_deadline_ms = Opt.some(uint32(f292.get.uint))
+  let f293 = v.lookup("policy").get
+  w.later(stepDecLcnAuthorityPolicy, f293, addr r.policy)
+  let f294 = v.lookup("recovery")
+  if f294.isSome:
+    r.recovery = Opt.some(asBool(f294.get))
 
 proc toCbor*(x: LcnAppPolicyARCapabilityAuthorityMap): CborValue =
   runEnc(stepEncLcnAppPolicyARCapabilityAuthorityMap, addr x)
@@ -4262,10 +4272,10 @@ proc stepEncLcnAppRemote*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   var k = 0
   if x.exports.isSome:
     node.entries[k].key = cbor("exports")
-    let a294 = newCborArray(x.exports.get.len)
-    node.entries[k].value = a294
-    for i295 in 0 ..< x.exports.get.len:
-      w.later(stepEncLcnRcProviderExportRecord, addr x.exports.get[i295], addr a294.items[i295])
+    let a295 = newCborArray(x.exports.get.len)
+    node.entries[k].value = a295
+    for i296 in 0 ..< x.exports.get.len:
+      w.later(stepEncLcnRcProviderExportRecord, addr x.exports.get[i296], addr a295.items[i296])
     inc k
   if x.facade_freshness_ms.isSome:
     node.entries[k].key = cbor("facade_freshness_ms")
@@ -4277,10 +4287,10 @@ proc stepEncLcnAppRemote*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     inc k
   if x.facades.isSome:
     node.entries[k].key = cbor("facades")
-    let a300 = newCborArray(x.facades.get.len)
-    node.entries[k].value = a300
-    for i301 in 0 ..< x.facades.get.len:
-      w.later(stepEncLcnAppRemoteFacade, addr x.facades.get[i301], addr a300.items[i301])
+    let a301 = newCborArray(x.facades.get.len)
+    node.entries[k].value = a301
+    for i302 in 0 ..< x.facades.get.len:
+      w.later(stepEncLcnAppRemoteFacade, addr x.facades.get[i302], addr a301.items[i302])
     inc k
   if x.handshake_timeout_ms.isSome:
     node.entries[k].key = cbor("handshake_timeout_ms")
@@ -4304,10 +4314,10 @@ proc stepEncLcnAppRemote*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     inc k
   if x.listeners.isSome:
     node.entries[k].key = cbor("listeners")
-    let a309 = newCborArray(x.listeners.get.len)
-    node.entries[k].value = a309
-    for i310 in 0 ..< x.listeners.get.len:
-      w.later(stepEncLcnRcRemoteListenerRecord, addr x.listeners.get[i310], addr a309.items[i310])
+    let a310 = newCborArray(x.listeners.get.len)
+    node.entries[k].value = a310
+    for i311 in 0 ..< x.listeners.get.len:
+      w.later(stepEncLcnRcRemoteListenerRecord, addr x.listeners.get[i311], addr a310.items[i311])
     inc k
   if x.max_continuation_hops.isSome:
     node.entries[k].key = cbor("max_continuation_hops")
@@ -4341,68 +4351,68 @@ proc stepEncLcnAppRemote*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnAppRemote*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppRemote](dst)
   r[] = LcnAppRemote()
-  let f296 = v.lookup("exports")
-  if f296.isSome:
+  let f297 = v.lookup("exports")
+  if f297.isSome:
     r.exports = Opt.some(default(seq[LcnRcProviderExportRecord]))
-    r.exports.get.setLen(f296.get.items.len)
-    for i297 in 0 ..< f296.get.items.len:
-      w.later(stepDecLcnRcProviderExportRecord, f296.get.items[i297], addr r.exports.get[i297])
-  let f298 = v.lookup("facade_freshness_ms")
-  if f298.isSome:
-    r.facade_freshness_ms = Opt.some(uint32(f298.get.uint))
-  let f299 = v.lookup("facade_refresh_timeout_ms")
+    r.exports.get.setLen(f297.get.items.len)
+    for i298 in 0 ..< f297.get.items.len:
+      w.later(stepDecLcnRcProviderExportRecord, f297.get.items[i298], addr r.exports.get[i298])
+  let f299 = v.lookup("facade_freshness_ms")
   if f299.isSome:
-    r.facade_refresh_timeout_ms = Opt.some(uint32(f299.get.uint))
-  let f302 = v.lookup("facades")
-  if f302.isSome:
+    r.facade_freshness_ms = Opt.some(uint32(f299.get.uint))
+  let f300 = v.lookup("facade_refresh_timeout_ms")
+  if f300.isSome:
+    r.facade_refresh_timeout_ms = Opt.some(uint32(f300.get.uint))
+  let f303 = v.lookup("facades")
+  if f303.isSome:
     r.facades = Opt.some(default(seq[LcnAppRemoteFacade]))
-    r.facades.get.setLen(f302.get.items.len)
-    for i303 in 0 ..< f302.get.items.len:
-      w.later(stepDecLcnAppRemoteFacade, f302.get.items[i303], addr r.facades.get[i303])
-  let f304 = v.lookup("handshake_timeout_ms")
-  if f304.isSome:
-    r.handshake_timeout_ms = Opt.some(uint32(f304.get.uint))
-  let f305 = v.lookup("in_process")
+    r.facades.get.setLen(f303.get.items.len)
+    for i304 in 0 ..< f303.get.items.len:
+      w.later(stepDecLcnAppRemoteFacade, f303.get.items[i304], addr r.facades.get[i304])
+  let f305 = v.lookup("handshake_timeout_ms")
   if f305.isSome:
-    r.in_process = Opt.some(default(LcnAppRemoteInProcess))
-    w.later(stepDecLcnAppRemoteInProcess, f305.get, addr r.in_process.get)
-  let f306 = v.lookup("keep_alive_idle_ms")
+    r.handshake_timeout_ms = Opt.some(uint32(f305.get.uint))
+  let f306 = v.lookup("in_process")
   if f306.isSome:
-    r.keep_alive_idle_ms = Opt.some(uint32(f306.get.uint))
-  let f307 = v.lookup("keep_alive_interval_ms")
+    r.in_process = Opt.some(default(LcnAppRemoteInProcess))
+    w.later(stepDecLcnAppRemoteInProcess, f306.get, addr r.in_process.get)
+  let f307 = v.lookup("keep_alive_idle_ms")
   if f307.isSome:
-    r.keep_alive_interval_ms = Opt.some(uint32(f307.get.uint))
-  let f308 = v.lookup("keep_alive_probes")
+    r.keep_alive_idle_ms = Opt.some(uint32(f307.get.uint))
+  let f308 = v.lookup("keep_alive_interval_ms")
   if f308.isSome:
-    r.keep_alive_probes = Opt.some(uint32(f308.get.uint))
-  let f311 = v.lookup("listeners")
-  if f311.isSome:
+    r.keep_alive_interval_ms = Opt.some(uint32(f308.get.uint))
+  let f309 = v.lookup("keep_alive_probes")
+  if f309.isSome:
+    r.keep_alive_probes = Opt.some(uint32(f309.get.uint))
+  let f312 = v.lookup("listeners")
+  if f312.isSome:
     r.listeners = Opt.some(default(seq[LcnRcRemoteListenerRecord]))
-    r.listeners.get.setLen(f311.get.items.len)
-    for i312 in 0 ..< f311.get.items.len:
-      w.later(stepDecLcnRcRemoteListenerRecord, f311.get.items[i312], addr r.listeners.get[i312])
-  let f313 = v.lookup("max_continuation_hops")
-  if f313.isSome:
-    r.max_continuation_hops = Opt.some(uint8(f313.get.uint))
-  let f314 = v.lookup("open_admission")
+    r.listeners.get.setLen(f312.get.items.len)
+    for i313 in 0 ..< f312.get.items.len:
+      w.later(stepDecLcnRcRemoteListenerRecord, f312.get.items[i313], addr r.listeners.get[i313])
+  let f314 = v.lookup("max_continuation_hops")
   if f314.isSome:
-    r.open_admission = Opt.some(default(LcnAppOpenAdmission))
-    w.later(stepDecLcnAppOpenAdmission, f314.get, addr r.open_admission.get)
-  let f315 = v.lookup("open_timeout_ms")
+    r.max_continuation_hops = Opt.some(uint8(f314.get.uint))
+  let f315 = v.lookup("open_admission")
   if f315.isSome:
-    r.open_timeout_ms = Opt.some(uint32(f315.get.uint))
-  let f316 = v.lookup("process_start_timeout_ms")
+    r.open_admission = Opt.some(default(LcnAppOpenAdmission))
+    w.later(stepDecLcnAppOpenAdmission, f315.get, addr r.open_admission.get)
+  let f316 = v.lookup("open_timeout_ms")
   if f316.isSome:
-    r.process_start_timeout_ms = Opt.some(uint32(f316.get.uint))
-  let f317 = v.lookup("snapshot")
+    r.open_timeout_ms = Opt.some(uint32(f316.get.uint))
+  let f317 = v.lookup("process_start_timeout_ms")
   if f317.isSome:
-    r.snapshot = Opt.some(f317.get.bytes)
-  let f318 = v.lookup("snapshot_file")
+    r.process_start_timeout_ms = Opt.some(uint32(f317.get.uint))
+  let f318 = v.lookup("snapshot")
   if f318.isSome:
-    r.snapshot_file = Opt.some(decLcnAppPath(f318.get))
-  let f319 = v.lookup("unacknowledged_ms")
+    r.snapshot = Opt.some(f318.get.bytes)
+  let f319 = v.lookup("snapshot_file")
   if f319.isSome:
-    r.unacknowledged_ms = Opt.some(uint32(f319.get.uint))
+    r.snapshot_file = Opt.some(decLcnAppPath(f319.get))
+  let f320 = v.lookup("unacknowledged_ms")
+  if f320.isSome:
+    r.unacknowledged_ms = Opt.some(uint32(f320.get.uint))
 
 proc toCbor*(x: LcnAppRemote): CborValue =
   runEnc(stepEncLcnAppRemote, addr x)
@@ -4426,17 +4436,17 @@ proc stepEncLcnAppRemoteFacade*(w: var EncWork, src: pointer, dst: ptr CborValue
   var k = 0
   if x.extends.isSome:
     node.entries[k].key = cbor("extends")
-    let a320 = newCborArray(x.extends.get.len)
-    node.entries[k].value = a320
-    for i321 in 0 ..< x.extends.get.len:
-      w.later(stepEncSchemaCommitment, addr x.extends.get[i321], addr a320.items[i321])
+    let a321 = newCborArray(x.extends.get.len)
+    node.entries[k].value = a321
+    for i322 in 0 ..< x.extends.get.len:
+      w.later(stepEncSchemaCommitment, addr x.extends.get[i322], addr a321.items[i322])
     inc k
   if x.implements.isSome:
     node.entries[k].key = cbor("implements")
-    let a324 = newCborArray(x.implements.get.len)
-    node.entries[k].value = a324
-    for i325 in 0 ..< x.implements.get.len:
-      w.later(stepEncSchemaCommitment, addr x.implements.get[i325], addr a324.items[i325])
+    let a325 = newCborArray(x.implements.get.len)
+    node.entries[k].value = a325
+    for i326 in 0 ..< x.implements.get.len:
+      w.later(stepEncSchemaCommitment, addr x.implements.get[i326], addr a325.items[i326])
     inc k
   node.entries[k].key = cbor("module")
   node.entries[k].value = cbor(x.module)
@@ -4458,27 +4468,27 @@ proc stepEncLcnAppRemoteFacade*(w: var EncWork, src: pointer, dst: ptr CborValue
 proc stepDecLcnAppRemoteFacade*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppRemoteFacade](dst)
   r[] = LcnAppRemoteFacade()
-  let f322 = v.lookup("extends")
-  if f322.isSome:
+  let f323 = v.lookup("extends")
+  if f323.isSome:
     r.extends = Opt.some(default(seq[SchemaCommitment]))
-    r.extends.get.setLen(f322.get.items.len)
-    for i323 in 0 ..< f322.get.items.len:
-      w.later(stepDecSchemaCommitment, f322.get.items[i323], addr r.extends.get[i323])
-  let f326 = v.lookup("implements")
-  if f326.isSome:
+    r.extends.get.setLen(f323.get.items.len)
+    for i324 in 0 ..< f323.get.items.len:
+      w.later(stepDecSchemaCommitment, f323.get.items[i324], addr r.extends.get[i324])
+  let f327 = v.lookup("implements")
+  if f327.isSome:
     r.implements = Opt.some(default(seq[SchemaCommitment]))
-    r.implements.get.setLen(f326.get.items.len)
-    for i327 in 0 ..< f326.get.items.len:
-      w.later(stepDecSchemaCommitment, f326.get.items[i327], addr r.implements.get[i327])
+    r.implements.get.setLen(f327.get.items.len)
+    for i328 in 0 ..< f327.get.items.len:
+      w.later(stepDecSchemaCommitment, f327.get.items[i328], addr r.implements.get[i328])
   r.module = v.lookup("module").get.text
-  let f328 = v.lookup("primary_contract").get
-  w.later(stepDecSchemaCommitment, f328, addr r.primary_contract)
+  let f329 = v.lookup("primary_contract").get
+  w.later(stepDecSchemaCommitment, f329, addr r.primary_contract)
   r.provider = v.lookup("provider").get.text
-  let f329 = v.lookup("started")
-  if f329.isSome:
-    r.started = Opt.some(asBool(f329.get))
-  let f330 = v.lookup("target").get
-  w.later(stepDecLcnAppRemoteFacadeTarget, f330, addr r.target)
+  let f330 = v.lookup("started")
+  if f330.isSome:
+    r.started = Opt.some(asBool(f330.get))
+  let f331 = v.lookup("target").get
+  w.later(stepDecLcnAppRemoteFacadeTarget, f331, addr r.target)
 
 proc toCbor*(x: LcnAppRemoteFacade): CborValue =
   runEnc(stepEncLcnAppRemoteFacade, addr x)
@@ -4516,14 +4526,14 @@ proc stepEncLcnAppRemoteFacadeTarget*(w: var EncWork, src: pointer, dst: ptr Cbo
 proc stepDecLcnAppRemoteFacadeTarget*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppRemoteFacadeTarget](dst)
   r[] = LcnAppRemoteFacadeTarget()
-  let f331 = v.lookup("address").get
-  w.later(stepDecLcnRtRemoteListenerAddress, f331, addr r.address)
-  let f332 = v.lookup("module")
-  if f332.isSome:
-    r.module = Opt.some(f332.get.text)
-  let f333 = v.lookup("provider")
+  let f332 = v.lookup("address").get
+  w.later(stepDecLcnRtRemoteListenerAddress, f332, addr r.address)
+  let f333 = v.lookup("module")
   if f333.isSome:
-    r.provider = Opt.some(f333.get.text)
+    r.module = Opt.some(f333.get.text)
+  let f334 = v.lookup("provider")
+  if f334.isSome:
+    r.provider = Opt.some(f334.get.text)
   r.runtime_instance_id = v.lookup("runtime_instance_id").get.text
 
 proc toCbor*(x: LcnAppRemoteFacadeTarget): CborValue =
@@ -4565,16 +4575,16 @@ proc stepEncLcnAppRemoteInProcess*(w: var EncWork, src: pointer, dst: ptr CborVa
 proc stepDecLcnAppRemoteInProcess*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppRemoteInProcess](dst)
   r[] = LcnAppRemoteInProcess()
-  let f334 = v.lookup("certificate")
-  if f334.isSome:
-    r.certificate = Opt.some(f334.get.bytes)
-  let f335 = v.lookup("certificate_file")
+  let f335 = v.lookup("certificate")
   if f335.isSome:
-    r.certificate_file = Opt.some(decLcnAppPath(f335.get))
-  r.key_file = decLcnAppPath(v.lookup("key_file").get)
-  let f336 = v.lookup("trust_reestablish_revision")
+    r.certificate = Opt.some(f335.get.bytes)
+  let f336 = v.lookup("certificate_file")
   if f336.isSome:
-    r.trust_reestablish_revision = Opt.some(uint64(f336.get.uint))
+    r.certificate_file = Opt.some(decLcnAppPath(f336.get))
+  r.key_file = decLcnAppPath(v.lookup("key_file").get)
+  let f337 = v.lookup("trust_reestablish_revision")
+  if f337.isSome:
+    r.trust_reestablish_revision = Opt.some(uint64(f337.get.uint))
 
 proc toCbor*(x: LcnAppRemoteInProcess): CborValue =
   runEnc(stepEncLcnAppRemoteInProcess, addr x)
@@ -4625,10 +4635,10 @@ proc stepEncLcnAppRequirement*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnAppRequirement*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppRequirement](dst)
   r[] = LcnAppRequirement()
-  let f337 = v.lookup("cardinality").get
-  w.later(stepDecLcnAppRequirementCardinalityChoice, f337, addr r.cardinality)
-  let f338 = v.lookup("contract").get
-  w.later(stepDecSchemaCommitment, f338, addr r.contract)
+  let f338 = v.lookup("cardinality").get
+  w.later(stepDecLcnAppRequirementCardinalityChoice, f338, addr r.cardinality)
+  let f339 = v.lookup("contract").get
+  w.later(stepDecSchemaCommitment, f339, addr r.contract)
 
 proc toCbor*(x: LcnAppRequirement): CborValue =
   runEnc(stepEncLcnAppRequirement, addr x)
@@ -4660,9 +4670,9 @@ proc stepEncLcnAppResourceFolder*(w: var EncWork, src: pointer, dst: ptr CborVal
 proc stepDecLcnAppResourceFolder*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppResourceFolder](dst)
   r[] = LcnAppResourceFolder()
-  let f339 = v.lookup("instance")
-  if f339.isSome:
-    r.instance = Opt.some(decLcnAppInstanceId(f339.get))
+  let f340 = v.lookup("instance")
+  if f340.isSome:
+    r.instance = Opt.some(decLcnAppInstanceId(f340.get))
   r.module = v.lookup("module").get.text
   r.path = decLcnAppPath(v.lookup("path").get)
 
@@ -4723,11 +4733,11 @@ proc stepDecLcnAppRoutingRule*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppRoutingRule](dst)
   r[] = LcnAppRoutingRule()
   r.callee = v.lookup("callee").get.text
-  let f340 = v.lookup("caller")
-  if f340.isSome:
-    r.caller = Opt.some(f340.get.text)
-  let f341 = v.lookup("mode").get
-  w.later(stepDecLcnAppRoutingRuleModeChoice, f341, addr r.mode)
+  let f341 = v.lookup("caller")
+  if f341.isSome:
+    r.caller = Opt.some(f341.get.text)
+  let f342 = v.lookup("mode").get
+  w.later(stepDecLcnAppRoutingRuleModeChoice, f342, addr r.mode)
 
 proc toCbor*(x: LcnAppRoutingRule): CborValue =
   runEnc(stepEncLcnAppRoutingRule, addr x)
@@ -4793,10 +4803,10 @@ proc stepEncLcnAppRuntime*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     inc k
   if x.host_programs.isSome:
     node.entries[k].key = cbor("host_programs")
-    let a346 = newCborArray(x.host_programs.get.len)
-    node.entries[k].value = a346
-    for i347 in 0 ..< x.host_programs.get.len:
-      w.later(stepEncLcnAppHostProgram, addr x.host_programs.get[i347], addr a346.items[i347])
+    let a347 = newCborArray(x.host_programs.get.len)
+    node.entries[k].value = a347
+    for i348 in 0 ..< x.host_programs.get.len:
+      w.later(stepEncLcnAppHostProgram, addr x.host_programs.get[i348], addr a347.items[i348])
     inc k
   if x.max_payload_depth.isSome:
     node.entries[k].key = cbor("max_payload_depth")
@@ -4808,10 +4818,10 @@ proc stepEncLcnAppRuntime*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     inc k
   if x.module_host_env.isSome:
     node.entries[k].key = cbor("module_host_env")
-    let a352 = newCborArray(x.module_host_env.get.len)
-    node.entries[k].value = a352
-    for i353 in 0 ..< x.module_host_env.get.len:
-      a352.items[i353] = encLcnAppEnvName(x.module_host_env.get[i353])
+    let a353 = newCborArray(x.module_host_env.get.len)
+    node.entries[k].value = a353
+    for i354 in 0 ..< x.module_host_env.get.len:
+      a353.items[i354] = encLcnAppEnvName(x.module_host_env.get[i354])
     inc k
   if x.remote_program.isSome:
     node.entries[k].key = cbor("remote_program")
@@ -4852,60 +4862,60 @@ proc stepEncLcnAppRuntime*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnAppRuntime*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppRuntime](dst)
   r[] = LcnAppRuntime()
-  let f342 = v.lookup("allow_core_dumps")
-  if f342.isSome:
-    r.allow_core_dumps = Opt.some(asBool(f342.get))
-  let f343 = v.lookup("apply_deadline_ms")
+  let f343 = v.lookup("allow_core_dumps")
   if f343.isSome:
-    r.apply_deadline_ms = Opt.some(uint32(f343.get.uint))
-  let f344 = v.lookup("cancelled_start_ms")
+    r.allow_core_dumps = Opt.some(asBool(f343.get))
+  let f344 = v.lookup("apply_deadline_ms")
   if f344.isSome:
-    r.cancelled_start_ms = Opt.some(uint32(f344.get.uint))
-  let f345 = v.lookup("endpoint_dir")
+    r.apply_deadline_ms = Opt.some(uint32(f344.get.uint))
+  let f345 = v.lookup("cancelled_start_ms")
   if f345.isSome:
-    r.endpoint_dir = Opt.some(decLcnAppPath(f345.get))
-  let f348 = v.lookup("host_programs")
-  if f348.isSome:
+    r.cancelled_start_ms = Opt.some(uint32(f345.get.uint))
+  let f346 = v.lookup("endpoint_dir")
+  if f346.isSome:
+    r.endpoint_dir = Opt.some(decLcnAppPath(f346.get))
+  let f349 = v.lookup("host_programs")
+  if f349.isSome:
     r.host_programs = Opt.some(default(seq[LcnAppHostProgram]))
-    r.host_programs.get.setLen(f348.get.items.len)
-    for i349 in 0 ..< f348.get.items.len:
-      w.later(stepDecLcnAppHostProgram, f348.get.items[i349], addr r.host_programs.get[i349])
-  let f350 = v.lookup("max_payload_depth")
-  if f350.isSome:
-    r.max_payload_depth = Opt.some(uint16(f350.get.uint))
-  let f351 = v.lookup("module_host")
+    r.host_programs.get.setLen(f349.get.items.len)
+    for i350 in 0 ..< f349.get.items.len:
+      w.later(stepDecLcnAppHostProgram, f349.get.items[i350], addr r.host_programs.get[i350])
+  let f351 = v.lookup("max_payload_depth")
   if f351.isSome:
-    r.module_host = Opt.some(decLcnAppPath(f351.get))
-  let f354 = v.lookup("module_host_env")
-  if f354.isSome:
+    r.max_payload_depth = Opt.some(uint16(f351.get.uint))
+  let f352 = v.lookup("module_host")
+  if f352.isSome:
+    r.module_host = Opt.some(decLcnAppPath(f352.get))
+  let f355 = v.lookup("module_host_env")
+  if f355.isSome:
     r.module_host_env = Opt.some(default(seq[LcnAppEnvName]))
-    r.module_host_env.get.setLen(f354.get.items.len)
-    for i355 in 0 ..< f354.get.items.len:
-      r.module_host_env.get[i355] = decLcnAppEnvName(f354.get.items[i355])
-  let f356 = v.lookup("remote_program")
-  if f356.isSome:
-    r.remote_program = Opt.some(decLcnAppPath(f356.get))
-  let f357 = v.lookup("require_host_assignment")
+    r.module_host_env.get.setLen(f355.get.items.len)
+    for i356 in 0 ..< f355.get.items.len:
+      r.module_host_env.get[i356] = decLcnAppEnvName(f355.get.items[i356])
+  let f357 = v.lookup("remote_program")
   if f357.isSome:
-    r.require_host_assignment = Opt.some(true)
-  let f358 = v.lookup("runtime_instance_id")
+    r.remote_program = Opt.some(decLcnAppPath(f357.get))
+  let f358 = v.lookup("require_host_assignment")
   if f358.isSome:
-    r.runtime_instance_id = Opt.some(f358.get.text)
-  let f359 = v.lookup("shutdown_grace_ms")
+    r.require_host_assignment = Opt.some(true)
+  let f359 = v.lookup("runtime_instance_id")
   if f359.isSome:
-    r.shutdown_grace_ms = Opt.some(uint32(f359.get.uint))
-  let f360 = v.lookup("startup_deadline_ms")
+    r.runtime_instance_id = Opt.some(f359.get.text)
+  let f360 = v.lookup("shutdown_grace_ms")
   if f360.isSome:
-    r.startup_deadline_ms = Opt.some(uint32(f360.get.uint))
-  let f361 = v.lookup("state_root")
+    r.shutdown_grace_ms = Opt.some(uint32(f360.get.uint))
+  let f361 = v.lookup("startup_deadline_ms")
   if f361.isSome:
-    r.state_root = Opt.some(decLcnAppPath(f361.get))
-  let f362 = v.lookup("stop_deadline_ms")
+    r.startup_deadline_ms = Opt.some(uint32(f361.get.uint))
+  let f362 = v.lookup("state_root")
   if f362.isSome:
-    r.stop_deadline_ms = Opt.some(uint32(f362.get.uint))
-  let f363 = v.lookup("store_dir")
+    r.state_root = Opt.some(decLcnAppPath(f362.get))
+  let f363 = v.lookup("stop_deadline_ms")
   if f363.isSome:
-    r.store_dir = Opt.some(decLcnAppPath(f363.get))
+    r.stop_deadline_ms = Opt.some(uint32(f363.get.uint))
+  let f364 = v.lookup("store_dir")
+  if f364.isSome:
+    r.store_dir = Opt.some(decLcnAppPath(f364.get))
   r.work_dir = decLcnAppPath(v.lookup("work_dir").get)
 
 proc toCbor*(x: LcnAppRuntime): CborValue =
@@ -4968,11 +4978,11 @@ proc stepDecLcnAppStateTransfer*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppStateTransfer](dst)
   r[] = LcnAppStateTransfer()
   r.`from` = decLcnAppInstanceId(v.lookup("from").get)
-  let f364 = v.lookup("max_bytes")
-  if f364.isSome:
-    r.max_bytes = Opt.some(uint64(f364.get.uint))
-  let f365 = v.lookup("mode").get
-  w.later(stepDecLcnAppStateTransferModeChoice, f365, addr r.mode)
+  let f365 = v.lookup("max_bytes")
+  if f365.isSome:
+    r.max_bytes = Opt.some(uint64(f365.get.uint))
+  let f366 = v.lookup("mode").get
+  w.later(stepDecLcnAppStateTransferModeChoice, f366, addr r.mode)
   r.to = decLcnAppInstanceId(v.lookup("to").get)
 
 proc toCbor*(x: LcnAppStateTransfer): CborValue =
@@ -5009,12 +5019,12 @@ proc stepDecLcnAppStopDeadline*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppStopDeadline](dst)
   r[] = LcnAppStopDeadline()
   r.deadline_ms = uint32(v.lookup("deadline_ms").get.uint)
-  let f366 = v.lookup("instance")
-  if f366.isSome:
-    r.instance = Opt.some(decLcnAppInstanceId(f366.get))
-  let f367 = v.lookup("module")
+  let f367 = v.lookup("instance")
   if f367.isSome:
-    r.module = Opt.some(f367.get.text)
+    r.instance = Opt.some(decLcnAppInstanceId(f367.get))
+  let f368 = v.lookup("module")
+  if f368.isSome:
+    r.module = Opt.some(f368.get.text)
 
 proc toCbor*(x: LcnAppStopDeadline): CborValue =
   runEnc(stepEncLcnAppStopDeadline, addr x)
@@ -5094,36 +5104,36 @@ proc stepEncLcnAppTransport*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnAppTransport*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAppTransport](dst)
   r[] = LcnAppTransport()
-  let f368 = v.lookup("caller_undelivered_bytes")
-  if f368.isSome:
-    r.caller_undelivered_bytes = Opt.some(uint32(f368.get.uint))
-  let f369 = v.lookup("conn_output_bytes")
+  let f369 = v.lookup("caller_undelivered_bytes")
   if f369.isSome:
-    r.conn_output_bytes = Opt.some(uint32(f369.get.uint))
-  let f370 = v.lookup("frame_limit")
+    r.caller_undelivered_bytes = Opt.some(uint32(f369.get.uint))
+  let f370 = v.lookup("conn_output_bytes")
   if f370.isSome:
-    r.frame_limit = Opt.some(uint32(f370.get.uint))
-  let f371 = v.lookup("hello_timeout_ms")
+    r.conn_output_bytes = Opt.some(uint32(f370.get.uint))
+  let f371 = v.lookup("frame_limit")
   if f371.isSome:
-    r.hello_timeout_ms = Opt.some(uint32(f371.get.uint))
-  let f372 = v.lookup("max_calls")
+    r.frame_limit = Opt.some(uint32(f371.get.uint))
+  let f372 = v.lookup("hello_timeout_ms")
   if f372.isSome:
-    r.max_calls = Opt.some(uint32(f372.get.uint))
-  let f373 = v.lookup("max_in_flight")
+    r.hello_timeout_ms = Opt.some(uint32(f372.get.uint))
+  let f373 = v.lookup("max_calls")
   if f373.isSome:
-    r.max_in_flight = Opt.some(uint32(f373.get.uint))
-  let f374 = v.lookup("max_inbound")
+    r.max_calls = Opt.some(uint32(f373.get.uint))
+  let f374 = v.lookup("max_in_flight")
   if f374.isSome:
-    r.max_inbound = Opt.some(uint16(f374.get.uint))
-  let f375 = v.lookup("max_outbound")
+    r.max_in_flight = Opt.some(uint32(f374.get.uint))
+  let f375 = v.lookup("max_inbound")
   if f375.isSome:
-    r.max_outbound = Opt.some(uint16(f375.get.uint))
-  let f376 = v.lookup("max_pending_output_bytes")
+    r.max_inbound = Opt.some(uint16(f375.get.uint))
+  let f376 = v.lookup("max_outbound")
   if f376.isSome:
-    r.max_pending_output_bytes = Opt.some(uint64(f376.get.uint))
-  let f377 = v.lookup("write_stall_timeout_ms")
+    r.max_outbound = Opt.some(uint16(f376.get.uint))
+  let f377 = v.lookup("max_pending_output_bytes")
   if f377.isSome:
-    r.write_stall_timeout_ms = Opt.some(uint32(f377.get.uint))
+    r.max_pending_output_bytes = Opt.some(uint64(f377.get.uint))
+  let f378 = v.lookup("write_stall_timeout_ms")
+  if f378.isSome:
+    r.write_stall_timeout_ms = Opt.some(uint32(f378.get.uint))
 
 proc toCbor*(x: LcnAppTransport): CborValue =
   runEnc(stepEncLcnAppTransport, addr x)
@@ -5155,12 +5165,12 @@ proc stepEncLcnAuthorityPolicyAuditMap*(w: var EncWork, src: pointer, dst: ptr C
 proc stepDecLcnAuthorityPolicyAuditMap*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAuthorityPolicyAuditMap](dst)
   r[] = LcnAuthorityPolicyAuditMap()
-  let f378 = v.lookup("admission_records")
-  if f378.isSome:
-    r.admission_records = Opt.some(uint64(f378.get.uint))
-  let f379 = v.lookup("records")
+  let f379 = v.lookup("admission_records")
   if f379.isSome:
-    r.records = Opt.some(uint64(f379.get.uint))
+    r.admission_records = Opt.some(uint64(f379.get.uint))
+  let f380 = v.lookup("records")
+  if f380.isSome:
+    r.records = Opt.some(uint64(f380.get.uint))
 
 proc toCbor*(x: LcnAuthorityPolicyAuditMap): CborValue =
   runEnc(stepEncLcnAuthorityPolicyAuditMap, addr x)
@@ -5198,10 +5208,10 @@ proc stepEncLcnAuthorityPolicy*(w: var EncWork, src: pointer, dst: ptr CborValue
     node.entries[k].value = cbor(uint64(x.remote_use_decision_ttl_ms.get))
     inc k
   node.entries[k].key = cbor("rules")
-  let a383 = newCborArray(x.rules.len)
-  node.entries[k].value = a383
-  for i384 in 0 ..< x.rules.len:
-    w.later(stepEncLcnApRule, addr x.rules[i384], addr a383.items[i384])
+  let a384 = newCborArray(x.rules.len)
+  node.entries[k].value = a384
+  for i385 in 0 ..< x.rules.len:
+    w.later(stepEncLcnApRule, addr x.rules[i385], addr a384.items[i385])
   inc k
   node.entries[k].key = cbor("source")
   node.entries[k].value = cbor(x.source)
@@ -5210,20 +5220,20 @@ proc stepEncLcnAuthorityPolicy*(w: var EncWork, src: pointer, dst: ptr CborValue
 proc stepDecLcnAuthorityPolicy*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnAuthorityPolicy](dst)
   r[] = LcnAuthorityPolicy()
-  let f380 = v.lookup("audit")
-  if f380.isSome:
-    r.audit = Opt.some(default(LcnAuthorityPolicyAuditMap))
-    w.later(stepDecLcnAuthorityPolicyAuditMap, f380.get, addr r.audit.get)
-  let f381 = v.lookup("decision_validity_ms")
+  let f381 = v.lookup("audit")
   if f381.isSome:
-    r.decision_validity_ms = Opt.some(uint64(f381.get.uint))
-  let f382 = v.lookup("remote_use_decision_ttl_ms")
+    r.audit = Opt.some(default(LcnAuthorityPolicyAuditMap))
+    w.later(stepDecLcnAuthorityPolicyAuditMap, f381.get, addr r.audit.get)
+  let f382 = v.lookup("decision_validity_ms")
   if f382.isSome:
-    r.remote_use_decision_ttl_ms = Opt.some(uint64(f382.get.uint))
-  let f385 = v.lookup("rules").get
-  r.rules.setLen(f385.items.len)
-  for i386 in 0 ..< f385.items.len:
-    w.later(stepDecLcnApRule, f385.items[i386], addr r.rules[i386])
+    r.decision_validity_ms = Opt.some(uint64(f382.get.uint))
+  let f383 = v.lookup("remote_use_decision_ttl_ms")
+  if f383.isSome:
+    r.remote_use_decision_ttl_ms = Opt.some(uint64(f383.get.uint))
+  let f386 = v.lookup("rules").get
+  r.rules.setLen(f386.items.len)
+  for i387 in 0 ..< f386.items.len:
+    w.later(stepDecLcnApRule, f386.items[i387], addr r.rules[i387])
   r.source = v.lookup("source").get.text
 
 proc toCbor*(x: LcnAuthorityPolicy): CborValue =
@@ -5253,10 +5263,10 @@ proc stepDecLcnRcProviderExportRecord*(w: var DecWork, v: CborValue, dst: pointe
   let r = cast[ptr LcnRcProviderExportRecord](dst)
   r[] = LcnRcProviderExportRecord()
   r.enabled = asBool(v.lookup("enabled").get)
-  let f387 = v.lookup("listener").get
-  w.later(stepDecLcnRtRemoteListenerAddress, f387, addr r.listener)
-  let f388 = v.lookup("provider").get
-  w.later(stepDecLcnRtModuleProviderAddress, f388, addr r.provider)
+  let f388 = v.lookup("listener").get
+  w.later(stepDecLcnRtRemoteListenerAddress, f388, addr r.listener)
+  let f389 = v.lookup("provider").get
+  w.later(stepDecLcnRtModuleProviderAddress, f389, addr r.provider)
 
 proc toCbor*(x: LcnRcProviderExportRecord): CborValue =
   runEnc(stepEncLcnRcProviderExportRecord, addr x)
@@ -5284,8 +5294,8 @@ proc stepEncLcnRcRemoteListenerRecord*(w: var EncWork, src: pointer, dst: ptr Cb
 proc stepDecLcnRcRemoteListenerRecord*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRcRemoteListenerRecord](dst)
   r[] = LcnRcRemoteListenerRecord()
-  let f389 = v.lookup("address").get
-  w.later(stepDecLcnRtRemoteListenerAddress, f389, addr r.address)
+  let f390 = v.lookup("address").get
+  w.later(stepDecLcnRtRemoteListenerAddress, f390, addr r.address)
   r.enabled = asBool(v.lookup("enabled").get)
   r.runtime_control_enabled = asBool(v.lookup("runtime_control_enabled").get)
 
@@ -5329,9 +5339,9 @@ proc stepDecLcnRtModuleProviderAddress*(w: var DecWork, v: CborValue, dst: point
   let r = cast[ptr LcnRtModuleProviderAddress](dst)
   r[] = LcnRtModuleProviderAddress()
   r.provider = decLcnRtModuleProviderId(v.lookup("provider").get)
-  let f390 = v.lookup("runtime_instance_id")
-  if f390.isSome:
-    r.runtime_instance_id = Opt.some(decLcnRtRuntimeInstanceId(f390.get))
+  let f391 = v.lookup("runtime_instance_id")
+  if f391.isSome:
+    r.runtime_instance_id = Opt.some(decLcnRtRuntimeInstanceId(f391.get))
 
 proc toCbor*(x: LcnRtModuleProviderAddress): CborValue =
   runEnc(stepEncLcnRtModuleProviderAddress, addr x)
@@ -5384,9 +5394,9 @@ proc stepDecLcnRtQuicRuntimeAddress*(w: var DecWork, v: CborValue, dst: pointer)
   r.host = decLcnRtHostName(v.lookup("host").get)
   r.port = decLcnRtPort(v.lookup("port").get)
   r.profile = decLcnRtAddressProfile(v.lookup("profile").get)
-  let f391 = v.lookup("server_name")
-  if f391.isSome:
-    r.server_name = Opt.some(decLcnRtServerName(f391.get))
+  let f392 = v.lookup("server_name")
+  if f392.isSome:
+    r.server_name = Opt.some(decLcnRtServerName(f392.get))
 
 proc toCbor*(x: LcnRtQuicRuntimeAddress): CborValue =
   runEnc(stepEncLcnRtQuicRuntimeAddress, addr x)
@@ -5467,9 +5477,9 @@ proc stepDecLcnRtTlsTcpRuntimeAddress*(w: var DecWork, v: CborValue, dst: pointe
   r.host = decLcnRtHostName(v.lookup("host").get)
   r.port = decLcnRtPort(v.lookup("port").get)
   r.profile = decLcnRtAddressProfile(v.lookup("profile").get)
-  let f392 = v.lookup("server_name")
-  if f392.isSome:
-    r.server_name = Opt.some(decLcnRtServerName(f392.get))
+  let f393 = v.lookup("server_name")
+  if f393.isSome:
+    r.server_name = Opt.some(decLcnRtServerName(f393.get))
 
 proc toCbor*(x: LcnRtTlsTcpRuntimeAddress): CborValue =
   runEnc(stepEncLcnRtTlsTcpRuntimeAddress, addr x)

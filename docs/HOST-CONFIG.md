@@ -80,6 +80,10 @@ lcn.app_config = {
   ; that binding is refused. It selects code only: the role is orchestration's,
   ; the grants the policy's. false is the same as absent.
   ? builtin_orchestrator: bool,
+  ; [G1423] The version of logos-core-nim that this configuration's generated
+  ; rules were made for, as lcn-app-config prints it. A library of another
+  ; version refuses the configuration. Absent: nothing is compared.
+  ? core_version: tstr .size (1..64),
   ; [G1121, G1122] The host program each module's (or instance's) Module Host
   ; runs: the entry naming the instance (with its module), else the module's
   ; entry, else runtime.module_host. Each module's entry once and each
@@ -1039,6 +1043,22 @@ built-in modules is selected in its own way:
   module that allows one instance per process lifetime (storage, delivery, rln) gets an override of kind
   `"disabled"` in the provisioned value. Its failure is then a diagnostic line, "*instance*: the
   restart policy is disabled: no recovery", and no `recover_module` follows.
+
+### `core_version`
+
+[IMPL; DECISIONS G1423] Rules that a tool made for one version of this library can load in another and
+allow nothing there, or not what the app needs, and nothing says so. `core_version` turns that into an
+error at `create`.
+
+- **`create` compares it with the library's own version**, the `version` in `logos_core.nimble`, as text.
+  If they differ it refuses the configuration with `LOGOS_ERR_INVALID_PARAMS` before it checks anything
+  else in it: "core_version is 0.6.3, but this library is logos-core-nim 0.7.0: make the generated rules
+  again with this version's lcn-app-config".
+- **Copy it, do not write it.** `lcn-app-config bridge` ([APP-BRIDGE.md](APP-BRIDGE.md)) writes it beside
+  the rules it makes, and the app's generator copies it. A configuration whose rules are written by hand
+  leaves it out, and nothing is compared.
+- **What it does not see:** two commits of one version. An app pins a released library, so its rules and
+  its library come from one release.
 
 ### `host_channels`
 

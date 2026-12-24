@@ -13,6 +13,7 @@ import unittest2
 import logos_sdk_common/testing/[hosttools, repopaths, specdata]
 from logos_sdk_common/iface/accept import AcceptOptions, acceptContractSet
 from ../src/logos_core/directstatic import DirectStaticOnly
+from ../src/logos_core/version import CoreVersion
 import ./support/requirelog
 import logos_sdk_common/cbor
 import logos_sdk_common/abi/[host, types]
@@ -296,6 +297,37 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
       if e[0].text == "policy":
         e[1] = cborMap(@[(cbor("kind"), cbor("deny-all"))])
     check parseValue(cv).rejects("policy kind is not supported yet")
+
+  test "[IMPL-DECISION G1423] core_version refuses a configuration made for another version, before anything else in it is checked":
+    var c = baseConfig()
+    check parse(c).isOk # absent: nothing is compared
+    c.core_version = Opt.some(CoreVersion)
+    check parse(c).isOk
+    c.core_version = Opt.some("0.0.1")
+    let refused = parse(c)
+    check refused.rejects("core_version is 0.0.1")
+    check refused.rejects("this library is logos-core-nim " & CoreVersion)
+    check refused.rejects("lcn-app-config")
+    # A longer version that starts with this one's is another version.
+    c.core_version = Opt.some(CoreVersion & "-rc.1")
+    check parse(c).rejects("core_version is " & CoreVersion & "-rc.1")
+    # It answers before the schema, which would only say that something in the
+    # other version's configuration does not match.
+    c.core_version = Opt.some("0.0.1")
+    check parseValue(toCbor(c).withEntry("zzz", cbor(true))).rejects("core_version is")
+    # What is no version is the schema's to refuse.
+    for x in [cbor(7'u64), cbor(""), cbor(repeat('9', 65))]:
+      check parseValue(toCbor(baseConfig()).withEntry("core_version", x)).rejects(
+        "lcn.app_config"
+      )
+
+  test "[IMPL-DECISION G1423] the library's version is the one in logos_core.nimble":
+    var version = ""
+    for line in lines(repoRoot(1) / "logos_core.nimble"):
+      if line.startsWith("version = "):
+        version = line["version = ".len .. ^1].strip(chars = {'"'})
+    check version.len > 0
+    check CoreVersion == version
 
   test "[RUN-0304] [RUN-0305] [RUN-0018] [CAP-0003] [CAP-0006] [I85] a capability-authority policy names this library's Capability Authority instance and 8a's policy":
     let ok = caConfig().decoded
