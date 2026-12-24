@@ -30,17 +30,17 @@ bridge    writes what an app's configuration needs for the bridge module that
           runtime_instance_id, and the rules that the other Runtime's operator
           must add are printed too
 provider  writes the file that an app's --facade needs for one instance of the
-          Runtime that APP_CONFIG.cbor configures: the Runtime's id and the
-          exact addresses of two listeners, that of its Runtime Control and the
-          one the instance is exported through. With several listeners, name
-          them with --control and --listener"""
+          Runtime that APP_CONFIG.cbor configures: the Runtime's id, the
+          instance's module, and the exact addresses of two listeners, that of
+          its Runtime Control and the one the instance is exported through. With
+          several listeners, name them with --control and --listener"""
 
 const operatorNotes = """
-- The deny rule goes with the allow rule for the same module. An allow of Runtime
-  Control methods also lets that module observe every Runtime Control event of
-  your Runtime, about every module, and no allow can leave them out. The deny
-  refuses those events and no method. It wins over any other rule you have for
-  that module.
+- The deny rule goes with the allow rule that has the same subject, the app's
+  bridge. An allow of Runtime Control methods also lets the bridge observe every
+  Runtime Control event of your Runtime, about every module, and no allow can
+  leave them out. The deny refuses those events and no method. It wins over any
+  other rule you have for the bridge.
 - describe_provider shows the app what its own providers here offer.
 - list_modules shows the app every module of your Runtime: a list cannot be
   limited. Without it the app does not find a provider that has a new id until
@@ -117,6 +117,13 @@ proc bridgeCmd*(
   let needs = ?bridgeNeeds(b, at)
   ?writeBytes(output, ?needs.encode())
   var text = "wrote " & output & " for logos-core-nim " & needs.core_version & "\n"
+  for p in at.providers:
+    if p.facade and p.provider.module.isNone:
+      text.add(
+        "note: the provider file of " & p.alias & " has no module. If " & p.module &
+          " is not the module's name on the other Runtime, add that name to the " &
+          "facade's target as module.\n"
+      )
   for o in needs.operators.get(@[]):
     text.add("\n" & operatorText(o))
   ok(text)
@@ -133,8 +140,9 @@ proc providerCmd*(
   ?writeBytes(output, ?encodeProvider(p))
   var text =
     "wrote " & output & "\n  Runtime          " & p.runtime_instance_id &
-    "\n  instance         " & p.instance & "\n  Runtime Control  " & p.control.hostPort &
-    "\n  exported through " & p.listener.hostPort & "\n"
+    "\n  instance         " & p.instance & "\n  module           " &
+    p.module.get("not in the configuration") & "\n  Runtime Control  " &
+    p.control.hostPort & "\n  exported through " & p.listener.hostPort & "\n"
   if not c.modules.anyIt(it.instance == instance):
     # Not an error: an instance can also be created while the Runtime runs.
     text.add(

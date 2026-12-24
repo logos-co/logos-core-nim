@@ -449,6 +449,11 @@ suite "lcn-app-config (DECISIONS G1422, G1424)":
       check toDiag(toCbor(r)) in text
     # What the deny is for, and what the rules do not cover, is said.
     check "The deny rule" in text and CoreVersion in text
+    # The provider file has no module, which the developer has to add.
+    check "the provider file of ledger has no module" in text
+    let whole = "ledger=ledger_module," & work / "orch.provider"
+    check "note:" notin
+      bridgeCmd(file, "bridge", AppRuntime, @["meter=meter-1"], @[whole], output).tryGet
     check "make that file again" in text and "third Runtime" in text
     check "every module of your Runtime" in text
 

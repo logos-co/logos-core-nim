@@ -87,10 +87,10 @@ for byte, its `profile` and `server_name` included. So nobody types one:
    lcn-app-config provider server.cbor --instance:ledger-1 --out:ledger.provider
    ```
 
-   The file has the Runtime's id, the instance, and two addresses: the listener of its Runtime Control, and the
-   listener the instance is exported through. With one enabled listener both are that one. With several, name them
-   with `--listener:HOST:PORT` and `--control:HOST:PORT`: a configuration cannot say which one an instance will be
-   exported through, since its provider id exists only once the Runtime runs.
+   The file has the Runtime's id, the instance with its module's name, and two addresses: the listener of its Runtime
+   Control, and the listener the instance is exported through. With one enabled listener both are that one. With
+   several, name them with `--listener:HOST:PORT` and `--control:HOST:PORT`: a configuration cannot say which one an
+   instance will be exported through, since its provider id exists only once the Runtime runs.
 
 2. **On the app's side**, with the module name of the facade's entry and that file:
 
@@ -123,7 +123,7 @@ for byte, its `profile` and `server_name` included. So nobody types one:
 provider of that module in the app's Runtime. If the app also has an instance of it, the bridge may use that one too.
 The name is the app's own choice, and one that no module of the app has avoids this. The entry's `target` then needs
 a `module`, the module's name on the other Runtime. The program puts it there when the provider's configuration has
-the instance; otherwise add it by hand.
+the instance. Otherwise it prints a note, and you add the name by hand.
 
 **What these rules do not cover:**
 
