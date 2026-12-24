@@ -16632,6 +16632,12 @@ when defined(lcnTestHooks):
       # issued from now on live at most `q.generation` ms; 0: the default.
       st.remoteTicketLife = int64(q.generation) * 1_000_000
       q.reply.answer(Reply())
+    of "route-widen":
+      # `widenRouteForTests`: route `q.route` permits its whole contract.
+      let r = st.route(q.route)
+      if r != nil:
+        r.access = LogosNSRuntimeControlRouteAccess()
+      q.reply.answer(Reply())
     of "remote-sessions":
       # [G414; 5-7a-3] `remoteSessionsForTests`: route `q.route`'s live
       # remote provider sessions' channel bindings, in admission order (the
@@ -20499,6 +20505,11 @@ when defined(lcnTestHooks):
     if r.error.isSome:
       return err(r.error.get)
     ok()
+
+  proc widenRouteForTests*(e: Engine, route: string) =
+    ## A test hook: `route` permits every method of its contract from now on,
+    ## which no request can bring about when one is marked.
+    discard e.call(Request(kind: rqTransportHook, reason: "route-widen", route: route))
 
   proc remoteSessionsForTests*(e: Engine, route: string): seq[seq[byte]] =
     ## A test hook (G414; 5-7a-3): the channel binding of each live remote

@@ -1038,7 +1038,9 @@ test = "tests/test_routes.nim"
 [[text]]
 id = "TXT-0129"
 step = "P4"
-test = "tests/test_routes.nim"
+kind = "informative"
+reading = "A permission for a profile other than tls-tcp and quic, no requirement. The sentence is gone at 513c8faa: neither a profile nor an admission establishes support for marked payloads, so no profile may carry them (RUN-1307, TRN-0455)."
+compared = "TRANSPORT l.1189 at 6cac8335 against l.1315-1319 and RUNTIME l.3196-3201 at 513c8faa, and CarryMarked in runtime/remotemarked.nim, which is empty."
 
 # P4a: Runtime Control's typed errors and schema (DECISIONS I108) ---------------------------------------------------
 

@@ -2044,8 +2044,8 @@ suite "run.rc: get_readiness (RUNTIME §9.3 l.3358-3360, l.3523-3543, l.3571-357
     check rc.readiness("meter_module").code == ecNotAuthorised
     e.finish()
 
-suite "run.routes: marked methods on the remote profiles (RUNTIME l.1808, l.2939; TRANSPORT l.1188-1189)":
-  # [DECISIONS G277] The check 5-7a calls where remote routes and provider
+suite "run.routes: marked methods on the remote profiles (RUNTIME l.3196-3201; TRANSPORT l.1315-1319)":
+  # [DECISIONS G277] The check called where remote routes and provider
   # sessions are made (`runtime/remotemarked.nim`), over the vault contract,
   # which marks `store`'s request, `fetch`'s response and both of `exchange`.
   let
@@ -2074,10 +2074,19 @@ suite "run.routes: marked methods on the remote profiles (RUNTIME l.1808, l.2939
       roots.add(@(c.methodRoot(n).get))
     LogosNSRuntimeControlRouteAccess(methods: Opt.some(roots))
 
-  test "[TXT-0157] a tls-tcp or quic route whose permitted scope includes a marked method is refused, whichever payload is marked, and an absent list permits every method":
+  # [SPEC RUNTIME l.3196-3201] No profile, admission or claim of conformance is
+  # evidence that every participant handles marked payloads (l.3198-3199), so
+  # the list of profiles that may carry them is empty: the two mutual ones, the
+  # two of Open Admission and any other are refused alike.
+  const Profiles = [
+    RemoteTlsTcp, RemoteQuic, RemoteOpenTlsTcp, RemoteOpenQuic, "logos.remote.erasing",
+    "logos.remote.tls-tcp.v2", "",
+  ]
+
+  test "[RUN-1307] [TRN-0455] [TXT-0157] on every remote profile, an unknown one included, a route whose permitted scope includes a marked method is refused, whichever payload is marked, and an absent list permits every method":
     check vault.sensitive.len == 3
-    for profile in [RemoteTlsTcp, RemoteQuic]:
-      check withoutMarked(profile)
+    for profile in Profiles:
+      checkpoint(profile)
       for marked in ["store", "fetch", "exchange"]:
         check refusesMarked(profile, vault.scope(marked), vault)
         check refusesMarked(profile, vault.scope("peek", marked, "schema"), vault)
@@ -2092,8 +2101,9 @@ suite "run.routes: marked methods on the remote profiles (RUNTIME l.1808, l.2939
         vault,
       )
 
-  test "[TXT-0157] a scope without a marked method passes: narrowed by the request or by a renewal's decision, empty, or over a contract that marks nothing":
-    for profile in [RemoteTlsTcp, RemoteQuic]:
+  test "[RUN-1307] on every remote profile a scope without a marked method passes: narrowed by the request or by a renewal's decision, empty, or over a contract that marks nothing":
+    for profile in Profiles:
+      checkpoint(profile)
       check not refusesMarked(profile, vault.scope("peek"), vault)
       check not refusesMarked(profile, vault.scope("peek", "schema"), vault)
       check not refusesMarked(profile, vault.scope("schema"), vault)
@@ -2106,12 +2116,6 @@ suite "run.routes: marked methods on the remote profiles (RUNTIME l.1808, l.2939
       check not refusesMarked(
         profile, LogosNSRuntimeControlRouteAccess(), sensorContract
       )
-
-  test "[TXT-0129] another remote profile may carry marked payloads: the check refuses only tls-tcp and quic":
-    for profile in ["logos.remote.erasing", "logos.remote.tls-tcp.v2", ""]:
-      check not withoutMarked(profile)
-      check not refusesMarked(profile, LogosNSRuntimeControlRouteAccess(), vault)
-      check not refusesMarked(profile, vault.scope("store", "exchange"), vault)
 
 var
   selfReleaseEndDone: Atomic[int]

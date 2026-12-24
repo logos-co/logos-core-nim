@@ -308,10 +308,10 @@ host; a refc build of either never carries a marked payload. So:
 - **Paths** (G277, re-deciding G244): a contract that marks a payload is routed on `direct` and
   `local-transport` paths, hosted ends included, and refused MODULE_ERROR only on a path kind without
   erasure (a remote mode, once Tier 5 adds one); no switch turns the refusal off (IFC-0578,
-  IFC-0579). The remote profiles `logos.remote.tls-tcp` and `logos.remote.quic` carry no marked payload:
-  a route on either whose permitted scope includes a marked method is refused INVALID_PARAMS (RUNTIME
-  l.1808, l.2939; TRANSPORT l.1188-1189; re-pin P4d, `runtime/remotemarked`), a check 5-7a-3 calls at
-  `establish_route`, `renew_route` and each provider session's admission (G414).
+  IFC-0579). No remote profile carries a marked payload, those of Open Admission included: a route on
+  one whose permitted scope includes a marked method is refused INVALID_PARAMS (RUNTIME l.1918,
+  l.3196-3201; TRANSPORT l.1315-1319; `runtime/remotemarked`) at `establish_route` and `renew_route`,
+  and no provider session is admitted or renewed for it (G414).
 - **Builds** (G277's build condition, IF l.388-389): a participant erases only in an orc or arc
   build, where a channel moves a message's heap parts; under refc a channel deep-copies each message
   and frees the copy unerased. A refc Runtime refuses every marked route, with G244's code, message
@@ -582,9 +582,9 @@ copy of a body it sends). A frame read is the caller's (`TlsFrame`), as is a bod
 `test_remote_tls`'s free scan finds no released block of the carrier's holding the plaintext of 256 KiB
 sent through two streams; BoringSSL's blocks, all C++, are zeroed and released unscanned (G276).
 
-Not claimed: erasure on remote paths. `tls-tcp` gives none and carries no marked payload; a route on it
-or on `quic` whose permitted scope includes a marked method is refused (G277, `runtime/remotemarked`,
-called from 5-7a-3, which claims RUN-1163 and TRN-0398).
+Not claimed: erasure on remote paths. `tls-tcp` gives none and carries no marked payload; a route on it,
+on `quic` or on any other remote profile whose permitted scope includes a marked method is refused (G277,
+`runtime/remotemarked`, called from 5-7a-3, which claims RUN-1163 and TRN-0398).
 
 ### What the re-pin's P8a changes
 

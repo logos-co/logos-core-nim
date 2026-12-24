@@ -58,7 +58,8 @@ when defined(posix) or defined(windows):
     ../src/logos_core/transport/[envelope, framing, hello, limits, openproof, session]
   import ../src/logos_core/transport/tls
   import ../src/logos_core/transport/tls/stream as tlsstream
-  import ../src/logos_core/testing/[remotebuild, shortdir, slowdown, tls_fixtures]
+  import
+    ../src/logos_core/testing/[kittree, remotebuild, shortdir, slowdown, tls_fixtures]
   import ./support/[remotepair, requirelog, roomytransport]
   from ./support/fakeca import
     Verdict, fakeCaRecord, fakeCaRegistration, hanging, hold, release, resetFake, rule,
@@ -913,11 +914,14 @@ when defined(posix) or defined(windows):
       p.captured.ch.close()
       freeShared(p.captured)
 
-  proc establishReq(p: OpenPair, provider, key: string): seq[byte] =
-    ## `establish_route` for the meter contract of `provider` at the target.
+  proc establishReq(
+      p: OpenPair, provider, key: string, contract = p.meterRoot
+  ): seq[byte] =
+    ## `establish_route` for `contract`, the meter's by default, of `provider`
+    ## at the target.
     encode(
       LogosNSRuntimeControlEstablishRouteRequest(
-        contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+        contract: SchemaCommitment(schema_root: @contract),
         cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
           kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
         ),
@@ -932,18 +936,23 @@ when defined(posix) or defined(windows):
     ).tryGet
 
   proc materializeCode(
-      rb: var LogosRuntimeControlBinding, p: OpenPair, route: string
+      rb: var LogosRuntimeControlBinding,
+      p: OpenPair,
+      route: string,
+      contract = p.meterRoot,
+      schema = p.meterSchema,
   ): ErrorCode =
-    ## `materialize_route` over `rb`; a handle it gives is released.
+    ## `materialize_route` over `rb`, for the meter's contract by default; a
+    ## handle it gives is released.
     var rh: LogosRouteHandle
-    var root = ContractRoot(p.meterRoot)
+    var root = ContractRoot(contract)
     result = ErrorCode(
       rb.vtable.materializeRoute(
         addr rb,
         cstring(route),
         addr root,
-        cast[ptr UncheckedArray[uint8]](unsafeAddr p.meterSchema[0]),
-        csize_t(p.meterSchema.len),
+        cast[ptr UncheckedArray[uint8]](unsafeAddr schema[0]),
+        csize_t(schema.len),
         addr rh,
       ).code
     )
@@ -1700,6 +1709,35 @@ when defined(posix) or defined(windows):
       check rbGood.vtable != nil
       check validUntilGood > uint64(getTime().toUnix) * 1000'u64
       rbGood.vtable.release(addr rbGood)
+
+    test "[RUN-1307] [TRN-0455] [TRN-0456] over Open Admission the source Runtime refuses a route that permits a marked method before it dials the provider":
+      let srv = startMockOpenServer(partyB, shareControlConn = false)
+      defer:
+        stopMockOpenServer(srv)
+      let p = newOpenPair(
+        extraSrcBindings = @[openApBinding(partyB.id, srv.port, srv.port, OpenMeterId)]
+      )
+      defer:
+        p.close()
+      let vaultSet =
+        acceptContractSet(readFile(coreKitDir / "vault_module.cddl")).tryGet
+      let vaultRoot = vaultSet.primary.root
+      let schema = encodeCbor(schemaResponse(vaultSet, vaultRoot).tryGet)
+      let ep = openBindingBytes(partyB.id, srv.port, srv.port, OpenMeterId)
+      var rb: LogosRuntimeControlBinding
+      var validUntil = 0'u64
+      require p.c1Rc.connectOpen(ep, p.rcRoot, rb, validUntil).code == ecOk
+      # This target publishes a ready route that permits all of the vault's
+      # methods, three of them marked.
+      let est =
+        rcCall(addr rb, "establish_route", p.establishReq(OpenMeterId, "k1", vaultRoot))
+      require est.code == ecOk
+      let route =
+        LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[0].route
+      let dialed = srv.accepts.load
+      check rb.materializeCode(p, route, vaultRoot, schema) == ecInvalidParams
+      check srv.accepts.load == dialed
+      rb.vtable.release(addr rb)
 
     test "[TRN-0484] [TRN-0485] [SPEC TRANSPORT §8.4.3.4] [PLAN-C3] constant-time exporter proof verified BEFORE one-time route_ticket redemption (bad proof does not consume ticket; valid proof redeems it once)":
       let p = newOpenPair(separateListeners = true)

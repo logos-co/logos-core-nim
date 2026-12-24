@@ -78,6 +78,8 @@ android,ios test_rcevents run
 android,ios test_rcevents_ca run
 android,ios test_realizer run
 android,ios test_recovery run
+android test_remote_anonymous skip binds unix-stream endpoints, which adb shell may not create on the emulator (SELinux domain shell: EACCES in /data/local/tmp and /tmp); the socket layer did run in an app's own process in lcn-node's spike (G925)
+ios test_remote_anonymous skip the platform has no unix-stream profile
 android,ios test_remote_continuations skip starts logos_remote and logos-module-host, which the host's nim builds; a direct-static build refuses remote_program (G900)
 android,ios test_remote_facades skip starts logos_remote and logos-module-host, which the host's nim builds; a direct-static build refuses remote_program (G900)
 android,ios test_remote_inproc run

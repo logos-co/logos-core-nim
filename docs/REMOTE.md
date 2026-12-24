@@ -261,9 +261,12 @@ G414). What differs:
 - **The decision.** Only the bound capability authority decides for a forwarded consumer (G415); an
   export authorizes nothing by itself. The `establish-route` decision narrows the scope as for a local
   consumer. If the narrowed scope still permits a method whose request or response is marked
-  sensitive, the request is INVALID_PARAMS, before readiness and before any ticket (l.2939; TRANSPORT
-  l.1188): no marked payload crosses a remote profile. To route to such a contract, name its unmarked
-  methods in `access`, or have the authority narrow the scope to them.
+  sensitive, the request is INVALID_PARAMS, before readiness and before any ticket (l.3196-3201;
+  TRANSPORT l.1315-1319): no marked payload crosses a remote profile, over Mutual Runtime Enrollment or
+  Open Admission. Neither the profile nor the admission is evidence that every participant erases such
+  payloads, and this Runtime knows no other, so its list of profiles that may carry them is empty and
+  an unknown profile is refused too. To route to such a contract, name its unmarked methods in
+  `access`, or have the authority narrow the scope to them.
 - **The route.** Its mode is `remote-transport`. The answer's descriptor names this Runtime, the
   provider, the listener's address with its `profile` (`logos.remote.tls-tcp`) and a ticket. The route
   always has `expires_at`, the end of the authority decision's validity, never shortened (l.2893-2896).
@@ -495,7 +498,7 @@ symbols per G409), `logos.remote.tls-tcp` can run in-process inside `liblogos_ru
 - **Thread and signing layout:** One chronos event-loop thread (`inprocThread`) runs the shared TLS 1.3
   listener and target cores (`remote/listener_core.nim`, `remote/target_core.nim`) over `SO_NOSIGPIPE`
   TCP sockets (on Darwin/iOS) with `BORINGSSL_ZERO_RECORD_BUFFERS` enabled (G327) and `remotemarked.refusesMarked`
-  enforced unconditionally (`TRANSPORT §8.4 l.1188`). A dedicated signing thread (`signThread`) answers
+  enforced unconditionally (`TRANSPORT §8.4 l.1315-1319`). A dedicated signing thread (`signThread`) answers
   CertificateVerify requests via `transport/tls/signsvc.nim` with `checkSignInput` and independent per-listener
   and per-target rate limits, freeing and wiping key material on `logos_runtime_destroy`.
 - **Anonymous `socketpair` local legs and virtual `ServedEndpoint`:** Provider sessions never bind or
