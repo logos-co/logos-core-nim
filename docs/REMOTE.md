@@ -563,6 +563,7 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | `openMaxRoutesPerAdmission` | Live routes of one admission | `16` | One more `establish_route` is `MODULE_ERROR`, after its decision. |
 | `openKeptPerAdmission` | Kept for one admission while it lives: replay answers, and as many ended route records | `64` | The oldest goes; its `request_key` is evaluated afresh. |
 | `openKeptTotal` | The same for all admissions together | `4096` | The admission that has the most loses its oldest. |
+| `openEndedRoutesKept` | Ended route records of all admissions that ended, together, for observation | `4096` | The oldest goes. |
 | `openIdleMs` | An admission with no Runtime Control request and no traffic on a session | `300000` ms | It is withdrawn: its routes end `revoked` (`authority-revoked`) and its connections are closed. |
 | `openDiagnosticLines` | Things these consumers cause that are diagnostics of their own | `16` | What follows is counted, by what happened and why. |
 | `openDiagnosticIntervalMs` | One diagnostic for what was counted in so long | `60000` ms | After an interval in which nothing was counted there are lines again. |
@@ -598,11 +599,12 @@ How a peer that no longer answers is noticed (G1353):
 The engine's own limits, those named `open…`, are set in the application configuration
 (`remote.open_admission`; [HOST-CONFIG.md](HOST-CONFIG.md), "Open Admission limits").
 
-What stays after an admission ends is its audit records only. Every admission is a new consumer, so its
-replay answers, ended routes, tickets and cached decisions could never be used again, and they are dropped
-when it ends. A route in which a provider's call still runs is dropped when that call returns. The
-forwarded consumers of an enrolled Runtime keep the ordinary limits, 4096 replay answers and 4096 ended
-routes each.
+What stays after an admission ends is its audit records and the records of its ended routes, which
+`list_routes` shows with their state and failure code. Every admission is a new consumer, so its replay
+answers, tickets and cached decisions could never be used again, and they are dropped when it ends. The
+ended routes of all such admissions have one limit (`openEndedRoutesKept`); one in which a provider's
+call still runs counts from when that call returns. The forwarded consumers of an enrolled Runtime keep
+the ordinary limits, 4096 replay answers and 4096 ended routes each.
 
 No load of such callers pushes out what the Runtime records of enrolled Runtimes and local modules. Their
 diagnostics, their records in the authority's audit log (`audit.admission_records`) and their call

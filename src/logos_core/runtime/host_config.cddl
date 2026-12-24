@@ -274,6 +274,7 @@ lcn.app_open_admission = {
   ? max_routes_per_admission: uint32,
   ? kept_per_admission: uint32,
   ? kept_total: uint32,
+  ? ended_routes_kept: uint32,
   ? idle_ms: uint32,
   ? diagnostic_lines: uint32,
   ? diagnostic_interval_ms: uint32,

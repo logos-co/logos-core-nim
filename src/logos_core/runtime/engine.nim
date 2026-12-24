@@ -56,7 +56,9 @@
 ## and materialize get NOT_AUTHORISED, as for an id that never existed
 ## (l.3060-3061, l.3094); a `request_key` replay still returns its retained
 ## result (l.3079-3082). An Open Admission consumer keeps fewer of both
-## (`openKeptPerAdmission`, `openKeptTotal`), and none once its admission ended.
+## (`openKeptPerAdmission`, `openKeptTotal`). Once its admission ended its
+## results are gone, and its records stay for observation, with those of all
+## other ended admissions: the newest `openEndedRoutesKept` of them.
 ##
 ## [SPEC RUNTIME l.1824-1833] The order of checks for a Runtime Control
 ## request: the method (1); the caller's association and the method's own
@@ -760,6 +762,9 @@ type
       ## [G416] source-side remote routes keyed by (consumer, routeId); kept
       ## out of `routes` so `list_routes` and local compaction never see them
     ended: Kept ## per consumer: its droppable route records, oldest first
+    endedOpen: Deque[string]
+      ## the same of all Open Admissions that ended, together: at most
+      ## `openEndedRoutesKept`
     dropped: int ## dropped records still in `routes`
     keys: RequestKeys
     routeCount: int
@@ -1875,21 +1880,32 @@ proc dropRoute(st: State, id: string) =
     # retained with it.
     st.hintRc(InvKind.Routes, recordSubject(old))
 
+proc keepEndedOpen(st: State, id: string) =
+  ## [SPEC RUNTIME l.3420-3426 (RUN-0584)] The ended route `id` of an admission
+  ## that ended: `list_routes` shows it, with its failure code, as long as it is
+  ## among the newest `openEndedRoutesKept` of all such admissions. The oldest
+  ## goes first, whoever's it was.
+  st.endedOpen.addLast(id)
+  while st.endedOpen.len > st.limits.openEndedRoutesKept:
+    st.dropRoute(st.endedOpen.popFirst())
+
 proc settle(st: State, r: Route) =
   ## [IMPL] An ended route that nothing reaches any more joins its consumer's
   ## droppable records; past `endedRoutes` of them, the oldest is dropped. An
-  ## Open Admission consumer keeps fewer (`openKeptPerAdmission`), and none
-  ## once its admission ended: it cannot come back to ask for them.
+  ## Open Admission consumer keeps fewer (`openKeptPerAdmission`), and once its
+  ## admission ended its records are among those of all ended admissions.
   if r == nil or r.droppable or not r.isTerminal or r.reachable:
     return
   r.droppable = true
+  reset(r.answer) # nobody asks for the contract any more, and it may be large
+  if r.consumer.isAdmissionConsumer and not st.liveAdmission(r.consumer):
+    st.keepEndedOpen(r.id)
+    return
   let each =
-    if not r.consumer.isAdmissionConsumer:
-      st.cfg.endedRoutes
-    elif st.liveAdmission(r.consumer):
+    if r.consumer.isAdmissionConsumer:
       min(st.cfg.endedRoutes, st.limits.openKeptPerAdmission)
     else:
-      0
+      st.cfg.endedRoutes
   for (_, id) in st.ended.keep(r.consumer, r.id, each, st.limits.openKeptTotal):
     st.dropRoute(id)
 
@@ -10500,19 +10516,20 @@ proc withdrawOpenAdmission(
     proc(b: RouteBinding): bool =
       b.openAdmissionToken == tok
   )
+  # [SPEC RUNTIME l.3000, l.3420-3426, l.3441-3443] The records of its ended
+  # routes stay for observation, those it ended before first; one in which a
+  # call still runs joins them when that call returns (`settle`).
+  for id in st.ended.forget(adm.consumer):
+    st.keepEndedOpen(id)
   var depRoutes: seq[Route]
   for r in st.routes.values:
     if not r.isTerminal and r.openAdmissionToken == tok:
       depRoutes.add(r)
   for r in depRoutes:
     st.endRoute(r, rtRevoked, Opt.some(cause))
-  # [SPEC RUNTIME l.3000, l.3356; IMPL] Only the audit records stay. Every
-  # admission is a new consumer, so replay answers, ended routes and cached
-  # decisions of this one can never be used again; a route a call still runs in
-  # goes when that call returns (`settle`).
+  # [IMPL] Every admission is a new consumer, so the replay answers and cached
+  # decisions of this one can never be used again.
   st.keys.forget(adm.consumer)
-  for id in st.ended.forget(adm.consumer):
-    st.dropRoute(id)
   st.cache.dropInstance(adm.consumer)
   let c = st.remoteConns.getOrDefault(tok)
   if c != nil:

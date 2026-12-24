@@ -311,6 +311,7 @@ lcn.app_open_admission = {
   ? max_routes_per_admission: uint32,
   ? kept_per_admission: uint32,
   ? kept_total: uint32,
+  ? ended_routes_kept: uint32,
   ? idle_ms: uint32,
   ? diagnostic_lines: uint32,
   ? diagnostic_interval_ms: uint32,
@@ -1261,6 +1262,7 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   | `max_routes_per_admission` | 16 | 1–1,024 | live routes of one admission; one more `establish_route` is `MODULE_ERROR` |
   | `kept_per_admission` | 64 | 1–4,096 | kept for one admission while it lives: so many replay answers, and as many ended route records; the oldest goes first, and a `request_key` whose answer went is evaluated afresh |
   | `kept_total` | 4,096 | 1–65,536 | the same for all admissions together; past it the admission that has the most loses its oldest |
+  | `ended_routes_kept` | 4,096 | 16–8,192 | ended route records of all admissions that ended, together, kept for observation (`list_routes`); the oldest goes first |
   | `idle_ms` | 300,000 | 10,000–86,400,000 | an admission with no Runtime Control request and no traffic on a session for so long is withdrawn, and its connections are closed |
   | `diagnostic_lines` | 16 | 1–1,024 | things these consumers cause that are diagnostics of their own; what follows is counted |
   | `diagnostic_interval_ms` | 60,000 | 1,000–3,600,000 | one diagnostic for all that was counted in so long |
@@ -1272,9 +1274,14 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   | `max_outgoing_associations` | 256 | 1–65,536 | associations this Runtime opens to others for its own modules (`connect_remote` over Open Admission), live or being opened; one more `connect_remote` is `MODULE_ERROR` and contacts nobody. Several bindings to one target and export share one |
   | `max_outgoing_per_consumer` | 64 | 1–65,536 | the same, for one module |
 
-  When an admission ends, its replay answers, its ended routes and its cached decisions go with it; only
-  audit records stay. A route holds one unused ticket at a time: `renew_route` ends the one before, which
-  the replaced decision had made useless.
+  When an admission ends, its replay answers and its cached decisions go with it. Its audit records stay,
+  and so do the records of its routes, so that an observer can still read in `list_routes` how each one
+  ended and why (RUNTIME §9.3.14): the newest `ended_routes_kept` of all admissions that ended. They push
+  out only one another, never the record of an enrolled Runtime, a local module or a live admission.
+  Its top is low because `list_routes` pages through one copy of the records it shows, of at most 8 MiB
+  (RUNTIME l.3544-3552), and is `MODULE_ERROR` when they do not fit: about 11,000 records, fewer when their
+  scopes list many methods, and live routes count as well. A route holds one unused ticket at a time:
+  `renew_route` ends the one before, which the replaced decision had made useless.
 
   `idle_ms` ends the cheapest way to hold a place among the live admissions, a connection that only stays
   open. It does not end the others: a caller that sends one request before each `idle_ms` keeps its place

@@ -8,15 +8,16 @@
 ##
 ## - marked methods: no remote profile's route permits one (RUNTIME l.3196;
 ##   TRANSPORT l.1315), at each of the target's four checks;
-## - what the Runtime keeps for them: nothing but audit records once an
-##   admission ended, and within limits before (RUNTIME §9.3.9.2 l.2990, l.3000);
+## - what the Runtime keeps for them, all of it within limits: once an admission
+##   ended, its audit records and the records of its ended routes, for an
+##   observer (RUNTIME §9.3.9.2 l.2990, l.3000; §9.3.14 l.3420);
 ## - how long it keeps an admission that nothing uses;
 ## - what it records of them: diagnostics and call records with limits of their
 ##   own, so that none of an enrolled Runtime or a local module goes for one;
 ## - how it evaluates their admissions again after a policy change.
 
 when defined(posix) or defined(windows):
-  import std/[atomics, os, sequtils, strutils]
+  import std/[atomics, os, sequtils, strutils, tables]
   from std/times import initDuration
   import chronos except milliseconds
   import unittest2
@@ -366,6 +367,43 @@ when defined(posix) or defined(windows):
       encode(LogosNSRuntimeControlListRoutesRequest()).tryGet,
     )
 
+  proc listed(f: Fx): Table[string, (LogosNSRuntimeControlRouteStateKind, string)] =
+    ## What the enrolled Runtime reads in `list_routes`: each route's state and
+    ## its failure code.
+    var cursor = Opt.none(string)
+    while true:
+      let page = LogosNSRuntimeControlListRoutesResponse.decode(
+        f.rc(
+          f.peer,
+          f.peerToken,
+          "list_routes",
+          encode(LogosNSRuntimeControlListRoutesRequest(cursor: cursor)).tryGet,
+        ).tryGet
+      ).tryGet
+      for r in page.routes:
+        result[r.route] =
+          (r.state.kind, (if r.failure.isSome: r.failure.get.code else: ""))
+      cursor = page.next_cursor
+      if cursor.isNone:
+        return
+
+  proc kept(f: Fx): OpenKept =
+    ## What is held now. The records of dropped routes leave when the Runtime
+    ## has no message left to handle, which may be after its answer to this.
+    f.e.openKeptForTests
+
+  proc hangUp(f: Fx, a: Admission) =
+    ## The carrier's report: the Control connection is gone.
+    f.e.remoteClosed(a.token)
+
+  proc close(f: Fx, a: Admission, route: string) =
+    check f.rc(
+      a.consumer,
+      a.token,
+      "close_route",
+      encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet,
+    ).isOk
+
   type Served = object
     ## A meter session of an admission: what its connection relays, spoken on
     ## the leg.
@@ -495,23 +533,6 @@ when defined(posix) or defined(windows):
     teardown:
       leftover()
 
-    proc kept(f: Fx): OpenKept =
-      ## What is held now. The records of dropped routes leave when the Runtime
-      ## has no message left to handle, which may be after its answer to this.
-      f.e.openKeptForTests
-
-    proc hangUp(f: Fx, a: Admission) =
-      ## The carrier's report: the Control connection is gone.
-      f.e.remoteClosed(a.token)
-
-    proc close(f: Fx, a: Admission, route: string) =
-      check f.rc(
-        a.consumer,
-        a.token,
-        "close_route",
-        encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet,
-      ).isOk
-
     proc busy(f: Fx, a: Admission) =
       ## What a consumer leaves behind: replay answers, an ended route, live
       ## ones, unused tickets, a session.
@@ -523,7 +544,7 @@ when defined(posix) or defined(windows):
       discard f.renew(a, "k4", r2.route).tryGet
       discard f.session(a, MeterModule, meterRoot, r3.ticketOf).tryGet
 
-    test "[RUN-1299] nothing is left of an admission that ended but its audit records, however it ended: not one replay answer, ended route, ticket, session or cached decision of many":
+    test "[RUN-1299] what is left of an admission that ended is its audit records and its ended routes, however it ended: not one replay answer, ticket, session or cached decision of many":
       let f = newFx()
       let before = f.e.routes().len
       # Each caller hangs up before the next one comes.
@@ -537,8 +558,8 @@ when defined(posix) or defined(windows):
           check k.tickets >= 1
           check k.decisions > 0
         f.hangUp(a)
-      check until(f.kept == OpenKept())
-      check f.e.routes().len == before
+      check until(f.kept == OpenKept(records: 180))
+      check f.e.routes().len == before + 180
       # Several at once, all ended by the authority's deadline and by the switch.
       var live: seq[Admission]
       for i in 1 .. 5:
@@ -547,7 +568,7 @@ when defined(posix) or defined(windows):
       f.e.setOpenAdmissionEnabled(false)
       for a in live:
         f.hangUp(a)
-      check until(f.kept == OpenKept())
+      check until(f.kept == OpenKept(records: 195))
       f.e.setOpenAdmissionEnabled(true)
       let last = f.hello(f.meterP).tryGet
       f.busy(last)
@@ -555,10 +576,10 @@ when defined(posix) or defined(windows):
       check publish(PolicyChangedName, policyChanged(1, 2))
       check until(f.kept.admissions == 0)
       f.hangUp(last)
-      check until(f.kept == OpenKept())
+      check until(f.kept == OpenKept(records: 198))
       f.finish()
 
-    test "[RUN-0584] an observer learns the end of each route of an admission from route_state_changed, and its cause from the diagnostics, though the records go with the admission":
+    test "[RUN-0584] after an admission ended an observer reads in list_routes how each of its routes ended, with the cause; route_state_changed told it when, and the diagnostic of the admission's end names them":
       let f = newFx()
       proc events(): seq[LogosNSRuntimeControlRouteStateChangedEvent] =
         while true:
@@ -578,10 +599,19 @@ when defined(posix) or defined(windows):
         let a = f.hello(f.meterP).tryGet
         let routes =
           @[f.establish(a, "k1").tryGet.route, f.establish(a, "k2").tryGet.route]
+        # One that its caller closed before.
+        let closed = f.establish(a, "k3").tryGet.route
+        f.close(a, closed)
         if cause == "authority-expired":
           check until(f.kept.admissions == 0)
         f.hangUp(a)
-        check until(f.kept == OpenKept())
+        check until(f.kept.admissions == 0 and f.kept.live == 0)
+        let seen = f.listed
+        for r in routes:
+          check seen.getOrDefault(r) ==
+            (LogosNSRuntimeControlRouteStateKind.Revoked, cause)
+        check seen.getOrDefault(closed, (LogosNSRuntimeControlRouteStateKind.Ready, "")) ==
+          (LogosNSRuntimeControlRouteStateKind.Closed, "")
         var ended: seq[string]
         check until(
           block:
@@ -598,20 +628,71 @@ when defined(posix) or defined(windows):
         )
       f.finish()
 
-    test "[RUN-1299] a call that still runs when the admission ends keeps its route's record until it returns, and no longer":
-      let f = newFx()
+    test "[RUN-0584] [IMPL] the ended routes of all ended admissions have one limit, ended_routes_kept: the oldest goes first, and those of an enrolled Runtime and of a live admission stay":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openEndedRoutesKept = 5
+      )
+      let peer = Admission(token: f.peerToken, consumer: f.peer)
+      let theirs = f.establish(peer, "peer").tryGet.route
+      f.close(peer, theirs)
+      let stays = f.hello(f.meterP).tryGet
+      let its = f.establish(stays, "k1").tryGet.route
+      f.close(stays, its)
+      var routes: seq[string]
+      for i in 1 .. 4:
+        let a = f.hello(f.meterP).tryGet
+        for k in ["k1", "k2"]:
+          routes.add(f.establish(a, k).tryGet.route)
+        # The first one before the admission ends, the other with it.
+        f.close(a, routes[^2])
+        f.hangUp(a)
+      check until(f.kept.records == 6)
+      let seen = f.listed
+      for i, r in routes:
+        checkpoint($i)
+        check (r in seen) == (i >= 3)
+      check seen.getOrDefault(routes[7]) ==
+        (LogosNSRuntimeControlRouteStateKind.Revoked, "authority-revoked")
+      check theirs in seen
+      check its in seen
+      # When that one ends its record is the newest.
+      f.hangUp(stays)
+      check until(f.kept == OpenKept(records: 5))
+      let after = f.listed
+      check routes[3] notin after
+      check its in after
+      check theirs in after
+      f.finish()
+
+    test "[RUN-0584] [IMPL] a route in which a call still runs when its admission ends is listed until the call returns, whatever else ends, and is the newest of those kept then":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openEndedRoutesKept = 1
+      )
       let a = f.hello(f.meterP).tryGet
       let r = f.establish(a, "k1").tryGet
-      let s = f.session(a, MeterModule, meterRoot, r.ticketOf).tryGet
-      var mine = selfPeerIdentity().tryGet
+      var s = f.session(a, MeterModule, meterRoot, r.ticketOf).tryGet.open
+      gate.store(true)
       defer:
-        closePeerIdentity(mine)
-      let leg = (waitFor openLeg(s.path, mine)).tryGet
-      check waitFor leg.writeLeg(s.hello)
-      check (waitFor leg.readLeg(1'u32 shl 20)).isSome
+        gate.store(false)
+      discard s.send(19)
+      check until(meter_impl.held.load == 1)
       f.hangUp(a)
-      waitFor leg.closeWait()
-      check until(f.kept == OpenKept())
+      var others: seq[string]
+      for i in 1 .. 3:
+        let b = f.hello(f.meterP).tryGet
+        others.add(f.establish(b, "k1").tryGet.route)
+        f.hangUp(b)
+      check until(f.kept.records == 2)
+      let seen = f.listed
+      check seen.getOrDefault(r.route) ==
+        (LogosNSRuntimeControlRouteStateKind.Revoked, "authority-revoked")
+      check others[2] in seen
+      gate.store(false)
+      check until(f.kept == OpenKept(records: 1))
+      check r.route in f.listed
+      waitFor s.leg.closeWait()
       f.finish()
 
     test "[RUN-1299] [TRN-0378] while it lives an admission has a limit of live routes, MODULE_ERROR at the next one, and one unused ticket for each":
@@ -683,7 +764,9 @@ when defined(posix) or defined(windows):
       check f.establish(peer, "peer").tryGet.route == theirs.route
       for x in all:
         f.hangUp(x)
-      check until(f.kept == OpenKept())
+      check until(f.kept.admissions == 0 and f.kept.live == 0)
+      let left = f.kept
+      check left == OpenKept(records: left.records)
       f.finish()
 
   suite "run.remote_anonymous: an admission that nothing uses (RUNTIME §9.3.9.2 l.2990-2992)":
@@ -732,8 +815,9 @@ when defined(posix) or defined(windows):
       check until(f.admissions == 0)
       for a in [mute, unused, silent]:
         f.e.remoteClosed(a.token) # the carrier's report: it closed them
-      check f.e.openKeptForTests == OpenKept()
-      check route notin f.e.routes().mapIt(it.route)
+      check until(f.e.openKeptForTests == OpenKept(records: 2))
+      check f.listed.getOrDefault(route) ==
+        (LogosNSRuntimeControlRouteStateKind.Revoked, "authority-revoked")
       for a in [mute, unused, silent]:
         let line = f.ended(a)
         check line.len == 1

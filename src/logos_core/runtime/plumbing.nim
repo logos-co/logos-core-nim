@@ -450,6 +450,9 @@ type
       ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990] the same for all admissions
       ## together; past it the admission that has the most loses its oldest;
       ## default 4096
+    openEndedRoutesKept*: int
+      ## [IMPL; SPEC RUNTIME l.3420-3426] ended route records of all admissions
+      ## that ended, kept for observation; the oldest goes first; default 4096
     openIdleMs*: int
       ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990-2992] an admission with no Runtime
       ## Control request and no traffic on a session for so long is withdrawn;
@@ -498,6 +501,7 @@ type
     olRoutes = "max_routes_per_admission"
     olKept = "kept_per_admission"
     olKeptTotal = "kept_total"
+    olEndedRoutes = "ended_routes_kept"
     olIdle = "idle_ms"
     olLines = "diagnostic_lines"
     olLineInterval = "diagnostic_interval_ms"
@@ -2198,6 +2202,7 @@ const OpenLimitBounds*: array[OpenLimit, tuple[default, least, most: int]] = [
   olRoutes: (16, 1, 1024),
   olKept: (64, 1, 4096),
   olKeptTotal: (4096, 1, 65_536),
+  olEndedRoutes: (4096, 16, 8192),
   olIdle: (300_000, 10_000, 86_400_000),
   olLines: (16, 1, 1024),
   olLineInterval: (60_000, 1_000, 3_600_000),
@@ -2233,6 +2238,8 @@ func open*(l: var EngineLimits, o: OpenLimit): var int =
     result = l.openKeptPerAdmission
   of olKeptTotal:
     result = l.openKeptTotal
+  of olEndedRoutes:
+    result = l.openEndedRoutesKept
   of olIdle:
     result = l.openIdleMs
   of olLines:
