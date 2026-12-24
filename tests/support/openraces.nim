@@ -62,9 +62,6 @@ when defined(posix) or defined(windows):
       cases*: int
 
   const
-    ShortMs = (when defined(windows): 5_000 else: 1_500) * Slow
-      ## what a route lives before its renewal: longer than its opening takes,
-      ## which on Windows can be most of a second
     RemoteUse = "remote-use"
     Grant = "g-open"
 
@@ -131,7 +128,7 @@ when defined(posix) or defined(windows):
     control.movedPort.store(int(first.port))
     control.nextExpiryOffsetMs.store(
       if change == ocExtended:
-        int64(ShortMs)
+        int64(FirstExpiryMs)
       else:
         0
     )
@@ -311,7 +308,8 @@ when defined(posix) or defined(windows):
         # [SPEC RUNTIME §9.3.16] The session has its own ticket's bound.
         expect until(
           proc(): bool =
-            o.call().code == Opt.some(ecNotAuthorised)
+            o.call().code == Opt.some(ecNotAuthorised),
+          ms = FirstExpiryMs + 10_000 * Slow,
         ), "the session outlives the authorization it was opened with" & seen
     if code == Opt.some(ecOk):
       o.letGo()

@@ -3604,12 +3604,10 @@ when defined(posix) or defined(windows):
       )
       defer:
         stopScriptedTarget(st)
-      # Initial route expires at T + 5s (up to 20s in a sanitizer build), less
-      # what the target's clock in whole seconds rounds off; renew_route extends
-      # logical route to T + 60s while SessionRenewal is refused
-      # (`not-continued`). The session must be open before the first expiry, and
-      # opening one takes over a second on Windows.
-      st.nextExpiryOffsetMs.store(int64(5_000 * min(Slow, 4)))
+      # The route's first expiry is soon; renew_route extends the logical route to
+      # T + 60s while SessionRenewal is refused (`not-continued`). The session must
+      # be open before the first expiry.
+      st.nextExpiryOffsetMs.store(int64(FirstExpiryMs))
       var rb: LogosRuntimeControlBinding
       require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
       defer:
@@ -3650,7 +3648,11 @@ when defined(posix) or defined(windows):
       # route expiry): h1 MUST stop accepting new calls with NOT_AUTHORISED,
       # observe_end MUST report NOT_AUTHORISED, and unsubscribe(unknownId) /
       # observe_end MUST also report NOT_AUTHORISED without revoking st.srcRoutes!
-      check until(endCodeF1.load >= 0)
+      check waitUntil(
+        proc(): bool =
+          endCodeF1.load >= 0,
+        ms = FirstExpiryMs + 5_000 * Slow,
+      )
       check endCodeF1.load == ord(ecNotAuthorised)
       let afterExp = callRoute(addr h1, "read", readReq)
       check afterExp.code == ecNotAuthorised

@@ -3218,7 +3218,7 @@ when defined(posix) or defined(windows):
       )
       defer:
         stopScriptedTarget(st)
-      st.nextExpiryOffsetMs.store(int64(2_000 * Slow))
+      st.nextExpiryOffsetMs.store(int64(FirstExpiryMs))
       var c = remoteProbe(p, rw, "hp6")
       let ep = hexOf(endpointBytes(pB.id, st.port))
       require codeIn(c.run("connect-remote-keep 0 " & ep & " " & hexOf(p.rcRoot))) ==
@@ -3244,8 +3244,8 @@ when defined(posix) or defined(windows):
       ) == Opt.some(ecOk)
       require codeIn(c.run("observe-end 0 e1")) == Opt.some(ecOk)
       # Extend logical route to T+60s while refusing SessionRenewal (`not-continued`):
-      # handle 0's predecessor session still expires at T+1.5s while the logical
-      # route remains ready.
+      # handle 0's predecessor session still expires at its first bound while the
+      # logical route remains ready.
       st.nextExpiryOffsetMs.store(60_000'i64)
       st.renewalAction.store(1)
       let renReq1 = encode(
@@ -3258,8 +3258,8 @@ when defined(posix) or defined(windows):
       require renResp1.session.isSome
       check renResp1.session.get.kind ==
         LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
-      # Wait for the predecessor session to expire at T+1.5s: observe_end MUST
-      # report NOT_AUTHORISED (not TRANSPORT_ERROR), and unsubscribe(unknownId)
+      # Wait for the predecessor session to expire at its first bound: observe_end
+      # MUST report NOT_AUTHORISED (not TRANSPORT_ERROR), and unsubscribe(unknownId)
       # / observe_end MUST also report NOT_AUTHORISED.
       require c.noted("ends", "e1 ")
       check c.linesOf("ends") == @[endLine("e1", ecNotAuthorised)]

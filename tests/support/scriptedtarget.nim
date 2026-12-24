@@ -24,7 +24,13 @@ when defined(posix) or defined(windows):
   from ../../src/logos_core/transport/framing import MinFrameLimit, prefixOf
   import ../../src/logos_core/transport/tls
   import ../../src/logos_core/transport/tls/stream as tlsstream
-  import ../../src/logos_core/testing/tls_fixtures
+  import ../../src/logos_core/testing/[slowdown, tls_fixtures]
+
+  const FirstExpiryMs* = (when defined(windows): 15_000 else: 5_000) * min(Slow, 4)
+    ## What a scripted route lives before its renewal, less what the target's
+    ## clock in whole seconds rounds off: longer than establishing it, opening
+    ## its session and asking for the renewal take together, which on a loaded
+    ## Windows machine is several seconds. The cases wait for this end.
 
   type
     ScriptMode* = enum
