@@ -5635,8 +5635,10 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   judged for the remote side before its record was in it, was dropped, and then swallowed every later one.
 - **Allowed subscribers** get one hint for each list in an interval, and cost one evaluation in each validity period.
 - **What is kept because of strangers** has a limit each, and three things are smaller or apart now:
-  - an ended route keeps the root and the module of its contract, for `list_routes`; the names of its methods and events,
-    most of what it held, go with its last use;
+  - a stranger's ended route keeps the root and the module of its contract, for `list_routes`; the names of its methods
+    and events, most of what it held, go with its last use. A module's route keeps them: a call prepared on a handle may
+    be submitted after the handle's release (RUNTIME §4.1, RUN-0809), and is told that the route has ended. (Until
+    the end round of 2026-12-24 every route lost them, and such a call got `METHOD_NOT_FOUND`: `test_async`);
   - the Runtime's own answers, kept for its embedder (`answers`, 4,096), are kept apart for strangers (as many as
     `diagnostics_kept`), so that these drop nobody else's;
   - an audit record in a full segment that is on disk is no longer held in its encoded form beside the decoded one.

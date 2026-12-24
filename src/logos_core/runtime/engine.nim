@@ -1937,10 +1937,14 @@ proc settle(st: State, r: Route) =
   if r == nil or r.droppable or not r.isTerminal or r.reachable:
     return
   r.droppable = true
-  # Nobody asks for the contract or calls through it any more, and both may be
-  # large; `list_routes` shows its root (`routes.record`).
+  # Nobody asks for the contract any more, and it may be large; `list_routes`
+  # shows its root (`routes.record`).
   reset(r.answer)
-  r.selected.forgetNames()
+  if r.consumer.isAdmissionConsumer:
+    # [G1370] A stranger's calls come over its sessions, and the route counts
+    # both. A module may still submit a call that it prepared on a handle it has
+    # released (RUN-0809): the names decide what that call is told.
+    r.selected.forgetNames()
   if r.consumer.isAdmissionConsumer and not st.liveAdmission(r.consumer):
     st.keepEndedOpen(r.id)
     return

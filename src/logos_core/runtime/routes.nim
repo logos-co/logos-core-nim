@@ -209,8 +209,8 @@ func wellKnownRoots*(ctx: SchemaContext): Table[string, Digest] =
           declarationRoot(ctx.commonModel, d.get)
 
 func forgetNames*(s: var SelectedContract) =
-  ## [IMPL; G1370] The contract of a route that ended: its root and its module
-  ## stay, for observation.
+  ## [IMPL; G1370] The contract of a stranger's route that ended: its root and
+  ## its module stay, for observation.
   reset(s.methods)
   reset(s.events)
   reset(s.wellKnown)
