@@ -278,25 +278,25 @@ when defined(posix) or defined(windows):
     if asked(s.consumer) < decisions:
       result.add("only " & $asked(s.consumer) & " decisions were asked for")
 
-  proc outlivesFailure(s: var HeldSession): seq[string] =
-    ## One evaluation ahead of the decision's end fails, and the next succeeds:
-    ## of a decision that leaves time for it on a loaded machine.
-    const LongerMs = 3 * DecisionMs
-    setScript(allow(RemoteUse, s.consumer, validMs = LongerMs))
+  proc outlives*(s: var HeldSession, how: Verdict, validMs: int): seq[string] =
+    ## One evaluation ahead of the end of a decision valid for `validMs`, which
+    ## leaves time for another on a loaded machine, ends by `how`, and the next
+    ## succeeds.
+    setScript(allow(RemoteUse, s.consumer, validMs = validMs))
     let code = s.decideAnew().code
     if code != Opt.some(ecOk):
       return @["the session does not carry a call: " & $code]
     forget()
     let consumer = s.consumer
-    setScript(rule(vError, RemoteUse, consumer))
+    setScript(rule(how, RemoteUse, consumer))
     if not until(
       proc(): bool =
-        asked(consumer) > 0,
-      LongerMs,
+        asked(consumer) > 0 and (how != vHang or hanging.load > 0),
+      validMs,
     ):
       return @["no decision was asked for ahead of the end"]
     decideShortly(consumer)
-    s.livesOn(2).mapIt("after a failed evaluation: " & it)
+    s.livesOn(2).mapIt("after an evaluation with " & $how & ": " & it)
 
   proc endsWith(s: var HeldSession, how: HeldEnd): seq[string] =
     ## Brings `how` about; what of the session's end is not as it must be.
@@ -347,7 +347,7 @@ when defined(posix) or defined(windows):
     if how == heDenied:
       var bad = s.livesOn(3)
       if bad.len == 0:
-        bad = s.outlivesFailure()
+        bad = s.outlives(vError, 3 * DecisionMs)
       if bad.len > 0:
         return bad
       if sessionEndsForTests() != before:

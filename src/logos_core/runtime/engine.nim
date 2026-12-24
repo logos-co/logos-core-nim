@@ -9166,8 +9166,9 @@ proc resumeSrcLinkDrains(st: State, r: Route) =
           st.dispatchLinkDrain(ls)
 
 const SrcReauthAgainNs = 50_000_000'i64
-  ## [IMPL; G1368] A failed `remote_use_scope` evaluation is not asked again this
-  ## short before the decision's end, which bounds how often it is.
+  ## [IMPL; G1368] A failed or unanswered `remote_use_scope` evaluation is not
+  ## asked again this short before the decision's end, which bounds how often it
+  ## is.
 
 proc srcReauthorized(st: State, r: Route, attempt: int, a: AuthzAnswer) =
   ## [SPEC RUNTIME §9.3.8; CA l.937-941; CORE3B-F2] Settles one
@@ -9216,8 +9217,16 @@ proc startSrcReauth(st: State, r: Route, blockOps = true) =
     st.srcProactive.excl((r.consumer, r.id))
   inc st.reauthBusy
   let attempt = r.reauthTry
+  var q = srcReauthRequest(r)
+  if r.remoteUseMono.isSome and not r.remoteUseExpired and not r.signerEnded:
+    # [IMPL; G1368] One that gets no answer must not decide the session's end
+    # either: it has half of what is left, and is then asked again as a failed one
+    # (`srcReauthorized`).
+    let left = r.remoteUseMono.get - st.monoNow
+    if left >= SrcReauthAgainNs:
+      q.decideBy = Opt.some(getMonoTime() + initDuration(nanoseconds = left div 2))
   st.decideDetached(
-    @[srcReauthRequest(r)],
+    @[q],
     proc(got: seq[AuthzAnswer]) =
       st.srcReauthorized(r, attempt, got[0]),
     proc() =

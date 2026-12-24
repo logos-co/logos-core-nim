@@ -4344,6 +4344,38 @@ when defined(posix) or defined(windows):
           check until(p.src.srcRouteForTests("c1", route).startsWith("revoked"))
         d.letGo()
 
+    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session outlives an evaluation of its remote use that gets no answer, though the next decision is asked for no more than the evaluation deadline ahead of the end, as with the default settings":
+      resetFake()
+      defer:
+        resetFake()
+      const ValidMs = 5 * DecisionMs
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(
+          srcFakeCa: true,
+          dstAllowVault: true,
+          srcEvaluationDeadlineMs: min(ValidMs div 5, 5_000),
+        ),
+      )
+      defer:
+        p.finish()
+      defer:
+        release()
+      decideShortly("c1")
+      let (d, route) = p.heldRoute("k-unanswered")
+      var session = d.held("c1")
+      let ends = sessionEndsForTests()
+      hold()
+      check session.outlives(vHang, ValidMs) == newSeq[string]()
+      check sessionEndsForTests() == ends
+      check p.src.srcRouteForTests("c1", route).startsWith("ready")
+      d.letGo()
+
     test "[SPEC CA §5] [IMPL-DECISION G1368] a remote-use decision whose valid_until the wall clock has passed carries no call of a session and no call of a remote binding, though the monotonic clock stood still":
       resetFake()
       const ValidMs = 120_000
