@@ -1301,6 +1301,34 @@ when defined(posix) or defined(windows):
         doAssert f.establish(a, "k1").isOk, $i
       f.finish()
 
+    test "[IMPL] what waits for an admission that ended meanwhile is not evaluated any more, and the others that wait are":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openEvalWorkers = 1
+      )
+      let (a, b) = (f.hello(f.meterP).tryGet, f.hello(f.meterP).tryGet)
+      let
+        its = f.establish(a, "k1").tryGet.route
+        other = f.establish(b, "k1").tryGet.route
+      setScript(rule(vHang, "renew-route"))
+      hold()
+      var asks: seq[ptr Ask]
+      for i in 1 .. 6:
+        asks.add(f.askRenew(a, "r" & $i, its))
+      check until(hanging.load == 1)
+      os.sleep(300) # the others wait for the worker
+      let last = f.askRenew(b, "r1", other)
+      os.sleep(100)
+      f.hangUp(a)
+      check until(f.kept.admissions == 1)
+      release()
+      for x in asks:
+        check not x.granted
+      check last.granted
+      # One of the six had begun.
+      check received().countIt(it.what == "renew-route") == 2
+      f.finish()
+
     test "[IMPL] an evaluation that waits has the deadline every evaluation has, and gives its place up then":
       let f = newFx(
         proc(c: var EngineConfig) =

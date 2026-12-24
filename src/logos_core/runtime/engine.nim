@@ -5090,7 +5090,14 @@ proc pumpOpenEvals(st: State) =
   ## Begins the evaluations for Open Admission consumers there is room for.
   while st.openEvalQueue.len > 0 and st.openEvalBusy < st.limits.openEvalWorkers:
     let w = st.openEvalQueue.popFirst()
-    if not w.answered:
+    if w.answered:
+      continue
+    let q = w.pending.reqs[w.index]
+    if q.action != aaAdmission and not st.liveAdmission(q.consumer):
+      # Its admission ended while it waited. (What is asked about an admission
+      # itself may be its Hello's, which is not live yet.)
+      st.fill(w.pending, w.index, st.failure(q, "its admission ended"))
+    else:
       st.startEval(w.pending, w.index, w.bytes, w.cacheable, w.retries)
 
 proc evaluated(st: State, id: int, res: EvalResult) =
