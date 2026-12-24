@@ -95,6 +95,8 @@ when defined(posix) or defined(windows):
 
   type OpenMeterCtx = object
     invocation: LogosInvocationAccess
+    publish: LogosPublishFn
+    publishData: pointer
 
   var
     openMeterLock: Lock
@@ -160,6 +162,8 @@ when defined(posix) or defined(windows):
   ): LogosResult {.cdecl, gcsafe, raises: [].} =
     let ctx = createShared(OpenMeterCtx)
     ctx.invocation = input.invocationAccess
+    ctx.publish = input.publish
+    ctx.publishData = input.publishUserData
     outCtx[] = cast[ptr LogosModuleContext](ctx)
     LogosResult()
 
@@ -216,6 +220,18 @@ when defined(posix) or defined(windows):
       copyMem(addr reqBytes[0], paramsCbor, int(paramsLen))
     let req = MeterReadRequest.decode(reqBytes).valueOr:
       return LogosResult(code: CErrorCode(ecInvalidParams))
+    if req.channel == 15 and ctx != nil and ctx.publish != nil:
+      # As the kit's meter does: `meter.changed_event` with value 150.
+      let event = encode(MeterChangedEvent(value: 150)).valueOr:
+        return LogosResult(code: CErrorCode(ecModule))
+      let published = ctx.publish(
+        ctx.publishData,
+        "meter.changed_event",
+        cast[ptr UncheckedArray[uint8]](unsafeAddr event[0]),
+        csize_t(event.len),
+      )
+      if published != 0:
+        return LogosResult(code: published)
     let resp = MeterReadResponse(
       label: "open-" & $req.channel,
       reading: MeterReading(value: uint64(req.channel) * 100'u64),
@@ -436,7 +452,9 @@ when defined(posix) or defined(windows):
       allowProviderAccess = true,
       admissionValidityMs = 60_000'u64,
       decisionValidityMs = 60_000'u64,
+      publisher = "",
   ): seq[byte] =
+    ## `publisher`: the instance that may publish the meter's events.
     var rules: seq[LcnApRule]
     # Local admin rule for dst-admin (set_provider_export, set_remote_listener, etc.)
     var localScopes = @[
@@ -516,6 +534,28 @@ when defined(posix) or defined(windows):
                 request: Opt.some("retain-root"), response: Opt.some("retain-root")
               )
             ),
+          ),
+        )
+      )
+    if publisher.len > 0:
+      rules.add(
+        LcnApRule(
+          kind: LcnApRuleKind.lcn_Ap_allow,
+          arm_lcn_Ap_allow: LcnApAllow(
+            subject: LcnApSubject(instances: Opt.some(@[publisher])),
+            scopes: @[
+              LcnApScope(
+                kind: LcnApScopeKind.lcn_Ap_provider_access,
+                arm_lcn_Ap_provider_access: LcnApProviderAccess(
+                  contract: LcnApProviderAccessContractChoice(
+                    kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+                    arm_logos_Schema_commitment:
+                      SchemaCommitment(schema_root: @meterRoot),
+                  ),
+                  actions: @[LcnApAction(kind: LcnApActionKind.Publish_event)],
+                ),
+              )
+            ],
           ),
         )
       )
@@ -656,6 +696,7 @@ when defined(posix) or defined(windows):
       dstFakeCa = false,
       srcLimits: proc(l: var EngineLimits) = nil,
       mutualPort: uint16 = 0,
+      publisher = "",
   ): OpenPair =
     ## `dstFakeCa`: `support/fakeca` as the target's Capability Authority, whose
     ## evaluations a test can hold. `mutualPort`: the target also has a listener
@@ -798,6 +839,7 @@ when defined(posix) or defined(windows):
       allowAdmission = allowAdmission,
       admissionValidityMs = admissionValidityMs,
       decisionValidityMs = decisionValidityMs,
+      publisher = publisher,
     )
     if not dstFakeCa:
       wireAuthority(
@@ -944,7 +986,10 @@ when defined(posix) or defined(windows):
       freeShared(p.captured)
 
   proc establishReq(
-      p: OpenPair, provider, key: string, contract = p.meterRoot
+      p: OpenPair,
+      provider, key: string,
+      contract = p.meterRoot,
+      access = LogosNSRuntimeControlRouteAccess(),
   ): seq[byte] =
     ## `establish_route` for `contract`, the meter's by default, of `provider`
     ## at the target.
@@ -959,7 +1004,7 @@ when defined(posix) or defined(windows):
             runtime_instance_id: Opt.some(partyB.id), provider: provider
           )
         ),
-        access: LogosNSRuntimeControlRouteAccess(),
+        access: access,
         request_key: key,
       )
     ).tryGet
@@ -2495,6 +2540,75 @@ when defined(posix) or defined(windows):
       check again.openAnswer().get.kind == mkHello
       check p.dst.diagnostics().countIt("admitted for provider" in it) in 1 .. 5
       waitFor again.close()
+
+    test "[RUN-0525] [CAP-0289] an event of the provider reaches a consumer without an enrollment that subscribed; with an empty publish_events list on its route, or without the provider's own publish-event rule, it subscribes all the same and no event arrives":
+      type Heard = object
+        count: Atomic[int]
+        value: Atomic[uint64]
+
+      proc onEvent(
+          name: cstring,
+          data: ptr UncheckedArray[uint8],
+          len: csize_t,
+          userData: pointer,
+      ) {.cdecl, gcsafe, raises: [].} =
+        let h = cast[ptr Heard](userData)
+        let e = decode(MeterChangedEvent, data.toOpenArray(0, int(len) - 1))
+        if e.isOk:
+          h.value.store(e.get.value)
+        h.count += 1
+
+      for (publisher, listed, arrives) in [
+        (OpenMeterId, true, true), (OpenMeterId, false, false), ("", true, false)
+      ]:
+        checkpoint("publisher " & publisher & ", listed " & $listed)
+        let p = newOpenPair(publisher = publisher)
+        defer:
+          p.close()
+        var
+          rb: LogosRuntimeControlBinding
+          until = 0'u64
+        require p.c1Rc.connectOpen(
+          openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv),
+          p.rcRoot,
+          rb,
+          until,
+        ).code == ecOk
+        var access = LogosNSRuntimeControlRouteAccess()
+        if not listed:
+          access.publish_events = Opt.some(newSeq[seq[byte]]())
+        let est = rcCall(
+          addr rb, "establish_route", p.establishReq(p.meterProv, "k1", access = access)
+        )
+        require est.code == ecOk
+        let route =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[0].route
+        var rh: LogosRouteHandle
+        require materializeRoute(addr rb, route, p.meterRoot, p.meterSchema, rh).code ==
+          ecOk
+        var heard: Heard
+        var id: LogosSubscriptionId
+        check ErrorCode(
+          rh.vtable.subscribe(
+            addr rh, "meter.changed_event", onEvent, addr heard, addr id
+          ).code
+        ) == ecOk
+        for n in 1 .. 3:
+          check callRouteRead(addr rh, 15).code == ecOk
+        if arrives:
+          let all = proc(): bool {.gcsafe.} =
+            {.cast(gcsafe).}:
+              heard.count.load == 3
+          check waitUntil(all)
+          check heard.value.load == 150
+        else:
+          # The provider published three times; a later answer came the same way.
+          check callRouteRead(addr rh, 3).code == ecOk
+          sleep(500 * Slow)
+          check heard.count.load == 0
+        check ErrorCode(rh.vtable.unsubscribe(addr rh, id).code) == ecOk
+        rh.vtable.release(addr rh)
+        rb.vtable.release(addr rb)
 
     test "[RUN-1299] [TRN-0378] [TRN-0379] [TRN-0381] what this Runtime opens to others has a limit for each consumer and one for all: a connect_remote past either is MODULE_ERROR and contacts nobody, one being opened counts, and a place comes back with its end":
       let
