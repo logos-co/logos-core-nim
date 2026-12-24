@@ -518,7 +518,8 @@ about 3 GB of memory.
 
 The `logos.remote.tls-tcp` carrier's library (DECISIONS I99; G323 to G328), under
 `src/logos_core/transport/tls/`: TLS 1.3 only with mutual authentication over TCP, the RFC 9266
-channel binding, the signing seam and P-256 credentials. Nothing runs it yet: the TLS processes that
+channel binding, the signing seam and credentials (P-256 then, ML-DSA-65 since spec revision
+513c8faa). Nothing ran it yet at that step: the TLS processes that
 will (facade and listener processes, logosd's signing service) are steps 5-7a and 5-7b, and no
 deployment enables a remote surface (`daemon/docs/DEPLOYMENT.md` keeps its answers). TRN-0219, TRN-0220,
 TRN-0228, TRN-0233 and TRN-0376 are claimed by `tests/test_remote_tls.nim` (part 5-2b).
