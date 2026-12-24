@@ -4388,5 +4388,118 @@ when defined(posix) or defined(windows):
       check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecNotAuthorised
       d.letGo()
 
+    test "[SPEC RUNTIME §9.3.8, §9.3.16] [IMPL-DECISION G1368] a continued session reports nearly the full validity of a remote-use decision: a fresh one, or the one in force while that is new; without an answer in time it has the one in force, and after a denial there is none":
+      resetFake()
+      defer:
+        resetFake()
+      let (w, s) = nextCaseDir()
+      const ExchangeMs = 15_000 * min(Slow, 4) ## what a renewal may take in all
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(srcFakeCa: true, dstAllowVault: true, srcOpenTimeoutMs: ExchangeMs),
+      )
+      defer:
+        p.finish()
+      defer:
+        release()
+      const
+        ValidMs = 60_000 * min(Slow, 4)
+        Aged = ValidMs div 8 ## more than a tenth of it
+        Within = (when defined(windows): 6_000 else: 2_000) * min(Slow, 4)
+          ## for a renewal without its wait for the authority
+      setScript(allow("remote-use", "c1", validMs = ValidMs))
+      let (d, route) = p.heldRoute("k-fresh")
+      let session = d.held("c1")
+      # Its own decision is good for all of the test: what `forget` leaves are
+      # the evaluations for the session.
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+
+      proc left(rb: ptr LogosRuntimeControlBinding, route, key: string): int =
+        ## `valid_for_ms` of the session that a renewal continued; -1: it did not.
+        let r = rcCall(rb, "renew_route", renewal(key, route))
+        doAssert r.code == ecOk, r.msg
+        let s = LogosNSRuntimeControlRenewRouteResponse.decode(r.bytes).tryGet.session
+        doAssert s.isSome
+        if s.get.kind !=
+            LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_continued:
+          return -1
+        int(s.get.arm_logos_NS_runtime_control_Renewal_session_continued.valid_for_ms)
+
+      sleep(Aged)
+      forget()
+      let fresh = left(addr rb, route, "k-1")
+      check fresh in ValidMs - Within .. ValidMs
+      check asked("c1") == 1
+      let again = left(addr rb, route, "k-2")
+      check again in ValidMs - 2 * Within .. ValidMs
+      check asked("c1") == 1
+
+      sleep(Aged)
+      for n, verdict in [vError, vHang]:
+        checkpoint $verdict
+        setScript(rule(verdict, "remote-use", "c1"))
+        hold()
+        let began = getMonoTime()
+        check left(addr rb, route, "k-3-" & $n) in 1 .. ValidMs - Aged
+        # Half of the exchange's time at most.
+        check (getMonoTime() - began).inMilliseconds < ExchangeMs div 2 + Within
+        check asked("c1") == 2 + n
+        release()
+        check session.call(1) == Opt.some(ecOk)
+
+      setScript(rule(vDeny, "remote-use", "c1"))
+      check left(addr rb, route, "k-4") == -1
+      check session.awaitEnd().isSome
+      check session.call(1) != Opt.some(ecOk)
+      d.letGo()
+
+    test "[SPEC RUNTIME §9.3.8, §9.3.16] [IMPL-DECISION G1368] a prepared renew_route completes within its own time limit while the authority does not answer, and the session goes on":
+      resetFake()
+      defer:
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true, dstAllowVault: true)
+      )
+      defer:
+        p.finish()
+      defer:
+        release()
+      const
+        ValidMs = 60_000 * min(Slow, 4)
+        LimitMs = (when defined(windows): 8_000 else: 3_000) * min(Slow, 4)
+      setScript(allow("remote-use", "c1", validMs = ValidMs))
+      let (d, route) = p.heldRoute("k-limit")
+      let session = d.held("c1")
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      sleep(ValidMs div 8)
+      setScript(rule(vHang, "remote-use", "c1"))
+      hold()
+      var
+        done: Watch
+        call: LogosAsyncCall
+      require prepareOn(
+        addr rb, done, call, LimitMs, "renew_route", renewal("k-limited", route)
+      ) == ecOk
+      call.vtable.submit(addr call)
+      check until(done.returned.load == 1)
+      check ErrorCode(done.code.load) == ecOk
+      call.vtable.release(addr call)
+      check hanging.load == 1
+      release()
+      check session.call(1) == Opt.some(ecOk)
+      check session.ended().isNone
+      d.letGo()
+
   for p in [partyA, partyB, partyC]:
     p.free()

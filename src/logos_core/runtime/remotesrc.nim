@@ -158,6 +158,7 @@ type
     sessionValidForMs: Opt[uint64]
     rev: uint64 ## the route's `rev`
     opening: uint64 ## the claim of an opening
+    decideBy: MonoTime ## `decideBy` of a renewal
     again: bool
       ## the route or the authority changed since the caller looked: it starts over
     gate: ptr CbGate ## a reference the caller drops
@@ -418,6 +419,8 @@ type
     reqId: Opt[uint64]
     route: string ## the route a sent `close_route` names; empty for any other call
     deadline: Opt[MonoTime]
+    limit: Opt[MonoTime]
+      ## the end of the caller's own time, which stays when the call is decided
     response: seq[byte] ## a closed route's, until the engine closed it too
 
   LaneKind = enum
@@ -442,6 +445,7 @@ type
     root: Digest
     bindingBytes: seq[byte]
     respBytes: seq[byte]
+    decideBy: MonoTime ## `decideBy` of a renewal
 
   AuthVerdict = enum ## What an evaluation says of a binding's scope (G574).
     avFailed ## no decision
@@ -904,6 +908,8 @@ proc authorize(
     expectedRoot: Digest,
     bindingBytes: seq[byte],
     fresh = false,
+    route = "",
+    decideBy = Opt.none(MonoTime),
 ): tuple[
   verdict: AuthVerdict,
   issuedAt: uint64,
@@ -912,11 +918,15 @@ proc authorize(
   error: EngineError,
   by: Opt[string],
   seq: uint64,
+  inForce: bool,
 ] =
   ## [SPEC CA §3.7; RUNTIME §9.3.8; PLAN-C1] One evaluation of the consumer's
   ## `remote_use_scope` for exact `bindingBytes`. The outcome decides, never a
   ## code. `by` is the evaluation's decision; none when nothing was evaluated.
-  ## `seq`: the authority changes it is known to be as new as.
+  ## `seq`: the authority changes it is known to be as new as. With `route`,
+  ## for a successor of that route's session [G1368]: `inForce` when the answer
+  ## is the decision the engine has for it already, which it is while that has
+  ## nearly its full validity, or when no other comes by `decideBy`.
   result.seq = r.authSeqAtomic.load(moAcquire)
   let rep = r.engine.call(
     plumbing.Request(
@@ -927,6 +937,8 @@ proc authorize(
       root: expectedRoot,
       payload: bindingBytes,
       rebuilt: fresh,
+      route: route,
+      decideBy: decideBy,
     )
   )
   let decided = rep.answers.len == 1
@@ -942,6 +954,10 @@ proc authorize(
       result.issuedAt = rep.answers[0].issuedAt
       result.until = rep.answers[0].validUntil
       result.grants = rep.answers[0].grants
+    elif rep.remoteUseUntil.isSome:
+      result.inForce = true
+      result.issuedAt = rep.remoteUseIssuedAt
+      result.until = rep.remoteUseUntil
 
 func shown(runtime: string): string =
   ## A Runtime named by a module or a peer, for a diagnostic: the contract lets
@@ -982,7 +998,14 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
       return
     if j.renewSession:
       let a = r.authorize(
-        j.consumer, j.attempt, j.target, j.root, j.bindingBytes, fresh = true
+        j.consumer,
+        j.attempt,
+        j.target,
+        j.root,
+        j.bindingBytes,
+        fresh = true,
+        route = j.route,
+        decideBy = Opt.some(j.decideBy),
       )
       let inst = r.ask(
         SrcMsg(
@@ -1013,7 +1036,7 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
             sessionExpiresAt: inst.sessionExpiresAt,
             sessionValidForMs: inst.sessionValidForMs,
             remoteUseTarget: j.target,
-            remoteUseBinding: j.bindingBytes,
+            remoteUseBinding: (if a.inForce: @[] else: j.bindingBytes),
             remoteUseIssuedAt: a.issuedAt,
             remoteUseUntil: a.until,
             remoteUseGrants: a.grants,
@@ -1912,6 +1935,23 @@ proc completePendingRenewal(
         )
       else:
         r.complete(st, a, enc)
+
+proc decideBy(
+    st: ActorState, p: PendingSessionRenewal, live: LiveRemoteSession
+): MonoTime =
+  ## [IMPL; G1368] Until when the successor the provider accepted waits for a
+  ## fresh `remote_use_scope` decision: half of what is left of the exchange's
+  ## time, of the consumer's own and of the predecessor's, so that it is
+  ## installed and reported within them.
+  var by = p.deadline
+  if live.expiresAtMono.isSome:
+    by = min(by, live.expiresAtMono.get)
+  if p.asyncId.isSome:
+    let a = st.asyncs.getOrDefault(p.asyncId.get)
+    if a != nil and a.limit.isSome:
+      by = min(by, a.limit.get)
+  let now = getMonoTime()
+  now + initDuration(nanoseconds = max(inNanoseconds(by - now), 0'i64) div 2)
 
 proc closeLiveSession(
     r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute, closeRemote = true
@@ -3459,6 +3499,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
                 r.closeLiveSession(st, sr, closeRemote = true)
                 r.completePendingRenewal(st, p, notContinuedOutcome())
                 return true
+              let decideBy = st.decideBy(p, sr.live)
               if p.reply != nil:
                 answer(
                   p.reply,
@@ -3474,6 +3515,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
                     root: sr.targetRcRoot,
                     bytes: baseBytes,
                     bytesB: sr.live.invBindingBytes,
+                    decideBy: decideBy,
                   ),
                 )
               elif p.asyncId.isSome:
@@ -3493,6 +3535,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
                       revision: act.revision,
                       targetExpiresAt: act.expiresAt,
                       respBytes: baseBytes,
+                      decideBy: decideBy,
                     )
                   )
                 else:
@@ -4081,6 +4124,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     if a.timeoutMs.isSome:
       let ms = int64(min(a.timeoutMs.get, uint64(high(int64) div 2_000_000)))
       a.deadline = Opt.some(m.deadline + initDuration(milliseconds = ms))
+      a.limit = a.deadline
     m.flag = true
     if r.waitsForAuthority(st, b, m):
       return true
@@ -5283,8 +5327,16 @@ proc interceptRcResponse(
   if not ans.ok:
     return err(ans.failure)
   if ans.flag and bare == "renew_route":
-    let auth =
-      r.authorize(consumer, attempt, ans.textB, ans.root, ans.bytesB, fresh = true)
+    let auth = r.authorize(
+      consumer,
+      attempt,
+      ans.textB,
+      ans.root,
+      ans.bytesB,
+      fresh = true,
+      route = ans.textA,
+      decideBy = Opt.some(ans.decideBy),
+    )
     let inst = r.ask(
       SrcMsg(
         kind: smInstallRenewal,
@@ -5316,7 +5368,7 @@ proc interceptRcResponse(
           sessionExpiresAt: inst.sessionExpiresAt,
           sessionValidForMs: inst.sessionValidForMs,
           remoteUseTarget: ans.textB,
-          remoteUseBinding: ans.bytesB,
+          remoteUseBinding: (if auth.inForce: @[] else: ans.bytesB),
           remoteUseIssuedAt: auth.issuedAt,
           remoteUseUntil: auth.until,
           remoteUseGrants: auth.grants,

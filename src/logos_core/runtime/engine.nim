@@ -4484,6 +4484,9 @@ proc decideDetached(
   inc st.nextPending
   p.id = st.nextPending
   p.deadline = getMonoTime() + st.evaluationDeadline
+  for q in reqs:
+    if q.decideBy.isSome:
+      p.deadline = min(p.deadline, q.decideBy.get)
   st.pendings[p.id] = p
   for (i, bytes, cacheable) in toEval:
     st.startEval(p, i, bytes, cacheable)
@@ -15158,13 +15161,49 @@ proc hostedReleased(st: State, q: Request) =
 
 # Route handles ------------------------------------------------------------------
 
+proc remoteUseInForce(st: State, q: Request, consumer: string): Opt[Reply] =
+  ## [SPEC RUNTIME §9.3.16 l.3614; G1368] The validity of the decision under
+  ## which the route `q` names is used, when it is for the address `q` names and
+  ## nothing has put it in doubt: never more than what either clock leaves.
+  let r = st.srcRoutes.getOrDefault((consumer, q.route))
+  if r.isNil or r.isTerminal or not r.authority or r.reauth != raNone or r.signerEnded or
+      r.remoteUseTarget != q.instance or r.remoteUseBinding != q.payload or
+      r.remoteUseUntil.isNone or r.remoteUseMono.isNone or r.remoteUseExpired or
+      r.remoteUseOver(st.wallNow, st.monoNow):
+    return Opt.none(Reply)
+  let left = min(
+    r.remoteUseUntil.get - st.wallNow,
+    uint64(r.remoteUseMono.get - st.monoNow) div 1_000_000,
+  )
+  Opt.some(
+    Reply(
+      remoteUseIssuedAt: r.remoteUseIssuedAt,
+      remoteUseUntil: Opt.some(st.wallNow + left),
+    )
+  )
+
+func nearlyFull(inForce: Reply, wallNow: uint64): bool =
+  ## [IMPL; G1368] No more than a tenth of the decision's validity has passed.
+  let until = inForce.remoteUseUntil.get(0)
+  until > wallNow and until > inForce.remoteUseIssuedAt and
+    (until - wallNow) >= (until - inForce.remoteUseIssuedAt) div 10 * 9
+
 proc connectRemoteAuth(st: State, q: Request) =
   ## [SPEC CA §3.7; RUNTIME §9.3.8; PLAN-C1] Checks the consumer's attempt and
   ## evaluates one exact `remote_use_scope` for `q.payload` (canonical
   ## `remote_binding_input`) targeting `q.instance`. The decision is in `answers`.
+  ## With `q.route`, for a successor of that route's session [G1368]: the
+  ## decision in force is the answer, in `remoteUseUntil`, while it has nearly
+  ## its full validity, and when none comes by `q.decideBy`.
   let x = st.caller(q).valueOr:
     q.reply.answerError(error.code, error.message)
     return
+  let renews = q.route.len > 0
+  if renews and (st.op.isNil or st.op.passes == 0):
+    let inForce = st.remoteUseInForce(q, x.id)
+    if inForce.isSome and inForce.get.nearlyFull(st.wallNow):
+      q.reply.answer(inForce.get)
+      return
   let d = st.decide(
     [
       AuthzRequest(
@@ -15176,10 +15215,17 @@ proc connectRemoteAuth(st: State, q: Request) =
         binding: q.payload,
         contract: @(q.root),
         fresh: q.rebuilt,
+        decideBy: q.decideBy,
       )
     ]
   ).valueOr:
     return
+  if renews and d[0].outcome in {azEvaluationFailed, azRefused}:
+    # [SPEC RUNTIME §9.3.8 l.2840] No answer withdraws nothing.
+    let inForce = st.remoteUseInForce(q, x.id)
+    if inForce.isSome:
+      q.reply.answer(inForce.get)
+      return
   if not d[0].allows:
     q.reply.answer(Reply(error: Opt.some(notAuthorised()), answers: d))
     return

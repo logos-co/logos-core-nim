@@ -1556,8 +1556,8 @@ type
     generation*: uint64 ## rqAuthorityState: the binding generation
     remoteUseIssuedAt*: uint64
     remoteUseUntil*: Opt[uint64]
-      ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: the validity of the
-      ## remote_use_scope decision that admitted the dial
+      ## [SPEC RUNTIME §9.3.8] rqConnectRemoteAuth with a route: the validity of
+      ## the remote_use_scope decision in force on it (G1368)
     capture*: CallCapture
       ## rqRc, rqRcPrecheck: what the applied Runtime Control decision
       ## requires the caller to record (`callaudit.nim`); empty: nothing
@@ -1726,6 +1726,8 @@ type
     authSeq*: uint64
       ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: the authority changes the
       ## remote_use_scope decision is as new as (`RemoteSrcHooks.authorityChanged`)
+    decideBy*: Opt[MonoTime]
+      ## [G1368] rqConnectRemoteAuth: when its answer is needed at the latest
     packagePin*: PackagePin ## [5-8 D1(b)] rqSetPackagePin: exact package pin
     persistentState*: bool
       ## [5-8 D1(b)] rqSetPackagePin, rqRegisterDeclaration: fresh state assignment

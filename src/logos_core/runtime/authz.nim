@@ -25,7 +25,7 @@
 
 {.push raises: [].}
 
-import std/deques
+import std/[deques, monotimes]
 import results
 from ../permissions import PermissionSetting
 
@@ -112,6 +112,9 @@ type
     renewal*: bool
       ## [SPEC CA §5.1 l.569-570] an execution decision asked again for an
       ## execution that is already running (`execution_renewal`)
+    decideBy*: Opt[MonoTime]
+      ## [IMPL; G1368] when the asker needs the answer, if that is before the
+      ## evaluation deadline
     delivery*: bool
       ## [IMPL; G1361] a subscriber's authority to receive one event, asked as it is
       ## published: the publishing thread waits for the answer
