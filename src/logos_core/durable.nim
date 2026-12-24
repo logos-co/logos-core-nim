@@ -34,6 +34,8 @@
 {.push raises: [].}
 
 import std/[os, strutils]
+when defined(lcnTestHooks):
+  import std/atomics
 import results
 
 when defined(posix):
@@ -285,11 +287,40 @@ proc removeIfPresent*(path: string): Result[void, string] =
 
 # Writing --------------------------------------------------------------------------
 
+when defined(lcnTestHooks):
+  var
+    flushDelayMs: Atomic[int]
+    refusedWrites: Atomic[bool]
+    writesBegun: Atomic[int]
+
+  proc setFlushDelayForTests*(ms: int) =
+    ## A slow medium: each of the two flushes of `writeAtomic` takes `ms`
+    ## longer. 0 turns it off.
+    flushDelayMs.store(ms)
+
+  proc refuseWritesForTests*(on: bool) =
+    ## While `on`, `writeAtomic` fails and leaves the file as it is.
+    refusedWrites.store(on)
+
+  proc writesForTests*(): int =
+    ## The `writeAtomic` calls begun so far in this process.
+    writesBegun.load
+
+  proc delayFlushes() =
+    let ms = flushDelayMs.load
+    if ms > 0:
+      sleep(2 * ms)
+
 proc writeAtomic*(dir, name: string, data: openArray[byte]): Result[void, string] =
   ## Replaces `dir/name` with `data`, durably: after a crash the name holds
   ## the old bytes or the new ones, never a mix.
   let path = dir / name
   let tmp = path & TmpSuffix
+  when defined(lcnTestHooks):
+    writesBegun += 1
+    delayFlushes()
+    if refusedWrites.load:
+      return err("a test refuses the write of " & path)
   when defined(posix):
     let fd =
       posix.open(cstring(tmp), O_WRONLY or O_CREAT or O_TRUNC or O_CLOEXEC, 0o600)

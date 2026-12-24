@@ -383,6 +383,30 @@ proc stopping(e: Engine, instance: string, t: var Thread[(Engine, string)]): boo
       e.view(instance).tryGet.state == msStopping
   )
 
+proc occupyOn(arg: (Engine, int)) {.thread.} =
+  arg[0].occupyForTests(arg[1])
+
+proc requestShutdownOn(e: Engine) {.thread.} =
+  e.requestShutdown()
+
+proc shutdownInOnePass(e: Engine) =
+  ## Requests the shutdown between two messages that keep the Runtime
+  ## thread busy: the first until the others are sent, the second for as long as
+  ## destroys take that wait for nothing. So their ends are handled in the pass
+  ## that began the stops.
+  var
+    before, after: Thread[(Engine, int)]
+    asked: Thread[Engine]
+  createThread(before, occupyOn, (e, 150 * Slow))
+  sleep(50 * Slow)
+  createThread(asked, requestShutdownOn, e)
+  sleep(30 * Slow)
+  createThread(after, occupyOn, (e, 60 * Slow))
+  # One by one: `joinThreads` would copy them while they run.
+  joinThread(before)
+  joinThread(asked)
+  joinThread(after)
+
 proc finish(e: Engine) =
   clientDestroyGate.store(false)
   slowGate.store(false)

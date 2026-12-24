@@ -17542,8 +17542,12 @@ when defined(lcnTestHooks):
     ## `q.generation` milliseconds; the caller keeps it above the authority's
     ## evaluation deadline (C34(a)), as the configuration would.
     ## `holdHellosForTests`: Hellos wait unjudged while the hold is on; its end
-    ## judges the ones still open, in order.
+    ## judges the ones still open, in order. `occupyForTests`: the Runtime
+    ## thread does nothing else for `q.generation` milliseconds.
     case q.reason
+    of "occupy":
+      sleep(int(q.generation))
+      q.reply.answer(Reply())
     of "hold-hellos":
       st.holdHellos = q.generation != 0
       if not st.holdHellos:
@@ -21362,6 +21366,12 @@ when defined(lcnTestHooks):
     if r.error.isSome:
       return err(r.error.get)
     ok()
+
+  proc occupyForTests*(e: Engine, ms: int) =
+    ## Test hook: the Runtime thread is busy for `ms` with this one
+    ## message, so what is sent meanwhile is handled in the same pass of its loop.
+    discard
+      e.call(Request(kind: rqTransportHook, reason: "occupy", generation: uint64(ms)))
 
   proc breakMemberCarrierForTests*(
       e: Engine, instance: string
