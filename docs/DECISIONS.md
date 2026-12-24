@@ -5117,11 +5117,11 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - Every evaluation under way at that moment, for whatever operation, is stale and made again (CAP-0343), as after a
     policy change. It may have read the withdrawn signer, and its allow would also have entered the decision cache,
     which the withdrawal had cleared for the instance just before.
-  - **A failed evaluation ends such a route at once**, with `authority-revoked`, and its sessions with it. This is the
-    regular case: an instance without a signer has a missing fact, so an authority whose rules name signers answers
-    `authority-unavailable` and not a deny (G727), and the signer cannot come back while the instance runs. A local
-    route ends the same way. It holds for the routes the function queued, until their next allow. After a policy change
-    or a grant's end a failed evaluation still leaves the route, unusable.
+  - **A failed evaluation ends such a route at once**, whatever made it fail, with `authority-revoked`, and its sessions
+    with it. This is the regular case: an instance without a signer has a missing fact, so an authority whose rules name
+    signers answers `authority-unavailable` and not a deny (G727), and the signer cannot come back while the instance
+    runs. A local route ends the same way. It holds for the routes the function queued, until their next allow. After
+    a policy change or a grant's end a failed evaluation still leaves the route, unusable.
   - An evaluation of a queued route that began before does not count for it, whatever it answers: it may fail for
     another reason than the signer. A new one is started.
   - **What changed with it:** the function answers without waiting for the remote routes, which are unusable
@@ -5635,10 +5635,11 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   judged for the remote side before its record was in it, was dropped, and then swallowed every later one.
 - **Allowed subscribers** get one hint for each list in an interval, and cost one evaluation in each validity period.
 - **What is kept because of strangers** has a limit each, and three things are smaller or apart now:
-  - a stranger's ended route keeps the root and the module of its contract, for `list_routes`; the names of its methods
-    and events, most of what it held, go with its last use. A module's route keeps them: a call prepared on a handle may
-    be submitted after the handle's release (RUNTIME §4.1, RUN-0809), and is told that the route has ended. (Until
-    the end round of 2026-12-24 every route lost them, and such a call got `METHOD_NOT_FOUND`: `test_async`);
+  - a stranger's ended route keeps the root and the module of its contract, for `list_routes`; the names of its
+    methods and events, most of what it held, go with its last use. Any other route keeps them: a call that a module
+    prepared on a handle may be submitted after the handle's release (RUNTIME §4.1, RUN-0809), and is told that the
+    route has ended. (Until the end round of 2026-12-24 every route lost them, and such a call got `METHOD_NOT_FOUND`:
+    `test_async`, and `test_async_lt` for the linked path);
   - the Runtime's own answers, kept for its embedder (`answers`, 4,096), are kept apart for strangers (as many as
     `diagnostics_kept`), so that these drop nobody else's;
   - an audit record in a full segment that is on disk is no longer held in its encoded form beside the decoded one.
@@ -13651,6 +13652,382 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   until logosd's D1 and D2 change them.
 - **Status:** written on logos-basecamp `p1/presentation-profile` 05e839c3 (local, not pushed).
 
+### G1369 — Opening anything under Open Admission needs the operator's rule
+- **Kind:** Owner, 2026-12-23 ("Require a rule") · **Specs:** RUNTIME §9.3.9; BCP l.383; CA §3.3. **Reports:** A1, G1, G2, O7.
+- **Decision:** logosd lets its socket enable a listener or an export under a `logos.remote.open.*` profile, or turn the
+  Runtime-wide Open Admission switch on, only when the operator's own rules hold an allow rule
+  - whose subject is exactly the `logosctl` instance (`instances: ["logosctl"]`, no other field),
+  - without a commitment requirement,
+  - with a `runtime-control` pattern whose `methods` list names the method: `set_remote_listener` for a listener and for the
+    switch, `set_provider_export` for an export. An export's pattern may select its provider with `targets.instances`; a
+    listener's may select nothing (CA l.343-349).
+  Nothing else counts: no rule without a `methods` list, no pattern that lists `events` beside it (in the authority it covers no
+  method request), no subject by module, no empty subject, no deny, no rule for another instance. A method may be named by name or by root, as the policy allows it everywhere.
+- **Where:** the rules are those of the configuration logosd last loaded or wrote, read under the manager's lock, before the
+  Runtime Control call. The call still goes to the Capability Authority, so an operator deny rule wins. The refusal is
+  NOT_AUTHORISED and shows the rule and the offline way.
+- **What needs it:** `enabled: true` under such a profile, whatever the record was. `enabled: false`, the switch's `off`, and
+  every change of a mutually enrolled listener or export need no rule. A plain Runtime Control request over the socket for one
+  of the two methods is held to the same rule.
+- **One command:** `set-listener` and `set-export` replace `persist-remote-listener|export`: decide, apply through Runtime
+  Control, then persist. No command writes an enabled Open Admission record on its own. When the record cannot be persisted,
+  the live change stays and the answer says so.
+- **Runtime Control over a listener:** `enable` and `set` keep the listener's `runtime_control_enabled` unless
+  `--rc-enabled` or `--no-rc-enabled` is given; the value kept is the Runtime's own record, found through every page of
+  `list_remote_listeners`, else, when the Runtime does not say, the configuration's; a new listener has it off (N2).
+- **Tests:** `test_operator_rules`, `test_live_rules`.
+
+### G1371 — The Open Admission switch is stored
+- **Kind:** IMPL · **Specs:** RUNTIME §9.3.9. **Reports:** B3, N3. Uses G1365.
+- **Decision:** `remote.open_admission_enabled` in `logos-core-nim.daemon-config.v1`, absent for on, only with `remote.enabled`.
+  The name differs from `remote.open_admission` in the host configuration, which is the table of limits (G1355 to G1361) and
+  which `daemon-config.v1` does not have.
+  `logosctl remote open-admission on|off` turns the switch and stores it. A start sets a stored `off` before any listener
+  opens, and fails when it cannot.
+  - The Runtime comes first, so that `off` takes effect whatever the file holds. When the value cannot be stored, it holds for
+    this run and the answer is an error that says so.
+  - The switch is read back: another value than the one asked for is an error.
+  - `status` shows the switch now and what the next start sets.
+- **Tests:** `test_live_rules`, `test_daemon_config`.
+
+### G1372 — A live change of remote trust is asked of the authority, against the accepted state
+- **Kind:** Owner, 2026-12-23 (W2) and IMPL · **Specs:** CA §3.4; RUNTIME §9.3.7; TRANSPORT §8.4. **Report:** A2. Uses G1363, G1364.
+- **Decision:** `reload-remote-trust`, and with it `remote trust anchor|enroll|import` while logosd runs, compares the new input
+  with the mark, not with the file, and asks for each record that changes, as the `logosctl` instance, before anything is
+  written: nothing to active: `provision`; active to another active: `refresh`; anything to another revoked: `revoke`; revoked
+  or a conflict to active: `provision`; the same record and a change of the anchors alone: nothing. One denial refuses the
+  whole input, names the change, the rule and the offline way, and changes nothing.
+  - **A new key** in an active record needs `provision` in addition to `refresh`: a key is what the peer is trusted by. An
+    overlap `[old, new]` holds a new key. The two-step way, first the anchor's certificate, then the record, ends at the same
+    question, since the mark keeps the keys. Dropping a key, another anchor id, or a new certificate for the same key is
+    `refresh` only.
+  - **By default** (`remote.enabled`) S3 allows `refresh` and `revoke` to the `logosctl` instance for any Runtime, and never
+    `provision`.
+  - **[IMPL]** One evaluation per question, so that the refusal names the change. A record that makes a conflict at the same
+    revision is asked for as what it holds.
+  - **After a failure:** nothing goes back (G1364); the answer says what the file holds and what the Runtime has of it.
+- **Key rotation** therefore needs the operator's `provision` rule or a stopped logosd (`DAEMON.md` §6a).
+- **Tests:** `test_remote_trust` (the table), `test_live_rules`, `test_live_admin`.
+
+### G1373 — No live command gives `logosctl` itself more control authority
+- **Kind:** Owner, 2026-12-23 (W1, "Yes, restart needed") · **Specs:** BCP l.364-365, l.387; CA §3. Extends G729.
+- **Decision:** a live change of the operator's rules is refused, NOT_AUTHORISED and nothing changed, when it adds or widens an
+  allow or an issue rule that can apply to the `logosctl` instance (by instance, by its module, or with no subject; for an issue
+  rule also as the one who gets the grant) and holds a `runtime-control`, `remote-trust` or `permission` pattern. It is made
+  offline: stop logosd, edit `policy.rules`, start it. Rules G1369, G1372 and G729's would otherwise be worth nothing, since the
+  socket could add them.
+  - **Wider is what is not shown to be equal or narrower:** each `runtime-control` and `remote-trust` pattern, one method at a
+    time, must be within one pattern of one earlier rule that applies to `logosctl`. A commitment requirement that is not the
+    same, a removed `methods` list, a longer one, another target all count as wider; so does a target of modules alone after an
+    earlier target that names another fact or none, which in the authority covers no request that names a module. A rule that
+    becomes the exact rule of G1369 counts as wider too, also when a broader one allowed the method before. Rules are compared as
+    decoded; the decoder refuses a rule with an unknown field.
+  - **A permission is compared with the starts beside it.** The authority allows a start with a permission only when one rule
+    holds both scopes, and permits a grant only when one issue rule holds all of its scopes. So a rule that holds a
+    `permission` pattern must fit into one earlier rule as a whole: every permission within it, every `module-execution`
+    pattern equal, and its other patterns named above within that same rule. The same permission beside another start, a
+    permission moved from one rule to another, and two such rules made one all count as wider. The last is stricter than the
+    authority needs; it is made offline like any other.
+  - **A deny rule** that covers `logosctl` widens what it may do when it is removed or narrowed, so that is refused live too,
+    unless another deny rule is shown to refuse the same (planning's reading).
+  - **Stays live:** taking such an allow or issue rule away or narrowing it, sending the same rules again, a `replace` that
+    keeps the ones that are there, and every change that does not touch `logosctl`.
+- **Not refused:** taking away an allow rule with a commitment requirement, while another rule still allows the call, lifts the
+  requirement, since the authority joins those of every rule that allows. It loosens what is recorded, not what is allowed.
+- **`group set-controls`** needs no rule of its own: a member runs under its group's controls only when they are equal to or
+  narrower than its own saved settings and than what the authority allowed for that start.
+- **Limit:** the decision is about the `logosctl` instance. A live rule can still allow another module the same Runtime Control
+  calls, and a module that the holder of the socket installed and started then makes them (`DEPLOYMENT.md` §17 says so).
+  Amended by G1393: for three of the methods no live rule can.
+- **Tests:** `test_operator_rules`, `test_live_rules`.
+
+### G1374 — A package trust change never goes back
+- **Kind:** IMPL, amends G966 · **Specs:** PM §4.1 l.407-410; TRANSPORT §8.4 as the model. **Reports:** B1, O2.
+- **Decision:** with the Package Manager stopped: `trust.cbor`, `trust-mark.cbor`, both durable; then
+  `runtimeInvalidatePackageTrust`; then the Package Manager's protected input; then its start. The same order for additions.
+  Before the file is written a failure changes nothing and the Package Manager starts again. After it nothing goes back: a
+  withdrawn signer is never trusted again because a later step failed. The Package Manager stays stopped, `module start` of it is
+  refused, and the answer says what the file, the mark, the Runtime and the Package Manager have. The same reload again goes on
+  from there; so does a restart of logosd. A start of the Package Manager through the socket and a trust reload take turns.
+- **Continued execution** (PM l.407-408): only rules that select by signer react to a withdrawal (`DEPLOYMENT.md` §1).
+- **Tests:** `test_live_admin` (a withdrawal that fails at each step), `test_ctl_extensions`.
+
+### G1375 — What a failed live change says
+- **Kind:** IMPL · **Specs:** —. **Reports:** B5, O1, O5, O6, N5, N6.
+- **Decision:** a live change that the Runtime refuses is taken back. When a step of that fails too, the answer says so first
+  (a long answer is cut at its end), with what the file holds and what the next start applies, and then the reason of the refusal.
+  - After a failed restore of `daemon-config.cbor`, by `reload-package-catalog` too, the refused change stands in the file and
+    logosd does not have it. Every later live change answers a conflict that names it, until the file is put back or logosd
+    restarts.
+  - `policy show`, `orchestration show`, `remote facade ls` and `remote node ls` read the configuration, so they answer the same
+    conflict when the file is not the one logosd last loaded or wrote, also after an edit by hand: what it holds is not in force.
+    `remote listener|export ls` and `policy revision` ask the Runtime, and `remote open-admission status` names the file's value
+    as what the next start sets.
+  - `group delete` fails when the policy could not be refreshed after it. The group stays deleted.
+  - `ExposureSink` takes the new digests only after its file is written, and holds them in shared memory without the
+    garbage-collected heap, since other threads replace them.
+- **Tests:** `test_live_rules`, and `test_live_admin` for the catalog, with the fault steps of `livefaults.nim` (`lcnTestHooks`
+  builds only).
+
+### G1376 — lcn_call's node table is the newest one
+- **Kind:** IMPL, amends G569 · **Specs:** CONFIG §4. **Report:** N4. Uses G1366.
+- **Decision:** a change of `remote.nodes` writes the configuration, and under the same lock stages `lcn_call`'s settings in the
+  Runtime for its next start, also one that the orchestrator makes after a failure. Then one push at a time carries the table as
+  the configuration has it when the push's turn comes, so the last push carries the last change. A crash of logosd between
+  the two leaves the newer configuration, which its next start stages. `sync-nodes` refuses a table that names a node twice.
+  `lcn_call` answers a command that failed at once also when the request came without output descriptors, as this one does: it
+  used to wait for a reader until logosd gave up.
+  - A push carries only what logosd itself wrote: a file edited by hand, or one that holds a refused change, waits for logosd's
+    next start, also when `lcn_call` starts again meanwhile.
+- **Limit:** a change that comes while the orchestrator is starting `lcn_call` again can miss both ways: the start took the
+  settings before the change, and the push finds no `lcn_call`. The command then answers `live_pushed: false`, and the next push or
+  start brings the table.
+- **Tests:** `test_live_rules` (two changes at once; `lcn_call` killed and started by the orchestrator; a file edited by hand),
+  `test_lcn_call`.
+
+### G1377 — A live change of the start list stops nothing that runs
+- **Kind:** IMPL · **Specs:** CA §8 l.945-955; RUNTIME §3.6. **Report:** N1. Uses G1367.
+- **Decision:** S2 names the instances of the orchestrator's start list, and, until logosd restarts, those that a live change took
+  off it. A module ends when no rule allows its start any more, and `orchestration remove-start` is about later starts. The
+  orchestrator starts only what its own settings list, so the longer list gives it no start that it makes.
+- **Limit:** the instance stays in the rule after it stopped, until logosd restarts.
+- **Tests:** `test_live_admin` (`meter-1` keeps its process through every group and orchestration change), `test_daemon_config`.
+
+### G1378 — A slow start of a host-group member is not a crash
+- **Kind:** IMPL, amends G1245, G1246 · **Specs:** RUNTIME §3.4 l.628-633, §9.3; `[AMEND BCP §5.4]`. **Report:** `test_host_groups-tsan`,
+  GRP-06a, under load.
+- **Decision:** the group recovery coordinator has no time limit of its own for a start. It waits for as long as the Runtime says
+  `loaded`, and counts a failure only when the Runtime reports `error` or the group's host ends. `recover_module` is asked in waits
+  of 1 s, since its answer comes when the start has ended; `RcCallTimeoutMs` stays for the Runtime's own answers.
+  - `startup-timeout` counts. The Runtime ends the group's host with it (`endHost`), so every member goes down each time: a member that
+    never starts must reach quarantine as one that crashes does. The operator sets the deadline (`runtime.startup_deadline_ms`).
+  - Each failure (execution revision) counts once; a member that failed while the host lived counted twice. A start that was refused
+    or not accepted counts nothing, nor do `authority-evaluation-failed`, `authority-expired` and `prerequisite-unavailable`, which
+    are tried again. A stop of the member, the group or logosd ends the wait.
+- **A host's end is the group's:** the coordinator reads the host's status first and its members one by one after it. A host that ended
+  in between showed as a live host with a failed member: the member was charged, and quarantined at a low `quarantine_after`, for a
+  crash that was not its own, before its bootstrap member was back. The Runtime reports a host's end before any member shows it
+  (G1248), so a pass that finds such a report waiting decides nothing and the next pass counts one crash of the group. The fault is
+  older than this work; a slow Windows run of GRP-06c showed it.
+- **Nothing starts beside a host that is ending:** the Runtime ends the host in the step that reports `startup-timeout`, and the host is
+  gone a little later. In between the member was started again without its bootstrap member; the next timeout then ended the bootstrap
+  member's start and was charged to it (`bootstrap_crashes`, which leads to `exhausted`). The coordinator waits for the Runtime's
+  report of the host's end, whatever the status says (the host reads as gone a little before that report), then reads the group again.
+  The wait is at most 10 s and once for each such failure; it is the one worker that waits, so another group's recovery waits with it. The code path is older than this work too; it needs load to show (GRP-06d: 11 of 24 runs, six at once on
+  four CPUs; 0 of 30 after the fix).
+- **Repeats:** a `recover_module` without an answer after 1 s is sent again, with no top. A repeat never starts a second recovery: it
+  joins the one that waits for its package handoff or the authority's decision, and once the start is accepted or refused, its
+  execution revision is stale. Each holds one waiting call until then: at most one for each second of the startup deadline (the
+  bound of the handoff) and of the authority's evaluation deadline (5 s), so about 125 by default.
+- **Limit:** one worker thread serves all groups, so a slow start holds the recovery of another group. The bound is the Runtime's
+  startup deadline for each member, and members that start slowly one after the other add up. The deadline is the operator's
+  (`runtime.startup_deadline_ms`, a `uint32`); 120 s is only the default. A worker for each group is work of its own.
+- **Tests:** `test_host_groups` GRP-06c (65 s in `_MODULE_init`: ready, nothing counted; a stop during it), GRP-06d (a start past the
+  deadline: quarantined after exactly `quarantine_after` of them), GRP-06a (a real crash still quarantines), `[G1378] a host that ends
+  while recovery reads its members …` (the test step `group-hold` opens the window), and
+  `[G1378] a start that timed out waits for the report …` (a coordinator driven by the test, against a Runtime where the host reads as
+  gone; the window itself lies inside core and cannot be opened from outside).
+
+### G1382 — `logosctl` writes what was typed, or refuses
+- **Kind:** IMPL · **Specs:** ours (the CLI). **Reports:** A1, N2, B4, C2, C3, C7 of the check of phases 3 and 4.
+- **Decision:** one table (`logos_daemon/ctloptions.nim`) says for every command, online and offline, how many words follow it
+  and which options it reads; three smaller ones say what each kind of rule, each kind of scope in a rule, and each kind of
+  scope in a grant reads. Refused, exit 1 and nothing written or sent: an unknown option, one the command (or that kind of rule
+  or scope) does not read, a word too many, a value on a flag (`--allow-all=false`), a single value given twice, an option
+  beside the `@FILE` that replaces it, two options that exclude each other, an option without the one it belongs to.
+  - **The table fails closed.** A command that is not in it cannot be called, and an option that is not in its row cannot be
+    given. In a build that is not a release `logosctl` stops when a command reads an option its row lacks, or leaves a given one
+    unread; the suites run such a build. The usage text and the table are compared both ways by a test.
+  - **One, not the first of several.** Where a command can use one value of a list, two are refused: `--remote-runtime` of a
+    `runtime-control` or `module-execution` grant, and `--host-program` of `daemon config merge`. Before, the first alone was
+    written, without a word.
+  - **Numbers** that do not fit their field are refused, never cut. A JSON number from 2^63 to 2^64-1 stays a number (it became
+    a text), and a larger one is refused.
+- **Changed for users:** what was ignored before is now an error. `package` refuses `--progress`, `--to` and `--even-if-held`
+  through the table, so with its words. All calls in the documentation, in the suites, and those that Basecamp, `logos-qt-host`
+  and `lcn-node` build were checked against the table: only the calls named in G1384 change.
+- **Not covered:** a key given twice in a JSON text (the parser keeps the last one).
+- **Tests:** `test_ctl_options` (`ctl_options.table`, and the program itself for each case of the report).
+
+### G1383 — A permission without a limit is the word `any`
+- **Kind:** IMPL · **Specs:** CA §3.4 l.398-413, §3.5 l.426-437. **Reports:** A2, N7.
+- **Decision:** for `net-listen`, `net-outbound`, `process-spawn` and `resources` empty constraints allow everything. So
+  `permissions encode NAME`, the inline form, a bare `--permission NAME`, `{}` and an empty specification are refused, and
+  `any` writes them. A key that a specification does not know, a limit that is another permission's, and options beside `--spec`
+  are refused too. `host-ambient` and `display` stay as they were: a bare name writes `{}`.
+  - **In a policy rule** `NAME=any` writes a pattern without `constraints`, which is any value; in a grant, which is exact, it
+    writes `{}`.
+  - **[IMPL]** An `@FILE` that holds `{}` is taken: a file is what was typed. So is CBOR in hex, which only `module
+    configure-install` reads.
+  - **Whose name it is.** A permission belongs to whoever defines it, and the Capability Authority refuses an unknown one (CA
+    §3.5 l.433-437); `logosctl` can also be older than the logosd that it asks. So a full name that is none of the eight above
+    is passed on as it was typed: with empty constraints when it stands alone, with those of `=@FILE`, or in a rule with `=any`.
+    What checks the request or the file answers for it. `logosctl` itself refuses two things: limits in the short form for
+    such a name, because it cannot encode them (it names `=@FILE`), and a short name, one without a dot, that is none of the
+    eight, with the eight in the message. No name of somebody else gets `logos-core-nim.` in front any more, in a message or in
+    a request. `permissions encode` writes limits, so it refuses each name whose limits it does not know.
+  - **Every command that takes a permission reads it the same way:** `permissions set`, `group create` and `set-controls`,
+    `module configure-install` (it had a reader of its own: a bare `net-outbound` was sent as no limit, and a short name as it
+    was), `policy add-rule`, `policy remove-rule`, `grant issue`, `daemon config add-module` and `add-group`.
+  - **What the answer says of empty constraints** (in `notes`). For a full name that is none of the eight: the name, that it was
+    given empty constraints, and that whoever defines the permission says what they allow; not the word `any`, whose meaning
+    there `logosctl` cannot know. For the four that need the word, when the empty map came from `=@FILE` or in hex: "without a
+    limit allows everything"; it goes on, because somebody wrote it on purpose, and `any` has no such note. A refusal by logosd
+    has the notes as well, in the same place (`result.notes`): RUN-0892 names no permission, and this does. What `logosctl` or
+    the loader of a file refuses has none, because nothing went out. **Narrow reading:** the array of `permissions set INSTANCE
+    @FILE`, a group's `@FILE` and `@RULE` are files that somebody wrote whole, so they have no note.
+  - **In a grant** the answer is `lcn_call`'s, made from the scopes. They hold the same `{}` for `any` and for a file, so a
+    grant without a limit has the note in both cases; a grant that is refused has none.
+  - **A deployment's permission without a dot** is allowed (CA §3.5 l.434-435 only bars `logos.`), but no option takes it: it reads
+    like a mistyped short name. `@FILE` and `@RULE` carry it.
+- **Tests:** `test_ctl_options` (`ctl_options.permissions`), `test_ctl_builders`, `test_live_admin` (a foreign name in each
+  family, answered by logosd), `test_logosd_pkg_selection` (as it was).
+
+### G1384 — Everyone, every module and no longest validity are words
+- **Kind:** IMPL · **Specs:** CA §3.1, §4. **Reports:** N3, N5.
+- **Decision:** a subject that is missing is refused: `--subject-any` says everyone, for every kind of rule, deny included. A
+  rule for a start or a stop needs targets or `--target-any`; `revoke`, and
+  `inspect` of grants and audit records, need whose, or `--target-any`; an issue rule
+  needs who may get the grant (`--recipient-*`, `--recipient-self` or `--recipient-any`) and the longest validity (`--ttl
+  DURATION` or `--ttl any`). An issue rule has two sets of targets: `--target-*` say what its scope covers, `--recipient-*` who
+  may get the grant. Before, one option filled both.
+  - **Without a word (narrow reading), and said by the answer.** Four places keep their widest meaning when an option is left
+    out (a fifth is that of empty permission constraints, G1383): a start without `--mode` or `--placement` is for every mode and placement, `direct` and `process` included; a
+    `provider-access` scope without a provider, a method or an event option is for every one of them; a grant without
+    `--expires-in` never expires; and a grant reads a missing provider, method or target as a rule does (a `runtime-control`
+    scope without a target is for every module). One width follows from what a scope holds and is named too: a `runtime-control`
+    scope with methods and no event list holds every Runtime Control event (CA §3.2; G1386). These are ordinary forms, so no new word is asked for. The answer to `policy
+    add-rule` (allow and issue) and to `grant issue` names each of them in `notes`, as `note:` lines in text
+    (`logos_daemon/scopenotes.nim`). A deny rule has none: one that names less refuses more.
+  - **Another Runtime is reached under `remote-use`.** Since core `0ccdbf7f` the Runtime asks for remote use, with the address,
+    before it reaches another Runtime; no request is for control of one any more. So `--scope runtime-control --remote-runtime R`
+    is refused in an allow and an issue rule, and in a grant, and the text gives the form that works: `--scope remote-use
+    --remote-runtime R --address HOST:PORT`. In a deny rule it stays, alone: it refuses each remote use of that Runtime at every
+    address (**needs core's G1395**; with a core before it, such a deny loads and refuses nothing). **Narrow readings:** `policy
+    remove-rule` still takes the old form, so that a rule from before can be taken away by the options that wrote it; and a rule
+    that comes whole as `@RULE`, or in `policy replace`, is passed on as it is and has no note. The authority's load report
+    names such rules, at the start only, and the guide says that a live change does not show it.
+- **Changed for users:** `policy add-rule --kind issue` and `--kind inspect` need more words. Basecamp's script had three such
+  calls (changed with this).
+- **Tests:** `test_ctl_options` (`ctl_options.rules`), `test_ctl_builders` (`ctl_builders.policy`), `test_live_admin` (the notes
+  of a grant that was issued), `test_live_rules` (a deny for another Runtime is taken without a restart).
+
+### G1385 — `--include-extends` looks each name up in each contract
+- **Kind:** IMPL · **Specs:** IDL §3.10; CA §3.2. **Report:** A3.
+- **Decision:** the scope for an extended contract holds that contract's own roots for the methods and events given. One that
+  lacks a name refuses the whole command and names the contract; before, the name was left out, and a scope without names allows
+  every method.
+- **Tests:** `test_ctl_options`.
+
+### G1386 — Runtime Control patterns, and starts with their permissions
+- **Kind:** IMPL · **Specs:** CA §3.4, l.126-129; G207, G378, G574, G1381. **Reports:** N1, A4, N4.
+- **Decision:**
+  - A `runtime-control` scope needs `--method` or `--event`, or in a deny rule `--remote-runtime` alone (G1384). A deny with both lists is written as two
+    patterns. An allow or an issue rule with both is refused: its methods allow every event already, and the usage text says so.
+  - A start and its permissions are one call and one rule: the permission options stand beside `--scope module-execution --action
+    start`. `--scope permission` is gone, in rules and in grants: alone it let nothing start.
+  - `--merge-into-existing` never merges a rule that holds a `module-execution` or a `permission` pattern, and merges nothing into
+    one, allow and issue alike: the authority allows a start with its permissions by one rule, so two rules made one would allow
+    each start with the permissions of both. Such a rule is added beside the others. If core's G1379 becomes one decision over
+    two `remote-use` scopes, `remote-use` joins the kinds that are never merged; at present there are two decisions.
+- **Tests:** `test_ctl_options`, `test_ctl_builders`.
+
+### G1387 — `policy add-rule` shows the rule it wrote
+- **Kind:** IMPL · **Specs:** ours. **Reports:** N6, B8.
+- **Decision:** online and offline, the answer has the rule in diagnostic notation, and as `rule` in the JSON result; after a
+  merge, the whole merged rule. `discover` beside a provider, a method or an event is written as a scope of its own for the whole
+  contract (I148): the answer says it (`notes`). In a deny rule it is refused beside them, since it would refuse the discovery of
+  the contract everywhere.
+- **Tests:** `test_ctl_options`.
+
+### G1388 — The roots of a `.lcnbd` are computed
+- **Kind:** IMPL · **Specs:** IDL §8; IFC §5. **Report:** B5.
+- **Decision:** every command that takes `--contract @FILE.lcnbd` computes the roots from the schema the file carries, as
+  `schema roots` does, and refuses a file whose stored roots differ. So a file made at an older specification revision is refused
+  too: describe the module again, or give the root as 64 hex digits (narrow reading: the library that reads a description
+  refuses another revision's). A module built for the older C ABI could not load in this core anyway, so the refusal only comes
+  earlier and with a clear message; such a module is rebuilt. A method of a contract given as a root alone is given as a root.
+- **Tests:** `test_ctl_options`.
+
+### G1389 — A target inside a session is edited under its lock
+- **Kind:** IMPL · **Specs:** ours; G2 (the session's lock). **Report:** A5.
+- **Decision:** before a builder reads or writes a target, it looks for a session directory above the file (a directory with
+  `keys` and `state`), and takes that session's lock for the whole edit. With logosd running it is refused (`session-locked`).
+  `policy show --file` and `policy diff --file` only read and take none.
+- **Tests:** `test_ctl_options` (`ctl_options.files`), `test_live_rules`.
+
+### G1390 — New files are new, and a file is replaced safely
+- **Kind:** IMPL · **Specs:** ours. **Reports:** B1, B6, C6.
+- **Decision:** `policy init` and `daemon config init` make their file and refuse an existing one. Every other output is written to
+  a temporary file with a random name in the same directory (made exclusively, 0600), flushed, and renamed over the target. A
+  target that is a symbolic link is refused. `policy add-rule --file X.diag` is refused: the file would be replaced by CBOR bytes.
+- **Tests:** `test_ctl_options`.
+
+### G1391 — `daemon config merge` refuses what it cannot keep, and says what it leaves out
+- **Kind:** IMPL · **Specs:** ours. **Report:** B2.
+- **Decision:** refused are an instance id that both files have, unless `--modules` leaves it out of the overlay; an overlay rule
+  that names an instance of the base; a deny rule of the overlay when the base is `allow-all`. `--exclude-policy-subjects` takes the
+  instances out of a rule and keeps it for the others; a rule for nobody else goes. `--widen-issuer INST` adds the patterns to the
+  base's issue rule for INST, with that rule's recipients and longest validity; without exactly one such rule it refuses (narrow
+  reading: it widens, it does not invent). Everything of the overlay that is not taken is listed (`notes`).
+- **Consequence:** in Basecamp's script the merge leaves out `lcn-node`'s `orchestration.preparations`, as before; now it is said.
+- **Tests:** `test_ctl_options` (`ctl_options.daemon_config`), `test_ctl_builders`.
+
+### G1392 — What a builder leaves open, it says
+- **Kind:** IMPL · **Specs:** ours. **Reports:** B7, C4, C5.
+- **Decision:** `daemon config check @FILE` without a session lists what it could not check (`not_checked`): development trust, the
+  module host, and what needs the session's files. `remove-module` lists the policy rules, host channels, folders, assignments and
+  deadlines that still name the instance, since a later module of the same id would inherit them; it removes none of them.
+  `add-module --contract @X.lcnbd` lists the interfaces and earlier contracts that the file names and the entry does not.
+- **Tests:** `test_ctl_options`.
+
+### G1393 — No live command gives any module one of three control methods
+- **Kind:** Owner, 2026-12-24 ("Any module") · **Specs:** BCP l.364-365; CA §3. **Amends G1373** (its Limit).
+- **Decision:** a live change of the operator's rules is refused, NOT_AUTHORISED and nothing changed, when it gives any subject
+  `set_remote_listener`, `set_provider_export` or `update_permission_settings`: by an allow rule, by an issue rule (what counts is
+  what may be granted, to whatever target), or by the loss of a deny rule that refused one of the three to somebody. It is made
+  offline, and the answer names the same way as G1373. G1373's stricter check for `logosctl` itself stays as it is.
+  - **A pattern covers the three** by name, by declaration root, or by having no `methods` list. One that has an `events` list, an
+    empty one too, covers no method request.
+  - **Control of another Runtime** (`runtimes`) stays live, given or taken away. Such a pattern never covers this Runtime (G574),
+    and in an allow it gives nothing at the other one either (G1384); a deny of this form only takes away. What a module may do
+    at another Runtime is decided by that Runtime's own policy. There the same guard holds for a rule whose subject is the forwarded consumer (`subject.runtimes`), which is a subject like any other here.
+    G1373 asks for `logosctl`'s own rule as before.
+  - **It stays live** when one earlier rule of the same kind gives that method to the whole new subject: `subjectWithin` for the
+    subject, `patternWithin` for the pattern, the same commitment requirement or none before, and for an issue rule the same or
+    more recipients and validity (`mayStand`). A rule for an instance does not cover its module or package, which may have another
+    instance; what is not shown to be equal or narrower is refused.
+  - **A lost deny rule** is still made good by one deny rule that covers the same subject and method.
+  - **Everything else stays live:** other methods, other kinds of scope, every deny rule added.
+- **Remaining facts:** what a rule of the file already gives can still reach a module without a restart: a start of a module that
+  such a rule names, an installation of a package under a name that it selects, a grant that is issued under an issue rule of the
+  file whose patterns cover one of the three, and a Runtime enrolled later that a rule of the file already names in its subject.
+  The offline commands (`--file`) and the start from the file ask for nothing.
+- **Tests:** `test_operator_rules` (48 cases, 10 of them for this), `test_live_rules`.
+
+### G1394 — A replacement can name the revision it was made from
+- **Kind:** IMPL · **Specs:** ours (`ctl.v1`). **Report:** C1.
+- **Decision:** `lcn.ctl_policy_replace_command` has an optional `expected_revision`. logosd compares it under the lock of live
+  changes and answers `NOT_READY` ("conflict: the policy is at revision N …") when the policy has changed since; nothing is
+  changed. `policy add-rule --merge-into-existing` sends the revision it read. `policy replace @FILE` does not: the file replaces
+  whatever is there.
+  - An older logosd refuses a command with the new field, so an online merge needs a logosd of the same release.
+- **Tests:** `test_live_rules`, `test_daemon_gen_current`.
+
+### G1396 — Without a daemon, `logosctl` looks beside the logosd that would start
+- **Kind:** IMPL · **Specs:** ours (G294, G411, G491, G560). **Report:** the bridge guide's run with the packaged programs.
+- **Decision:** `init`, `daemon config …` and every other check without a daemon look for the Module Host, `logos_remote` and the
+  companion Package Manager library beside the `logosd` that lies beside `logosctl`, links resolved (G560's place), then beside
+  `logosctl` itself as before. The Nix package of `logosctl` holds only a link to `logosd`, so a hosted module without
+  `runtime.module_host` was refused there ("hosted_dynamic needs module_host"), and `daemon start` would have taken it.
+  - **Nothing is written:** the place that was found is the check's alone. A start looks again.
+  - **Narrow reading:** one place for all three, chosen by the Module Host, and only by one that a start would take
+    (`checkProgramFile`). A Nix build sandbox shows the store as another user's; without this `init` would be refused there for
+    every configuration, also one that needs no Module Host. A logosd whose Module Host is refused therefore still gives "needs
+    module_host", and naming another is the way out.
+  - `not_checked` (G1392) says "none lies beside this logosctl or its logosd".
+- **Tests:** `test_ctl_options` (the shape of the Nix packages), `logosd-smoke` (the real packages).
+
 ## 11. Payload and dependency modules
 
 ### G417 — Remote audit and observation
@@ -19960,12 +20337,13 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 
 ### G729 — `logosctl permissions set` needs an operator rule (owner O3)
 - **Kind:** Owner decision O3 (2026-12-02) · **Specs:** RUNTIME §9.3 l.2507-2510 (`update_permission_settings`); batch D4
-  point 3; G295 (S3).
+  point 3; G295 (S3). **Amended by G1373.**
 - **Found by** the review of 2026-12-02 (C7): system rule S3 allowed every method `logosctl` uses, so the command worked
   with no rule of the operator's.
 - **Decision (`logosd`):** `update_permission_settings` is not one of S3's methods. An operator `allow` rule for
   `logosctl`'s module with that method admits it, and it can name the target modules. `permissions show` needs no rule, as
-  before. G114's "`logosctl` never sets it (owner decision 9)" was lifted by the owner on 2026-12-01.
+  before. G114's "`logosctl` never sets it (owner decision 9)" was lifted by the owner on 2026-12-01. The rule can only be
+  added with `logosd` stopped (G1373).
 - **Tests:** daemon `tests/test_daemon_config.nim` and `tests/test_logosd.nim` `[IMPL-DECISION G729]`: refused with no
   rule, applied with one.
 - **Status:** built 2026-12-02.
@@ -22331,11 +22709,34 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1366 | A host's configuration update is a staged value | SPEC reading | 5 |
 | G1367 | What a policy change ends: containment as the proof | IMPL | 5 |
 | G1368 | A remote session follows the remote-use decision, not the one it was opened under | IMPL, SPEC | 5 |
+| G1369 | Opening anything under Open Admission needs the operator's rule | Owner | 5 |
 | G1370 | What others are told of strangers' routes costs them nothing | IMPL | 5 |
+| G1371 | The Open Admission switch is stored | IMPL | 5 |
+| G1372 | A live change of remote trust is asked of the authority, against the accepted state | Owner/IMPL | 5 |
+| G1373 | No live command gives `logosctl` itself more control authority | Owner | 5 |
+| G1374 | A package trust change never goes back | IMPL | 5 |
+| G1375 | What a failed live change says | IMPL | 5 |
+| G1376 | lcn_call's node table is the newest one | IMPL | 5 |
+| G1377 | A live change of the start list stops nothing that runs | IMPL | 5 |
+| G1378 | A slow start of a host-group member is not a crash | IMPL | 6 |
 | G1379 | A remote route depends on the decisions for its Control address and for its invocation address | SPEC, IMPL | 5 |
 | G1380 | An unanswered `close_route` fails when the route has ended everywhere here | IMPL | 5 |
 | G1381 | A deny of Runtime Control methods has no event list beside them | IMPL | 5 |
+| G1382 | `logosctl` writes what was typed, or refuses | IMPL | 5 |
+| G1383 | A permission without a limit is the word `any` | IMPL | 5 |
+| G1384 | Everyone, every module and no longest validity are words | IMPL | 5 |
+| G1385 | `--include-extends` looks each name up in each contract | IMPL | 5 |
+| G1386 | Runtime Control patterns, and starts with their permissions | IMPL | 5 |
+| G1387 | `policy add-rule` shows the rule it wrote | IMPL | 5 |
+| G1388 | The roots of a `.lcnbd` are computed | IMPL | 5 |
+| G1389 | A target inside a session is edited under its lock | IMPL | 5 |
+| G1390 | New files are new, and a file is replaced safely | IMPL | 5 |
+| G1391 | `daemon config merge` refuses what it cannot keep, and says what it leaves out | IMPL | 5 |
+| G1392 | What a builder leaves open, it says | IMPL | 5 |
+| G1393 | No live command gives any module one of three control methods | Owner | 5 |
+| G1394 | A replacement can name the revision it was made from | IMPL | 5 |
 | G1395 | A runtime-control deny that names `runtimes` refuses every remote use of those Runtimes | IMPL | 5 |
+| G1396 | Without a daemon, `logosctl` looks beside the logosd that would start | IMPL | 5 |
 
 ---
 
@@ -22510,6 +22911,8 @@ of work follows the tiers in `docs/SPEC-STATUS.md`: most settled areas first.
 | I232 | IMPL | Fix round 513c, the follow-up of part 2: what Fable's review of part 2 left (`tier5-plans/fable-checks/fix-513c-part2-review.md`, points 1.2, 1.3, 2.1 to 2.3; G1345 to G1347 amended, G1350) | **Built.** The entry into the engine waits for a decision that was overtaken, so nothing is contacted before the new one (1.2). The end of the trust in a package signer is an authority change for remote use, and every evaluation under way at that moment is made again (1.3; the second half was found while building it: such an evaluation answered with the old signer and entered the decision cache). An `establish_route` result is compared with its request (2.1), a replayed renewal keeps the held route's expiry (2.3), and every claim of an opening has a number (2.2). `runtime/engine.nim`, `remotesrc.nim`, `bindings.nim`. **After its own review** (`tier5-plans/fable-checks/fix-513c-part2b-review.md`, points 2.1 and 6.1): a remote route that gets no decision after its consumer's signer lost its trust ends at once, and an opening whose decision ran out before the entry goes on with one new evaluation, where it asked eight times and was refused. `runtime/engine.nim`, `remotesrc.nim`, `routes.nim`, `plumbing.nim`. **Tests:** three more changes in `tests/support/openraces.nim`, for all five waits, and `tests/test_remote_source.nim`; on the sources before it 8 cases of `test_remote_source` and the table of `test_hosted_routes` fail. **No test:** the answer "the remote route was replaced", and a cancel by an older claim. **Not in it:** a facade's own `establish_route` (G1347), the local Hello (G1345). |
 | I233 | IMPL | Fix round 513c, part 3: what callers without an enrollment can cause (V1, V2, V4, V11, V12, V13, N2, R3, E1; `tier5-plans/spec-513c8faa/fix-round-brief.md`) | **Built**, one commit for each and one more for what Fable's review changed in V1, N2, V4, V11 and V13: no remote profile carries a marked payload (G1354); of an admission that ended only its audit records and its ended routes stay, and all that is kept has limits (G1355); an idle one ends, its routes first (G1356); their diagnostics, call records and evaluation records are kept apart and counted (G1357); the Runtime takes their frames one at a time (G1358); a policy change evaluates them in batches (G1359); outgoing associations have a limit (G1360); they keep only some of the shared workers busy (G1361). **Limits:** all are fields of `remote.open_admission`, `call_audit` or the authority's `audit` in the application configuration (docs/HOST-CONFIG.md, docs/AUTHORITY-POLICY.md). **Left, both known from the review:** `establish_route` counts a stranger's live routes by a walk over all route records, now the ended ones of the ring too; a counter on the admission would do. `host.nim` sets the engine's limits as a whole from `remote.open_admission` (`cfg.limits = rc.openLimits`): nothing sets another limit before it today, and whoever adds one has to merge them. **Tests:** the new suite `test_remote_anonymous`, which drives the engine as its remote side does, without TLS; cases in `test_remote_open_admission`, `test_remote_tls`, `test_remote_facades`, `test_routes`, `test_authority` and `test_host`. An event over Open Admission has its first test, with a control for the route's `publish_events` and one for the provider's own rule. |
 | I234 | IMPL | Online configuration, phase 2, core part (A2, B2, O3, N1, N3, and C3b, C3c for the daemon; `tier5-plans/spec-513c8faa/phase2-fix-brief.md`) | **Built**, one commit for each: `runtimeAuthorizeRemoteTrust` and optional keys in `remote-trust` patterns (G1363); a trust update that reaches every part (G1364); the Open Admission switch before the start, with its errors (G1365); a host's configuration update as a staged value, also for `runtimeUpdateOrchestration` (G1366); `affected_executions` by containment, and by the authority's own record for host groups (G1367). `Request` no longer repeats a declaration's record and configuration, and passes a facade on the heap, so that `test_wipe`'s G276 case, red since `d863dd57`, holds with its list unchanged. **After Fable's review** (`tier5-plans/fable-checks/phase2-core-code-review.md`; the code stays as it was) the test with random policies also has grants and requests that name a module alone. | 2026-12-23 |
+| I235 | IMPL | Online configuration, phase 2, daemon part (A1, A2, B1, B3, B4, B5, G1, G2, O1, O2, O5 to O7, N1 to N6, W1, W2; `tier5-plans/spec-513c8faa/phase2-fix-brief.md`) | **Built** on core's part: G1369 and G1371 to G1377; G1378 has two commits of its own. The branch stands on `42aa001` (phases 3 and 4): the refusals name its offline `policy add-rule|remove-rule --file` beside `daemon config get, set`; that command asks for no rule, since whoever can write the session's files is the operator (`test_live_rules`, `test_ctl_builders`). The log line of a live change of policy, trust or exposure says what changed. `DEPLOYMENT.md` says what the holder of the `logosctl` socket can do, that a removed facade's provider id can be used again after a restart (B4), and what a withdrawn signer ends (PM l.407-408). **Limit:** `daemon-config.v1` has no fields for core's Open Admission limits (`remote.open_admission`, G1355 to G1361), its keep-alive settings, `audit.admission_records` or `call_audit.admission_call_records`, and does not pass them on: a logosd operator has core's defaults. | 2026-12-23 |
+| I238 | IMPL | Fixes to online configuration, phases 3 and 4 (A1 to A5, B1 to B9, C1 to C7, C9, N1 to N7, and the owner's "Any module"; `tier5-plans/spec-513c8faa/phase3-4-fix-brief.md`) | **Built**: core G1381; logosd G1382 to G1394 and G1396; Basecamp's `run-full-stack.sh` (each `[GRANT]` line names the grants that were made, and with a node a missing contract ends the script; the three `issue` calls say `--recipient-any --ttl any`; what the merge leaves out is printed; an error or a signal stops `lcn-node` and an incomplete run's logosd; a step whose output is hidden prints its error; the work directory is made new, 0700). `test_ctl_options` calls the program itself and compares the rule's bytes. **For operators:** a stored policy that core refuses (G1381) stops the start: logosd logs `the derived host configuration is refused: policy: rules[N].scopes[M]: …` and ends with 1, `logosctl daemon start` prints that line, and `daemon config check` says it without a start (tried with a pattern that G574 refuses; `N` counts logosd's own rules first). **Released versions:** v0.6.3's `grant issue --methods X` sends a request without a `methods` list, which means every method, and a misspelled `--provider` one without a provider (that version's own program, printing the request it builds; not sent to a v0.6.3 daemon). | 2026-12-24 |
 | I170 | IMPL | Tier 5: `logosctl daemon start` (G88's third follow-up, G560; the owner's "Yes, before run 2", 2026-11-26; planning's brief; Fable's review `tier5-plans/fable-checks/daemon-start.md` and planning's rulings on it) | **Built.** `src/logos_core/cli/daemonstart.nim` (which logosd: the one beside logosctl, links resolved, checked as `module_host` is; the log `logs/logosd.log`, three earlier ones kept, rotated under the session lock; the environment: `HOME`, `runtime.module_host_env`'s names read under the lock, the sanitizer settings, never `LOGOSCTL_SESSION_DIR`; the early exit reaped; the log's tail cleaned with `logtext.oneLine` and bounded) over `cli/daemonspawn.c` and its header (one `posix_spawn`: a session of its own, the session directory, the file mask 077, fd 0 `/dev/null`, the log on 1 and 2, every other descriptor close-on-exec first on every system, every signal at its default). `cli/startwait.nim`: the start list's wait, the node launcher's rule in one copy. `runtime/sanitizervars.nim`: the sanitizer settings logosd passes to its remote program and `daemon start` to logosd, one list (`remotesup` now passes `MSAN_OPTIONS` too); `tools/lint/layers.toml` lets the CLI import it. `src/logosctl.nim`: `daemon start [--wait-ready] [--log-level L]`; up when logosd lives, the socket answers `status` and its listener's pid is logosd's (`peerCred`); exits 0, 1 (`not-a-session`, `session-locked`, `logosd-unusable`, `logosd-ended` with 1), 2 (`logosd-ended`, `start-timeout` with its phase) and 4 (`instance-failed`); 120 s by default; a SIGINT or SIGTERM during the wait prints logosd's pid and log; a failed start names the session's deployment; the global `--timeout` takes a duration. `daemon/session.nim`: the layout gains `logs/`; each holder of the session lock records `<pid> <program>` through the lock's descriptor (`privateAccess`, so `durable.nim` is unchanged), parsed strictly (`parseHolder`, `holderOf`). The flake: `logosctl`'s package links its logosd into `bin/` (no store path compiled in, G145); `logosd-smoke` keeps its direct start and adds one through `logosctl daemon start --wait-ready`, stopped with `daemon stop --wait`, its clean stop read from the session's log: it checks the package's link, then starts from a copy of logosd's package with logosctl in its `bin/`, since the build sandbox shows the store as owned by nobody, which the program check refuses. `tests/support/daemonbuild.nim` links the suites' logosd beside their logosctl; `nix/msan-dlopen-suites.json` lists `test_daemon_start`, which loads a library (I77 (8)). **Docs.** DAEMON.md (the quick start; §2 `logs/` and the lock's advisory record; §12 where the log is and the exits; §13 the command, its environment contract and the platform caveats; §14 its wait), README, CONFORMANCE unchanged (no claim moves). **Tests.** `test_daemon_start` (new): the record's strict parse and the tail's cleaning; a start with JSON and text, its session, working directory, file mask (Linux) and the lock's record, `status`, `daemon stop --wait`, the rotation; a second start refused (1) with logosd's pid, its log untouched by inode and content, and with an unnamed holder; logosd's exit 1 (a lost store, G192) as 1 with the log's tail; a timeout under `test_hooks.ctl_command_delay_ms` (2, phase, pid, non-production); `--wait-ready` with a hosted instance ready and one failing its digest (4, logosd running); `--wait-ready` across an unclean end (the restored `error` waited on until recovered) and with an instance the operator stopped (named, not waited for); the environment of logosd and of its Module Host, no inherited descriptor (a pipe's EOF), SIGHUP, SIGINT and SIGCHLD at their defaults under an ignoring shell (Linux `SigIgn`) and a Module Host's end seen; a session path with spaces in a command substitution, `--log-level warn` and the NON-PRODUCTION notice; another logosd answering on a shared socket directory not taken as this start's; stand-ins beside a copy of logosctl (exit 3 as 2 with the escape sequences cleaned, exit 1 as 1, three old logs, the umask, a link resolved to its directory, a group-writable or missing logosd refused); the usage errors and an empty directory left empty for `init`. `tests/support/procinfo.nim`. | 2026-11-26 |
 | I171 | IMPL | Tier 5 wave 3 step W3-S, the core part: per-module stop deadlines, the orderly-end diagnostic and the preparation service (plan `tier5-plans/stepW3-S-plan.md` draft 3, §3.1-§3.7, §4.1; G561-G567; planning's build go and C3 go, 2026-11-26) | **Built.** C1 (`a0517c3`): the host field `stop_deadlines` (`runtime/host_config.cddl`, regenerated `host_config_types.nim`; `host_config.nim`'s checks; `plumbing.nim`'s lookup; `engine.nim`'s `newStopDeadline`, `stopDeadlineOf`, `drainDeadline`, `applyExpired`), HOST-CONFIG.md's `stop_deadlines` section and the `runtime` rows (G561, G566). C1d (`04a2185`): `daemon/daemon_config_types.nim` regenerated by `tools/regen_nim.nim`, nothing else (planning's C1d ruling). C2 (`d373b89`): `HostEndNote.clean` and `hostEnded`'s line (G567). C3 (`a5dbd6e`): `orchestration/prepare.nim` (the entries and their checks, the private thread layout, the schedule, one call's open, prepare and close), the worker's preparation service (`worker.nim`: requests and waiters in shared memory, the registry by `runtime_instance_id`, `closeService` from `destroyModule`, quiescing in `decideOne`, the run with at most 16 calls), P7 in `orchestration.nim`, P5's `preparationNeeds`, the test hooks `stallPreparations` and `setQuiesceLimitForTests`; the fixture `tests/kit/stopper_module.cddl` and `stopper_impl.nim` (direct, per-slot atomics) with its generated kit (`genfixtures_core.nim`); HOST-CONFIG.md's Preparations and P7 (G562-G565). C3b (`79e7389`): a phase's entries kept by the worker until the phase ends, `undoPreparation` and `endPreparation` taking none, the kept undo deadlines in the registry's block for the caller's wait, P7's protected-input and one-validator text (Fable's check §9). C4b: G569, the owner's acceptance in G562, and this row's deviation text. **Found while building.** `get_readiness` answers no provider address (`engine.nim`'s answer leaves `provider` out, while `list_modules`' record carries it), so a call reads the instance's record from `list_modules`; a follow-up for the engine, not changed here. A `discover` rule that names providers covers no discovery (the request names none), as I148 found for S14: P5's text and the capability-authority case grant it in a rule of its own. In a refc build `establish_route` refuses every route to a contract that marks a payload (G277), so no preparation of such a module succeeds there: the stopper fixture marks none, and the marked-method refusal is `test_orchestration`'s case on a contract of its own (`methodRoot`; C3d, after server.lan's refc run of `test_orchestration_host` failed on the marked stopper). **Gate fixes.** C3c: `?` hoisted out of the unpack constructors (lint-ctor-try), `test_orchestration_host` in `nix/msan-dlopen-suites.json`, IFC 3.9.1 read with `mirror()` (lint-xpkg); C1e: G561's hosted stop case holds the forced end, as S-24 does, since Linux confirms it before a poll sees `cleanup-timeout`; C3d as above. **Tests.** `test_host` (the `stop_deadlines` checks and lookup), `test_engine`, `test_hosted`, `test_hosted_permissions` (C1); `test_hosted`, `test_wipe_routes` (C2); `test_orchestration` (the checks, `entryFor`, the schedule and the squeeze, the layout's round trip, the line, P7 with no orchestrator) and `test_orchestration_host` (C3, 14 cases, first Fable's open limit: the `direct_static` orchestrator calls a `hosted_dynamic` provider over its own route, its comment naming Fable's evidence P-1, MX-4 and W-7; C3b's kept-entry case makes 15). **Found too:** the orchestrator's declaration cannot change under a retained store (G569). **Deviations from the plan.** The entries reach the orchestrator with each stop's or shutdown's P7 request, where plan §3.2 put `preparations` and `prepare_grace_ms` in the orchestrator's `config.cddl` and `settings.nim` checked them: planning's ruling (a), final after Fable's check §9, since a changed declaration makes every retained logosd store unrealizable (RUNTIME l.1319-1322; G569). `config.cddl`, its types and `settings.nim` are unchanged; Fable's four changes are built: the phase's entries kept until the phase ends (C3b), protected input only and the one validator with two callers (P7's doc comment, C3b; the daemon's caller in W3-S.3), and the Nim type in P7 with the daemon's own CDDL rule (C3; the rule in W3-S.3). P7 refuses only the orchestrator's own worker, not Runtime threads (W3-S.3's ctl instance calls from its handler; the wait is bounded). `endPreparation`'s bound is the grace passed, not the longest chain of undo deadlines. The quiescing limit has a test hook. No `observe_end` registration: one call per route, closed by the worker. **Limits.** A preparation's answer is released unread (G562). | 2026-11-26 |
 | I172 | IMPL | Tier 5 wave 3 step W3-S.3, the daemon part of W3-S: logosd's preparation requests (plan `tier5-plans/stepW3-S-plan.md` §4.2-§4.3, §6, §7; G568; planning's W3-S.3 brief, 2026-11-27, on X0.5's tip `199fd11`, rebased onto master `c214316`) | **Built.** D0 (`8637ae3`, core): the stopper fixture (`stopper_impl.nim`, `stopper_module.cddl` and its generated kit) moves to `logos_core/testing/kit` and `generated`, shared through `kittree` as G459's vault and bulk are, so `test_logosd` can host it. D0b (`637c041`, core): P5's `PreparationRcMethods` (`describe_provider`, `establish_route`, `close_route`) and HOST-CONFIG.md's needs. D1 (`ac793f4`): `daemon_config.cddl`'s `stop_deadlines`, `orchestration.preparations` (`lcn.dc_preparation`, `lcn.dc_preparation_undo`) and `prepare_grace_ms`, the regenerated types, `config.nim`'s checks (`PrepSettings`, `preparationContract`), compose's pass-through and S2's per-entry rules (`preparationGrants`), DAEMON.md §3, `orchestration/prepare` on lint-layers' daemon allowlist. D2 (`d09abee`): `preparing.nim` (the handoff), logosd's helper thread and second signal, `startDaemon`'s `startFailed` hook, the ctl instance's `stop_module` and `shutdown_runtime` flows, logosctl's waits, S2's Runtime Control methods, `test_hooks.prepare_unavailable`, RUN-1079's claim (core's and the SDK's files give it `out-of-scope:daemon`, X0.5's claimant rule), DAEMON.md §5, §7, §13, §14. D3 (`c846c95`): DEPLOYMENT.md §1 (G569's sentence), §13 (the Preparation row, the stop-timeout sum and table, the node's storage preparation), §26, the facts, the units' comments. D4: G568, this row, G563/G564/G569's status, I171's commit ids after the rebase onto X0.4 (`a0517c3`, `04a2185`, `d373b89`, `a5dbd6e`, `79e7389`), SPEC-STATUS. **Found while building.** P5's text named only provider-access actions, and logosd's S2 granted the orchestrator no `describe_provider`: every preparation failed `NOT_AUTHORISED` in the first live run. Core's own capability-authority case grants every Runtime Control method, so it could not show it; fixed in core by D0b. A failed start destroys the Runtime inside `startDaemon` before logosd marks the signal paths ended, so a first signal's late request could reach a destroyed handle: the `startFailed` hook clears the handle first (the window existed before W3-S.3 for a signal, and a preparation would have widened it to the phase's bound). **Tests.** `test_daemon_config` (the fields and checks, the contract under capability-authority, `stop_deadlines`' pass-through, G569's unchanged orchestrator record, S2 decided by the CA with the route's Runtime Control methods), `test_logosd` (a suite of six: SIGTERM, a second SIGTERM, `daemon stop`, `module stop` with its undo after a stale `--if-revision`, RUN-1079's hang and unavailable cases), `test_deployment` (the sixth default; the units' 90 s against the sum at the defaults and the node's figures). **Not tested:** another consumer's `shutdown_runtime` (no test module holds that grant; nothing but `ctlmodule.nim` calls P7). **Deviations from the plan.** A test hook, `prepare_unavailable`, makes the service unavailable by naming an unregistered Runtime, rather than failing the orchestrator's binding; the shell's waits read the bound from the session's daemon configuration as it is, which a configuration changed since the start can make shorter or longer than the running logosd's; DAEMON.md §7 and §14 say so, and that the stop or shutdown carries on (planning's acceptance of both deviations in its merge go, 2026-11-27). | 2026-11-27 |
