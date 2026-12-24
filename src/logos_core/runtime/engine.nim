@@ -14723,12 +14723,15 @@ proc linkConnected(st: State, conn: ConnId) =
   let l = st.links.getOrDefault(conn)
   if l.isNil or l.state != lkConnecting:
     return
-  when defined(lcnTestHooks):
-    if st.endConnecting and l.remoteSrc:
-      st.endConnecting = false
-      st.endSrcSessions(st.linkRoute(l))
-  l.state = lkOpen
   let r = st.linkRoute(l)
+  when defined(lcnTestHooks):
+    if st.endConnecting and l.remoteSrc and r != nil:
+      st.endConnecting = false
+      r.remoteUseMono = Opt.some(st.monoNow)
+  st.srcExpireIfDue(r)
+  if l.state != lkConnecting:
+    return # the route ended with that, and answered this handle (`linksEnded`)
+  l.state = lkOpen
   if l.routeCause.isSome or r.isNil or r.isTerminal:
     let code = l.routeCause.get(if r.isNil: ecNotAuthorised else: r.endCode)
     l.failConnecting(code, "the route ended while its handle connected")
@@ -17459,8 +17462,8 @@ when defined(lcnTestHooks):
     ## materialization fails with cause `q.generation` instead of connecting.
     ## `spoilNextTicketForTests`: the next materialization's Hello carries a
     ## ticket the provider never issued, which its Hello rejects.
-    ## `endConnectingForTests`: the sessions of the next remote handle's route
-    ## end, as at its decision's end, just before that handle has connected.
+    ## `endConnectingForTests`: the remote-use decision of the next remote
+    ## handle's route is over by the clock just before that handle has connected.
     ## `setStartupDeadlineForTests`: attempts that begin from now on have
     ## `q.generation` milliseconds; the caller keeps it above the authority's
     ## evaluation deadline (C34(a)), as the configuration would.
@@ -21653,7 +21656,8 @@ when defined(lcnTestHooks):
 
   proc endConnectingForTests*(e: Engine): Result[void, EngineError] =
     ## A test hook (G1368): the `remote_use_scope` decision of the next remote
-    ## handle to connect, direct or hosted, ends just before it has connected.
+    ## handle to connect, direct or hosted, is over by the clock when it has
+    ## connected, and the engine has not looked at that yet.
     let r = e.call(Request(kind: rqTransportHook, reason: "end-connecting"))
     if r.error.isSome:
       return err(r.error.get)

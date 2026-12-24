@@ -4640,8 +4640,11 @@ when defined(posix) or defined(windows):
       d.letGo()
 
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a consumer in this process gets no handle on a session whose remote-use decision ended while the handle connected: the session ends, and a new ticket opens another":
+      resetFake()
       let (w, s) = nextCaseDir()
-      let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(dstAllowVault: true))
+      let p = newRemotePair(
+        w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true, dstAllowVault: true)
+      )
       defer:
         p.finish()
       var rb: LogosRuntimeControlBinding
