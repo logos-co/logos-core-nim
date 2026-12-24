@@ -5671,6 +5671,10 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   `renew_route`. The text has no rule for a route that came back through another binding. The route is then evaluated at
   once with that address in place of the first, also when the renewal did not continue its session. A replayed answer
   without `invocation` changes nothing. The address stays the route's when the binding is released (l.2837).
+  - **Of two renewals under way at once** the one that returned the route last counts, in whatever order the engine
+    hears of them. A report has the number of the route's state in the source's record (`routeRev`) and the address of
+    that state. An older one does not bring an earlier address back, and a decision serves only when it is for the
+    addresses that count when it comes.
 - **A facade's route and one behind a continuation** depend on the Control address of the hop that returned them, for
   the module that asked (l.2832, l.3243). An earlier hop is no condition.
 - **Open Admission** has one input, the association's, which covers its invocation listener (CA l.487).
@@ -5684,12 +5688,6 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     is not conforming; the Control address of that answer counts from the next opening or renewal only.
   - `remote-use` rules name an address without its use, so one written for a provider's address also allows
     `connect_remote` to it.
-- **Open** (low; the fix follows on a branch of its own): the Control address has no test of order, as the expiry has
-  one (`adoptSrcExpiry`): of two reports for a route the one that arrives last decides, also when it is the older one.
-  It takes one consumer with two Runtime Control bindings to one Runtime, at two addresses, and two renewals of one
-  route under way together. The engine can then hold the route to the older binding's address until the next report for
-  it: a denial of the newer address alone ends that binding and not the route's sessions, and one of the older address
-  ends the route.
 - **Finding** (low weight, for the owner): the text says neither which Control address counts for a route returned
   through several, nor that l.2839-2841 hold for the invocation address's decision.
 - **Tests:** `tests/support/openraces.nim` (`addressCase`, `returnedCase`), for a consumer in the Runtime's process and
@@ -5697,7 +5695,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   address also after the binding was released, and a renewal through another binding that continued the session or not.
   `test_remote_source`: the same during an opening; the first of the two ends. `test_remote_facades`: a facade's own
   target and that of a continuation. The Control address alone is refused in `test_remote_source` (Part A of
-  `connect_remote`'s order).
+  `connect_remote`'s order); there too, of two renewals at once, prepared and synchronous, the first one's report last.
 - **Status:** built with fix round 513c.
 
 ### G1380 — An unanswered `close_route` fails when the route has ended everywhere here

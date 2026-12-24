@@ -15575,28 +15575,31 @@ proc adoptSrcRemoteUse(st: State, r: Route, q: Request) =
   ## another decision for these addresses is evaluated anew before its first use,
   ## and any other stays as the change left it. Without a decision [G1379]: a
   ## route that came back through another Runtime Control address depends on that
-  ## one from here on, and is evaluated for it at once.
+  ## one from here on, and is evaluated for it at once. A report from before the
+  ## newest one (`adoptSrcExpiry`) does not bring an earlier Control address back,
+  ## and its decision does not serve for the later one.
   if not st.authorityMode:
     return
+  let control =
+    if r.authority and q.routeRev < r.srcRev: r.remoteUseControl else: q.remoteUseControl
   if q.remoteUseBinding.len == 0:
-    if r.authority and q.remoteUseControl.len > 0 and
-        q.remoteUseControl != r.remoteUseControl:
-      r.remoteUseControl = q.remoteUseControl
+    if r.authority and control.len > 0 and control != r.remoteUseControl:
+      r.remoteUseControl = control
       if r.reauth notin {raQueued, raNeeded}:
         st.startSrcReauth(r)
     return
   let k = (r.consumer, r.id)
-  let current = q.authSeq == st.srcAuthSeq
+  let current = q.authSeq == st.srcAuthSeq and control == q.remoteUseControl
   let first =
     not r.authority or r.remoteUseBinding != q.remoteUseBinding or
-    r.remoteUseControl != q.remoteUseControl or r.remoteUseTarget != q.remoteUseTarget
+    r.remoteUseControl != control or r.remoteUseTarget != q.remoteUseTarget
   if first:
     inc r.reauthTry # an evaluation under way is of another address
     st.srcProactive.excl(k)
     r.authority = true
     r.remoteUseTarget = q.remoteUseTarget
     r.remoteUseBinding = q.remoteUseBinding
-    r.remoteUseControl = q.remoteUseControl
+    r.remoteUseControl = control
   if first or current:
     r.grants = q.remoteUseGrants
     st.setSrcRemoteUseValidity(r, q.remoteUseIssuedAt, q.remoteUseUntil)

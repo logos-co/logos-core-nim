@@ -78,6 +78,9 @@ when defined(lcnTestHooks):
     osPopped ## the ticket is taken; before the engine hears of the opening
     osOpened ## the session is recorded; before it is materialized
     osAttached ## it has its local leg; before it is bound
+    osReport
+      ## no stage of an opening: a prepared `renew_route` answered; before the
+      ## engine hears of the route's state
 
   var
     openPauseForTests: Atomic[int]
@@ -1053,8 +1056,10 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
             sessionExpiresAt: inst.sessionExpiresAt,
             sessionValidForMs: inst.sessionValidForMs,
             remoteUseTarget: j.target,
-            remoteUseBinding: (if a.inForce: @[] else: j.bindingBytes),
-            remoteUseControl: j.control,
+            remoteUseBinding:
+              (if a.inForce or inst.bytesC != j.control: @[]
+              else: j.bindingBytes),
+            remoteUseControl: inst.bytesC,
             remoteUseIssuedAt: a.issuedAt,
             remoteUseUntil: a.until,
             remoteUseGrants: a.grants,
@@ -1070,7 +1075,7 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
             route: j.route,
             expiresAt: inst.expiresAt,
             routeRev: inst.rev,
-            remoteUseControl: j.control,
+            remoteUseControl: inst.bytesC,
             sessionContinued: false,
           )
         )
@@ -1085,6 +1090,8 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
       )
       continue
     if j.updateRouteExpiry:
+      when defined(lcnTestHooks):
+        atOpenStage(osReport)
       if j.expiresAt.isSome and r.engine != nil:
         discard r.engine.call(
           plumbing.Request(
@@ -4914,6 +4921,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           ok: true,
           flag: false,
           bytes: enc,
+          bytesC: (if sr != nil: sr.rcBindingBytes else: @[]),
           expiresAt: (if sr != nil: sr.expiresAt else: Opt.none(uint64)),
           rev: (if sr != nil: sr.rev else: 0'u64),
         ),
@@ -4933,6 +4941,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         ok: true,
         flag: true,
         bytes: enc,
+        bytesC: sr.rcBindingBytes,
         sharedConn: sr.live.tportConn,
         expiresAt: sr.expiresAt,
         rev: sr.rev,
@@ -5423,8 +5432,10 @@ proc interceptRcResponse(
           sessionExpiresAt: inst.sessionExpiresAt,
           sessionValidForMs: inst.sessionValidForMs,
           remoteUseTarget: ans.textB,
-          remoteUseBinding: (if auth.inForce: @[] else: ans.bytesB),
-          remoteUseControl: ans.bytesC,
+          remoteUseBinding:
+            (if auth.inForce or inst.bytesC != ans.bytesC: @[]
+            else: ans.bytesB),
+          remoteUseControl: inst.bytesC,
           remoteUseIssuedAt: auth.issuedAt,
           remoteUseUntil: auth.until,
           remoteUseGrants: auth.grants,
@@ -5440,7 +5451,7 @@ proc interceptRcResponse(
           route: ans.textA,
           expiresAt: inst.expiresAt,
           routeRev: inst.rev,
-          remoteUseControl: ans.bytesC,
+          remoteUseControl: inst.bytesC,
           sessionContinued: false,
         )
       )

@@ -4095,6 +4095,136 @@ when defined(posix) or defined(windows):
       o.letGo()
       o.leave()
 
+    type LateReport = enum
+      ## Of two renewals under way at once, the first one's report is held.
+      lrPrepared = "a prepared one, which left the session as it was"
+      lrPreparedSession = "a prepared one, which continues the session"
+      lrSession = "a synchronous one, which continues the session"
+
+    proc renewWorker(
+        a:
+          tuple[
+            rb: ptr LogosRuntimeControlBinding, route: cstring, code: ptr Atomic[int]
+          ]
+    ) {.thread.} =
+      let req = LogosNSRuntimeControlRenewRouteRequest(
+        request_key: "late-" & $a.route, route: $a.route
+      )
+      a.code[].store(ord(rcCall(a.rb, "renew_route", encode(req).tryGet).code))
+
+    test "[SPEC RUNTIME §9.3.8, §9.3.16] [IMPL-DECISION G1379] of two renewals of a route under way at once, through bindings to two Control addresses, the one that returned the route last names the address it depends on, also when the engine hears of the other one after it":
+      resetFake()
+      defer:
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true))
+      defer:
+        p.finish()
+      let cfg = ScriptConfig(
+        server: partyB,
+        client: partyA,
+        mode: smProviderSession,
+        providerName: MeterModule,
+        providerRoot: p.meterRoot,
+      )
+      let control = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(control)
+      let first = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(first)
+      let second = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(second)
+      var world = OpenWorld(p: p, control: control, first: first, second: second)
+      let o = directOpener(p)
+      defer:
+        release()
+        pauseOpenForTests(osNone)
+      for late in LateReport:
+        checkpoint $late
+        let route = "route-scripted-" & $(world.cases + 1)
+        require openMoved(world, o, route) == newSeq[string]()
+        var rb: LogosRuntimeControlBinding
+        require connectRem(p.c1Rc, partyB.id, second.port, p.rcRoot, rb).code == ecOk
+
+        # The first one returns the route through `second`, and the engine does
+        # not hear of it yet.
+        let pauses = openPausesForTests()
+        second.movedPort.store(
+          if late == lrPrepared:
+            0
+          else:
+            int(first.port)
+        )
+        if late == lrPrepared:
+          pauseOpenForTests(osReport)
+        else:
+          setScript(
+            rule(vHang, "remote-use", "c1", port = second.port),
+            allow("remote-use", "c1"),
+          )
+          hold()
+        var
+          watch: Watch
+          call: LogosAsyncCall
+          code: Atomic[int]
+          thread: Thread[
+            tuple[
+              rb: ptr LogosRuntimeControlBinding, route: cstring, code: ptr Atomic[int]
+            ]
+          ]
+        code.store(-1)
+        if late == lrSession:
+          createThread(thread, renewWorker, (addr rb, cstring(route), addr code))
+        else:
+          let req = LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "late-" & route, route: route
+          )
+          require prepareOn(
+            addr rb, watch, call, meth = "renew_route", params = encode(req).tryGet
+          ) == ecOk
+          call.vtable.submit(addr call)
+        check until(
+          if late == lrPrepared:
+            openPausesForTests() > pauses
+          else:
+            hanging.load == 1
+        )
+
+        # The other one returns it through `control` after that.
+        control.movedPort.store(0)
+        check o.control(
+          "renew_route",
+          encode(
+            LogosNSRuntimeControlRenewRouteRequest(
+              request_key: "last-" & route, route: route
+            )
+          ).tryGet,
+        ) == Opt.some(ecOk)
+
+        release()
+        pauseOpenForTests(osNone)
+        if late == lrSession:
+          joinThread(thread)
+        else:
+          check until(watch.returned.load == 1)
+          code.store(watch.code.load)
+          call.vtable.release(addr call)
+        check code.load == ord(ecOk)
+
+        # What the first one's address is worth no longer matters.
+        check decide(
+          world,
+          rule(vDeny, "remote-use", "c1", port = second.port),
+          allow("remote-use", "c1"),
+        ) == newSeq[string]()
+        check o.call().alive
+        check refused(world, o, route, control.port) == newSeq[string]()
+        rb.vtable.release(addr rb)
+        o.letGo()
+        o.leave()
+
     test "[SPEC TRANSPORT §8.1.1; RUNTIME §9.3.16] a route renewed while its session is opened is opened with the renewal's ticket, since its Runtime refuses the older one":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC)
