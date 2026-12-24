@@ -5521,9 +5521,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Status:** built with online configuration, phase 2, core part (I234).
 
 ### G1368 — A remote session follows the remote-use decision, not the one it was opened under
-- **Kind:** IMPL, and SPEC for the bound of a continued session, with a finding · **Specs:** RUNTIME §9.3.8
-  (l.2834-2842), §9.3.16 (l.3614, l.3636, l.3640-3642); CA §3.7 (l.475-482), §5 (l.642-643); TRANSPORT §3.5.
-  **Report:** `tier5-plans/fable-checks/remote-use-session-end.md`. On D33 A4 and G1345.
+- **Kind:** IMPL, and SPEC for the bound of a continued session, with a finding · **Specs** (lines of the plain file):
+  RUNTIME §9.3.8 (l.2834-2842), §9.3.16 (l.3614, l.3636, l.3640-3642); CA §3.7 (l.478-484), §5 (l.642-643), §8
+  (l.1014-1015); TRANSPORT §3.5. **Report:** `tier5-plans/fable-checks/remote-use-session-end.md`. On D33 A4 and G1345.
 - **What was wrong:** a provider session had the `valid_until` of the `remote_use_scope` decision that admitted its
   dial as a fixed end. With the default of five minutes it ended then with `NOT_AUTHORISED`, though the Runtime had
   replaced the decision in time and the route was good for an hour.
@@ -5531,13 +5531,24 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   deadline and the Open Admission deadline. What §9.3.8 asks of remote use is held by the engine for the route, which a
   replacement moves: every call, subscription and event of a session passes it.
   - **At the end of a decision without a replacement** the engine ends the route's sessions with `NOT_AUTHORISED`, at
-    that time and not when the authority has answered: an evaluation may take up to its own deadline. The route waits
-    for that last evaluation. An allow leaves it ready, and `renew_route` opens it again; anything else revokes it
-    (`authority-expired`).
+    that time and not when the authority has answered: an evaluation may take up to its own deadline. A session whose
+    handle still connects ends when it has connected, and the materialization answers `NOT_AUTHORISED`. The route waits
+    for that last evaluation. An allow leaves it ready, and `renew_route` opens it again; a denial or a narrower allow
+    revokes it with `authority-denied`, no answer or a failed evaluation with `authority-expired`.
   - **The end is by either clock,** whichever comes first (CA §5): the monotonic one may stand still while the machine
     sleeps. This holds in the engine and for the decisions of Runtime Control bindings and Open Admission associations.
-  - **Ahead of the end** the next decision is asked as before (a fifth of the validity, 5 s at most). If that
-    evaluation fails, it is asked again after half of what is left, down to 50 ms.
+  - **Ahead of the end** the next decision is asked as before (a fifth of the validity, 5 s at most). The engine asks
+    again for a route's decision if that evaluation fails: after half of what is left, down to 50 ms. An authority that
+    does not answer counts as failed after half of what is left, so with the default settings, where the evaluation
+    deadline is those 5 s, it is asked four times. The decisions of Runtime Control bindings and Open Admission
+    associations are asked for once ahead of their end, then with their next operation or event.
+  - **A binding or an association is held** where a session is ended: past its decision's end its operations wait and its
+    events are kept, and it ends only when the last evaluation gives no allow. For the session l.2841 is read by the
+    letter ("expires without replacement"); the binding keeps the older reading, and nothing passes on it meanwhile.
+  - **Runtime Control events that wait for the consumer** are checked when they are handed to its lane, not again before
+    each handler: that is their commitment, and l.2842 and CA l.1015 leave what is committed alone. A route's events are
+    checked before each handler because the engine starts each of them itself, while these wait in the lane, no more than
+    the subscription's pending deliveries, and a denial discards them there.
 - **Decision, a continued session:** `renew_route` asks for a fresh decision after the provider accepted and before the
   successor is installed, so that `valid_for_ms` is near a full validity. It does not ask when no more than a tenth of
   the one in force has passed. A denial ends the session (`not-continued`), as before. No answer, or a failed
@@ -5549,6 +5560,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   renewed, unless its consumer renews it again before `valid_for_ms` is over. A module learns that bound from the result.
   The finding for the spec owner is drafted in the report, section 6; if the text changes, `smInstallRenewal` is the
   place.
+- **Open deviation:** under Mutual Runtime Enrollment a route is held to the decision for its invocation address only.
+  That for its Control address, which RUNTIME l.2834-2841 ask for too, follows with G1379.
 - **Limits:** `renew_route`'s own exchange with the provider goes out under the Control binding's decision; that for the
   invocation address follows before the installation. `unsubscribe`, `cancel` and the registration of observers ask for no
   decision; they only end things or are local. A prepared `renew_route` whose provider is slow to answer the
@@ -5557,7 +5570,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `tests/support/heldsession.nim`, for a consumer in the Runtime's process and a hosted one, under Mutual
   Runtime Enrollment (`test_remote_source`, `test_hosted_routes`) and Open Admission (`test_remote_open_admission`):
   calls and events over several short decisions and one failed evaluation, then the end by a denial, by an authority that
-  is silent and by one that fails. `test_remote_source`: the wall clock; the validity of a continued session with a
+  is silent and by one that fails. `test_remote_source` and `test_hosted_routes`: a decision that ends while the handle
+  connects. `test_remote_source`: one unanswered evaluation; the wall clock; the validity of a continued session with a
   fresh, a new, a failed and an unanswered decision; a prepared `renew_route` with its own limit.
 - **Status:** built with fix round 513c, N5.
 

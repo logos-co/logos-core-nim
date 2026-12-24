@@ -407,12 +407,14 @@ process in the `target` role (`runtime/remotesup.nim`; `remote/target.nim`):
   each is evaluated again before its next operation, and a deny or a narrowed allow fails it with
   `NOT_AUTHORISED` (CA l.929-943).
 - **Remote use and an open session (G1368):** a provider session does not end with the `remote_use_scope`
-  decision it was opened under. The Runtime asks for the next one ahead of its end (5 s at most), and again if
-  that evaluation fails. When a decision ends without another, the route's sessions end with `NOT_AUTHORISED` at
-  that time; when the policy denies, at once. `remote_use_decision_ttl_ms` (five minutes by default) is so the
-  longest time a session goes on while the authority does not answer. After a `renew_route` that continued a
-  session, the text gives the session a fixed end: that of the decision in force then, in `session.expires_at`
-  and `valid_for_ms`. A module that renews has to go on renewing within them.
+  decision it was opened under. The Runtime asks for the route's next one ahead of its end (5 s at most), and
+  again if that evaluation fails or gets no answer; for that of a Runtime Control binding or an Open Admission
+  association it asks once, and then with its next operation or event. When a route's decision ends without
+  another, the route's sessions end with `NOT_AUTHORISED` at that time; when the policy denies, at once.
+  `remote_use_decision_ttl_ms` (five minutes by default) is so the longest time a session goes on while the
+  authority does not answer. After a `renew_route` that continued a session, the text gives the session a
+  fixed end: that of the decision in force then, in `session.expires_at` and `valid_for_ms`. A module that
+  renews has to go on renewing within them.
 - **Stop deadline enforcement (G575):** When a module instance begins stopping, admission closes on
   its remote bindings and in-flight calls are signalled to cancel. Before the instance's stop
   deadline (`cleanup-timeout`), any remaining in-flight synchronous remote calls are aborted with
