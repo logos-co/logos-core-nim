@@ -203,6 +203,17 @@ func wellKnownRoots*(ctx: SchemaContext): Table[string, Digest] =
         result[bareMethodName(name, ctx.commonModel.namespace)] =
           declarationRoot(ctx.commonModel, d.get)
 
+func forgetNames*(s: var SelectedContract) =
+  ## [IMPL; G1370] The contract of a route that ended: its root and its module
+  ## stay, for observation.
+  reset(s.methods)
+  reset(s.events)
+  reset(s.wellKnown)
+  reset(s.sensitive)
+
+func heldNames*(s: SelectedContract): int =
+  s.methods.len + s.events.len + s.wellKnown.len + s.sensitive.len
+
 func addContract(s: var SelectedContract, c: Contract) =
   for m in c.model.methods:
     let bare = bareMethodName(m.name, c.model.namespace)

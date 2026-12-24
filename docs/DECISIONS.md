@@ -5615,10 +5615,17 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **An older fault, corrected first:** the subscriber of an enrolled Runtime got no hint at all. The pending hint was
   judged for the remote side before its record was in it, was dropped, and then swallowed every later one.
 - **Allowed subscribers** get one hint for each list in an interval, and cost one evaluation in each validity period.
+- **What is kept because of strangers** has a limit each, and three things are smaller or apart now:
+  - an ended route keeps the root and the module of its contract, for `list_routes`; the names of its methods and events,
+    most of what it held, go with its last use;
+  - the Runtime's own answers, kept for its embedder (`answers`, 4,096), are kept apart for strangers (as many as
+    `diagnostics_kept`), so that these drop nobody else's;
+  - an audit record in a full segment that is on disk is no longer held in its encoded form beside the decoded one.
 - **Not solved:** `route_state_changed` tells of each route that ends, and an event that was admitted may be neither dropped
   nor joined (INTERFACE l.1476-1481). A subscriber gets one for each stranger's route that ends, and loses its
   subscription when 256 wait for its handler or for a decision. No module of core or logosd subscribes to it.
-- **Tests:** `test_remote_anonymous` ("what others are told of their routes").
+- **Tests:** `test_remote_anonymous` ("what others are told of their routes", "what the Runtime keeps"), `test_authority`
+  ("cap.audit").
 - **Status:** built after fix round 513c, part 3.
 
 ### G267 — Authority with a hosted module

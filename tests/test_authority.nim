@@ -3178,6 +3178,45 @@ suite "cap.audit: the records of Open Admission consumers are kept apart (CA §9
     check e.query("m-a", QueryAuditRequest(decision_id: Opt.some(mine))).len == 1
     e.close()
 
+  test "[IMPL-DECISION G1370] a record on disk in a full segment is not held in its encoded form too; it is read as before, and what is written later is whole, also after a restart":
+    var limits = AuthorityLimits()
+    limits.segmentRecords = 4
+    let p = policyBytes(
+      @[alphaCalls(), inspectRule(anyone(), audit = Opt.some(targetSelf()))]
+    )
+    var e = open(p, limits)
+    for i in 0 ..< 42:
+      discard e.evaluate("m-a", @[callM1()])
+    let held = e.a.flushAudit()
+    let before = e.query("m-a")
+    check before.len == 42
+    var
+      onDisk = 0
+      bytes = 0
+    for s in e.segments():
+      onDisk += s.records.len
+      for r in s.records:
+        bytes += r.record.len
+    check onDisk == 42
+    # Of 42 records the last two are in a segment that is written again.
+    check held in 1 .. bytes div 42 * 3
+    closeAuthority(e.a)
+    e.a = openTest(e.dir, p, e.facts, e.clock, e.sink.sink, limits)
+    check e.a.flushAudit() <= held
+    check same(e.query("m-a"), before)
+    for i in 0 ..< 4:
+      discard e.evaluate("m-a", @[callM1()])
+    e.a.flushAudit()
+    let after = e.query("m-a")
+    check after.len == 46
+    check same(after[4 .. ^1], before)
+    onDisk = 0
+    for s in e.segments():
+      check s.records.allIt(it.record.len > 0)
+      onDisk += s.records.len
+    check onDisk == 46
+    e.close()
+
   test "[CAP-0442] [IMPL-DECISION G1357] however fast their evaluations come, no backlog of their records closes evaluation: at a quarter of it they are written, before their time":
     var limits = AuthorityLimits()
     limits.maxUnwritten = 8

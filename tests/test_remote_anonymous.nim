@@ -622,6 +622,33 @@ when defined(posix) or defined(windows):
       check until(f.kept == OpenKept(records: 198))
       f.finish()
 
+    test "[IMPL-DECISION G1370] what the Runtime answered strangers drops no answer it gave anyone else, and is limited by diagnostics_kept":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openDiagnosticsKept = 16
+      )
+      let r = f.establish(Admission(token: f.peerToken, consumer: f.peer), "k1").tryGet
+      let others = f.e.answers().filterIt(not it.request.consumer.isAdmissionConsumer)
+      check others.len > 0
+      # Each caller is some answers; the ring for all others has 4,096 places.
+      for i in 1 .. 20:
+        discard f.hello("no-such-provider")
+        let a = f.hello(f.meterP).tryGet
+        f.busy(a)
+        f.hangUp(a)
+      let after = f.e.answers()
+      check others.allIt(it in after)
+      let theirs = after.filterIt(
+        it.request.consumer.isAdmissionConsumer or
+          it.request.route.startsWith(AdmissionRoutePrefix)
+      )
+      check theirs.len == 16
+      # Both kinds together are in the order in which they were given.
+      let last = f.renew(Admission(token: f.peerToken, consumer: f.peer), "k2", r.route)
+      check last.isOk
+      check not f.e.answers()[^1].request.consumer.isAdmissionConsumer
+      f.finish()
+
     test "[RUN-0584] after an admission ended an observer reads in list_routes how each of its routes ended, with the cause; route_state_changed told it when, and the diagnostic of the admission's end names them":
       let f = newFx()
       proc events(): seq[LogosNSRuntimeControlRouteStateChangedEvent] =

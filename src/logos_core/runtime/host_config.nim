@@ -198,7 +198,7 @@ type
     keepAliveIdleMs*, keepAliveIntervalMs*, keepAliveProbes*, unacknowledgedMs*: uint32
       ## [IMPL; G1353] `TlsConfig`'s of the same names
     openLimits*: EngineLimits
-      ## [IMPL; G1355 to G1361] the limits of Open Admission that
+      ## [IMPL; G1355 to G1361, G1370] the limits of Open Admission that
       ## `open_admission` sets; the others are 0, their defaults
 
   ProtectedInput* = object

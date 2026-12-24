@@ -1202,6 +1202,7 @@ when defined(lcnTestHooks):
     ended*: int ## ended records kept
     tickets*: int ## unused route tickets
     decisions*: int ## cached decisions
+    names*: int ## methods and events of contracts that ended routes still hold
 
   func asText(k: OpenKept): string =
     for n in k.fields:
@@ -1936,7 +1937,10 @@ proc settle(st: State, r: Route) =
   if r == nil or r.droppable or not r.isTerminal or r.reachable:
     return
   r.droppable = true
-  reset(r.answer) # nobody asks for the contract any more, and it may be large
+  # Nobody asks for the contract or calls through it any more, and both may be
+  # large; `list_routes` shows its root (`routes.record`).
+  reset(r.answer)
+  r.selected.forgetNames()
   if r.consumer.isAdmissionConsumer and not st.liveAdmission(r.consumer):
     st.keepEndedOpen(r.id)
     return
@@ -17545,6 +17549,8 @@ when defined(lcnTestHooks):
           inc n.records
           if not r.isTerminal:
             inc n.live
+          else:
+            n.names += r.selected.heldNames
       for b in st.tickets.bindings:
         if b.openAdmissionToken.len > 0:
           inc n.tickets
@@ -20873,7 +20879,8 @@ proc runtimeLoop(s: ptr Shared) =
     shared: s,
     cfg: cfg,
     realizer: newRealizer(cfg.workDir, cfg.stateRoot),
-    authorizer: initAuthorizer(cfg.policy, prefix),
+    authorizer:
+      initAuthorizer(cfg.policy, prefix, cfg.limits.effective.openDiagnosticsKept),
     prefix: prefix,
     ctx: pinnedContext(),
     clock: cfg.clock,

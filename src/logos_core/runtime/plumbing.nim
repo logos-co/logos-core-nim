@@ -495,7 +495,7 @@ type
       ## what Open Admission consumers did; default 1,000
 
   OpenLimit* = enum
-    ## [IMPL; G1355 to G1361; SPEC RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6]
+    ## [IMPL; G1355 to G1361, G1370; SPEC RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6]
     ## The limits of Open Admission that the application configuration sets, as
     ## its `remote.open_admission` names them (docs/HOST-CONFIG.md).
     olEvals = "max_evaluations"

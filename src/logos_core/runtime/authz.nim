@@ -25,8 +25,10 @@
 
 {.push raises: [].}
 
-import std/[deques, monotimes]
+import std/[deques, monotimes, strutils]
 import results
+import ./forwarded
+from ../authority/scopes import AdmissionRoutePrefix
 from ../permissions import PermissionSetting
 
 export results
@@ -222,7 +224,10 @@ type
     policy: AuthzPolicy
     prefix: string
     issued: uint64
-    answers: Deque[AuthzAnswer]
+    answers: array[bool, Deque[(uint64, AuthzAnswer)]]
+      ## the newest answers with their numbers; `true`: what strangers asked for
+    retained: uint64 ## answers retained since the start
+    openAnswers: int ## how many of the strangers' are kept
 
 func allowAll*(): AuthzPolicy =
   AuthzPolicy()
@@ -259,10 +264,18 @@ func deny*(
     outcome: outcome,
   )
 
-func initAuthorizer*(policy: AuthzPolicy, prefix: string): Authorizer =
+func initAuthorizer*(
+    policy: AuthzPolicy, prefix: string, openAnswers = MaxRetainedAnswers
+): Authorizer =
   ## [IMPL] Decision ids are `d-<prefix>-<n>`: the engine's random prefix keeps
   ## every run's ids apart from every earlier run's (CA l.540-542; I82).
-  Authorizer(policy: policy, prefix: prefix)
+  ## `openAnswers`: how many answers to Open Admission consumers are kept.
+  Authorizer(policy: policy, prefix: prefix, openAnswers: openAnswers)
+
+func ofStranger(q: AuthzRequest): bool =
+  ## [IMPL; G1370] Whether an Open Admission consumer causes the question: it is
+  ## the consumer, or an event goes to its route.
+  q.consumer.isAdmissionConsumer or q.route.startsWith(AdmissionRoutePrefix)
 
 func matches(r: AuthzRule, q: AuthzRequest): bool =
   (r.action.isNone or r.action.get == q.action) and
@@ -296,10 +309,14 @@ func key*(q: AuthzRequest): string =
     $q.groupDefRev & "\x1F" & q.profile
 
 proc retain*(a: var Authorizer, answer: AuthzAnswer) =
-  ## Keeps one answer for observation, the oldest dropped first.
-  if a.answers.len >= MaxRetainedAnswers:
-    a.answers.popFirst()
-  a.answers.addLast(answer)
+  ## Keeps one answer for observation, the oldest dropped first. [G1370] What
+  ## strangers asked for is apart, so that it drops no answer to anyone else.
+  let stranger = answer.request.ofStranger
+  while a.answers[stranger].len >= (if stranger: a.openAnswers else: MaxRetainedAnswers):
+    # Nim 2.2.14 leaks the result of a call that is alone in a `while`.
+    discard a.answers[stranger].popFirst()
+  inc a.retained
+  a.answers[stranger].addLast((a.retained, answer))
 
 proc nextId*(a: var Authorizer): string =
   ## A fresh internal decision id.
@@ -345,8 +362,16 @@ func permits*(a: Authorizer, q: AuthzRequest): bool =
   true
 
 func answers*(a: Authorizer): seq[AuthzAnswer] =
-  for x in a.answers:
-    result.add(x)
+  ## Both kinds, the oldest first.
+  var i, j = 0
+  while i < a.answers[false].len or j < a.answers[true].len:
+    if j == a.answers[true].len or
+        (i < a.answers[false].len and a.answers[false][i][0] < a.answers[true][j][0]):
+      result.add(a.answers[false][i][1])
+      inc i
+    else:
+      result.add(a.answers[true][j][1])
+      inc j
 
 func allows*(x: AuthzAnswer): bool =
   ## The operation may proceed: an allow that does not exclude it.

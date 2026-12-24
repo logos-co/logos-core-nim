@@ -28,7 +28,10 @@ type
   StoredRecord* = object
     seq*: uint64
     record*: AuditRecord
-    bytes*: seq[byte] ## its deterministic-CBOR encoding
+    bytes*: seq[byte]
+      ## its deterministic-CBOR encoding, until its segment is full and on disk
+      ## (`letGo`; G1370)
+    size*: int ## how long that is
     subject*: Opt[FactsSnapshot]
       ## the facts of its consumer, else of its target, when recorded:
       ## local detail (CA l.1393), for visibility
@@ -183,6 +186,19 @@ proc add*(log: var AuditLog, r: StoredRecord, segmentRecords: int) =
   let d = r.record.decisionId
   if d.isSome:
     log.decisionIds.incl d.get
+
+proc letGo*(s: var Segment, segmentRecords: int) =
+  ## [IMPL; G1370] A full segment that is on disk is not written again: the
+  ## encoded form of its records goes, a quarter of what they hold.
+  if s.written == s.records.len and s.records.len >= segmentRecords:
+    for r in s.records.mitems:
+      reset(r.bytes)
+
+func encodedHeld*(log: AuditLog): int =
+  ## The bytes of encoded records it holds.
+  for s in log.segments:
+    for r in s.records:
+      result += r.bytes.len
 
 proc dropOldest*(log: var AuditLog): Segment =
   ## Removes the oldest segment, returning it.

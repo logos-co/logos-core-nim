@@ -297,7 +297,7 @@ lcn.app_remote = {
   ? open_admission: lcn.app_open_admission,
 }
 
-; [IMPL; DECISIONS G1355 to G1361] The limits of Open Admission: what consumers
+; [IMPL; DECISIONS G1355 to G1361, G1370] The limits of Open Admission: what consumers
 ; without an enrollment may use of this Runtime (RUNTIME §9.3.9.1, §9.3.9.2;
 ; TRANSPORT §8.6). An absent field keeps its default; the defaults, the ranges and what happens at
 ; each limit are in docs/HOST-CONFIG.md, "Open Admission limits".
@@ -1253,7 +1253,7 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   address. `facade_freshness_ms` bounds reflected-state validity (100 ms–3,600,000 ms, default
   30,000 ms); `max_continuation_hops` bounds transparent continuation resolution (1–16, default 4).
 - **Open Admission limits** (`remote.open_admission`; RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6;
-  DECISIONS G1355 to G1361, [IMPL]). What consumers without an enrollment may use of this Runtime, all of
+  DECISIONS G1355 to G1361 and G1370, [IMPL]). What consumers without an enrollment may use of this Runtime, all of
   them together unless the table says otherwise. An absent field keeps its default; a value outside its
   range refuses the configuration, naming the range. Enrolled Runtimes and local modules have limits of their own, which
   none of this counts toward. The two `max_outgoing_` fields are for the other direction: what this
@@ -1274,7 +1274,7 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   | `idle_ms` | 300,000 | 10,000–86,400,000 | an admission with no Runtime Control request and no traffic on a session for so long ends: its routes as `failed` with `route-timeout`, then the admission, and its connections are closed |
   | `diagnostic_lines` | 16 | 1–1,024 | things these consumers cause in one interval that are diagnostics of their own; what follows in it is counted |
   | `diagnostic_interval_ms` | 60,000 | 1,000–3,600,000 | such an interval, from the first thing that happens in it; one diagnostic for all that was counted |
-  | `diagnostics_kept` | 256 | 16–4,096 | their diagnostics kept for observation, apart from the 4,096 of everything else; the oldest goes first |
+  | `diagnostics_kept` | 256 | 16–4,096 | their diagnostics kept for observation, apart from the 4,096 of everything else; the oldest goes first. As many of the Runtime's answers to them are kept for its embedder, apart as well |
   | `hint_interval_ms` | 1,000 | 100–60,000 | an `inventory_changed` subscription gets one hint for what these consumers did to one list in so long, and the authority is asked at most once for it (DECISIONS G1370) |
   | `pending_request_bytes` | 65,536 | 1,024–16,777,216 | the Runtime Control requests of one admission that wait or run, each counted with 1 KiB of its own; past it nothing more is read from its connection until enough of them have ended |
   | `max_reevaluations` | 16 | 1–256 | live admissions, and routes of theirs, evaluated again at once after a policy change; the other admissions wait their turn, blocked, and end at their deadline all the same. A route of one that had its turn does not wait for its own: it is evaluated when it is used, within `evaluation_workers` |

@@ -221,7 +221,9 @@ type
       replaced: Result[uint64, string]
     of rqWatch:
       watched: Result[Watch, CaCode]
-    of rqTick, rqFlush, rqInject, rqUnwatch, rqUpdateEnrolled:
+    of rqFlush:
+      encodedHeld: int
+    of rqTick, rqInject, rqUnwatch, rqUpdateEnrolled:
       discard
 
   ReplySlot = object
@@ -449,7 +451,11 @@ proc fromAs(r: LcnAsRecord): Result[StoredRecord, string] =
   var subject = Opt.none(FactsSnapshot)
   if r.subject.isSome:
     subject = Opt.some(fromAs(r.subject.get))
-  ok(StoredRecord(seq: r.seq, record: rec, bytes: r.record, subject: subject))
+  ok(
+    StoredRecord(
+      seq: r.seq, record: rec, bytes: r.record, size: r.record.len, subject: subject
+    )
+  )
 
 proc toAs(rs: openArray[StoredRecord]): seq[LcnAsRecord] =
   for r in rs:
@@ -579,7 +585,11 @@ proc newRecord(
   if ca.failRecords:
     return err("injected")
   let bytes = ?encodeRecord(r)
-  result = ok(StoredRecord(seq: ca.nextSeq, record: r, bytes: bytes, subject: subject))
+  result = ok(
+    StoredRecord(
+      seq: ca.nextSeq, record: r, bytes: bytes, size: bytes.len, subject: subject
+    )
+  )
   inc ca.nextSeq
 
 proc unwritten(ca: Ca): int =
@@ -616,7 +626,7 @@ proc enforceRetention(ca: var Ca) =
       # A segment below its log's floor is skipped at load if its removal fails.
       discard ca.store.removeSegment(first)
 
-proc writeSegments(store: var Store, log: var AuditLog): bool =
+proc writeSegments(store: var Store, log: var AuditLog, segmentRecords: int): bool =
   ## Every segment of `log` with unwritten records.
   for i in 0 ..< log.segments.len:
     if log.segments[i].written < log.segments[i].records.len:
@@ -626,11 +636,14 @@ proc writeSegments(store: var Store, log: var AuditLog): bool =
       if store.writeSegment(seg).isErr:
         return false
       log.segments[i].written = log.segments[i].records.len
+      log.segments[i].letGo(segmentRecords)
   true
 
 proc flush(ca: var Ca): bool =
   ## Writes every segment with unwritten records, and pending meta.
-  var good = ca.store.writeSegments(ca.log) and ca.store.writeSegments(ca.admissionLog)
+  var good =
+    ca.store.writeSegments(ca.log, ca.limits.segmentRecords) and
+    ca.store.writeSegments(ca.admissionLog, ca.limits.segmentRecords)
   if good:
     # [G376] What waited for its write may go now.
     ca.enforceRetention()
@@ -1918,10 +1931,10 @@ proc doQuery(
   var budget = 0
   for r in found:
     if records.len >= ca.limits.queryMax or
-        (records.len > 0 and budget + r.bytes.len > ca.limits.responseBudget):
+        (records.len > 0 and budget + r.size > ca.limits.responseBudget):
       break
     records.add r.record
-    budget += r.bytes.len
+    budget += r.size
   QueryAuditResponse(
     kind: LogosNSCapabilityAuthorityQueryAuditResponseKind.Map_records,
     arm_Map_records:
@@ -2404,6 +2417,7 @@ proc open(
       log[].add(sr, ca.limits.segmentRecords)
     if log[].segments.len > 0:
       log[].segments.peekLast.written = log[].segments.peekLast.records.len
+      log[].segments.peekLast.letGo(ca.limits.segmentRecords)
   ca.nextSeq =
     if any:
       maxSeq + 1
@@ -2487,7 +2501,9 @@ proc handle(ca: var Ca, q: sink Request) =
       Reply(kind: rqTick)
     of rqFlush:
       discard ca.flush()
-      Reply(kind: rqFlush)
+      Reply(
+        kind: rqFlush, encodedHeld: ca.log.encodedHeld + ca.admissionLog.encodedHeld
+      )
     of rqInject:
       ca.store.failNext = q.failNext
       ca.store.failAll = q.failAll
@@ -2952,8 +2968,10 @@ proc tick*(a: Authority) =
   ## Runs the timers now: for tests with a frozen clock.
   discard a.submit(Request(kind: rqTick), true, nil)
 
-proc flushAudit*(a: Authority) =
-  discard a.submit(Request(kind: rqFlush), true, nil)
+proc flushAudit*(a: Authority): int {.discardable.} =
+  ## Writes what is owed. The bytes of encoded evaluation records held then.
+  let r = a.submit(Request(kind: rqFlush), true, nil)
+  if r.isSome: r.get.encodedHeld else: 0
 
 proc injectWriteFailures*(a: Authority, next = 0, all = false, records = false) =
   ## Tests: the next `next` writes fail, or all of them while `all`; while
