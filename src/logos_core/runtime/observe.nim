@@ -100,6 +100,13 @@ proc admitsScope*(x: AuthzAnswer, exact: Scope, runtimeId: string): bool =
       return true
   false
 
+proc namesRoutes*(x: AuthzAnswer): bool =
+  ## Whether an allowed Runtime Control scope selects single routes.
+  for a in x.allowedScopes:
+    if a.kind == skControl and a.rc.routes.isSome:
+      return true
+  false
+
 # Reasons ------------------------------------------------------------------------------
 
 func reasonText*(s: string): string =

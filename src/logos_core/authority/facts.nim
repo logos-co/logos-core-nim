@@ -171,6 +171,12 @@ proc freeSharedFacts*(f: SharedFacts) =
 proc runtimeId*(f: SharedFacts): string =
   $f.runtimeId
 
+proc version*(f: SharedFacts): uint64 =
+  ## Grows with every change of the table, so an answer that depends on it can
+  ## only differ if this does.
+  withLock f.lock:
+    result = f.version
+
 proc readBlob(f: SharedFacts, closed: var bool, version: var uint64): seq[byte] =
   withLock f.lock:
     closed = f.closed

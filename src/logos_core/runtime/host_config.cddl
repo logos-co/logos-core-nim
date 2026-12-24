@@ -260,7 +260,7 @@ lcn.app_remote = {
   ? open_admission: lcn.app_open_admission,
 }
 
-; [IMPL; DECISIONS G1355 to G1361] The limits of Open Admission: what consumers
+; [IMPL; DECISIONS G1355 to G1361, G1370] The limits of Open Admission: what consumers
 ; without an enrollment may use of this Runtime (RUNTIME §9.3.9.1, §9.3.9.2;
 ; TRANSPORT §8.6). An absent field keeps its default; the defaults, the ranges and what happens at
 ; each limit are in docs/HOST-CONFIG.md, "Open Admission limits".
@@ -279,6 +279,7 @@ lcn.app_open_admission = {
   ? diagnostic_lines: uint32,
   ? diagnostic_interval_ms: uint32,
   ? diagnostics_kept: uint32,
+  ? hint_interval_ms: uint32,
   ? pending_request_bytes: uint32,
   ? max_reevaluations: uint32,
   ? control_workers: uint32,

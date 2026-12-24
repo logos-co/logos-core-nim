@@ -316,6 +316,7 @@ lcn.app_open_admission = {
   ? diagnostic_lines: uint32,
   ? diagnostic_interval_ms: uint32,
   ? diagnostics_kept: uint32,
+  ? hint_interval_ms: uint32,
   ? pending_request_bytes: uint32,
   ? max_reevaluations: uint32,
   ? control_workers: uint32,
@@ -1274,6 +1275,7 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   | `diagnostic_lines` | 16 | 1–1,024 | things these consumers cause in one interval that are diagnostics of their own; what follows in it is counted |
   | `diagnostic_interval_ms` | 60,000 | 1,000–3,600,000 | such an interval, from the first thing that happens in it; one diagnostic for all that was counted |
   | `diagnostics_kept` | 256 | 16–4,096 | their diagnostics kept for observation, apart from the 4,096 of everything else; the oldest goes first |
+  | `hint_interval_ms` | 1,000 | 100–60,000 | an `inventory_changed` subscription gets one hint for what these consumers did to one list in so long, and the authority is asked at most once for it (DECISIONS G1370) |
   | `pending_request_bytes` | 65,536 | 1,024–16,777,216 | the Runtime Control requests of one admission that wait or run, each counted with 1 KiB of its own; past it nothing more is read from its connection until enough of them have ended |
   | `max_reevaluations` | 16 | 1–256 | live admissions, and routes of theirs, evaluated again at once after a policy change; the other admissions wait their turn, blocked, and end at their deadline all the same. A route of one that had its turn does not wait for its own: it is evaluated when it is used, within `evaluation_workers` |
   | `control_workers` | 4 | 1–7 | of the 8 threads that serve all remote Runtime Control, those that may be busy for these consumers; what else they ask for waits, and enrolled Runtimes have the other threads |
@@ -1310,6 +1312,15 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   apart from all other diagnostics and drop none of them. The records these consumers cause in the
   authority's audit log and among the call records are kept apart as well (`audit.admission_records` in
   docs/AUTHORITY-POLICY.md; `call_audit.admission_call_records`).
+
+  What these consumers do also reaches the modules and Runtimes that watch this one. A subscriber to
+  `inventory_changed` gets one hint for all routes they opened and closed within `hint_interval_ms`, the
+  last change included; a change that is not theirs is told at once. While the authority denies the
+  subscriber the list method, it is asked again only after something changed that its answer depends on
+  (DECISIONS G1370). A `route_state_changed` event cannot be joined with another: a subscriber gets one for
+  each of these consumers' routes that ends, and loses its subscription when 256 of them wait for it
+  ("Runtime Control subscriptions", below). Who only wants to know that the list changed subscribes to
+  `inventory_changed`.
 - **Remote timeouts** (`remote.facade_refresh_timeout_ms`, `remote.handshake_timeout_ms`,
   `remote.open_timeout_ms`, `remote.process_start_timeout_ms`; DECISIONS G1200, G797, G61; [IMPL]). An
   absent field keeps its default; a value outside its range refuses the configuration, naming the range.
@@ -2447,7 +2458,10 @@ summary and never a value.
   `list_routes`, `get_execution_summary`) and resubscribe, periodically when it cannot rule out a
   loss (RUNTIME l.3283-3286). An `inventory_changed` subscription holds at most one pending hint per collection, so a
   slow handler alone never loses it; past 1024 distinct affected records behind one pending hint the
-  hint is still delivered while one of them stays visible, and the subscription is lost when none is.
+  hint is still delivered while one of them stays visible, and the subscription is lost when none is. The
+  routes of Open Admission consumers have half of those places; of a further one the provider is kept, by
+  which the hint is judged as well. A denied list method costs the subscriber hints, never the
+  subscription (DECISIONS G1370).
 - **Limits.**
 
   | Limit | Value |

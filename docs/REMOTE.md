@@ -582,6 +582,7 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | `openDiagnosticLines` | Things these consumers cause in one interval that are diagnostics of their own | `16` | What follows in it is counted, by what happened and why. |
 | `openDiagnosticIntervalMs` | Such an interval, from the first thing that happens in it | `60000` ms | One diagnostic for what was counted in it. |
 | `openDiagnosticsKept` | Their diagnostics kept, apart from all others | `256` | The oldest of them goes. |
+| `openHintIntervalMs` | Time in which one subscription to `inventory_changed` gets one hint at most for what these consumers did to one list | `1000` ms | What they do meanwhile waits for the next hint. |
 | `openPendingBytes` | Runtime Control requests of one admission that wait or run in the Runtime, each counted with 1 KiB of its own | `65536` bytes (64 KiB) | Its connection's next frame is not read until enough of them have ended. The frame that passed the limit stays counted in `sharedLimit`. |
 | `openMaxReevals` | Live admissions, and routes of theirs, evaluated again at once after a policy change | `16` | The other admissions wait their turn. What they ask for waits with them; one whose deadline passes meanwhile ends. A route of one that had its turn is evaluated when it is used. |
 | `openControlWorkers` | Of the 8 threads that serve remote Runtime Control, those that Open Admission connections may keep busy | `4` | What else they ask for waits. |

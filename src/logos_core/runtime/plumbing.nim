@@ -489,6 +489,10 @@ type
       ## [IMPL; G1361; SPEC TRANSPORT §8.6] of the ordinary evaluation lane's
       ## `EvalWorkers`, those evaluations for Open Admission consumers may keep
       ## busy; default 2
+    openHintIntervalMs*: int
+      ## [IMPL; G1370; SPEC RUNTIME l.3566-3573] a subscription to
+      ## `inventory_changed` gets one hint at most in so many milliseconds for
+      ## what Open Admission consumers did; default 1,000
 
   OpenLimit* = enum
     ## [IMPL; G1355 to G1361; SPEC RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6]
@@ -512,6 +516,7 @@ type
     olReevals = "max_reevaluations"
     olControlWorkers = "control_workers"
     olEvalWorkers = "evaluation_workers"
+    olHintInterval = "hint_interval_ms"
     olOutgoing = "max_outgoing_associations"
     olOutgoingPerConsumer = "max_outgoing_per_consumer"
 
@@ -2227,6 +2232,7 @@ const OpenLimitBounds*: array[OpenLimit, tuple[default, least, most: int]] = [
   olReevals: (16, 1, 256),
   olControlWorkers: (4, 1, 7),
   olEvalWorkers: (2, 1, 3),
+  olHintInterval: (1_000, 100, 60_000),
   olOutgoing: (256, 1, 65_536),
   olOutgoingPerConsumer: (64, 1, 65_536),
 ]
@@ -2272,6 +2278,8 @@ func open*(l: var EngineLimits, o: OpenLimit): var int =
     result = l.openControlWorkers
   of olEvalWorkers:
     result = l.openEvalWorkers
+  of olHintInterval:
+    result = l.openHintIntervalMs
   of olOutgoing:
     result = l.openMaxOutgoing
   of olOutgoingPerConsumer:

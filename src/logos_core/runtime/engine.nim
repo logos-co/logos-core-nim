@@ -439,17 +439,28 @@ type
     name: string ## the fully qualified event name
     bytes: seq[byte]
 
+  AuthorityAt = tuple[gen, invalidations, issued, facts: uint64]
+    ## [G1370] How often each thing changed that an answer of the authority
+    ## depends on, apart from the question (`State.authorityAt`).
+
   RcEntry = ref object
     ## [G178] One event, or one inventory hint, on its way to one subscription.
     blob: RcBlob
-    subject: Subject ## what the event, or the hint's one affected record, concerns
+    subject: Subject ## what the event concerns
     hint: bool
     collection: InvKind
     facts: seq[Subject]
-      ## a pending hint: the affected subjects its decisions admitted (RUNTIME
-      ## l.3277-3279), retained so a removal can still be judged (l.3278)
+      ## a hint: its affected subjects, once it is judged those that its
+      ## decisions admitted (RUNTIME l.3277-3279), retained so a removal can
+      ## still be judged (l.3278)
     keys: HashSet[string]
-    overflowed: bool ## [G178 (D2)] an admitted subject was not retained
+    overflowed: bool ## [G178 (D2)] an affected subject was not retained
+    strangers: int ## [G1370] how many of `facts` are routes of strangers
+    routesLeft: bool
+      ## [G1370] of a stranger's route not retained its provider is, as a
+      ## subject without a route
+    turn: bool ## [G1370] a hint in the strangers' turn (`RcRec.turns`)
+    askedAt: AuthorityAt ## when its decisions were asked for
     gen, invalidations: uint64 ## the binding and invalidations it was judged under
     validUntil: Opt[uint64] ## the earliest end of the decisions it was judged by
     stale: bool ## a pending hint holds subjects judged under other conditions
@@ -469,6 +480,17 @@ type
     unjudged: Deque[RcEntry] ## waiting for their decisions, in committed order
     judging: bool ## the head of `unjudged` waits for an evaluation
     hints: array[InvKind, RcEntry] ## the pending hint per collection, while queued
+    held: array[InvKind, RcEntry]
+      ## [G1370] per collection the one hint that is not judged yet: for what
+      ## strangers did since their last turn, or since the authority refused
+      ## the list method
+    turns: array[InvKind, Opt[int64]]
+      ## [G1370] when strangers' changes have their next turn (`monoNow`)
+    inTurn: array[InvKind, bool] ## a hint of such a turn waits for its decisions
+    refused: array[InvKind, Opt[AuthorityAt]]
+      ## [G1370] the authority as it was when it denied the list method
+    failed: array[InvKind, int]
+      ## [G1370] evaluations of the list method in a row that gave no decision
     scheduled: bool ## waiting for a worker slot, or being drained
     running: bool ## a drain of it is dispatched
     served: int ## the entries this drain has served
@@ -968,6 +990,12 @@ type
       ## holds a reference to (nil for a direct binding's; a hosted binding's
       ## ends go to its host with no job, `endRc`)
     rcHints: array[InvKind, RcBlob] ## [G178] the hint values, encoded once
+    heldHints: int ## [G1370] the `RcRec.held` there are
+    heldDue: Opt[int64] ## when the first of them has its turn (`monoNow`)
+    heldAt: AuthorityAt ## the authority when they were last looked at
+    grantsIssued: uint64
+      ## [G1370] grants issued under any binding: they end no decision
+      ## (CAP-0171), but one may allow what was denied
     side: SideTable ## [D14; C-10] the private handoffs to and from the Loader
     ldr: LoaderLink ## [I89] the Module Loader and its binding
     remote: RemoteRecords ## [G412] the remote listener and export records
@@ -1518,9 +1546,16 @@ proc answerView(r: ReplyChannel, x: Inst) =
 # Event workers drain the queues, at most `rcWorkersPerSubscriber` per
 # subscriber at a time (C1); each entry is admitted again just before its
 # handler runs (`deliverRc`), with fresh decisions when the ones it was judged
-# by may have changed (G161).
+# by may have changed (G161). What strangers do (consumers of Open Admission) is
+# judged at most once per `openHintIntervalMs` for each subscription, and while
+# the list method is denied nothing is judged until the authority changed
+# (`offerHint`; G1370).
 
 proc offerRc(st: State, rec: RcRec, e: RcEntry) {.gcsafe.}
+proc offerHint(
+  st: State, rec: RcRec, blob: RcBlob, collection: InvKind, subject: Subject
+) {.gcsafe.}
+
 proc observedRc(st: State, x: Inst) {.gcsafe.}
 
 proc deactivateRc(st: State, rec: RcRec) =
@@ -1534,6 +1569,9 @@ proc deactivateRc(st: State, rec: RcRec) =
   rec.unjudged.clear()
   for k in InvKind:
     rec.hints[k] = nil
+    if rec.held[k] != nil:
+      rec.held[k] = nil
+      dec st.heldHints
   let i = st.rcByEvent[rec.event].find(rec)
   if i >= 0:
     st.rcByEvent[rec.event].delete(i)
@@ -1795,9 +1833,7 @@ proc hintRc(st: State, collection: InvKind, subject: Subject) =
   # A copy: refc shares a `let` seq, and a loss in the loop removes from it.
   var subs = st.rcByEvent[reInventory]
   for rec in subs:
-    st.offerRc(
-      rec, RcEntry(blob: blob, subject: subject, hint: true, collection: collection)
-    )
+    st.offerHint(rec, blob, collection, subject)
 
 func recordSubject(r: Route): Subject =
   ## [G226] What a route record exposes: its route, provider module, provider
@@ -4553,10 +4589,36 @@ proc judgedBy(st: State, e: RcEntry, answers: seq[AuthzAnswer]) =
         (e.validUntil.isNone or a.validUntil.get < e.validUntil.get):
       e.validUntil = a.validUntil
 
-proc addFact(st: State, rec: RcRec, e: RcEntry) =
-  ## [G178 (D2)] An admitted subject joins its collection's pending hint; the
-  ## first one makes the hint, one queue entry. Past `rcHintFacts` distinct
-  ## subjects the hint is marked overflowed instead.
+func ofStranger(s: Subject): bool =
+  ## [IMPL; G1357] A route of an Open Admission consumer, by its identifier.
+  s.route.startsWith(AdmissionRoutePrefix)
+
+proc keep(e: RcEntry, s: Subject, most: int) =
+  ## [G178 (D2)] The hint `e` retains `s`, with at most `most` distinct
+  ## subjects; past them it is marked overflowed. [G1370] Strangers' routes have
+  ## half of the places. Of a further one the subject without its route stays, by
+  ## which every decision that names no single route judges it as well, so that
+  ## strangers never crowd out what an observer may see.
+  var s = s
+  if subjectKey(s) in e.keys:
+    return
+  let stranger = s.ofStranger
+  if stranger and e.strangers >= max(most div 2, 1):
+    e.routesLeft = true
+    s.route = ""
+    if subjectKey(s) in e.keys:
+      return
+  if e.keys.len >= most:
+    e.overflowed = true
+    return
+  if stranger:
+    inc e.strangers
+  e.keys.incl(subjectKey(s))
+  e.facts.add(s)
+
+proc addFacts(st: State, rec: RcRec, e: RcEntry, admitted: seq[Subject]) =
+  ## [G178 (D2)] The admitted subjects of the judged hint `e` join its
+  ## collection's pending hint; the first ones make it, one queue entry.
   var p = rec.hints[e.collection]
   let first = p.isNil
   if first:
@@ -4575,17 +4637,30 @@ proc addFact(st: State, rec: RcRec, e: RcEntry) =
     if e.validUntil.isSome and
         (p.validUntil.isNone or e.validUntil.get < p.validUntil.get):
       p.validUntil = e.validUntil
-  let key = subjectKey(e.subject)
-  if key notin p.keys:
-    if p.keys.len >= st.limits.rcHintFacts:
-      p.overflowed = true
-    else:
-      p.keys.incl(key)
-      p.facts.add(e.subject)
+  for s in admitted:
+    p.keep(s, st.limits.rcHintFacts)
+  p.overflowed = p.overflowed or e.overflowed
+  p.routesLeft = p.routesLeft or e.routesLeft
   if first:
     # Last: a remote subscriber's queue is drained at once, and the hint is
     # judged by the subjects it has (RUNTIME l.3568-3571).
     st.enqueueRc(rec, p)
+
+proc mayBeOwed(e: RcEntry, answers: seq[AuthzAnswer]): bool =
+  ## [G178 (D2), G225] The hint `e`, none of whose retained subjects is
+  ## admitted, may still be owed for one that is not retained. Nothing is owed
+  ## under a deny. [G1370] A stranger's route is not retained only if its
+  ## provider is, so just an allow that names single routes could tell the two
+  ## apart.
+  for a in answers:
+    if a.outcome == azDeny:
+      return false
+  if e.overflowed:
+    return true
+  if e.routesLeft:
+    for a in answers:
+      if a.namesRoutes:
+        return true
 
 proc eventRefused(answers: seq[AuthzAnswer]): bool =
   ## [P3 ruling R6; SPEC INTERFACE l.1479] The event's own decision is no
@@ -4620,6 +4695,50 @@ proc remoteExportAdmitsEntry(st: State, rec: RcRec, e: RcEntry): bool =
       return true
   false
 
+proc authorityAt(st: State): AuthorityAt =
+  ## [G1370; SPEC CA §2, §8] What an answer of the authority depends on besides
+  ## the question: its policy and its grants (each change is a notice; what ends
+  ## a decision counts in `invalidations`, as an enrolment and a host group do),
+  ## the attribute source (every write is a new version: instances with their
+  ## modules, signers and packages, providers, facades) and the binding, whose
+  ## loss is the loss of the notices. Time alone turns no deny into an allow: a
+  ## grant has an end and no beginning, and no rule has either.
+  (
+    st.gen,
+    st.invalidations,
+    st.grantsIssued,
+    (if st.cfg.facts.isNil: 0'u64 else: st.cfg.facts.version),
+  )
+
+proc hintDue(st: State, rec: RcRec, k: InvKind, factor = 1'i64) =
+  ## [G1370] The next turn of `rec`'s held hint is `factor` intervals from now.
+  let due = st.monoNow + int64(st.limits.openHintIntervalMs) * 1_000_000 * factor
+  rec.turns[k] = Opt.some(due)
+  if rec.held[k] != nil and (st.heldDue.isNone or due < st.heldDue.get):
+    st.heldDue = Opt.some(due)
+
+proc holdAgain(st: State, rec: RcRec, e: RcEntry) =
+  ## [G1370] The hint `e` is asked about again after an interval, joined with
+  ## what comes until then: no decision was obtained, or the authority changed
+  ## while it was denied. Each failure in a row doubles the interval, up to 256
+  ## times: some last until an operator acts (a rule that needs a signer nobody
+  ## knows), and each is a record. A change of the authority ends the wait
+  ## (`checkHeldHints`).
+  let k = e.collection
+  if rec.held[k].isNil:
+    rec.held[k] = RcEntry(blob: e.blob, hint: true, collection: k)
+    inc st.heldHints
+  let h = rec.held[k]
+  for s in e.facts:
+    h.keep(s, st.limits.rcHintFacts)
+  h.overflowed = h.overflowed or e.overflowed
+  h.routesLeft = h.routesLeft or e.routesLeft
+  h.askedAt = e.askedAt
+  if e.askedAt != st.authorityAt:
+    rec.failed[k] = 0
+  st.hintDue(rec, k, 1'i64 shl min(rec.failed[k], 8))
+  inc rec.failed[k]
+
 proc judged(st: State, rec: RcRec, e: RcEntry, answers: seq[AuthzAnswer]) =
   ## [G178 (D3)] Admitted, the entry joins the queue or its pending hint; a
   ## subject the decisions do not admit is dropped. [G225] An event decision
@@ -4629,16 +4748,47 @@ proc judged(st: State, rec: RcRec, e: RcEntry, answers: seq[AuthzAnswer]) =
   if eventRefused(answers):
     st.endRc(rec, ecNotAuthorised)
     return
-  if rec.remote and
-      not st.remoteExportAllowsSubject(rec.event, e.collection, e.hint, e.subject):
-    return
   st.judgedBy(e, answers)
-  if not st.rcAdmits(e.subject, answers):
+  if not e.hint:
+    if rec.remote and
+        not st.remoteExportAllowsSubject(rec.event, e.collection, false, e.subject):
+      return
+    if st.rcAdmits(e.subject, answers):
+      st.enqueueRc(rec, e)
     return
-  if e.hint:
-    st.addFact(rec, e)
-  else:
-    st.enqueueRc(rec, e)
+  let list = answers[^1]
+  if list.outcome == azDeny and list.source == psAuthority:
+    # [G1370] The question names no subject: the deny is about every record of
+    # the collection, as `list_routes` itself would be refused.
+    rec.refused[e.collection] = Opt.some(e.askedAt)
+    rec.failed[e.collection] = 0
+    if e.askedAt != st.authorityAt:
+      st.holdAgain(rec, e)
+    return
+  if list.outcome == azEvaluationFailed:
+    st.holdAgain(rec, e)
+    return
+  if rec.failed[e.collection] > 0:
+    rec.failed[e.collection] = 0
+    st.hintDue(rec, e.collection)
+  var admitted: seq[Subject]
+  for s in e.facts:
+    if (
+      not rec.remote or st.remoteExportAllowsSubject(rec.event, e.collection, true, s)
+    ) and st.rcAdmits(s, answers):
+      admitted.add(s)
+  if admitted.len > 0:
+    st.addFacts(rec, e, admitted)
+  elif e.mayBeOwed(answers):
+    st.loseRc(rec, "a hint it may be owed names only subjects it did not retain")
+
+proc turnOver(st: State, rec: RcRec, e: RcEntry) =
+  ## [G1370] The hint `e` of the strangers' turn has its decisions: what waits
+  ## behind it is looked at again.
+  if e.turn:
+    rec.inTurn[e.collection] = false
+    if rec.held[e.collection] != nil:
+      st.heldDue = Opt.some(st.monoNow)
 
 proc judgeRc(st: State, rec: RcRec) {.gcsafe.} =
   ## [G178 (D3); C21] The unjudged entries in order, one decision at a time:
@@ -4648,6 +4798,7 @@ proc judgeRc(st: State, rec: RcRec) {.gcsafe.} =
   while rec.active and not rec.judging and rec.unjudged.len > 0:
     let e = rec.unjudged.peekFirst()
     rec.judging = true
+    e.askedAt = st.authorityAt
     let ctx = DecideCtx(sync: true)
     st.decideDetached(
       rcRequests(rec, e),
@@ -4656,6 +4807,7 @@ proc judgeRc(st: State, rec: RcRec) {.gcsafe.} =
         ctx.completed = true
         if rec.unjudged.len > 0 and rec.unjudged.peekFirst() == e:
           discard rec.unjudged.popFirst()
+          st.turnOver(rec, e)
           st.judged(rec, e, answers)
         if not ctx.sync:
           st.judgeRc(rec)
@@ -4666,6 +4818,7 @@ proc judgeRc(st: State, rec: RcRec) {.gcsafe.} =
         ctx.completed = true
         if rec.unjudged.len > 0 and rec.unjudged.peekFirst() == e:
           discard rec.unjudged.popFirst()
+          st.turnOver(rec, e)
         if not ctx.sync:
           st.judgeRc(rec)
       ,
@@ -4684,6 +4837,95 @@ proc offerRc(st: State, rec: RcRec, e: RcEntry) {.gcsafe.} =
     return
   rec.unjudged.addLast(e)
   st.judgeRc(rec)
+
+proc mayAsk(st: State, rec: RcRec, k: InvKind): bool =
+  ## [G1370] The authority did not deny the list method, or changed since.
+  rec.refused[k].isNone or rec.refused[k].get != st.authorityAt
+
+proc takeTurn(st: State, rec: RcRec, e: RcEntry) =
+  ## [G1370] The one hint for what strangers did until now goes to be judged.
+  e.turn = true
+  rec.inTurn[e.collection] = true
+  rec.turns[e.collection] =
+    Opt.some(st.monoNow + int64(st.limits.openHintIntervalMs) * 1_000_000)
+  st.offerRc(rec, e)
+
+proc offerHint(
+    st: State, rec: RcRec, blob: RcBlob, collection: InvKind, subject: Subject
+) =
+  ## [SPEC RUNTIME l.3566-3573; G178 (D2), G1370] A change of one record, for one
+  ## subscription. Hints may be joined, and authority is due before one is
+  ## committed; so it is judged later, joined with what else comes until then:
+  ##
+  ## - after a deny of the list method, once the authority changed. The deny is
+  ##   not used again (CA §5: it has no `valid_until`): the hint waits for a
+  ##   decision of its own;
+  ## - a stranger's, at the strangers' next turn. A turn takes one place in
+  ##   `unjudged`, and waits while there is none, so strangers never cost anyone
+  ##   a subscription.
+  if not rec.active:
+    return
+  let stranger = subject.ofStranger
+  let wait =
+    not st.mayAsk(rec, collection) or (
+      stranger and (
+        rec.inTurn[collection] or st.monoNow < rec.turns[collection].get(low(int64)) or
+        rec.unjudged.len >= st.limits.rcUnjudged
+      )
+    )
+  var e = (if wait: rec.held[collection] else: nil)
+  if e.isNil:
+    e = RcEntry(blob: blob, hint: true, collection: collection)
+    if wait:
+      rec.held[collection] = e
+      inc st.heldHints
+  e.keep(subject, st.limits.rcHintFacts)
+  if wait:
+    let due = rec.turns[collection].get(st.monoNow)
+    if st.mayAsk(rec, collection) and (st.heldDue.isNone or due < st.heldDue.get):
+      st.heldDue = Opt.some(due)
+  elif stranger:
+    st.takeTurn(rec, e)
+  else:
+    st.offerRc(rec, e)
+
+proc checkHeldHints(st: State) =
+  ## [G1370] The hints that waited for their turn, or for a change of the
+  ## authority.
+  if st.heldHints == 0:
+    return
+  let
+    now = st.monoNow
+    at = st.authorityAt
+  if at == st.heldAt and (st.heldDue.isNone or now < st.heldDue.get):
+    return
+  st.heldAt = at
+  st.heldDue = Opt.none(int64)
+  var next = Opt.none(int64)
+  # A copy: a loss in the loop removes from it.
+  var subs = st.rcByEvent[reInventory]
+  for rec in subs:
+    for k in InvKind:
+      let e = rec.held[k]
+      # What waits for the authority, or for the decisions on the turn before,
+      # is looked at when that is over.
+      if e.isNil or not st.mayAsk(rec, k) or rec.inTurn[k]:
+        continue
+      var due = rec.turns[k].get(now)
+      if rec.failed[k] > 0 and e.askedAt != at:
+        rec.failed[k] = 0
+        due = now
+      if due <= now and rec.unjudged.len >= st.limits.rcUnjudged:
+        due = now + int64(st.limits.openHintIntervalMs) * 1_000_000
+      if due > now:
+        if next.isNone or due < next.get:
+          next = Opt.some(due)
+        continue
+      rec.held[k] = nil
+      dec st.heldHints
+      st.takeTurn(rec, e)
+  if next.isSome and (st.heldDue.isNone or next.get < st.heldDue.get):
+    st.heldDue = next
 
 proc rerun(st: State, op: OpCtx) =
   ## The parked operation's handler again, with the decisions it has.
@@ -5263,6 +5505,8 @@ proc notice(st: State, q: Request) =
   of nkGrant:
     if n.ended:
       st.grantEnded(n.grant, n.expired)
+    else:
+      inc st.grantsIssued
   of nkPolicy:
     st.policyChanged(n)
 
@@ -17040,14 +17284,14 @@ proc fresh(st: State, e: RcEntry): bool =
 proc deliverable(st: State, rec: RcRec, e: RcEntry, answers: seq[AuthzAnswer]): bool =
   ## [SPEC RUNTIME l.3362, l.3277-3279] An event: current authority admits
   ## its subject. A hint: it admits at least one retained subject. A hint
-  ## with none admitted that did not retain every subject may be owed for one
-  ## it dropped: the subscription is lost instead of silent [G178 (D2), G225].
+  ## with none admitted that may be owed for one it dropped (`mayBeOwed`): the
+  ## subscription is lost instead of silent [G178 (D2), G225].
   if not e.hint:
     return st.rcAdmits(e.subject, answers)
   for s in e.facts:
     if st.rcAdmits(s, answers):
       return true
-  if e.overflowed:
+  if e.mayBeOwed(answers):
     st.loseRc(rec, "a hint it may be owed names only subjects it did not retain")
   false
 
@@ -20116,6 +20360,7 @@ proc checkDeadlines(st: State) =
   if now >= st.nextLockTry:
     st.retryLocks(now)
   st.checkEvaluations(now)
+  st.checkHeldHints()
   st.checkStarvation(now)
   st.snapshots.reclaim(now)
   st.expireRoutes()
@@ -20247,6 +20492,10 @@ proc nextDeadline(st: State): Opt[MonoTime] =
   let sy = st.nextSystem()
   if sy.isSome:
     consider(getMonoTime() + initDuration(nanoseconds = max(sy.get - st.monoNow, 0)))
+  if st.heldHints > 0 and st.heldDue.isSome:
+    consider(
+      getMonoTime() + initDuration(nanoseconds = max(st.heldDue.get - st.monoNow, 0))
+    )
   t
 
 # Opening ------------------------------------------------------------------------

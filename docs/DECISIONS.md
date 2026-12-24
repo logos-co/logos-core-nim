@@ -5318,6 +5318,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   its own evaluation with the strangers'; it can move only its own records. A mutual listener's failed handshakes stay
   in the ordinary ring, folded as G571 says. What `logos_remote` writes to its own stderr, and logosd's copies of the
   diagnostics, are as before (held in this round).
+- **Amended by G1370:** strangers also caused records in the others' log, by what subscribers are told of their routes.
 - **Tests:** `test_remote_anonymous` ("what the Runtime records"), `test_authority` ("cap.audit"), `test_host`.
 - **Status:** built with fix round 513c, part 3 (I233).
 
@@ -5576,6 +5577,49 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   of a continued session with a fresh, a new, a failed and an unanswered decision; a prepared `renew_route` with its own
   limit.
 - **Status:** built with fix round 513c, N5.
+
+### G1370 — What others are told of strangers' routes costs them nothing
+- **Kind:** IMPL, amends G1357, G178 and G225 · **Specs:** RUNTIME l.3566-3573 (RUN-0977 to RUN-0982); CA §5, §8, §9;
+  INTERFACE l.1476-1481. **Report:** V4, found in the public provider's proof of concept.
+- **The fault:** a stranger's route changes the list of routes, so every subscriber to `inventory_changed` was due a hint,
+  and the authority was asked each time whether it may list routes. A deny is not used again (CA §5), so a subscriber that
+  may not, as logosd's orchestrator, cost four evaluations for each stranger with two routes: outside the strangers'
+  workers (G1361), and in the ordinary log, whose 65,536 records some 14,400 strangers replaced. While one such
+  evaluation was slow, 256 more changes ended the subscription (G225).
+- **Decision:** hints may be joined, and authority is due before one is committed (l.3570-3572). So a change is judged when
+  its hint is about to be, not when it happens.
+  - **Strangers' changes** of one list make one hint for each subscription in `hint_interval_ms` (1,000), the last change
+    included. It takes one of the 256 places while it waits for its decisions, and waits outside when there is none, so
+    strangers end nobody's subscription with it. A change that is not theirs is told at once, as before.
+  - **After a deny** of the list method nothing is asked until something changed that the answer depends on. The deny is
+    not used again: the changes are kept, joined, and are judged by a decision of their own then.
+  - **What the deny is about:** the question for a hint is the list method's own. It names the subscriber and the method
+    and no record; its allow is applied to each record afterwards. So a deny is about the whole list, as it is for a
+    caller of the method, and one place for each subscription and list holds the whole question.
+  - **After no decision** (a failure is no deny) the hint is asked about again after an interval, which doubles up to 256
+    times while it goes on failing.
+- **What the answer depends on, besides the question:** the policy (`policy_changed`); each grant, issued, revoked or
+  expired (`grant_changed`); the enrolled Runtimes; the host groups; the trust in package signers; the attribute source
+  (each instance with its module, selection, package and signer, each provider, each facade); and the Authority binding,
+  whose end is the end of the notices. The subscriber's own facts are in the attribute source, its attempt is not needed:
+  a subscription ends with it. **That the list is complete:** `doEvaluate` (`authority/core.nim`) reads the request, the
+  policy, the grants, the attribute source, the enrolled Runtimes, two things fixed at its start (its profile and the
+  Runtime's id) and the clock. The Runtime counts every change of the middle four, and no rule or grant begins to apply
+  by time alone. The authority's own condition (a full backlog, a log that cannot be written) makes failures and no
+  denies. No stranger's action is among them.
+- **What a hint keeps** (G178's 1,024 records): strangers' routes have half of the places. Of a further one the module, the
+  instance and the provider are kept without the route, by which every decision that names no single route judges it as
+  well. So a flood does not crowd out the record a subscriber may see. **Limit:** when the subscriber's rule names single
+  routes, and more than 512 of strangers' routes changed behind one hint, none of those kept being admitted, the
+  subscription is lost, as G178 says: silence would hide what it may be owed.
+- **An older fault, corrected first:** the subscriber of an enrolled Runtime got no hint at all. The pending hint was
+  judged for the remote side before its record was in it, was dropped, and then swallowed every later one.
+- **Allowed subscribers** get one hint for each list in an interval, and cost one evaluation in each validity period.
+- **Not solved:** `route_state_changed` tells of each route that ends, and an event that was admitted may be neither dropped
+  nor joined (INTERFACE l.1476-1481). A subscriber gets one for each stranger's route that ends, and loses its
+  subscription when 256 wait for its handler or for a decision. No module of core or logosd subscribes to it.
+- **Tests:** `test_remote_anonymous` ("what others are told of their routes").
+- **Status:** built after fix round 513c, part 3.
 
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
@@ -22126,6 +22170,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1366 | A host's configuration update is a staged value | SPEC reading | 5 |
 | G1367 | What a policy change ends: containment as the proof | IMPL | 5 |
 | G1368 | A remote session follows the remote-use decision, not the one it was opened under | IMPL, SPEC | 5 |
+| G1370 | What others are told of strangers' routes costs them nothing | IMPL | 5 |
 
 ---
 

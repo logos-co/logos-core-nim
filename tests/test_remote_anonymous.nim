@@ -14,7 +14,8 @@
 ## - how long it keeps an admission that nothing uses;
 ## - what it records of them: diagnostics and call records with limits of their
 ##   own, so that none of an enrolled Runtime or a local module goes for one;
-## - how it evaluates their admissions again after a policy change.
+## - how it evaluates their admissions again after a policy change;
+## - what it asks the authority and tells others because of them.
 
 when defined(posix) or defined(windows):
   import std/[atomics, os, sequtils, strutils, tables]
@@ -34,7 +35,11 @@ when defined(posix) or defined(windows):
     ../src/logos_core/runtime/[
       authz, engine, forwarded, invoke, plumbing, rcaddress, remotemarked, remoterecords
     ]
-  from ../src/logos_core/authority/scopes import AdmissionRoutePrefix
+  from ../src/logos_core/authority/audit import ofAdmission
+  from ../src/logos_core/authority/facts import freeSharedFacts, newSharedFacts
+  from ../src/logos_core/authority/logos_capability_authority_types import
+    LogosNSCapabilityAuthorityEvaluateRequest, decode
+  from ../src/logos_core/authority/scopes import AdmissionRoutePrefix, GrantStatusKind
   from ../src/logos_core/runtime/routes import selectContract, methodRoot
   from ../src/logos_core/remote/leg import LegTransport, openLeg, readLeg, writeLeg
   import ../src/logos_core/transport/[boundary, session]
@@ -83,6 +88,43 @@ when defined(posix) or defined(windows):
     ).tryGet
   removeDir(work)
   createDir(work)
+
+  # A module of this Runtime that watches its lists, as logosd's orchestrator ----------------
+
+  const
+    WatcherModule = "watcher_module"
+    WatcherId = "watcher-1"
+
+  var
+    watcherRc: ptr LogosRuntimeControlBinding ## since its last init
+    watcherTold: Atomic[int] ## the events it got
+
+  proc watcherName(): cstring {.cdecl, gcsafe, raises: [].} =
+    WatcherModule
+
+  proc watcherInit(
+      input: ptr LogosModuleInitInput, outCtx: ptr ptr LogosModuleContext
+  ): LogosResult {.cdecl, gcsafe, raises: [].} =
+    watcherRc = input.runtimeControl
+    outCtx[] = cast[ptr LogosModuleContext](addr watcherTold)
+    LogosResult()
+
+  proc watcherDestroy(ctx: ptr LogosModuleContext) {.cdecl, gcsafe, raises: [].} =
+    discard
+
+  proc watcherEvent(
+      name: cstring, data: ptr UncheckedArray[uint8], len: csize_t, userData: pointer
+  ) {.cdecl, gcsafe, raises: [].} =
+    watcherTold += 1
+
+  let watcherStatic = checkStaticRegistration(
+    "watcher",
+    [
+      ("logos_watcher_module_MODULE_name", cast[pointer](watcherName)),
+      ("logos_watcher_module_MODULE_init", cast[pointer](watcherInit)),
+      ("logos_watcher_module_MODULE_destroy", cast[pointer](watcherDestroy)),
+    ],
+  ).tryGet
 
   # The remote side's stand-in ------------------------------------------------------------
 
@@ -156,7 +198,7 @@ when defined(posix) or defined(windows):
     var cfg = defaultConfig(work / ("c" & $cases))
     cfg.runtimeInstanceId = ThisRuntime
     cfg.stopDeadline = initDuration(seconds = 10 * Slow)
-    cfg.statics = @[meterStatic, vaultStatic, fakeCaRegistration()]
+    cfg.statics = @[meterStatic, vaultStatic, watcherStatic, fakeCaRegistration()]
     cfg.authority = Opt.some(
       AuthorityPolicy(instance: Ca, evaluationDeadline: initDuration(seconds = 60))
     )
@@ -1282,7 +1324,9 @@ when defined(posix) or defined(windows):
     teardown:
       leftover()
 
-    const Inventory = "logos.runtime_control.inventory_changed_event"
+    const
+      Inventory = "logos.runtime_control.inventory_changed_event"
+      ListRoutes = "rc:list_routes"
 
     proc hints(): int =
       ## The `routes` hints that came so far to the enrolled Runtime's observer.
@@ -1294,8 +1338,28 @@ when defined(posix) or defined(windows):
         if e.collection.kind == LogosNSRuntimeControlInventoryCollectionKind.Routes:
           inc told
 
+    proc asked(): int =
+      ## How often the authority was asked whether that observer may use
+      ## `list_routes`.
+      received().countIt(it.what == ListRoutes and it.consumer == Peer)
+
     proc watch(f: Fx) =
       check f.e.remoteRcSubscribe(f.peer, f.peerToken, 1, Inventory).isOk
+
+    proc visit(f: Fx, provider = "") =
+      ## A caller that comes, opens two routes, closes one and hangs up.
+      let p = (if provider.len > 0: provider else: f.meterP)
+      let a = f.hello(p).tryGet
+      let root = (if p == f.vaultP: vaultRoot else: meterRoot)
+      let scope = (if p == f.vaultP: peekOnly
+      else: LogosNSRuntimeControlRouteAccess())
+      let r = f.establish(a, "k1", p, root, scope).tryGet.route
+      discard f.establish(a, "k2", p, root, scope).tryGet
+      f.close(a, r)
+      f.hangUp(a)
+
+    proc settled(f: Fx): bool =
+      until(f.kept.admissions == 0 and f.kept.live == 0)
 
     test "[RUN-0977] [RUN-0979] an enrolled Runtime's observer gets a hint for each change it may see, not one only":
       let f = newFx()
@@ -1305,6 +1369,282 @@ when defined(posix) or defined(windows):
       check until(hints() == 1)
       f.close(own, r)
       check until(hints() == 2)
+      f.finish()
+
+    test "[RUN-0979] [RUN-0981] [CAP-0119] [IMPL-DECISION G1370] an observer that may not list routes is asked about once, however many routes strangers open and end; a grant or a policy change has it asked again, once, and the hint it is owed then comes":
+      let f = newFx()
+      setScript(rule(vDeny, ListRoutes, Peer))
+      f.watch()
+      for i in 1 .. 25:
+        f.visit()
+      check f.settled
+      check asked() == 1
+      # A grant that leaves the deny as it is.
+      check publish(
+        GrantChangedName, grantChanged("g1", GrantStatusKind.Active, "x", ThisRuntime)
+      )
+      check until(asked() >= 2)
+      f.visit()
+      check f.settled
+      check asked() == 2
+      # A policy that leaves it, too.
+      check publish(PolicyChangedName, policyChanged(1, 2))
+      check until(asked() >= 3)
+      f.visit()
+      check f.settled
+      check asked() == 3
+      check hints() == 0
+      # A grant that does not.
+      setScript()
+      check publish(
+        GrantChangedName, grantChanged("g2", GrantStatusKind.Active, Peer, PeerRuntime)
+      )
+      check until(hints() >= 1)
+      check asked() == 4
+      # The allow is kept, so nothing is asked for the next ones.
+      let before = hints()
+      f.visit()
+      check until(hints() > before)
+      check asked() == 4
+      f.finish()
+
+    test "[RUN-0979] [RUN-0981] [IMPL-DECISION G1370] a module of this Runtime that may not list routes costs no evaluation for each stranger either, and what it may list it is told of":
+      let f = newFx()
+      const ListModules = "rc:list_modules"
+      setScript(rule(vDeny, ListRoutes, WatcherId))
+      discard f.e.create(
+        ModuleRecord(
+          module: WatcherModule, strategy: stDirectStatic, binding: "watcher"
+        ),
+        WatcherId,
+      ).tryGet
+      check f.e.start(WatcherId).tryGet.state == msReady
+      watcherTold.store(0)
+      var id: LogosSubscriptionId
+      check int(
+        watcherRc.vtable.subscribe(watcherRc, Inventory, watcherEvent, nil, addr id).code
+      ) == ord(ecOk)
+      for i in 1 .. 25:
+        f.visit()
+      check f.settled
+      check received().countIt(it.what == ListRoutes and it.consumer == WatcherId) == 1
+      check watcherTold.load == 0
+      discard f.e.create(
+        ModuleRecord(
+          module: MeterModule,
+          strategy: stDirectStatic,
+          binding: "meter",
+          primaryContract: Opt.some(meterRoot),
+        ),
+        "meter-2",
+      ).tryGet
+      check until(watcherTold.load >= 1)
+      check received().countIt(it.what == ListModules and it.consumer == WatcherId) >= 1
+      f.finish()
+
+    test "[IMPL-DECISION G1370] whatever strangers do, from the Hello to an event and the end, the authority is not asked for anyone else because of it, but for the providers they use":
+      let f = newFx()
+      setScript(rule(vDeny, ListRoutes, WatcherId))
+      discard f.e.create(
+        ModuleRecord(
+          module: WatcherModule, strategy: stDirectStatic, binding: "watcher"
+        ),
+        WatcherId,
+      ).tryGet
+      check f.e.start(WatcherId).tryGet.state == msReady
+      for event in [
+        Inventory, "logos.runtime_control.route_state_changed_event",
+        "logos.runtime_control.module_state_changed_event",
+        "logos.runtime_control.execution_state_changed_event",
+      ]:
+        var id: LogosSubscriptionId
+        check int(
+          watcherRc.vtable.subscribe(
+            watcherRc, cstring(event), watcherEvent, nil, addr id
+          ).code
+        ) == ord(ecOk)
+        check f.e.remoteRcSubscribe(f.peer, f.peerToken, uint64(event.len), event).isOk
+      proc others(): seq[string] =
+        ## What the authority was asked and no stranger caused.
+        for r in received():
+          let q = LogosNSCapabilityAuthorityEvaluateRequest.decode(r.request)
+          if q.isErr or not ofAdmission(q.get.consumer, q.get.scopes):
+            result.add(r.consumer & " " & r.what)
+
+      proc callers(n: int) =
+        for i in 1 .. n:
+          check f.hello("no-such-provider").isErr
+          let a = f.hello(f.meterP).tryGet
+          var s = f.opened(a, "k1")
+          check s.subscribe(1)
+          check s.read(1)
+          let r = f.establish(a, "k2").tryGet.route
+          discard f.renew(a, "k3", r).tryGet
+          f.close(a, r)
+          check f.renew(a, "k4", r).isErr
+          waitFor s.leg.closeWait()
+          f.hangUp(a)
+        check f.settled
+
+      callers(3)
+      let before = others()
+      callers(12)
+      check others() == before
+      f.finish()
+
+    test "[RUN-0979] [IMPL-DECISION G1370] whatever else an answer depends on has it asked again as well: what the authority knows of instances, and the enrolled Runtimes":
+      let facts = newSharedFacts(ThisRuntime)
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.facts = facts
+      )
+      setScript(rule(vDeny, ListRoutes, Peer))
+      f.watch()
+      for i in 1 .. 3:
+        f.visit()
+      check f.settled
+      check asked() == 1
+      discard f.e.create(
+        ModuleRecord(
+          module: MeterModule,
+          strategy: stDirectStatic,
+          binding: "meter",
+          primaryContract: Opt.some(meterRoot),
+        ),
+        "meter-2",
+      ).tryGet
+      check until(asked() >= 2)
+      for i in 1 .. 3:
+        f.visit()
+      check f.settled
+      check asked() == 2
+      check f.e.updateRemoteEnrolled(@[PeerRuntime]).isOk
+      check until(asked() >= 3)
+      for i in 1 .. 3:
+        f.visit()
+      check f.settled
+      check asked() == 3
+      f.finish()
+      freeSharedFacts(facts)
+
+    test "[RUN-0979] [RUN-0982] [IMPL-DECISION G1370] an observer that may list routes gets one hint for all that strangers do within hint_interval_ms, the last of it included":
+      const Interval = 1500 * Slow
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openHintIntervalMs = Interval
+      )
+      f.watch()
+      let began = Moment.now()
+      for i in 1 .. 25:
+        f.visit()
+      check f.settled
+      # The first change is told at once, the others in the turns that passed.
+      let turns = int((Moment.now() - began).nanoseconds div (Interval * 1_000_000))
+      let first = hints()
+      check first in 1 .. 1 + turns
+      # What came after the last of them.
+      check until(hints() > first)
+      os.sleep(2 * Interval)
+      check hints() <= first + 2
+      check asked() == 1
+      f.finish()
+
+    test "[RUN-0982] [IMPL-DECISION G1370] a change that is not a stranger's is told at once":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openHintIntervalMs = 600_000
+      )
+      f.watch()
+      f.visit()
+      check f.settled
+      check until(hints() == 1)
+      f.visit()
+      check f.settled
+      os.sleep(100 * Slow)
+      check hints() == 1
+      discard
+        f.establish(Admission(token: f.peerToken, consumer: f.peer), "mine").tryGet
+      check until(hints() == 2)
+      f.finish()
+
+    test "[RUN-0982] [IMPL-DECISION G225] [IMPL-DECISION G1370] strangers cannot end an observer's subscription by the hints that wait for a decision":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.rcUnjudged = 8
+      )
+      setScript(rule(vHang, ListRoutes, Peer))
+      hold()
+      f.watch()
+      for i in 1 .. 12:
+        f.visit()
+      check f.settled
+      check until(hanging.load == 1)
+      check hints() == 0
+      release()
+      check until(hints() >= 1)
+      check not f.e.diagnostics().anyIt("Runtime Control subscription" in it)
+      f.finish()
+
+    test "[RUN-0977] [IMPL-DECISION G1370] a hint on which the authority gave no decision is asked about again, once in an interval, until it gives one":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openHintIntervalMs = 400 * Slow
+      )
+      setScript(rule(vError, ListRoutes, Peer))
+      f.watch()
+      let began = Moment.now()
+      f.visit()
+      check f.settled
+      check until(asked() >= 3)
+      let turns = int((Moment.now() - began).nanoseconds div (400 * Slow * 1_000_000))
+      check asked() <= 2 + turns
+      check hints() == 0
+      setScript()
+      check until(hints() == 1)
+      f.finish()
+
+    test "[RUN-0977] [IMPL-DECISION G1370] a change of the authority ends the wait after a failed decision":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openHintIntervalMs = 60_000 * Slow
+      )
+      setScript(rule(vError, ListRoutes, Peer))
+      f.watch()
+      f.visit()
+      check f.settled
+      check until(asked() == 1)
+      setScript()
+      check publish(PolicyChangedName, policyChanged(1, 2))
+      check until(hints() == 1)
+      f.finish()
+
+    test "[RUN-0981] [RUN-0982] [IMPL-DECISION G1370] a hint for many of their routes keeps the one the observer may see, and gives none when it may see none":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.rcHintFacts = 8
+          c.limits.openHintIntervalMs = 700 * Slow
+      )
+      setScript(
+        fakeca.Rule(
+          what: ListRoutes,
+          consumer: Peer,
+          verdict: vAllow,
+          validMs: Everything,
+          narrowControl: @[RcNarrow(providers: Opt.some(@[f.vaultP]))],
+        )
+      )
+      f.watch()
+      for i in 1 .. 12:
+        f.visit()
+      check f.settled
+      os.sleep(1500 * Slow)
+      check hints() == 0
+      for i in 1 .. 25:
+        f.visit()
+        if i == 13:
+          f.visit(f.vaultP)
+      check until(hints() >= 1)
+      check not f.e.diagnostics().anyIt("Runtime Control subscription" in it)
       f.finish()
 
   suite "run.remote_anonymous: slow evaluations (TRANSPORT §8.6)":
