@@ -2888,7 +2888,8 @@ when defined(posix) or defined(windows):
       # Use a MockOpenServer? No, real OpenPair with short `admissionValidityMs`,
       # spinning right to `vu` so we catch pre-tick (and verify post-tick parity too).
       for subcase in ["close_route", "materialize_wrong_root"]:
-        let shortMs = uint64(1800 * Slow)
+        # On Windows `establish_route` alone can take longer than 1.8 s.
+        let shortMs = uint64((when defined(windows): 10_000 else: 1800) * Slow)
         let p =
           newOpenPair(admissionValidityMs = shortMs, decisionValidityMs = 60_000'u64)
         defer:
@@ -2937,6 +2938,11 @@ when defined(posix) or defined(windows):
           var rh: LogosRouteHandle
           let matRes = materializeRoute(addr rb, routeId, wrongRoot, p.meterSchema, rh)
           check matRes.code == ecNotAuthorised
+        # It ended at its deadline: before it, the target records another cause.
+        check waitUntil(
+          proc(): bool =
+            p.dstAdminRc.failureCodeOf(routeId) == "authority-expired"
+        )
 
       # Part (c): Untrusted targetRuntime returns NOT_AUTHORISED BEFORE
       # conflicting-address NOT_READY even while an Open Admission dial is pending!
