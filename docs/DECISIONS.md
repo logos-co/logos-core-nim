@@ -663,7 +663,7 @@ deferred past the re-pin.
     `CA §3.7`). Clean-start persistence for `logos.runtime_trust` (renamed from `logos.runtime_enrollment`), moved
     `513c8faa` contract/schema roots (retiring `G122` unified `logos.value_commitment`), and `G569` `tests/facts/core.tsv`
     `input.package_manager` `primary_contract` pin updated to the `513c8faa` `logos_package_manager` root (`e62363b8…`,
-    requiring fresh daemon sessions per `G569` / `Q-E` Option 1).
+    requiring fresh daemon sessions per `G569` / `Q-E` Option 1). How an open session follows these decisions: `G1368`.
 - **Retired `6cac8335` re-pin baseline units (`spec/repin-baseline.toml`):** The following 22 units from the frozen
   `6a4dfa28 -> 6cac8335` re-pin baseline were retired or superseded by `513c8faa` (`TRN-0403` also remains under `G702`):
   `CAP-0393` (superseded by `CAP-0530`), `CAP-0455` (`CAP-0539`), `CAP-0487` (unified into `logos.value_commitment`),
@@ -5018,8 +5018,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     offered, only with an allow. A refusal or the route's end answers the route's end code, no decision (the
     authority failed, or its deadline passed) `NOT_AUTHORISED` with the route kept, the Runtime's shutdown
     `NOT_READY`. A change that arrives after the entry finds a dial already admitted, and holds the calls.
-    The entry takes the opener's decision once: one that ran out on the way is replaced by one new evaluation, and the
-    session is bound by the decision the entry ended with.
+    The entry takes the opener's decision once: one that ran out on the way is replaced by one new evaluation. The
+    session is no longer bound by the decision the entry ended with (G1368).
   - **Recording the session** binds it to the address dialed and to the bound its own ticket came with.
 - **A ticket that was never offered is unused:** an opening that ends before its Hello gives the ticket back, unless
   the route ended or has a newer one. The next `materialize_route` uses it without a `renew_route`.
@@ -5519,6 +5519,47 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   through three additions). Cases of `cap.notify` and `cap.rdc_phase1` that expected an added wildcard allow rule to end
   everything asserted the fault and are changed.
 - **Status:** built with online configuration, phase 2, core part (I234).
+
+### G1368 — A remote session follows the remote-use decision, not the one it was opened under
+- **Kind:** IMPL, and SPEC for the bound of a continued session, with a finding · **Specs:** RUNTIME §9.3.8
+  (l.2834-2842), §9.3.16 (l.3614, l.3636, l.3640-3642); CA §3.7 (l.475-482), §5 (l.642-643); TRANSPORT §3.5.
+  **Report:** `tier5-plans/fable-checks/remote-use-session-end.md`. On D33 A4 and G1345.
+- **What was wrong:** a provider session had the `valid_until` of the `remote_use_scope` decision that admitted its
+  dial as a fixed end. With the default of five minutes it ended then with `NOT_AUTHORISED`, though the Runtime had
+  replaced the decision in time and the route was good for an hour.
+- **Decision, a session as first opened:** its fixed end is the earliest of its ticket's expiry, the certificate
+  deadline and the Open Admission deadline. What §9.3.8 asks of remote use is held by the engine for the route, which a
+  replacement moves: every call, subscription and event of a session passes it.
+  - **At the end of a decision without a replacement** the engine ends the route's sessions with `NOT_AUTHORISED`, at
+    that time and not when the authority has answered: an evaluation may take up to its own deadline. The route waits
+    for that last evaluation. An allow leaves it ready, and `renew_route` opens it again; anything else revokes it
+    (`authority-expired`).
+  - **The end is by either clock,** whichever comes first (CA §5): the monotonic one may stand still while the machine
+    sleeps. This holds in the engine and for the decisions of Runtime Control bindings and Open Admission associations.
+  - **Ahead of the end** the next decision is asked as before (a fifth of the validity, 5 s at most). If that
+    evaluation fails, it is asked again after half of what is left, down to 50 ms.
+- **Decision, a continued session:** `renew_route` asks for a fresh decision after the provider accepted and before the
+  successor is installed, so that `valid_for_ms` is near a full validity. It does not ask when no more than a tenth of
+  the one in force has passed. A denial ends the session (`not-continued`), as before. No answer, or a failed
+  evaluation, falls back to the decision in force, never past its end; one that a policy change has put in doubt is not
+  in force. The wait is half of what is left of the exchange's time, of the caller's own limit and of the predecessor's
+  bound. A failed evaluation used to end the session.
+- **l.3614 is built as it says, and is a finding:** the remote-use deadline "in force at installation" stays a fixed cap
+  of a continued session, which a later replacement does not move. So a session renewed once ends earlier than one never
+  renewed, unless its consumer renews it again before `valid_for_ms` is over. A module learns that bound from the result.
+  The finding for the spec owner is drafted in the report, section 6; if the text changes, `smInstallRenewal` is the
+  place.
+- **Limits:** `renew_route`'s own exchange with the provider goes out under the Control binding's decision; that for the
+  invocation address follows before the installation. `unsubscribe`, `cancel` and the registration of observers ask for no
+  decision; they only end things or are local. A prepared `renew_route` whose provider is slow to answer the
+  exchange still completes after its own time limit, within the exchange's 15 s, as before; only the wait for the
+  decision is held to it.
+- **Tests:** `tests/support/heldsession.nim`, for a consumer in the Runtime's process and a hosted one, under Mutual
+  Runtime Enrollment (`test_remote_source`, `test_hosted_routes`) and Open Admission (`test_remote_open_admission`):
+  calls and events over several short decisions and one failed evaluation, then the end by a denial, by an authority that
+  is silent and by one that fails. `test_remote_source`: the wall clock; the validity of a continued session with a
+  fresh, a new, a failed and an unanswered decision; a prepared `renew_route` with its own limit.
+- **Status:** built with fix round 513c, N5.
 
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
@@ -22068,6 +22109,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1365 | The Open Admission switch before the start, and its errors | IMPL | 5 |
 | G1366 | A host's configuration update is a staged value | SPEC reading | 5 |
 | G1367 | What a policy change ends: containment as the proof | IMPL | 5 |
+| G1368 | A remote session follows the remote-use decision, not the one it was opened under | IMPL, SPEC | 5 |
 
 ---
 
