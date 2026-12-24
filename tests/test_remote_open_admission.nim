@@ -66,8 +66,8 @@ when defined(posix) or defined(windows):
     ]
   import ./support/[heldsession, remotepair, requirelog, roomytransport]
   from ./support/fakeca import
-    Verdict, fakeCaRecord, fakeCaRegistration, hanging, hold, release, resetFake, rule,
-    setScript
+    Verdict, allow, fakeCaRecord, fakeCaRegistration, hanging, hold, policyChanged,
+    publish, release, resetFake, rule, sawCancel, setScript
   from ./support/scriptedtarget import rcBoundaryForTarget, sendOkResponse
 
   const
@@ -3944,6 +3944,66 @@ when defined(posix) or defined(windows):
         revision = session.revision
         release()
         d.letGo()
+
+    test "[IMPL-DECISION G1380] a close_route without an answer fails though the authority is silent about another consumer's Open Admission association, which only a route keeps":
+      resetFake()
+      defer:
+        resetFake()
+      let p = heldPair()
+      defer:
+        p.close()
+      defer:
+        release()
+      setScript(allow("remote-use"))
+      discard p.src.create(
+        ModuleRecord(module: ClientModule, strategy: stDirectStatic, binding: "client"),
+        "c2",
+      ).tryGet
+      doAssert p.src.start("c2").tryGet.state == msReady
+      let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+      var routes: array[2, string]
+      var bindings: array[2, LogosRuntimeControlBinding]
+      for i, rc in [p.c1Rc, lastClientRc()]:
+        var until = 0'u64
+        require rc.connectOpen(ep, p.rcRoot, bindings[i], until).code == ecOk
+        let est = rcCall(
+          addr bindings[i],
+          "establish_route",
+          p.establishReq(p.meterProv, "k-silent-" & $i),
+        )
+        require est.code == ecOk
+        routes[i] =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[0].route
+      bindings[0].vtable.release(addr bindings[0])
+
+      const CloseMs = 2_000 # the authority has a minute (`newOpenPair`)
+      setCloseRouteDelayForTests(3 * CloseMs * Slow)
+      defer:
+        setCloseRouteDelayForTests(0)
+      var code: Atomic[int]
+      code.store(-1)
+      var call: LogosAsyncCall
+      prepareClose(bindings[1], routes[1], call, code, CloseMs)
+      call.vtable.submit(addr call)
+      setScript(rule(vHang, "remote-use", "c1"), allow("remote-use"))
+      hold()
+      discard publish(
+        PolicyChangedName, policyChanged(0, 1, Opt.some(newSeq[(string, string)]()))
+      )
+      check waitUntil(
+        proc(): bool =
+          hanging.load == 1
+      )
+      check code.load == -1
+      check waitUntil(
+        proc(): bool =
+          code.load != -1,
+        10_000,
+      )
+      check code.load == ord(ecTimeout)
+      check sawCancel.load == 0 # it is still asked
+      call.vtable.release(addr call)
+      bindings[1].vtable.release(addr bindings[1])
 
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session under Open Admission of a hosted consumer lives on over several remote-use decisions, each replaced in time, once after an evaluation that failed; it ends at once when the policy denies, and at the last decision's end when the authority gives no other":
       resetFake()

@@ -5705,16 +5705,15 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   route as ready and connected its handle with a ticket that the ended session had taken with it, and the consumer got
   that refusal, `NOT_AUTHORISED`, in place of the closed route's `NOT_READY`.
 - **Decision:** the call, synchronous or prepared, fails after the engine has closed its record too, as a successful
-  `close_route` returns after it. Its code and its limit stay as they are; the wait for the engine comes on top.
+  `close_route` returns after it. Its code and its limit stay as they are; the wait for the engine comes on top. It is
+  short, because the thread that closes the engine's records evaluates nothing: the new evaluation of an Open Admission
+  association without a binding, which was there, is on the thread of the others.
 - **Limit:** a `materialize_route` that goes on between the two ends, while the close is still under way, can meet the
   same moment, answered close or not: it gives that code, or a handle that ends at once. The consumer has not been told
   of an end by then.
-- **Open** (low; the fix follows on a branch of its own): the wait for the engine can be as long as an evaluation. The
-  thread that closes the engine's records also evaluates an Open Admission association again that has no binding, for up
-  to the evaluation deadline (5 s by default). A synchronous caller's failure, a TIMEOUT too, waits behind it. The
-  evaluation was on that thread before; new is that a caller waits for the thread.
 - **Tests:** a hook lets the engine hear of a route's end later. `openraces.nim`, an unanswered close at all five waits,
-  direct and hosted; `test_remote_source`, a prepared `close_route` and the handle.
+  direct and hosted; `test_remote_source`, a prepared `close_route` and the handle. `test_remote_open_admission`, the
+  failure while the authority is silent about another consumer's association.
 - **Status:** built with fix round 513c.
 
 ### G1381 — A deny of Runtime Control methods has no event list beside them

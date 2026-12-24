@@ -740,7 +740,7 @@ proc tell(r: RemoteSrc, m: sink SrcMsg) =
 
 proc postEngine(r: RemoteSrc, j: sink EngineJob) =
   if r.engineStarted:
-    if j.bid != 0 or j.renewSession or j.updateRouteExpiry:
+    if j.bid != 0 or j.openAssocId != 0 or j.renewSession or j.updateRouteExpiry:
       r.engineJobs.send(j)
     else:
       r.closeJobs.send(j)
