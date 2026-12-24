@@ -50,6 +50,9 @@ when defined(posix) or defined(windows):
       elif defined(macosx): 4_000
       else: 2_000) * min(Slow, 4)
       ## what each decision is valid for; the next is asked a fifth of it earlier
+    OpeningMs = 3 * DecisionMs
+      ## and the one that a session is opened under, as a loaded machine needs
+      ## seconds for the opening
     SoonMs = (when defined(windows): 4_000 else: 1_000) * Slow
       ## how long after its cause an end may show on a loaded machine: a wrong
       ## one takes a minute at least (an unanswered evaluation) or never comes
@@ -239,6 +242,10 @@ when defined(posix) or defined(windows):
     ## Each decision on its remote use is valid for `DecisionMs` from now on.
     setScript(allow(RemoteUse, consumer, validMs = DecisionMs))
 
+  proc decideForOpening*(consumer: string) =
+    ## The same for `OpeningMs`, for a session that is opened next.
+    setScript(allow(RemoteUse, consumer, validMs = OpeningMs))
+
   proc awaitEnd*(s: HeldSession): Opt[ErrorCode] =
     ## What the observer of the handle's end got; none if it got nothing in time.
     let ended = s.ended
@@ -369,11 +376,20 @@ when defined(posix) or defined(windows):
     bad
 
   proc heldCase*(s: var HeldSession, how: HeldEnd): seq[string] =
-    ## The session, opened after `decideShortly`, lives on over several
-    ## decisions and one failed evaluation, and ends by `how`; what is not as it
-    ## must be. The authority is still silent after `heSilent`.
+    ## The session, opened after `decideForOpening`, lives on over that decision,
+    ## several others and one failed evaluation, and ends by `how`; what is not as
+    ## it must be. The authority is still silent after `heSilent`.
     let before = sessionEndsForTests()
+    let consumer = s.consumer
+    forget()
+    decideShortly(consumer)
     if how == heDenied:
+      if not until(
+        proc(): bool =
+          asked(consumer) > 0,
+        OpeningMs,
+      ):
+        return @["no decision was asked for ahead of the end of the first"]
       var bad = s.livesOn(3)
       if bad.len == 0:
         bad = s.outlives(vError, 3 * DecisionMs)

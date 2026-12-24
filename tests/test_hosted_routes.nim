@@ -3406,7 +3406,7 @@ when defined(posix) or defined(windows):
       var revision = 0'u64
       for how in HeldEnd:
         checkpoint $how
-        decideShortly("hp8")
+        decideForOpening("hp8")
         let route = h.opened(
           ord(how),
           endpointBytes(pB.id, p.dstPort),
@@ -3423,7 +3423,7 @@ when defined(posix) or defined(windows):
         check kept == (how == heSilent) # it waits for the answer
         release()
         h.letGo(ord(how))
-      decideShortly("hp8")
+      decideForOpening("hp8")
 
       checkpoint "the decision ends while the handle connects"
       let route = h.established(

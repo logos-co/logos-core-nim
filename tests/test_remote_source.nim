@@ -4503,7 +4503,7 @@ when defined(posix) or defined(windows):
       var revision = 0'u64
       for how in HeldEnd:
         checkpoint $how
-        decideShortly("c1")
+        decideForOpening("c1")
         let (d, route) = p.heldRoute("k-held-" & $ord(how))
         var session = d.held("c1")
         session.revision = revision
@@ -4543,7 +4543,7 @@ when defined(posix) or defined(windows):
         p.finish()
       defer:
         release()
-      decideShortly("c1")
+      decideForOpening("c1")
       let (d, route) = p.heldRoute("k-unanswered")
       var session = d.held("c1")
       let ends = sessionEndsForTests()

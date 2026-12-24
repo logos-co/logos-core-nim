@@ -3914,7 +3914,7 @@ when defined(posix) or defined(windows):
       var revision = 0'u64
       for how in HeldEnd:
         checkpoint $how
-        decideShortly("c1")
+        decideForOpening("c1")
         var
           rb: LogosRuntimeControlBinding
           until = 0'u64
@@ -3976,7 +3976,7 @@ when defined(posix) or defined(windows):
       var revision = 0'u64
       for how in HeldEnd:
         checkpoint $how
-        decideShortly("hp")
+        decideForOpening("hp")
         discard h.opened(
           ord(how),
           openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv),
