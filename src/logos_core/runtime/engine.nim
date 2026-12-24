@@ -9357,7 +9357,9 @@ proc setSrcRemoteUseValidity(
   if remMs <= 0:
     r.remoteUseRenewMono = Opt.none(int64)
   else:
-    let margin = min(remMs div 5, 5_000'i64)
+    # [IMPL; G1368] Twice the evaluation deadline ahead, so that the first
+    # evaluation has all of it (`startSrcReauth`), but a fifth at most.
+    let margin = min(remMs div 5, 2 * st.evaluationDeadline.inMilliseconds)
     r.remoteUseRenewMono = Opt.some(st.monoNow + max(remMs - margin, 1'i64) * 1_000_000)
   st.srcTimed.incl(k)
 
@@ -17622,7 +17624,8 @@ when defined(lcnTestHooks):
       q.reply.answer(Reply())
     of "src-route":
       # [G697] `srcRouteForTests`: the state and failure of a remote route,
-      # and `srcRouteExpiryForTests`: its wall expiry.
+      # `srcRouteExpiryForTests`: its wall expiry, and `srcRemoteUseForTests`:
+      # that of its remote-use decision.
       let r = st.srcRoutes.getOrDefault((q.instance, q.route))
       var text = ""
       if r != nil:
@@ -17630,7 +17633,11 @@ when defined(lcnTestHooks):
         if r.failure.isSome:
           text.add(" " & $r.failure.get)
       q.reply.answer(
-        Reply(id: text, generation: (if r.isNil: 0'u64 else: r.expiresAt.get(0)))
+        Reply(
+          id: text,
+          generation: (if r.isNil: 0'u64 else: r.expiresAt.get(0)),
+          remoteUseUntil: (if r.isNil: Opt.none(uint64) else: r.remoteUseUntil),
+        )
       )
     of "src-routes":
       q.reply.answer(Reply(conn: uint64(st.srcRoutes.len))) # `srcRoutesForTests`
@@ -21542,6 +21549,17 @@ when defined(lcnTestHooks):
         kind: rqTransportHook, reason: "src-route", instance: consumer, route: route
       )
     ).generation
+
+  proc srcRemoteUseForTests*(e: Engine, consumer, route: string): uint64 =
+    ## A test hook (G1368): the `valid_until` of the `remote_use_scope` decision
+    ## in that record; 0 without one.
+    e
+      .call(
+        Request(
+          kind: rqTransportHook, reason: "src-route", instance: consumer, route: route
+        )
+      ).remoteUseUntil
+      .get(0)
 
   proc srcRoutesForTests*(e: Engine): int =
     ## A test hook: how many records of remote routes the engine has.

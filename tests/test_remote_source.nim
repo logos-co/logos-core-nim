@@ -4493,6 +4493,152 @@ when defined(posix) or defined(windows):
         check record() == "ready"
         d.letGo()
 
+    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] an authority that needs more than half of the evaluation deadline for every answer, and less than all of it, keeps a session over several decisions":
+      resetFake()
+      const
+        DeadlineMs = (when defined(windows): 10_000 else: 5_000) * min(Slow, 2)
+        # Above ten deadlines, which the time ahead of the end needs; the three
+        # decisions end before the route does.
+        ValidMs = 12 * DeadlineMs
+      var moved = newTestClock(getTime().toUnix * 1000)
+      useClock(moved)
+      defer:
+        useClock(clock.systemClock())
+        freeClock(moved)
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(
+          srcFakeCa: true,
+          dstAllowVault: true,
+          srcClock: moved,
+          srcEvaluationDeadlineMs: DeadlineMs,
+        ),
+      )
+      defer:
+        p.finish()
+      defer:
+        release()
+      setScript(allow("remote-use", "c1", validMs = ValidMs))
+      let (d, route) = p.heldRoute("k-slow-authority")
+      let session = d.held("c1")
+      let ends = sessionEndsForTests()
+      require p.src.srcRouteExpiryForTests("c1", route) >
+        uint64(moved.wallMs + 4 * ValidMs)
+      setScript(
+        Rule(what: "remote-use", consumer: "c1", verdict: vHang, validMs: ValidMs)
+      )
+      for n in 1 .. 3:
+        checkpoint "decision " & $n
+        let validUntil = p.src.srcRemoteUseForTests("c1", route)
+        hold()
+        moved.advance(int64(validUntil) - moved.wallMs - 2 * DeadlineMs)
+        while moved.wallMs < int64(validUntil) and hanging.load == 0:
+          # The engine looks at its deadlines with each question.
+          check p.src.srcRouteForTests("c1", route) == "ready"
+          if not waitUntil(
+            proc(): bool =
+              hanging.load > 0,
+            ms = 100,
+          ):
+            moved.advance(1_000)
+        require hanging.load > 0
+        sleep(DeadlineMs * 3 div 5) # what it needs for its answer
+        release()
+        check until(p.src.srcRemoteUseForTests("c1", route) > validUntil)
+        moved.advance(max(int64(validUntil) - moved.wallMs, 0))
+        check session.call(1) == Opt.some(ecOk)
+      check sessionEndsForTests() == ends
+      d.letGo()
+
+    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] with the default settings an authority that no longer answers is asked four times ahead of a decision's end, first with the whole evaluation deadline, and none of these is taken for the route's last; one asked for just before the end is":
+      resetFake()
+      const
+        DeadlineMs = 5_000
+        ValidMs = 300_000
+      var moved = newTestClock(getTime().toUnix * 1000)
+      useClock(moved)
+      defer:
+        useClock(clock.systemClock())
+        freeClock(moved)
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(
+          srcFakeCa: true,
+          dstAllowVault: true,
+          srcClock: moved,
+          srcEvaluationDeadlineMs: DeadlineMs,
+        ),
+      )
+      defer:
+        p.finish()
+      defer:
+        release()
+      setScript(allow("remote-use", "c1", validMs = ValidMs))
+      let (d, route) = p.heldRoute("k-four-times")
+      let session = d.held("c1")
+      proc record(): string = # and the engine looks at its deadlines
+        p.src.srcRouteForTests("c1", route)
+
+      let last = int64(p.src.srcRemoteUseForTests("c1", route))
+      proc toEnd(ms: int64) = # the clock, to `ms` ahead of the decision's end
+        moved.advance(last - ms - moved.wallMs)
+
+      forget()
+      setScript(rule(vHang, "remote-use", "c1"))
+      var ahead = 2 * DeadlineMs
+      for n in 1 .. 4:
+        checkpoint "evaluation " & $n
+        hold()
+        toEnd(ahead + 1)
+        check record() == "ready"
+        check asked("c1") == n - 1
+        let cancels = sawCancel.load
+        let since = getMonoTime()
+        toEnd(ahead)
+        check record() == "ready"
+        # It gets no answer for half of that time, which the Runtime counts by the
+        # machine's clock: this one is there first, or it would ask once more.
+        toEnd(ahead div 2)
+        check until(asked("c1") == n and hanging.load == 1)
+        check waitUntil(
+          proc(): bool =
+            sawCancel.load > cancels,
+          ms = ahead div 2 + 5_000 * Slow,
+        )
+        check (getMonoTime() - since).inMilliseconds >= ahead div 2
+        check session.call(1) == Opt.some(ecOk)
+        release() # a worker of the engine each
+        check until(hanging.load == 0)
+        ahead = ahead div 4
+      hold()
+      toEnd(ahead)
+      check record() == "ready"
+      check until(asked("c1") == 5 and hanging.load == 1)
+      let cancels = sawCancel.load
+      toEnd(0)
+      check record() == "ready"
+      check session.awaitEnd() == Opt.some(ecNotAuthorised)
+      check asked("c1") == 5
+      check waitUntil(
+        proc(): bool =
+          record() == "revoked authority-expired",
+        ms = DeadlineMs + 5_000 * Slow,
+      )
+      check sawCancel.load == cancels + 1
+      d.letGo()
+
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a consumer in this process gets no handle on a session whose remote-use decision ended while the handle connected: the session ends, and a new ticket opens another":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(dstAllowVault: true))
