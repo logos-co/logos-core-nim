@@ -952,7 +952,7 @@ the host may instead configure `remote.in_process` to run `logos.remote.tls-tcp`
     PKCS#8 DER ML-DSA-65 private key whose SPKI matches the certificate. The key must be in the form that
     holds the 32-byte seed alone (RFC 9881): OpenSSL (3.5 or newer) writes the seed together with the
     expanded key by default, which is refused, and writes this form with
-    `openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -outform DER`
+    `openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -outform DER -out key.p8`
     (`openssl pkey` with the same `-provparam` converts a key). The file's raw bytes are wiped after
     loading and the in-memory `MlDsa65Key` is freed on `logos_runtime_destroy`.
   - Exactly one of `certificate` (inline DER bytes) or `certificate_file` (regular non-symlink DER file,

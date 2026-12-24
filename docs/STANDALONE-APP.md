@@ -862,6 +862,7 @@ extern "C" {
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/x509.h>
@@ -1203,6 +1204,7 @@ Identity make_identity() {
         die("reading the ML-DSA-65 seed failed");
     }
     pkcs8.insert(pkcs8.end(), seed.begin(), seed.end());
+    OPENSSL_cleanse(seed.data(), seed.size());
 
     const int spki_len = i2d_PUBKEY(pkey, nullptr);
     if (spki_len <= 0) die("i2d_PUBKEY failed");

@@ -14,7 +14,9 @@
 ##    `lcn-common static-table`, `lcn-common logos-types`, and
 ##    `lcn-common logos-runtime` against the extracted contracts. The guide's
 ##    generator is compared with the stand-in that writes the configurations here:
-##    the words both use, the scopes of each rule, and the kind of key.
+##    the words both use, the scopes of each rule, and the kind and form of key.
+##    This test does not build the guide's C++ and Rust sources. It cannot check the
+##    Rust SDK's version in the guide's `Cargo.lock` either: core does not pin that SDK.
 ## 2. Builds `liblogos_runtime` (`-d:lcnInProcessRemote`), builds
 ##    contract-identical `counter_module`, `tally_module`, and
 ##    `app_bridge_module` binaries plus a strict C++20 (`-std=c++20`) `host_app`
@@ -1563,6 +1565,19 @@ int main(int argc, char** argv) {
               wrong.add(file & ": rules " & $guides & ", the stand-in's " & $standins)
         check wrong == newSeq[string]()
 
+        # The guide writes the head of its PKCS#8 key by hand and puts the seed after it.
+        # Core's own writer made the stand-in's key.
+        let
+          key = fileBytes(dir / "remote" / "server" / "key.p8")
+          head = genCfg
+            .between("std::vector<std::uint8_t> pkcs8{", "};")
+            .split(',')
+            .mapIt(byte(parseHexInt(it.strip)))
+        check key.len == 54
+        check head.len == 22
+        check head == key[0 ..< min(22, key.len)]
+        check "std::array<std::uint8_t, 32> seed{};" in genCfg
+
     test "[IMPL] docs/STANDALONE-APP.md contracts, Nix/Rust/C++20 sources, gen_config, and local + two-Runtime remote.facades examples pass end-to-end":
       when defined(msan):
         skip()
@@ -1604,6 +1619,8 @@ int main(int argc, char** argv) {
           "logos_runtime_request_shutdown(", "logos_runtime_wait_for_shutdown(",
           "logos_runtime_destroy(", "subscribe_ticked_event(", "set_provider_export",
           "create_app_bridge_module(",
+          "::logos::runtime::Tls_tcp_runtime_address tls_addr;",
+          "tls_addr.profile = \"logos.remote.tls-tcp\";",
         ]:
           check sym in hostCpp
 
