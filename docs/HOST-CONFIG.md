@@ -1263,7 +1263,7 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   | `kept_per_admission` | 64 | 1–4,096 | kept for one admission while it lives: so many replay answers, and as many ended route records; the oldest goes first, and a `request_key` whose answer went is evaluated afresh |
   | `kept_total` | 4,096 | 1–65,536 | the same for all admissions together; past it the admission that has the most loses its oldest |
   | `ended_routes_kept` | 4,096 | 16–8,192 | ended route records of all admissions that ended, together, kept for observation (`list_routes`); the oldest goes first |
-  | `idle_ms` | 300,000 | 10,000–86,400,000 | an admission with no Runtime Control request and no traffic on a session for so long is withdrawn, and its connections are closed |
+  | `idle_ms` | 300,000 | 10,000–86,400,000 | an admission with no Runtime Control request and no traffic on a session for so long ends: its routes as `failed` with `route-timeout`, then the admission, and its connections are closed |
   | `diagnostic_lines` | 16 | 1–1,024 | things these consumers cause that are diagnostics of their own; what follows is counted |
   | `diagnostic_interval_ms` | 60,000 | 1,000–3,600,000 | one diagnostic for all that was counted in so long |
   | `diagnostics_kept` | 256 | 16–4,096 | their diagnostics kept for observation, apart from the 4,096 of everything else; the oldest goes first |
@@ -1282,6 +1282,10 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   (RUNTIME l.3544-3552), and is `MODULE_ERROR` when they do not fit: about 11,000 records, fewer when their
   scopes list many methods, and live routes count as well. A route holds one unused ticket at a time:
   `renew_route` ends the one before, which the replaced decision had made useless.
+
+  Nobody withdrew the authority of an admission that ends because it was idle, so its routes end `failed`
+  with `route-timeout` (RUNTIME l.3229) and their sessions with `NOT_READY`: whoever was only quiet may
+  connect again. The diagnostic of the end says how long it was idle.
 
   `idle_ms` ends the cheapest way to hold a place among the live admissions, a connection that only stays
   open. It does not end the others: a caller that sends one request before each `idle_ms` keeps its place

@@ -564,7 +564,7 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | `openKeptPerAdmission` | Kept for one admission while it lives: replay answers, and as many ended route records | `64` | The oldest goes; its `request_key` is evaluated afresh. |
 | `openKeptTotal` | The same for all admissions together | `4096` | The admission that has the most loses its oldest. |
 | `openEndedRoutesKept` | Ended route records of all admissions that ended, together, for observation | `4096` | The oldest goes. |
-| `openIdleMs` | An admission with no Runtime Control request and no traffic on a session | `300000` ms | It is withdrawn: its routes end `revoked` (`authority-revoked`) and its connections are closed. |
+| `openIdleMs` | An admission with no Runtime Control request and no traffic on a session | `300000` ms | Its routes end `failed` (`route-timeout`), then the admission ends and its connections are closed. |
 | `openDiagnosticLines` | Things these consumers cause that are diagnostics of their own | `16` | What follows is counted, by what happened and why. |
 | `openDiagnosticIntervalMs` | One diagnostic for what was counted in so long | `60000` ms | After an interval in which nothing was counted there are lines again. |
 | `openDiagnosticsKept` | Their diagnostics kept, apart from all others | `256` | The oldest of them goes. |

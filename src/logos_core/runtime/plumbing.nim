@@ -455,8 +455,8 @@ type
       ## that ended, kept for observation; the oldest goes first; default 4096
     openIdleMs*: int
       ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990-2992] an admission with no Runtime
-      ## Control request and no traffic on a session for so long is withdrawn;
-      ## default 300 000 ms
+      ## Control request and no traffic on a session for so long ends, its
+      ## routes first; default 300 000 ms
     openDiagnosticLines*: int
       ## [IMPL; SPEC RUNTIME l.3427-3440] so many diagnostics about consumers
       ## without an enrollment are lines of their own; what follows is counted

@@ -2337,7 +2337,9 @@ proc routeEnd(st: State, r: Route): RouteEnd =
     # sessions end as at an authority end.
     return reRevoked
   if r.consumer.isRemoteConsumer:
-    return reCloseRoute # [G414; RUNTIME §9.3.9] a remote consumer never stops here
+    # [G414; RUNTIME §9.3.9] A remote consumer never stops here: it closed the
+    # route, or its admission's idle time ended it (TRANSPORT l.1076).
+    return reCloseRoute
   let c = st.instances.getOrDefault(r.consumer)
   if c != nil and c.state in {msLoaded, msReady}: reCloseRoute else: reConsumerStop
 
@@ -10506,6 +10508,9 @@ proc withdrawOpenAdmission(
   ## (`authority-expired`, `listener-disabled`, `export-disabled`, `authority-revoked`),
   ## closes dependent provider sessions, and closes the Control association.
   ## `why` says more than the cause, in the diagnostic.
+  ## [SPEC RUNTIME l.2564, l.3229 (RUN-1165)] `route-timeout` is the idle time's:
+  ## it ends the routes first, `failed` and not withdrawn, so that the admission
+  ## that ends then has none for l.3050-3052 to give another cause.
   if adm.isNil or adm.closed:
     return
   adm.closed = true
@@ -10525,8 +10530,9 @@ proc withdrawOpenAdmission(
   for r in st.routes.values:
     if not r.isTerminal and r.openAdmissionToken == tok:
       depRoutes.add(r)
+  let state = if cause == rfRouteTimeout: rtFailed else: rtRevoked
   for r in depRoutes:
-    st.endRoute(r, rtRevoked, Opt.some(cause))
+    st.endRoute(r, state, Opt.some(cause))
   # [IMPL] Every admission is a new consumer, so the replay answers and cached
   # decisions of this one can never be used again.
   st.keys.forget(adm.consumer)
@@ -10588,7 +10594,7 @@ proc expireOpenAdmissionIfDue(st: State, adm: OpenAdmission) =
 
 proc expireOpenAdmissions(st: State) =
   ## [SPEC RUNTIME §9.3.9.2 l.2990-2992] The admissions that end now: at the
-  ## authority's deadline, and [IMPL] as a withdrawal those that nothing used
+  ## authority's deadline, and [IMPL] with `route-timeout` those that nothing used
   ## for `openIdleMs`. A connection that only stays open holds a place among
   ## the live associations (`openMaxAssociationsTotal`) that others then do
   ## not get. This ends the cheapest way to hold one, and no more: a caller
@@ -10613,7 +10619,7 @@ proc expireOpenAdmissions(st: State) =
       st.used(adm)
     else:
       st.withdrawOpenAdmission(
-        adm, rfAuthorityRevoked, why = "idle for " & $st.limits.openIdleMs & " ms"
+        adm, rfRouteTimeout, why = "idle for " & $st.limits.openIdleMs & " ms"
       )
 
 proc pumpOpenReauth(st: State) =

@@ -801,14 +801,16 @@ when defined(posix) or defined(windows):
         ("Open Admission " & a.token & " ") in it and "ended" in it
       )
 
-    test "[RUN-1299] [IMPL] an admission with no Runtime Control request and no traffic on a session for idle_ms is withdrawn: one that asked for nothing, one whose only request made a route it never used, one whose session says nothing":
+    test "[RUN-1165] [RUN-1299] [IMPL] an admission with no Runtime Control request and no traffic on a session for idle_ms ends, and its routes before it as failed with route-timeout: one that asked for nothing, one whose only request made a route it never used, one whose session says nothing":
       let f = timed()
       let
         mute = f.hello(f.meterP).tryGet
         unused = f.hello(f.meterP).tryGet
         silent = f.hello(f.meterP).tryGet
       let route = f.establish(unused, "k1").tryGet.route
-      let session = f.opened(silent, "k1")
+      let served = f.establish(silent, "k1").tryGet
+      var session =
+        f.session(silent, MeterModule, meterRoot, served.ticketOf).tryGet.open
       clk.advance(59_000)
       check f.admissions == 3
       clk.advance(1_500)
@@ -816,13 +818,22 @@ when defined(posix) or defined(windows):
       for a in [mute, unused, silent]:
         f.e.remoteClosed(a.token) # the carrier's report: it closed them
       check until(f.e.openKeptForTests == OpenKept(records: 2))
-      check f.listed.getOrDefault(route) ==
-        (LogosNSRuntimeControlRouteStateKind.Revoked, "authority-revoked")
+      # Nobody withdrew their authority, and it had not expired.
+      for r in [route, served.route]:
+        check f.listed.getOrDefault(r) ==
+          (LogosNSRuntimeControlRouteStateKind.Failed, "route-timeout")
       for a in [mute, unused, silent]:
         let line = f.ended(a)
         check line.len == 1
-        # Withdrawn, not expired: the authority's deadline is far.
-        check line.anyIt("authority-revoked: idle for 60000 ms" in it)
+        check line.anyIt("ended (route-timeout: idle for 60000 ms)" in it)
+      check f.ended(unused).anyIt(it.endsWith("with its routes " & route))
+      # The session is told that the route is not ready, not that its caller is
+      # not authorised (TRANSPORT l.1076).
+      var told: seq[ErrorCode]
+      for ev in session.take():
+        if ev.kind == ceClose:
+          told.add(ev.close.code)
+      check told == @[ecNotReady]
       check f.establish(mute, "k1").isErr
       waitFor session.leg.closeWait()
       f.finish()

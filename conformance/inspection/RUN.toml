@@ -231,13 +231,10 @@ reason = "A permission (RUNTIME l.2709: transport authentication material MAY be
 ids = ["RUN-1255"]
 reason = "Negative over trust record visibility (§9.3.7 l.2760; DECISIONS D33). `logos.runtime_trust` trust records are loaded exclusively from the host-protected trust snapshot (`src/logos_core/transport/tls/trust.nim`, `src/logos_core/runtime/remotepersist.nim`) and delivered only over private internal channels to the `logos_remote` subprocesses (`src/logos_core/runtime/remotesup.nim`, `src/logos_core/runtime/remoterc.nim`). No Runtime Control method, event payload, module init input, or error detail returns trust records or trust anchors to ordinary modules."
 
-# Re-pin P4c (DECISIONS I108): a permission not used, and a rule whose condition never holds.
+# Re-pin P4c (DECISIONS I108): a permission not used.
 [[item]]
 ids = ["RUN-1106"]
 reason = "A permission (RUNTIME l.1361: authority policy MAY use declared provider requirements as decision input), not used. Neither the internal authorizer (runtime/authz.nim AuthzRequest) nor the Capability Authority's policy input (docs/AUTHORITY-POLICY.md, lcn.ap_subject: instances, modules, signers, packages) takes a consumer's declared requirements (ModuleRecord.requires, runtime/records.nim) as input. establish in runtime/engine.nim decides each route from the consumer, the provider, the contract and the requested access, so a contract missing from `requires` rejects nothing (l.1364)."
-[[item]]
-ids = ["RUN-1165"]
-reason = "A rule whose condition never holds (RUNTIME l.2965: a route lifetime or idle-time policy ending the route places it in `failed` with `route-timeout`). No route lifetime or idle-time policy exists: a route ends only by close_route, its provider's or consumer's end, an authority decision or its authority's validity end (the endRoute callers in runtime/engine.nim), and rfRouteTimeout (runtime/routes.nim) is never set. A policy added later must end the route with endRoute(r, rtFailed, Opt.some(rfRouteTimeout))."
 
 # Re-pin P5a (DECISIONS I109): two rules on modules in §5.3.
 [[item]]
