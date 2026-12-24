@@ -3887,15 +3887,35 @@ suite "run.host-api: Phase 1 live primitives (RDC-F1, RDC-F5, Open Admission swi
     check e.view("meter-2").tryGet.state == msReady
     check e.view("meter-2").tryGet.execution.revision == rev2Before
 
-    # 3. Replace policy adding a wildcard `module-execution` rule (`modules: ["other"]`) ->
+    # 3. The rule meter-2 was started under gains an instance, then a pattern,
+    #    and a wildcard allow rule is added: nothing is taken from meter-2, which
+    #    keeps its realization.
+    let instances = cborArray(cbor("meter-2"), cbor("meter-3"))
+    let more = meScopeCbor(cborMap((cbor("instances"), instances)))
+    let others = meScopeCbor(cborMap((cbor("modules"), cborArray(cbor("other")))))
+    let attemptBefore = e.view("meter-2").tryGet.attempt
+    for i, rules in [
+      @[orchRc, ruleCbor("allow", orchSubj, @[more])],
+      @[orchRc, ruleCbor("allow", orchSubj, @[others, more])],
+      @[
+        orchRc,
+        ruleCbor("allow", orchSubj, @[others, more]),
+        ruleCbor("allow", orchSubj, @[others]),
+      ],
+    ]:
+      checkpoint "addition " & $i
+      check runtimeReplacePolicy(rt, makePolicyBytes(rules)).tryGet == uint64(4 + i)
+      sleep(100)
+      check e.view("meter-2").tryGet.state == msReady
+      check e.view("meter-2").tryGet.attempt == attemptBefore
+      check e.view("meter-2").tryGet.execution.revision == rev2Before
+
+    # 4. Replace policy adding a wildcard `module-execution` deny (`modules: ["other"]`) ->
     #    affected_executions == None (fail closed, NC-P1-1!) -> meter-2 MUST stop!
-    let wildExec = ruleCbor(
-      "allow",
-      orchSubj,
-      @[meScopeCbor(cborMap((cbor("modules"), cborArray(cbor("other")))))],
-    )
-    let p4Bytes = makePolicyBytes(@[orchRc, m2Exec, wildExec])
-    check runtimeReplacePolicy(rt, p4Bytes).tryGet == 4'u64
+    let wildDeny = ruleCbor("deny", orchSubj, @[others])
+    let p4Bytes =
+      makePolicyBytes(@[orchRc, ruleCbor("allow", orchSubj, @[others, more]), wildDeny])
+    check runtimeReplacePolicy(rt, p4Bytes).tryGet == 7'u64
     let m2Stopped = block:
       var okStop = false
       let dl = getMonoTime() + initDuration(seconds = 5 * Slow)

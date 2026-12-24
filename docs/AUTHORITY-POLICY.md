@@ -647,6 +647,13 @@ records. It is a test input (`tests/test_authority.nim`): it loads as written.
 - **Live replacement.** `replacePolicy` is the only live path, a Nim call for the embedding host. A
   replacement with the same digest changes nothing. Otherwise the revision goes up, the change is
   recorded and made durable, and one `policy_changed` goes to the Runtime.
+- **What a replacement ends.** A running module keeps its authorization when the authority can show that
+  the new policy still allows it (CA §8, `affected_executions`). Adding an allow rule, a pattern or an
+  instance ends nothing, unless the rule has a `commitment`. What a rule loses ends the instances it
+  lists; for a pattern that names no instance they cannot be listed, and every execution a decision of
+  the authority allowed ends. The same holds for a new `commitment`, for another `subject` or permission
+  pattern in a rule, and for an added or removed deny. A shorter `decision_validity_ms` ends every one.
+  The Runtime stops the modules whose authorization ends.
 - **No approval step.** There is no user-facing approval (BCP l.385 does not apply): whoever writes the
   policy decides.
 

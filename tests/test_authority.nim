@@ -4,7 +4,10 @@
 ## Runtime (`support/cafake.nim`). No engine and no dlopen: the engine suite
 ## is `test_authority_module`.
 
-import std/[algorithm, atomics, monotimes, os, sequtils, sets, strutils, tables, times]
+import
+  std/[
+    algorithm, atomics, monotimes, os, random, sequtils, sets, strutils, tables, times
+  ]
 when defined(windows):
   from ../src/logos_core/transport/io/sock import winProtectPath
 import unittest2
@@ -2765,12 +2768,12 @@ suite "cap.notify: the engine notification path":
     check evs[0].policy.affected_executions == Opt.some(newSeq[Address]())
     check e.a.replacePolicy(p2).get == 2
     check e.sink.drain().len == 0
-    # Adding a wildcard module-execution rule omits affected_executions (fail closed).
+    # Adding a wildcard module-execution deny omits affected_executions (fail closed).
     let p3 = policyBytes(
       @[
         alphaCalls(),
         inspectRule(anyone(), policyChanges = true),
-        allowRule(
+        denyRule(
           subject(modules = @["beta"]),
           @[mePattern(anyone(), @[LcnApModuleExecutionActionsLIChoiceKind.Start])],
         ),
@@ -4395,6 +4398,65 @@ suite "cap.phase3a: 513c8faa remote_use_scope, admission_scope, and clock-rollba
     check e.evaluate("m-a", @[callM1()]).decisionOf.denialOf == DenialKind.Grant_expired
     e.close()
 
+# affected_executions (CA §8 l.945-960) ---------------------------------------------
+
+proc execPattern(
+    targets = anyone(),
+    actions = @[
+      LcnApModuleExecutionActionsLIChoiceKind.Start,
+      LcnApModuleExecutionActionsLIChoiceKind.Stop,
+    ],
+    direct = false,
+    placement = Opt.none(LcnApModuleExecutionPlacementsLIChoiceKind),
+    groups: seq[string] = @[],
+): LcnApScope =
+  ## A module-execution pattern; by default for any realization outside a host
+  ## group. `direct`: direct ones only; `placement`: hosted ones of that
+  ## placement only; `groups`: in one of those host groups.
+  type Mode = LcnApModuleExecutionModesLIChoice
+  result = mePattern(targets, actions)
+  template p(): untyped =
+    result.arm_lcn_Ap_module_execution
+
+  if direct:
+    p.modes = Opt.some(@[Mode(kind: LcnApModuleExecutionModesLIChoiceKind.Direct)])
+  if placement.isSome or groups.len > 0:
+    p.modes =
+      Opt.some(@[Mode(kind: LcnApModuleExecutionModesLIChoiceKind.Local_transport)])
+    p.placements = Opt.some(
+      @[
+        LcnApModuleExecutionPlacementsLIChoice(
+          kind: placement.get(LcnApModuleExecutionPlacementsLIChoiceKind.Process)
+        )
+      ]
+    )
+  if groups.len > 0:
+    p.host_groups = Opt.some(groups)
+
+proc on(instances: varargs[string]): LcnApSubject =
+  subject(instances = @instances)
+
+proc affectedBy(
+    before, after: seq[LcnApRule], validity = (60_000'u64, 60_000'u64)
+): Opt[seq[Address]] =
+  ## What a Capability Authority under `before` says when `after` replaces it.
+  var e =
+    open(policyBytes(before, validityMs = Opt.some(validity[0])), profile = testProfile)
+  defer:
+    e.close()
+  doAssert e.a.replacePolicy(policyBytes(after, validityMs = Opt.some(validity[1]))).isOk
+  let evs = e.sink.drain()
+  doAssert evs.len == 1 and evs[0].kind == aePolicyChanged
+  evs[0].policy.affected_executions
+
+const Unknown = Opt.none(seq[Address])
+
+proc only(instances: varargs[string]): Opt[seq[Address]] =
+  var r: seq[Address]
+  for i in instances:
+    r.add(address(i))
+  Opt.some(r)
+
 suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live updateEnrolled":
   test "[SPEC CA §8 l.945-960] [RDC-F1] provably complete affected_executions vs fail-closed omission (targets, rkDeny pkPermission, validityMs, commitment, CAP-0379)":
     let baseExec = allowRule(
@@ -4444,8 +4506,8 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
     check evs.len == 1
     check evs[0].policy.affected_executions.isNone
 
-    # 4. Explicit module-execution target instances (including unknown-to-facts id) ->
-    #    exact sorted deduplicated targets (NEVER rule.subject "m-b"!).
+    # 4. A rule whose permissions change: the explicit module-execution target it
+    #    allowed before (NEVER rule.subject "m-b"!), not the one it adds.
     let execNamed = allowRule(
       subject(instances = @["m-b"]),
       @[
@@ -4468,10 +4530,11 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
     check evs.len == 1
     check evs[0].policy.affected_executions.isSome
     let aff4 = evs[0].policy.affected_executions.get
-    check aff4 == @[address("m-a"), address("m-z-unregistered")]
+    check aff4 == @[address("m-a")]
     check address("m-b") notin aff4
 
-    # 5. Modifying ONLY commitment on an explicit-target execution allow -> detects change!
+    # 5. Modifying ONLY commitment on an explicit-target execution allow -> detects change:
+    #    exact sorted deduplicated targets, one unknown to the facts included.
     var execWithCommit = execNamed
     execWithCommit.arm_lcn_Ap_allow.commitment =
       Opt.some(LcnApCommitment(request: Opt.some("retain-root")))
@@ -4485,8 +4548,8 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
     check evs[0].policy.affected_executions ==
       Opt.some(@[address("m-a"), address("m-z-unregistered")])
 
-    # 6. Wildcard `rkAllow` `pkExecution` (`modules: ["alpha"]`, even with explicit
-    #    rule.subject `instances: ["m-b"]`) -> Opt.none (fail closed, NC-P1-1!)
+    # 6. A wildcard `rkAllow` `pkExecution` more (`modules: ["alpha"]`), without a
+    #    commitment: what was allowed stays allowed -> Opt.some(@[])
     let execWildcard = allowRule(
       subject(instances = @["m-b"]),
       @[
@@ -4508,7 +4571,7 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
     check e.a.replacePolicy(p6).get == 7
     evs = e.sink.drain()
     check evs.len == 1
-    check evs[0].policy.affected_executions.isNone
+    check evs[0].policy.affected_executions == Opt.some(newSeq[Address]())
 
     # 7. Adding `rkDeny` with `pkPermission` (no target selector!) -> Opt.none (fail closed, NC-P1-1!)
     let denyPerm = denyRule(anyone(), @[permPattern(Quota)])
@@ -4578,6 +4641,415 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
     check wEv.kind ==
       LogosNSCapabilityAuthorityObservedChangeEventKind.Map_changed_at_policy_revision_previous_policy_revision
     check wEv.arm_Map_changed_at_policy_revision_previous_policy_revision.affected_executions.isNone
+
+  test "[SPEC CA §8 l.945-960] a policy that only adds to what allowed a start ends nothing: a pattern, an instance, a host group or a rule more, or a condition less":
+    let
+      ambient = permPattern(HostAmbient)
+      retain = Opt.some(LcnApCommitment(request: Opt.some("retain-root")))
+      hosted = Opt.some(LcnApModuleExecutionPlacementsLIChoiceKind.Process)
+      b = on("m-b")
+      any = allowRule(b, @[execPattern(), ambient])
+      some = allowRule(b, @[execPattern(on("m-a")), ambient])
+    for (what, before, after) in [
+      (
+        "a host group pattern beside one for every target",
+        any,
+        allowRule(b, @[execPattern(), ambient, execPattern(groups = @["g1"])]),
+      ),
+      (
+        "a host group more",
+        allowRule(b, @[execPattern(), ambient, execPattern(groups = @["g1"])]),
+        allowRule(b, @[execPattern(), ambient, execPattern(groups = @["g1", "g2"])]),
+      ),
+      (
+        "an instance more",
+        some,
+        allowRule(b, @[execPattern(on("m-a", "m-c")), ambient]),
+      ),
+      ("every target in place of one", some, any),
+      (
+        "every realization in place of one",
+        allowRule(b, @[execPattern(placement = hosted), ambient]),
+        any,
+      ),
+      (
+        "every action in place of one",
+        allowRule(
+          b,
+          @[
+            execPattern(actions = @[LcnApModuleExecutionActionsLIChoiceKind.Start]),
+            ambient,
+          ],
+        ),
+        any,
+      ),
+    ]:
+      checkpoint what
+      check affectedBy(@[before], @[after]) == only()
+    # Another allow rule, for every consumer and target.
+    check affectedBy(@[some], @[some, allowRule(anyone(), @[execPattern()])]) == only()
+    # The list of one rule split over two of the same subject.
+    check affectedBy(
+      @[allowRule(b, @[execPattern(on("m-a", "m-c")), ambient])],
+      @[some, allowRule(b, @[execPattern(on("m-c")), ambient])],
+    ) == only()
+    # A longer validity.
+    check affectedBy(@[any], @[any], (60_000'u64, 90_000'u64)) == only()
+    # An instance more under a retention requirement: what was allowed stays, but
+    # the new one, which a grant may have allowed without it, has it now.
+    check affectedBy(
+      @[allowRule(b, @[execPattern(on("m-a"))], retain)],
+      @[allowRule(b, @[execPattern(on("m-a", "m-c"))], retain)],
+    ) == only("m-c")
+
+  test "[SPEC CA §8 l.945-960] what a policy takes from a start is never left out: less scope, a deny, another requirement, permission or subject, or a shorter validity":
+    type Placement = LcnApModuleExecutionPlacementsLIChoiceKind
+    let
+      ambient = permPattern(HostAmbient)
+      start = @[LcnApModuleExecutionActionsLIChoiceKind.Start]
+      retain = Opt.some(LcnApCommitment(request: Opt.some("retain-root")))
+      retainBoth = Opt.some(
+        LcnApCommitment(
+          request: Opt.some("retain-root"), response: Opt.some("retain-root")
+        )
+      )
+      limited = permPattern(Quota, Opt.some(quota(5)))
+      b = on("m-b")
+      two = on("m-a", "m-c")
+      extra = execPattern(on("m-b"), start) # an addition does not hide the rest
+    proc wide(p: LcnApScope): LcnApRule =
+      allowRule(b, @[p, ambient])
+
+    # One rule changed: for every target nothing can be listed; for listed
+    # instances those it can concern are.
+    for name in [
+      "fewer actions", "direct realizations only", "one placement only",
+      "a retention requirement added", "a permission pattern removed",
+      "a permission pattern added", "another subject", "the rule removed",
+      "the execution and the permission in two rules", "a permission denied",
+    ]:
+      let what = name
+      checkpoint what
+      proc change(t: LcnApSubject): seq[LcnApRule] =
+        case what
+        of "fewer actions":
+          @[wide(execPattern(t, start))]
+        of "direct realizations only":
+          @[wide(execPattern(t, direct = true))]
+        of "one placement only":
+          @[wide(execPattern(t, placement = Opt.some(Placement.Process)))]
+        of "a retention requirement added":
+          @[allowRule(b, @[execPattern(t), ambient], retain)]
+        of "a permission pattern removed":
+          @[allowRule(b, @[execPattern(t)])]
+        of "a permission pattern added":
+          @[allowRule(b, @[execPattern(t), ambient, limited])]
+        of "another subject":
+          @[allowRule(on("m-c"), @[execPattern(t), ambient])]
+        of "the rule removed":
+          @[inspectRule(anyone(), policyChanges = true)]
+        of "the execution and the permission in two rules":
+          @[
+            allowRule(b, @[execPattern(t)]),
+            allowRule(b, @[execPattern(on("m-z")), ambient]),
+          ]
+        else: # a permission denied
+          @[wide(execPattern(t)), denyRule(b, @[ambient])]
+
+      check affectedBy(
+        @[wide(execPattern())], change(anyone()) & @[allowRule(b, @[extra])]
+      ) == Unknown
+      let listed =
+        affectedBy(@[wide(execPattern(two))], change(two) & @[allowRule(b, @[extra])])
+      if what == "a permission denied":
+        check listed == Unknown
+      else:
+        check listed == only("m-a", "m-c")
+    # Fewer targets.
+    check affectedBy(
+      @[wide(execPattern())], @[wide(execPattern(subject(modules = @["alpha"])))]
+    ) == Unknown
+    check affectedBy(@[wide(execPattern(two))], @[wide(execPattern(on("m-a")))]) ==
+      only("m-c")
+    # A narrower permission, and a requirement changed or removed.
+    check affectedBy(
+      @[allowRule(b, @[execPattern(two), permPattern(Quota)])],
+      @[allowRule(b, @[execPattern(two), limited])],
+    ) == only("m-a", "m-c")
+    for after in [retainBoth, Opt.none(LcnApCommitment)]:
+      check affectedBy(
+        @[allowRule(b, @[execPattern(two)], retain)],
+        @[allowRule(b, @[execPattern(two)], after)],
+      ) == only("m-a", "m-c")
+    # A new rule that asks for more retention than what is allowed already.
+    check affectedBy(
+      @[wide(execPattern(two))],
+      @[wide(execPattern(two)), allowRule(anyone(), @[execPattern(on("m-a"))], retain)],
+    ) == only("m-a")
+    check affectedBy(
+      @[wide(execPattern(two))],
+      @[wide(execPattern(two)), allowRule(anyone(), @[execPattern()], retain)],
+    ) == Unknown
+    # A host group less.
+    check affectedBy(
+      @[wide(execPattern(groups = @["g1", "g2"]))],
+      @[wide(execPattern(groups = @["g1"]))],
+    ) == Unknown
+    check affectedBy(
+      @[wide(execPattern(two, groups = @["g1", "g2"]))],
+      @[wide(execPattern(two, groups = @["g1"]))],
+    ) == only("m-a", "m-c")
+    # A deny rule, added or removed.
+    for added in [true, false]:
+      for (_, targets, expected) in [
+        ("listed", on("m-c"), only("m-c")),
+        ("by module", subject(modules = @["gamma"]), Unknown),
+        ("every", anyone(), Unknown),
+      ]:
+        let
+          plain = @[wide(execPattern())]
+          denied = plain & @[denyRule(b, @[execPattern(targets)])]
+        check affectedBy((if added: plain else: denied), (if added: denied else: plain)) ==
+          expected
+    # A shorter validity ends all, whatever else is added.
+    check affectedBy(
+      @[wide(execPattern(two))], @[wide(execPattern())], (60_000'u64, 30_000'u64)
+    ) == Unknown
+
+  test "[SPEC CA §8 l.946] what `affected_executions` leaves out is allowed after the transition as before it, with no more retention: random policies and changes, every request of a small deployment":
+    type
+      Action = LcnApModuleExecutionActionsLIChoiceKind
+      Placed = LcnApModuleExecutionPlacementsLIChoiceKind
+      Outcome = tuple[allowed, request, response: bool]
+
+    let
+      profile = testProfile()
+      facts = fakeFacts()
+    var view: FactsView
+    view.refresh(facts)
+    var rng = initRand(513)
+
+    template oneOf(xs: untyped): untyped =
+      xs[rng.rand(xs.high)]
+
+    proc unique[T](xs: seq[T]): seq[T] =
+      ## Without repetitions, told apart by their encoding.
+      var seen: HashSet[seq[byte]]
+      for x in xs:
+        if not seen.containsOrIncl(enc(x)):
+          result.add(x)
+
+    proc targets(): LcnApSubject =
+      case rng.rand(5)
+      of 0, 1:
+        anyone()
+      of 2:
+        on("m-a")
+      of 3:
+        on("m-a", "m-c")
+      of 4:
+        subject(modules = @["alpha", "gamma"])
+      else:
+        subject(instances = @["m-a", "m-b"], modules = @["alpha"])
+
+    proc pattern(): LcnApScope =
+      let actions = oneOf([@[Action.Start], @[Action.Start, Action.Stop]])
+      case rng.rand(5)
+      of 0, 1:
+        execPattern(targets(), actions)
+      of 2:
+        execPattern(targets(), actions, direct = true)
+      of 3:
+        execPattern(
+          targets(),
+          actions,
+          placement = Opt.some(oneOf([Placed.Process, Placed.Sandbox])),
+        )
+      else:
+        execPattern(
+          targets(), actions, groups = oneOf([@["g1"], @["g2"], @["g1", "g2"]])
+        )
+
+    proc permissions(): seq[LcnApScope] =
+      if rng.rand(3) > 0:
+        result.add(permPattern(HostAmbient))
+      case rng.rand(3)
+      of 0:
+        result.add(permPattern(Quota))
+      of 1:
+        result.add(permPattern(Quota, Opt.some(quota(5))))
+      else:
+        discard
+
+    proc requirement(): Opt[LcnApCommitment] =
+      let kept = Opt.some("retain-root")
+      case rng.rand(5)
+      of 0:
+        Opt.some(LcnApCommitment(request: kept))
+      of 1:
+        Opt.some(LcnApCommitment(request: kept, response: kept))
+      else:
+        Opt.none(LcnApCommitment)
+
+    proc subjects(): LcnApSubject =
+      oneOf([on("m-b"), on("m-b"), anyone(), subject(modules = @["beta", "gamma"])])
+
+    proc rule(): LcnApRule =
+      var scopes = @[pattern()]
+      if rng.rand(1) == 0:
+        scopes = unique(scopes & @[pattern()])
+      if rng.rand(6) == 0:
+        denyRule(subjects(), scopes)
+      else:
+        allowRule(subjects(), scopes & permissions(), requirement())
+
+    proc changed(rules: seq[LcnApRule]): seq[LcnApRule] =
+      ## One edit, as an operator or a composed policy makes it.
+      result = rules
+      let i = rng.rand(rules.high)
+      case rng.rand(5)
+      of 0:
+        result.add(rule())
+      of 1:
+        result.del(i)
+        result.add(rule())
+      else:
+        if result[i].kind != LcnApRuleKind.lcn_Ap_allow:
+          return
+        template r(): untyped =
+          result[i].arm_lcn_Ap_allow
+
+        var execs, perms: seq[LcnApScope]
+        for s in r.scopes:
+          if s.kind == LcnApScopeKind.lcn_Ap_permission:
+            perms.add(s)
+          else:
+            execs.add(s)
+        case rng.rand(6)
+        of 0, 1:
+          execs.add(pattern())
+        of 2:
+          execs[rng.rand(execs.high)] = pattern()
+        of 3:
+          if execs.len > 1:
+            execs.delete(rng.rand(execs.high))
+        of 4:
+          template p(): untyped =
+            execs[0].arm_lcn_Ap_module_execution
+
+          p.targets = selector(targets())
+        of 5:
+          perms = permissions()
+        else:
+          r.commitment = requirement()
+        r.scopes = sorted(unique(execs) & perms)
+
+    proc policyOf(rules: seq[LcnApRule]): Policy =
+      loadPolicy(policyBytes(unique(rules)), profile, Rt).expect("a policy")
+
+    proc requests(target, module: string): seq[seq[Scope]] =
+      ## Every start or stop of `target` this small deployment asks for.
+      for action in [MeActionKind.Start, MeActionKind.Stop]:
+        for form in 0 .. 5:
+          var me = ModuleExecutionScope(
+            runtime: Rt,
+            module: module,
+            instance: Opt.some(target),
+            actions: @[MeAction(kind: action)],
+            modes: Opt.some(
+              @[
+                ExecMode(
+                  kind: (
+                    if form == 0: ExecModeKind.Direct else: ExecModeKind.Local_transport
+                  )
+                )
+              ]
+            ),
+          )
+          if form > 0:
+            me.placements = Opt.some(
+              @[
+                Placement(
+                  kind:
+                    (if form == 1: PlacementKind.Sandbox else: PlacementKind.Process)
+                )
+              ]
+            )
+          if form > 2:
+            me.host_groups = Opt.some(
+              case form
+              of 3:
+                @["g1"]
+              of 4:
+                @["g2"]
+              else:
+                @["g1", "g2"]
+            )
+          for perms in [
+            newSeq[Scope](),
+            @[permAmbient()],
+            @[permAmbient(), permQuota(3)],
+            @[permQuota(9)],
+          ]:
+            var scopes = @[toScope(me)] & perms
+            sortSet(scopes)
+            result.add(scopes)
+
+    proc outcome(p: Policy, consumer: FactsSnapshot, request: seq[Scope]): Outcome =
+      ## `evaluate` for rules alone: a deny rule for any scope wins; else one
+      ## allow rule must hold them all, and every one that does adds its
+      ## retention requirements (G207, G377).
+      for r in p.rules:
+        if r.kind == rkDeny and r.subject.matches(consumer):
+          for s in request:
+            if r.deny.containsAny(s, view, profile, Rt, deny = true):
+              return
+      for r in p.rules:
+        if r.kind == rkAllow and r.subject.matches(consumer) and
+            r.allow.containsEach(request, view, profile, Rt):
+          result.allowed = true
+          if r.commitment.isSome:
+            result.request = result.request or r.commitment.get.request.isSome
+            result.response = result.response or r.commitment.get.response.isSome
+
+    var consumers: seq[FactsSnapshot]
+    for id in ["m-b", "m-c"]:
+      consumers.add(snapshot(id, view.lookup(id).facts))
+    var asked: seq[(Address, seq[Scope])]
+    for (id, module) in [("m-a", "alpha"), ("m-b", "beta"), ("m-c", "gamma")]:
+      for r in requests(id, module):
+        asked.add((address(id), r))
+
+    var proved, kept, unknown, wrong = 0
+    var rules = @[rule(), rule()]
+    for step in 0 ..< 400:
+      let next =
+        if rules.len > 5:
+          @[rule(), rule()]
+        else:
+          rules.changed
+      let (before, after) = (policyOf(rules), policyOf(next))
+      let affected = computeAffectedExecutions(before, after, Rt)
+      if affected.isNone:
+        inc unknown
+      else:
+        inc proved
+        for consumer in consumers:
+          for (target, request) in asked:
+            if target in affected.get:
+              continue
+            let was = before.outcome(consumer, request)
+            if not was.allowed:
+              continue
+            inc kept
+            let now = after.outcome(consumer, request)
+            if not now.allowed or (now.request and not was.request) or
+                (now.response and not was.response):
+              inc wrong
+      rules = next
+    checkpoint "proved " & $proved & ", unknown " & $unknown & ", kept " & $kept
+    check wrong == 0
+    check proved > 100 and unknown > 50 and kept > 2_000 # not vacuous
 
   test "[SPEC RUNTIME §9.3.7] [RDC-F4] live updateEnrolled & provider replacePolicyFor/updateEnrolledFor":
     const PeerRt = "66666666-6666-4666-8666-666666666666"

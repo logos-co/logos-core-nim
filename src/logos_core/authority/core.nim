@@ -1965,7 +1965,7 @@ proc projectExecRules(p: Policy): seq[ExecProjRule] =
       let pr = ExecProjRule(
         kind: rkAllow,
         subject: r.subject,
-        commitment: r.commitment,
+        commitment: union(Opt.none(CommitmentRequirements), r.commitment),
         code: DenialKind.Consumer_denied,
         moduleExecPatterns: execs,
         permPatterns: perms,
@@ -2011,40 +2011,118 @@ proc cmpCborBytes(a, b: openArray[byte]): int =
       return cmp(a[i], b[i])
   cmp(a.len, b.len)
 
+func passes[T](narrow, broad: Opt[seq[T]]): bool =
+  ## A filter list: absent, it lets everything through.
+  if broad.isNone:
+    return true
+  if narrow.isNone:
+    return false
+  for x in narrow.get:
+    if x notin broad.get:
+      return false
+  true
+
+func passes[T](narrow, broad: Opt[set[T]]): bool =
+  broad.isNone or (narrow.isSome and narrow.get <= broad.get)
+
+func instancesOnly(s: Subject): bool =
+  s.instances.isSome and s.instances.get.len > 0 and s.modules.isNone and
+    s.signers.isNone and s.packages.isNone
+
+func within(narrow, broad: ExecPatProj): bool =
+  ## [SPEC CA §3 l.122-130, §8 l.946] Whether an allow rule's pattern `broad`
+  ## contains every execution scope that `narrow` contains, whatever the facts
+  ## of its target are: condition by condition of `policy.patternContains`,
+  ## where each one tests the scope alone. False is only "not shown".
+  let (n, b) = (narrow.execTargets, broad.execTargets)
+  if n.runtimes != b.runtimes or n.admission != b.admission:
+    return false
+  if n.modules.isSome and n.instances.isNone and
+      (b.modules.isNone or b.instances.isSome or b.signers.isSome or b.packages.isSome):
+    # A scope that names a module and no instance is contained by a pattern
+    # that names modules only.
+    return false
+  passes(n.instances, b.instances) and passes(n.modules, b.modules) and
+    passes(n.signers, b.signers) and passes(n.packages, b.packages) and
+    narrow.meActions <= broad.meActions and passes(narrow.modes, broad.modes) and
+    passes(narrow.placements, broad.placements) and
+    hostGroupsCover(broad.hostGroups, narrow.hostGroups)
+
+func holds(rules: seq[ExecProjRule], r: ExecProjRule, pat: ExecPatProj): bool =
+  ## Whether one allow rule of `rules` allows every request that `r` allows by
+  ## `pat`: for the same consumers, with the same permissions beside the
+  ## execution scope (G207: one rule holds the whole request) and with the same
+  ## retention requirements.
+  for o in rules:
+    if o.kind == rkAllow and o.subject == r.subject and o.permPatterns == r.permPatterns and
+        o.commitment == r.commitment:
+      for p in o.moduleExecPatterns:
+        if pat.within(p):
+          return true
+  false
+
+func addUnheld(
+    ids: var HashSet[string], rules: seq[ExecProjRule], r: ExecProjRule
+): bool =
+  ## Adds the targets of the allow rule `r` for which `rules` are not shown to
+  ## allow the same; false when they cannot be listed.
+  for pat in r.moduleExecPatterns:
+    if rules.holds(r, pat):
+      continue
+    if not pat.execTargets.instancesOnly:
+      return false
+    var one = pat
+    for id in pat.execTargets.instances.get:
+      one.execTargets.instances = Opt.some(@[id])
+      if not rules.holds(r, one):
+        ids.incl(id)
+  true
+
 proc computeAffectedExecutions*(
     oldPolicy, newPolicy: Policy, runtimeId: string
 ): Opt[seq[Address]] =
   ## [SPEC CA §8 l.945-960; RDC-F1] Computes a provably complete
   ## `affected_executions` set for a live policy transition, or returns
   ## `Opt.none` (fail closed) whenever completeness cannot be proved.
+  ##
+  ## The proof for a target left out: the validity is not shorter; no deny rule
+  ## that could name it was added or removed; each request the old policy
+  ## allowed for it by some rule is allowed by a new rule with the same
+  ## subject, permission patterns and retention requirements (`holds`); and no
+  ## new rule adds a retention requirement to what is already allowed. What a
+  ## grant allowed stays allowed: no transition touches a grant, and an allow
+  ## rule that now covers the same request asks for no more than the consumer
+  ## did, unless it carries a requirement, which the last condition catches. An
+  ## added allow rule or pattern without a requirement ends nothing.
   if newPolicy.validityMs < oldPolicy.validityMs:
     return Opt.none(seq[Address])
   let oldProj = projectExecRules(oldPolicy)
   let newProj = projectExecRules(newPolicy)
-  var symDiff: seq[ExecProjRule]
-  for pr in oldProj:
-    if pr notin newProj:
-      symDiff.add(pr)
-  for pr in newProj:
-    if pr notin oldProj:
-      symDiff.add(pr)
-  if symDiff.len == 0:
-    return Opt.some(newSeq[Address]())
   var ids = initHashSet[string]()
-  for pr in symDiff:
-    if pr.kind == rkDeny and pr.permPatterns.len > 0:
+  for added in [false, true]:
+    let (these, others) =
+      if added:
+        (newProj, oldProj)
+      else:
+        (oldProj, newProj)
+    for pr in these:
+      if pr in others:
+        continue
+      if pr.kind == rkAllow:
+        if added and pr.commitment.isNone:
+          continue
+        if not ids.addUnheld(others, pr):
+          return Opt.none(seq[Address])
+        continue
       # [RDC-F1] `lcn.ap_permission` has no target selector; a permission deny
       # can affect any running execution -> fail closed.
-      return Opt.none(seq[Address])
-    if pr.moduleExecPatterns.len == 0:
-      return Opt.none(seq[Address])
-    for pat in pr.moduleExecPatterns:
-      let t = pat.execTargets
-      if t.instances.isNone or t.instances.get.len == 0 or t.modules.isSome or
-          t.signers.isSome or t.packages.isSome:
+      if pr.permPatterns.len > 0 or pr.moduleExecPatterns.len == 0:
         return Opt.none(seq[Address])
-      for id in t.instances.get:
-        ids.incl(id)
+      for pat in pr.moduleExecPatterns:
+        if not pat.execTargets.instancesOnly:
+          return Opt.none(seq[Address])
+        for id in pat.execTargets.instances.get:
+          ids.incl(id)
   var entries: seq[(seq[byte], Address)]
   for id in ids:
     let a = Address(runtime_instance_id: runtimeId, module_instance_id: id)
