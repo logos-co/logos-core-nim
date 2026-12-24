@@ -4376,6 +4376,32 @@ when defined(posix) or defined(windows):
       check p.src.srcRouteForTests("c1", route).startsWith("ready")
       d.letGo()
 
+    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a consumer in this process gets no handle on a session whose remote-use decision ended while the handle connected: the session ends, and a new ticket opens another":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(dstAllowVault: true))
+      defer:
+        p.finish()
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      let est = establishOn(addr rb, "k-connecting", p.meterRoot, p.meterP)
+      require est.code == ecOk
+      let route = est.routes[0].route
+      let ends = sessionEndsForTests()
+      check p.src.endConnectingForTests().isOk
+      let d = DirectHold()
+      check materializeOn(addr rb, route, p.meterRoot, p.meterSchema, d.handle).code ==
+        ecNotAuthorised
+      check until(sessionEndsForTests() == ends + 1)
+      check p.src.srcRouteForTests("c1", route).startsWith("ready")
+      check rcCall(addr rb, "renew_route", renewal("k-connecting-again", route)).code ==
+        ecOk
+      require materializeOn(addr rb, route, p.meterRoot, p.meterSchema, d.handle).code ==
+        ecOk
+      check d.held("c1").call(1) == Opt.some(ecOk)
+      d.letGo()
+
     test "[SPEC CA §5] [IMPL-DECISION G1368] a remote-use decision whose valid_until the wall clock has passed carries no call of a session and no call of a remote binding, though the monotonic clock stood still":
       resetFake()
       const ValidMs = 120_000

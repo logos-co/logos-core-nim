@@ -853,6 +853,9 @@ type
       spoilTicket: bool
         ## [plan §4.1] the next materialization's Hello carries a ticket the
         ## provider never issued
+      endConnecting: bool
+        ## [G1368] the next remote handle to connect finds its route's remote-use
+        ## decision over
       holdHellos: bool
         ## [core-pm-stop] a Hello on any endpoint but a system one waits,
         ## unjudged, until the hold ends: a provider that never answers
@@ -9240,7 +9243,7 @@ proc endSrcSessions(st: State, r: Route) =
   ## [SPEC RUNTIME §9.3.8 l.2841; G1368] The provider sessions of a remote route
   ## whose decision ran out without a replacement end NOT_AUTHORISED, now and
   ## not when the authority has answered. One whose handle still connects ends
-  ## at its first use.
+  ## when it has connected (`linkConnected`).
   var open: seq[Link]
   for l in st.links.values:
     if l.remoteSrc and l.route == r.id and l.consumer == r.consumer and
@@ -14458,6 +14461,10 @@ proc linkConnected(st: State, conn: ConnId) =
   let l = st.links.getOrDefault(conn)
   if l.isNil or l.state != lkConnecting:
     return
+  when defined(lcnTestHooks):
+    if st.endConnecting and l.remoteSrc:
+      st.endConnecting = false
+      st.endSrcSessions(st.linkRoute(l))
   l.state = lkOpen
   let r = st.linkRoute(l)
   if l.routeCause.isSome or r.isNil or r.isTerminal:
@@ -14467,6 +14474,13 @@ proc linkConnected(st: State, conn: ConnId) =
       st.dropHosted(l)
     else:
       st.closeLink(l)
+    return
+  if st.expireLinkSessionIfDue(l):
+    # [SPEC RUNTIME §9.3.8 l.2841, §9.3.16; G1368] The same for a session that
+    # ended meanwhile, with its own bound or its route's remote-use decision.
+    l.failConnecting(ecNotAuthorised, "the session ended while its handle connected")
+    if l.hosted:
+      st.dropHosted(l)
     return
   l.held = true
   r.pins.add(Pin(handle: l.handle, attempt: l.attempt))
@@ -17182,6 +17196,8 @@ when defined(lcnTestHooks):
     ## materialization fails with cause `q.generation` instead of connecting.
     ## `spoilNextTicketForTests`: the next materialization's Hello carries a
     ## ticket the provider never issued, which its Hello rejects.
+    ## `endConnectingForTests`: the sessions of the next remote handle's route
+    ## end, as at its decision's end, just before that handle has connected.
     ## `setStartupDeadlineForTests`: attempts that begin from now on have
     ## `q.generation` milliseconds; the caller keeps it above the authority's
     ## evaluation deadline (C34(a)), as the configuration would.
@@ -17210,6 +17226,9 @@ when defined(lcnTestHooks):
       q.reply.answer(Reply())
     of "spoil-ticket":
       st.spoilTicket = true
+      q.reply.answer(Reply())
+    of "end-connecting":
+      st.endConnecting = true
       q.reply.answer(Reply())
     of "erasure-missing":
       # [4b-3b plan §2.6] The route modes to treat as without erasure, as a
@@ -21339,6 +21358,14 @@ when defined(lcnTestHooks):
     ## [G1000] A remote route's materialization takes it too: its local leg's
     ## Hello carries a local ticket the source side never issued.
     let r = e.call(Request(kind: rqTransportHook, reason: "spoil-ticket"))
+    if r.error.isSome:
+      return err(r.error.get)
+    ok()
+
+  proc endConnectingForTests*(e: Engine): Result[void, EngineError] =
+    ## A test hook (G1368): the `remote_use_scope` decision of the next remote
+    ## handle to connect, direct or hosted, ends just before it has connected.
+    let r = e.call(Request(kind: rqTransportHook, reason: "end-connecting"))
     if r.error.isSome:
       return err(r.error.get)
     ok()

@@ -160,6 +160,33 @@ when defined(posix) or defined(windows):
     except IOError:
       @[]
 
+  proc established*(
+      h: HostedHold,
+      endpoint: seq[byte],
+      rcRoot: openArray[byte],
+      establish: seq[byte], ## the request for the one route
+  ): string =
+    ## A new route over a new binding to the target, which the probe keeps.
+    discard h.ran("connect-remote-keep 0 " & hex(endpoint) & " " & hex(rcRoot))
+    let response = h.ran("rrc 0 establish_route " & hex(establish))
+    LogosNSRuntimeControlEstablishRouteResponse.decode(
+      cast[seq[byte]](parseHexStr(response))
+    ).tryGet.routes[0].route
+
+  proc control*(h: HostedHold, name: string, params: openArray[byte]): Opt[ErrorCode] =
+    ## What a call over the binding that `established` kept gives.
+    codeOf(h.run("rrc 0 " & name & " " & hex(params)))
+
+  proc materialized*(
+      h: HostedHold, slot: int, route: string, root, schema: openArray[byte]
+  ): Opt[ErrorCode] =
+    ## What the probe gets for its handle `slot` on `route`.
+    codeOf(
+      h.run(
+        "rmaterialize 0 " & $slot & " " & route & " " & hex(root) & " " & hex(schema)
+      )
+    )
+
   proc opened*(
       h: HostedHold,
       slot: int,
@@ -170,15 +197,9 @@ when defined(posix) or defined(windows):
   ): string =
     ## The probe's handle `slot` on a new route, whose binding to the target it
     ## released; the route.
-    discard h.ran("connect-remote-keep 0 " & hex(endpoint) & " " & hex(rcRoot))
-    let response = h.ran("rrc 0 establish_route " & hex(establish))
-    result =
-      LogosNSRuntimeControlEstablishRouteResponse.decode(
-        cast[seq[byte]](parseHexStr(response))
-      ).tryGet.routes[0].route
-    discard h.ran(
-      "rmaterialize 0 " & $slot & " " & result & " " & hex(root) & " " & hex(schema)
-    )
+    result = h.established(endpoint, rcRoot, establish)
+    let code = h.materialized(slot, result, root, schema)
+    doAssert code == Opt.some(ecOk), "rmaterialize: " & $code
     discard h.run("rrelease 0")
 
   proc held*(h: HostedHold, slot: int, consumer: string): HeldSession =

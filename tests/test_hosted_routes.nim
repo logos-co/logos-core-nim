@@ -64,6 +64,7 @@ when defined(posix) or defined(windows):
     logos_sdk/testing/generated/[meter_module_calls, meter_module_types]
   import ./support/trnowner except Provider, now, binding, issue, live, release, gate
   import ./support/[heldsession, openraces, remotepair, scriptedtarget]
+  from ../src/logos_core/runtime/remotesrc import sessionEndsForTests
   from ../src/logos_core/testing/tls_fixtures import IdA, IdB, IdC, newParty, free
   from ../src/logos_core/host/selected import
     earlierInputOf, keepProvider, publishedBy, schemaAnswer, selectedFor
@@ -3356,7 +3357,7 @@ when defined(posix) or defined(windows):
           check openCase(world, o, wait, change) == newSeq[string]()
       check p.src.stop("hp7").tryGet.state == msUnloaded
 
-    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session of a hosted consumer lives on over several remote-use decisions, each replaced in time, once after an evaluation that failed; it ends at once when the policy denies, and at the last decision's end when the authority gives no other":
+    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session of a hosted consumer lives on over several remote-use decisions, each replaced in time, once after an evaluation that failed; it ends at once when the policy denies, and at the last decision's end when the authority gives no other; a decision that ends while the handle connects gives no handle":
       let (pA, pB, pC) = (newParty(IdA), newParty(IdB), newParty(IdC))
       defer:
         pA.free()
@@ -3382,6 +3383,20 @@ when defined(posix) or defined(windows):
       defer:
         release()
       let h = HostedHold(dir: remoteProbe(p, rw, "hp8").dir)
+      proc request(key: string): seq[byte] =
+        encode(
+          LogosNSRuntimeControlEstablishRouteRequest(
+            request_key: key,
+            contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+            cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+              kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+            ),
+            provider:
+              Opt.some(rc_types.LogosNSRuntimeModuleProviderAddress(provider: p.meterP)),
+            access: LogosNSRuntimeControlRouteAccess(),
+          )
+        ).tryGet
+
       var revision = 0'u64
       for how in HeldEnd:
         checkpoint $how
@@ -3390,19 +3405,7 @@ when defined(posix) or defined(windows):
           ord(how),
           endpointBytes(pB.id, p.dstPort),
           p.rcRoot,
-          encode(
-            LogosNSRuntimeControlEstablishRouteRequest(
-              request_key: "hp8-" & $ord(how),
-              contract: SchemaCommitment(schema_root: @(p.meterRoot)),
-              cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
-                kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
-              ),
-              provider: Opt.some(
-                rc_types.LogosNSRuntimeModuleProviderAddress(provider: p.meterP)
-              ),
-              access: LogosNSRuntimeControlRouteAccess(),
-            )
-          ).tryGet,
+          request("hp8-" & $ord(how)),
           p.meterRoot,
           p.meterSchema,
         )
@@ -3415,6 +3418,33 @@ when defined(posix) or defined(windows):
         release()
         h.letGo(ord(how))
       decideShortly("hp8")
+
+      checkpoint "the decision ends while the handle connects"
+      let route = h.established(
+        endpointBytes(pB.id, p.dstPort), p.rcRoot, request("hp8-connecting")
+      )
+      let ends = sessionEndsForTests()
+      check p.src.endConnectingForTests().isOk
+      check h.materialized(8, route, p.meterRoot, p.meterSchema) ==
+        Opt.some(ecNotAuthorised)
+      check waitUntil(
+        proc(): bool =
+          sessionEndsForTests() == ends + 1,
+        Answer,
+      )
+      check p.src.srcRouteForTests("hp8", route).startsWith("ready")
+      check h.control(
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "hp8-connecting-again", route: route
+          )
+        ).tryGet,
+      ) == Opt.some(ecOk)
+      check h.materialized(9, route, p.meterRoot, p.meterSchema) == Opt.some(ecOk)
+      check h.held(9, "hp8").call(1) == Opt.some(ecOk)
+      h.letGo(9)
+      discard h.run("rrelease 0")
       check p.src.stop("hp8").tryGet.state == msUnloaded
 
     test "[SPEC RUNTIME §9.3.16] Phase 3C same-Runtime local-transport materialize_route handle renews in place past predecessor expiry and omits session":
