@@ -99,17 +99,9 @@ proc routeAccess(bytes: openArray[byte]): Result[Opt[RouteAccess], string] =
   )
 
 proc controlScope(q: AuthzRequest, runtimeId: string): Result[Scope, string] =
+  ## Runtime Control of this Runtime. The use of another one is `remoteUseScope`,
+  ## which a policy's runtime-control patterns with `runtimes` can only deny (G1395).
   var s: RuntimeControlScope
-  if q.action == aaRuntimeControl and q.targetRuntime.len > 0:
-    # [G574] Outbound connect_remote (and G572 once-only forward): unconstrained
-    # runtime-control scope for the target Runtime and expected contract root.
-    let commitment =
-      if q.contract.len == 32:
-        SchemaCommitment(schema_root: q.contract)
-      else:
-        rcContract()
-    return
-      ok(toScope(RuntimeControlScope(runtime: q.targetRuntime, contract: commitment)))
   if q.action == aaObserveEvent:
     # [G161 extension (TF-09); I86] The event's own entry and no method (an
     # empty method list permits none, CA l.129); a subscription asks without
@@ -515,24 +507,11 @@ proc readDecision*(
   let d = r.arm_Map_decision.decision
   checkDecision(request, d, localRuntime, profile).isOkOr:
     return failed("a malformed decision: " & error)
-  var verdict =
+  let verdict =
     if d.result.kind == LogosNSCapabilityAuthorityDecisionResultKind.Allow:
       evAllow
     else:
       evDeny
-  if verdict == evAllow and d.allowed_scopes.isSome and request.scopes.len == 1 and
-      request.scopes[0].kind == skControl and
-      request.scopes[0].rc.runtime != localRuntime:
-    # [G574; Fable §11.1 item 2] The source requests unconstrained outbound
-    # runtime-control access and never asks again during the binding's life;
-    # treat any narrowed allow as a refusal.
-    for a in d.allowed_scopes.get:
-      if a.kind == skControl and (
-        a.rc.methods.isSome or a.rc.events.isSome or a.rc.instances.isSome or
-        a.rc.providers.isSome or a.rc.modules.isSome or a.rc.routes.isSome
-      ):
-        verdict = evDeny
-        break
   result = EvalResult(
     verdict: verdict,
     decisionId: d.decision_id,

@@ -326,7 +326,6 @@ when defined(posix):
 
   proc buildPolicy(
       peerRuntimes: seq[string],
-      allowRemoteRcTargets: seq[string],
       providerRoots: seq[Digest],
       remoteBindings: seq[tuple[runtimeId: string, port: uint16]] = @[],
   ): LcnAuthorityPolicy =
@@ -357,15 +356,6 @@ when defined(posix):
           arm_lcn_Ap_provider_access: LcnApProviderAccess(
             contract: contractComm(r), actions: allProviderActions()
           ),
-        )
-      )
-    if allowRemoteRcTargets.len > 0:
-      var rts = allowRemoteRcTargets
-      rts.sort()
-      localScopes.add(
-        LcnApScope(
-          kind: LcnApScopeKind.lcn_Ap_runtime_control,
-          arm_lcn_Ap_runtime_control: LcnApRuntimeControl(runtimes: Opt.some(rts)),
         )
       )
     for rb in remoteBindings:
@@ -874,7 +864,7 @@ when defined(posix):
       let dir = caseDir("cfg-ac2")
       let keyPath = writeKeyFile(dir, partyA)
       let snap = buildSnapshot([partyB])
-      let pol = buildPolicy(@[partyB.id], @[partyB.id], @[meterRoot])
+      let pol = buildPolicy(@[partyB.id], @[meterRoot])
 
       # Missing store_dir -> refused
       block:
@@ -948,7 +938,7 @@ when defined(posix):
     test "[G125 (b)] [A-C4] snapshot_file, certificate_file, key_file mode 0600, symlink, and SPKI matching":
       let dir = caseDir("cfg-ac4")
       let snap = buildSnapshot([partyB])
-      let pol = buildPolicy(@[partyB.id], @[partyB.id], @[meterRoot])
+      let pol = buildPolicy(@[partyB.id], @[meterRoot])
       let goodKey = writeKeyFile(dir, partyA, "good-key.der", Mode(0o600))
       let badModeKey = writeKeyFile(dir, partyA, "bad-key.der", Mode(0o644))
       let wrongKey = writeKeyFile(dir, partyB, "wrong-key.der", Mode(0o600))
@@ -1042,9 +1032,8 @@ when defined(posix):
       let snapA = buildSnapshot([partyB])
       let snapB = buildSnapshot([partyA])
 
-      let polA =
-        buildPolicy(@[], @[partyB.id], @[meterRoot, vaultRoot], @[(partyB.id, portB)])
-      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot, vaultRoot])
+      let polA = buildPolicy(@[], @[meterRoot, vaultRoot], @[(partyB.id, portB)])
+      let polB = buildPolicy(@[partyA.id], @[meterRoot, vaultRoot])
 
       let cfgB = makeRuntimeConfig(
         dir / "b",
@@ -1274,8 +1263,8 @@ when defined(posix):
       let portB = freePort()
       let keyA = writeKeyFile(dir / "a", partyA)
       let keyB = writeKeyFile(dir / "b", partyB)
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
-      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let polA = buildPolicy(@[], @[meterRoot], @[(partyB.id, portB)])
+      let polB = buildPolicy(@[partyA.id], @[meterRoot])
       let cfgB = makeRuntimeConfig(
         dir / "b",
         partyB,
@@ -1360,15 +1349,10 @@ when defined(posix):
       let snapB = buildSnapshot([partyA, partyC])
       let snapC = buildSnapshot([partyA, partyB])
 
-      let polA = buildPolicy(
-        @[],
-        @[partyB.id, partyC.id],
-        @[meterRoot],
-        @[(partyB.id, portB), (partyC.id, portC)],
-      )
-      let polB =
-        buildPolicy(@[partyA.id], @[partyC.id], @[meterRoot], @[(partyC.id, portC)])
-      let polC = buildPolicy(@[partyA.id, partyB.id], @[], @[meterRoot])
+      let polA =
+        buildPolicy(@[], @[meterRoot], @[(partyB.id, portB), (partyC.id, portC)])
+      let polB = buildPolicy(@[partyA.id], @[meterRoot], @[(partyC.id, portC)])
+      let polC = buildPolicy(@[partyA.id, partyB.id], @[meterRoot])
 
       # C: starts and exports meter-1
       let cfgC = makeRuntimeConfig(
@@ -1539,8 +1523,7 @@ when defined(posix):
       defer:
         discard posix.close(silent.fd)
       let keyA = writeKeyFile(dir / "a", partyA)
-      let polA =
-        buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, silent.port)])
+      let polA = buildPolicy(@[], @[meterRoot], @[(partyB.id, silent.port)])
       let cfgA = makeRuntimeConfig(
           dir / "a", partyA, buildSnapshot([partyB]), keyA, polA
         )
@@ -1568,8 +1551,7 @@ when defined(posix):
       defer:
         discard posix.close(silent.fd)
       let keyA = writeKeyFile(dir / "a", partyA)
-      let polA =
-        buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, silent.port)])
+      let polA = buildPolicy(@[], @[meterRoot], @[(partyB.id, silent.port)])
       let cfgA = makeRuntimeConfig(
           dir / "a", partyA, buildSnapshot([partyB]), keyA, polA
         )
@@ -1595,7 +1577,7 @@ when defined(posix):
       let dir = caseDir("g1200-listener")
       let portB = freePort()
       let keyB = writeKeyFile(dir / "b", partyB)
-      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let polB = buildPolicy(@[partyA.id], @[meterRoot])
       let cfgB = makeRuntimeConfig(
           dir / "b",
           partyB,
@@ -1627,7 +1609,7 @@ when defined(posix):
         partyB,
         buildSnapshot([partyA]),
         keyB,
-        buildPolicy(@[partyA.id], @[], @[meterRoot]),
+        buildPolicy(@[partyA.id], @[meterRoot]),
         listeners = @[listener],
       )
       var rem = cfgB.remote.get
@@ -1678,7 +1660,7 @@ when defined(posix):
         defer:
           stopScriptedTarget(st)
         let keyA = writeKeyFile(dir / "a", partyA)
-        let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, st.port)])
+        let polA = buildPolicy(@[], @[meterRoot], @[(partyB.id, st.port)])
         let fac = LcnAppRemoteFacade(
           provider: "fac-unresp",
           module: MeterModule,
@@ -1733,8 +1715,8 @@ when defined(posix):
       let portB = freePort()
       let keyB = writeKeyFile(bDir, partyB)
       let keyA = writeKeyFile(aDir, partyA)
-      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
+      let polB = buildPolicy(@[partyA.id], @[meterRoot])
+      let polA = buildPolicy(@[], @[meterRoot], @[(partyB.id, portB)])
 
       # 1) First start of B at snapshot revision 2 (enrolling partyA at recRev 2)
       let snapRev2 = buildSnapshot([partyA], snapshotRev = 2'u64, recRev = 2'u64)
@@ -1847,8 +1829,8 @@ when defined(posix):
       let portB = freePort()
       let keyB = writeKeyFile(bDir, partyB)
       let keyA = writeKeyFile(aDir, partyA)
-      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
+      let polB = buildPolicy(@[partyA.id], @[meterRoot])
+      let polA = buildPolicy(@[], @[meterRoot], @[(partyB.id, portB)])
       let rcBAddr = rcTlsAddr(portB)
 
       var meterProv = ""
@@ -1971,7 +1953,7 @@ when defined(posix):
       let storeDir = bDir / "store"
       let markPath = storeDir / RemoteTrustMarkName
       let keyB = writeKeyFile(bDir, partyB)
-      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let polB = buildPolicy(@[partyA.id], @[meterRoot])
       let snap1 = buildSnapshot([partyA], snapshotRev = 1'u64, recRev = 1'u64)
       let snap2 = buildSnapshot([partyA], snapshotRev = 2'u64, recRev = 2'u64)
 
@@ -2086,8 +2068,8 @@ when defined(posix):
       let portB = freePort()
       let keyA = writeKeyFile(dir / "a", partyA)
       let keyB = writeKeyFile(dir / "b", partyB)
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
-      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let polA = buildPolicy(@[], @[meterRoot], @[(partyB.id, portB)])
+      let polB = buildPolicy(@[partyA.id], @[meterRoot])
       let rcBAddr = rcTlsAddr(portB)
 
       let (rtB, rcB) = startInProcRuntime(
@@ -2216,9 +2198,8 @@ when defined(posix):
         ),
       ).encode().tryGet
 
-      let polB = buildPolicy(
-        @[partyA.id, partyUnenrolled.id, partyExpired.id], @[], @[meterRoot]
-      )
+      let polB =
+        buildPolicy(@[partyA.id, partyUnenrolled.id, partyExpired.id], @[meterRoot])
       let (rtB, _) = startInProcRuntime(
         makeRuntimeConfig(
           dir / "b", partyB, snapB, keyB, polB, listeners = @[cfgListener(portB)]
@@ -2234,7 +2215,7 @@ when defined(posix):
       ]:
         let pDir = dir / tag
         let k = writeKeyFile(pDir, peer)
-        let polP = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
+        let polP = buildPolicy(@[], @[meterRoot], @[(partyB.id, portB)])
         let (rtP, rcP) = startInProcRuntime(
           makeRuntimeConfig(pDir, peer, buildSnapshot([partyB]), k, polP)
         )
@@ -2255,8 +2236,8 @@ when defined(posix):
       let portB = freePort()
       let keyA = writeKeyFile(dir / "a", partyA)
       let keyB = writeKeyFile(dir / "b", partyB)
-      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
+      let polB = buildPolicy(@[partyA.id], @[meterRoot])
+      let polA = buildPolicy(@[], @[meterRoot], @[(partyB.id, portB)])
       proc revokedSnapshot(p: Party): seq[byte] =
         LcnRchMessage(
           kind: LcnRchMessageKind.lcn_Rch_snapshot,
@@ -2343,8 +2324,8 @@ when defined(posix):
         let portB = freePort()
         let keyA = writeKeyFile(cDir / "a", partyA)
         let keyB = writeKeyFile(cDir / "b", partyB)
-        let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
-        let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+        let polA = buildPolicy(@[], @[meterRoot], @[(partyB.id, portB)])
+        let polB = buildPolicy(@[partyA.id], @[meterRoot])
 
         let (rtB, rcB) = startInProcRuntime(
           makeRuntimeConfig(
@@ -2406,8 +2387,8 @@ when defined(posix):
       let portB = freePort()
       let keyA = writeKeyFile(dir / "a", partyA)
       let keyB = writeKeyFile(dir / "b", partyB)
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
-      let polB = buildPolicy(@[partyA.id], @[], @[meterRoot])
+      let polA = buildPolicy(@[], @[meterRoot], @[(partyB.id, portB)])
+      let polB = buildPolicy(@[partyA.id], @[meterRoot])
       let (rtB, rcB) = startInProcRuntime(
         makeRuntimeConfig(
           dir / "b",
@@ -2508,8 +2489,8 @@ when defined(posix):
       let portB = freePort()
       let keyA = writeKeyFile(dir / "a", partyA)
       let keyB = writeKeyFile(dir / "b", partyB)
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
-      let polB = buildPolicy(@[partyA.id, partyC.id], @[], @[meterRoot])
+      let polA = buildPolicy(@[], @[meterRoot], @[(partyB.id, portB)])
+      let polB = buildPolicy(@[partyA.id, partyC.id], @[meterRoot])
 
       let (rtB, rcB) = startInProcRuntime(
         makeRuntimeConfig(
@@ -2623,8 +2604,8 @@ when defined(posix):
       # B starts with ONLY partyC enrolled (partyA is NOT enrolled yet!).
       let snapBInit = buildSnapshot([partyC], snapshotRev = 1, recRev = 1)
       let snapBWithA = buildSnapshot([partyA, partyC], snapshotRev = 2, recRev = 2)
-      let polB = buildPolicy(@[partyA.id, partyC.id], @[], @[meterRoot])
-      let polA = buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)])
+      let polB = buildPolicy(@[partyA.id, partyC.id], @[meterRoot])
+      let polA = buildPolicy(@[], @[meterRoot], @[(partyB.id, portB)])
 
       let (rtB, rcB) = startInProcRuntime(
         makeRuntimeConfig(
@@ -2745,7 +2726,7 @@ when defined(posix):
           partyB,
           buildSnapshot([partyA], snapshotRev = 1, recRev = 1),
           keyB,
-          buildPolicy(@[partyA.id], @[], @[meterRoot]),
+          buildPolicy(@[partyA.id], @[meterRoot]),
           listeners = @[cfgListener(portB)],
           withMeter = true,
         ),
@@ -2762,7 +2743,7 @@ when defined(posix):
           partyA,
           buildSnapshot([partyB], snapshotRev = 1, recRev = 1),
           keyA,
-          buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)]),
+          buildPolicy(@[], @[meterRoot], @[(partyB.id, portB)]),
         )
       )
       defer:

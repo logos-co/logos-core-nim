@@ -5686,6 +5686,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   and `targets`, which suggested that the plain form works. The Runtimes of a `runtime-control` pattern are no longer in
   G415's report of Runtimes without an enrollment: an allow would have two lines, and "it matches no consumer" is false
   for a deny. **Limit:** the report is made when the configuration is read; `replacePolicy` has none.
+- **Removed:** the branch of `authscopes.controlScope` that built the old request, and the check of `readDecision` that
+  refused a narrowed allow of one. Nothing asked for either.
 - **Every other kind of pattern has its request.** A test takes each kind that the format has, with each of its optional
   fields, as a deny and as an allow, against a request that the Runtime's own function builds
   (`authscopes.evaluateRequest`). `runtimes` was the only field without one. A new kind or field without a case fails it.

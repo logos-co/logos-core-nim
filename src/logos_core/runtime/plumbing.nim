@@ -1274,9 +1274,9 @@ type
       ## configuration of `instance`, or, with `instance` empty, of the
       ## orchestration instance after a live `runtimeUpdateOrchestration`
     rqConnectRemoteAuth
-      ## [G574] source-side `connect_remote` (or G572 once-only forward):
-      ## checks consumer liveness and evaluates one unconstrained remote
-      ## runtime-control scope for `instance` (target Runtime) and `root`
+      ## [G574; SPEC RUNTIME §9.3.8] source-side `connect_remote` (or G572
+      ## once-only forward): checks consumer liveness and evaluates the remote
+      ## use of the binding in `payload`, of the Runtime `instance`
     rqEnterSrcRoute
       ## [SPEC RUNTIME §9.3.8] records a source-side remote route before its
       ## session is opened, so that what changes meanwhile applies to it
