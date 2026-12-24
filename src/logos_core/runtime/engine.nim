@@ -4012,7 +4012,7 @@ proc withdrawOpenAdmissionsForExport(
 
 proc reauthOpenAdmissions(st: State) {.gcsafe.}
 proc expireOpenAdmissionIfDue(st: State, adm: OpenAdmission) {.gcsafe.}
-proc expireOpenAdmissions(st: State) {.gcsafe.}
+proc expireOpenAdmissions(st: State, wallNow: uint64, monoNow: int64) {.gcsafe.}
 proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) {.gcsafe.}
 proc openAdmissionAuthorized(st: State, adm: OpenAdmission): Opt[EngineError] {.gcsafe.}
 
@@ -4292,6 +4292,33 @@ proc wallNow(st: State): uint64 =
 
 proc monoNow(st: State): int64 =
   st.clock.monoNs
+
+proc clocks(st: State): (uint64, int64) =
+  ## [G1399] One reading of the wall and the monotonic clock, for an Open
+  ## Admission and its routes: they have the same deadline, and read twice it
+  ## could pass in between, for the routes alone. The monotonic clock first: a
+  ## route whose own decision ends at its admission's `valid_until` has its
+  ## deadline on that clock no earlier (`setValidity`), so when it has passed, the
+  ## wall clock shows the admission as over too.
+  let mono = st.monoNow
+  (st.wallNow, mono)
+
+when defined(lcnTestHooks):
+  type ClockUse* = enum
+    cuPass ## `expireRoutes`: the Open Admissions, then every route
+    cuRoute ## `expireIfDue`: a route's admission, then the route
+
+  var clockSteps: array[ClockUse, Atomic[int]]
+
+  proc stepClockForTests*(use: ClockUse, ms: int) =
+    ## The test clock moves on by `ms`, once, in the middle of the next such use
+    ## of a reading.
+    clockSteps[use].store(ms)
+
+  proc stepClock(st: State, use: ClockUse) =
+    let ms = clockSteps[use].exchange(0)
+    if ms > 0:
+      st.clock.advance(ms)
 
 proc evaluationDeadline(st: State): Duration =
   let d = st.cfg.authority.get(AuthorityPolicy()).evaluationDeadline
@@ -5603,22 +5630,33 @@ proc dropFacts(st: State, x: Inst) =
 
 # Routes under authority ------------------------------------------------------------------
 
-proc expired(st: State, r: Route): bool =
+func expired(r: Route, wallNow: uint64, monoNow: int64): bool =
   ## [SPEC RUNTIME l.2940-2946; RUN-0939] At `expires_at` by the wall
   ## clock or by the monotonic deadline fixed when it was set.
   r.expiresAt.isSome and (
-    st.wallNow >= r.expiresAt.get or
-    (r.monoDeadline.isSome and st.monoNow >= r.monoDeadline.get)
+    wallNow >= r.expiresAt.get or
+    (r.monoDeadline.isSome and monoNow >= r.monoDeadline.get)
   )
+
+func over(adm: OpenAdmission, wallNow: uint64, monoNow: int64): bool =
+  ## At the authority's deadline, by either clock.
+  wallNow >= adm.validUntilWallMs or monoNow >= adm.monoDeadline
 
 proc expireIfDue(st: State, r: Route) =
   ## [TL-03 interim (G218)] An expired route is `revoked` with
   ## `authority-expired`: its handles and observers get NOT_AUTHORISED
   ## (RUN-0550, CAP-0050, RUN-0836) and it cannot be renewed (l.3094).
-  if r != nil and not r.isTerminal and r.openAdmissionToken.len > 0:
+  if r == nil or r.isTerminal:
+    return
+  let (wall, mono) = st.clocks
+  if r.openAdmissionToken.len > 0:
     # Its admission first: that end names the routes that went with it.
-    st.expireOpenAdmissionIfDue(st.openAdmissions.getOrDefault(r.openAdmissionToken))
-  if r != nil and not r.isTerminal and st.expired(r):
+    let adm = st.openAdmissions.getOrDefault(r.openAdmissionToken)
+    if adm != nil and adm.over(wall, mono):
+      st.withdrawOpenAdmission(adm, rfAuthorityExpired)
+    when defined(lcnTestHooks):
+      st.stepClock(cuRoute)
+  if not r.isTerminal and r.expired(wall, mono):
     st.endRoute(r, rtRevoked, Opt.some(rfAuthorityExpired))
 
 func remoteUseOver(r: Route, wallNow: uint64, monoNow: int64): bool =
@@ -5631,14 +5669,17 @@ func remoteUseOver(r: Route, wallNow: uint64, monoNow: int64): bool =
 proc srcExpireIfDue(st: State, r: Route) {.gcsafe.}
 
 proc expireRoutes(st: State) =
-  st.expireOpenAdmissions()
+  let (wall, mono) = st.clocks
+  st.expireOpenAdmissions(wall, mono)
+  when defined(lcnTestHooks):
+    st.stepClock(cuPass)
   var due: seq[Route]
   var gone: seq[string]
   for id in st.timed:
     let r = st.routes.getOrDefault(id)
     if r.isNil or r.isTerminal:
       gone.add(id)
-    elif st.expired(r):
+    elif r.expired(wall, mono):
       due.add(r)
       gone.add(id)
   for id in gone:
@@ -10927,11 +10968,10 @@ proc withdrawOpenAdmissionsForExport(
     st.withdrawOpenAdmission(adm, cause)
 
 proc expireOpenAdmissionIfDue(st: State, adm: OpenAdmission) =
-  if adm != nil and not adm.closed:
-    if st.wallNow >= adm.validUntilWallMs or st.monoNow >= adm.monoDeadline:
-      st.withdrawOpenAdmission(adm, rfAuthorityExpired)
+  if adm != nil and adm.over(st.wallNow, st.monoNow):
+    st.withdrawOpenAdmission(adm, rfAuthorityExpired)
 
-proc expireOpenAdmissions(st: State) =
+proc expireOpenAdmissions(st: State, wallNow: uint64, monoNow: int64) =
   ## [SPEC RUNTIME §9.3.9.2 l.2990-2992] The admissions that end now: at the
   ## authority's deadline, and [IMPL; G1356] with `route-timeout` those that
   ## nothing used for `openIdleMs`. A connection that only stays open holds a place among
@@ -10942,9 +10982,9 @@ proc expireOpenAdmissions(st: State) =
   var due: seq[(OpenAdmission, bool)]
   for adm in st.openAdmissions.values:
     if not adm.closed:
-      if st.wallNow >= adm.validUntilWallMs or st.monoNow >= adm.monoDeadline:
+      if adm.over(wallNow, monoNow):
         due.add((adm, false))
-      elif st.monoNow >= st.idleEnd(adm):
+      elif monoNow >= st.idleEnd(adm):
         due.add((adm, true))
   var running: HashSet[string]
   if due.anyIt(it[1]):
@@ -14776,7 +14816,7 @@ proc expireSrcRouteWallIfDue(st: State, r: Route) =
   ## route via `revokeSrcRoute` (never local `endRoute`) when its own logical
   ## `expiresAt` / `monoDeadline` has elapsed; its sessions, when its
   ## `remote_use_scope` decision has.
-  if r != nil and not r.isTerminal and st.expired(r):
+  if r != nil and not r.isTerminal and r.expired(st.wallNow, st.monoNow):
     st.revokeSrcRoute(r, rfAuthorityExpired)
   st.srcExpireIfDue(r)
 

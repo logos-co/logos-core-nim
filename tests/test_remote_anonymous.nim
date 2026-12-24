@@ -924,6 +924,42 @@ when defined(posix) or defined(windows):
       waitFor session.leg.closeWait()
       f.finish()
 
+    test "[RUN-0584] [IMPL-DECISION G1399] an admission and its routes that end at one deadline end together, also when it passes while the Runtime looks at them: the diagnostic names each route, and list_routes shows it":
+      for look in [cuPass, cuRoute]:
+        checkpoint($look)
+        let f = newFx(
+          proc(c: var EngineConfig) =
+            c.clock = clk
+            c.limits.openIdleMs = 2 * int(Hour)
+            # A live admission's ended routes: ended before it, one record would go.
+            c.limits.openKeptPerAdmission = 1
+            useClock(clk)
+        )
+        setScript(allow(validMs = Hour))
+        let a = f.hello(f.meterP).tryGet
+        let routes =
+          @[f.establish(a, "k1").tryGet.route, f.establish(a, "k2").tryGet.route]
+        clk.advance(Hour - 1)
+        check f.admissions == 1
+        stepClockForTests(look, 1)
+        case look
+        of cuPass:
+          discard f.e.routes()
+        else:
+          discard f.renew(a, "k3", routes[0]) # either answer; it is about one route
+        check until(f.admissions == 0)
+        let line = f.ended(a)
+        check line.len == 1 and
+          line[0].endsWith(
+            "ended (authority-expired), with its routes " & routes.join(", ")
+          )
+        let seen = f.listed
+        for r in routes:
+          check seen.getOrDefault(r) ==
+            (LogosNSRuntimeControlRouteStateKind.Revoked, "authority-expired")
+        f.hangUp(a)
+        f.finish()
+
     test "[RUN-1299] [IMPL-DECISION G1356] use keeps an admission: a Runtime Control request, a call, an event, and a call that still runs; it ends idle_ms after the last of them, and its authority's deadline is not moved":
       let f = timed()
       var

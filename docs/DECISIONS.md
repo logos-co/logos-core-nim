@@ -5776,6 +5776,35 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   released its binding; `test_host` (the report of a configuration).
 - **Status:** built with fix round 513c.
 
+### G1399 — An Open Admission and its routes end by one reading of the clocks
+- **Kind:** IMPL · **Specs:** RUNTIME l.2940-2946, l.2990-2992, l.3000, l.3050-3052, l.3420-3426 (RUN-0584). Beside
+  G1355 and G1357. **Report:** a red run of `test_remote_anonymous` in the CI of core `f1f4a700`.
+- **What was wrong:** a route of an Open Admission has the admission's own deadline, unless its own is earlier. The
+  Runtime judged the admissions first, so that the end of one takes its routes along and names them, and then read the
+  clocks again for the routes. When the deadline passed in between, the routes ended alone, and the admission a moment
+  later with no route to name.
+- **How often:** in no way rare for a Runtime with traffic. The pass that is set for the deadline comes up to a
+  millisecond after it, so it finds both due: 0 of 5,600 admissions without a request in that time. But when anything
+  wakes the Runtime less than a millisecond before a deadline, it repeats the pass without a wait until the deadline
+  is over, and one of these passes meets it. With a request every 5 ms it was 1 to 2% of the admissions (12 of 800),
+  and 6% on a busy machine (303 of 4,800). Two jobs of one CI run met it.
+- **What differed:** the diagnostic, which named no route. And what `list_routes` keeps: until its admission has ended,
+  an ended route counts against `kept_per_admission` (64), so with more of them than that the oldest were gone, which
+  the ring of the ended admissions (`ended_routes_kept`) would have held. State, failure code, event and the code to the
+  sessions were the same. A request of that consumer asks for its admission first, and later than that, so none found it
+  alive with its routes gone.
+- **Decision:** one reading of both clocks for an admission and its routes, in the pass over all deadlines
+  (`expireRoutes`) and in the look at the one route that a request is about (`expireIfDue`), which had the same second
+  reading. A deadline that passes after it is found by the next look, for both.
+  - **The monotonic clock is read first.** A policy can give a route's decision the same `valid_until` as its
+    admission's. Then the route's monotonic deadline is no earlier than that moment, and the wall clock, read after it,
+    has reached it.
+- **Unchanged:** a route whose own decision ends before its admission ends alone. The routes in the consumer's own
+  Runtime have no admission there: each is judged by itself, and what bounds them gives one code.
+- **Tests:** `test_remote_anonymous` ([IMPL-DECISION G1399]): the test clock reaches the deadline between the two
+  judgements, in both looks.
+- **Status:** built with fix round 513c.
+
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
 - **Description:** a host shares an address space with module code, so what authority it may hold
@@ -22736,6 +22765,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1394 | A replacement can name the revision it was made from | IMPL | 5 |
 | G1395 | A runtime-control deny that names `runtimes` refuses every remote use of those Runtimes | IMPL | 5 |
 | G1396 | Without a daemon, `logosctl` looks beside the logosd that would start | IMPL | 5 |
+| G1399 | An Open Admission and its routes end by one reading of the clocks | IMPL | 5 |
 
 ---
 
