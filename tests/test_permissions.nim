@@ -18,6 +18,7 @@ import logos_sdk_common/testing/repopaths
 import ../src/logos_core/runtime/engine
 import ../src/logos_core/sandbox
 import ../src/logos_core/runtime/[settings, store]
+from ../src/logos_core/durable import setFlushDelayForTests
 from ../src/logos_core/runtime/authscopes import AuthorityModule, evaluateRequest
 from ../src/logos_core/authority/logos_capability_authority_types import toCbor
 from ../src/logos_core/authority/scopes import GrantStatusKind
@@ -1037,6 +1038,93 @@ suite "run.permissions: permission_settings_changed (RUNTIME l.2531-2532)":
       ]
     discard toResult(rc.vtable.unsubscribe(rc, id))
     e.finish()
+
+  when not declared(caParity):
+    # It opens a store, and in a shutdown no evaluation begins (I85).
+    var
+      snapshotPath: array[1024, char] ## of the store that `onSettled` reads
+      settledAs: Atomic[int]
+        ## the state the store had `s` in when its settings were published as
+        ## `applied`; -1 before, -2 when it could not be read
+
+    proc onSettled(
+        name: cstring, data: ptr UncheckedArray[uint8], len: csize_t, userData: pointer
+    ) {.cdecl, gcsafe, raises: [].} =
+      onSettings(name, data, len, userData)
+      let applied =
+        try:
+          events()[^1] == ("s", 2'u64, "applied")
+        except CatchableError:
+          false
+      if not applied:
+        return
+      settledAs.store(-2)
+      try:
+        let text = readFile($cast[cstring](addr snapshotPath[0]))
+        for x in decodeSnapshot(text.toOpenArrayByte(0, text.high)).tryGet.instances:
+          if x.instance == "s":
+            settledAs.store(ord(x.state))
+      except CatchableError:
+        discard
+
+    type Update = object
+      rc: ptr LogosRuntimeControlBinding
+      request: seq[byte]
+
+    proc updateOn(a: Update) {.thread.} =
+      discard rcCall(a.rc, "update_permission_settings", a.request)
+
+    test "[RUN-0482] [IMPL-DECISION G1397] settings that a stop settles during a shutdown are published after the state that settles them is written":
+      inc stores
+      var cfg = storeConfig()
+      cfg.shutdownGrace = initDuration(seconds = 20 * Slow)
+      cfg.ordering = @[("c", "h")] # `c` hears of it: it runs until `h` has stopped
+      let e = persistent(cfg)
+      let (_, rc) = e.startClient("c")
+      discard e.startClient("h")
+      discard e.started(slow(), "s")
+      let path = cfg.storeDir.get / SnapshotName
+      for i, ch in path:
+        snapshotPath[i] = ch
+      snapshotPath[path.len] = '\0'
+      settledAs.store(-1)
+      seen.count.store(0)
+      var id: LogosSubscriptionId
+      check toResult(
+        rc.vtable.subscribe(rc, SettingsEvent, onSettled, addr seen, addr id)
+      ).code == ecOk
+      clientDestroyGate.store(true)
+      defer:
+        clientDestroyGate.store(false)
+        setFlushDelayForTests(0)
+      # In one pass: the settings, whose replacement stops `s`, and the shutdown.
+      # So `s` ends in the shutdown. A write takes long enough to be seen missing.
+      setFlushDelayForTests(100 * Slow)
+      var
+        busy: Thread[(Engine, int)]
+        updating: Thread[Update]
+        asked: Thread[Engine]
+      let request = encode(
+        LogosNSRuntimeControlUpdatePermissionSettingsRequest(
+          target: e.target("s"), expected_revision: 1, permissions: @[]
+        )
+      ).tryGet
+      createThread(busy, occupyOn, (e, 150 * Slow))
+      sleep(50 * Slow)
+      createThread(updating, updateOn, Update(rc: rc, request: request))
+      sleep(30 * Slow)
+      createThread(asked, requestShutdownOn, e)
+      joinThread(busy)
+      joinThread(updating)
+      joinThread(asked)
+      check waitUntil(
+        proc(): bool =
+          settledAs.load != -1
+      )
+      check settledAs.load == ord(msUnloaded)
+      clientDestroyGate.store(false)
+      check e.awaitShutdown().isOk
+      e.finish()
 
 # Decisions with an authority bound ---------------------------------------------------------
 

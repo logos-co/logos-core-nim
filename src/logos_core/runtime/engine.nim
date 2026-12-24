@@ -20691,6 +20691,8 @@ proc nextDeadline(st: State): Opt[MonoTime] =
       consider(st.nextLockTry)
   if st.storeFailed:
     consider(st.nextStoreTry)
+  if st.writeOwed:
+    consider(st.writeOwedSince + SharedWriteBound) # [G1397]
   if st.unsettled.len > 0:
     consider(st.nextSettleTry)
   if st.shuttingDown and not st.shutdownDone:

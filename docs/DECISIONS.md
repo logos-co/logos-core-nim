@@ -7026,7 +7026,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - **The bound:** a write is due 100 ms after the oldest change it covers, also while messages still arrive.
   - **The locks of ended shared Module Hosts,** which are pruned from the records then, are part of the same write.
   - **A pending permission setting** settles after the changes before it are written and exposed, as before, so it causes
-    a write of its own.
+    a write of its own. If that write fails, the setting settles all the same, as before: its own record is written and it
+    is published, while the state that settled it is held back.
   - **A failed write** is I82's: what it covered is held back, one exposure for each instance, and tried each second. The
     instances are then exposed in the order of the commits (l.3672), no longer in that of their creation, each where its
     last change stands (`State.held`), because the view of that change is what is shown. An instance that the write
@@ -7037,7 +7038,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   start the instance is `error` with `host-terminated`, as after any unclean end (l.3943).
 - **What an observer may notice:** a subscription ends with its subscriber's own stop, at once. Changes of the same pass
   are exposed after that, so it does not get them. Before, it could get those that its worker had asked for in time.
-- **The message of an expired grace** says how many state writes the shutdown made and how long they took.
+- **The message of every unresolved shutdown,** not only of an expired grace, says how many state writes there were and
+  how long they took. `persist` counts each one, and the shutdown sets both figures to 0 when it begins, so those of the
+  accepted operations and of the retries are among them.
 - **Measured** with twelve modules that stop at once and the Module Loader, medians of ten shutdowns: 27 writes became 4
   on a Mac's internal disk (275 ms became 39 to 53 ms), and 5 to 7 on Linux (64 to 74 ms became 20 to 30 ms). Modules
   that end one after another, 20 ms apart, still cause a write each: 14 instead of 27, and on Linux no less time.
@@ -7046,6 +7049,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_persist`, the suite of this row: twelve modules on a store with slow flushes; two changes of one
   instance after one write; the answers; a stale revision; a write that fails, for good and for a while; the order after
   it, in a shutdown and outside one; the bound. `test_rcevents` ([IMPL-DECISION G1397]): a subscriber that still runs.
+  `test_permissions` ([IMPL-DECISION G1397]): what the store holds when a setting that settled is published.
 - **Status:** built.
 
 ## 7. Capability Authority
