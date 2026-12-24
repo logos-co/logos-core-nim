@@ -386,6 +386,13 @@ func reachable*(r: Route): bool =
   ## [SPEC RUNTIME §7.5 l.1266] Whether something can still reach the record
   ## by its route: an unreleased handle, a handle observing its end, an
   ## admitted call, or a submitted call. A handle's subscriptions go with it.
+  ##
+  ## [IMPL; G1370] `settle` (engine.nim) drops a stranger's method and event names
+  ## once this is false. An operation looks for its name before it asks whether the
+  ## route has ended, so whatever may still start one for a stranger is counted
+  ## here: otherwise it is told METHOD_NOT_FOUND, not the route's end. A call that
+  ## a module has prepared and not submitted is not counted: its route keeps the
+  ## names.
   r.pins.len > 0 or r.handles.len > 0 or r.calls.len > 0 or r.pending > 0 or
     r.sessions.len > 0
 
