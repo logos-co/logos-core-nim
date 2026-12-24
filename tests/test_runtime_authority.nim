@@ -18,6 +18,7 @@ import unittest2
 import logos_sdk_common/testing/repopaths
 import ./support/requirelog
 import ../src/logos_core/runtime/[dcache, engine]
+from ../src/logos_core/runtime/authz import monoEnd, monoIn
 import logos_sdk_common/abi/types
 import logos_sdk_common/cbor
 import logos_sdk_common/commitment
@@ -1656,6 +1657,13 @@ suite "run.authority: a decision that ends centuries ahead (CA §5; G1450)":
       check e.view("m1").tryGet.state == msReady
       check count("renew-execution") == 0
       e.finish()
+
+  test "[IMPL-DECISION G1450] no end and no length puts a deadline past what the monotonic clock can count":
+    for now in [0'i64, high(int64) div 2]:
+      check monoIn(1000, now) == now + 1_000_000_000
+      for far in [uint64(FarOff[0]), uint64(high(int64)), high(uint64)]:
+        check monoIn(far, now) > now
+        check monoEnd(far, 0, now) == monoIn(far, now)
 
 suite "run.authority: routed calls to the authority (CA l.89-94, l.571; S8b-1 interim)":
   test "[CAP-0013] [CAP-0429] [CAP-0305] [CAP-0248] [CAP-0306] [CAP-0496] [RUN-1223] [RUN-0852] a routed call naming another consumer, or an evaluate carrying execution_renewal, is NOT_AUTHORISED without dispatch and kept as a refusal; a matching call reaches the authority with a module caller":

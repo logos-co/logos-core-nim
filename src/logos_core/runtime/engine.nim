@@ -5162,7 +5162,8 @@ proc execRenewed(st: State, x: Inst, serial: int, a: AuthzAnswer) =
     # [I93; plan §2.6] A renewal narrowing an installed permission ends the
     # authorization, as a narrowed execution does.
     a.narrowed = true
-  st.endExecution(x, x.exec.get.renewed(a, st.gen, st.wallNow, st.monoNow))
+  let (wall, mono) = (st.wallNow, st.monoNow)
+  st.endExecution(x, x.exec.get.renewed(a, st.gen, wall, mono))
 
 proc renewExecution(st: State, x: Inst) =
   ## [SPEC CA §5.1 l.569-571, l.881-882; CAP-0304, CAP-0311] Before the
@@ -5455,6 +5456,8 @@ proc evaluated(st: State, id: int, res: EvalResult) =
   st.authorizer.retain(a)
   if a.outcome == azAllow and not a.narrowed and a.validUntil.isSome and e.cacheable and
       (not q.consumer.isAdmissionConsumer or st.liveAdmission(q.consumer)):
+    # By the reading that judged it, so the monotonic clock was read first: the
+    # entry may be over some nanoseconds before the decision is.
     st.cache.put(
       cacheKey(e.gen, e.bytes), a, monoEnd(a.validUntil.get, wall, mono), Opt.some(wall)
     )
@@ -5720,8 +5723,9 @@ proc setValidity(st: State, r: Route, a: AuthzAnswer) =
   r.grants = a.grants
   r.authority = a.source == psAuthority
   if a.source == psAuthority and a.validUntil.isSome:
+    let (wall, mono) = (st.wallNow, st.monoNow)
     r.expiresAt = a.validUntil
-    r.monoDeadline = Opt.some(monoEnd(a.validUntil.get, st.wallNow, st.monoNow))
+    r.monoDeadline = Opt.some(monoEnd(a.validUntil.get, wall, mono))
     st.timed.incl(r.id)
   elif r.mode == rmRemoteTransport:
     r.expiresAt = Opt.some(st.wallNow + RemoteRouteValidityMs)
@@ -6009,7 +6013,8 @@ proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
     x.activeGroupDefRev = 0
   # [SPEC CA §8 l.854-892; plan §2.9] The authorization the attempt runs
   # under, with its validity end and renewal time.
-  x.exec = Opt.some(authorization(effectiveAnswer, st.gen, st.wallNow, st.monoNow))
+  let (wall, mono) = (st.wallNow, st.monoNow)
+  x.exec = Opt.some(authorization(effectiveAnswer, st.gen, wall, mono))
   inc x.execSerial
   # [IMPL-DECISION G282; AMEND RUNTIME §9.3.10] What this realization's
   # admission installed: for a host-group member under a profile, the group's
@@ -9307,7 +9312,8 @@ proc shorten(st: State, r: Route, a: AuthzAnswer) =
   if a.validUntil.isNone or (r.expiresAt.isSome and r.expiresAt.get <= a.validUntil.get):
     return
   r.expiresAt = a.validUntil
-  let d = monoEnd(a.validUntil.get, st.wallNow, st.monoNow)
+  let (wall, mono) = (st.wallNow, st.monoNow)
+  let d = monoEnd(a.validUntil.get, wall, mono)
   if r.monoDeadline.isNone or d < r.monoDeadline.get:
     r.monoDeadline = Opt.some(d)
   st.timed.incl(r.id)
@@ -11061,13 +11067,13 @@ proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
       if a.allows and a.source == psAuthority and a.validUntil.isSome and
           a.validUntil.get > a.issuedAt:
         let newWall = a.validUntil.get
-        if newWall <= st.wallNow:
+        let (wall, mono) = (st.wallNow, st.monoNow)
+        if newWall <= wall:
           st.withdrawOpenAdmission(adm, rfAuthorityExpired)
           return
         # [SPEC CA §8; PLAN-C1] NEVER extend original admission deadline!
         adm.validUntilWallMs = min(adm.validUntilWallMs, newWall)
-        let newMono =
-          monoEnd(newWall, st.wallNow, st.monoNow, atMost = newWall - a.issuedAt)
+        let newMono = monoEnd(newWall, wall, mono, atMost = newWall - a.issuedAt)
         adm.monoDeadline = min(adm.monoDeadline, newMono)
         adm.decisionId = a.decisionId
         adm.reauth = raNone
@@ -11312,9 +11318,9 @@ proc openAdmissionHello(st: State, q: Request) =
     refuse("Open Admission live association limit exceeded")
     return
   let validUntil = ans.validUntil.get
-  let monoDeadline =
-    monoEnd(validUntil, st.wallNow, st.monoNow, atMost = validUntil - ans.issuedAt)
-  if monoDeadline <= st.monoNow:
+  let (wall, mono) = (st.wallNow, st.monoNow)
+  let monoDeadline = monoEnd(validUntil, wall, mono, atMost = validUntil - ans.issuedAt)
+  if monoDeadline <= mono:
     refuse("admission_scope decision already expired")
     return
   let resObj = LogosNSRuntimeControlOpenAdmissionResult(
@@ -11762,7 +11768,8 @@ proc invalidatePackageTrust(st: State, q: Request) =
           a.outcome == azAllow and not a.narrowed and
           (x.installed.isNone or a.keepsInstalled(x.installed.get, st.profile))
         if keep:
-          discard x.exec.get.renewed(a, st.gen, st.wallNow, st.monoNow)
+          let (wall, mono) = (st.wallNow, st.monoNow)
+          discard x.exec.get.renewed(a, st.gen, wall, mono)
         else:
           st.stopForAuthority(x, fkAuthorityRevoked)
       for (r, attempt) in routeTargets:
@@ -14798,9 +14805,7 @@ proc linkConnected(st: State, conn: ConnId) =
 proc monoDeadlineFromValidMs(st: State, validForMs: Opt[uint64]): Opt[int64] =
   if validForMs.isNone:
     return Opt.none(int64)
-  let maxMs = uint64(high(int64) - st.monoNow) div 1_000_000'u64
-  let ms = min(validForMs.get, maxMs)
-  Opt.some(st.monoNow + int64(ms) * 1_000_000'i64)
+  Opt.some(monoIn(validForMs.get, st.monoNow))
 
 proc expireSrcRouteWallIfDue(st: State, r: Route) =
   ## [SPEC RUNTIME §9.3.16; CORE3C-F1] Expires a logical source-side remote

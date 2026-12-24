@@ -233,6 +233,10 @@ const MaxLeftMs = uint64(high(int64) div 2_000_000)
   ## [IMPL; G1450] About 146 years, half of what the monotonic clock can count: a
   ## deadline this far away still leaves room to compute with it.
 
+func monoIn*(leftMs: uint64, monoNow: int64): int64 =
+  ## [IMPL; G1450] The monotonic clock, now `monoNow`, in `leftMs` milliseconds.
+  monoNow + int64(min(leftMs, MaxLeftMs)) * 1_000_000
+
 func monoEnd*(until, wallNow: uint64, monoNow: int64, atMost = high(uint64)): int64 =
   ## [SPEC CA §5; G1450] When the monotonic clock, now `monoNow`, reaches the end
   ## `until` of a decision, `atMost` milliseconds from now: `monoNow` itself for
@@ -244,7 +248,7 @@ func monoEnd*(until, wallNow: uint64, monoNow: int64, atMost = high(uint64)): in
       min(until - wallNow, atMost)
     else:
       0'u64
-  monoNow + int64(min(left, MaxLeftMs)) * 1_000_000
+  monoIn(left, monoNow)
 
 func allowAll*(): AuthzPolicy =
   AuthzPolicy()

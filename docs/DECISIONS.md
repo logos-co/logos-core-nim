@@ -5813,6 +5813,11 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     had passed by a millisecond or more in between, the difference, of unsigned numbers, was enormous. For an allow on
     its way into the decision cache (`evaluated`) its conversion is a RangeDefect. The bound of a continued session
     (`remoteUseInForce`) came out centuries away; the route's decision still ended it (G1368).
+  - **Two readings in one sum.** The engine's deadline of a session with a remote Runtime (`monoDeadlineFromValidMs`)
+    read the clock for the longest time that fits, and again to add it. For an end more than 292 years ahead that was an
+    OverflowDefect in about one of 30,000 openings and renewals (measured on Linux). It takes an `expires_at` of the
+    target that far ahead, and the certificates of both sides too, which bound the session as well (a `notAfter` may be
+    in the year 9999, G1340).
   - **Without any timing,** for an end that is far off. More than 292 years ahead it overflowed as nanoseconds
     (OverflowDefect): in the cache, in an execution's authorization, in a route's expiry and in its shortening by a
     re-authorization. Past 2^63 the last two, and a route's ticket, were a RangeDefect. Our own Capability Authority
@@ -5826,10 +5831,19 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     next look.
   - Three places had the second reading without harm, because the decision's whole length limited the result and the
     wall clock ended it: an admission, its renewal, and the remote-use validity of a route. They use the function too.
+  - What is left of a session comes to the engine as a length. `authz.monoIn`, which `monoEnd` uses, gives it the same
+    limit.
+- **Still computed elsewhere:** the end of a session that is replaced (`remoteRouteRenew`), because RUNTIME l.3619 forbids
+  the replacement when the interval cannot be represented, where a decision only ends sooner. So when all that bounds a
+  session is more than 292 years ahead, the target refuses each renewal, and it keeps the end it has. And the deadlines
+  that the source side keeps for itself (`remotesrc`): each is from one reading, and has the same limit.
 - **Not refused:** such a decision is valid by the spec, which sets no longest validity.
 - **Tests:** `test_runtime_authority` and `test_remote_anonymous` ([IMPL-DECISION G1450]): the end that passes between
   the two steps, by the test clock; 300 years, and past 2^63, for the cache, a route, its shortening, an execution, and
-  an admission with its session. The bound in `remoteUseInForce` has none: nothing but the session's own bound shows it.
+  an admission with its session. `test_remote_source`: a session that opens and is renewed under a target's `expires_at`
+  and certificates that far ahead. The bound in `remoteUseInForce` has none: nothing but the session's own bound shows
+  it. Nor have the two readings in one sum: the test clock stands still between them, and the limits of `monoIn` are
+  tested instead.
 - **Status:** built with fix round 513c.
 
 ### G267 — Authority with a hosted module

@@ -3843,6 +3843,65 @@ when defined(posix) or defined(windows):
         # Without backward-jump clamping, valid_for_ms would inflate to ~1_830_000 ms!
         check cont.valid_for_ms <= 35_000'u64
 
+    test "[RUN-0938] [IMPL-DECISION G1450] a session opens and is renewed under an expires_at that its target puts centuries ahead, between certificates that last as long":
+      # More than nanoseconds can count: the engine gets what is left as a length.
+      # The certificates bound a session too, and those of the others last a year.
+      const Year9999 = 253_402_300_799'i64 ## a `notAfter`, as in G1340's case
+      let
+        farA = newParty(IdA, notAfter = Year9999)
+        farB = newParty(IdB, notAfter = Year9999)
+      defer:
+        farA.free()
+        farB.free()
+      for far in [9_467_280_000_000'i64, high(int64) div 2]:
+        let (w, s) = nextCaseDir()
+        let p = newRemotePair(w, s, farA, farB, partyC)
+        defer:
+          p.finish()
+        let st = startScriptedTarget(
+          ScriptConfig(
+            server: farB,
+            client: farA,
+            mode: smProviderSession,
+            providerName: MeterModule,
+            providerRoot: p.meterRoot,
+            routeId: "r-far",
+          )
+        )
+        defer:
+          stopScriptedTarget(st)
+        st.nextExpiryOffsetMs.store(far)
+        var rb: LogosRuntimeControlBinding
+        require connectRem(p.c1Rc, farB.id, st.port, p.rcRoot, rb).code == ecOk
+        defer:
+          rb.vtable.release(addr rb)
+        require establishOn(addr rb, "k-far", p.meterRoot, "p-scripted").code == ecOk
+        var h: LogosRouteHandle
+        require materializeOn(addr rb, "r-far", p.meterRoot, p.meterSchema, h).code ==
+          ecOk
+        defer:
+          h.vtable.release(addr h)
+        let readReq = encode(MeterReadRequest(channel: 1)).tryGet
+        check "scripted-provider-alive" in callRoute(addr h, "read", readReq).msg
+        let renewed = rcCall(
+          addr rb,
+          "renew_route",
+          encode(
+            LogosNSRuntimeControlRenewRouteRequest(
+              request_key: "k-far-r", route: "r-far"
+            )
+          ).tryGet,
+        )
+        require renewed.code == ecOk
+        let session =
+          LogosNSRuntimeControlRenewRouteResponse.decode(renewed.bytes).tryGet.session
+        require session.isSome and
+          session.get.kind ==
+          LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_continued
+        check session.get.arm_logos_NS_runtime_control_Renewal_session_continued.valid_for_ms >=
+          uint64(min(far, (Year9999 - nowPosix()) * 1000)) - 60_000
+        check "scripted-provider-alive" in callRoute(addr h, "read", readReq).msg
+
     test "[SPEC TRANSPORT §3.4; CORE3C-F4] releasing a handle with a pending Subscribe on a shared remote session sends Unsubscribe once SubscriptionResult arrives":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC)
