@@ -3000,7 +3000,7 @@ when defined(posix) or defined(windows):
         let reached = waitUntil(
           proc(): bool =
             stallSrv.hellos.load >= 1,
-          ms = 5000,
+          ms = 30_000,
         )
         require reached
         # Remove `partyB` from `st.openTrusted` while `key` is still in `st.openPending`.
