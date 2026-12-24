@@ -1271,6 +1271,42 @@ when defined(posix) or defined(windows):
       release()
       f.finish()
 
+  suite "run.remote_anonymous: what others are told of their routes (RUNTIME l.3566-3573; CA §5, §8)":
+    var told = 0 ## the `routes` hints the observer got
+
+    setup:
+      while observed.tryRecv().dataAvailable:
+        discard
+      told = 0
+
+    teardown:
+      leftover()
+
+    const Inventory = "logos.runtime_control.inventory_changed_event"
+
+    proc hints(): int =
+      ## The `routes` hints that came so far to the enrolled Runtime's observer.
+      while true:
+        let (ok, bytes) = observed.tryRecv()
+        if not ok:
+          return told
+        let e = LogosNSRuntimeControlInventoryChangedEvent.decode(bytes).tryGet
+        if e.collection.kind == LogosNSRuntimeControlInventoryCollectionKind.Routes:
+          inc told
+
+    proc watch(f: Fx) =
+      check f.e.remoteRcSubscribe(f.peer, f.peerToken, 1, Inventory).isOk
+
+    test "[RUN-0977] [RUN-0979] an enrolled Runtime's observer gets a hint for each change it may see, not one only":
+      let f = newFx()
+      f.watch()
+      let own = Admission(token: f.peerToken, consumer: f.peer)
+      let r = f.establish(own, "mine").tryGet.route
+      check until(hints() == 1)
+      f.close(own, r)
+      check until(hints() == 2)
+      f.finish()
+
   suite "run.remote_anonymous: slow evaluations (TRANSPORT §8.6)":
     teardown:
       leftover()

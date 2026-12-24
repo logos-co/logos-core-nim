@@ -4558,7 +4558,8 @@ proc addFact(st: State, rec: RcRec, e: RcEntry) =
   ## first one makes the hint, one queue entry. Past `rcHintFacts` distinct
   ## subjects the hint is marked overflowed instead.
   var p = rec.hints[e.collection]
-  if p.isNil:
+  let first = p.isNil
+  if first:
     p = RcEntry(
       blob: e.blob,
       hint: true,
@@ -4567,9 +4568,6 @@ proc addFact(st: State, rec: RcRec, e: RcEntry) =
       invalidations: e.invalidations,
       validUntil: e.validUntil,
     )
-    st.enqueueRc(rec, p)
-    if not rec.active:
-      return
     rec.hints[e.collection] = p
   else:
     if p.gen != e.gen or p.invalidations != e.invalidations:
@@ -4584,6 +4582,10 @@ proc addFact(st: State, rec: RcRec, e: RcEntry) =
     else:
       p.keys.incl(key)
       p.facts.add(e.subject)
+  if first:
+    # Last: a remote subscriber's queue is drained at once, and the hint is
+    # judged by the subjects it has (RUNTIME l.3568-3571).
+    st.enqueueRc(rec, p)
 
 proc eventRefused(answers: seq[AuthzAnswer]): bool =
   ## [P3 ruling R6; SPEC INTERFACE l.1479] The event's own decision is no
