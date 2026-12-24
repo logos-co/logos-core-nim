@@ -4879,6 +4879,8 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
     let
       profile = testProfile()
       facts = fakeFacts()
+    defer:
+      freeSharedFacts(facts)
     var view: FactsView
     view.refresh(facts)
     var rng = initRand(513)
@@ -4973,7 +4975,9 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
         template r(): untyped =
           result[i].arm_lcn_Ap_allow
 
-        var execs, perms: seq[LcnApScope]
+        # Initialized: without that a value the loop gave them leaks at a later
+        # assignment (nim-lang/Nim#26725).
+        var execs, perms = newSeq[LcnApScope]()
         for s in r.scopes:
           if s.kind == LcnApScopeKind.lcn_Ap_permission:
             perms.add(s)
