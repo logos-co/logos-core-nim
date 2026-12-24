@@ -4472,8 +4472,8 @@ when defined(posix) or defined(windows):
         check session.awaitEvents(1)
         let ends = sessionEndsForTests()
 
-        # The session depends on the decision for its invocation address, and the
-        # binding on the one for the address of Runtime Control.
+        # The session depends on the decisions for both addresses, its invocation
+        # address and that of Runtime Control, and the binding on the latter's.
         require authority.replacePolicy(denying(partyB.id)).isOk
         check session.awaitEnd == Opt.some(ecNotAuthorised)
         check until(sessionEndsForTests() == ends + 1)

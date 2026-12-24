@@ -362,7 +362,9 @@ when defined(posix) or defined(windows):
   proc forgetSettled() =
     ## Forgets the evaluations so far, once no other has come for a while. One
     ## that a change overtakes is asked for again, also when what needed it is
-    ## gone by then: the binding of the case before.
+    ## gone by then, as the binding of the case before; and a change asks again
+    ## for each route that an earlier case left, though its Runtime's enrolment
+    ## has ended.
     var n = -1
     var last = getMonoTime()
     while (getMonoTime() - last).inMilliseconds < QuietMs:

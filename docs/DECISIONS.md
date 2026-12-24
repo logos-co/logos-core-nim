@@ -5681,6 +5681,12 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     is not conforming; the Control address of that answer counts from the next opening or renewal only.
   - `remote-use` rules name an address without its use, so one written for a provider's address also allows
     `connect_remote` to it.
+- **Open** (low; the fix follows on a branch of its own): the Control address has no test of order, as the expiry has
+  one (`adoptSrcExpiry`): of two reports for a route the one that arrives last decides, also when it is the older one.
+  It takes one consumer with two Runtime Control bindings to one Runtime, at two addresses, and two renewals of one
+  route under way together. The engine can then hold the route to the older binding's address until the next report for
+  it: a denial of the newer address alone ends that binding and not the route's sessions, and one of the older address
+  ends the route.
 - **Finding** (low weight, for the owner): the text says neither which Control address counts for a route returned
   through several, nor that l.2839-2841 hold for the invocation address's decision.
 - **Tests:** `tests/support/openraces.nim` (`addressCase`, `returnedCase`), for a consumer in the Runtime's process and
@@ -5702,6 +5708,10 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Limit:** a `materialize_route` that goes on between the two ends, while the close is still under way, can meet the
   same moment, answered close or not: it gives that code, or a handle that ends at once. The consumer has not been told
   of an end by then.
+- **Open** (low; the fix follows on a branch of its own): the wait for the engine can be as long as an evaluation. The
+  thread that closes the engine's records also evaluates an Open Admission association again that has no binding, for up
+  to the evaluation deadline (5 s by default). A synchronous caller's failure, a TIMEOUT too, waits behind it. The
+  evaluation was on that thread before; new is that a caller waits for the thread.
 - **Tests:** a hook lets the engine hear of a route's end later. `openraces.nim`, an unanswered close at all five waits,
   direct and hosted; `test_remote_source`, a prepared `close_route` and the handle.
 - **Status:** built with fix round 513c.
