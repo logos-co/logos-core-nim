@@ -14020,8 +14020,10 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   - **Nothing is written:** the place that was found is the check's alone. A start looks again.
   - **Narrow reading:** one place for all three, chosen by the Module Host, and only by one that a start would take
     (`checkProgramFile`). A Nix build sandbox shows the store as another user's; without this `init` would be refused there for
-    every configuration, also one that needs no Module Host. A logosd whose Module Host is refused therefore still gives "needs
-    module_host", and naming another is the way out.
+    every configuration, also one that needs no Module Host. A logosd whose Module Host is refused therefore gives "needs
+    module_host" when none that a start would take lies beside `logosctl` either, and naming another is the way out. If one
+    does lie there, the check passes with it, although logosd looks beside itself only and refuses the start with its own
+    text (known, left for later). A logosd that is not there is no place, whatever lies in its directory.
   - `not_checked` (G1392) says "none lies beside this logosctl or its logosd".
 - **Tests:** `test_ctl_options` (the shape of the Nix packages), `logosd-smoke` (the real packages).
 
