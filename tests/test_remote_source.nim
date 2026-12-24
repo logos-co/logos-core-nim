@@ -4664,87 +4664,103 @@ when defined(posix) or defined(windows):
       d.letGo()
 
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] with the default settings an authority that no longer answers is asked four times ahead of a decision's end, first with the whole evaluation deadline, and none of these is taken for the route's last; one asked for just before the end is":
-      resetFake()
       const
         DeadlineMs = 5_000
         ValidMs = 300_000
-      var moved = newTestClock(getTime().toUnix * 1000)
-      useClock(moved)
-      defer:
-        useClock(clock.systemClock())
-        freeClock(moved)
+      # The Runtime limits an evaluation by the machine's clock and counts what is
+      # left by its own, which this moves at once. Where the machine took longer
+      # for that than the evaluation has (78 ms in the end), the next one is due
+      # sooner, and the attempt says nothing.
+      var inTime = false
+      for attempt in 1 .. 5:
+        if inTime:
+          break
+        checkpoint "attempt " & $attempt
         resetFake()
-      let (w, s) = nextCaseDir()
-      let p = newRemotePair(
-        w,
-        s,
-        partyA,
-        partyB,
-        partyC,
-        PairOpts(
-          srcFakeCa: true,
-          dstAllowVault: true,
-          srcClock: moved,
-          srcEvaluationDeadlineMs: DeadlineMs,
-        ),
-      )
-      defer:
-        p.finish()
-      defer:
-        release()
-      setScript(allow("remote-use", "c1", validMs = ValidMs))
-      let (d, route) = p.heldRoute("k-four-times")
-      let session = d.held("c1")
-      proc record(): string = # and the engine looks at its deadlines
-        p.src.srcRouteForTests("c1", route)
-
-      let last = int64(p.src.srcRemoteUseForTests("c1", route))
-      proc toEnd(ms: int64) = # the clock, to `ms` ahead of the decision's end
-        moved.advance(last - ms - moved.wallMs)
-
-      forget()
-      setScript(rule(vHang, "remote-use", "c1"))
-      var ahead = 2 * DeadlineMs
-      for n in 1 .. 4:
-        checkpoint "evaluation " & $n
-        hold()
-        toEnd(ahead + 1)
-        check record() == "ready"
-        check asked("c1") == n - 1
-        let cancels = sawCancel.load
-        let since = getMonoTime()
-        toEnd(ahead)
-        check record() == "ready"
-        # It gets no answer for half of that time, which the Runtime counts by the
-        # machine's clock: this one is there first, or it would ask once more.
-        toEnd(ahead div 2)
-        check until(asked("c1") == n and hanging.load == 1)
-        check waitUntil(
-          proc(): bool =
-            sawCancel.load > cancels,
-          ms = ahead div 2 + 5_000 * Slow,
+        var moved = newTestClock(getTime().toUnix * 1000)
+        useClock(moved)
+        defer:
+          useClock(clock.systemClock())
+          freeClock(moved)
+          resetFake()
+        let (w, s) = nextCaseDir()
+        let p = newRemotePair(
+          w,
+          s,
+          partyA,
+          partyB,
+          partyC,
+          PairOpts(
+            srcFakeCa: true,
+            dstAllowVault: true,
+            srcClock: moved,
+            srcEvaluationDeadlineMs: DeadlineMs,
+          ),
         )
-        check (getMonoTime() - since).inMilliseconds >= ahead div 2
-        check session.call(1) == Opt.some(ecOk)
-        release() # a worker of the engine each
-        check until(hanging.load == 0)
-        ahead = ahead div 4
-      hold()
-      toEnd(ahead)
-      check record() == "ready"
-      check until(asked("c1") == 5 and hanging.load == 1)
-      let cancels = sawCancel.load
-      toEnd(0)
-      check record() == "ready"
-      check session.awaitEnd() == Opt.some(ecNotAuthorised)
-      check asked("c1") == 5
-      check waitUntil(
-        proc(): bool =
-          record() == "revoked authority-expired",
-        ms = DeadlineMs + 5_000 * Slow,
-      )
-      check until(sawCancel.load == cancels + 1) # it sees that a moment later
-      d.letGo()
+        defer:
+          p.finish()
+        defer:
+          release()
+        setScript(allow("remote-use", "c1", validMs = ValidMs))
+        let (d, route) = p.heldRoute("k-four-times")
+        let session = d.held("c1")
+        proc record(): string = # and the engine looks at its deadlines
+          p.src.srcRouteForTests("c1", route)
+
+        let last = int64(p.src.srcRemoteUseForTests("c1", route))
+        proc toEnd(ms: int64) = # the clock, to `ms` ahead of the decision's end
+          moved.advance(last - ms - moved.wallMs)
+
+        forget()
+        setScript(rule(vHang, "remote-use", "c1"))
+        var ahead = 2 * DeadlineMs
+        inTime = true
+        for n in 1 .. 4:
+          checkpoint "evaluation " & $n
+          hold()
+          toEnd(ahead + 1)
+          check session.call(1) == Opt.some(ecOk)
+          check asked("c1") == n - 1
+          let cancels = sawCancel.load
+          let since = getMonoTime()
+          toEnd(ahead)
+          # The engine looks at the decision before it lets a call go.
+          check session.call(1) == Opt.some(ecOk)
+          toEnd(ahead div 2)
+          if (getMonoTime() - since).inMilliseconds >= ahead div 2:
+            inTime = false
+            break
+          check until(asked("c1") == n and hanging.load == 1)
+          # It gets no answer for half of that time.
+          check waitUntil(
+            proc(): bool =
+              sawCancel.load > cancels,
+            ms = ahead div 2 + 5_000 * Slow,
+          )
+          check (getMonoTime() - since).inMilliseconds >= ahead div 2
+          check session.call(1) == Opt.some(ecOk)
+          release() # a worker of the engine each
+          check until(hanging.load == 0)
+          ahead = ahead div 4
+        if inTime:
+          hold()
+          toEnd(ahead)
+          check record() == "ready"
+          check until(asked("c1") == 5 and hanging.load == 1)
+          let cancels = sawCancel.load
+          toEnd(0)
+          check record() == "ready"
+          check session.awaitEnd() == Opt.some(ecNotAuthorised)
+          check asked("c1") == 5
+          check waitUntil(
+            proc(): bool =
+              record() == "revoked authority-expired",
+            ms = DeadlineMs + 5_000 * Slow,
+          )
+          check until(sawCancel.load == cancels + 1) # it sees that a moment later
+        release()
+        d.letGo()
+      check inTime
 
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a consumer in this process gets no handle on a session whose remote-use decision ended while the handle connected: the session ends, and a new ticket opens another":
       resetFake()
