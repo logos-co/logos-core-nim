@@ -5511,7 +5511,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   authorization ends with the Authority binding that gave it.
   - **Limit:** the record does not shrink. An instance that ran in the group earlier and runs outside it now ends too.
 - **Consequence:** a rule that loses an instance ends that instance (CA §3.3: a start is allowed for the exact target).
-  logosd therefore keeps X in S2 until it restarts (LD (h)).
+  A host that takes an instance off its start list and wants it to run on keeps it in the rule until its own restart, as
+  logosd does.
 - **Tests:** `test_authority` (`cap.rdc_phase1`: what only adds, what takes away with a planted control for each kind,
   host groups, and 400 random changes compared with the answer of the rules and two grants for every request of a small
   deployment, those that name a module alone included), `test_host` (NC-P1-1: a running module keeps its realization
