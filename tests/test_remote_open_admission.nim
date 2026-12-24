@@ -2336,7 +2336,8 @@ when defined(posix) or defined(windows):
       # Part B: CA §8 policy re-evaluation NEVER extends original valid_until +
       #         exact revocation cause `authority-expired`!
       block:
-        let shortMs = uint64(2500 * Slow)
+        # On Windows connecting and `establish_route` can take longer than 2.5 s.
+        let shortMs = uint64((when defined(windows): 10_000 else: 2500) * Slow)
         let p =
           newOpenPair(admissionValidityMs = shortMs, decisionValidityMs = 60_000'u64)
         defer:
@@ -2380,6 +2381,8 @@ when defined(posix) or defined(windows):
           decisionValidityMs = 600_000'u64,
         )
         check ca.replacePolicy(longerPol).isOk
+        # It ends at its first deadline: before it, the target records another
+        # cause.
         check waitUntil(
           proc(): bool =
             p.dstAdminRc.failureCodeOf(routeId) == "authority-expired",
@@ -3167,7 +3170,12 @@ when defined(posix) or defined(windows):
 
     test "[SPEC RUNTIME §7.5, §9.3.9.2] [IMPL-DECISION G1352] an admission that expires while a close_route is under way ends its route revoked, whether the call or the admission ends first":
       let srv = startMockOpenServer(
-        partyB, shareControlConn = false, validUntilOffsetMs = 3_000 + 2_000 * Slow
+        partyB,
+        shareControlConn = false,
+        # The time to connect and to establish a route, longer on Windows, and
+        # then 3 s with the call under way.
+        validUntilOffsetMs =
+          uint64(3_000 + (when defined(windows): 10_000 else: 2_000) * Slow),
       )
       defer:
         stopMockOpenServer(srv)
