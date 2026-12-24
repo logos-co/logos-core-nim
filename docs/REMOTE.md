@@ -549,6 +549,9 @@ symbols per G409), `logos.remote.tls-tcp` can run in-process inside `liblogos_ru
 
 ## Open Admission (`logos.remote.open.tls-tcp`) limits (TRANSPORT §8.6)
 
+The host's switch `runtimeSetOpenAdmissionEnabled` refuses every Open Admission while it is off. Set
+before `runtimeStart`, it is in force before the first listener opens; the Runtime does not store it.
+
 Every `logos.remote.open.tls-tcp` listener enforces bounded pre-Hello framing and bounded admission
 evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 `src/logos_core/runtime/engine.nim`, `D33`):
