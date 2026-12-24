@@ -1056,9 +1056,12 @@ proc openRouteAdmit*(
     return err(r.error.get)
   ok(RouteSessionAdmit(token: r.id, path: r.legPath, hello: r.bytes))
 
-proc setOpenAdmissionEnabled*(e: Engine, enabled: bool) =
+proc setOpenAdmissionEnabled*(e: Engine, enabled: bool): Result[void, EngineError] =
   ## [SPEC RUNTIME §9.3.9] Toggles the Runtime-wide Open Admission switch.
-  discard e.call(Request(kind: rqSetOpenAdmissionEnabled, rebuilt: enabled))
+  let r = e.call(Request(kind: rqSetOpenAdmissionEnabled, rebuilt: enabled))
+  if r.error.isSome:
+    return err(r.error.get)
+  ok()
 
 proc openAdmissionEnabled*(e: Engine): bool =
   ## [SPEC RUNTIME §9.3.9] Reports whether Runtime-wide Open Admission is enabled.

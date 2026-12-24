@@ -1044,6 +1044,9 @@ type
       ## host-group process exits (`hgeHostEnded`) and member failures
       ## (`hgeMemberFailed`); nil: none
     hostGroupEventData*: pointer ## passed to `onHostGroupEvent`
+    openAdmissionOff*: bool
+      ## [SPEC RUNTIME §9.3.9] Open Admission is switched off from the start,
+      ## until `rqSetOpenAdmissionEnabled` switches it on
     routing*: seq[RoutingRule]
       ## [IMPL-DECISION G254; I90] the routing-selection input; empty:
       ## every route is direct (`routing.nim`)

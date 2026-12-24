@@ -693,11 +693,13 @@ when defined(posix) or defined(windows):
       mutualPort: uint16 = 0,
       publisher = "",
       openIdleMs = 0,
+      dstAdmissionOff = false,
   ): OpenPair =
     ## `dstFakeCa`: `support/fakeca` as the target's Capability Authority, whose
     ## evaluations a test can hold. `mutualPort`: the target also has a listener
     ## for enrolled Runtimes there, and `partyA` is one. `openIdleMs`: the
     ## target's limit, with a keep-alive probe on each connection every second.
+    ## `dstAdmissionOff`: the target starts with Open Admission switched off.
     resetClientSlots()
     resetOpenMeterObs()
     let (w, s) = nextCaseDir()
@@ -788,6 +790,7 @@ when defined(posix) or defined(windows):
     dstCfg.facts = dstFacts
     dstCfg.callRecordSink = captureSink
     dstCfg.callRecordSinkData = cap
+    dstCfg.openAdmissionOff = dstAdmissionOff
     if openAssocLimit > 0:
       dstCfg.limits.openMaxAssociationsPerListener = openAssocLimit
       dstCfg.limits.openMaxAssociationsTotal = openAssocLimit
@@ -3357,17 +3360,39 @@ when defined(posix) or defined(windows):
         proc(): bool =
           heldAdmittedForTests() == 1
       )
-      p.dst.setOpenAdmissionEnabled(false)
+      check p.dst.setOpenAdmissionEnabled(false).isOk
       holdAdmittedForTests(false)
       let answer = s.openAnswer()
       check answer.isNone
       waitFor s.close()
       # The listener serves on.
-      p.dst.setOpenAdmissionEnabled(true)
+      check p.dst.setOpenAdmissionEnabled(true).isOk
       let next = p.sentOpenHello()
       let served = next.openAnswer()
       check served.isSome and served.get.kind == mkHello
       waitFor next.close()
+
+    test "[SPEC RUNTIME §9.3.9] a Runtime started with Open Admission switched off refuses the first Hello of an enabled listener; switched on, or started without, it admits":
+      for off in [true, false]:
+        checkpoint "started with the switch off: " & $off
+        let p = newOpenPair(dstAdmissionOff = off)
+        defer:
+          p.close()
+        check p.dst.openAdmissionEnabled() == not off
+        let first = p.sentOpenHello()
+        let answer = first.openAnswer()
+        check answer.isSome
+        if off:
+          check answer.isSome and answer.get.kind == mkProtocolError and
+            answer.get.protocolError == InvocationFailure(code: ecNotAuthorised)
+          check p.dst.setOpenAdmissionEnabled(true).isOk
+          let next = p.sentOpenHello()
+          let served = next.openAnswer()
+          check served.isSome and served.get.kind == mkHello
+          waitFor next.close()
+        else:
+          check answer.isSome and answer.get.kind == mkHello
+        waitFor first.close()
 
     test "[CORE3D-F3] pre-tick expired OpenAssoc close_route returns Revoked, materialize_route returns NOT_AUTHORISED before VERSION_MISMATCH, and untrusted connect_remote returns NOT_AUTHORISED before NOT_READY":
       proc nowWallMsLocal(): uint64 =
@@ -3757,7 +3782,7 @@ when defined(posix) or defined(windows):
       check callRouteRead(addr rhMut, 4).code == ecOk
 
       # 3. Disable Open Admission Runtime-wide (`NC-P1-4`):
-      p.dst.setOpenAdmissionEnabled(false)
+      check p.dst.setOpenAdmissionEnabled(false).isOk
       check not p.dst.openAdmissionEnabled()
 
       # Active Open Admission route is withdrawn (`authority-revoked`) and fails calls!
@@ -3775,7 +3800,7 @@ when defined(posix) or defined(windows):
       check callRouteRead(addr rhMut, 6).code == ecOk
 
       # 4. Re-enable Open Admission -> new Open Admission succeeds again!
-      p.dst.setOpenAdmissionEnabled(true)
+      check p.dst.setOpenAdmissionEnabled(true).isOk
       check p.dst.openAdmissionEnabled()
       var rbOpen3: LogosRuntimeControlBinding
       var vuOpen3 = 0'u64

@@ -11216,7 +11216,11 @@ proc startTransportFor(s: ptr Shared, cfg: EngineConfig): Opt[EngineError] {.gcs
 proc setOpenAdmissionEnabled(st: State, q: Request) =
   ## [SPEC RUNTIME §9.3.9] Runtime-wide Open Admission switch. Turning it off
   ## immediately blocks new admissions and withdraws existing ones with
-  ## `authority-revoked`.
+  ## `authority-revoked`. A Runtime shutting down admits nothing and answers
+  ## NOT_READY, so nobody takes a switch without effect for one in force.
+  if st.shuttingDown:
+    shuttingDownReply(q)
+    return
   st.openAdmissionDisabled = not q.rebuilt
   if st.openAdmissionDisabled:
     var victims: seq[OpenAdmission]
@@ -20463,6 +20467,7 @@ proc runtimeLoop(s: ptr Shared) =
     groupRegistry: newSharedGroupRegistry(cfg.hostGroups),
     hostGroupEventHook: cfg.onHostGroupEvent,
     hostGroupEventData: cfg.hostGroupEventData,
+    openAdmissionDisabled: cfg.openAdmissionOff,
   )
   defer:
     if not st.groupRegistry.isNil:

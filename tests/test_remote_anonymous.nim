@@ -566,11 +566,11 @@ when defined(posix) or defined(windows):
       for i in 1 .. 5:
         live.add(f.hello(f.meterP).tryGet)
         f.busy(live[^1])
-      f.e.setOpenAdmissionEnabled(false)
+      check f.e.setOpenAdmissionEnabled(false).isOk
       for a in live:
         f.hangUp(a)
       check until(f.kept == OpenKept(records: 195))
-      f.e.setOpenAdmissionEnabled(true)
+      check f.e.setOpenAdmissionEnabled(true).isOk
       let last = f.hello(f.meterP).tryGet
       f.busy(last)
       setScript(rule(vDeny, "admission"))

@@ -170,6 +170,9 @@ type
     remoteHooks: RemoteHooks
       ## [G410, G411] the in-process host's TLS certificate and signer
     remoteHooked: bool
+    openAdmissionOff: bool
+      ## [SPEC RUNTIME §9.3.9] under `lock`: the Open Admission switch as set
+      ## before the engine existed, which the engine is opened with
     remote: RemoteSupervisor
       ## [G411] made at start with `runtime.remote_program`, the remote
       ## section and the hooks; closed once shutdown completed
@@ -928,6 +931,10 @@ proc launch(h: ptr HostRuntime): LogosResult =
       # Bootstrap policy is the engine's from its first request (RUN-0305).
       # [IMPL] A store the configuration names another identity for is
       # INVALID_PARAMS; one that cannot be used is MODULE_ERROR (I82).
+      # The switch is read under the lock that publishes the engine, so a
+      # setter finds either the handle's value unread or the engine; no
+      # listener is open before `openEngine` has returned.
+      cfg.openAdmissionOff = h.openAdmissionOff
       let opened = openEngine(cfg)
       if opened.isErr:
         h.remote = nil
@@ -1676,20 +1683,32 @@ proc runtimeSetOpenAdmissionEnabled*(
   ## [SPEC RUNTIME §9.3.9 l.2901-2904] Toggles the Runtime-wide Open Admission
   ## switch live; turning off immediately blocks new admissions and withdraws
   ## active ones (`authority-revoked`) without affecting Mutual Enrollment.
+  ## Before `start` the value is kept, and is in force before any listener
+  ## opens. An error means that the switch did not change.
   if rt == nil:
     return err(engineError(ecInvalidParams, "runtime is null"))
-  let e = engineOf(rt)
-  if e == nil:
-    return err(engineError(ecNotReady, "the Runtime has not started"))
+  let h = hostOf(rt)
+  var e: Engine
+  withLock h.lock:
+    if h.engine == nil:
+      if h.shutdownRequested:
+        return err(engineError(ecNotReady, "shutdown has been requested"))
+      h.openAdmissionOff = not enabled
+      return ok()
+    e = h.engine
   e.setOpenAdmissionEnabled(enabled)
-  ok()
 
 proc runtimeOpenAdmissionEnabled*(rt: ptr LogosRuntimeHandle): bool =
   ## [SPEC RUNTIME §9.3.9] Reports whether Runtime-wide Open Admission is
-  ## currently enabled (false if handle is null or not started).
-  let e = engineOf(rt)
-  if e == nil:
+  ## enabled; before `start`, what it will start with. False for a null handle.
+  if rt == nil:
     return false
+  let h = hostOf(rt)
+  var e: Engine
+  withLock h.lock:
+    if h.engine == nil:
+      return not h.openAdmissionOff
+    e = h.engine
   e.openAdmissionEnabled()
 
 proc runtimeAddFacade*(

@@ -4136,6 +4136,34 @@ suite "run.host-api: Phase 1 live primitives (RDC-F1, RDC-F5, Open Admission swi
     check crResp.kind ==
       LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module
 
+  test "[SPEC RUNTIME §9.3.9] the Open Admission switch: set before start it is kept and in force from the start; once the Runtime shuts down it answers NOT_READY, never ok":
+    check not runtimeOpenAdmissionEnabled(nil)
+    check runtimeSetOpenAdmissionEnabled(nil, true).error.code == ecInvalidParams
+    for off in [true, false]:
+      checkpoint "switched off before start: " & $off
+      let rt = registered(deployment())
+      check runtimeOpenAdmissionEnabled(rt) # the default
+      check runtimeSetOpenAdmissionEnabled(rt, false).isOk
+      check not runtimeOpenAdmissionEnabled(rt)
+      if not off:
+        check runtimeSetOpenAdmissionEnabled(rt, true).isOk
+        check runtimeOpenAdmissionEnabled(rt)
+      check runtimeStart(rt).ec == ecOk
+      check runtimeOpenAdmissionEnabled(rt) == not off
+      check runtimeSetOpenAdmissionEnabled(rt, off).isOk
+      check runtimeOpenAdmissionEnabled(rt) == off
+      check runtimeRequestShutdown(rt).ec == ecOk
+      let late = runtimeSetOpenAdmissionEnabled(rt, not off)
+      check late.isErr and late.error.code == ecNotReady
+      check runtimeOpenAdmissionEnabled(rt) == off # unchanged
+      rt.finish()
+    # Shut down without a start: no engine will ever read the value.
+    let never = registered(deployment())
+    check runtimeRequestShutdown(never).ec == ecOk
+    let r = runtimeSetOpenAdmissionEnabled(never, false)
+    check r.isErr and r.error.code == ecNotReady
+    never.finish()
+
   test "[RDC-F5] runtimeUpdateOrchestration pushes updated OrchestratorSettings live to builtin lcn_orchestrator without restart":
     let d = work / "rdc-f5-orch"
     removeDir(d)
