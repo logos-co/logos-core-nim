@@ -468,6 +468,9 @@ type
       ## [IMPL; SPEC TRANSPORT §8.6] the Runtime Control requests of one
       ## admission that wait or run, each counted with 1 KiB of its own; past it
       ## the connection's next frame is not read; default 64 KiB
+    openMaxReevals*: int
+      ## [IMPL; SPEC CA §8] live admissions, and routes of theirs, evaluated
+      ## again at once after a policy change; the rest wait their turn; default 16
 
   OpenLimit* = enum
     ## [IMPL; SPEC RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6] The limits of
@@ -487,6 +490,7 @@ type
     olLineInterval = "diagnostic_interval_ms"
     olLinesKept = "diagnostics_kept"
     olPending = "pending_request_bytes"
+    olReevals = "max_reevaluations"
 
   TerminationHook* =
     proc(data: pointer, unresolved: seq[string]) {.nimcall, gcsafe, raises: [].}
@@ -2182,6 +2186,7 @@ const OpenLimitBounds*: array[OpenLimit, tuple[default, least, most: int]] = [
   olLineInterval: (60_000, 1_000, 3_600_000),
   olLinesKept: (256, 16, 4096),
   olPending: (64 * 1024, 1024, 16 * 1024 * 1024),
+  olReevals: (16, 1, 256),
 ]
   ## [IMPL] Each limit's default and the range `remote.open_admission` takes.
   ## The engine's own setting takes any value above 0: tests set them small.
@@ -2217,6 +2222,8 @@ func open*(l: var EngineLimits, o: OpenLimit): var int =
     result = l.openDiagnosticsKept
   of olPending:
     result = l.openPendingBytes
+  of olReevals:
+    result = l.openMaxReevals
 
 func effective*(l: EngineLimits): EngineLimits =
   ## The limits with every 0 replaced by its default.

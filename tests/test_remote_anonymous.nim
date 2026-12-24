@@ -12,7 +12,8 @@
 ##   admission ended, and within limits before (RUNTIME §9.3.9.2 l.2990, l.3000);
 ## - how long it keeps an admission that nothing uses;
 ## - what it records of them: diagnostics and call records with limits of their
-##   own, so that none of an enrolled Runtime or a local module goes for one.
+##   own, so that none of an enrolled Runtime or a local module goes for one;
+## - how it evaluates their admissions again after a policy change.
 
 when defined(posix) or defined(windows):
   import std/[atomics, os, sequtils, strutils]
@@ -301,6 +302,51 @@ when defined(posix) or defined(windows):
     ## A provider connection's Hello, once its exporter proof checked.
     f.e.openRouteAdmit(
       openKey, a.token, module, true, root, ticket, newSeq[byte](32), Opt.none(uint64)
+    )
+
+  type Ask = object ## A Runtime Control request that may wait, on a thread of its own.
+    e: plumbing.Engine
+    consumer, token, bare: string
+    request: seq[byte]
+    done: Atomic[bool]
+    ok: bool
+    thread: Thread[ptr Ask]
+
+  proc asking(x: ptr Ask) {.thread.} =
+    x.ok = x.e.rcInvoke(x.consumer, x.token, x.bare, x.request).isOk
+    x.done.store(true)
+
+  proc ask(f: Fx, consumer, token, bare: string, request: seq[byte]): ptr Ask =
+    result = createShared(Ask)
+    result.e = f.e
+    result.consumer = consumer
+    result.token = token
+    result.bare = bare
+    result.request = request
+    createThread(result.thread, asking, result)
+
+  proc granted(x: ptr Ask): bool =
+    ## Whether it succeeded, once it is answered.
+    joinThread(x.thread)
+    result = x.ok
+    `=destroy`(x[])
+    freeShared(x)
+
+  proc askRenew(f: Fx, a: Admission, key, route: string): ptr Ask =
+    f.ask(
+      a.consumer,
+      a.token,
+      "renew_route",
+      encode(LogosNSRuntimeControlRenewRouteRequest(request_key: key, route: route)).tryGet,
+    )
+
+  proc askList(f: Fx): ptr Ask =
+    ## The enrolled Runtime's `list_routes`.
+    f.ask(
+      f.peer,
+      f.peerToken,
+      "list_routes",
+      encode(LogosNSRuntimeControlListRoutesRequest()).tryGet,
     )
 
   type Served = object
@@ -920,6 +966,91 @@ when defined(posix) or defined(windows):
         check f.e.audit.recordAt(r.index) == Opt.some(r.bytes)
       check f.e.audit.recordAt(theirs[^1].index + 1).isNone
       waitFor s.leg.closeWait()
+      f.finish()
+
+  suite "run.remote_anonymous: a policy change (CA §8; TRANSPORT §8.6)":
+    teardown:
+      leftover()
+
+    test "[TRN-0379] [IMPL] however many admissions a policy change makes the Runtime evaluate again, the evaluations of an enrolled Runtime find room, and every admission is decided in the end":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openMaxAssociationsPerListener = 1_000
+      )
+      # More than the ordinary lane takes: its workers and its queue.
+      var all: seq[Admission]
+      for i in 1 .. EvalWorkers + EvalQueue + 40:
+        all.add(f.hello(f.meterP).tryGet)
+      setScript(rule(vHang, "admission"))
+      hold()
+      check publish(PolicyChangedName, policyChanged(1, 2))
+      check until(hanging.load > 0)
+      let theirs = f.askList()
+      os.sleep(300)
+      release()
+      check theirs.granted
+      for i, a in all:
+        doAssert f.establish(a, "k1").isOk, $i
+      check f.e.openKeptForTests.admissions == all.len
+      f.finish()
+
+    test "[IMPL] max_reevaluations of them are evaluated again at once; what the others ask for meanwhile waits for their turn and is then served, and is no way past it":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openMaxReevals = 2
+      )
+      var
+        all: seq[Admission]
+        routes: seq[string]
+      for i in 1 .. 8:
+        all.add(f.hello(f.meterP).tryGet)
+        routes.add(f.establish(all[^1], "k1").tryGet.route)
+      setScript(rule(vHang, "admission"))
+      hold()
+      check publish(PolicyChangedName, policyChanged(1, 2))
+      check until(hanging.load == 2)
+      var asks: seq[ptr Ask]
+      for i, a in all:
+        asks.add(f.askRenew(a, "k2", routes[i]))
+      os.sleep(300)
+      check hanging.load == 2
+      for x in asks:
+        check not x.done.load
+      release()
+      for x in asks:
+        check x.granted
+      f.finish()
+
+    test "[RUN-1300] an admission that waits for its turn still ends at its authority's deadline":
+      var clk = newTestClock()
+      defer:
+        useClock(systemClock())
+        clk.freeClock()
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.clock = clk
+          c.limits.openMaxReevals = 1
+          useClock(clk)
+      )
+      setScript(allow("admission", validMs = 60_000))
+      var all: seq[Admission]
+      for i in 1 .. 5:
+        all.add(f.hello(f.meterP).tryGet)
+      setScript(rule(vHang, "admission"))
+      hold()
+      check publish(PolicyChangedName, policyChanged(1, 2))
+      check until(hanging.load == 1)
+      clk.advance(59_000)
+      discard f.e.routes()
+      check f.e.openKeptForTests.admissions == 5
+      clk.advance(1_500)
+      discard f.e.routes()
+      check f.e.openKeptForTests.admissions == 0
+      for a in all:
+        check f.e.diagnostics().anyIt(
+          ("Open Admission " & a.token & " ") in it and "ended (authority-expired" in it
+        )
+      release()
       f.finish()
 else:
   echo "run.remote_anonymous: no remote transport on this platform"

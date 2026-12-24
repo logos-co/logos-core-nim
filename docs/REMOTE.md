@@ -568,6 +568,7 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | `openDiagnosticIntervalMs` | One diagnostic for what was counted in so long | `60000` ms | After an interval in which nothing was counted there are lines again. |
 | `openDiagnosticsKept` | Their diagnostics kept, apart from all others | `256` | The oldest of them goes. |
 | `openPendingBytes` | Runtime Control requests of one admission that wait or run in the Runtime, each counted with 1 KiB of its own | `65536` bytes (64 KiB) | Its connection's next frame is not read until enough of them have ended. The frame that passed the limit stays counted in `sharedLimit`. |
+| `openMaxReevals` | Live admissions, and routes of theirs, evaluated again at once after a policy change | `16` | The others wait their turn. What they ask for waits with them; one whose deadline passes meanwhile ends. |
 | First frame | Time for a connection's whole first frame | `remote.handshake_timeout_ms` (10 s) | Closed without a `ProtocolError`; its place is free again. |
 | `VerdictWaitMs` | Time a Hello waits for the Runtime's verdict | 90 s | Uniform `ProtocolError(NOT_AUTHORISED)` for a Control Hello, `ProtocolError(MODULE_ERROR)` for one that redeems a ticket, then close; a verdict that comes later leaves no admission. |
 | `sharedLimit` | Transport input and output held by all connections of one listener, beyond 16 KiB each | 128 MiB | The connection whose frame does not fit is closed ([CONFORMANCE.md](CONFORMANCE.md), "The tls-tcp carrier's limits"). |

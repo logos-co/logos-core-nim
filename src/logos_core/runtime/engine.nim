@@ -969,6 +969,13 @@ type
     openEvalTimestampsTotal: Deque[int64]
     openEvalTimestampsPerListener: Table[seq[byte], Deque[int64]]
     openReauthWaiters: Table[string, seq[OpCtx]]
+    openReauthQueue: Deque[tuple[token, route: string]]
+      ## the admissions and, with `route`, their routes that wait to be evaluated
+      ## again (`raQueued`)
+    openReauthBusy: int
+      ## those being evaluated again; the next of the queue begins under
+      ## `openMaxReevals`
+    openReauthPumping: bool ## `pumpOpenReauth` runs: an answer came at once
 
 const
   MaxPasses = 8 ## [IMPL] handler passes per operation; more is an evaluation failure
@@ -8909,6 +8916,15 @@ proc shorten(st: State, r: Route, a: AuthzAnswer) =
   st.timed.incl(r.id)
 
 proc pumpReauth(st: State) {.gcsafe.}
+proc pumpOpenReauth(st: State) {.gcsafe.}
+
+proc reauthSlots(st: State, r: Route): var int =
+  ## The count `r`'s re-authorization is in: an admission's routes have their
+  ## own (`openReauthBusy`).
+  if r.openAdmissionToken.len > 0:
+    result = st.openReauthBusy
+  else:
+    result = st.reauthBusy
 
 proc reauthorized(st: State, r: Route, attempt: int, a: AuthzAnswer) =
   ## [SPEC CA l.937-941; CAP-0189, CAP-0433; S8b-2 interim] An allow covering
@@ -8917,7 +8933,7 @@ proc reauthorized(st: State, r: Route, attempt: int, a: AuthzAnswer) =
   ## `authority-denied` (l.940; re-pin P4c M9); an evaluation failure leaves
   ## it `ready` and unusable (l.941; CAP-0174). TL-04: the outcome decides,
   ## never a code.
-  dec st.reauthBusy
+  dec st.reauthSlots(r)
   if r.reauthTry == attempt and r.reauth == raPending and not r.isTerminal:
     if a.allows:
       let (decision, expires) = (r.decisionId, r.expiresAt)
@@ -8933,12 +8949,13 @@ proc reauthorized(st: State, r: Route, attempt: int, a: AuthzAnswer) =
       of azEvaluationFailed, azRefused:
         r.reauth = raFailed
   st.pumpReauth()
+  st.pumpOpenReauth()
   st.releaseReauthWaiters(r)
 
 proc startReauth(st: State, r: Route) =
   inc r.reauthTry
   r.reauth = raPending
-  inc st.reauthBusy
+  inc st.reauthSlots(r)
   let attempt = r.reauthTry
   st.decideDetached(
     @[reauthRequest(r)],
@@ -8946,7 +8963,7 @@ proc startReauth(st: State, r: Route) =
       st.reauthorized(r, attempt, got[0]),
     proc() =
       # [I85] Shutdown: nothing more is admitted on it.
-      dec st.reauthBusy
+      dec st.reauthSlots(r)
       r.reauth = raNeeded
       var waiting: seq[OpCtx]
       if st.reauthWaiters.pop(r.id, waiting):
@@ -9235,19 +9252,27 @@ proc reauthRoutes(st: State, grant: string) =
   ## its decision used, every dependent ready route is re-authorized at once,
   ## eagerly, a bounded number at a time; meanwhile it is unusable and the
   ## operations on it park (CAP-0174). One being evaluated already gives a
-  ## stale result, evaluated again (CAP-0343).
+  ## stale result, evaluated again (CAP-0343). [IMPL] The routes of Open
+  ## Admission wait in a queue of their own, behind the admissions.
+  var theirs: seq[Route]
   for r in st.routes.values:
     if r.authority and not r.isTerminal and r.reauth notin {raQueued, raPending} and
         (grant.len == 0 or grant in r.grants):
       r.reauth = raQueued
-      st.reauthQueue.addLast(r.id)
+      if r.openAdmissionToken.len > 0:
+        theirs.add(r)
+      else:
+        st.reauthQueue.addLast(r.id)
   for k, r in st.srcRoutes:
     if r.authority and r.remoteUseBinding.len > 0 and not r.isTerminal and
         (grant.len == 0 or grant in r.grants):
       st.queueSrcReauth(k, r)
   if grant.len == 0:
     st.reauthOpenAdmissions()
+  for r in theirs:
+    st.openReauthQueue.addLast((r.openAdmissionToken, r.id))
   st.pumpReauth()
+  st.pumpOpenReauth()
   st.remoteAuthorityChanged()
 
 proc invalidateRoutes(st: State) =
@@ -9257,6 +9282,7 @@ proc invalidateRoutes(st: State) =
   ## [SPEC CA §8 l.935] Withdraw every Open Admission established under the lost
   ## authority binding generation (`authority-revoked`).
   st.reauthQueue.clear()
+  st.openReauthQueue.clear()
   st.srcReauthQueue.clear()
   st.srcProactive.clear()
   var goneAdms: seq[OpenAdmission]
@@ -10517,6 +10543,30 @@ proc expireOpenAdmissions(st: State) =
         adm, rfAuthorityRevoked, why = "idle for " & $st.limits.openIdleMs & " ms"
       )
 
+proc pumpOpenReauth(st: State) =
+  ## Begins the re-evaluations there is room for. One that ends at once calls
+  ## this again, and leaves the next to the caller's loop.
+  if st.openReauthPumping:
+    return
+  st.openReauthPumping = true
+  while st.openReauthBusy < st.limits.openMaxReevals and st.openReauthQueue.len > 0:
+    let next = st.openReauthQueue.popFirst()
+    if next.route.len > 0:
+      # Gone with its admission, when that was refused meanwhile.
+      let r = st.routes.getOrDefault(next.route)
+      if r != nil and r.reauth == raQueued and not r.isTerminal:
+        st.startReauth(r)
+      continue
+    let adm = st.openAdmissions.getOrDefault(next.token)
+    if adm != nil and not adm.closed and adm.reauth == raQueued:
+      st.startOpenAdmissionReauth(adm)
+  st.openReauthPumping = false
+
+proc queueOpenReauth(st: State, adm: OpenAdmission) =
+  ## `adm` is evaluated again when its turn comes; blocked until then.
+  adm.reauth = raQueued
+  st.openReauthQueue.addLast((adm.token, ""))
+
 proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
   ## [SPEC CA §8; PLAN-C1] Re-evaluates `admission_scope` under the SAME CA
   ## binding generation, admission_reference, and export. A fresh allow enforces
@@ -10530,6 +10580,7 @@ proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
     return
   inc adm.reauthTry
   adm.reauth = raPending
+  inc st.openReauthBusy
   let attempt = adm.reauthTry
   let gen = adm.authorityGen
   let req = AuthzRequest(
@@ -10542,6 +10593,9 @@ proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
   st.decideDetached(
     @[req],
     proc(got: seq[AuthzAnswer]) =
+      dec st.openReauthBusy
+      defer:
+        st.pumpOpenReauth()
       if adm.closed or adm.reauthTry != attempt or adm.reauth != raPending:
         st.releaseOpenReauthWaiters(adm.token)
         return
@@ -10574,18 +10628,23 @@ proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
           adm.reauth = raFailed
           st.releaseOpenReauthWaiters(adm.token),
     proc() =
+      # Shutdown. What still waits goes the same way: nothing begins any more.
+      dec st.openReauthBusy
       if not adm.closed:
         st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
-    ,
+      st.pumpOpenReauth(),
   )
 
 proc reauthOpenAdmissions(st: State) =
-  var live: seq[OpenAdmission]
+  ## [SPEC CA §8] After a `policy_changed` every live admission is evaluated
+  ## again, a bounded number at a time as routes are (`reauthRoutes`), so that
+  ## however many strangers are connected the ordinary lane keeps room for
+  ## enrolled Runtimes and local modules. Until its turn has come an admission
+  ## permits nothing. One being evaluated already gives a stale result, which
+  ## is evaluated again (CAP-0343).
   for adm in st.openAdmissions.values:
-    if not adm.closed:
-      live.add(adm)
-  for adm in live:
-    st.startOpenAdmissionReauth(adm)
+    if not adm.closed and adm.reauth notin {raQueued, raPending}:
+      st.queueOpenReauth(adm)
 
 proc openAdmissionAuthorized(st: State, adm: OpenAdmission): Opt[EngineError] =
   if adm.isNil or adm.closed:
@@ -10600,15 +10659,18 @@ proc openAdmissionAuthorized(st: State, adm: OpenAdmission): Opt[EngineError] =
   if op.isNil or op.passes >= MaxPasses or
       (adm.reauth == raFailed and op.waited.getOrDefault(waitKey, -1) == adm.reauthTry):
     return Opt.some(notAuthorised())
-  if adm.reauth in {raNeeded, raFailed, raQueued}:
-    st.startOpenAdmissionReauth(adm)
+  if adm.reauth in {raNeeded, raFailed}:
+    # In its turn too: what strangers ask for is no way past the others.
+    st.queueOpenReauth(adm)
+    st.pumpOpenReauth()
   if adm.closed:
     return Opt.some(notAuthorised())
   case adm.reauth
   of raNone:
     Opt.none(EngineError)
-  of raPending:
-    op.waited[waitKey] = adm.reauthTry
+  of raPending, raQueued:
+    # The evaluation it waits for: one still queued is the next one.
+    op.waited[waitKey] = adm.reauthTry + int(adm.reauth == raQueued)
     st.openReauthWaiters.mgetOrPut(adm.token, @[]).add(op)
     Opt.some(Parked)
   else:
