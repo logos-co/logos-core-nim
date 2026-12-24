@@ -292,13 +292,12 @@ proc bridgeNeeds*(b: Bridge, at: BridgePlace): Result[LcnAppBridge, string] =
     let there = p.provider.runtime_instance_id
     for address in [p.provider.control, p.provider.listener]:
       scopes.add(remoteUse(there, address))
+    let target = ?LcnRtRemoteListenerAddress.fromCbor(toCbor(p.provider.control))
     facades.add(
       LcnAppBridgeFacade(
         module: p.module,
         target: LcnAppRemoteFacadeTarget(
-          runtime_instance_id: there,
-          address: ?LcnRtRemoteListenerAddress.fromCbor(toCbor(p.provider.control)),
-          module: p.provider.module,
+          runtime_instance_id: there, address: target, module: p.provider.module
         ),
       )
     )
