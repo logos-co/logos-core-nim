@@ -654,6 +654,8 @@ records. It is a test input (`tests/test_authority.nim`): it loads as written.
   the authority allowed ends. The same holds for a new `commitment`, for another `subject` or permission
   pattern in a rule, and for an added or removed deny. A shorter `decision_validity_ms` ends every one.
   The Runtime stops the modules whose authorization ends.
+  A host group taken from a rule ends the instances the authority allowed to run in that group since it
+  started, and no others.
 - **No approval step.** There is no user-facing approval (BCP l.385 does not apply): whoever writes the
   policy decides.
 
@@ -667,6 +669,7 @@ records. It is a test input (`tests/test_authority.nim`): it loads as written.
 | Audit records kept | `audit.records` (default 65,536), and `audit.admission_records` (default 16,384) of Open Admission consumers |
 | Unwritten audit records | 4,096, of which at most 1,024 of Open Admission consumers, past which only their evaluations fail closed; at 4,096, or while a write of audit state is failing, evaluations are `authority-unavailable` until the backlog is written (Audit retention) |
 | Watches | 64, 8 per consumer, 256 queued notifications each |
+| Executions in host groups remembered | 4,096 pairs of an instance and its groups; past it, taking a host group from a rule ends every execution |
 | `list_grants` | default 100, at most 1,000 per page; a cursor lives 600 s and dies at restart |
 | `query_audit` | at most 1,000 records; a result over the response budget is cut to the most recent records that fit (G51, UF-54) |
 | A response | at most 15 MiB; a longer list is cut, with a cursor |

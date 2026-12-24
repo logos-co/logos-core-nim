@@ -27,7 +27,9 @@
 {.push raises: [].}
 
 import
-  std/[algorithm, atomics, deques, heapqueue, locks, monotimes, sets, tables, times]
+  std/[
+    algorithm, atomics, deques, hashes, heapqueue, locks, monotimes, sets, tables, times
+  ]
 import results
 import logos_sdk_common/base/clock
 import ../runtime/bell
@@ -53,9 +55,15 @@ type
     segmentRecords*: int = 256
     flushMs*: int64 = 1_000
     policyRecords*: int = 64 ## retained policy-change records
+    groupedExecutions*: int = 4_096
+      ## `GroupedExecution`s remembered; past it a policy change that takes a
+      ## host group away ends every execution
     listDefault*: int = 100
     listMax*: int = 1_000
     queryMax*: int = 1_000
+
+  GroupedExecution* = tuple[instance: string, groups: seq[string]]
+    ## An execution allowed in one of the host groups `groups`.
 
   AuthorityEventKind* = enum
     aeGrantChanged
@@ -468,6 +476,10 @@ type Ca = object
   log: AuditLog ## of every consumer but those of Open Admission
   admissionLog: AuditLog ## of Open Admission consumers
   policyRecords: seq[StoredRecord]
+  grouped: Opt[HashSet[GroupedExecution]]
+    ## Every execution in a host group this instance ever allowed, so every one
+    ## that can be authorized now: an authorization ends with the Authority
+    ## binding that gave it. None once there were too many to remember.
   auditFloor: uint64 ## `log`'s segments before it are gone
   admissionFloor: uint64 ## the same for `admissionLog`
   nextSeq: uint64
@@ -983,6 +995,20 @@ proc ownTargets(ca: Ca, caller: Address, scopes: openArray[Scope]): bool =
       discard
   true
 
+proc noteGrouped(ca: var Ca, op: Scope) =
+  ## `op`, the operation of a request (it has one), is allowed (`Ca.grouped`).
+  if op.kind != skExecution or op.me.host_groups.get(newSeq[string]()).len == 0 or
+      ca.grouped.isNone:
+    return
+  if op.me.instance.isSome:
+    let x: GroupedExecution = (op.me.instance.get, op.me.host_groups.get)
+    if x in ca.grouped.get:
+      return
+    if ca.grouped.get.len < ca.limits.groupedExecutions:
+      ca.grouped.get.incl(x)
+      return
+  ca.grouped = Opt.none(HashSet[GroupedExecution])
+
 proc doEvaluate(
     ca: var Ca, caller: CallerInfo, req: EvaluateRequest
 ): EvaluateResponse =
@@ -1130,6 +1156,7 @@ proc doEvaluate(
     if allowGrant.isSome:
       d.grant_ids = Opt.some(@[allowGrant.get])
     d.commitment = allowCommitment
+    ca.noteGrouped(op)
     if not ca.recordBehind(
       auditOf(
         LogosNSCapabilityAuthorityAuditRecordAREvaluateAllowMap(
@@ -2062,16 +2089,33 @@ func holds(rules: seq[ExecProjRule], r: ExecProjRule, pat: ExecPatProj): bool =
   false
 
 func addUnheld(
-    ids: var HashSet[string], rules: seq[ExecProjRule], r: ExecProjRule
+    ids: var HashSet[string],
+    rules: seq[ExecProjRule],
+    r: ExecProjRule,
+    grouped: Opt[HashSet[GroupedExecution]],
 ): bool =
   ## Adds the targets of the allow rule `r` for which `rules` are not shown to
-  ## allow the same; false when they cannot be listed.
+  ## allow the same; false when they cannot be listed. A pattern with host
+  ## groups allows executions in them, which are all in `grouped` when it is
+  ## known, and executions in no group.
   for pat in r.moduleExecPatterns:
     if rules.holds(r, pat):
       continue
+    var one = pat
+    if pat.hostGroups.isSome and grouped.isSome:
+      for x in grouped.get:
+        if pat.execTargets.instances.get(@[x.instance]).contains(x.instance) and
+            hostGroupsCover(pat.hostGroups, Opt.some(x.groups)):
+          one.execTargets.instances = Opt.some(@[x.instance])
+          one.hostGroups = Opt.some(x.groups)
+          if not rules.holds(r, one):
+            ids.incl(x.instance)
+      one = pat
+      one.hostGroups = Opt.none(seq[string])
+      if rules.holds(r, one):
+        continue
     if not pat.execTargets.instancesOnly:
       return false
-    var one = pat
     for id in pat.execTargets.instances.get:
       one.execTargets.instances = Opt.some(@[id])
       if not rules.holds(r, one):
@@ -2079,7 +2123,9 @@ func addUnheld(
   true
 
 proc computeAffectedExecutions*(
-    oldPolicy, newPolicy: Policy, runtimeId: string
+    oldPolicy, newPolicy: Policy,
+    runtimeId: string,
+    grouped = Opt.none(HashSet[GroupedExecution]),
 ): Opt[seq[Address]] =
   ## [SPEC CA §8 l.945-960; RDC-F1] Computes a provably complete
   ## `affected_executions` set for a live policy transition, or returns
@@ -2094,6 +2140,11 @@ proc computeAffectedExecutions*(
   ## rule that now covers the same request asks for no more than the consumer
   ## did, unless it carries a requirement, which the last condition catches. An
   ## added allow rule or pattern without a requirement ends nothing.
+  ##
+  ## `grouped`: every execution in a host group that can be authorized, from the
+  ## authority's own decisions (l.947: nothing a caller says stands for it).
+  ## With it, a host group taken from a rule for every target ends the
+  ## executions in that group, not all of them.
   if newPolicy.validityMs < oldPolicy.validityMs:
     return Opt.none(seq[Address])
   let oldProj = projectExecRules(oldPolicy)
@@ -2111,7 +2162,7 @@ proc computeAffectedExecutions*(
       if pr.kind == rkAllow:
         if added and pr.commitment.isNone:
           continue
-        if not ids.addUnheld(others, pr):
+        if not ids.addUnheld(others, pr, grouped):
           return Opt.none(seq[Address])
         continue
       # [RDC-F1] `lcn.ap_permission` has no target selector; a permission deny
@@ -2148,7 +2199,7 @@ proc doReplacePolicy(ca: var Ca, bytes: seq[byte]): Result[uint64, string] =
     return ok(ca.revision)
   let now = ca.now
   let saved = (ca.policy, ca.revision, ca.changedAt, ca.policyRecords, ca.nextSeq)
-  let affected = computeAffectedExecutions(saved[0], p, ca.runtimeId)
+  let affected = computeAffectedExecutions(saved[0], p, ca.runtimeId, ca.grouped)
   let previous = ca.revision
   ca.policy = p
   ca.revision = previous + 1
@@ -2248,6 +2299,7 @@ proc open(
 ): Result[void, string] =
   ca.sh = sh
   ca.cfg = cfg
+  ca.grouped = Opt.some(initHashSet[GroupedExecution]())
   ca.profile = build(cfg.profile)
   ca.policy = ?loadPolicy(cfg.policy, ca.profile, cfg.runtimeId)
   let entropy = if cfg.entropy == nil: systemEntropy else: cfg.entropy

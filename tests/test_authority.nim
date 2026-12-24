@@ -4790,15 +4790,6 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
       @[wide(execPattern(two))],
       @[wide(execPattern(two)), allowRule(anyone(), @[execPattern()], retain)],
     ) == Unknown
-    # A host group less.
-    check affectedBy(
-      @[wide(execPattern(groups = @["g1", "g2"]))],
-      @[wide(execPattern(groups = @["g1"]))],
-    ) == Unknown
-    check affectedBy(
-      @[wide(execPattern(two, groups = @["g1", "g2"]))],
-      @[wide(execPattern(two, groups = @["g1"]))],
-    ) == only("m-a", "m-c")
     # A deny rule, added or removed.
     for added in [true, false]:
       for (_, targets, expected) in [
@@ -4815,6 +4806,69 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
     check affectedBy(
       @[wide(execPattern(two))], @[wide(execPattern())], (60_000'u64, 30_000'u64)
     ) == Unknown
+
+  test "[SPEC CA §8 l.945-947] a host group less ends the executions the authority allowed in it, and no other; past the bound of what it remembers, every one":
+    let
+      ambient = permPattern(HostAmbient)
+      b = on("m-b")
+    proc policyWith(groups: seq[string], targets = anyone()): seq[byte] =
+      var scopes = @[execPattern(targets), ambient]
+      if groups.len > 0:
+        scopes.add(execPattern(targets, groups = groups))
+      policyBytes(@[allowRule(b, scopes)])
+
+    proc startIn(instance, module, group: string): seq[Scope] =
+      var me = ModuleExecutionScope(
+        runtime: Rt,
+        module: module,
+        instance: Opt.some(instance),
+        actions: @[MeAction(kind: MeActionKind.Start)],
+        modes: Opt.some(@[ExecMode(kind: ExecModeKind.Local_transport)]),
+        placements: Opt.some(@[Placement(kind: PlacementKind.Process)]),
+      )
+      if group.len > 0:
+        me.host_groups = Opt.some(@[group])
+      result = @[toScope(me), permAmbient()]
+      sortSet(result)
+
+    for limit in [4_096, 1]:
+      checkpoint "remembered: " & $limit
+      var e = open(
+        policyWith(@["g1", "g2"]),
+        limits = AuthorityLimits(groupedExecutions: limit),
+        profile = testProfile,
+      )
+      check e.evaluate("m-b", startIn("m-b", "beta", "")).decisionOf.allowed
+      check e.evaluate("m-b", startIn("m-a", "alpha", "g1")).decisionOf.allowed
+      check e.evaluate("m-b", startIn("m-a", "alpha", "g1")).decisionOf.allowed
+      check e.evaluate("m-b", startIn("m-c", "gamma", "g2")).decisionOf.allowed
+      # A group more, and one that nothing ran in, end nothing.
+      for (_, groups, ends) in [
+        ("a third", @["g1", "g2", "g3"], only()),
+        ("without the third", @["g1", "g2"], only()),
+        ("without the second", @["g1"], only("m-c")),
+        ("without any", newSeq[string](), only("m-a")),
+      ]:
+        checkpoint $groups
+        check e.a.replacePolicy(policyWith(groups)).isOk
+        let evs = e.sink.drain()
+        check evs.len == 1
+        let grows = groups.len == 3
+        check evs[0].policy.affected_executions ==
+          (if limit == 1 and not grows: Unknown else: ends)
+      # Fewer targets as well: what ran in no group is not remembered.
+      check e.a.replacePolicy(policyWith(@["g1"])).isOk
+      check e.a.replacePolicy(policyWith(@[], subject(modules = @["alpha"]))).isOk
+      check e.sink.drain()[^1].policy.affected_executions == Unknown
+      e.close()
+
+    # Listed targets: those that ran in the group, not the rest of the list.
+    var e = open(policyWith(@["g1"], on("m-a", "m-c")), profile = testProfile)
+    check e.evaluate("m-b", startIn("m-a", "alpha", "")).decisionOf.allowed
+    check e.evaluate("m-b", startIn("m-c", "gamma", "g1")).decisionOf.allowed
+    check e.a.replacePolicy(policyWith(@[], on("m-a", "m-c"))).isOk
+    check e.sink.drain()[0].policy.affected_executions == only("m-c")
+    e.close()
 
   test "[SPEC CA §8 l.946] what `affected_executions` leaves out is allowed after the transition as before it, with no more retention: random policies and changes, every request of a small deployment":
     type
@@ -5020,6 +5074,7 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
       for r in requests(id, module):
         asked.add((address(id), r))
 
+    var grouped: HashSet[GroupedExecution]
     var proved, kept, unknown, wrong = 0
     var rules = @[rule(), rule()]
     for step in 0 ..< 400:
@@ -5029,7 +5084,22 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
         else:
           rules.changed
       let (before, after) = (policyOf(rules), policyOf(next))
-      let affected = computeAffectedExecutions(before, after, Rt)
+      # As the authority remembers them, every one allowed up to now.
+      for consumer in consumers:
+        for (target, request) in asked:
+          for s in request:
+            if s.kind == skExecution and s.me.host_groups.isSome and
+                before.outcome(consumer, request).allowed:
+              grouped.incl((target.module_instance_id, s.me.host_groups.get))
+      let affected = computeAffectedExecutions(
+        before,
+        after,
+        Rt,
+        (
+          if step mod 3 == 0: Opt.none(HashSet[GroupedExecution])
+          else: Opt.some(grouped)
+        ),
+      )
       if affected.isNone:
         inc unknown
       else:
