@@ -254,6 +254,9 @@ inside some pattern of this one rule (DECISIONS G207). An `evaluate` the rule co
 Runtime's call records, `docs/HOST-CONFIG.md` `call_audit`); the decision's commitment is the union of
 the request's, every covering rule's and every supporting grant's.
 
+The rules for the module through which an app that contains the Runtime calls others are made by a program,
+`lcn-app-config` ([APP-BRIDGE.md](APP-BRIDGE.md), which also says why each of them is needed).
+
 **`deny`.** A consumer matching `subject` is refused a request when any of `scopes` covers any
 requested scope, a permission scope included, with `code`. Deny overrides allow and every grant: rules
 have no order. A rule states one code (CA l.783-784; DECISIONS G377):

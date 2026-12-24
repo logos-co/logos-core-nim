@@ -1,0 +1,47 @@
+; logos-core-nim.app-bridge.v1 and logos-core-nim.app-provider.v1 (DECISIONS
+; G1422, G1424): the files lcn-app-config writes, each one Logos
+; deterministic-CBOR value. docs/APP-BRIDGE.md documents them. The other types
+; they name are the app configuration's (runtime/host_config.cddl) and the
+; authority policy's (authority/policy.cddl).
+
+; What an app's configuration needs for its bridge module.
+lcn.app_bridge = {
+  format: "logos-core-nim.app-bridge.v1",
+  ; for core_version (G1423)
+  core_version: tstr .size (1..64),
+  ; the source revision of the tool, where its build knew it: for people
+  ? core_revision: tstr .size (1..64),
+  ; for modules
+  module: lcn.app_module,
+  ; for the policy's rules
+  rules: [* lcn.ap_rule],
+  ; for the defaults in the orchestrator's value (lcn_orchestrator.config)
+  orchestrator_default: lcn.app_bridge_default,
+  ; for the scopes of the orchestrator's own allow rule
+  orchestrator_scope: lcn.ap_scope,
+  ; what each other Runtime's operator is asked for
+  ? operators: [* lcn.app_bridge_operator],
+}
+
+lcn.app_bridge_default = {
+  module: tstr .size (1..64),
+  instance: lcn.app_instance_id,
+}
+
+lcn.app_bridge_operator = {
+  runtime_instance_id: tstr .size 36,
+  rules: [* lcn.ap_rule],
+  ; not needed by a call: with them the facade's state stays exact
+  optional: [* lcn.ap_rule],
+}
+
+; One provider on another Runtime, written on that Runtime's side.
+lcn.app_provider = {
+  format: "logos-core-nim.app-provider.v1",
+  runtime_instance_id: tstr .size 36,
+  instance: lcn.app_instance_id,
+  ; the listener of its Runtime Control: a facade's target address
+  control: lcn.ap_remote_address,
+  ; the listener its provider is exported through
+  listener: lcn.ap_remote_address,
+}

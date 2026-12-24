@@ -101,12 +101,16 @@ when defined(posix):
             check c.pid.becomes(inherited.offUnder) == inherited.offUnder
             discard c.finish()
 
-      test "[IMPL] [IMPL-DECISION G795] lcn-pkg has no switch: off, before its first output, with the argument too":
-        let lcnPkg = buildChild(coreSrcDir / "lcn_pkg.nim", "lcn-pkg", "lcn-pkg")
-        for args in [newSeq[string](), @[AllowCoreDumpsFlag]]:
-          # It stops at its first line of output, which a full pipe holds back.
-          var c = startChild(lcnPkg, args, stuck = true)
-          check c.pid.becomes(inherited.offUnder) == inherited.offUnder
-          let (text, code) = c.finish()
-          check code != 0
-          check CoreDumpsAllowed notin text
+      test "[IMPL] [IMPL-DECISION G795] lcn-pkg and lcn-app-config have no switch: off, before its first output, with the argument too":
+        for (source, name) in [
+          ("lcn_pkg.nim", "lcn-pkg"), ("lcn_app_config.nim", "lcn-app-config")
+        ]:
+          let program = buildChild(coreSrcDir / source, name, name)
+          for args in [newSeq[string](), @[AllowCoreDumpsFlag]]:
+            checkpoint(name & " " & args.join(" "))
+            # It stops at its first line of output, which a full pipe holds back.
+            var c = startChild(program, args, stuck = true)
+            check c.pid.becomes(inherited.offUnder) == inherited.offUnder
+            let (text, code) = c.finish()
+            check code != 0
+            check CoreDumpsAllowed notin text

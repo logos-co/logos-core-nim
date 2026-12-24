@@ -491,6 +491,23 @@ let
         meta.mainProgram = "lcn-pkg";
       };
 
+      # What an app's configuration needs for its bridge module (DECISIONS G1422 to G1424;
+      # docs/APP-BRIDGE.md): run by whoever writes the app's configuration, never by the app.
+      lcnAppConfig = nimDerivation {
+        pname = "lcn-app-config";
+        version = coreVersion;
+        src = tree.nimSources;
+        buildPhase = ''
+          runHook preBuild
+          nim c -d:release -d:lcnCoreRevision=${tree.revision or ""} --outdir:build/bin ${tree.src}/lcn_app_config.nim
+          runHook postBuild
+        '';
+        installPhase = ''
+          install -Dm755 build/bin/lcn_app_config $out/bin/lcn-app-config
+        '';
+        meta.mainProgram = "lcn-app-config";
+      };
+
       # The Host Embedding C library (RUNTIME §13; TIER5-PLAN.md §8; DECISIONS G340,
       # G701): mirrors logos_core.nimble's `build_runtime_lib` in release mode and is
       # scanned automatically by `no-test-hooks` via `deployedOf packages apps`.
@@ -848,6 +865,7 @@ let
       # [stepW2-X-plan §3.2] lcn-gen re-exported from the SDK, so `nix run .#lcn-gen` keeps
       # working in core's repository.
       packages = {
+        lcn-app-config = lcnAppConfig;
         lcn-pkg = lcnPkg;
         liblogos-runtime = liblogosRuntime;
         lcn-member = lcnMember;
@@ -856,6 +874,10 @@ let
         inherit (sdk.packages.${system}) lcn-common lcn-gen;
       };
       apps = {
+        lcn-app-config = {
+          type = "app";
+          program = lib.getExe lcnAppConfig;
+        };
         lcn-pkg = {
           type = "app";
           program = lib.getExe lcnPkg;

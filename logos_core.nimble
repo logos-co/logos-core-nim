@@ -9,7 +9,8 @@ srcDir = "src"
 # dependent's suites build from the installed package.
 installExt = @["nim", "nims", "c", "h", "cddl", "exports", "map"]
 installFiles = @["logos_core/crypto/slhdsa/LICENSE", "logos_core/crypto/slhdsa/VERSION"]
-bin = @["lcn_pkg", "logos_module_host", "logos_remote"]
+bin = @["lcn_app_config", "lcn_pkg", "logos_module_host", "logos_remote"]
+namedBin["lcn_app_config"] = "lcn-app-config"
 namedBin["lcn_pkg"] = "lcn-pkg"
 namedBin["logos_module_host"] = "logos-module-host"
 

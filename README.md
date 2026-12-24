@@ -5,7 +5,7 @@
 >
 > **Clean start across the `513c8faa` / overlay contract-root changes (`Q-E` Option 1, `D33`):** Pre-upgrade Capability Authority state stores and legacy `logos.runtime_enrollment` trust files fail closed cleanly when opened against the `513c8faa` + overlay contract roots; there is no automatic store migration. Start with fresh state directories when upgrading from `release/v0.6.x`.
 
-The Logos Core Runtime engine, Module Loader, Capability Authority, reference orchestrator, Module Host (`logos-module-host`), remote transport (`logos_remote`), Package Manager (`lcn-pkg`, `liblogos_package_manager`), and Host Embedding API (`liblogos_runtime`) in Nim.
+The Logos Core Runtime engine, Module Loader, Capability Authority, reference orchestrator, Module Host (`logos-module-host`), remote transport (`logos_remote`), Package Manager (`lcn-pkg`, `liblogos_package_manager`), and Host Embedding API (`liblogos_runtime`, with `lcn-app-config` for the configuration of an app that embeds it) in Nim.
 
 Companion repositories:
 - `logos-sdk-nim`: layer-1 primitives, `lcn-gen`, module kit, `spectrace`, and shared Nix/lint tooling.
@@ -17,7 +17,7 @@ Companion repositories:
 
 ```bash
 nix flake check
-nix build .#logos-module-host .#logos-remote .#lcn-pkg
+nix build .#logos-module-host .#logos-remote .#lcn-pkg .#lcn-app-config
 nix run .#lcn-gen -- --help
 ```
 
@@ -63,6 +63,7 @@ nimble --useSystemNim regen
 - [docs/CONFORMANCE.md](docs/CONFORMANCE.md) — conformance claims and verification.
 - [docs/HOST-CONFIG.md](docs/HOST-CONFIG.md) — host configuration and orchestrator.
 - [docs/AUTHORITY-POLICY.md](docs/AUTHORITY-POLICY.md) — Capability Authority policy format.
+- [docs/APP-BRIDGE.md](docs/APP-BRIDGE.md) — the rules and entries for the module through which an app calls others (`lcn-app-config`).
 - [docs/PERMISSIONS.md](docs/PERMISSIONS.md) — permission profile.
 - [docs/REMOTE.md](docs/REMOTE.md) — remote Runtime transport (`tls-tcp`).
 - [docs/MOBILE.md](docs/MOBILE.md) — mobile embedding guide (Android and iOS), host rules, floors, limits, and module matrix.

@@ -4,7 +4,8 @@
 #
 #   windows.ps1 toolchain [-ToolDir D]   pinned Nim and MinGW-w64 into D, hashes checked, on PATH
 #   windows.ps1 setup                    Nimble's package list, then `nimble setup -l`
-#   windows.ps1 build                    `nimble build` (`lcn-pkg`, `logos-module-host`, `logos_remote`)
+#   windows.ps1 build                    `nimble build` (`lcn-pkg`, `lcn-app-config`,
+#                                        `logos-module-host`, `logos_remote`)
 #   windows.ps1 test                     `nimble test`, sharded by LCN_SHARD as on Linux and macOS;
 #                                        every suite of the shard runs, and the step fails at the
 #                                        end naming the ones that failed (LCN_KEEP_GOING, G751)
@@ -195,7 +196,7 @@ function Step-Build {
   Set-Location $Repo
   Assert-NimPin
   Invoke-Native 'nimble build' { nimble --useSystemNim build }
-  foreach ($bin in @('lcn-pkg.exe', 'logos-module-host.exe', 'logos_remote.exe')) {
+  foreach ($bin in @('lcn-pkg.exe', 'lcn-app-config.exe', 'logos-module-host.exe', 'logos_remote.exe')) {
     if (-not (Test-Path (Join-Path $Repo $bin))) {
       throw "the build did not produce $bin"
     }

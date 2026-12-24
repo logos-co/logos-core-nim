@@ -4,7 +4,7 @@
 ##
 ## **Who.** Each program calls this first, for itself, and does not rely on what
 ## it inherited: logosd, logosctl, `logos_keyholder`, `logos-module-host` before
-## it loads a module, `logos_remote` in every role, and `lcn-pkg`. A library
+## it loads a module, `logos_remote` in every role, `lcn-pkg` and `lcn-app-config`. A library
 ## never calls it, since it would change its host process: an application that
 ## embeds `liblogos_runtime` decides for itself (docs/HOST-CONFIG.md).
 ##

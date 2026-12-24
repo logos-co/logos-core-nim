@@ -1,0 +1,172 @@
+# An app's bridge module: its rules and entries
+
+An application that contains the Runtime ([HOST-CONFIG.md](HOST-CONFIG.md)) calls other modules through a
+module of its own, its **bridge**. The Host Embedding API starts and stops the Runtime, and nothing more: a
+call, a subscription and a route belong to a module. The bridge is a `direct_static` module built into the app.
+
+Two things about a bridge must name exactly the same methods and events: its code, which asks for a route, and
+the authority policy, which allows it. A difference between them gives no useful error. The route is refused,
+or it opens and each call is refused, or everything answers OK and no event ever arrives. So both are made
+from one file:
+
+| File | Made by | Read by |
+|---|---|---|
+| `MODULE.bridge` (`logos-host-bridge`) | `lcn-common bridge`, from the providers' `.lcnbd` descriptions | the SDK's generator, for the code, and `lcn-app-config` |
+| the rules file (`logos-core-nim.app-bridge.v1`) | `lcn-app-config bridge` | the app's own configuration generator |
+| a provider file (`logos-core-nim.app-provider.v1`) | `lcn-app-config provider`, on the provider's side | `lcn-app-config bridge`, for a provider on another Runtime |
+
+This page is the part of this repository: the two formats of `lcn-app-config`, where each value goes, and what
+the rules do not cover (DECISIONS G1422 to G1424). An app written in Nim calls the same functions, in
+`logos_core/orchestration/bridgeneeds`.
+
+## A provider in the app's own Runtime
+
+```bash
+lcn-app-config bridge app_bridge.bridge --instance:bridge --local:counter=counter-1 --out:app-bridge.cbor
+```
+
+`--instance` is the instance id the bridge will have. Each binding of the file takes one `--local:ALIAS=INSTANCE`,
+the instance id of its provider. The output has a value for each of these places in `lcn.app_config`:
+
+| Value | Where it goes |
+|---|---|
+| `core_version` | `core_version`. `logos_runtime_create` then refuses the configuration if the library is another version than the one the rules were made for |
+| `module` | One more entry of `modules`. Its `binding` is the module's name, the id to register the bridge's symbols under |
+| `rules` | `policy.policy.rules`, together with the app's own. The array stays sorted by encoding, without duplicates ([AUTHORITY-POLICY.md](AUTHORITY-POLICY.md)) |
+| `orchestrator_default` | `defaults` in the value of the reference orchestration module (`lcn_orchestrator.config`), after its providers' |
+| `orchestrator_scope` | One more scope of the app's allow rule for its orchestrator, sorted likewise. It is no rule of its own, because the authority covers a start and the permissions it needs from one rule only |
+
+`core_revision` is for people. Nothing compares it.
+
+**With a permission profile selected**, the bridge needs `logos-core-nim.host-ambient` as every direct module
+does ([PERMISSIONS.md](PERMISSIONS.md)). Whether an app selects a profile is its own decision, so the output
+does not have that scope: add it to the same orchestrator rule.
+
+### What the rules allow
+
+For one binding, with contract C, methods M, events E and provider P, the bridge gets, in one rule:
+
+1. the Runtime Control methods `establish_route`, `renew_route` and `close_route`, and those named with
+   `lcn-common bridge --runtime-control`;
+2. `establish-route` and `renew-route` of C on P, with the lists M, E and E. This is exactly what the bridge's
+   class asks for. An empty list allows none, and a list left out would allow any;
+3. `call` of C on P, with M;
+4. `subscribe-event` of C on P, with E;
+5. `discover` of C, for no provider by name.
+
+And P gets a rule of its own: `publish-event` of C with E.
+
+- **2, 3 and 4 are three scopes.** The authority compares every list of a request. A call names only a method, so
+  a scope that also has event lists refuses it.
+- **Without 5,** a provider that does not exist yet looks the same as one that is forbidden: `NOT_AUTHORISED` at
+  once, and not `NOT_READY`, after which an app would wait.
+- **Without P's rule** every call answers OK, the subscription too, and no event arrives. Neither side sees an
+  error. C is the *route's* contract here: if the provider's own is a later one that extends it, a rule with the
+  provider's contract allows nothing for this bridge.
+- **An interface of the provider is a binding of its own.** A route to a module's contract does not carry the
+  interfaces that the contract implements (DECISIONS G1425), so an app that uses one binds the interface's
+  description too, with the same provider: `--local:relay=relay-1 --local:pulse=relay-1`.
+- **One contract has one provider** in this version of the format. An app that uses one interface at two modules can
+  bind it for one of them only.
+
+## A provider behind a facade
+
+A provider on another Runtime is reached through an entry of the app's `remote.facades`. Two authorities decide,
+the app's and the provider's, so two operators must agree, and an address must be the same on both sides, byte
+for byte, its `profile` and `server_name` included. So nobody types one:
+
+1. **On the provider's side**, from that Runtime's own configuration:
+
+   ```bash
+   lcn-app-config provider server.cbor --instance:ledger-1 --out:ledger.provider
+   ```
+
+   The file has the Runtime's id, the instance, and two addresses: the listener of its Runtime Control, and the
+   listener the instance is exported through. With one enabled listener both are that one. With several, name them
+   with `--listener:HOST:PORT` and `--control:HOST:PORT`: a configuration cannot say which one an instance will be
+   exported through, since its provider id exists only once the Runtime runs.
+
+2. **On the app's side**, with the module name of the facade's entry and that file:
+
+   ```bash
+   lcn-app-config bridge app_bridge.bridge --instance:bridge --runtime:APP_RUNTIME_ID \
+     --facade:ledger=ledger_module,ledger.provider --out:app-bridge.cbor
+   ```
+
+   The bridge's rule then names the provider by the facade's *module*, the one name the app's Runtime has for it,
+   and has a `remote-use` scope for each of the two addresses. If the listener's is missing, the route opens and
+   its handle is refused.
+
+3. **Back on the provider's side**, its operator adds the rules that the program prints, also in the output as
+   `operators`. Each names the app's Runtime and the bridge's instance as its subject. The ones in `optional` are
+   not needed for a call. They let the app's Runtime read the provider's state (`describe_provider`,
+   `list_modules`), so that the facade's state stays exact.
+   Leave out a rule that the policy already has: two bridges that use one provider's events ask for the same rule
+   P, and a policy that has a rule twice does not load.
+
+**Know this about the module's name:** a rule that names the provider by the facade's module holds for every
+provider of that module in the app's Runtime. If the app also has an instance of it, the bridge may use that one too.
+
+**What these rules do not cover:**
+
+- *Another listener.* If the provider's operator adds, removes or changes one, make the provider file again and
+  the rules after it. A route may use a listener the app has no rule for, and the app is then refused.
+- *A provider that the other Runtime only passes on*, a facade of its own. The app would need `remote-use` for
+  the third Runtime, and that one's operator a rule for the app.
+- *Open Admission.* `lcn-common bridge` knows the reach `open-admission`, and this version makes no rules for it.
+
+## Schema
+
+`src/logos_core/orchestration/app_bridge.cddl`. The types named `lcn.app_*` that are not here are the host
+configuration's ([HOST-CONFIG.md](HOST-CONFIG.md)), and `lcn.ap_*` the authority policy's
+([AUTHORITY-POLICY.md](AUTHORITY-POLICY.md)). Each file is one Logos deterministic-CBOR value.
+
+```cddl
+; logos-core-nim.app-bridge.v1 and logos-core-nim.app-provider.v1 (DECISIONS
+; G1422, G1424): the files lcn-app-config writes, each one Logos
+; deterministic-CBOR value. docs/APP-BRIDGE.md documents them. The other types
+; they name are the app configuration's (runtime/host_config.cddl) and the
+; authority policy's (authority/policy.cddl).
+
+; What an app's configuration needs for its bridge module.
+lcn.app_bridge = {
+  format: "logos-core-nim.app-bridge.v1",
+  ; for core_version (G1423)
+  core_version: tstr .size (1..64),
+  ; the source revision of the tool, where its build knew it: for people
+  ? core_revision: tstr .size (1..64),
+  ; for modules
+  module: lcn.app_module,
+  ; for the policy's rules
+  rules: [* lcn.ap_rule],
+  ; for the defaults in the orchestrator's value (lcn_orchestrator.config)
+  orchestrator_default: lcn.app_bridge_default,
+  ; for the scopes of the orchestrator's own allow rule
+  orchestrator_scope: lcn.ap_scope,
+  ; what each other Runtime's operator is asked for
+  ? operators: [* lcn.app_bridge_operator],
+}
+
+lcn.app_bridge_default = {
+  module: tstr .size (1..64),
+  instance: lcn.app_instance_id,
+}
+
+lcn.app_bridge_operator = {
+  runtime_instance_id: tstr .size 36,
+  rules: [* lcn.ap_rule],
+  ; not needed by a call: with them the facade's state stays exact
+  optional: [* lcn.ap_rule],
+}
+
+; One provider on another Runtime, written on that Runtime's side.
+lcn.app_provider = {
+  format: "logos-core-nim.app-provider.v1",
+  runtime_instance_id: tstr .size 36,
+  instance: lcn.app_instance_id,
+  ; the listener of its Runtime Control: a facade's target address
+  control: lcn.ap_remote_address,
+  ; the listener its provider is exported through
+  listener: lcn.ap_remote_address,
+}
+```

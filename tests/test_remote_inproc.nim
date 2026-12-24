@@ -33,7 +33,9 @@ when defined(posix):
   import ../src/logos_core/testing/kit/vault_impl
   import ../src/logos_core/testing/generated/[vault_module_calls, vault_module_types]
   from ../src/logos_core/transport/tls/mldsa65 import toPkcs8
-  import ./support/[closingrt, requirelog, roomytransport, tcptimes]
+  from logos_sdk_common/codegen/describe import described
+  from ../src/logos_core/authority/scopes import sortSet
+  import ./support/[bridgepolicy, closingrt, requirelog, roomytransport, tcptimes]
   from logos_sdk_common/testing/hosttools import deviceTarget, skipWithout
   when not deviceTarget:
     # [G1200] the refresh cap's case only: the scripted target is built for the
@@ -537,7 +539,7 @@ when defined(posix):
     runtimeRegisterBinding(rt, addr b).ec
 
   proc startInProcRuntime(
-      c: LcnAppConfig, withMeter = false, withVault = false
+      c: LcnAppConfig, withMeter = false, withVault = false, withBridge = false
   ): tuple[rt: ptr LogosRuntimeHandle, rc: ptr LogosRuntimeControlBinding] =
     var rt: ptr LogosRuntimeHandle
     let cr = createRaw(c, rt)
@@ -558,6 +560,12 @@ when defined(posix):
       if r3 != ecOk:
         echo "startInProcRuntime: register vault failed: ", r3
         raise newException(ValueError, "register vault failed: " & $r3)
+    if withBridge:
+      # as the entry of `bridgeNeeds` names it: the binding is the module's name
+      let r4 = registerBinding(rt, ClientModule, clientStaticSymbols())
+      if r4 != ecOk:
+        echo "startInProcRuntime: register bridge failed: ", r4
+        raise newException(ValueError, "register bridge failed: " & $r4)
     let sr = runtimeStart(rt)
     if sr.ec != ecOk:
       let sm =
@@ -3005,6 +3013,619 @@ when defined(posix):
         proc(): bool =
           remoteRouteEndsForTests(rtA) == 0
       )
+
+  # ========================================================================================
+  # Suite 7: What an app's bridge needs for a provider behind a facade (G1422, G1424)
+  # ========================================================================================
+
+  # The bridge is this file's client module on the entry `bridgeNeeds` returns, in the app's
+  # Runtime (A), and its provider is B's. A's policy has the function's rules, B's has those
+  # the function makes for B's operator, and B's addresses come from the provider file made
+  # from B's own configuration. A case that shows what goes wrong edits the function's result.
+
+  type
+    BridgeCase = object
+      bindings: seq[BridgeBinding]
+      two: bool
+        ## B's provider is exported through another listener than Runtime Control's
+      serverName: string ## in the address of B's listener
+      optional: bool ## B's operator adds the optional rules too
+      validityMs: uint64
+      edit: proc(n: var LcnAppBridge)
+      beside: bool ## a second bridge in the app, with what the function gives for it
+
+    Bridged = object
+      app, provider: ptr LogosRuntimeHandle
+      bridge, beside: ptr LogosRuntimeControlBinding
+      rules: seq[LcnApRule] ## of the app's Runtime
+
+  const
+    BridgeId = "bridge"
+    BesideId = "bridge-2"
+    Validity = 600_000'u64
+  let
+    farMeter = bound("meter=x,reach=facade", described(meterSet))
+    farVault = bound("vault=x,reach=facade", described(vaultSet))
+
+  proc startInst(
+      rc: ptr LogosRuntimeControlBinding, module, instance: string
+  ): ErrorCode =
+    let req = LogosNSRuntimeControlStartModuleRequest(
+      module: module, instance: Opt.some(instance)
+    )
+    rcCall(rc, "start_module", encode(req).tryGet).code
+
+  proc addressOf(port: uint16, serverName: string): LcnRtRemoteListenerAddress =
+    result = cfgTlsAddr(port)
+    if serverName.len > 0:
+      result.arm_lcn_Rt_tls_tcp_runtime_address.server_name = Opt.some(serverName)
+
+  proc placeOf(b: BridgeBinding): tuple[module, instance: string] =
+    if b.contract == vaultRoot:
+      (VaultModule, VaultId)
+    else:
+      (MeterModule, MeterId)
+
+  var lastControlPort = 0'u16 ## of B's Runtime Control listener in the latest `up`
+
+  proc down(w: Bridged) =
+    stopAndDestroy(w.app)
+    stopAndDestroy(w.provider)
+
+  proc up(tag: string, c: BridgeCase): Bridged =
+    resetClients()
+    let
+      dir = caseDir(tag)
+      controlPort = freePort()
+      listenerPort =
+        if c.two:
+          freePort()
+        else:
+          controlPort
+      control = addressOf(controlPort, c.serverName)
+      through = addressOf(listenerPort, c.serverName)
+      withVault = c.bindings.anyIt(it.contract == vaultRoot)
+    lastControlPort = controlPort
+    var listeners = @[
+      LcnRcRemoteListenerRecord(
+        address: control, enabled: true, runtime_control_enabled: true
+      )
+    ]
+    if c.two:
+      listeners.add(
+        LcnRcRemoteListenerRecord(
+          address: through, enabled: true, runtime_control_enabled: false
+        )
+      )
+    sortSet(listeners)
+    var providerConfig = makeRuntimeConfig(
+      dir / "provider",
+      partyB,
+      buildSnapshot([partyA]),
+      writeKeyFile(dir / "provider", partyB),
+      policyOf(@[]), # until the rules for this Runtime's operator are made
+      listeners = listeners,
+      withMeter = true,
+      withVault = withVault,
+      facadeBounds = true,
+    )
+
+    var
+      providers: seq[BridgeProvider]
+      facades: seq[LcnAppRemoteFacade]
+    for b in c.bindings:
+      let (module, instance) = placeOf(b)
+      let file = providerOf(
+        providerConfig,
+        instance,
+        listener = (if c.two: "127.0.0.1:" & $listenerPort else: ""),
+      ).tryGet
+      providers.add(facadeProvider(b.alias, module, file))
+      facades.add(
+        LcnAppRemoteFacade(
+          provider: "remote-" & b.alias,
+          module: module,
+          primary_contract: SchemaCommitment(schema_root: @(b.contract)),
+          target: LcnAppRemoteFacadeTarget(
+            runtime_instance_id: partyB.id, address: control, module: Opt.some(module)
+          ),
+          started: Opt.some(true),
+        )
+      )
+    proc needsOf(instance: string): LcnAppBridge =
+      bridgeNeeds(
+        makeBridge(ClientModule, c.bindings, @[]).tryGet,
+        BridgePlace(instance: instance, runtime: partyA.id, providers: providers),
+      ).tryGet
+
+    var needs = needsOf(BridgeId)
+    if c.edit != nil:
+      c.edit(needs)
+    var bridges = @[needs]
+    if c.beside:
+      bridges.add(needsOf(BesideId))
+
+    let validity = if c.validityMs > 0: c.validityMs else: Validity
+    var operatorRules: seq[LcnApRule]
+    for n in bridges:
+      let asked = n.operators.get[0]
+      doAssert asked.runtime_instance_id == partyB.id
+      for r in asked.rules & (if c.optional: asked.optional else: @[]):
+        # Two bridges ask for the same rule for the publisher; a policy has it once.
+        if not operatorRules.anyIt(toCbor(it) == toCbor(r)):
+          operatorRules.add(r)
+    providerConfig.policy.arm_Capability_authority.policy = policyOf(
+      operatorRules & orchestratorRule(OrchId, @[mayStart(@[MeterId, VaultId])], @[]),
+      validity,
+    )
+    let (rtB, rcB) =
+      startInProcRuntime(providerConfig, withMeter = true, withVault = withVault)
+    result.provider = rtB
+    for b in c.bindings:
+      let (module, instance) = placeOf(b)
+      doAssert startInst(rcB, module, instance) == ecOk
+      let exported = rcCall(
+        rcB,
+        "set_provider_export",
+        encode(
+          LogosNSRuntimeControlSetProviderExportRequest(
+            `export`: LogosNSRuntimeControlProviderExportRecord(
+              listener:
+                LogosNSRuntimeRemoteListenerAddress.fromCbor(toCbor(through)).tryGet,
+              provider: LogosNSRuntimeModuleProviderAddress(
+                provider: providerIdOf(rcB, instance)
+              ),
+              enabled: true,
+            )
+          )
+        ).tryGet,
+      )
+      doAssert exported.code == ecOk, exported.msg
+
+    result.rules =
+      bridges.mapIt(it.rules).concat &
+      orchestratorRule(OrchId, @[], bridges.mapIt(it.orchestrator_scope))
+    var appConfig = makeRuntimeConfig(
+      dir / "app",
+      partyA,
+      buildSnapshot([partyB]),
+      writeKeyFile(dir / "app", partyA),
+      policyOf(result.rules, validity),
+      facades = facades,
+      facadeBounds = true,
+    )
+    appConfig.core_version = Opt.some(needs.core_version)
+    for n in bridges:
+      appConfig.modules.add(n.module)
+    let (rtA, rcA) = startInProcRuntime(appConfig, withBridge = true)
+    result.app = rtA
+    for i, n in bridges:
+      let d = n.orchestrator_default
+      doAssert startInst(rcA, d.module, d.instance) == ecOk
+      let rc = lastClientRc()
+      doAssert rc != rcA
+      if i == 0:
+        result.bridge = rc
+      else:
+        result.beside = rc
+    withLock meterEvCap.lock:
+      meterEvCap.count = 0
+
+  func asks(b: BridgeBinding): LogosNSRuntimeControlRouteAccess =
+    ## What the bridge's class asks for: exactly its file's lists, all three.
+    LogosNSRuntimeControlRouteAccess(
+      methods: Opt.some(b.methods.mapIt(@it)),
+      publish_events: Opt.some(b.events.mapIt(@it)),
+      subscribe_events: Opt.some(b.events.mapIt(@it)),
+    )
+
+  proc opens(
+      rc: ptr LogosRuntimeControlBinding, b: BridgeBinding, key = "k"
+  ): tuple[code: ErrorCode, route: string] =
+    ## Again while the answer is NOT_READY, which a facade gives until its Runtime has
+    ## reached the provider's; at once with any other.
+    let until = getMonoTime() + initDuration(seconds = 20 * Slow)
+    var n = 0
+    while true:
+      inc n
+      let r = establishOn(rc, key & "-" & $n, b.contract, access = b.asks)
+      if r.code == ecOk:
+        return (r.code, r.resp.routes[0].route)
+      if r.code != ecNotReady or getMonoTime() > until:
+        return (r.code, "")
+      sleep(250)
+
+  proc opens(
+      w: Bridged, b: BridgeBinding, key = "k"
+  ): tuple[code: ErrorCode, route: string] =
+    w.bridge.opens(b, key)
+
+  proc handleOf(
+      rc: ptr LogosRuntimeControlBinding,
+      route: string,
+      h: var LogosRouteHandle,
+      b = farMeter,
+  ): ErrorCode =
+    let schema = if b.contract == vaultRoot: vaultSchemaBytes else: meterSchemaBytes
+    materializeOn(rc, route, b.contract, schema, h).code
+
+  proc handleOf(
+      w: Bridged, route: string, h: var LogosRouteHandle, b = farMeter
+  ): ErrorCode =
+    w.bridge.handleOf(route, h, b)
+
+  proc renews(rc: ptr LogosRuntimeControlBinding, route, key: string): ErrorCode =
+    let req = LogosNSRuntimeControlRenewRouteRequest(route: route, request_key: key)
+    rcCall(rc, "renew_route", encode(req).tryGet).code
+
+  proc denyingRuntime(rules: seq[LcnApRule], instance, runtime: string): LcnApRule =
+    ## A deny of every use of `runtime`, for the subject of `instance`'s own rule.
+    let there = LcnApScope(
+      kind: LcnApScopeKind.lcn_Ap_runtime_control,
+      arm_lcn_Ap_runtime_control: LcnApRuntimeControl(runtimes: Opt.some(@[runtime])),
+    )
+    for r in rules:
+      if r.arm_lcn_Ap_allow.subject.instances == Opt.some(@[instance]):
+        return r.denying(@[there])
+    raiseAssert "no rule for " & instance
+
+  proc reads(h: var LogosRouteHandle, channel = 1'u32): ErrorCode =
+    callRoute(addr h, "read", encode(MeterReadRequest(channel: channel)).tryGet).code
+
+  proc subscribes(h: var LogosRouteHandle): ErrorCode =
+    var id: LogosSubscriptionId
+    ErrorCode(
+      h.vtable.subscribe(addr h, MeterChangedEventName, onMeterChanged, nil, addr id).code
+    )
+
+  proc eventsAre(n: int): bool =
+    withLock meterEvCap.lock:
+      result = meterEvCap.count >= n
+
+  proc arrives(n: int): bool =
+    waitUntil(
+      proc(): bool =
+        eventsAre(n)
+    )
+
+  const PublishingChannel = 15'u32
+
+  proc uses(n: LcnAppBridge): seq[LcnApScope] =
+    for r in n.rules:
+      for s in r.arm_lcn_Ap_allow.scopes:
+        if s.kind == LcnApScopeKind.lcn_Ap_remote_use:
+          result.add(s)
+
+  suite "app bridge: the rules for a provider behind a facade (DECISIONS G1422, G1424)":
+    test "[IMPL-DECISION G1424] one address: a route, a call, an event, a renewal and the close, and no more; the optional rules are not needed":
+      for optional in [false, true]:
+        let w = up("bridge", BridgeCase(bindings: @[farMeter], optional: optional))
+        defer:
+          w.down()
+        let r = w.opens(farMeter)
+        require r.code == ecOk
+        var h: LogosRouteHandle
+        require w.handleOf(r.route, h) == ecOk
+        let echoed =
+          callRoute(addr h, "read", encode(MeterReadRequest(channel: 18'u32)).tryGet)
+        require echoed.code == ecOk
+        let caller = MeterReadResponse.decode(echoed.bytes).tryGet
+        check caller.label == BridgeId
+        check caller.reading.label == Opt.some(partyA.id)
+        check h.subscribes == ecOk
+        check h.reads(PublishingChannel) == ecOk
+        check arrives(1)
+        check rcCall(
+          w.bridge,
+          "renew_route",
+          encode(
+            LogosNSRuntimeControlRenewRouteRequest(route: r.route, request_key: "ren")
+          ).tryGet,
+        ).code == ecOk
+        check h.reads == ecOk
+        # A request without lists asks for everything, which no rule allows.
+        check establishOn(w.bridge, "wide", meterRoot).code == ecNotAuthorised
+        check rcCall(
+          w.bridge,
+          "list_modules",
+          encode(LogosNSRuntimeControlListModulesRequest()).tryGet,
+        ).code == ecNotAuthorised
+        check rcCall(
+          w.bridge,
+          "close_route",
+          encode(LogosNSRuntimeControlCloseRouteRequest(route: r.route)).tryGet,
+        ).code == ecOk
+        h.vtable.release(addr h)
+
+    test "[IMPL-DECISION G1424] two addresses: both are needed. Without the listener's the route opens and its handle is refused; without Runtime Control's there is no route":
+      type Left = enum
+        leftNone
+        leftListener
+        leftControl
+
+      for left in Left:
+        checkpoint($left)
+        let w = up(
+          "bridge-two",
+          BridgeCase(
+            bindings: @[farMeter],
+            two: true,
+            optional: true,
+            edit: proc(n: var LcnAppBridge) =
+              doAssert n.uses.len == 2
+              if left == leftNone:
+                return
+              n.rules = n.rules.withScopes(
+                proc(s: LcnApScope): seq[LcnApScope] =
+                  let isUse = s.kind == LcnApScopeKind.lcn_Ap_remote_use
+                  if isUse and
+                      (
+                        s.arm_lcn_Ap_remote_use.binding.address.arm_Tls_tcp.port ==
+                        lastControlPort
+                      ) == (left == leftControl):
+                    @[]
+                  else:
+                    @[s]
+              )
+              doAssert(n.uses.len == 1),
+          ),
+        )
+        defer:
+          w.down()
+        let r = w.opens(farMeter)
+        if left == leftControl:
+          check r.code == ecNotAuthorised
+          continue
+        require r.code == ecOk
+        var h: LogosRouteHandle
+        let m = w.handleOf(r.route, h)
+        if left == leftListener:
+          check m == ecNotAuthorised
+          continue
+        require m == ecOk
+        check h.reads == ecOk
+        check h.subscribes == ecOk
+        check h.reads(PublishingChannel) == ecOk
+        check arrives(1)
+        h.vtable.release(addr h)
+
+    test "[IMPL-DECISION G1424] what looks like the same rule and is not: runtime-control for the provider's Runtime, the host in another spelling, the provider by an instance, and beside it a deny of the address or of the provider's Runtime":
+      let edits: seq[(string, proc(n: var LcnAppBridge))] = @[
+        (
+          "runtime-control with runtimes in place of remote-use",
+          proc(n: var LcnAppBridge) =
+            n.rules = n.rules.withScopes(
+              proc(s: LcnApScope): seq[LcnApScope] =
+                if s.kind == LcnApScopeKind.lcn_Ap_remote_use:
+                  @[
+                    LcnApScope(
+                      kind: LcnApScopeKind.lcn_Ap_runtime_control,
+                      arm_lcn_Ap_runtime_control:
+                        LcnApRuntimeControl(runtimes: Opt.some(@[partyB.id])),
+                    )
+                  ]
+                else:
+                  @[s]
+            ),
+        ),
+        (
+          "localhost",
+          proc(n: var LcnAppBridge) =
+            n.rules = n.rules.withScopes(
+              proc(s: LcnApScope): seq[LcnApScope] =
+                var x = s
+                if s.kind == LcnApScopeKind.lcn_Ap_remote_use:
+                  x.arm_lcn_Ap_remote_use.binding.address.arm_Tls_tcp.host = "localhost"
+                @[x]
+            ),
+        ),
+        (
+          "the facade's own id as an instance",
+          proc(n: var LcnAppBridge) =
+            n.rules =
+              n.rules.naming(LcnApSelector(instances: Opt.some(@["remote-meter"]))),
+        ),
+        (
+          "the provider's instance on its own Runtime",
+          proc(n: var LcnAppBridge) =
+            n.rules = n.rules.naming(LcnApSelector(instances: Opt.some(@[MeterId]))),
+        ),
+        (
+          "a runtime-control deny for the provider's Runtime (G1395)",
+          proc(n: var LcnAppBridge) =
+            n.rules.add(n.rules.denyingRuntime(BridgeId, partyB.id)),
+        ),
+        (
+          "a remote-use deny",
+          proc(n: var LcnAppBridge) =
+            for r in n.rules:
+              if r.arm_lcn_Ap_allow.subject.instances == Opt.some(@[BridgeId]):
+                n.rules.add(r.denying(n.uses))
+                break
+          ,
+        ),
+      ]
+      for (what, edit) in edits:
+        checkpoint(what)
+        let w = up(
+          "bridge-near", BridgeCase(bindings: @[farMeter], optional: true, edit: edit)
+        )
+        check w.opens(farMeter).code == ecNotAuthorised
+        w.down()
+
+    test "[IMPL-DECISION G1395] a runtime-control deny that names the provider's Runtime and arrives live ends the denied bridge's route through the facade and refuses it a new one; a bridge that the deny leaves out keeps its route and opens another through the same facade":
+      let w = up(
+        "bridge-denied",
+        BridgeCase(bindings: @[farMeter], two: true, optional: true, beside: true),
+      )
+      defer:
+        w.down()
+      var
+        routes: array[2, string]
+        handles: array[2, LogosRouteHandle]
+      for i, rc in [w.bridge, w.beside]:
+        let r = rc.opens(farMeter)
+        require r.code == ecOk
+        routes[i] = r.route
+        require rc.handleOf(r.route, handles[i]) == ecOk
+        check handles[i].subscribes == ecOk
+      check handles[1].reads(PublishingChannel) == ecOk
+      check arrives(2) # one for each bridge
+
+      let denied = policyOf(w.rules & w.rules.denyingRuntime(BridgeId, partyB.id))
+      require runtimeReplacePolicy(w.app, encode(denied).tryGet).isOk
+      check waitUntil(
+        proc(): bool =
+          handles[0].reads == ecNotAuthorised
+      )
+      check w.bridge.renews(routes[0], "late") == ecNotAuthorised
+      check w.bridge.opens(farMeter, "again").code == ecNotAuthorised
+
+      check handles[1].reads(PublishingChannel) == ecOk
+      check arrives(3)
+      # [IMPL] The denied bridge's subscription has ended: a time in which an event that
+      # was sent has always arrived.
+      sleep(1_500)
+      check not eventsAre(4)
+      check w.beside.renews(routes[1], "ren") == ecOk
+      let more = w.beside.opens(farMeter, "more")
+      require more.code == ecOk
+      var h: LogosRouteHandle
+      require w.beside.handleOf(more.route, h) == ecOk
+      check h.reads == ecOk
+      h.vtable.release(addr h)
+      for h in handles.mitems:
+        h.vtable.release(addr h)
+
+    test "[IMPL-DECISION G1424] the provider's Runtime decides for itself: without its publish rule no event arrives, with one scope for all its calls are refused, and without the route's scope there is no route":
+      type Left = enum
+        noPublish
+        oneScope
+        noRoute
+
+      for left in Left:
+        checkpoint($left)
+        let w = up(
+          "bridge-operator",
+          BridgeCase(
+            bindings: @[farMeter],
+            optional: true,
+            edit: proc(n: var LcnAppBridge) =
+              var o = n.operators.get
+              o[0].rules =
+                case left
+                of noPublish:
+                  o[0].rules.without(LcnApActionKind.Publish_event)
+                of oneScope:
+                  o[0].rules.merged
+                of noRoute:
+                  o[0].rules.without(LcnApActionKind.Establish_route)
+              n.operators = Opt.some(o),
+          ),
+        )
+        defer:
+          w.down()
+        let r = w.opens(farMeter)
+        if left == noRoute:
+          check r.code == ecNotAuthorised
+          continue
+        require r.code == ecOk
+        var h: LogosRouteHandle
+        require w.handleOf(r.route, h) == ecOk
+        if left == oneScope:
+          check h.reads == ecNotAuthorised
+          check h.subscribes == ecNotAuthorised
+        else:
+          check h.subscribes == ecOk
+          check h.reads(PublishingChannel) == ecOk
+          # [IMPL] Nothing says that no event will come, so this is a time in which one
+          # that was sent has always arrived.
+          sleep(1_500)
+          check not eventsAre(1)
+        h.vtable.release(addr h)
+
+    test "[IMPL-DECISION G1424] a listener's server_name is part of its address: the rules carry it, and rules without it allow nothing":
+      for i in 0 .. 1:
+        let named = i == 0
+        let w = up(
+          "bridge-name",
+          BridgeCase(
+            bindings: @[farMeter],
+            optional: true,
+            serverName: "runtime.example",
+            edit: proc(n: var LcnAppBridge) =
+              if not named:
+                n.rules = n.rules.withScopes(
+                  proc(s: LcnApScope): seq[LcnApScope] =
+                    var x = s
+                    if s.kind == LcnApScopeKind.lcn_Ap_remote_use:
+                      x.arm_lcn_Ap_remote_use.binding.address.arm_Tls_tcp.server_name =
+                        Opt.none(string)
+                    @[x]
+                )
+            ,
+          ),
+        )
+        defer:
+          w.down()
+        let r = w.opens(farMeter)
+        if not named:
+          check r.code == ecNotAuthorised
+          continue
+        require r.code == ecOk
+        var h: LogosRouteHandle
+        require w.handleOf(r.route, h) == ecOk
+        check h.reads == ecOk
+        h.vtable.release(addr h)
+
+    test "[IMPL-DECISION G1421] a contract with marked methods: its binding leaves them out and opens, beside another provider of the same Runtime":
+      check farVault.methods.len == 1 # `peek`, the one that marks nothing
+      let w = up("bridge-marked", BridgeCase(bindings: @[farMeter, farVault]))
+      defer:
+        w.down()
+      let v = w.opens(farVault, "v")
+      require v.code == ecOk
+      var h: LogosRouteHandle
+      require w.handleOf(v.route, h, farVault) == ecOk
+      check callRoute(addr h, "peek", encode(VaultPeekRequest(slot: 0'u32)).tryGet).code ==
+        ecOk
+      let store = VaultStoreRequest(slot: 0'u32, secret: @[byte 1, 2, 3, 4])
+      check callRoute(addr h, "store", encode(store).tryGet).code != ecOk
+      h.vtable.release(addr h)
+      let m = w.opens(farMeter, "m")
+      require m.code == ecOk
+      var g: LogosRouteHandle
+      require w.handleOf(m.route, g) == ecOk
+      check g.reads == ecOk
+      g.vtable.release(addr g)
+
+    test "[IMPL-DECISION G1424] a bridge that only listens through a facade keeps its handle and subscription over several validities":
+      # [IMPL] 6 s, above the 5 s that the bridge's class supports.
+      let w = up(
+        "bridge-listens",
+        BridgeCase(bindings: @[farMeter], two: true, optional: true, validityMs: 6_000),
+      )
+      defer:
+        w.down()
+      let r = w.opens(farMeter)
+      require r.code == ecOk
+      var h: LogosRouteHandle
+      require w.handleOf(r.route, h) == ecOk
+      check h.subscribes == ecOk
+      for i in 1 .. 5:
+        sleep(3_000)
+        check rcCall(
+          w.bridge,
+          "renew_route",
+          encode(
+            LogosNSRuntimeControlRenewRouteRequest(
+              route: r.route, request_key: "ren-" & $i
+            )
+          ).tryGet,
+        ).code == ecOk
+        check h.reads(PublishingChannel) == ecOk
+        check arrives(i)
+      h.vtable.release(addr h)
 
   for p in [partyA, partyB, partyC, partyUnenrolled, partyExpired]:
     p.free()

@@ -137,9 +137,12 @@ const hostConfigTypesPath* = "src/logos_core/runtime/host_config_types.nim"
 
 proc generatedHostConfigTypes*(): Result[string, string] =
   ## The host configuration format's types (`logos-core-nim.app-config.v1`,
-  ## G76), for the host layer.
+  ## G76), for the host layer, with those of the files `lcn-app-config` writes
+  ## (G1422), which hold parts of a configuration.
   try:
-    let set = ?acceptContractSet(hostConfigDocument(), [], [], AcceptOptions())
+    let set = ?acceptContractSet(
+      hostConfigDocument() & "\n" & readFile(appBridgePrimary), [], [], AcceptOptions()
+    )
     nimModule(
       set,
       NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "hostConfigSchema"),

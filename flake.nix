@@ -54,6 +54,8 @@
           tests = "tests";
           nimble = "logos_core.nimble";
           spec = "spec";
+          # [DECISIONS G1423] For lcn-app-config, which prints it. None for a changed tree.
+          revision = self.rev or "";
         };
       };
 

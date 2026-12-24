@@ -21,6 +21,11 @@ template coreSchemas(): string =
 template hostConfigPrimary*(): string =
   coreSchemas / "runtime" / "host_config.cddl"
 
+template appBridgePrimary*(): string =
+  ## the files `lcn-app-config` writes (G1422), whose types name the host
+  ## configuration's
+  coreSchemas / "orchestration" / "app_bridge.cddl"
+
 template policyPrimary*(): string =
   coreSchemas / "authority" / "policy.cddl"
 
