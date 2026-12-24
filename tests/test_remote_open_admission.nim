@@ -3026,7 +3026,16 @@ when defined(posix) or defined(windows):
             code == ecNotAuthorised
         )
         check seen <= {ecTransport, ecNotAuthorised}
-        check callRouteRead(addr rh, 3).code == ecNotAuthorised
+        # That answer does not wait for the route's end in the Runtime; until
+        # then its handle has only lost its connection.
+        seen = {}
+        check waitUntil(
+          proc(): bool =
+            let code = callRouteRead(addr rh, 3).code
+            seen.incl(code)
+            code == ecNotAuthorised
+        )
+        check seen <= {ecNotReady, ecNotAuthorised}
         let closed = p.c1Rc.rcCall(
           "close_route",
           encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet,
