@@ -801,7 +801,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
     # listener can be enabled (G298), so an enabled one in the configuration
     # fails the start.
     let rc = c.remote.get
-    # [G1200, G-TBD (b)] The remote handshake deadline, and how a peer that no
+    # [G1200, G1353] The remote handshake deadline, and how a peer that no
     # longer answers is noticed, for the listeners and targets of either
     # supervisor.
     var remoteTls = defaultTlsConfig()

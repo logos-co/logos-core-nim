@@ -2531,7 +2531,7 @@ when defined(posix) or defined(windows):
       c.vtable.release(addr c)
       rb.vtable.release(addr rb)
 
-    test "[IMPL-DECISION G-TBD (a)] a close_route a Mutual Runtime does not answer closes the route here: its handle and its session end, a second one is sent and says closed, and a route of another Runtime is left alone":
+    test "[IMPL-DECISION G1352] a close_route a Mutual Runtime does not answer closes the route here: its handle and its session end, a second one is sent and says closed, and a route of another Runtime is left alone":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(
         w, s, partyA, partyB, partyC, PairOpts(srcEnrolled: @[partyB, partyC])

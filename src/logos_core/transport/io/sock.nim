@@ -28,7 +28,7 @@ type
   OsError* = distinct cint ## a positive errno value
 
   TcpOption* = enum
-    ## [IMPL; G-TBD (b)] What `tcpSet` sets on a TCP socket, named as Linux names
+    ## [IMPL; G1353] What `tcpSet` sets on a TCP socket, named as Linux names
     ## it; `sock.c` and `sock_win.c` go by the position. Times are in
     ## milliseconds.
     tcKeepAlive = "SO_KEEPALIVE" ## 1: probe a silent peer

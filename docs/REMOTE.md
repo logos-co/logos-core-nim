@@ -413,12 +413,14 @@ process in the `target` role (`runtime/remotesup.nim`; `remote/target.nim`):
   target process in use meanwhile. A close that is refused or not answered by then is recorded in the
   Runtime's diagnostics, one line per stop and owning Runtime, with the count and the route but no
   ticket; that route stays ready at its owner until it expires.
-- **A `close_route` without an answer (G-TBD (a)):** a consumer's own `close_route` waits 5 s `[IMPL]` for
+- **A `close_route` without an answer (G1352):** a consumer's own `close_route` waits 5 s `[IMPL]` for
   the target, or the caller's limit if that is shorter, then fails with `TIMEOUT`. However it ends without
   an answer, the call fails and the route is closed in this Runtime: its handles and sessions end, and an
   Open Admission connection that nothing else uses is closed, so that the next `connect_remote` opens a new
   one. The target may still hold the route until it expires; the diagnostic is the one above. A second
-  `close_route` answers `closed` and asks the target again. A refusal is an answer and ends nothing.
+  `close_route` answers `closed`, and is sent again while a connection to its Runtime remains. A refusal is an
+  answer and ends nothing. An Open Admission that ends while the call is under way, for example because its
+  connection is lost, ends the route as it does without the call: `revoked`.
 - **Marked methods and dial failures:** Source-side materialization refuses any remote route whose
   permitted scope includes a marked method before opening a session (defence in depth beside target
   enforcement). Dial-side TLS handshake failures are folded and recorded by cause and verifier step,
@@ -561,7 +563,7 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | Keep-alive, on both ends of the Control connection and of its provider sessions | Silence before the first TCP probe, time between probes, and probes without an answer | `remote.keep_alive_idle_ms` (15 s), `remote.keep_alive_interval_ms` (5 s), `remote.keep_alive_probes` (3) | The connection ends; with a Control connection, its admission, routes and sessions. |
 | `unacknowledgedMs`, on both ends of the Control connection | Time that data sent may wait for the peer's system to acknowledge it | `remote.unacknowledged_ms` (30 s) | The same. |
 
-How a peer that no longer answers is noticed (G-TBD (b)):
+How a peer that no longer answers is noticed (G1353):
 
 - The peer's operating system answers the probes, not its program. A phone whose app is suspended keeps
   its admission while its system answers. One that loses its network for 30 s loses the admission, and has

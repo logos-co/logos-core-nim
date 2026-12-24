@@ -1,5 +1,5 @@
 ## What TCP was told about a peer that no longer answers, read back from this
-## process's own sockets, and a path between two of them that is gone (G-TBD (b)).
+## process's own sockets, and a path between two of them that is gone (G1353).
 
 type
   TcpEnd* = object ## One end, in this process, of a loopback connection.

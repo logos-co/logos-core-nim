@@ -119,12 +119,12 @@ type
       ## in each direction before restoring `frameLimit`/`peerFrameLimit`
       ## (`OpenFirstFrameLimit` = 8192 B for Open Admission).
     keepAliveIdleMs*: int
-      ## [IMPL; G-TBD (b)] `stream.keepAlive`: how long a connection is silent
+      ## [IMPL; G1353] `stream.keepAlive`: how long a connection is silent
       ## before the first probe
     keepAliveIntervalMs*: int ## between probes
     keepAliveProbes*: int ## probes without an answer that end the connection
     unacknowledgedMs*: int
-      ## [IMPL; G-TBD (b)] `stream.limitUnacknowledged`: how long data sent may
+      ## [IMPL; G1353] `stream.limitUnacknowledged`: how long data sent may
       ## wait for the peer's system to acknowledge it before the connection ends
     sharedLimit*: int
       ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0379); G1344] When non-zero, the
@@ -156,7 +156,7 @@ const DefaultHandshakeTimeoutMs* = 10_000
 
 const
   DefaultKeepAliveIdleMs* = 15_000
-    ## [IMPL; G-TBD (b)] A peer that no longer answers is found after 30 s: 15 s
+    ## [IMPL; G1353] A peer that no longer answers is found after 30 s: 15 s
     ## of silence and three probes 5 s apart, or 30 s without an acknowledgement.
     ## A host sets the four with `remote.keep_alive_idle_ms`,
     ## `remote.keep_alive_interval_ms`, `remote.keep_alive_probes` and

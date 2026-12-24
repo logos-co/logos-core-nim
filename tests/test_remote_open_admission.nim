@@ -2537,7 +2537,7 @@ when defined(posix) or defined(windows):
         if not released:
           rb.vtable.release(addr rb)
 
-    test "[SPEC INTERFACE l.2036] [IMPL-DECISION G-TBD (a)] a close_route the target does not answer ends within 5 s, on every path, and ends the route here: nothing holds the association, and the next connect_remote opens a new connection":
+    test "[SPEC INTERFACE l.2036] [IMPL-DECISION G1352] a close_route the target does not answer ends within 5 s, on every path, and ends the route here: nothing holds the association, and the next connect_remote opens a new connection":
       let srv = startMockOpenServer(partyB, shareControlConn = false)
       defer:
         stopMockOpenServer(srv)
@@ -2678,7 +2678,7 @@ when defined(posix) or defined(windows):
       check srv.accepts.load == conns + 1
       rb.vtable.release(addr rb)
 
-    test "[SPEC RUNTIME §7.5, §9.3.9.2] [IMPL-DECISION G-TBD (a)] an admission that expires while a close_route is under way ends its route revoked, whether the call or the admission ends first":
+    test "[SPEC RUNTIME §7.5, §9.3.9.2] [IMPL-DECISION G1352] an admission that expires while a close_route is under way ends its route revoked, whether the call or the admission ends first":
       let srv = startMockOpenServer(
         partyB, shareControlConn = false, validUntilOffsetMs = 3_000 + 2_000 * Slow
       )
@@ -2730,7 +2730,7 @@ when defined(posix) or defined(windows):
         LogosNSRuntimeControlRouteStateKind.Revoked
       rb.vtable.release(addr rb)
 
-    test "[IMPL-DECISION G-TBD (a)] a close_route that is no close_route request is refused before it is sent, so none waits without a limit":
+    test "[IMPL-DECISION G1352] a close_route that is no close_route request is refused before it is sent, so none waits without a limit":
       let srv = startMockOpenServer(partyB, shareControlConn = false)
       defer:
         stopMockOpenServer(srv)
@@ -2752,7 +2752,7 @@ when defined(posix) or defined(windows):
       check srv.requests.load == 0
       rb.vtable.release(addr rb)
 
-    test "[IMPL-DECISION G-TBD (a)] of two routes of one Open Admission association, an unanswered close_route ends its own: the other one, and the association, stay usable":
+    test "[IMPL-DECISION G1352] of two routes of one Open Admission association, an unanswered close_route ends its own: the other one, and the association, stay usable":
       let p = newOpenPair()
       defer:
         p.close()

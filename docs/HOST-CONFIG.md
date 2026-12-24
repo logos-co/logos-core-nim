@@ -268,7 +268,7 @@ lcn.app_transport = {
 ; listener or target process's start (10 s; 1000 to 600000; no effect with
 ; in_process).
 ; How a peer that no longer answers is noticed on this end of an Open Admission
-; connection (DECISIONS G-TBD (b), [IMPL]; docs/HOST-CONFIG.md): keep_alive_idle_ms
+; connection (DECISIONS G1353, [IMPL]; docs/HOST-CONFIG.md): keep_alive_idle_ms
 ; of silence before the first TCP keep-alive probe (15 s), keep_alive_interval_ms
 ; between probes (5 s), keep_alive_probes without an answer (3; 1 to 20), and, on
 ; the Control connection, unacknowledged_ms for data sent (30 s). The times are
@@ -1236,7 +1236,7 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   Two bounds of a target process stay fixed: the local leg's connect and first frame (10 s,
   `remote/leg.nim` `LegConnectMs`) and an opened session nobody connected to (60 s, `PendingLegTtlMs`).
 - **A remote peer that no longer answers** (`remote.keep_alive_idle_ms`, `remote.keep_alive_interval_ms`,
-  `remote.keep_alive_probes`, `remote.unacknowledged_ms`; DECISIONS G-TBD (b); [IMPL]). They set this
+  `remote.keep_alive_probes`, `remote.unacknowledged_ms`; DECISIONS G1353; [IMPL]). They set this
   Runtime's end of its Open Admission connections, as a provider and as a consumer; the peer's Runtime has
   its own. An absent field keeps its default; a value outside its range refuses the configuration, naming
   the range. The systems count these times in whole seconds, so they are rounded up.

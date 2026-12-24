@@ -104,7 +104,7 @@ static int received_flags(int fd) {
 int lcn_set_flags(int fd) { return set_flags(fd); }
 
 int lcn_tcp_set(int fd, int which, int value) {
-  /* [IMPL; G-TBD (b)] Sets one of sock.nim's TcpOption, by its position there.
+  /* [IMPL; G1353] Sets one of sock.nim's TcpOption, by its position there.
      Times come in milliseconds; a system that counts in seconds gets them
      rounded up. -ENOPROTOOPT: this system has no such option. A connection that
      has ended needs none, and Darwin and iOS refuse it (see lcn_accept). */

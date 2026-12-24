@@ -5149,6 +5149,72 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Status:** built (I231). Core v0.6.2, v0.6.3 and v0.7.0-rc have the fault; the fix is on the main branch only
   (owner, 2026-12-23).
 
+### G1352 — A `close_route` without an answer closes the route in this Runtime
+- **Kind:** IMPL · **Specs:** INTERFACE l.2036 (a limit ends the call as `TIMEOUT`); RUNTIME §9.3.16 (closing a
+  terminal route changes nothing), §9.3.9.3. **Reports:** N4; Fable's review of it.
+- **Decision:** a `close_route` that was sent and ended without an answer ends the route here as a success would. The
+  call itself still fails, with what ended it.
+  - **Limit:** 5 s (`CloseCallMs`), or the caller's own if it is sooner, on every way a consumer's `close_route` is
+    sent: the synchronous and the timed call, the prepared call, and the call over an Open Admission association with
+    no binding. At the limit the call is `TIMEOUT`, and the target is asked to cancel it. One that is no
+    `close_route_request` is refused `INVALID_PARAMS` and never sent. The calls the Runtime sends itself after a
+    consumer's stop keep `LastCallMs` (2 s, G573).
+  - **What counts:** the limit, a cancellation, the release of the binding, and the loss of a Mutual connection. A
+    refusal is an answer and changes nothing. A `close_route` that was never sent (the dial failed, or no decision
+    came) leaves the route.
+  - **What ends:** in the source actor the route is `closed`, its ticket is wiped and its sessions close; the engine
+    closes its record and handles after it, through the job queue. An Open Admission association that nothing else
+    uses closes with it, so the next `connect_remote` dials a new one. Other routes of the association stay.
+  - **An Open Admission that ends while the close is under way** ends the route itself, once, as without the close:
+    `revoked` when its connection is lost, its time is over or its authority is withdrawn, since RUNTIME §7.5 puts
+    `NOT_AUTHORISED` before a readiness failure; `failed` when this Runtime closes the association, as at the
+    consumer's stop. G573's line is then not written.
+  - The Runtime that owns the route may still hold it until it expires; G573's line names the route in the diagnostics.
+    A second `close_route` answers `closed`, and is sent again while a connection to its Runtime remains.
+  - The same for Mutual connections.
+- **Limits:** another call without a limit (`renew_route` over a silent connection) still waits until the connection
+  ends. The calls that a stopped facade sends over a binding that stays open have no limit of their own.
+- **Tests:** `test_remote_open_admission`, a target that takes the `close_route` and says nothing, for each way it is
+  sent and each way it ends, an admission that expires meanwhile, a `close_route` that is refused before it is sent, and
+  two routes of one association; `test_remote_source`, the Mutual connection; `openraces.nim`, an unanswered close at
+  all five waits.
+- **Status:** built with fix round 513c, N4.
+
+### G1353 — A connection whose peer no longer answers ends
+- **Kind:** IMPL · **Specs:** TRANSPORT §8.4.3.1 (l.1504 to 1506: keep-alive while a provider session depends on the
+  association; it extends no deadline), §8.6. **Reports:** N4; Fable's review of it; amends the keep-alive of PLAN-C4.
+- **Decision:** the systems' TCP finds the silent peer; nothing is added to the protocol.
+  - **Keep-alive** on both ends of an Open Admission Control connection and of its provider sessions: the first probe
+    after 15 s of silence, then every 5 s, and 3 without an answer end the connection. Before, the Control connection
+    and the listener's sessions had `SO_KEEPALIVE` with the system's times, 2 hours on most.
+  - **Unacknowledged data** ends the Control connection after 30 s, at both ends: `TCP_USER_TIMEOUT`,
+    `TCP_RXT_CONNDROPTIME` on macOS and iOS, `TCP_MAXRT` on Windows. Linux sends no probe while data waits for its
+    acknowledgement.
+  - **Provider sessions have keep-alive only.** On Linux the limit also ends a connection whose peer answers but has no
+    room for more: a consumer that took no events for longer than the limit lost its session and the events in it
+    (measured: a 5 s limit ended the writer's connection after 5.5 s, with 128,512 of 2,720,256 bytes read). macOS did
+    not end it.
+  - **Settings:** `remote.keep_alive_idle_ms`, `remote.keep_alive_interval_ms`, `remote.unacknowledged_ms` (1,000 to
+    600,000 ms) and `remote.keep_alive_probes` (1 to 20), for this Runtime's ends as a provider and as a consumer.
+  - **A socket option that the system lacks or refuses** is said once per process, and the connection goes on.
+- **What stays open:**
+  - A provider session whose path is lost with data under way ends, on Linux, only when the system gives up sending
+    (`tcp_retries2`, by its default after about 15 minutes; not measured here), or with its Control connection.
+  - A consumer that takes no events is still ended by G1344 on an Open Admission listener, when more waits for it than
+    the sockets hold: its output has to move 64 KiB every 10 s (`progressWaitMs`). That is older than this row and
+    unchanged; the test of the stalled consumer sets that limit out of the way.
+  - The peer's system answers the probes, not its Runtime: one that hangs while its system lives is not found
+    (G1352 covers the consumer's `close_route`).
+  - A Control connection whose peer's system answers but takes nothing for 30 s is ended by the limit on Linux too.
+  - Mutual connections have neither: a follow-up.
+- **Cost:** a phone that has no network for 30 s loses its admission and connects again; its radio answers a probe
+  every 15 s of silence.
+- **Tests:** `test_remote_tls`: the options read back at both ends of both kinds of connection, and none on a Mutual one;
+  a refused option; a consumer that takes nothing for four times the limit; the path gone, at either end, idle and with
+  data under way (Linux: a TCP option of the test's own socket makes both ends drop each other's segments).
+  `test_remote_facades`, the settings and their ranges; `test_remote_inproc`, that they reach the sockets.
+- **Status:** built with fix round 513c, N4.
+
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
 - **Description:** a host shares an address space with module code, so what authority it may hold
@@ -21679,6 +21745,8 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1348 | What a lost connection and a local refusal answer | IMPL | 6 |
 | G1349 | An admission that ends before its answer arrives | IMPL | 6 |
 | G1351 | A passed socket whose other end has closed is kept | IMPL | 6 |
+| G1352 | A `close_route` without an answer closes the route in this Runtime | IMPL | 6 |
+| G1353 | A connection whose peer no longer answers ends | IMPL | 6 |
 
 ---
 

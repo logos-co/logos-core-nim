@@ -195,7 +195,7 @@ type
     processStartTimeoutMs*: uint32
       ## [IMPL; G1200] a remote listener or target process's start
     keepAliveIdleMs*, keepAliveIntervalMs*, keepAliveProbes*, unacknowledgedMs*: uint32
-      ## [IMPL; G-TBD (b)] `TlsConfig`'s of the same names
+      ## [IMPL; G1353] `TlsConfig`'s of the same names
 
   ProtectedInput* = object
     ## [IMPL-DECISION G400] One instance's protected realization input: the
@@ -1135,7 +1135,7 @@ proc checkRemote(
     process_start_timeout_ms, "process_start_timeout_ms", MinProcessStartTimeoutMs,
     MaxProcessStartTimeoutMs, rc.processStartTimeoutMs,
   )
-  # [IMPL; G-TBD (b)] How a peer that no longer answers is noticed.
+  # [IMPL; G1353] How a peer that no longer answers is noticed.
   remoteTimeout(
     keep_alive_idle_ms,
     "keep_alive_idle_ms",

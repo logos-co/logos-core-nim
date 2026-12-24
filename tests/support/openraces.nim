@@ -279,7 +279,7 @@ when defined(posix) or defined(windows):
       expect code == Opt.some(ecNotReady), "an ended route was opened" & seen
       expect not state().startsWith("ready"), "an ended route has a ready record" & seen
     of ocUnanswered:
-      # [IMPL-DECISION G-TBD (a)] The engine closes its record after the call ended.
+      # [IMPL-DECISION G1352] The engine closes its record after the call ended.
       expect code == Opt.some(ecNotReady), "an ended route was opened" & seen
       expect until(
         proc(): bool =

@@ -715,7 +715,7 @@ suite "tls.signing seam":
     cfg.writeBound = 1024
     check cfg.check().isErr
 
-  test "[IMPL-DECISION G-TBD (b)] the times by which a peer that no longer answers is found keep their ranges":
+  test "[IMPL-DECISION G1353] the times by which a peer that no longer answers is found keep their ranges":
     check defaultTlsConfig().check().isOk
     for field in 0 .. 3:
       let (lo, hi) =
@@ -737,7 +737,7 @@ suite "tls.signing seam":
           cfg.keepAliveProbes = value
         check cfg.check().isOk == (value in lo .. hi)
 
-  test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G-TBD (b)] keepAlive and limitUnacknowledged set the configured times on the socket of either end, in whole seconds rounded up; an option that the system refuses is named once a process, and the connection goes on":
+  test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G1353] keepAlive and limitUnacknowledged set the configured times on the socket of either end, in whole seconds rounded up; an option that the system refuses is named once a process, and the connection goes on":
     var cfg = fastConfig()
     cfg.keepAliveIdleMs = 20_001
     cfg.keepAliveIntervalMs = 7_000
@@ -2716,7 +2716,7 @@ when defined(posix):
     waitUntil(there, 5_000)
 
   suite "tls.silent peer":
-    test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G-TBD (b)] both ends of an Open Admission Control connection and of its provider sessions have keep-alive with the configured times, and both ends of the Control connection alone the limit on unacknowledged data; a Mutual connection has neither":
+    test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G1353] both ends of an Open Admission Control connection and of its provider sessions have keep-alive with the configured times, and both ends of the Control connection alone the limit on unacknowledged data; a Mutual connection has neither":
       var cfg = fastConfig()
       cfg.keepAliveIdleMs = 21_000
       cfg.keepAliveIntervalMs = 7_000
@@ -2788,7 +2788,7 @@ when defined(posix):
       check l.said.len == 0 and d.said.len == 0
       waitFor d.core.stop()
       l.stop()
-      # [G-TBD (b)] left for later
+      # [G1353] left for later
       let ml = newBench(false, [a, b], cfg)
       let md = newDialler(false, cfg)
       md.core.spawnOpenRc(ml.openRc)
@@ -2801,7 +2801,7 @@ when defined(posix):
       waitFor md.core.stop()
       ml.stop()
 
-    test "[IMPL-DECISION G-TBD (b)] a listener or target process serves with the times of its Runtime's configuration":
+    test "[IMPL-DECISION G1353] a listener or target process serves with the times of its Runtime's configuration":
       var cfg = fastConfig()
       cfg.keepAliveIdleMs = 21_000
       cfg.keepAliveIntervalMs = 7_000
@@ -2809,7 +2809,7 @@ when defined(posix):
       cfg.unacknowledgedMs = 44_000
       check configOf(limitsOf(cfg)).get == cfg
 
-    test "[IMPL-DECISION G-TBD (b)] a socket option that the system refuses is said once by the listener, and every connection is served":
+    test "[IMPL-DECISION G1353] a socket option that the system refuses is said once by the listener, and every connection is served":
       let l = newBench(true, [], fastConfig(), admits = true)
       refuseTcpOptionForTests(Opt.some(tcUserTimeout))
       var all: seq[TlsStream]
@@ -2822,7 +2822,7 @@ when defined(posix):
         waitFor s.close()
       l.stop()
 
-    test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G-TBD (b)] a consumer that takes no events for longer than the limit on unacknowledged data keeps its provider session, and gets them all afterwards":
+    test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G1353] a consumer that takes no events for longer than the limit on unacknowledged data keeps its provider session, and gets them all afterwards":
       const Events = 2 * 1024 * 1024 ## more than the reader's end takes unread
       var cfg = fastConfig()
       cfg.progressWaitMs = 600_000 # this limit is not the one looked at (G1344)
@@ -2860,7 +2860,7 @@ when defined(posix):
       waitFor s.close()
       l.stop()
 
-    test "[IMPL-DECISION G-TBD (b)] when the path to the peer is gone, either end of an Open Admission Control connection ends within its times, idle or with data under way, and the listener's end of an idle provider session too":
+    test "[IMPL-DECISION G1353] when the path to the peer is gone, either end of an Open Admission Control connection ends within its times, idle or with data under way, and the listener's end of an idle provider session too":
       type Way = enum
         idleControl
         busyControl

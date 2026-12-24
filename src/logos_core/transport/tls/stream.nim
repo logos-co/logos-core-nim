@@ -551,7 +551,7 @@ proc profile*(s: TlsStream): string =
 # A silent peer ------------------------------------------------------------------------
 
 var optionSaid: array[TcpOption, Atomic[bool]]
-  ## [G-TBD (b)] the options this process already said it could not set
+  ## [G1353] the options this process already said it could not set
 
 when defined(lcnTestHooks):
   var refusedOptionForTests: Atomic[int] ## 1 + a `TcpOption`; 0: none
@@ -596,7 +596,7 @@ proc setOptions(s: TlsStream, options: openArray[(TcpOption, int)]): seq[string]
       )
 
 proc keepAlive*(s: TlsStream): seq[string] =
-  ## [SPEC TRANSPORT §8.4.3.1; PLAN-C4; G-TBD (b)] TCP keep-alive, for both ends
+  ## [SPEC TRANSPORT §8.4.3.1; PLAN-C4; G1353] TCP keep-alive, for both ends
   ## of an Open Admission connection: an idle one is kept up, and one whose peer
   ## no longer answers ends. Returns what to say about options that could not be
   ## set (`setOptions`).
@@ -610,7 +610,7 @@ proc keepAlive*(s: TlsStream): seq[string] =
   )
 
 proc limitUnacknowledged*(s: TlsStream): seq[string] =
-  ## [IMPL; G-TBD (b)] Ends the connection when data sent stays unacknowledged for
+  ## [IMPL; G1353] Ends the connection when data sent stays unacknowledged for
   ## `unacknowledgedMs`: Linux sends no keep-alive probe meanwhile. For a Control
   ## connection only. On Linux the limit also ends a connection whose peer
   ## answers but has no room for more, and a provider session's consumer may take

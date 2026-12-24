@@ -55,7 +55,7 @@ const
     ## whose binding is gone, at least: until the consumer's stop deadline when
     ## it stops (`keepForLast`)
   CloseCallMs = 5_000
-    ## [IMPL; G-TBD (a)] for the answer of a `close_route` that a caller waits
+    ## [IMPL; G1352] for the answer of a `close_route` that a caller waits
     ## for, at most: the caller's own limit counts if it is sooner
 
 when defined(lcnTestHooks):
@@ -171,7 +171,7 @@ type
     cancelled: bool
     closing: bool ## `closeAtTarget`'s: not cancelled at the consumer's stop
     route: string
-      ## [IMPL; G573, G-TBD (a)] the route a `close_route` names, the consumer's
+      ## [IMPL; G573, G1352] the route a `close_route` names, the consumer's
       ## or a closing call's; empty for any other call
     deadline: Opt[MonoTime]
       ## [5-7b] optional timeout for facade refresh RPCs; a `close_route`'s
@@ -1195,7 +1195,7 @@ proc closedRoute(bare: string, params: seq[byte]): string =
       result = req.get.route
 
 proc closeDeadline(caller: Opt[MonoTime]): Opt[MonoTime] =
-  ## [SPEC INTERFACE l.2036; IMPL; G-TBD (a)] When a `close_route` sent now ends
+  ## [SPEC INTERFACE l.2036; IMPL; G1352] When a `close_route` sent now ends
   ## TIMEOUT: at the caller's limit, or at this Runtime's own if that is sooner.
   let own = getMonoTime() + initDuration(milliseconds = CloseCallMs)
   Opt.some(
@@ -1925,7 +1925,7 @@ proc leaveAssoc(r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute) =
 proc closeUnanswered(
     r: RemoteSrc, st: var ActorState, consumer, targetRuntime, route: string
 ) =
-  ## [IMPL; G-TBD (a)] A `close_route` for `route` was sent and ended without an
+  ## [IMPL; G1352] A `close_route` for `route` was sent and ended without an
   ## answer: whether its Runtime closed it is unknown, and the call fails with
   ## what ended it. The route ends here, as its consumer asked and as after a
   ## success, in both records, so that nothing here is kept or given out again

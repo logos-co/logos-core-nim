@@ -648,7 +648,7 @@ when defined(posix) or defined(windows):
           require r.isErr
           check want in r.error.message
 
-    test "[IMPL-DECISION G-TBD (b)] how a peer that no longer answers is noticed: an absent field keeps its default, each end of its range is taken, and a value outside is refused with the range":
+    test "[IMPL-DECISION G1353] how a peer that no longer answers is noticed: an absent field keeps its default, each end of its range is taken, and a value outside is refused with the range":
       let root = meterContractRoot()
       proc taken(r: Result[HostConfig, ConfigError], name: string): uint32 =
         let rc = r.get.remote.get

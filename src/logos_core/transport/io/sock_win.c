@@ -1389,7 +1389,7 @@ int lcn_win_tcp_accept_nodelay(int lfd) {
 }
 
 int lcn_win_tcp_set(int fd, int which, int value) {
-  /* [IMPL; G-TBD (b)] As lcn_tcp_set (sock.c); Windows counts the times in
+  /* [IMPL; G1353] As lcn_tcp_set (sock.c); Windows counts the times in
      seconds. */
   static const int names[] = {SO_KEEPALIVE, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT,
                               TCP_MAXRT};

@@ -1615,7 +1615,7 @@ when defined(posix):
       check ms >= 0
       check ms < 5_000
 
-    test "[IMPL-DECISION G-TBD (b)] remote.keep_alive_idle_ms, remote.keep_alive_interval_ms, remote.keep_alive_probes and remote.unacknowledged_ms reach the sockets of the in-process Open Admission listener":
+    test "[IMPL-DECISION G1353] remote.keep_alive_idle_ms, remote.keep_alive_interval_ms, remote.keep_alive_probes and remote.unacknowledged_ms reach the sockets of the in-process Open Admission listener":
       resetClients()
       let dir = caseDir("silent-peer")
       let portB = freePort()
