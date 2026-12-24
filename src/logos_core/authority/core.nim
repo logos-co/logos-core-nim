@@ -635,7 +635,7 @@ proc flush(ca: var Ca): bool =
   good
 
 proc writeAdmissions(ca: var Ca) =
-  ## [IMPL] Writes what is owed once the records of Open Admission consumers
+  ## [IMPL; G1357] Writes what is owed once the records of Open Admission consumers
   ## are a quarter of the backlog, before their time has come: however many
   ## evaluations strangers cause within `flushMs`, they leave the others room.
   if not ca.auditFailing and

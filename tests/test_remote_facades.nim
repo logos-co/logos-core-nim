@@ -703,7 +703,7 @@ when defined(posix) or defined(windows):
           require r.isErr
           check "remote." & name & " must be " & $lo & " to " & $hi in r.error.message
 
-    test "[IMPL] remote.open_admission: every limit of Open Admission is a field of it; an absent one keeps its default, each end of its range is taken, and a value outside is refused with the range":
+    test "[IMPL-DECISION G1355] remote.open_admission: every limit of Open Admission is a field of it; an absent one keeps its default, each end of its range is taken, and a value outside is refused with the range":
       let root = meterContractRoot()
       let d = parseHostConfig(AppConfigFormat, toCborFacadeApp(root))
       require d.isOk

@@ -94,7 +94,7 @@ const
     ## [SPEC CA l.1199] The deterministic-CBOR encoding of the `scopes` array of
     ## an evaluation or grant request, at most; larger is `invalid-request`.
   AdmissionRoutePrefix* = "route-open-"
-    ## [IMPL] How this core's Runtime begins the identifier of a route that an
+    ## [IMPL; G1357] How this core's Runtime begins the identifier of a route that an
     ## Open Admission consumer holds (RUNTIME l.3350: it allocates each before
     ## the evaluation), and no other's. An evaluation that such a consumer causes
     ## without being its `consumer` is known by it (`audit.ofAdmission`).

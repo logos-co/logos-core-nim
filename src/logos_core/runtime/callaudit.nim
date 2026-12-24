@@ -63,8 +63,8 @@ proc currentCommonSchema*(): SchemaCommitment =
 const
   DefaultCallRecords* = 4096 ## [IMPL] `call_audit.call_records` when absent
   DefaultAdmissionCallRecords* = 1024
-    ## [IMPL] `call_audit.admission_call_records` when absent
-  MaxCallRecords* = 1_000_000 ## [IMPL] the upper bound of both
+    ## [IMPL; G1357] `call_audit.admission_call_records` when absent
+  MaxCallRecords* = 1_000_000 ## [IMPL; G1357] the upper bound of both
 
 type
   CallCapture* = object

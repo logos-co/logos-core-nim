@@ -170,7 +170,7 @@ type
     dropped*: bool ## [IMPL] dropped: its id is unknown from then on
 
   Kept* = object
-    ## [IMPL] What is kept for each consumer after its use, as names, the
+    ## [IMPL; G1355] What is kept for each consumer after its use, as names, the
     ## oldest first: replay answers by `request_key`, ended routes by id. An
     ## Open Admission consumer is new on every connection, so all of them
     ## together have a limit too (RUNTIME §9.3.9.2 l.2990).
@@ -474,7 +474,7 @@ func anonymousWithMost(k: Kept): string =
 proc keep*(
     k: var Kept, consumer, name: string, each: int, anonymousTotal = high(int)
 ): seq[(string, string)] =
-  ## [IMPL] `name` becomes `consumer`'s newest. Returns what is no longer kept,
+  ## [IMPL; G1355] `name` becomes `consumer`'s newest. Returns what is no longer kept,
   ## with its consumer: that consumer's oldest past `each`, `name` itself when
   ## `each` is 0; and past `anonymousTotal`, of the Open Admission consumers,
   ## the oldest of the one that has the most, so one that fills the total

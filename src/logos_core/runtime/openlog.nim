@@ -1,4 +1,4 @@
-## [IMPL; SPEC RUNTIME l.3427-3440 (RUN-1325 to RUN-1328)] What the Runtime
+## [IMPL; G1357; SPEC RUNTIME l.3427-3440 (RUN-1325 to RUN-1328)] What the Runtime
 ## writes among its diagnostics about consumers without an enrollment (Open
 ## Admission), which anyone who reaches such a listener can cause at will. Pure:
 ## the caller gives the time, in nanoseconds of a monotonic clock, and writes

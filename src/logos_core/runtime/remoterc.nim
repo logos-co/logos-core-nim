@@ -60,7 +60,7 @@ from ./routing import RuntimeControlModule
 const
   MaxWorkers = 8 ## [IMPL] the engine calls in flight at once
   RequestCost = 1024
-    ## [IMPL] what a request counts beside its params: its job, its place in the
+    ## [IMPL; G1358] what a request counts beside its params: its job, its place in the
     ## session, its answer
 
 type RcOutcome = outcome.Outcome ## (not `choice.Outcome`)
@@ -286,7 +286,7 @@ when defined(lcnTestHooks):
     heldAdmitted.load
 
   proc mostHeldForTests*(): int =
-    ## [IMPL] The most one Open Admission connection held here (`Conn.held`)
+    ## [IMPL; G1358] The most one Open Admission connection held here (`Conn.held`)
     ## since the last call.
     mostHeld.exchange(0)
 

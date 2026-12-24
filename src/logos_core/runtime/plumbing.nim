@@ -440,60 +440,60 @@ type
     openMaxAssociationsTotal*: int
       ## [SPEC RUNTIME §9.3.9.2] max live Open Admission Control associations total; default 1024
     openMaxRoutesPerAdmission*: int
-      ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990] live routes of one admission; one
+      ## [IMPL; G1355; SPEC RUNTIME §9.3.9.2 l.2990] live routes of one admission; one
       ## more `establish_route` is MODULE_ERROR; default 16
     openKeptPerAdmission*: int
-      ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990] what is kept for one admission
+      ## [IMPL; G1355; SPEC RUNTIME §9.3.9.2 l.2990] what is kept for one admission
       ## while it lives: so many replay answers, and as many ended route
       ## records; the oldest goes first; default 64
     openKeptTotal*: int
-      ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990] the same for all admissions
+      ## [IMPL; G1355; SPEC RUNTIME §9.3.9.2 l.2990] the same for all admissions
       ## together; past it the admission that has the most loses its oldest;
       ## default 4096
     openEndedRoutesKept*: int
-      ## [IMPL; SPEC RUNTIME l.3420-3426] ended route records of all admissions
+      ## [IMPL; G1355; SPEC RUNTIME l.3420-3426] ended route records of all admissions
       ## that ended, kept for observation; the oldest goes first; default 4096
     openIdleMs*: int
-      ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990-2992] an admission with no Runtime
+      ## [IMPL; G1356; SPEC RUNTIME §9.3.9.2 l.2990-2992] an admission with no Runtime
       ## Control request and no traffic on a session for so long ends, its
       ## routes first; default 300 000 ms
     openDiagnosticLines*: int
-      ## [IMPL; SPEC RUNTIME l.3427-3440] so many diagnostics about consumers
+      ## [IMPL; G1357; SPEC RUNTIME l.3427-3440] so many diagnostics about consumers
       ## without an enrollment are lines of their own in one interval; what
       ## follows in it is counted (`openlog.nim`); default 16
     openDiagnosticIntervalMs*: int
-      ## [IMPL] that interval, with one line for what was counted in it;
+      ## [IMPL; G1357] that interval, with one line for what was counted in it;
       ## default 60 000 ms
     openDiagnosticsKept*: int
-      ## [IMPL] how many of these lines are kept for observation, beside and
+      ## [IMPL; G1357] how many of these lines are kept for observation, beside and
       ## never instead of the others; default 256
 
     openPendingBytes*: int
-      ## [IMPL; SPEC TRANSPORT §8.6] the Runtime Control requests of one
+      ## [IMPL; G1358; SPEC TRANSPORT §8.6] the Runtime Control requests of one
       ## admission that wait or run, each counted with 1 KiB of its own; past it
       ## the connection's next frame is not read; default 64 KiB
     openMaxReevals*: int
-      ## [IMPL; SPEC CA §8] live admissions, and routes of theirs, evaluated
+      ## [IMPL; G1359; SPEC CA §8] live admissions, and routes of theirs, evaluated
       ## again at once after a policy change; the rest wait their turn, a route
       ## until it is used; default 16
     openMaxOutgoing*: int
-      ## [IMPL; SPEC TRANSPORT §8.6] Open Admission associations this Runtime
+      ## [IMPL; G1360; SPEC TRANSPORT §8.6] Open Admission associations this Runtime
       ## has with others for its own consumers, live or being opened; default 256
     openMaxOutgoingPerConsumer*: int
-      ## [IMPL; SPEC TRANSPORT §8.6] the same, of one consumer; default 64
+      ## [IMPL; G1360; SPEC TRANSPORT §8.6] the same, of one consumer; default 64
     openControlWorkers*: int
-      ## [IMPL; SPEC TRANSPORT §8.6] of the 8 workers that serve remote Runtime
+      ## [IMPL; G1361; SPEC TRANSPORT §8.6] of the 8 workers that serve remote Runtime
       ## Control (`remoterc.nim`), those Open Admission connections may keep
       ## busy; default 4
     openEvalWorkers*: int
-      ## [IMPL; SPEC TRANSPORT §8.6] of the ordinary evaluation lane's
+      ## [IMPL; G1361; SPEC TRANSPORT §8.6] of the ordinary evaluation lane's
       ## `EvalWorkers`, those evaluations for Open Admission consumers may keep
       ## busy; default 2
 
   OpenLimit* = enum
-    ## [IMPL; SPEC RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6] The limits of
-    ## Open Admission that the application configuration sets, as its
-    ## `remote.open_admission` names them (docs/HOST-CONFIG.md).
+    ## [IMPL; G1355 to G1361; SPEC RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6]
+    ## The limits of Open Admission that the application configuration sets, as
+    ## its `remote.open_admission` names them (docs/HOST-CONFIG.md).
     olEvals = "max_evaluations"
     olEvalsPerListener = "max_evaluations_per_listener"
     olEvalRate = "evaluations_per_second"
@@ -1017,7 +1017,7 @@ type
       ## [IMPL] how many call audit records are retained (`callaudit.nim`); 0
       ## is `DefaultCallRecords`
     admissionCallRecords*: int
-      ## [IMPL] the same for Open Admission consumers, apart from the others;
+      ## [IMPL; G1357] the same for Open Admission consumers, apart from the others;
       ## 0 is `DefaultAdmissionCallRecords`
     maxPayloadDepth*: int
       ## [SPEC INTERFACE §4.5.1 l.3104; IF-02, I88] the one payload depth
@@ -2410,7 +2410,7 @@ proc diagnoseOpen*(
     warn = false,
     route = "",
 ) =
-  ## [IMPL; SPEC RUNTIME l.3427-3440] The same for what a consumer without an
+  ## [IMPL; G1357; SPEC RUNTIME l.3427-3440] The same for what a consumer without an
   ## enrollment caused, or, with `route`, for what happened on that route,
   ## whose consumer may be one: its own line, or counted (`openlog.nim`).
   s.post(

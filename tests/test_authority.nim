@@ -3019,7 +3019,7 @@ proc meta(e: Env): LcnAsMeta =
   decode(LcnAsMeta, data.toOpenArrayByte(0, data.high)).get
 
 suite "cap.audit: the records of Open Admission consumers are kept apart (CA §9 l.1202)":
-  test "[IMPL] any number of their evaluations pushes out no record of another consumer, also after a restart":
+  test "[IMPL-DECISION G1357] any number of their evaluations pushes out no record of another consumer, also after a restart":
     let p = policyBytes(
       @[
         alphaCalls(),
@@ -3046,7 +3046,7 @@ suite "cap.audit: the records of Open Admission consumers are kept apart (CA §9
     check e.query("m-a", q).len == 0
     e.close()
 
-  test "[IMPL] an event's publication to their route is evaluated for the provider, and its record is one of theirs, allowed or not":
+  test "[IMPL-DECISION G1357] an event's publication to their route is evaluated for the provider, and its record is one of theirs, allowed or not":
     proc publish(route: string): Scope =
       pa(
         @[PaActionKind.Publish_event],
@@ -3069,7 +3069,7 @@ suite "cap.audit: the records of Open Admission consumers are kept apart (CA §9
     check parts.mapIt(it.admissions) == @[0, 1]
     e.close()
 
-  test "[IMPL] audit.admission_records bounds them, 1,024 to 1,048,576, 16,384 without it; the oldest segment goes first":
+  test "[IMPL-DECISION G1357] audit.admission_records bounds them, 1,024 to 1,048,576, 16,384 without it; the oldest segment goes first":
     let rules = @[
       alphaCalls(),
       admissionRule(),
@@ -3107,7 +3107,7 @@ suite "cap.audit: the records of Open Admission consumers are kept apart (CA §9
     check e.query("m-a", QueryAuditRequest(decision_id: Opt.some(mine))).len == 1
     e.close()
 
-  test "[CAP-0442] [IMPL] however fast their evaluations come, no backlog of their records closes evaluation: at a quarter of it they are written, before their time":
+  test "[CAP-0442] [IMPL-DECISION G1357] however fast their evaluations come, no backlog of their records closes evaluation: at a quarter of it they are written, before their time":
     var limits = AuthorityLimits()
     limits.maxUnwritten = 8
     let onDisk = proc(e: Env): int =
@@ -3127,7 +3127,7 @@ suite "cap.audit: the records of Open Admission consumers are kept apart (CA §9
     check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
     e.close()
 
-  test "[IMPL] a segment written before they were kept apart holds both, and is still read":
+  test "[IMPL-DECISION G1357] a segment written before they were kept apart holds both, and is still read":
     let p = policyBytes(
       @[
         alphaCalls(),

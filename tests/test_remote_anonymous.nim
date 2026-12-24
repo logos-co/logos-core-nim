@@ -629,7 +629,7 @@ when defined(posix) or defined(windows):
         )
       f.finish()
 
-    test "[RUN-0584] [IMPL] the ended routes of all ended admissions have one limit, ended_routes_kept: the oldest goes first, and those of an enrolled Runtime and of a live admission stay":
+    test "[RUN-0584] [IMPL-DECISION G1355] the ended routes of all ended admissions have one limit, ended_routes_kept: the oldest goes first, and those of an enrolled Runtime and of a live admission stay":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openEndedRoutesKept = 5
@@ -666,7 +666,7 @@ when defined(posix) or defined(windows):
       check theirs in after
       f.finish()
 
-    test "[RUN-0584] [IMPL] a route in which a call still runs when its admission ends is listed until the call returns, whatever else ends, and is the newest of those kept then":
+    test "[RUN-0584] [IMPL-DECISION G1355] a route in which a call still runs when its admission ends is listed until the call returns, whatever else ends, and is the newest of those kept then":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openEndedRoutesKept = 1
@@ -802,7 +802,7 @@ when defined(posix) or defined(windows):
         ("Open Admission " & a.token & " ") in it and "ended" in it
       )
 
-    test "[RUN-1165] [RUN-1299] [IMPL] an admission with no Runtime Control request and no traffic on a session for idle_ms ends, and its routes before it as failed with route-timeout: one that asked for nothing, one whose only request made a route it never used, one whose session says nothing":
+    test "[RUN-1165] [RUN-1299] [IMPL-DECISION G1356] an admission with no Runtime Control request and no traffic on a session for idle_ms ends, and its routes before it as failed with route-timeout: one that asked for nothing, one whose only request made a route it never used, one whose session says nothing":
       let f = timed()
       let
         mute = f.hello(f.meterP).tryGet
@@ -839,7 +839,7 @@ when defined(posix) or defined(windows):
       waitFor session.leg.closeWait()
       f.finish()
 
-    test "[RUN-1299] [IMPL] use keeps an admission: a Runtime Control request, a call, an event, and a call that still runs; it ends idle_ms after the last of them, and its authority's deadline is not moved":
+    test "[RUN-1299] [IMPL-DECISION G1356] use keeps an admission: a Runtime Control request, a call, an event, and a call that still runs; it ends idle_ms after the last of them, and its authority's deadline is not moved":
       let f = timed()
       var
         asks = f.hello(f.meterP).tryGet
@@ -892,7 +892,7 @@ when defined(posix) or defined(windows):
       check f.ended(last).anyIt("ended (authority-expired" in it)
       f.finish()
 
-    test "[IMPL] without a setting an admission may be idle for five minutes":
+    test "[IMPL-DECISION G1356] without a setting an admission may be idle for five minutes":
       let f = timed(idleMs = 0)
       discard f.hello(f.meterP).tryGet
       clk.advance(299_000)
@@ -928,7 +928,7 @@ when defined(posix) or defined(windows):
       discard f.e.routes()
       f.e.diagnostics()
 
-    test "[RUN-0584] [IMPL] whatever anonymous callers do, the diagnostics of enrolled Runtimes and local modules stay":
+    test "[RUN-0584] [IMPL-DECISION G1357] whatever anonymous callers do, the diagnostics of enrolled Runtimes and local modules stay":
       let f = newFx()
       f.e.diagnose("a line about a local module")
       let before = f.e.diagnostics()
@@ -1012,7 +1012,7 @@ when defined(posix) or defined(windows):
       check f.news.len == 8
       f.finish()
 
-    test "[RUN-1326] [RUN-1328] [IMPL] one burst does not hide what comes later: the end of each later admission is a line of its own that names it, its routes and the cause, however little time passes without anything":
+    test "[RUN-1326] [RUN-1328] [IMPL-DECISION G1357] one burst does not hide what comes later: the end of each later admission is a line of its own that names it, its routes and the cause, however little time passes without anything":
       let f = onTestClock(
         proc(c: var EngineConfig) =
           c.limits.openDiagnosticLines = 4
@@ -1033,7 +1033,7 @@ when defined(posix) or defined(windows):
         )
       f.finish()
 
-    test "[RUN-0584] [IMPL] a diagnostic that names an anonymous consumer's route is among theirs, its record kept or not; one of an enrolled Runtime's is not":
+    test "[RUN-0584] [IMPL-DECISION G1357] a diagnostic that names an anonymous consumer's route is among theirs, its record kept or not; one of an enrolled Runtime's is not":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openDiagnosticLines = 1
@@ -1055,7 +1055,7 @@ when defined(posix) or defined(windows):
       check said.filterIt("a fault on" in it) == @["a fault on " & theirs]
       f.finish()
 
-    test "[IMPL] their diagnostics drop one another only; a reader's cursor passes over both kinds in order and learns how many it missed":
+    test "[IMPL-DECISION G1357] their diagnostics drop one another only; a reader's cursor passes over both kinds in order and learns how many it missed":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openDiagnosticLines = 1000
@@ -1077,7 +1077,7 @@ when defined(posix) or defined(windows):
         (entries: newSeq[Diagnostic](), overwritten: 0'u64)
       f.finish()
 
-    test "[IMPL] the identifier of an anonymous consumer's route begins as no other's does: by it the authority knows whom an event's publication is for":
+    test "[IMPL-DECISION G1357] the identifier of an anonymous consumer's route begins as no other's does: by it the authority knows whom an event's publication is for":
       let f = newFx()
       let theirs = f.establish(f.hello(f.meterP).tryGet, "k1").tryGet
       let enrolled =
@@ -1086,7 +1086,7 @@ when defined(posix) or defined(windows):
       check not enrolled.route.startsWith(AdmissionRoutePrefix)
       f.finish()
 
-    test "[CAP-0244] [IMPL] their call records have a ring of their own: any number of their calls drops none of an enrolled Runtime's":
+    test "[CAP-0244] [IMPL-DECISION G1357] their call records have a ring of their own: any number of their calls drops none of an enrolled Runtime's":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.callRecords = 4
@@ -1126,7 +1126,7 @@ when defined(posix) or defined(windows):
     teardown:
       leftover()
 
-    test "[TRN-0379] [IMPL] however many admissions a policy change makes the Runtime evaluate again, the evaluations of an enrolled Runtime find room, and every admission is decided in the end":
+    test "[TRN-0379] [IMPL-DECISION G1359] however many admissions a policy change makes the Runtime evaluate again, the evaluations of an enrolled Runtime find room, and every admission is decided in the end":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openMaxAssociationsPerListener = 1_000
@@ -1148,7 +1148,7 @@ when defined(posix) or defined(windows):
       check f.e.openKeptForTests.admissions == all.len
       f.finish()
 
-    test "[IMPL] max_reevaluations admissions are evaluated again at once; what the others ask for meanwhile waits for their turn and is then served, and is no way past it":
+    test "[IMPL-DECISION G1359] max_reevaluations admissions are evaluated again at once; what the others ask for meanwhile waits for their turn and is then served, and is no way past it":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openMaxReevals = 2
@@ -1176,7 +1176,7 @@ when defined(posix) or defined(windows):
         check x.granted
       f.finish()
 
-    test "[IMPL] a route whose admission had its turn does not wait for its own: one that is used is evaluated then, past max_reevaluations":
+    test "[IMPL-DECISION G1359] a route whose admission had its turn does not wait for its own: one that is used is evaluated then, past max_reevaluations":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openMaxReevals = 1
@@ -1200,7 +1200,7 @@ when defined(posix) or defined(windows):
         waitFor s.leg.closeWait()
       f.finish()
 
-    test "[IMPL] a provider's publication does not wait behind the strangers in the queue: the admission of one that subscribed is evaluated then":
+    test "[IMPL-DECISION G1359] a provider's publication does not wait behind the strangers in the queue: the admission of one that subscribed is evaluated then":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openMaxReevals = 1
@@ -1285,7 +1285,7 @@ when defined(posix) or defined(windows):
       check publish(PolicyChangedName, policyChanged(1, 2))
       check until(hanging.load == 2)
 
-    test "[TRN-0379] [IMPL] evaluations for strangers keep evaluation_workers of the lane's threads busy and no more: an enrolled Runtime's request is decided while all of theirs hang and the lane's length again waits; theirs are decided when the authority answers":
+    test "[TRN-0379] [IMPL-DECISION G1361] evaluations for strangers keep evaluation_workers of the lane's threads busy and no more: an enrolled Runtime's request is decided while all of theirs hang and the lane's length again waits; theirs are decided when the authority answers":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openMaxAssociationsPerListener = 1_000
@@ -1301,7 +1301,7 @@ when defined(posix) or defined(windows):
         doAssert f.establish(a, "k1").isOk, $i
       f.finish()
 
-    test "[IMPL] what waits for an admission that ended meanwhile is not evaluated any more, and the others that wait are":
+    test "[IMPL-DECISION G1361] what waits for an admission that ended meanwhile is not evaluated any more, and the others that wait are":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openEvalWorkers = 1
@@ -1329,7 +1329,7 @@ when defined(posix) or defined(windows):
       check received().countIt(it.what == "renew-route") == 2
       f.finish()
 
-    test "[IMPL] an evaluation that waits has the deadline every evaluation has, and gives its place up then":
+    test "[IMPL-DECISION G1361] an evaluation that waits has the deadline every evaluation has, and gives its place up then":
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openMaxAssociationsPerListener = 1_000

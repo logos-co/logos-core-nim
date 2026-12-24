@@ -297,9 +297,9 @@ lcn.app_remote = {
   ? open_admission: lcn.app_open_admission,
 }
 
-; [IMPL] The limits of Open Admission: what consumers without an enrollment
-; may use of this Runtime (RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6). An
-; absent field keeps its default; the defaults, the ranges and what happens at
+; [IMPL; DECISIONS G1355 to G1361] The limits of Open Admission: what consumers
+; without an enrollment may use of this Runtime (RUNTIME §9.3.9.1, §9.3.9.2;
+; TRANSPORT §8.6). An absent field keeps its default; the defaults, the ranges and what happens at
 ; each limit are in docs/HOST-CONFIG.md, "Open Admission limits".
 lcn.app_open_admission = {
   ? max_evaluations: uint32,
@@ -1245,9 +1245,9 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   address. `facade_freshness_ms` bounds reflected-state validity (100 ms–3,600,000 ms, default
   30,000 ms); `max_continuation_hops` bounds transparent continuation resolution (1–16, default 4).
 - **Open Admission limits** (`remote.open_admission`; RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6;
-  [IMPL]). What consumers without an enrollment may use of this Runtime, all of them together unless the
-  table says otherwise. An absent field keeps its default; a value outside its range refuses the
-  configuration, naming the range. Enrolled Runtimes and local modules have limits of their own, which
+  DECISIONS G1355 to G1361, [IMPL]). What consumers without an enrollment may use of this Runtime, all of
+  them together unless the table says otherwise. An absent field keeps its default; a value outside its
+  range refuses the configuration, naming the range. Enrolled Runtimes and local modules have limits of their own, which
   none of this counts toward. The two `max_outgoing_` fields are for the other direction: what this
   Runtime's own modules open to Runtimes that admit them without an enrollment.
 

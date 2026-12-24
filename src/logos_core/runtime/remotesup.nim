@@ -780,7 +780,7 @@ when defined(posix) or defined(windows):
         return false
       if s.engine != nil:
         if isOpenListenerKey(p.key):
-          # [IMPL] Anyone can fail one here (`openlog.nim`).
+          # [IMPL; G1357] Anyone can fail one here (`openlog.nim`).
           s.engine.diagnoseOpen(
             onHandshakeFailed,
             $r.failure.cause,

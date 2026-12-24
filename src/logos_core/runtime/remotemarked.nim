@@ -1,5 +1,6 @@
 ## The marked-method refusal of the remote profiles (RUNTIME §9.3.12
-## l.3196-3201, §4.2 l.1918; TRANSPORT §8.4 l.1315-1319; DECISIONS G277).
+## l.3196-3201, §4.2 l.1918; TRANSPORT §8.4 l.1315-1319; DECISIONS G277,
+## G1354).
 ##
 ## A route whose permitted method scope includes a method with a payload that
 ## `_sensitive` marks is refused with `INVALID_PARAMS` without detail (l.1918),
@@ -40,8 +41,8 @@ const
     "the route permits a marked method that the remote profile cannot carry"
     ## [SPEC RUNTIME l.1918] the message of the INVALID_PARAMS refusal
   CarryMarked: seq[string] = @[]
-    ## [SPEC RUNTIME l.3197-3199; IMPL] The remote profiles whose paths are
-    ## known to handle marked payloads as INTERFACE §1.4.1 asks: none.
+    ## [SPEC RUNTIME l.3197-3199; IMPL; G1354] The remote profiles whose paths
+    ## are known to handle marked payloads as INTERFACE §1.4.1 asks: none.
 
 func refusesMarked*(
     profile: string,

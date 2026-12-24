@@ -2044,7 +2044,7 @@ suite "run.rc: get_readiness (RUNTIME §9.3 l.3358-3360, l.3523-3543, l.3571-357
     check rc.readiness("meter_module").code == ecNotAuthorised
     e.finish()
 
-suite "run.routes: what is kept per consumer [IMPL]":
+suite "run.routes: what is kept per consumer [IMPL-DECISION G1355]":
   const Rt = "5d2e8c71-3a4b-4e6f-9a1b-2c3d4e5f6a02"
   func anon(i: int): string =
     ## An Open Admission consumer.

@@ -684,7 +684,7 @@ type
     validUntilWallMs: uint64 ## finite CA `valid_until` (never extended on re-eval)
     monoDeadline: int64 ## monotonic deadline immune to wall-clock rollback
     lastUsed: int64
-      ## [IMPL] monotonic ns: its last Runtime Control request, or traffic on a
+      ## [IMPL; G1356] monotonic ns: its last Runtime Control request, or traffic on a
       ## session of one of its routes (`used`)
     reauth: RouteReauth
     reauthTry: int
@@ -786,7 +786,7 @@ type
       ## context they made is destroyed, or their outcome is final
     diagnostics: Deque[Diagnostic]
     openDiagnostics: Deque[Diagnostic]
-      ## [IMPL] those about consumers without an enrollment, who cause them at
+      ## [IMPL; G1357] those about consumers without an enrollment, who cause them at
       ## will: they drop one another only
     openLog: OpenLog ## which of them are lines of their own, and the count
     diagnosed: uint64
@@ -1357,7 +1357,7 @@ proc endOpenInterval(st: State) =
 proc diagnoseOpen(
     st: State, news: OpenNews, cause, text: string, count = 1'u64, warn = false
 ) =
-  ## [IMPL; SPEC RUNTIME l.3427-3440] `diagnose` for what a consumer without
+  ## [IMPL; G1357; SPEC RUNTIME l.3427-3440] `diagnose` for what a consumer without
   ## an enrollment (Open Admission) caused: a line of its own, or counted under
   ## `news` and `cause`, which is the Runtime's own words.
   st.endOpenInterval()
@@ -1944,13 +1944,13 @@ proc linkRoute(st: State, l: Link): Route {.inline.} =
     st.route(l.route)
 
 proc used(st: State, adm: OpenAdmission) =
-  ## [IMPL] A Runtime Control request of `adm`, or traffic on one of its
+  ## [IMPL; G1356] A Runtime Control request of `adm`, or traffic on one of its
   ## sessions: it is not idle.
   if adm != nil and not adm.closed:
     adm.lastUsed = st.monoNow
 
 proc usedRoute(st: State, r: Route) =
-  ## [IMPL] `used`, for traffic on a session of route `r`.
+  ## [IMPL; G1356] `used`, for traffic on a session of route `r`.
   if r != nil and r.openAdmissionToken.len > 0:
     st.used(st.openAdmissions.getOrDefault(r.openAdmissionToken))
 
@@ -9334,7 +9334,7 @@ proc reauthRoutes(st: State, grant: string) =
   ## its decision used, every dependent ready route is re-authorized at once,
   ## eagerly, a bounded number at a time; meanwhile it is unusable and the
   ## operations on it park (CAP-0174). One being evaluated already gives a
-  ## stale result, evaluated again (CAP-0343). [IMPL] The routes of Open
+  ## stale result, evaluated again (CAP-0343). [IMPL; G1359] The routes of Open
   ## Admission wait in a queue of their own, behind the admissions.
   var theirs: seq[Route]
   for r in st.routes.values:
@@ -9387,7 +9387,7 @@ proc routeAuthorized(st: State, r: Route): Opt[EngineError] =
   ## re-authorization parks the operation (`Parked`) until it answers; one
   ## that needs it, or whose last one failed, is re-authorized now. An
   ## operation that already waited for the re-authorization that failed, or
-  ## has no passes left, is NOT_AUTHORISED. [IMPL] A route of an Open Admission
+  ## has no passes left, is NOT_AUTHORISED. [IMPL; G1359] A route of an Open Admission
   ## that is still queued is re-authorized now as well, once its admission had
   ## its turn: `openMaxReevals` bounds the admissions, and what bounds the
   ## evaluations of routes that are asked for is `openEvalWorkers`.
@@ -10544,7 +10544,7 @@ proc withdrawOpenAdmission(
   let state = if cause == rfRouteTimeout: rtFailed else: rtRevoked
   for r in depRoutes:
     st.endRoute(r, state, Opt.some(cause))
-  # [IMPL] Every admission is a new consumer, so the replay answers and cached
+  # [IMPL; G1355] Every admission is a new consumer, so the replay answers and cached
   # decisions of this one can never be used again.
   st.keys.forget(adm.consumer)
   st.cache.dropInstance(adm.consumer)
@@ -10605,8 +10605,8 @@ proc expireOpenAdmissionIfDue(st: State, adm: OpenAdmission) =
 
 proc expireOpenAdmissions(st: State) =
   ## [SPEC RUNTIME §9.3.9.2 l.2990-2992] The admissions that end now: at the
-  ## authority's deadline, and [IMPL] with `route-timeout` those that nothing used
-  ## for `openIdleMs`. A connection that only stays open holds a place among
+  ## authority's deadline, and [IMPL; G1356] with `route-timeout` those that
+  ## nothing used for `openIdleMs`. A connection that only stays open holds a place among
   ## the live associations (`openMaxAssociationsTotal`) that others then do
   ## not get. This ends the cheapest way to hold one, and no more: a caller
   ## that sends a request now and then keeps its place until its authority
@@ -10750,7 +10750,7 @@ proc openAdmissionAuthorized(st: State, adm: OpenAdmission): Opt[EngineError] =
       (adm.reauth == raFailed and op.waited.getOrDefault(waitKey, -1) == adm.reauthTry):
     return Opt.some(notAuthorised())
   if op.q.kind == rqDeliverConn:
-    # [IMPL] A provider publishes, and has others to deliver to: it does not wait
+    # [IMPL; G1359] A provider publishes, and has others to deliver to: it does not wait
     # for the turns of other strangers. It asks about one subscriber at a time,
     # and what it asks still needs one of `openEvalWorkers`.
     if adm.reauth in {raNeeded, raFailed, raQueued}:

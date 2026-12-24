@@ -260,9 +260,9 @@ lcn.app_remote = {
   ? open_admission: lcn.app_open_admission,
 }
 
-; [IMPL] The limits of Open Admission: what consumers without an enrollment
-; may use of this Runtime (RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6). An
-; absent field keeps its default; the defaults, the ranges and what happens at
+; [IMPL; DECISIONS G1355 to G1361] The limits of Open Admission: what consumers
+; without an enrollment may use of this Runtime (RUNTIME §9.3.9.1, §9.3.9.2;
+; TRANSPORT §8.6). An absent field keeps its default; the defaults, the ranges and what happens at
 ; each limit are in docs/HOST-CONFIG.md, "Open Admission limits".
 lcn.app_open_admission = {
   ? max_evaluations: uint32,
