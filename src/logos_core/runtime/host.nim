@@ -147,6 +147,7 @@ type
     when defined(lcnTestHooks):
       policyHook: PolicyHook
       beforeStoreLock: BeforeStoreLockHook
+      refuseEnrolled: Atomic[bool]
     facts: SharedFacts
       ## [I85] under `capability-authority`, the attribute source the engine
       ## feeds and the authority reads; freed at `destroy`
@@ -384,6 +385,12 @@ when defined(lcnTestHooks):
     ## [G1002] A test hook: `BeforeStoreLockHook` for the next `start`.
     if rt != nil:
       hostOf(rt).beforeStoreLock = hook
+
+  proc refuseEnrolledForTests*(rt: ptr LogosRuntimeHandle, refuse: bool) =
+    ## A test hook: whether the authority's part of a remote trust update
+    ## (`runtimeUpdateRemoteTrust`) fails.
+    if rt != nil:
+      hostOf(rt).refuseEnrolled.store(refuse)
 
 proc policyOf(h: ptr HostRuntime, c: HostConfig): AuthzPolicy =
   ## The configured policy, or a test's (`setPolicyForTests`).
@@ -1549,7 +1556,10 @@ proc runtimeUpdateRemoteTrust*(
   ## applies a live protected `lcn.rch_snapshot` trust update to the running
   ## remote listeners, targets, inbound RC verifier, and outbound source actor,
   ## immediately closing open connections whose peer SPKI or trust anchor is no
-  ## longer authorized while preserving unaffected connections.
+  ## longer authorized while preserving unaffected connections. An error of one
+  ## part (the authority, the engine) is reported once every part was told: the
+  ## others apply the new trust, and what the failed one still holds admits
+  ## nothing they refuse. The caller must not go back to the old trust.
   if rt == nil:
     return err(engineError(ecInvalidParams, "runtime is null"))
   let msg = LcnRchMessage.decode(snapshot).valueOr:
@@ -1591,17 +1601,28 @@ proc runtimeUpdateRemoteTrust*(
   # [SPEC RUNTIME §9.3.7; RDC-F4] Serialize `enrolled` update onto the CA actor
   # queue before refreshing inbound/outbound remote state and evicting revoked
   # forwarded consumers from the engine cache, active routes, and RC subs.
+  var first = Result[void, EngineError].ok()
   if dir.len > 0:
-    updateEnrolledFor(dir, enrolled).isOkOr:
-      return err(engineError(ecNotReady, error))
+    var told = updateEnrolledFor(dir, enrolled)
+    when defined(lcnTestHooks):
+      if h.refuseEnrolled.load:
+        told = Result[void, string].err("refused by a test")
+    if told.isErr:
+      first = err(
+        engineError(
+          ecNotReady, "the authority did not take the enrolled Runtimes: " & told.error
+        )
+      )
   let snapCopy = @snapshot
   if rrc != nil:
     rrc.updateTrust(snapCopy)
   if rsrc != nil:
     rsrc.updateTrust(enrolled, openTrusted)
-  e.updateRemoteEnrolled(enrolled)
+  let engineTold = e.updateRemoteEnrolled(enrolled)
+  if engineTold.isErr and first.isOk:
+    first = engineTold
   sup.updateTrust(snapCopy)
-  ok()
+  first
 
 proc runtimeReplacePolicy*(
     rt: ptr LogosRuntimeHandle, policy: openArray[byte]

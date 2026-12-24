@@ -21642,10 +21642,15 @@ proc activateConfiguredFacade*(
     return err(r.error.get)
   ok()
 
-proc updateRemoteEnrolled*(e: Engine, enrolled: seq[string]) =
+proc updateRemoteEnrolled*(
+    e: Engine, enrolled: seq[string]
+): Result[void, EngineError] =
   ## [SPEC RUNTIME §9.3.7; RDC-F4] Updates the engine's forwarded-consumer
   ## state after a live remote trust enrollment update.
-  discard e.call(Request(kind: rqUpdateRemoteEnrolled, enrolledRuntimes: enrolled))
+  let r = e.call(Request(kind: rqUpdateRemoteEnrolled, enrolledRuntimes: enrolled))
+  if r.error.isSome:
+    return err(r.error.get)
+  ok()
 
 proc authorizeRemoteTrust*(
     e: Engine, consumer, runtimeId, profile, action: string

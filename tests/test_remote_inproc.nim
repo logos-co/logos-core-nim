@@ -2733,5 +2733,100 @@ when defined(posix):
           callRoute(addr h, "read", readReq).code != ecOk
       )
 
+    test "[SPEC RUNTIME §9.3.7] a trust update the authority does not take is reported, and in force everywhere else: the revoked peer's route, connection and next handshake end":
+      resetClients()
+      let dir = caseDir("trust-refused")
+      let portB = freePort()
+      let keyA = writeKeyFile(dir / "a", partyA)
+      let keyB = writeKeyFile(dir / "b", partyB)
+      let (rtB, rcB) = startInProcRuntime(
+        makeRuntimeConfig(
+          dir / "b",
+          partyB,
+          buildSnapshot([partyA], snapshotRev = 1, recRev = 1),
+          keyB,
+          buildPolicy(@[partyA.id], @[], @[meterRoot]),
+          listeners = @[cfgListener(portB)],
+          withMeter = true,
+        ),
+        withMeter = true,
+      )
+      defer:
+        stopAndDestroy(rtB)
+      require startMod(rcB, MeterModule) == ecOk
+      let meterProv = providerIdOf(rcB, MeterId)
+      require setExport(rcB, portB, meterProv, true) == ecOk
+      let (rtA, rcA) = startInProcRuntime(
+        makeRuntimeConfig(
+          dir / "a",
+          partyA,
+          buildSnapshot([partyB], snapshotRev = 1, recRev = 1),
+          keyA,
+          buildPolicy(@[], @[partyB.id], @[meterRoot], @[(partyB.id, portB)]),
+        )
+      )
+      defer:
+        stopAndDestroy(rtA)
+      var remRc: LogosRuntimeControlBinding
+      let connRes = connectRem(rcA, partyB.id, portB, remRc)
+      must connRes.code == ecOk, $connRes.code & " " & connRes.msg
+      defer:
+        remRc.vtable.release(addr remRc)
+      let est = establishOn(addr remRc, "refused-k1", meterRoot, Opt.some(meterProv))
+      must est.code == ecOk, $est.code & " " & est.msg
+      let routeId = est.resp.routes[0].route
+      var h: LogosRouteHandle
+      require materializeOn(addr remRc, routeId, meterRoot, meterSchemaBytes, h).code ==
+        ecOk
+      defer:
+        h.vtable.release(addr h)
+      let readReq = encode(MeterReadRequest(channel: 1'u32)).tryGet
+      check callRoute(addr h, "read", readReq).code == ecOk
+
+      let revokedSnap = LcnRchMessage(
+        kind: LcnRchMessageKind.lcn_Rch_snapshot,
+        arm_lcn_Rch_snapshot: LcnRchSnapshot(
+          revision: 2,
+          anchors: @[LcnRchAnchor(id: partyA.anchorId, certificate: partyA.cert)],
+          records: @[
+            LcnRchRecord(
+              runtime_instance_id: partyA.id,
+              revision: 2,
+              status:
+                LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Revoked),
+              keys: @[],
+            )
+          ],
+        ),
+      ).encode().tryGet
+      refuseEnrolledForTests(rtB, true)
+      let told = runtimeUpdateRemoteTrust(rtB, revokedSnap)
+      check told.isErr and told.error.code == ecNotReady
+
+      # The engine: the inbound route is revoked before the call returned.
+      let lr = rcCall(
+        rcB, "list_routes", encode(LogosNSRuntimeControlListRoutesRequest()).tryGet
+      )
+      require lr.code == ecOk
+      var state = Opt.none(LogosNSRuntimeControlRouteStateKind)
+      for rec in LogosNSRuntimeControlListRoutesResponse.decode(lr.bytes).tryGet.routes:
+        if rec.route == routeId:
+          state = Opt.some(rec.state.kind)
+      check state == Opt.some(LogosNSRuntimeControlRouteStateKind.Revoked)
+      # The listener: the open connection ends, and no other one is accepted.
+      check waitUntil(
+        proc(): bool =
+          rcCall(addr remRc, "get_self", @[0xA0'u8]).code != ecOk
+      )
+      check callRoute(addr h, "read", readReq).code != ecOk
+      var again: LogosRuntimeControlBinding
+      check connectRem(rcA, partyB.id, portB, again).code in
+        {ecNotAuthorised, ecTransport}
+      check again.vtable == nil
+
+      # The same trust again, once the authority takes it, is no error.
+      refuseEnrolledForTests(rtB, false)
+      check runtimeUpdateRemoteTrust(rtB, revokedSnap).isOk
+
   for p in [partyA, partyB, partyC, partyUnenrolled, partyExpired]:
     p.free()

@@ -40,7 +40,9 @@ credential), §6c (durable disables) and §10 (remote surfaces).
   writes holds the session lock and is refused while logosd runs, so CLI trust changes apply at the next
   start. At the `liblogos_runtime` seam, hosts can also push a higher-revision trust snapshot live via
   `runtimeUpdateRemoteTrust` (`host.nim`), which immediately closes active connections and associations
-  whose peer enrollment or Open Admission trust was revoked or invalidated.
+  whose peer enrollment or Open Admission trust was revoked or invalidated. When the Capability
+  Authority or the Runtime does not take the update, the call reports that, and every other part applies
+  the new trust all the same: do not push the old snapshot again.
 
 ## Enrolling two Runtimes
 
