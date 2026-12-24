@@ -5805,6 +5805,33 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   judgements, in both looks.
 - **Status:** built with fix round 513c.
 
+### G1450 — When a decision ends on the monotonic clock: one reading, and no end too far
+- **Kind:** IMPL · **Specs:** CA §5 (`timestamp`, any uint64; CAP-0342), §8; RUNTIME §9.3.8, §9.3.16. Beside G1368 and
+  G1399. **Report:** the search for G1399's second reading elsewhere.
+- **What was wrong:** what is left until a `valid_until` was computed in several places, each in its own way.
+  - **After a second reading.** The end was judged, and then a new reading of the clock was subtracted from it. When it
+    had passed by a millisecond or more in between, the difference, of unsigned numbers, was enormous. For an allow on
+    its way into the decision cache (`evaluated`) its conversion is a RangeDefect. The bound of a continued session
+    (`remoteUseInForce`) came out centuries away; the route's decision still ended it (G1368).
+  - **Without any timing,** for an end that is far off. More than 292 years ahead it overflowed as nanoseconds
+    (OverflowDefect): in the cache, in an execution's authorization, in a route's expiry and in its shortening by a
+    re-authorization. Past 2^63 the last two, and a route's ticket, were a RangeDefect. Our own Capability Authority
+    gives a day at most (`MaxValidityMs`). Another one may name any uint64, and `checkDecision` asks only that it
+    follows `issued_at`.
+  - **Either defect ends the process** that holds the Runtime, logosd or an app, with no orderly stop.
+- **Decision:** one function, `authz.monoEnd`, computes the deadline from one reading of both clocks. An end that has
+  passed is now; one further away than about 146 years (half of what an int64 counts in nanoseconds) ends then. The wall
+  clock keeps the end as the authority named it, and so does the route's `expires_at`.
+  - An allow that ends right after it was judged serves what asked for it, and its entry in the cache is over at the
+    next look.
+  - Three places had the second reading without harm, because the decision's whole length limited the result and the
+    wall clock ended it: an admission, its renewal, and the remote-use validity of a route. They use the function too.
+- **Not refused:** such a decision is valid by the spec, which sets no longest validity.
+- **Tests:** `test_runtime_authority` and `test_remote_anonymous` ([IMPL-DECISION G1450]): the end that passes between
+  the two steps, by the test clock; 300 years, and past 2^63, for the cache, a route, its shortening, an execution, and
+  an admission with its session. The bound in `remoteUseInForce` has none: nothing but the session's own bound shows it.
+- **Status:** built with fix round 513c.
+
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
 - **Description:** a host shares an address space with module code, so what authority it may hold
@@ -22766,6 +22793,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1395 | A runtime-control deny that names `runtimes` refuses every remote use of those Runtimes | IMPL | 5 |
 | G1396 | Without a daemon, `logosctl` looks beside the logosd that would start | IMPL | 5 |
 | G1399 | An Open Admission and its routes end by one reading of the clocks | IMPL | 5 |
+| G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 
 ---
 

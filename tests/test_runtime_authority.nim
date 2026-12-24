@@ -534,6 +534,18 @@ suite "run.authority: the decision cache (CA §8 l.883-893)":
     h.release()
     e.finish()
 
+  test "[CAP-0342] [IMPL-DECISION G1450] a decision that ends right after the Runtime judged it is cached for no time, and the Runtime goes on":
+    let (e, orch) = ready()
+    setScript(allow("call", validMs = 1000))
+    var h = orch.handle(orch.routeId("k"))
+    stepClockForTests(cuDecision, 1500)
+    check h.read(1).isOk # valid when it was judged
+    check count("call") == 1
+    check h.read(1).isOk
+    check count("call") == 2
+    h.release()
+    e.finish()
+
   test "[CAP-0342] [RUN-0939] a backward wall-clock step does not extend a cached decision":
     let (e, orch) = ready()
     setScript(allow("call", validMs = 1000))
@@ -1587,6 +1599,63 @@ proc evalReq(e: Engine, consumer: string, renewal = false): seq[byte] =
       execution_renewal: (if renewal: Opt.some(true) else: Opt.none(bool)),
     )
   ).tryGet
+
+suite "run.authority: a decision that ends centuries ahead (CA §5; G1450)":
+  # A `valid_until` is any uint64, and an authority other than ours may name one.
+  const FarOff = [9_467_280_000_000'i64, high(int64)]
+    ## 300 years, more than nanoseconds can count; and from now past 2^63
+
+  test "[CAP-0120] [IMPL-DECISION G1450] it is cached":
+    for far in FarOff:
+      let (e, orch) = ready()
+      setScript(allow("call", validMs = far))
+      var h = orch.handle(orch.routeId("k"))
+      check h.read(1).isOk
+      check h.read(1).isOk
+      check count("call") == 1
+      h.release()
+      e.finish()
+
+  test "[RUN-0938] [IMPL-DECISION G1450] a route has it as its expires_at, and its handle works":
+    for far in FarOff:
+      let (e, orch) = ready()
+      setScript(allow("establish-route", validMs = far))
+      let r = orch.establish("k")
+      check r.code == ecOk
+      let rec = r.routesOf.routes[0]
+      check rec.expires_at == Opt.some(uint64(clk.wallMs) + uint64(far))
+      var h = orch.handle(rec.route)
+      check h.read(1).isOk
+      h.release()
+      e.finish()
+
+  test "[IMPL-DECISION G1450] a re-authorization shortens a route's end to it":
+    for far in FarOff:
+      let (e, orch) = ready()
+      setScript(allow("establish-route", validMs = high(int64)))
+      let route = orch.routeId("k")
+      let sooner = far - 1000
+      setScript(allow("renew-route", validMs = sooner))
+      let now = uint64(clk.wallMs)
+      check publish(PolicyChangedName, policyChanged(0, 1))
+      check waitUntil(
+        proc(): bool =
+          e.routeState(route).expires_at == Opt.some(now + uint64(sooner))
+      )
+      check e.isReady(route)
+      e.finish()
+
+  test "[IMPL-DECISION G1450] an execution goes on under it, with nothing to renew":
+    for far in FarOff:
+      let (e, orch) = ready()
+      check e.create(client(), "m1").isOk
+      setScript(allow("execute", validMs = far))
+      orch.startBy("m1")
+      clk.advance(60_000)
+      discard e.list()
+      check e.view("m1").tryGet.state == msReady
+      check count("renew-execution") == 0
+      e.finish()
 
 suite "run.authority: routed calls to the authority (CA l.89-94, l.571; S8b-1 interim)":
   test "[CAP-0013] [CAP-0429] [CAP-0305] [CAP-0248] [CAP-0306] [CAP-0496] [RUN-1223] [RUN-0852] a routed call naming another consumer, or an evaluate carrying execution_renewal, is NOT_AUTHORISED without dispatch and kept as a refusal; a matching call reaches the authority with a module caller":

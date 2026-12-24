@@ -4307,6 +4307,7 @@ when defined(lcnTestHooks):
   type ClockUse* = enum
     cuPass ## `expireRoutes`: the Open Admissions, then every route
     cuRoute ## `expireIfDue`: a route's admission, then the route
+    cuDecision ## `evaluated`: a decision, then how long the cache has it
 
   var clockSteps: array[ClockUse, Atomic[int]]
 
@@ -5424,6 +5425,7 @@ proc evaluated(st: State, id: int, res: EvalResult) =
       st.startEval(p, e.index, e.bytes, e.cacheable, e.retries + 1)
     return
   var a = AuthzAnswer(source: psAuthority, scope: q.scopeOf, request: q)
+  let (wall, mono) = st.clocks
   case res.verdict
   of evFailed:
     a.decisionId = st.authorizer.nextId()
@@ -5441,19 +5443,20 @@ proc evaluated(st: State, id: int, res: EvalResult) =
     a.retainResponse = res.retainResponse
     a.allowed = res.allowed
     a.denialCode = res.denialCode
-    if res.validUntil.isSome and st.wallNow >= res.validUntil.get:
+    if res.validUntil.isSome and wall >= res.validUntil.get:
       # [CAP-0260, CAP-0342] expired before it could be used
-      st.cache.expire(st.wallNow)
+      st.cache.expire(wall)
       a.outcome = azEvaluationFailed
       a.reason = "the decision expired before it was used"
     elif a.outcome == azAllow:
       a.narrowed = a.narrowedFor(e.bytes, st.runtimeId, st.profile)
+  when defined(lcnTestHooks):
+    st.stepClock(cuDecision)
   st.authorizer.retain(a)
   if a.outcome == azAllow and not a.narrowed and a.validUntil.isSome and e.cacheable and
       (not q.consumer.isAdmissionConsumer or st.liveAdmission(q.consumer)):
-    let left = int64(a.validUntil.get - st.wallNow)
     st.cache.put(
-      cacheKey(e.gen, e.bytes), a, st.monoNow + left * 1_000_000, Opt.some(st.wallNow)
+      cacheKey(e.gen, e.bytes), a, monoEnd(a.validUntil.get, wall, mono), Opt.some(wall)
     )
   st.fill(p, e.index, a)
 
@@ -5718,8 +5721,7 @@ proc setValidity(st: State, r: Route, a: AuthzAnswer) =
   r.authority = a.source == psAuthority
   if a.source == psAuthority and a.validUntil.isSome:
     r.expiresAt = a.validUntil
-    let left = int64(a.validUntil.get) - int64(st.wallNow)
-    r.monoDeadline = Opt.some(st.monoNow + max(left, 0) * 1_000_000)
+    r.monoDeadline = Opt.some(monoEnd(a.validUntil.get, st.wallNow, st.monoNow))
     st.timed.incl(r.id)
   elif r.mode == rmRemoteTransport:
     r.expiresAt = Opt.some(st.wallNow + RemoteRouteValidityMs)
@@ -9305,8 +9307,7 @@ proc shorten(st: State, r: Route, a: AuthzAnswer) =
   if a.validUntil.isNone or (r.expiresAt.isSome and r.expiresAt.get <= a.validUntil.get):
     return
   r.expiresAt = a.validUntil
-  let left = int64(a.validUntil.get) - int64(st.wallNow)
-  let d = st.monoNow + max(left, 0) * 1_000_000
+  let d = monoEnd(a.validUntil.get, st.wallNow, st.monoNow)
   if r.monoDeadline.isNone or d < r.monoDeadline.get:
     r.monoDeadline = Opt.some(d)
   st.timed.incl(r.id)
@@ -9392,20 +9393,16 @@ proc setSrcRemoteUseValidity(
       until.get - issuedAt
     else:
       0'u64
-  let remU =
-    if until.get > st.wallNow:
-      min(until.get - st.wallNow, maxTtl)
-    else:
-      0'u64
-  let remMs = int64(min(remU, uint64(high(int64) div 2_000_000)))
-  r.remoteUseMono = Opt.some(st.monoNow + remMs * 1_000_000)
+  let (wall, mono) = (st.wallNow, st.monoNow)
+  r.remoteUseMono = Opt.some(monoEnd(until.get, wall, mono, atMost = maxTtl))
+  let remMs = (r.remoteUseMono.get - mono) div 1_000_000
   if remMs <= 0:
     r.remoteUseRenewMono = Opt.none(int64)
   else:
     # [IMPL; G1368] Twice the evaluation deadline ahead, so that the first
     # evaluation has all of it (`startSrcReauth`), but a fifth at most.
     let margin = min(remMs div 5, 2 * st.evaluationDeadline.inMilliseconds)
-    r.remoteUseRenewMono = Opt.some(st.monoNow + max(remMs - margin, 1'i64) * 1_000_000)
+    r.remoteUseRenewMono = Opt.some(mono + max(remMs - margin, 1'i64) * 1_000_000)
   st.srcTimed.incl(k)
 
 func srcReauthRequests(r: Route): seq[AuthzRequest] =
@@ -11069,11 +11066,8 @@ proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
           return
         # [SPEC CA §8; PLAN-C1] NEVER extend original admission deadline!
         adm.validUntilWallMs = min(adm.validUntilWallMs, newWall)
-        let maxDur = newWall - a.issuedAt
-        let remWall = min(newWall - st.wallNow, maxDur)
-        let maxNs = uint64(high(int64) - st.monoNow) div 1_000_000'u64
-        let clampedMs = min(remWall, maxNs)
-        let newMono = st.monoNow + int64(clampedMs) * 1_000_000'i64
+        let newMono =
+          monoEnd(newWall, st.wallNow, st.monoNow, atMost = newWall - a.issuedAt)
         adm.monoDeadline = min(adm.monoDeadline, newMono)
         adm.decisionId = a.decisionId
         adm.reauth = raNone
@@ -11318,11 +11312,8 @@ proc openAdmissionHello(st: State, q: Request) =
     refuse("Open Admission live association limit exceeded")
     return
   let validUntil = ans.validUntil.get
-  let maxDur = validUntil - ans.issuedAt
-  let remWall = min(validUntil - st.wallNow, maxDur)
-  let maxNs = uint64(high(int64) - st.monoNow) div 1_000_000'u64
-  let clampedMs = min(remWall, maxNs)
-  let monoDeadline = st.monoNow + int64(clampedMs) * 1_000_000'i64
+  let monoDeadline =
+    monoEnd(validUntil, st.wallNow, st.monoNow, atMost = validUntil - ans.issuedAt)
   if monoDeadline <= st.monoNow:
     refuse("admission_scope decision already expired")
     return
@@ -15505,21 +15496,16 @@ proc remoteUseInForce(st: State, q: Request, consumer: string): Opt[Reply] =
   ## which the route `q` names is used, when it is for the addresses `q` names and
   ## nothing has put it in doubt: never more than what either clock leaves.
   let r = st.srcRoutes.getOrDefault((consumer, q.route))
+  let (wall, mono) = st.clocks
   if r.isNil or r.isTerminal or not r.authority or r.reauth != raNone or r.signerEnded or
       r.remoteUseTarget != q.instance or r.remoteUseBinding != q.payload or
       r.remoteUseControl != q.remoteUseControl or r.remoteUseUntil.isNone or
-      r.remoteUseMono.isNone or r.remoteUseExpired or
-      r.remoteUseOver(st.wallNow, st.monoNow):
+      r.remoteUseMono.isNone or r.remoteUseExpired or r.remoteUseOver(wall, mono):
     return Opt.none(Reply)
-  let left = min(
-    r.remoteUseUntil.get - st.wallNow,
-    uint64(r.remoteUseMono.get - st.monoNow) div 1_000_000,
-  )
+  let left =
+    min(r.remoteUseUntil.get - wall, uint64(r.remoteUseMono.get - mono) div 1_000_000)
   Opt.some(
-    Reply(
-      remoteUseIssuedAt: r.remoteUseIssuedAt,
-      remoteUseUntil: Opt.some(st.wallNow + left),
-    )
+    Reply(remoteUseIssuedAt: r.remoteUseIssuedAt, remoteUseUntil: Opt.some(wall + left))
   )
 
 func nearlyFull(inForce: Reply, wallNow: uint64): bool =

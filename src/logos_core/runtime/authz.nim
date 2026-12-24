@@ -229,6 +229,23 @@ type
     retained: uint64 ## answers retained since the start
     openAnswers: int ## how many of the strangers' are kept
 
+const MaxLeftMs = uint64(high(int64) div 2_000_000)
+  ## [IMPL; G1450] About 146 years, half of what the monotonic clock can count: a
+  ## deadline this far away still leaves room to compute with it.
+
+func monoEnd*(until, wallNow: uint64, monoNow: int64, atMost = high(uint64)): int64 =
+  ## [SPEC CA §5; G1450] When the monotonic clock, now `monoNow`, reaches the end
+  ## `until` of a decision, `atMost` milliseconds from now: `monoNow` itself for
+  ## one that has passed. A `valid_until` is any uint64, and may be judged by
+  ## another reading than this one. Read the wall clock first: then the deadline
+  ## is not before that end.
+  let left =
+    if until > wallNow:
+      min(until - wallNow, atMost)
+    else:
+      0'u64
+  monoNow + int64(min(left, MaxLeftMs)) * 1_000_000
+
 func allowAll*(): AuthzPolicy =
   AuthzPolicy()
 

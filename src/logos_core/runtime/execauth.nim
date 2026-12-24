@@ -68,11 +68,10 @@ func authorization*(
     request: a.request,
   )
   if a.source == psAuthority and a.validUntil.isSome:
-    let leftMs = int64(a.validUntil.get - min(a.validUntil.get, wallNow))
-    let lifetime = leftMs * 1_000_000
-    let deadline = monoNow + lifetime
+    let deadline = monoEnd(a.validUntil.get, wallNow, monoNow)
     result.deadline = Opt.some(deadline)
-    result.renewAt = Opt.some(deadline - min(MaxRenewLeadNs, lifetime div 3))
+    result.renewAt =
+      Opt.some(deadline - min(MaxRenewLeadNs, (deadline - monoNow) div 3))
 
 func expired*(x: ExecAuth, wallNow: uint64, monoNow: int64): bool =
   ## [SPEC CA l.883-884; CAP-0342] The validity end is reached on either

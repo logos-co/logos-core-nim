@@ -59,7 +59,7 @@ func bindingOf*(r: Route, endpoint, module: string): RouteBinding =
     expires: r.monoDeadline,
     validUntil:
       if r.expiresAt.isSome:
-        Opt.some(int64(r.expiresAt.get))
+        Opt.some(int64(min(r.expiresAt.get, uint64(high(int64)))))
       else:
         Opt.none(int64),
   )

@@ -960,6 +960,19 @@ when defined(posix) or defined(windows):
         f.hangUp(a)
         f.finish()
 
+    test "[RUN-0938] [IMPL-DECISION G1450] an admission, its route and a session of it work under a valid_until that is centuries ahead":
+      for far in [9_467_280_000_000'i64, high(int64)]:
+        let f = newFx()
+        setScript(allow(validMs = far))
+        let a = f.hello(f.meterP).tryGet
+        let route = f.establish(a, "k1").tryGet
+        check route.expires_at.get(0) > uint64(far)
+        var k = f.session(a, MeterModule, meterRoot, route.ticketOf).tryGet.open
+        check k.read(1)
+        waitFor k.leg.closeWait()
+        f.hangUp(a)
+        f.finish()
+
     test "[RUN-1299] [IMPL-DECISION G1356] use keeps an admission: a Runtime Control request, a call, an event, and a call that still runs; it ends idle_ms after the last of them, and its authority's deadline is not moved":
       let f = timed()
       var
