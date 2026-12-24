@@ -376,9 +376,9 @@ type
       ## (RUNTIME §8 l.1383)
 
   EngineLimits* = object
-    ## [IMPL; I86] The engine's limits that are not host-tunable, documented
-    ## in docs/HOST-CONFIG.md; 0 is the default (`effective`). Tests set them
-    ## small.
+    ## [IMPL; I86] The engine's limits, documented in docs/HOST-CONFIG.md; 0
+    ## is the default (`effective`). Only the ones of Open Admission are
+    ## host-tunable (`OpenLimit`). Tests set them small.
     listResponseBytes*: int
       ## the records of one list page (RUNTIME l.3239); default 4 MiB
     snapshotsPerConsumer*: int ## retained list snapshots per consumer; default 8
@@ -438,6 +438,31 @@ type
       ## [SPEC RUNTIME §9.3.9.2] max live Open Admission Control associations per listener; default 256
     openMaxAssociationsTotal*: int
       ## [SPEC RUNTIME §9.3.9.2] max live Open Admission Control associations total; default 1024
+    openMaxRoutesPerAdmission*: int
+      ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990] live routes of one admission; one
+      ## more `establish_route` is MODULE_ERROR; default 16
+    openKeptPerAdmission*: int
+      ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990] what is kept for one admission
+      ## while it lives: so many replay answers, and as many ended route
+      ## records; the oldest goes first; default 64
+    openKeptTotal*: int
+      ## [IMPL; SPEC RUNTIME §9.3.9.2 l.2990] the same for all admissions
+      ## together; past it the admission that has the most loses its oldest;
+      ## default 4096
+
+  OpenLimit* = enum
+    ## [IMPL; SPEC RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6] The limits of
+    ## Open Admission that the application configuration sets, as its
+    ## `remote.open_admission` names them (docs/HOST-CONFIG.md).
+    olEvals = "max_evaluations"
+    olEvalsPerListener = "max_evaluations_per_listener"
+    olEvalRate = "evaluations_per_second"
+    olEvalRatePerListener = "evaluations_per_second_per_listener"
+    olAssociations = "max_associations"
+    olAssociationsPerListener = "max_associations_per_listener"
+    olRoutes = "max_routes_per_admission"
+    olKept = "kept_per_admission"
+    olKeptTotal = "kept_total"
 
   TerminationHook* =
     proc(data: pointer, unresolved: seq[string]) {.nimcall, gcsafe, raises: [].}
@@ -2107,6 +2132,42 @@ func classification*(f: Failure): string =
   else:
     $f.kind
 
+const OpenLimitBounds*: array[OpenLimit, tuple[default, least, most: int]] = [
+  olEvals: (64, 1, 256),
+  olEvalsPerListener: (16, 1, 256),
+  olEvalRate: (256, 1, 100_000),
+  olEvalRatePerListener: (64, 1, 100_000),
+  olAssociations: (1024, 1, 65_536),
+  olAssociationsPerListener: (256, 1, 65_536),
+  olRoutes: (16, 1, 1024),
+  olKept: (64, 1, 4096),
+  olKeptTotal: (4096, 1, 65_536),
+]
+  ## [IMPL] Each limit's default and the range `remote.open_admission` takes.
+  ## The engine's own setting takes any value above 0: tests set them small.
+
+func open*(l: var EngineLimits, o: OpenLimit): var int =
+  ## The field of `l` that holds `o`.
+  case o
+  of olEvals:
+    result = l.openMaxEvalsTotal
+  of olEvalsPerListener:
+    result = l.openMaxEvalsPerListener
+  of olEvalRate:
+    result = l.openEvalRatePerSecTotal
+  of olEvalRatePerListener:
+    result = l.openEvalRatePerSecPerListener
+  of olAssociations:
+    result = l.openMaxAssociationsTotal
+  of olAssociationsPerListener:
+    result = l.openMaxAssociationsPerListener
+  of olRoutes:
+    result = l.openMaxRoutesPerAdmission
+  of olKept:
+    result = l.openKeptPerAdmission
+  of olKeptTotal:
+    result = l.openKeptTotal
+
 func effective*(l: EngineLimits): EngineLimits =
   ## The limits with every 0 replaced by its default.
   result = l
@@ -2134,12 +2195,9 @@ func effective*(l: EngineLimits): EngineLimits =
   fill(rcDrainQuota, 16)
   fill(starvationDelay, initDuration(milliseconds = 50))
   fill(refuseDelay, initDuration(seconds = 1))
-  fill(openMaxEvalsPerListener, 16)
-  fill(openMaxEvalsTotal, 64)
-  fill(openEvalRatePerSecPerListener, 64)
-  fill(openEvalRatePerSecTotal, 256)
-  fill(openMaxAssociationsPerListener, 256)
-  fill(openMaxAssociationsTotal, 1024)
+  for o in OpenLimit:
+    if result.open(o) <= 0:
+      result.open(o) = OpenLimitBounds[o].default
   # [G178 (D2)] Room for one pending hint of each collection: a stalled
   # `inventory_changed` handler never loses its subscription.
   result.rcQueue = max(result.rcQueue, 2)

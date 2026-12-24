@@ -17,7 +17,7 @@ import logos_sdk_common/testing/[repopaths, specdata]
 import ./support/requirelog
 import ../src/logos_core/runtime/engine
 import logos_sdk_common/abi/[checks, types]
-import ../src/logos_core/runtime/[invoke, remotemarked, routes]
+import ../src/logos_core/runtime/[forwarded, invoke, remotemarked, routes]
 import ./support/rcaddresses
 import logos_sdk_common/cbor
 import logos_sdk_common/commitment
@@ -2043,6 +2043,71 @@ suite "run.rc: get_readiness (RUNTIME §9.3 l.3358-3360, l.3523-3543, l.3571-357
     check rc.readiness("other_module", Opt.some("m1")).code == ecNotAuthorised
     check rc.readiness("meter_module").code == ecNotAuthorised
     e.finish()
+
+suite "run.routes: what is kept per consumer [IMPL]":
+  const Rt = "5d2e8c71-3a4b-4e6f-9a1b-2c3d4e5f6a02"
+  func anon(i: int): string =
+    ## An Open Admission consumer.
+    var id: array[32, byte]
+    id[0] = byte(i)
+    admissionConsumerId(Rt, id)
+
+  test "each consumer keeps its newest; 0 keeps nothing, and nothing is left of a consumer that keeps nothing":
+    var k: Kept
+    for i in 1 .. 3:
+      check k.keep("m1", $i, 3).len == 0
+    check k.keep("m1", "4", 3) == @[("m1", "1")]
+    check k.keep("m2", "1", 3).len == 0
+    check k.keep("m1", "5", 1) == @[("m1", "2"), ("m1", "3"), ("m1", "4")]
+    check k.keep("m3", "9", 0) == @[("m3", "9")]
+    check (k.len("m1"), k.len("m2"), k.len("m3")) == (1, 1, 0)
+    check k.forget("m1") == @["5"]
+    check k.forget("m1").len == 0
+    check k.anonymous == 0
+
+  test "past the total of the Open Admission consumers the one that has the most loses its oldest; enrolled Runtimes' and local consumers do not count":
+    var k: Kept
+    for i in 1 .. 9:
+      check k.keep("m1", $i, 100, 6).len == 0
+      check k.keep(forwardedId(Rt, "m1"), $i, 100, 6).len == 0
+    for i in 1 .. 4:
+      check k.keep(anon(1), $i, 100, 6).len == 0
+    for i in 1 .. 2:
+      check k.keep(anon(2), $i, 100, 6).len == 0
+    check k.anonymous == 6
+    check k.keep(anon(3), "1", 100, 6) == @[(anon(1), "1")]
+    check k.keep(anon(1), "5", 100, 6) == @[(anon(1), "2")]
+    check k.anonymous == 6
+    check (k.len(anon(1)), k.len(anon(2)), k.len(anon(3))) == (3, 2, 1)
+    check k.forget(anon(1)) == @["3", "4", "5"]
+    check k.anonymous == 3
+    check k.keep(anon(4), "1", 0, 6) == @[(anon(4), "1")]
+    check k.anonymous == 3
+    check (k.len("m1"), k.len(forwardedId(Rt, "m1"))) == (9, 9)
+
+  test "[RUN-0568] [RUN-0944] replay answers: the same request gets its result, another one or another operation is refused, and a consumer that is forgotten has none":
+    var k: RequestKeys
+    let (request, answer) = (@[1'u8, 2, 3], @[9'u8])
+    k.retain(anon(1), "a", "establish_route", request, answer, 2, 10)
+    k.retain("m1", "a", "establish_route", request, answer)
+    for c in [anon(1), "m1"]:
+      check k.replay(c, "a", "establish_route", request).tryGet == Opt.some(answer)
+      check k.replay(c, "a", "establish_route", @[1'u8, 2]).isErr
+      check k.replay(c, "a", "renew_route", request).isErr
+      check k.replay(c, "b", "establish_route", request).tryGet.isNone
+    # The same key again keeps one answer, the newer.
+    k.retain(anon(1), "a", "establish_route", request, @[8'u8], 2, 10)
+    check k.len(anon(1)) == 1
+    check k.replay(anon(1), "a", "establish_route", request).tryGet == Opt.some(@[8'u8])
+    k.retain(anon(1), "b", "renew_route", request, answer, 2, 10)
+    k.retain(anon(1), "c", "renew_route", request, answer, 2, 10)
+    check k.replay(anon(1), "a", "establish_route", request).tryGet.isNone
+    check k.anonymous == 2
+    k.forget(anon(1))
+    check k.anonymous == 0
+    for key in ["b", "c"]:
+      check k.replay(anon(1), key, "renew_route", request).tryGet.isNone
+    check k.replay("m1", "a", "establish_route", request).tryGet == Opt.some(answer)
 
 suite "run.routes: marked methods on the remote profiles (RUNTIME l.3196-3201; TRANSPORT l.1315-1319)":
   # [DECISIONS G277] The check called where remote routes and provider

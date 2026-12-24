@@ -273,6 +273,7 @@ lcn.app_transport = {
 ; between probes (5 s), keep_alive_probes without an answer (3; 1 to 20), and, on
 ; the Control connection, unacknowledged_ms for data sent (30 s). The times are
 ; 1000 to 600000 and count in whole seconds, rounded up.
+; open_admission bounds what callers without an enrollment may use.
 lcn.app_remote = {
   ? snapshot: bstr .size (1..16842752),
   ? snapshot_file: lcn.app_path,
@@ -290,6 +291,23 @@ lcn.app_remote = {
   ? keep_alive_interval_ms: uint32,
   ? keep_alive_probes: uint32,
   ? unacknowledged_ms: uint32,
+  ? open_admission: lcn.app_open_admission,
+}
+
+; [IMPL] The limits of Open Admission: what consumers without an enrollment
+; may use of this Runtime (RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6). An
+; absent field keeps its default; the defaults, the ranges and what happens at
+; each limit are in docs/HOST-CONFIG.md, "Open Admission limits".
+lcn.app_open_admission = {
+  ? max_evaluations: uint32,
+  ? max_evaluations_per_listener: uint32,
+  ? evaluations_per_second: uint32,
+  ? evaluations_per_second_per_listener: uint32,
+  ? max_associations: uint32,
+  ? max_associations_per_listener: uint32,
+  ? max_routes_per_admission: uint32,
+  ? kept_per_admission: uint32,
+  ? kept_total: uint32,
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.
@@ -1210,6 +1228,27 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   `started: true` requires either `runtime.remote_program` or `remote.in_process` and a `tls-tcp` target
   address. `facade_freshness_ms` bounds reflected-state validity (100 ms–3,600,000 ms, default
   30,000 ms); `max_continuation_hops` bounds transparent continuation resolution (1–16, default 4).
+- **Open Admission limits** (`remote.open_admission`; RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6;
+  [IMPL]). What consumers without an enrollment may use of this Runtime, all of them together unless the
+  table says otherwise. An absent field keeps its default; a value outside its range refuses the
+  configuration, naming the range. Enrolled Runtimes and local modules have limits of their own, which
+  none of this counts toward.
+
+  | Field | Default | Range | At the limit |
+  |---|---|---|---|
+  | `max_evaluations` | 64 | 1–256 | admissions being evaluated at once; one more Hello is refused `NOT_AUTHORISED` |
+  | `max_evaluations_per_listener` | 16 | 1–256 | the same, for one listener |
+  | `evaluations_per_second` | 256 | 1–100,000 | admissions evaluated within any second; one more Hello is refused `NOT_AUTHORISED` |
+  | `evaluations_per_second_per_listener` | 64 | 1–100,000 | the same, for one listener |
+  | `max_associations` | 1,024 | 1–65,536 | live admissions; one more Hello is refused `NOT_AUTHORISED` |
+  | `max_associations_per_listener` | 256 | 1–65,536 | the same, for one listener |
+  | `max_routes_per_admission` | 16 | 1–1,024 | live routes of one admission; one more `establish_route` is `MODULE_ERROR` |
+  | `kept_per_admission` | 64 | 1–4,096 | kept for one admission while it lives: so many replay answers, and as many ended route records; the oldest goes first, and a `request_key` whose answer went is evaluated afresh |
+  | `kept_total` | 4,096 | 1–65,536 | the same for all admissions together; past it the admission that has the most loses its oldest |
+
+  When an admission ends, its replay answers, its ended routes and its cached decisions go with it; only
+  audit records stay. A route holds one unused ticket at a time: `renew_route` ends the one before, which
+  the replaced decision had made useless.
 - **Remote timeouts** (`remote.facade_refresh_timeout_ms`, `remote.handshake_timeout_ms`,
   `remote.open_timeout_ms`, `remote.process_start_timeout_ms`; DECISIONS G1200, G797, G61; [IMPL]). An
   absent field keeps its default; a value outside its range refuses the configuration, naming the range.
@@ -1832,7 +1871,9 @@ this file; the others are fixed (tests set the engine limits smaller).
 | observation: pages, snapshots, `observe_end` registrations | "Observation", Limits | fixed |
 | Runtime Control subscriptions and their queues | "Runtime Control subscriptions", Limits | fixed |
 | direct event deliveries queued for one subscription while another thread runs its handler (`eventQueue`, `eventQueueBytes`) | 1,024 deliveries or 16 MiB of event data; one more ends the subscription with `LOGOS_ERR_MODULE` (`routing`, "Events on a direct route"; DECISIONS G176) | fixed |
-| ended route records kept per consumer | 4096 | fixed |
+| ended route records kept per consumer | 4096; for a consumer without an enrollment "Open Admission limits" | fixed |
+| `request_key` answers kept per consumer (`MaxRetainedKeys`) | 4096; for a consumer without an enrollment "Open Admission limits" | fixed |
+| what consumers without an enrollment may use | "Open Admission limits" | here |
 | committed changes and diagnostics kept for observation | 4096 each | fixed |
 | payload depth (`max_payload_depth`) | 128 to 1024, default 1024 | here |
 | call records in memory (`call_audit.call_records`) | 1 to 1,000,000, default 4096 | here |

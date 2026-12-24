@@ -55,7 +55,8 @@
 ## default), dropping the oldest first. A dropped id is unknown: renew, close
 ## and materialize get NOT_AUTHORISED, as for an id that never existed
 ## (l.3060-3061, l.3094); a `request_key` replay still returns its retained
-## result (l.3079-3082).
+## result (l.3079-3082). An Open Admission consumer keeps fewer of both
+## (`openKeptPerAdmission`, `openKeptTotal`), and none once its admission ended.
 ##
 ## [SPEC RUNTIME l.1824-1833] The order of checks for a Runtime Control
 ## request: the method (1); the caller's association and the method's own
@@ -744,8 +745,7 @@ type
     srcRoutes: Table[(string, string), Route]
       ## [G416] source-side remote routes keyed by (consumer, routeId); kept
       ## out of `routes` so `list_routes` and local compaction never see them
-    ended: Table[string, Deque[string]]
-      ## per consumer: its droppable route records, oldest first
+    ended: Kept ## per consumer: its droppable route records, oldest first
     dropped: int ## dropped records still in `routes`
     keys: RequestKeys
     routeCount: int
@@ -1124,6 +1124,34 @@ proc activation(s: ptr Shared, job: CallJob) =
   )
 
 when defined(lcnTestHooks):
+  type OpenKept* = object
+    ## What the Runtime holds for Open Admission consumers (`openKeptForTests`).
+    admissions*: int ## live ones
+    connections*: int ## their Runtime Control connections
+    sessions*: int ## remote provider sessions, of enrolled Runtimes too
+    waiters*: int ## operations waiting for an admission's evaluation
+    answers*: int ## replay answers
+    live*: int ## routes that have not ended
+    records*: int ## route records, ended and dropped ones included
+    ended*: int ## ended records kept
+    tickets*: int ## unused route tickets
+    decisions*: int ## cached decisions
+
+  func asText(k: OpenKept): string =
+    for n in k.fields:
+      result.add($n & " ")
+
+  func toOpenKept(s: string): OpenKept =
+    let parts = s.splitWhitespace
+    var i = 0
+    for n in result.fields:
+      n =
+        try:
+          parseInt(parts[i])
+        except ValueError:
+          -1
+      inc i
+
   proc noteTakeForTests(s: ptr Shared) =
     ## [G242 revised] The take's time, kept if it is the latest: workers race.
     let t = getMonoTime().ticks
@@ -1756,22 +1784,56 @@ proc route(st: State, id: string): Route =
   if result != nil and result.dropped:
     result = nil
 
+func liveAdmission(st: State, consumer: string): bool =
+  ## Whether the Open Admission consumer `consumer`'s admission still lives.
+  let id = admissionConsumerParts(consumer).admissionId
+  if id.len != 32:
+    return false
+  var key: array[32, byte]
+  for i in 0 ..< 32:
+    key[i] = id[i]
+  key in st.openAdmissionIds
+
+proc dropRoute(st: State, id: string) =
+  ## The ended route `id` is unknown from now on.
+  let old = st.routes.getOrDefault(id)
+  if old != nil and not old.dropped:
+    old.dropped = true
+    inc st.dropped
+    # [SPEC RUNTIME l.3275, l.3278] A membership change, judged by the facts
+    # retained with it.
+    st.hintRc(InvKind.Routes, recordSubject(old))
+
 proc settle(st: State, r: Route) =
   ## [IMPL] An ended route that nothing reaches any more joins its consumer's
-  ## droppable records; past `endedRoutes` of them, the oldest is dropped.
+  ## droppable records; past `endedRoutes` of them, the oldest is dropped. An
+  ## Open Admission consumer keeps fewer (`openKeptPerAdmission`), and none
+  ## once its admission ended: it cannot come back to ask for them.
   if r == nil or r.droppable or not r.isTerminal or r.reachable:
     return
   r.droppable = true
-  let q = addr st.ended.mgetOrPut(r.consumer, initDeque[string]())
-  q[].addLast(r.id)
-  while q[].len > max(st.cfg.endedRoutes, 0):
-    let old = st.routes.getOrDefault(q[].popFirst())
-    if old != nil and not old.dropped:
-      old.dropped = true
-      inc st.dropped
-      # [SPEC RUNTIME l.3275, l.3278] A membership change, judged by the facts
-      # retained with it.
-      st.hintRc(InvKind.Routes, recordSubject(old))
+  let each =
+    if not r.consumer.isAdmissionConsumer:
+      st.cfg.endedRoutes
+    elif st.liveAdmission(r.consumer):
+      min(st.cfg.endedRoutes, st.limits.openKeptPerAdmission)
+    else:
+      0
+  for (_, id) in st.ended.keep(r.consumer, r.id, each, st.limits.openKeptTotal):
+    st.dropRoute(id)
+
+proc retainAnswer(
+    st: State, consumer, key, operation: string, request, response: seq[byte]
+) =
+  ## Keeps a route operation's result for `request_key` replay, with the smaller
+  ## limits of an Open Admission consumer for one.
+  if consumer.isAdmissionConsumer:
+    st.keys.retain(
+      consumer, key, operation, request, response, st.limits.openKeptPerAdmission,
+      st.limits.openKeptTotal,
+    )
+  else:
+    st.keys.retain(consumer, key, operation, request, response)
 
 proc compactRoutes(st: State) =
   ## Dropped records leave the creation-ordered table in batches, once they
@@ -4929,7 +4991,8 @@ proc evaluated(st: State, id: int, res: EvalResult) =
     elif a.outcome == azAllow:
       a.narrowed = a.narrowedFor(e.bytes, st.runtimeId, st.profile)
   st.authorizer.retain(a)
-  if a.outcome == azAllow and not a.narrowed and a.validUntil.isSome and e.cacheable:
+  if a.outcome == azAllow and not a.narrowed and a.validUntil.isSome and e.cacheable and
+      (not q.consumer.isAdmissionConsumer or st.liveAdmission(q.consumer)):
     let left = int64(a.validUntil.get - st.wallNow)
     st.cache.put(
       cacheKey(e.gen, e.bytes), a, st.monoNow + left * 1_000_000, Opt.some(st.wallNow)
@@ -5119,12 +5182,16 @@ proc expireIfDue(st: State, r: Route) =
   ## [TL-03 interim (G218)] An expired route is `revoked` with
   ## `authority-expired`: its handles and observers get NOT_AUTHORISED
   ## (RUN-0550, CAP-0050, RUN-0836) and it cannot be renewed (l.3094).
+  if r != nil and not r.isTerminal and r.openAdmissionToken.len > 0:
+    # Its admission first: that end names the routes that went with it.
+    st.expireOpenAdmissionIfDue(st.openAdmissions.getOrDefault(r.openAdmissionToken))
   if r != nil and not r.isTerminal and st.expired(r):
     st.endRoute(r, rtRevoked, Opt.some(rfAuthorityExpired))
 
 proc srcExpireIfDue(st: State, r: Route) {.gcsafe.}
 
 proc expireRoutes(st: State) =
+  st.expireOpenAdmissions()
   var due: seq[Route]
   var gone: seq[string]
   for id in st.timed:
@@ -5154,7 +5221,6 @@ proc expireRoutes(st: State) =
     st.srcTimed.excl(k)
   for r in srcDue:
     st.srcExpireIfDue(r)
-  st.expireOpenAdmissions()
 
 proc setValidity(st: State, r: Route, a: AuthzAnswer) =
   ## [SPEC RUNTIME l.3066-3070; RUN-0938] A Capability Authority route allow
@@ -8218,7 +8284,7 @@ proc facadeRefreshCommit(st: State, q: Request) =
 proc facadeEstablishRetain(st: State, q: Request) =
   ## [5-7b] Retains the redacted `establish_route` response for `request_key`
   ## replay after off-Runtime-thread facade/continuation resolution completes.
-  st.keys.retain(q.origin.instance, q.bare, "establish_route", q.payload, q.hello)
+  st.retainAnswer(q.origin.instance, q.bare, "establish_route", q.payload, q.hello)
   q.reply.answer(Reply())
 
 proc establish(st: State, q: Request, x: Inst) =
@@ -8601,6 +8667,16 @@ proc establish(st: State, q: Request, x: Inst) =
   if made.len == 0 and continuations.len == 0 and facadeTargets.len == 0:
     q.reply.answerError(ecNotReady, "no selected provider is ready")
     return
+  if isOpen:
+    # [SPEC RUNTIME §9.3.9.2 l.2990; TRANSPORT §8.6; IMPL] After the decision
+    # and readiness, whose failures come first (l.1935).
+    var live = 0
+    for r in st.routes.values:
+      if not r.isTerminal and r.openAdmissionToken == openAdm.token:
+        inc live
+    if live + made.len > st.limits.openMaxRoutesPerAdmission:
+      q.reply.answerError(ecModule, "the admission holds its limit of live routes")
+      return
   var response = LogosNSRuntimeControlEstablishRouteResponse(
     partial: all and omitted, continuations: continuations
   )
@@ -8676,7 +8752,7 @@ proc establish(st: State, q: Request, x: Inst) =
   let kept = encode(redacted).valueOr:
     q.reply.answerError(ecModule, "the response cannot be encoded")
     return
-  st.keys.retain(x.id, req.request_key, op, q.rc.request, kept)
+  st.retainAnswer(x.id, req.request_key, op, q.rc.request, kept)
   q.reply.answer(Reply(bytes: bytes))
 
 # Route re-authorization (CA l.895-899, l.931-944; S8b-2 interim, TF-33) ----------------
@@ -9347,6 +9423,14 @@ proc renew(st: State, q: Request, x: Inst) =
   elif r.mode == rmRemoteTransport:
     # [SPEC RUNTIME l.3337-3340; G414] A fresh ticket and descriptor; a session
     # established before keeps its own decision and expiry (its binding).
+    if isOpen:
+      # [SPEC TRANSPORT §8.6; IMPL] One unused ticket per route. An earlier one
+      # is bound to the decision this renewal replaced, so it opens nothing.
+      let route = r.id
+      discard st.tickets.revoke(
+        proc(b: RouteBinding): bool =
+          b.route == route and b.leg.len == 0
+      )
     let t = st.issueRemoteTicket(r).valueOr:
       st.diagnose("no ticket was issued for route " & r.id & ": " & error)
       q.reply.answerError(ecModule, "a route ticket cannot be issued")
@@ -9358,7 +9442,7 @@ proc renew(st: State, q: Request, x: Inst) =
   let kept = encode(LogosNSRuntimeControlRenewRouteResponse(route: rec)).valueOr:
     q.reply.answerError(ecModule, "the response cannot be encoded")
     return
-  st.keys.retain(x.id, req.request_key, op, q.rc.request, kept)
+  st.retainAnswer(x.id, req.request_key, op, q.rc.request, kept)
   q.reply.answer(Reply(bytes: bytes))
 
 proc closeRoute(st: State, q: Request, x: Inst) =
@@ -10212,6 +10296,14 @@ proc withdrawOpenAdmission(
       depRoutes.add(r)
   for r in depRoutes:
     st.endRoute(r, rtRevoked, Opt.some(cause))
+  # [SPEC RUNTIME l.3000, l.3356; IMPL] Only the audit records stay. Every
+  # admission is a new consumer, so replay answers, ended routes and cached
+  # decisions of this one can never be used again; a route a call still runs in
+  # goes when that call returns (`settle`).
+  st.keys.forget(adm.consumer)
+  for id in st.ended.forget(adm.consumer):
+    st.dropRoute(id)
+  st.cache.dropInstance(adm.consumer)
   let c = st.remoteConns.getOrDefault(tok)
   if c != nil:
     c.closed = true
@@ -10220,7 +10312,12 @@ proc withdrawOpenAdmission(
     st.closeRemote(@[tok])
   st.releaseOpenReauthWaiters(tok)
   st.diagnose(
-    "Open Admission " & tok & " for provider " & adm.provider & " ended (" & $cause & ")"
+    "Open Admission " & tok & " for provider " & adm.provider & " ended (" & $cause & ")" &
+    (
+      if depRoutes.len > 0:
+        ", with its routes " & depRoutes.mapIt(it.id).join(", ")
+      else: ""
+    )
   )
 
 proc withdrawOpenAdmissionsForProvider(
@@ -16632,6 +16729,30 @@ when defined(lcnTestHooks):
       # issued from now on live at most `q.generation` ms; 0: the default.
       st.remoteTicketLife = int64(q.generation) * 1_000_000
       q.reply.answer(Reply())
+    of "open-kept":
+      # `openKeptForTests`: what the Runtime holds for Open Admission consumers.
+      var n: OpenKept
+      n.answers = st.keys.anonymous
+      n.ended = st.ended.anonymous
+      for r in st.routes.values:
+        if r.consumer.isAdmissionConsumer:
+          inc n.records
+          if not r.isTerminal:
+            inc n.live
+      for b in st.tickets.bindings:
+        if b.openAdmissionToken.len > 0:
+          inc n.tickets
+      for d in st.cache.consumers:
+        if d.isAdmissionConsumer:
+          inc n.decisions
+      for c in st.remoteConns.values:
+        if not c.openAdmission.isNil:
+          inc n.connections
+      n.admissions = st.openAdmissions.len
+      n.sessions = st.remoteSessions.len
+      for w in st.openReauthWaiters.values:
+        n.waiters += w.len
+      q.reply.answer(Reply(id: n.asText))
     of "route-widen":
       # `widenRouteForTests`: route `q.route` permits its whole contract.
       let r = st.route(q.route)
@@ -20505,6 +20626,10 @@ when defined(lcnTestHooks):
     if r.error.isSome:
       return err(r.error.get)
     ok()
+
+  proc openKeptForTests*(e: Engine): OpenKept =
+    ## A test hook: what the Runtime holds for Open Admission consumers now.
+    e.call(Request(kind: rqTransportHook, reason: "open-kept")).id.toOpenKept
 
   proc widenRouteForTests*(e: Engine, route: string) =
     ## A test hook: `route` permits every method of its contract from now on,

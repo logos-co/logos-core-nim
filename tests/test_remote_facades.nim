@@ -456,8 +456,10 @@ when defined(posix) or defined(windows):
       policy = LcnAppPolicy(),
       packageManager = Opt.none(string),
       timeout: tuple[name: string, ms: uint32] = ("", 0'u32),
+      openLimit: tuple[name: string, value: uint64] = ("", 0'u64),
   ): seq[byte] =
-    ## `timeout`: one of `remote`'s G1200 timeouts, by its field name.
+    ## `timeout`: one of `remote`'s G1200 timeouts, by its field name;
+    ## `openLimit`: `remote.open_admission` with this field alone.
     var fac = LcnAppRemoteFacade(
       provider: provider,
       module: module,
@@ -536,7 +538,27 @@ when defined(posix) or defined(windows):
         )
       ),
     )
-    let raw = encodeCbor(toCbor(cfg))
+    var raw = encodeCbor(toCbor(cfg))
+    if openLimit.name.len > 0:
+      # `remote.open_admission` with this one field
+      var v = decodeCbor(raw).tryGet
+      for i in 0 ..< v.entries.len:
+        if v.entries[i].key.kind == ckText and v.entries[i].key.text == "remote":
+          v.entries[i].value.entries.add(
+            (
+              CborValue(kind: ckText, text: "open_admission"),
+              CborValue(
+                kind: ckMap,
+                entries: @[
+                  (
+                    CborValue(kind: ckText, text: openLimit.name),
+                    CborValue(kind: ckUint, uint: openLimit.value),
+                  )
+                ],
+              ),
+            )
+          )
+      raw = encodeCbor(v)
     if extraField.len == 0:
       return raw
     # Inject a forbidden local-realization key into the facade map (RUN-0286)
@@ -680,6 +702,38 @@ when defined(posix) or defined(windows):
           )
           require r.isErr
           check "remote." & name & " must be " & $lo & " to " & $hi in r.error.message
+
+    test "[IMPL] remote.open_admission: every limit of Open Admission is a field of it; an absent one keeps its default, each end of its range is taken, and a value outside is refused with the range":
+      let root = meterContractRoot()
+      let d = parseHostConfig(AppConfigFormat, toCborFacadeApp(root))
+      require d.isOk
+      check d.get.remote.get.openLimits == EngineLimits()
+      let defaults = effective(EngineLimits())
+      for o in OpenLimit:
+        checkpoint($o)
+        let b = OpenLimitBounds[o]
+        var limits = defaults
+        check limits.open(o) == b.default
+        check b.least <= b.default and b.default <= b.most
+        for value in [b.least, b.most]:
+          let r = parseHostConfig(
+            AppConfigFormat, toCborFacadeApp(root, openLimit = ($o, uint64(value)))
+          )
+          require r.isOk
+          var want = EngineLimits()
+          want.open(o) = value
+          check r.get.remote.get.openLimits == want
+        for value in [b.least - 1, b.most + 1]:
+          let r = parseHostConfig(
+            AppConfigFormat, toCborFacadeApp(root, openLimit = ($o, uint64(value)))
+          )
+          require r.isErr
+          check "remote.open_admission." & $o & " must be " & $b.least & " to " & $b.most in
+            r.error.message
+      # no other field
+      check parseHostConfig(
+        AppConfigFormat, toCborFacadeApp(root, openLimit = ("max_sessions", 1'u64))
+      ).isErr
 
     test "[RUN-0019] no configuration binds a facade as a system service: the Capability Authority's and the Package Manager's marks name instances only, and a facade takes neither a system module's name nor the Module Loader's":
       let root = meterContractRoot()

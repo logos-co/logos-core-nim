@@ -7,10 +7,12 @@
 ## same consumers over TLS.
 ##
 ## - marked methods: no remote profile's route permits one (RUNTIME l.3196;
-##   TRANSPORT l.1315), at each of the target's four checks.
+##   TRANSPORT l.1315), at each of the target's four checks;
+## - what the Runtime keeps for them: nothing but audit records once an
+##   admission ended, and within limits before (RUNTIME §9.3.9.2 l.2990, l.3000).
 
 when defined(posix) or defined(windows):
-  import std/os
+  import std/[os, sequtils, strutils]
   from std/times import initDuration
   import chronos except milliseconds
   import unittest2
@@ -84,6 +86,18 @@ when defined(posix) or defined(windows):
   proc closeHook(data: pointer, tokens: seq[string]) {.nimcall, gcsafe, raises: [].} =
     discard
 
+  var observed: Channel[seq[byte]] ## the events of the enrolled Runtime's observer
+  observed.open()
+
+  proc eventHook(
+      data: pointer, token: string, subId: uint64, event: string, bytes: seq[byte]
+  ) {.nimcall, gcsafe, raises: [].} =
+    try:
+      {.cast(gcsafe).}:
+        observed.send(bytes)
+    except Exception:
+      discard
+
   # The Runtime ---------------------------------------------------------------------------
 
   func at(port: uint16, profile: string): LogosNSRuntimeRemoteListenerAddress =
@@ -147,9 +161,14 @@ when defined(posix) or defined(windows):
             address: mutualAt, enabled: true, runtime_control_enabled: true
           ),
         ],
-        driver: RemoteDriver(start: startHook, stop: stopHook, close: closeHook),
+        driver: RemoteDriver(
+          start: startHook, stop: stopHook, close: closeHook, rcEvent: eventHook
+        ),
       )
     )
+    # A case makes more admissions in a second than the defaults let one listener.
+    cfg.limits.openEvalRatePerSecPerListener = 10_000
+    cfg.limits.openEvalRatePerSecTotal = 10_000
     if tune != nil:
       tune(cfg)
     let e = newEngine(cfg)
@@ -201,6 +220,14 @@ when defined(posix) or defined(windows):
     check f.e.close(initDuration(seconds = 10 * Slow))
     if live == f:
       live = nil
+
+  template until(cond: untyped): bool =
+    ## `cond` within a deadline that no passing run comes near.
+    block:
+      let deadline = Moment.now() + chronos.seconds(20 * Slow)
+      while not (cond) and Moment.now() < deadline:
+        os.sleep(5)
+      cond
 
   proc leftover() =
     if live != nil:
@@ -325,6 +352,201 @@ when defined(posix) or defined(windows):
       if renewed.isErr:
         check renewed.error.code == ecInvalidParams
       waitFor leg.closeWait()
+      f.finish()
+
+  suite "run.remote_anonymous: what the Runtime keeps (RUNTIME §9.3.9.2 l.2990, l.3000; TRANSPORT §8.6)":
+    teardown:
+      leftover()
+
+    proc kept(f: Fx): OpenKept =
+      ## What is held now. The records of dropped routes leave when the Runtime
+      ## has no message left to handle, which may be after its answer to this.
+      f.e.openKeptForTests
+
+    proc hangUp(f: Fx, a: Admission) =
+      ## The carrier's report: the Control connection is gone.
+      f.e.remoteClosed(a.token)
+
+    proc close(f: Fx, a: Admission, route: string) =
+      check f.rc(
+        a.consumer,
+        a.token,
+        "close_route",
+        encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet,
+      ).isOk
+
+    proc busy(f: Fx, a: Admission) =
+      ## What a consumer leaves behind: replay answers, an ended route, live
+      ## ones, unused tickets, a session.
+      let
+        r1 = f.establish(a, "k1").tryGet
+        r2 = f.establish(a, "k2").tryGet
+        r3 = f.establish(a, "k3").tryGet
+      f.close(a, r1.route)
+      discard f.renew(a, "k4", r2.route).tryGet
+      discard f.session(a, MeterModule, meterRoot, r3.ticketOf).tryGet
+
+    test "[RUN-1299] nothing is left of an admission that ended but its audit records, however it ended: not one replay answer, ended route, ticket, session or cached decision of many":
+      let f = newFx()
+      let before = f.e.routes().len
+      # Each caller hangs up before the next one comes.
+      for i in 1 .. 60:
+        let a = f.hello(f.meterP).tryGet
+        f.busy(a)
+        if i == 1:
+          let k = f.kept
+          check (k.admissions, k.connections, k.sessions) == (1, 1, 1)
+          check (k.answers, k.live, k.ended, k.records) == (4, 2, 1, 3)
+          check k.tickets >= 1
+          check k.decisions > 0
+        f.hangUp(a)
+      check until(f.kept == OpenKept())
+      check f.e.routes().len == before
+      # Several at once, all ended by the authority's deadline and by the switch.
+      var live: seq[Admission]
+      for i in 1 .. 5:
+        live.add(f.hello(f.meterP).tryGet)
+        f.busy(live[^1])
+      f.e.setOpenAdmissionEnabled(false)
+      for a in live:
+        f.hangUp(a)
+      check until(f.kept == OpenKept())
+      f.e.setOpenAdmissionEnabled(true)
+      let last = f.hello(f.meterP).tryGet
+      f.busy(last)
+      setScript(rule(vDeny, "admission"))
+      check publish(PolicyChangedName, policyChanged(1, 2))
+      check until(f.kept.admissions == 0)
+      f.hangUp(last)
+      check until(f.kept == OpenKept())
+      f.finish()
+
+    test "[RUN-0584] an observer learns the end of each route of an admission from route_state_changed, and its cause from the diagnostics, though the records go with the admission":
+      let f = newFx()
+      proc events(): seq[LogosNSRuntimeControlRouteStateChangedEvent] =
+        while true:
+          let (ok, bytes) = observed.tryRecv()
+          if not ok:
+            break
+          result.add(LogosNSRuntimeControlRouteStateChangedEvent.decode(bytes).tryGet)
+
+      check f.e.remoteRcSubscribe(
+        f.peer, f.peerToken, 1, "logos.runtime_control.route_state_changed_event"
+      ).isOk
+      for cause in ["authority-revoked", "authority-expired"]:
+        checkpoint(cause)
+        discard events()
+        if cause == "authority-expired":
+          setScript(allow("admission", validMs = 500 * Slow))
+        let a = f.hello(f.meterP).tryGet
+        let routes =
+          @[f.establish(a, "k1").tryGet.route, f.establish(a, "k2").tryGet.route]
+        if cause == "authority-expired":
+          check until(f.kept.admissions == 0)
+        f.hangUp(a)
+        check until(f.kept == OpenKept())
+        var ended: seq[string]
+        check until(
+          block:
+            for ev in events():
+              if ev.new_state.kind == LogosNSRuntimeControlRouteStateKind.Revoked:
+                ended.add(ev.route)
+            ended.len >= 2
+        )
+        check ended.len == 2
+        check routes.allIt(it in ended)
+        let said = f.e.diagnostics().filterIt("Open Admission " & a.token & " " in it)
+        check said.anyIt(
+          "ended (" & cause in it and routes[0] in it and routes[1] in it
+        )
+      f.finish()
+
+    test "[RUN-1299] a call that still runs when the admission ends keeps its route's record until it returns, and no longer":
+      let f = newFx()
+      let a = f.hello(f.meterP).tryGet
+      let r = f.establish(a, "k1").tryGet
+      let s = f.session(a, MeterModule, meterRoot, r.ticketOf).tryGet
+      var mine = selfPeerIdentity().tryGet
+      defer:
+        closePeerIdentity(mine)
+      let leg = (waitFor openLeg(s.path, mine)).tryGet
+      check waitFor leg.writeLeg(s.hello)
+      check (waitFor leg.readLeg(1'u32 shl 20)).isSome
+      f.hangUp(a)
+      waitFor leg.closeWait()
+      check until(f.kept == OpenKept())
+      f.finish()
+
+    test "[RUN-1299] [TRN-0378] while it lives an admission has a limit of live routes, MODULE_ERROR at the next one, and one unused ticket for each":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openMaxRoutesPerAdmission = 3
+      )
+      let (a, b) = (f.hello(f.meterP).tryGet, f.hello(f.meterP).tryGet)
+      var routes: seq[string]
+      for i in 1 .. 3:
+        routes.add(f.establish(a, "k" & $i).tryGet.route)
+      let more = f.establish(a, "k4")
+      check more.isErr
+      if more.isErr:
+        check more.error.code == ecModule
+      # An answer kept is given again at the limit, and another admission has
+      # its own.
+      check f.establish(a, "k3").isOk
+      check f.kept.live == 3
+      check f.establish(b, "k1").isOk
+      # A denial comes before the limit.
+      setScript(rule(vDeny, "establish-route"))
+      let denied = f.establish(a, "k5")
+      check denied.isErr
+      if denied.isErr:
+        check denied.error.code == ecNotAuthorised
+      setScript()
+      f.close(a, routes[0])
+      check f.establish(a, "k4").isOk
+      check f.kept.live == 4
+      # Renewing over and over leaves one ticket for the route, the last.
+      let tickets = f.kept.tickets
+      var last: LogosNSRuntimeControlRouteRecord
+      for i in 1 .. 20:
+        last = f.renew(a, "r" & $i, routes[1]).tryGet
+      check f.kept.tickets == tickets
+      check f.session(a, MeterModule, meterRoot, last.ticketOf).isOk
+      f.finish()
+
+    test "[RUN-1299] [TRN-0379] while admissions live their replay answers and ended routes have a limit each and one for all of them, and an enrolled Runtime's stay":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openKeptPerAdmission = 4
+          c.limits.openKeptTotal = 10
+          c.endedRoutes = 4096
+      )
+      let peer = Admission(token: f.peerToken, consumer: f.peer)
+      let theirs = f.establish(peer, "peer").tryGet
+      f.close(peer, theirs.route)
+      proc churn(a: Admission, n: int): seq[string] =
+        for i in 1 .. n:
+          result.add(f.establish(a, "k" & $i).tryGet.route)
+          f.close(a, result[^1])
+
+      let a = f.hello(f.meterP).tryGet
+      let of_a = churn(a, 20)
+      check (f.kept.answers, f.kept.ended) == (4, 4)
+      # Kept: the newest. A key whose answer went makes a new route.
+      check f.establish(a, "k20").tryGet.route == of_a[19]
+      check f.establish(a, "k1").tryGet.route notin of_a
+      var all = @[a]
+      for i in 1 .. 4:
+        all.add(f.hello(f.meterP).tryGet)
+        discard churn(all[^1], 20)
+        check f.kept.answers <= 10
+        check f.kept.ended <= 10
+      check (f.kept.answers, f.kept.ended) == (10, 10)
+      check f.e.routes().anyIt(it.route == theirs.route)
+      check f.establish(peer, "peer").tryGet.route == theirs.route
+      for x in all:
+        f.hangUp(x)
+      check until(f.kept == OpenKept())
       f.finish()
 else:
   echo "run.remote_anonymous: no remote transport on this platform"

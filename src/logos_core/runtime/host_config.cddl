@@ -236,6 +236,7 @@ lcn.app_transport = {
 ; between probes (5 s), keep_alive_probes without an answer (3; 1 to 20), and, on
 ; the Control connection, unacknowledged_ms for data sent (30 s). The times are
 ; 1000 to 600000 and count in whole seconds, rounded up.
+; open_admission bounds what callers without an enrollment may use.
 lcn.app_remote = {
   ? snapshot: bstr .size (1..16842752),
   ? snapshot_file: lcn.app_path,
@@ -253,6 +254,23 @@ lcn.app_remote = {
   ? keep_alive_interval_ms: uint32,
   ? keep_alive_probes: uint32,
   ? unacknowledged_ms: uint32,
+  ? open_admission: lcn.app_open_admission,
+}
+
+; [IMPL] The limits of Open Admission: what consumers without an enrollment
+; may use of this Runtime (RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6). An
+; absent field keeps its default; the defaults, the ranges and what happens at
+; each limit are in docs/HOST-CONFIG.md, "Open Admission limits".
+lcn.app_open_admission = {
+  ? max_evaluations: uint32,
+  ? max_evaluations_per_listener: uint32,
+  ? evaluations_per_second: uint32,
+  ? evaluations_per_second_per_listener: uint32,
+  ? max_associations: uint32,
+  ? max_associations_per_listener: uint32,
+  ? max_routes_per_admission: uint32,
+  ? kept_per_admission: uint32,
+  ? kept_total: uint32,
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.

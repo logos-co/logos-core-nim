@@ -164,5 +164,10 @@ proc dropForwardedNotIn*(c: var DecisionCache, activeRuntimes: HashSet[string]) 
       (a.request.targetRuntime.len > 0 and a.request.targetRuntime notin activeRuntimes)
   )
 
+iterator consumers*(c: DecisionCache): string =
+  ## Each cached decision's consumer.
+  for e in c.entries.values:
+    yield e.answer.request.consumer
+
 func len*(c: DecisionCache): int =
   c.entries.len

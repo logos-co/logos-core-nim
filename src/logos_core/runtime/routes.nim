@@ -22,6 +22,7 @@ import std/[deques, sets, tables]
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/commitment
+import logos_sdk_common/crypto/blake3
 import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/[accept, names, outcome]
 import logos_sdk_common/contracts/rc_types, ./[forwarded, routing]
@@ -31,7 +32,8 @@ export rc_types, routing
 const MaxRetainedKeys* = 4096
   ## [IMPL] successful route-operation results kept per consumer for
   ## `request_key` replay (§9.3 l.3072-3076); the oldest is dropped first, and
-  ## a dropped key is evaluated afresh
+  ## a dropped key is evaluated afresh. An Open Admission consumer has the
+  ## smaller limits of `EngineLimits` (`openKeptPerAdmission`, `openKeptTotal`).
 
 type
   SelectedContract* = object
@@ -167,16 +169,24 @@ type
     droppable*: bool ## ended and reachable through nothing: its record may be dropped
     dropped*: bool ## [IMPL] dropped: its id is unknown from then on
 
+  Kept* = object
+    ## [IMPL] What is kept for each consumer after its use, as names, the
+    ## oldest first: replay answers by `request_key`, ended routes by id. An
+    ## Open Admission consumer is new on every connection, so all of them
+    ## together have a limit too (RUNTIME §9.3.9.2 l.2990).
+    names: Table[string, Deque[string]]
+    anonymous: int ## those of Open Admission consumers
+
   KeyEntry = object
     operation: string
-    request: seq[byte]
+    request: Digest ## of the request, which its sender may have made as long as a frame
     response: seq[byte]
 
   RequestKeys* = object
-    ## [SPEC RUNTIME §9.3 l.3072-3082] `request_key` values, scoped to the
-    ## authenticated consumer (this Runtime instance is the only one here).
+    ## [SPEC RUNTIME §9.3 l.3355-3366] `request_key` values, scoped to the
+    ## verified consumer reference (this Runtime instance is the only one here).
     entries: Table[(string, string), KeyEntry]
-    order: Table[string, Deque[string]]
+    order: Kept
 
 # The selected contract -------------------------------------------------------------
 
@@ -434,6 +444,55 @@ func record*(r: Route, runtimeId: string): LogosNSRuntimeControlRouteRecord =
     # `failure`; an explicit closure has none.
     result.failure = Opt.some(LogosNSRuntimeControlRouteFailure(code: $r.failure.get))
 
+# What is kept per consumer ---------------------------------------------------------
+
+func len*(k: Kept, consumer: string): int =
+  k.names.getOrDefault(consumer).len
+
+func anonymous*(k: Kept): int =
+  ## What is kept for all Open Admission consumers together.
+  k.anonymous
+
+proc dropOldest(k: var Kept, consumer: string): Opt[string] =
+  var emptied = false
+  k.names.withValue(consumer, q):
+    if q[].len > 0:
+      result = Opt.some(q[].popFirst())
+      if consumer.isAdmissionConsumer:
+        dec k.anonymous
+    emptied = q[].len == 0
+  if emptied:
+    k.names.del(consumer)
+
+func anonymousWithMost(k: Kept): string =
+  var most = 0
+  for c, q in k.names:
+    if q.len > most and c.isAdmissionConsumer:
+      most = q.len
+      result = c
+
+proc keep*(
+    k: var Kept, consumer, name: string, each: int, anonymousTotal = high(int)
+): seq[(string, string)] =
+  ## [IMPL] `name` becomes `consumer`'s newest. Returns what is no longer kept,
+  ## with its consumer: that consumer's oldest past `each`, `name` itself when
+  ## `each` is 0; and past `anonymousTotal`, of the Open Admission consumers,
+  ## the oldest of the one that has the most, so one that fills the total
+  ## loses its own first.
+  k.names.mgetOrPut(consumer, initDeque[string]()).addLast(name)
+  if consumer.isAdmissionConsumer:
+    inc k.anonymous
+  while k.len(consumer) > max(each, 0):
+    result.add((consumer, k.dropOldest(consumer).get))
+  while k.anonymous > max(anonymousTotal, 0):
+    let c = k.anonymousWithMost
+    result.add((c, k.dropOldest(c).get))
+
+proc forget*(k: var Kept, consumer: string): seq[string] =
+  ## Nothing is kept for `consumer` any more; returns what was.
+  while k.len(consumer) > 0:
+    result.add(k.dropOldest(consumer).get)
+
 # request_key replay ----------------------------------------------------------------
 
 func replay*(
@@ -445,20 +504,33 @@ func replay*(
   let e = k.entries.getOrDefault((consumer, key))
   if e.operation.len == 0:
     return ok(Opt.none(seq[byte]))
-  if e.operation != operation or e.request != @request:
+  if e.operation != operation or e.request != blake3(request):
     return err("the request_key was used for a different request")
   ok(Opt.some(e.response))
 
 proc retain*(
-    k: var RequestKeys, consumer, key, operation: string, request, response: seq[byte]
+    k: var RequestKeys,
+    consumer, key, operation: string,
+    request, response: seq[byte],
+    each = MaxRetainedKeys,
+    anonymousTotal = high(int),
 ) =
-  ## Keeps a successful result for replay; the consumer's oldest is dropped
-  ## past `MaxRetainedKeys`.
-  if (consumer, key) notin k.entries:
-    var q = k.order.getOrDefault(consumer)
-    if q.len >= MaxRetainedKeys:
-      k.entries.del((consumer, q.popFirst()))
-    q.addLast(key)
-    k.order[consumer] = q
+  ## Keeps a successful result for replay, within `Kept.keep`'s limits.
+  let known = (consumer, key) in k.entries
   k.entries[(consumer, key)] =
-    KeyEntry(operation: operation, request: request, response: response)
+    KeyEntry(operation: operation, request: blake3(request), response: response)
+  if not known:
+    for gone in k.order.keep(consumer, key, each, anonymousTotal):
+      k.entries.del(gone)
+
+proc forget*(k: var RequestKeys, consumer: string) =
+  ## [SPEC RUNTIME l.3356] An admission ended: its consumer cannot come back, a
+  ## fresh admission having a distinct replay scope.
+  for key in k.order.forget(consumer):
+    k.entries.del((consumer, key))
+
+func len*(k: RequestKeys, consumer: string): int =
+  k.order.len(consumer)
+
+func anonymous*(k: RequestKeys): int =
+  k.order.anonymous

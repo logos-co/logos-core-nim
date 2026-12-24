@@ -810,6 +810,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
     remoteTls.keepAliveIntervalMs = int(rc.keepAliveIntervalMs)
     remoteTls.keepAliveProbes = int(rc.keepAliveProbes)
     remoteTls.unacknowledgedMs = int(rc.unacknowledgedMs)
+    cfg.limits = rc.openLimits
     effectiveSnapshot = rc.snapshot
     effectiveEnrolled = rc.enrolled
     effectiveOpenTrusted = rc.openTrusted

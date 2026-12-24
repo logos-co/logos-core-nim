@@ -54,6 +54,11 @@ iterator digests*[B](s: TicketStore[B]): Blake3Digest =
   for d in tables.keys(s.live):
     yield d
 
+iterator bindings*[B](s: TicketStore[B]): lent B =
+  ## What each live ticket is bound to.
+  for r in tables.values(s.live):
+    yield r.binding
+
 func earliest*[B](s: TicketStore[B]): Opt[Nanos] =
   ## The earliest expiry of a live record: when `sweep` next deletes one.
   var t = Opt.none(Nanos)

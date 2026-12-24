@@ -196,6 +196,9 @@ type
       ## [IMPL; G1200] a remote listener or target process's start
     keepAliveIdleMs*, keepAliveIntervalMs*, keepAliveProbes*, unacknowledgedMs*: uint32
       ## [IMPL; G1353] `TlsConfig`'s of the same names
+    openLimits*: EngineLimits
+      ## [IMPL] the limits of Open Admission that `open_admission` sets; the
+      ## others are 0, their defaults
 
   ProtectedInput* = object
     ## [IMPL-DECISION G400] One instance's protected realization input: the
@@ -1167,6 +1170,19 @@ proc checkRemote(
         )
       )
     rc.keepAliveProbes = n
+  if x.open_admission.isSome:
+    for name, value in x.open_admission.get.fieldPairs:
+      for o in OpenLimit:
+        if $o == name and value.isSome:
+          let b = OpenLimitBounds[o]
+          if value.get < uint32(b.least) or value.get > uint32(b.most):
+            return err(
+              configError(
+                "remote.open_admission." & name & " must be " & $b.least & " to " &
+                  $b.most
+              )
+            )
+          rc.openLimits.open(o) = int(value.get)
   for id in t.runtimes(RemoteTlsTcp):
     let e = t.record(id, RemoteTlsTcp)
     if e.isSome and e.get.status == rsActive:

@@ -590,16 +590,21 @@ when defined(posix) or defined(windows):
       result.label = resp.label
       result.val = resp.reading.value
 
-  proc failureCodeOf(adminRc: ptr LogosRuntimeControlBinding, routeId: string): string =
+  proc listed(adminRc: ptr LogosRuntimeControlBinding, routeId: string): bool =
+    ## Whether `list_routes` has the route's record.
     let req = encode(LogosNSRuntimeControlListRoutesRequest()).tryGet
     let r = adminRc.rcCall("list_routes", req)
-    if r.code != ecOk:
-      return ""
-    let lr = LogosNSRuntimeControlListRoutesResponse.decode(r.bytes).valueOr:
-      return ""
-    for rec in lr.routes:
-      if rec.route == routeId and rec.failure.isSome:
-        return rec.failure.get.code
+    doAssert r.code == ecOk
+    LogosNSRuntimeControlListRoutesResponse.decode(r.bytes).tryGet.routes.anyIt(
+      it.route == routeId
+    )
+
+  proc endCauseOf(e: plumbing.Engine, routeId: string): string =
+    ## The cause the target Runtime recorded for the end of the admission that
+    ## took route `routeId` with it.
+    for d in e.diagnostics():
+      if d.startsWith("Open Admission ") and " ended (" in d and routeId in d:
+        return d.split(" ended (")[1].split(')')[0]
     ""
 
   proc waitUntil(pred: proc(): bool {.gcsafe.}, ms = 5000): bool =
@@ -2242,11 +2247,13 @@ when defined(posix) or defined(windows):
           decisionValidityMs = 600_000'u64,
         )
         check ca.replacePolicy(longerPol).isOk
-        check waitUntil(
-          proc(): bool =
-            p.dstAdminRc.failureCodeOf(routeId) == "authority-expired",
-          ms = int(shortMs) + 4000,
-        )
+        check p.dstAdminRc.listed(routeId)
+        let expired = proc(): bool {.gcsafe.} =
+          {.cast(gcsafe).}:
+            p.dst.endCauseOf(routeId) == "authority-expired"
+        check waitUntil(expired, ms = int(shortMs) + 4000)
+        # The admission is over: its consumer's records went with it.
+        check not p.dstAdminRc.listed(routeId)
         rb.vtable.release(addr rb)
 
       # Part C: Exact revocation causes `export-disabled`, `listener-disabled`,
@@ -2319,11 +2326,11 @@ when defined(posix) or defined(windows):
         else:
           discard
         let expectedCause = causeKind
-        check waitUntil(
-          proc(): bool =
-            p.dstAdminRc.failureCodeOf(routeId) == expectedCause,
-          ms = 5000,
-        )
+        let ended = proc(): bool {.gcsafe.} =
+          {.cast(gcsafe).}:
+            p.dst.endCauseOf(routeId) == expectedCause
+        check waitUntil(ended, ms = 5000)
+        check not p.dstAdminRc.listed(routeId)
         rb.vtable.release(addr rb)
 
     proc materializeRoute(
@@ -2977,10 +2984,10 @@ when defined(posix) or defined(windows):
           let matRes = materializeRoute(addr rb, routeId, wrongRoot, p.meterSchema, rh)
           check matRes.code == ecNotAuthorised
         # It ended at its deadline: before it, the target records another cause.
-        check waitUntil(
-          proc(): bool =
-            p.dstAdminRc.failureCodeOf(routeId) == "authority-expired"
-        )
+        let expired = proc(): bool {.gcsafe.} =
+          {.cast(gcsafe).}:
+            p.dst.endCauseOf(routeId) == "authority-expired"
+        check waitUntil(expired)
 
       # Part (c): Untrusted targetRuntime returns NOT_AUTHORISED BEFORE
       # conflicting-address NOT_READY even while an Open Admission dial is pending!
