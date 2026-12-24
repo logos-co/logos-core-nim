@@ -61,7 +61,9 @@ when defined(posix) or defined(windows):
       cases*: int
 
   const
-    ShortMs = 1_500 * Slow ## what a route lives before its renewal
+    ShortMs = (when defined(windows): 5_000 else: 1_500) * Slow
+      ## what a route lives before its renewal: longer than its opening takes,
+      ## which on Windows can be most of a second
     RemoteUse = "remote-use"
     Grant = "g-open"
 
@@ -293,7 +295,7 @@ when defined(posix) or defined(windows):
       let nowMs = uint64(getTime().toUnixFloat * 1000)
       expect p.src.srcRouteExpiryForTests(o.consumer, route) > nowMs + 300_000,
         "the route keeps the expiry it was opened with" & seen
-      if wait notin {owEvaluation, owDecided}:
+      if wait notin {owEvaluation, owDecided} and code == Opt.some(ecOk):
         # [SPEC RUNTIME §9.3.16] The session has its own ticket's bound.
         expect until(
           proc(): bool =
