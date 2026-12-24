@@ -5,9 +5,8 @@
 ## is `test_authority_module`.
 
 import
-  std/[
-    algorithm, atomics, monotimes, os, random, sequtils, sets, strutils, tables, times
-  ]
+  std/
+    [algorithm, atomics, monotimes, os, random, sequtils, sets, strutils, tables, times]
 when defined(windows):
   from ../src/logos_core/transport/io/sock import winProtectPath
 import unittest2
@@ -4870,11 +4869,12 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
     check e.sink.drain()[0].policy.affected_executions == only("m-c")
     e.close()
 
-  test "[SPEC CA §8 l.946] what `affected_executions` leaves out is allowed after the transition as before it, with no more retention: random policies and changes, every request of a small deployment":
+  test "[SPEC CA §8 l.946] what `affected_executions` leaves out is allowed after the transition as before it, with no more retention: random policies and changes, every request of a small deployment, with a grant":
     type
       Action = LcnApModuleExecutionActionsLIChoiceKind
       Placed = LcnApModuleExecutionPlacementsLIChoiceKind
-      Outcome = tuple[allowed, request, response: bool]
+      Outcome = tuple[allowed, byGrant, request, response: bool]
+      Asked = tuple[target: Opt[Address], scopes: seq[Scope]]
 
     let
       profile = testProfile()
@@ -5005,14 +5005,16 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
     proc policyOf(rules: seq[LcnApRule]): Policy =
       loadPolicy(policyBytes(unique(rules)), profile, Rt).expect("a policy")
 
-    proc requests(target, module: string): seq[seq[Scope]] =
-      ## Every start or stop of `target` this small deployment asks for.
+    proc requests(target: Opt[string], module: string): seq[seq[Scope]] =
+      ## Every start or stop of `target` this small deployment asks for; with no
+      ## target, those that name the module alone. These are in no host group:
+      ## the authority remembers none of its groups once it allowed such a one.
       for action in [MeActionKind.Start, MeActionKind.Stop]:
-        for form in 0 .. 5:
+        for form in 0 .. (if target.isSome: 5 else: 2):
           var me = ModuleExecutionScope(
             runtime: Rt,
             module: module,
-            instance: Opt.some(target),
+            instance: target,
             actions: @[MeAction(kind: action)],
             modes: Opt.some(
               @[
@@ -5053,10 +5055,35 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
             sortSet(scopes)
             result.add(scopes)
 
+    proc held(id, module, group: string): seq[Scope] =
+      ## What m-b holds a grant for: this start, with ambient host access.
+      result = @[
+        toScope(
+          ModuleExecutionScope(
+            runtime: Rt,
+            module: module,
+            instance: Opt.some(id),
+            actions: @[MeAction(kind: MeActionKind.Start)],
+            modes: Opt.some(@[ExecMode(kind: ExecModeKind.Local_transport)]),
+            placements: Opt.some(@[Placement(kind: PlacementKind.Process)]),
+            host_groups:
+              if group.len > 0:
+                Opt.some(@[group])
+              else:
+                Opt.none(seq[string]),
+          )
+        ),
+        permAmbient(),
+      ]
+      sortSet(result)
+
+    # Without a requirement of their own: the case in which a rule can add one.
+    let grants = [held("m-a", "alpha", ""), held("m-c", "gamma", "g1")]
+
     proc outcome(p: Policy, consumer: FactsSnapshot, request: seq[Scope]): Outcome =
-      ## `evaluate` for rules alone: a deny rule for any scope wins; else one
-      ## allow rule must hold them all, and every one that does adds its
-      ## retention requirements (G207, G377).
+      ## `evaluate` for the rules and `grants`: a deny rule for any scope wins;
+      ## else one allow rule must hold them all, and every one that does adds its
+      ## retention requirements (G207, G377); else one grant must.
       for r in p.rules:
         if r.kind == rkDeny and r.subject.matches(consumer):
           for s in request:
@@ -5069,17 +5096,24 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
           if r.commitment.isSome:
             result.request = result.request or r.commitment.get.request.isSome
             result.response = result.response or r.commitment.get.response.isSome
+      if not result.allowed and consumer.instance == "m-b":
+        for g in grants:
+          if g.coversEach(request, Rt, profile):
+            result.allowed = true
+            result.byGrant = true
 
     var consumers: seq[FactsSnapshot]
     for id in ["m-b", "m-c"]:
       consumers.add(snapshot(id, view.lookup(id).facts))
-    var asked: seq[(Address, seq[Scope])]
+    var asked: seq[Asked]
     for (id, module) in [("m-a", "alpha"), ("m-b", "beta"), ("m-c", "gamma")]:
-      for r in requests(id, module):
-        asked.add((address(id), r))
+      for r in requests(Opt.some(id), module):
+        asked.add((Opt.some(address(id)), r))
+      for r in requests(Opt.none(string), module):
+        asked.add((Opt.none(Address), r))
 
     var grouped: HashSet[GroupedExecution]
-    var proved, kept, unknown, wrong = 0
+    var proved, kept, keptByGrant, keptModule, unknown, wrong = 0
     var rules = @[rule(), rule()]
     for step in 0 ..< 400:
       let next =
@@ -5094,7 +5128,7 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
           for s in request:
             if s.kind == skExecution and s.me.host_groups.isSome and
                 before.outcome(consumer, request).allowed:
-              grouped.incl((target.module_instance_id, s.me.host_groups.get))
+              grouped.incl((target.get.module_instance_id, s.me.host_groups.get))
       let affected = computeAffectedExecutions(
         before,
         after,
@@ -5110,20 +5144,28 @@ suite "cap.rdc_phase1: RDC-F1 affected_executions completeness & RDC-F4 live upd
         inc proved
         for consumer in consumers:
           for (target, request) in asked:
-            if target in affected.get:
+            # One without a target has none that could be listed.
+            if target.isSome and target.get in affected.get:
               continue
             let was = before.outcome(consumer, request)
             if not was.allowed:
               continue
             inc kept
+            if was.byGrant:
+              inc keptByGrant
+            if target.isNone:
+              inc keptModule
             let now = after.outcome(consumer, request)
             if not now.allowed or (now.request and not was.request) or
                 (now.response and not was.response):
               inc wrong
       rules = next
-    checkpoint "proved " & $proved & ", unknown " & $unknown & ", kept " & $kept
+    checkpoint "proved " & $proved & ", unknown " & $unknown & ", kept " & $kept &
+      ", of these by a grant " & $keptByGrant & ", for a module alone " & $keptModule
     check wrong == 0
-    check proved > 100 and unknown > 50 and kept > 2_000 # not vacuous
+    # Not vacuous.
+    check proved > 100 and unknown > 50 and kept > 2_000
+    check keptByGrant > 50 and keptModule > 50
 
   test "[SPEC RUNTIME §9.3.7] [RDC-F4] live updateEnrolled & provider replacePolicyFor/updateEnrolledFor":
     const PeerRt = "66666666-6666-4666-8666-666666666666"
