@@ -9193,8 +9193,7 @@ proc srcReauthorized(st: State, r: Route, attempt: int, a: AuthzAnswer) =
       of azEvaluationFailed, azRefused:
         if r.signerEnded:
           st.revokeSrcRoute(r, rfAuthorityRevoked)
-        elif r.remoteUseExpired or
-            (r.remoteUseMono.isSome and st.monoNow >= r.remoteUseMono.get):
+        elif r.remoteUseExpired or r.remoteUseOver(st.wallNow, st.monoNow):
           st.revokeSrcRoute(r, rfAuthorityExpired)
         else:
           if r.reauth == raPending:
@@ -15392,6 +15391,7 @@ proc materializeRemote(st: State, q: Request) =
   if r.isNil:
     failAdopted(ecNotReady, "the remote route is not open")
     return
+  st.srcExpireIfDue(r)
   if r.isTerminal:
     failAdopted(r.endCode, "the remote route is " & $r.state)
     return

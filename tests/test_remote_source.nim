@@ -4446,6 +4446,75 @@ when defined(posix) or defined(windows):
       check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecNotAuthorised
       d.letGo()
 
+    test "[SPEC CA §5] [IMPL-DECISION G1368] once the wall clock has passed the valid_until of a remote-use decision, a session opened under it gets no handle, and the evaluation under way is the route's last, though the monotonic clock stood still":
+      resetFake()
+      const ValidMs = 120_000
+      var frozen = newTestClock(getTime().toUnix * 1000)
+      useClock(frozen)
+      defer:
+        useClock(clock.systemClock())
+        freeClock(frozen)
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(
+          srcFakeCa: true,
+          dstAllowVault: true,
+          srcClock: frozen,
+          srcEvaluationDeadlineMs: 1_000 * Slow,
+        ),
+      )
+      defer:
+        p.finish()
+      defer:
+        release()
+      setScript(allow("remote-use", "c1", validMs = ValidMs))
+      let o = directOpener(p)
+      require o.connect(p.dstPort) == Opt.some(ecOk)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      let est = establishOn(addr rb, "k-opening", p.meterRoot, p.meterP)
+      rb.vtable.release(addr rb)
+      require est.code == ecOk
+      let opening = est.routes[0].route
+      let pauses = openPausesForTests()
+      pauseOpenForTests(osOpened)
+      defer:
+        pauseOpenForTests(osNone)
+      o.begin(opening)
+      require until(openPausesForTests() > pauses)
+      frozen.setWall(frozen.wallMs + ValidMs)
+      pauseOpenForTests(osNone)
+      check o.finish() == Opt.some(ecNotAuthorised)
+      check o.control(
+        "close_route",
+        encode(LogosNSRuntimeControlCloseRouteRequest(route: opening)).tryGet,
+      ) == Opt.some(ecOk)
+      o.leave()
+
+      let (d, route) = p.heldRoute("k-under-way")
+      check d.held("c1").call(1) == Opt.some(ecOk)
+      forget()
+      setScript(rule(vHang, "remote-use", "c1"))
+      hold()
+      discard publish(
+        PolicyChangedName, policyChanged(0, 1, Opt.some(newSeq[(string, string)]()))
+      )
+      require until(hanging.load > 0)
+      let cancels = sawCancel.load
+      frozen.setWall(frozen.wallMs + ValidMs)
+      # Its deadline, not a question of this test, is what the engine wakes for.
+      check until(sawCancel.load > cancels)
+      check until(p.src.srcRouteForTests("c1", route).startsWith("revoked"))
+      check p.src.srcRouteForTests("c1", route) == "revoked authority-expired"
+      check asked("c1") == 1
+      d.letGo()
+
     test "[SPEC RUNTIME §9.3.8, §9.3.16] [IMPL-DECISION G1368] a continued session reports nearly the full validity of a remote-use decision: a fresh one, or the one in force while that is new; without an answer in time it has the one in force, and after a denial there is none":
       resetFake()
       defer:
