@@ -949,7 +949,7 @@ when defined(posix) or defined(windows):
       check f.e.diagnosticsAfter(0).overwritten == 0
       f.finish()
 
-    test "[RUN-1325] [RUN-1326] [RUN-1327] [RUN-1328] after the first lines one line an interval counts them, a refusal apart from an end, a denial from no decision, an exhausted limit from both, each with its cause":
+    test "[RUN-1325] [RUN-1326] [RUN-1327] [RUN-1328] after the first lines of an interval one line counts them, a refusal apart from an end, a denial from no decision, an exhausted limit from both, each with its cause":
       let f = onTestClock(
         proc(c: var EngineConfig) =
           c.limits.openDiagnosticLines = 3
@@ -995,22 +995,63 @@ when defined(posix) or defined(windows):
         "1 ended admissions (1: authority-revoked: its connection closed); " &
         "1 failed route requests (1: the admission holds its limit of live routes); " &
         "6 refused provider connections (6: its ticket is unknown, used or revoked)"
-      # The next interval counts from its start.
+      # The next interval has its own first lines, and counts from its start.
       for i in 1 .. 7:
         check f.hello("no-such-provider").isErr
+      check f.news.len == 7
       clk.advance(9_000)
-      check f.news.len == 4
+      check f.news.len == 7
       clk.advance(1_000)
-      check f.news.len == 5
+      check f.news.len == 8
       check f.news[^1] ==
-        "Open Admission, counted over 10 s: 7 refused Hellos (" &
-        "7: export or invocation listener is not enabled)"
-      # An interval without any, and the next one is a line of its own.
+        "Open Admission, counted over 10 s: 4 refused Hellos (" &
+        "4: export or invocation listener is not enabled)"
+      # An interval without any leaves no line.
       clk.advance(10_000)
-      check f.news.len == 5
-      check f.hello("no-such-provider").isErr
-      check f.news.len == 6
-      check "refused: " in f.news[^1]
+      check f.news.len == 8
+      f.finish()
+
+    test "[RUN-1326] [RUN-1328] [IMPL] one burst does not hide what comes later: the end of each later admission is a line of its own that names it, its routes and the cause, however little time passes without anything":
+      let f = onTestClock(
+        proc(c: var EngineConfig) =
+          c.limits.openDiagnosticLines = 4
+          c.limits.openDiagnosticIntervalMs = 10_000
+      )
+      for i in 1 .. 20:
+        check f.hello("no-such-provider").isErr
+      for i in 1 .. 5:
+        checkpoint($i)
+        clk.advance(10_000)
+        check f.hello("no-such-provider").isErr
+        let a = f.hello(f.meterP).tryGet
+        let route = f.establish(a, "k1").tryGet.route
+        f.hangUp(a)
+        check f.settled.anyIt(
+          it.startsWith("Open Admission " & a.token & " ") and
+            "ended (authority-revoked: its connection closed)" in it and route in it
+        )
+      f.finish()
+
+    test "[RUN-0584] [IMPL] a diagnostic that names an anonymous consumer's route is among theirs, its record kept or not; one of an enrolled Runtime's is not":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openDiagnosticLines = 1
+          c.limits.openEndedRoutesKept = 1
+      )
+      var routes: seq[string]
+      for i in 1 .. 2:
+        let a = f.hello(f.meterP).tryGet
+        routes.add(f.establish(a, "k1").tryGet.route)
+        f.hangUp(a)
+      let peer = Admission(token: f.peerToken, consumer: f.peer)
+      let theirs = f.establish(peer, "k1").tryGet.route
+      f.close(peer, theirs)
+      check until(routes[0] notin f.listed)
+      for r in [routes[0], routes[1], theirs]:
+        f.e.diagnoseOpen(onSessionFault, "a fault", "a fault on " & r, route = r)
+      # Their one line is long written: what is among theirs is counted.
+      let said = f.e.diagnostics()
+      check said.filterIt("a fault on" in it) == @["a fault on " & theirs]
       f.finish()
 
     test "[IMPL] their diagnostics drop one another only; a reader's cursor passes over both kinds in order and learns how many it missed":

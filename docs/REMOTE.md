@@ -565,8 +565,8 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | `openKeptTotal` | The same for all admissions together | `4096` | The admission that has the most loses its oldest. |
 | `openEndedRoutesKept` | Ended route records of all admissions that ended, together, for observation | `4096` | The oldest goes. |
 | `openIdleMs` | An admission with no Runtime Control request and no traffic on a session | `300000` ms | Its routes end `failed` (`route-timeout`), then the admission ends and its connections are closed. |
-| `openDiagnosticLines` | Things these consumers cause that are diagnostics of their own | `16` | What follows is counted, by what happened and why. |
-| `openDiagnosticIntervalMs` | One diagnostic for what was counted in so long | `60000` ms | After an interval in which nothing was counted there are lines again. |
+| `openDiagnosticLines` | Things these consumers cause in one interval that are diagnostics of their own | `16` | What follows in it is counted, by what happened and why. |
+| `openDiagnosticIntervalMs` | Such an interval, from the first thing that happens in it | `60000` ms | One diagnostic for what was counted in it. |
 | `openDiagnosticsKept` | Their diagnostics kept, apart from all others | `256` | The oldest of them goes. |
 | `openPendingBytes` | Runtime Control requests of one admission that wait or run in the Runtime, each counted with 1 KiB of its own | `65536` bytes (64 KiB) | Its connection's next frame is not read until enough of them have ended. The frame that passed the limit stays counted in `sharedLimit`. |
 | `openMaxReevals` | Live admissions, and routes of theirs, evaluated again at once after a policy change | `16` | The others wait their turn. What they ask for waits with them; one whose deadline passes meanwhile ends. |

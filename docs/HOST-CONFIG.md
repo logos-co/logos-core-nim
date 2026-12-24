@@ -1264,8 +1264,8 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   | `kept_total` | 4,096 | 1–65,536 | the same for all admissions together; past it the admission that has the most loses its oldest |
   | `ended_routes_kept` | 4,096 | 16–8,192 | ended route records of all admissions that ended, together, kept for observation (`list_routes`); the oldest goes first |
   | `idle_ms` | 300,000 | 10,000–86,400,000 | an admission with no Runtime Control request and no traffic on a session for so long ends: its routes as `failed` with `route-timeout`, then the admission, and its connections are closed |
-  | `diagnostic_lines` | 16 | 1–1,024 | things these consumers cause that are diagnostics of their own; what follows is counted |
-  | `diagnostic_interval_ms` | 60,000 | 1,000–3,600,000 | one diagnostic for all that was counted in so long |
+  | `diagnostic_lines` | 16 | 1–1,024 | things these consumers cause in one interval that are diagnostics of their own; what follows in it is counted |
+  | `diagnostic_interval_ms` | 60,000 | 1,000–3,600,000 | such an interval, from the first thing that happens in it; one diagnostic for all that was counted |
   | `diagnostics_kept` | 256 | 16–4,096 | their diagnostics kept for observation, apart from the 4,096 of everything else; the oldest goes first |
   | `pending_request_bytes` | 65,536 | 1,024–16,777,216 | the Runtime Control requests of one admission that wait or run, each counted with 1 KiB of its own; past it nothing more is read from its connection until enough of them have ended |
   | `max_reevaluations` | 16 | 1–256 | live admissions, and routes of theirs, evaluated again at once after a policy change; the others wait their turn, blocked, and end at their deadline all the same |
@@ -1295,14 +1295,14 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
 
   Whoever reaches such a listener can cause diagnostics at will: failed handshakes, refused Hellos,
   admissions and their ends, failed route requests, provider connections refused, opened and ended. The
-  first `diagnostic_lines` of them are lines of their own, with everything known. What follows is counted
-  and becomes one line for each `diagnostic_interval_ms`: how many of each kind, and how many for each
-  cause, so that a refusal, an end, a denial and an exhausted limit stay apart (RUNTIME l.3427-3440). A
-  count names no admission and no route; the authority's audit records do. After an interval in which
-  nothing was counted there are lines again. They are counted and kept apart from all other diagnostics
-  and drop none of them. The records these consumers cause in the authority's audit log and among the
-  call records are kept apart as well (`audit.admission_records` in docs/AUTHORITY-POLICY.md;
-  `call_audit.admission_call_records`).
+  first `diagnostic_lines` of them in each `diagnostic_interval_ms` are lines of their own, with
+  everything known. What follows is counted and becomes one line when the interval ends: how many of each
+  kind, and how many for each cause, so that a refusal, an end, a denial and an exhausted limit stay
+  apart (RUNTIME l.3427-3440). A count names no admission and no route; `list_routes` names the ended
+  routes with their causes, and the authority's audit records its decisions. They are counted and kept
+  apart from all other diagnostics and drop none of them. The records these consumers cause in the
+  authority's audit log and among the call records are kept apart as well (`audit.admission_records` in
+  docs/AUTHORITY-POLICY.md; `call_audit.admission_call_records`).
 - **Remote timeouts** (`remote.facade_refresh_timeout_ms`, `remote.handshake_timeout_ms`,
   `remote.open_timeout_ms`, `remote.process_start_timeout_ms`; DECISIONS G1200, G797, G61; [IMPL]). An
   absent field keeps its default; a value outside its range refuses the configuration, naming the range.

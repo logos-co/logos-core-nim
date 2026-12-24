@@ -459,10 +459,11 @@ type
       ## routes first; default 300 000 ms
     openDiagnosticLines*: int
       ## [IMPL; SPEC RUNTIME l.3427-3440] so many diagnostics about consumers
-      ## without an enrollment are lines of their own; what follows is counted
-      ## (`openlog.nim`); default 16
+      ## without an enrollment are lines of their own in one interval; what
+      ## follows in it is counted (`openlog.nim`); default 16
     openDiagnosticIntervalMs*: int
-      ## [IMPL] one line for what was counted in so long; default 60 000 ms
+      ## [IMPL] that interval, with one line for what was counted in it;
+      ## default 60 000 ms
     openDiagnosticsKept*: int
       ## [IMPL] how many of these lines are kept for observation, beside and
       ## never instead of the others; default 256
@@ -1985,7 +1986,7 @@ type
       text*: string
       warn*: bool ## [I95 amended 2026-11-16] logged as a warning
       open*: bool ## about a consumer without an enrollment (`openlog.nim`)
-      ofRoute*: string ## the same, when this route's consumer is one
+      ofRoute*: string ## the same, when this route is one's
       news*: OpenNews
       cause*: string ## how a count names it, in the Runtime's own words
       times*: uint64

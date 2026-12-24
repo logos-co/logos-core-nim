@@ -4,11 +4,11 @@
 ## the caller gives the time, in nanoseconds of a monotonic clock, and writes
 ## what comes back.
 ##
-## The first `lines` things that happen are written as lines of their own, with
-## everything known of them. What follows is counted, by what happened and why,
-## and becomes one line for each `interval`, however much it was. An interval in
-## which nothing happened ends the counting, and the next thing is a line of
-## its own again.
+## An interval begins with the first thing that happens after the one before it
+## ended. Its first `lines` things are written as lines of their own, with
+## everything known of them. What follows in it is counted, by what happened and
+## why, and becomes one line when it ends, however much it was. So a burst makes
+## counts of its own interval only, and what happens later is named again.
 ##
 ## A count keeps what a line of its own tells apart: a refusal from an end, an
 ## end's cause, and an exhausted limit from every other refusal. `cause` is the
@@ -36,8 +36,7 @@ type
     onSessionFault = "faults of provider sessions"
 
   OpenLog* = object
-    own: int ## lines of their own since the last quiet interval
-    counting: bool ## the interval before this one was not quiet
+    own: int ## lines of their own in the running interval
     held: Table[(OpenNews, string), uint64]
     warn: bool ## something counted is a warning
     since: int64
@@ -70,7 +69,7 @@ proc note*(
   if log.endsAt.isNone:
     log.since = now
     log.endsAt = Opt.some(now + interval)
-  if not log.counting and log.own < lines:
+  if log.own < lines:
     inc log.own
     return true
   var k = (news, cause)
@@ -121,22 +120,15 @@ proc counted(log: var OpenLog, now: int64): Opt[OpenCount] =
   log.held.clear()
   log.warn = false
 
-proc ended*(log: var OpenLog, now, interval: int64): Opt[OpenCount] =
-  ## At `now`: the count's line when the interval ended and something was
-  ## counted in it. The next one begins then; after a quiet interval none does.
-  if log.endsAt.isNone or now < log.endsAt.get:
-    return Opt.none(OpenCount)
-  result = log.counted(now)
-  if result.isSome:
-    log.counting = true
-    log.since = now
-    log.endsAt = Opt.some(now + interval)
-  else:
-    log = OpenLog()
-
 proc rest*(log: var OpenLog, now: int64): Opt[OpenCount] =
-  ## At a stop: what is counted and not written yet.
+  ## The interval ends at `now`, due or not (a stop): the line of what was
+  ## counted in it; none when nothing was.
   result = log.counted(now)
   log = OpenLog()
+
+proc ended*(log: var OpenLog, now: int64): Opt[OpenCount] =
+  ## `rest`, if the running interval's end has come.
+  if log.endsAt.isSome and now >= log.endsAt.get:
+    result = log.rest(now)
 
 {.pop.}

@@ -1350,7 +1350,7 @@ func openInterval(st: State): int64 =
 
 proc endOpenInterval(st: State) =
   ## Writes the count of an interval that ended (`openlog.nim`).
-  let line = st.openLog.ended(st.monoNow, st.openInterval)
+  let line = st.openLog.ended(st.monoNow)
   if line.isSome:
     st.keepOpenDiagnostic(line.get.text, line.get.warn)
 
@@ -8259,7 +8259,8 @@ proc createModule(st: State, q: Request, x: Inst) =
 
 proc newRouteId(st: State, open: bool): string =
   ## [IMPL] Never reused by this engine; the random prefix keeps engines apart
-  ## (§9.3 l.3076-3079). `open`: for an Open Admission consumer.
+  ## (§9.3 l.3076-3079). `open`: for an Open Admission consumer. No other
+  ## route's identifier begins so: `prefix` is hexadecimal digits.
   inc st.routeCount
   (if open: AdmissionRoutePrefix else: "route-") & st.prefix & "-" & $st.routeCount
 
@@ -19727,8 +19728,8 @@ proc handle(st: State, m: sink Msg) =
   of mkCallDone:
     st.callLeft(m.provider, m.route, m.ticket)
   of mkDiagnostic:
-    let r = (if m.ofRoute.len > 0: st.route(m.ofRoute) else: nil)
-    if m.open or (r != nil and r.consumer.isAdmissionConsumer):
+    # The identifier says whose route it is, its record kept or not (`newRouteId`).
+    if m.open or m.ofRoute.startsWith(AdmissionRoutePrefix):
       st.diagnoseOpen(m.news, m.cause, m.text, m.times, m.warn)
     else:
       st.diagnose(m.text, m.warn)
