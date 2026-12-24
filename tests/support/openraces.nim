@@ -72,6 +72,7 @@ when defined(posix) or defined(windows):
   const
     RemoteUse = "remote-use"
     Grant = "g-open"
+    QuietMs = (when defined(windows): 500 else: 100) * Slow
 
   proc until(cond: proc(): bool, ms = 10_000 * Slow): bool =
     let dl = getMonoTime() + initDuration(milliseconds = ms)
@@ -358,6 +359,20 @@ when defined(posix) or defined(windows):
     ):
       result.add("the Runtime did not hear of the policy")
 
+  proc forgetSettled() =
+    ## Forgets the evaluations so far, once no other has come for a while. One
+    ## that a change overtakes is asked for again, also when what needed it is
+    ## gone by then: the binding of the case before.
+    var n = -1
+    var last = getMonoTime()
+    while (getMonoTime() - last).inMilliseconds < QuietMs:
+      let asked = received().len
+      if asked != n:
+        n = asked
+        last = getMonoTime()
+      sleep(5)
+    forget()
+
   proc openMoved*(
       w: var OpenWorld, o: Opener, route: string, rules: varargs[Rule]
   ): seq[string] =
@@ -370,7 +385,7 @@ when defined(posix) or defined(windows):
         w.decide(rules)
       else:
         w.decide(allow(RemoteUse, o.consumer))
-    forget()
+    forgetSettled()
     if o.connect(w.control.port) != Opt.some(ecOk):
       return @["the control connection was refused"]
     let established = w.establish(o, route)

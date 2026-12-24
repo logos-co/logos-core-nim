@@ -4743,7 +4743,7 @@ when defined(posix) or defined(windows):
           record() == "revoked authority-expired",
         ms = DeadlineMs + 5_000 * Slow,
       )
-      check sawCancel.load == cancels + 1
+      check until(sawCancel.load == cancels + 1) # it sees that a moment later
       d.letGo()
 
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a consumer in this process gets no handle on a session whose remote-use decision ended while the handle connected: the session ends, and a new ticket opens another":
