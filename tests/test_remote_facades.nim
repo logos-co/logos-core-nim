@@ -26,7 +26,7 @@ when defined(posix) or defined(windows):
   from ../src/logos_core/transport/tls/params import DefaultHandshakeTimeoutMs
   from ../src/logos_core/runtime/callside import AttemptServices
   import ../src/logos_core/testing/[remotebuild, shortdir, slowdown, tls_fixtures]
-  import ./support/[fakeca, remotepair, roomytransport, scriptedtarget]
+  import ./support/[fakeca, openraces, remotepair, roomytransport, scriptedtarget]
 
   let
     repo = repoRoot(1)
@@ -1240,6 +1240,104 @@ when defined(posix) or defined(windows):
       check materializeOn(p.c1Rc, kept.resp.routes[0].route, root, p.meterSchema, h).code ==
         ecNotAuthorised
       check st.ticketOffers.load == 1
+
+    test "[SPEC RUNTIME §9.3.8, §9.3.13; CA §3.7] [IMPL-DECISION G1379] a session of a facade's route needs a decision for the Control address of the Runtime that returned the route, the facade's target or a continuation's, and one for its invocation address":
+      resetFake()
+      defer:
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let root = meterContractRoot()
+      var cfg = ScriptConfig(
+        server: partyB,
+        client: partyA,
+        mode: smProviderSession,
+        providerName: MeterModule,
+        providerRoot: root,
+      )
+      let target = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(target)
+      let provider = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(provider)
+      cfg.server = partyC
+      let nextTarget = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(nextTarget)
+      let nextProvider = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(nextProvider)
+      let hop = startScriptedTarget(
+        ScriptConfig(
+          server: partyB,
+          client: partyA,
+          mode: smContinuation,
+          providerName: MeterModule,
+          providerRoot: root,
+          contRuntimeId: partyC.id,
+          contPort: nextTarget.port,
+          contProvider: MeterModule,
+          contFacadeProvider: "fac-hop",
+        )
+      )
+      defer:
+        stopScriptedTarget(hop)
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(
+          srcFakeCa: true,
+          withSecondConsumer: true,
+          srcEnrolled: @[partyB, partyC],
+          srcFacades: @[
+            mkFacadeCfg("fac-own", partyB.id, target.port, root),
+            mkFacadeCfg("fac-next", partyB.id, hop.port, root, Opt.some("fac-hop")),
+          ],
+        ),
+      )
+      defer:
+        p.finish()
+
+      proc facadeOpener(
+          consumer: string, rc: ptr LogosRuntimeControlBinding, facade: string
+      ): Opener =
+        ## The steps of `consumer`, whose facade needs no binding of its own.
+        let h = new LogosRouteHandle
+        let code = new ErrorCode
+        Opener(
+          consumer: consumer,
+          provider: facade,
+          connect: proc(port: uint16): Opt[ErrorCode] =
+            Opt.some(ecOk),
+          control: proc(meth: string, params: seq[byte]): Opt[ErrorCode] =
+            Opt.some(rcCall(rc, meth, params).code),
+          begin: proc(route: string) =
+            h[] = LogosRouteHandle()
+            code[] = materializeOn(rc, route, root, p.meterSchema, h[]).code,
+          finish: proc(): Opt[ErrorCode] =
+            Opt.some(code[]),
+          call: proc(): tuple[code: Opt[ErrorCode], alive: bool] =
+            let r =
+              callRoute(addr h[], "read", encode(MeterReadRequest(channel: 1)).tryGet)
+            (Opt.some(r.code), "scripted-provider-alive" in r.msg),
+          letGo: proc() =
+            h.vtable.release(addr h[]),
+          leave: proc() =
+            discard,
+        )
+
+      var own = OpenWorld(p: p, control: target, first: provider)
+      var next = OpenWorld(p: p, control: nextTarget, first: nextProvider)
+      for lost in [laControl, laInvocation]:
+        checkpoint "the facade's own target; " & $lost
+        check addressCase(own, facadeOpener("c1", p.c1Rc, "fac-own"), lost) ==
+          newSeq[string]()
+        checkpoint "the target of its continuation; " & $lost
+        check addressCase(next, facadeOpener("c2", p.c2Rc, "fac-next"), lost) ==
+          newSeq[string]()
 
     test "[RUN-1045] [RUN-1048] [IMPL-DECISION G697] a start accepted before a stop does not start the facade after it":
       let (w, s) = nextCaseDir()

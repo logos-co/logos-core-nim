@@ -41,8 +41,16 @@ when defined(posix) or defined(windows):
       ocUnanswered = "a close of the route that its Runtime does not answer"
       ocUntrusted = "the end of its Runtime's enrollment"
 
+    LostAddress* = enum
+      ## What the authority no longer allows of a route whose Runtime Control
+      ## address is not its invocation address.
+      laControl = "its Control address, while the binding is open"
+      laReleased = "its Control address, after the binding was released"
+      laInvocation = "its invocation address"
+
     Opener* = object ## One consumer's steps. `begin` returns at once.
       consumer*: string
+      provider*: string ## its establish_route names it; empty: none
       connect*: proc(port: uint16): Opt[ErrorCode]
       control*: proc(meth: string, params: seq[byte]): Opt[ErrorCode]
         ## a request on the binding `connect` made
@@ -99,6 +107,20 @@ when defined(posix) or defined(windows):
     )
     inc w.revision
 
+  proc establish*(w: var OpenWorld, o: Opener, route: string): Opt[ErrorCode] =
+    ## The next route of `w.control`, which is `route`.
+    inc w.cases
+    var req = LogosNSRuntimeControlEstablishRouteRequest(
+      request_key: "open-" & route,
+      contract: SchemaCommitment(schema_root: @(w.p.meterRoot)),
+      cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+        kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+      ),
+    )
+    if o.provider.len > 0:
+      req.provider = Opt.some(LogosNSRuntimeModuleProviderAddress(provider: o.provider))
+    o.control("establish_route", encode(req).tryGet)
+
   proc openCase*(
       w: var OpenWorld, o: Opener, wait: OpenWait, change: OpenChange
   ): seq[string] =
@@ -152,19 +174,7 @@ when defined(posix) or defined(windows):
       )
     if o.connect(control.port) != Opt.some(ecOk):
       return @["the control connection was refused"]
-    inc w.cases
-    let established = o.control(
-      "establish_route",
-      encode(
-        LogosNSRuntimeControlEstablishRouteRequest(
-          request_key: "open-" & route,
-          contract: SchemaCommitment(schema_root: @(p.meterRoot)),
-          cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
-            kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
-          ),
-        )
-      ).tryGet,
-    )
+    let established = w.establish(o, route)
     if established != Opt.some(ecOk):
       return @["establish_route gave " & $established]
 
@@ -332,4 +342,136 @@ when defined(posix) or defined(windows):
       proc(): bool =
         control.activeConns.load + first.activeConns.load + second.activeConns.load == 0
     ), "a connection stayed open"
+    bad
+
+  proc decide*(w: var OpenWorld, rules: varargs[Rule]): seq[string] =
+    ## The authority decides by `rules` from now on, and says so.
+    let src = w.p.srcRsrc
+    let before = src.authorityChangesForTests
+    setScript(rules)
+    w.newPolicy()
+    if not until(
+      proc(): bool =
+        src.authorityChangesForTests > before
+    ):
+      result.add("the Runtime did not hear of the policy")
+
+  proc openMoved*(
+      w: var OpenWorld, o: Opener, route: string, rules: varargs[Rule]
+  ): seq[string] =
+    ## A session of the new `route` of `w.control`, to a provider at `w.first`,
+    ## under `rules`; none: all allowed.
+    w.control.movedPort.store(int(w.first.port))
+    w.control.nextExpiryOffsetMs.store(0)
+    result =
+      if rules.len > 0:
+        w.decide(rules)
+      else:
+        w.decide(allow(RemoteUse, o.consumer))
+    forget()
+    if o.connect(w.control.port) != Opt.some(ecOk):
+      return @["the control connection was refused"]
+    let established = w.establish(o, route)
+    if established != Opt.some(ecOk):
+      return @["establish_route gave " & $established]
+    o.begin(route)
+    let opened = o.finish()
+    if opened != Opt.some(ecOk):
+      return @["materialize_route gave " & $opened]
+    if not o.call().alive:
+      result.add("the session carries no call")
+
+  proc refused*(w: var OpenWorld, o: Opener, route: string, port: uint16): seq[string] =
+    ## The authority refuses the address with `port` alone, which ends `route`.
+    result = w.decide(
+      rule(vDeny, RemoteUse, o.consumer, port = port), allow(RemoteUse, o.consumer)
+    )
+    let code = o.call().code
+    if code != Opt.some(ecNotAuthorised):
+      result.add("after the refusal of an address a call gave " & $code)
+    let src = w.p.src
+    if not until(
+      proc(): bool =
+        src.srcRouteForTests(o.consumer, route) == "revoked authority-denied"
+    ):
+      result.add("the route is " & src.srcRouteForTests(o.consumer, route))
+
+  proc addressCase*(w: var OpenWorld, o: Opener, lost: LostAddress): seq[string] =
+    ## [SPEC RUNTIME §9.3.8 l.2834-2841, §9.3.13; CA §3.7 l.488; G1379] A session
+    ## of a new route whose two addresses the authority decides each for itself,
+    ## until it no longer allows `lost`; what is not as it must be.
+    let consumer = o.consumer
+    let route = "route-scripted-" & $(w.cases + 1)
+    let ports = [w.control.port, w.first.port]
+    let port = ports[ord(lost == laInvocation)]
+    var bad = w.openMoved(o, route)
+    template expect(cond: bool, what: string) =
+      if not cond:
+        bad.add(what)
+
+    if bad.len > 0:
+      return bad
+    for each in ports:
+      let asks = received().countIt(
+          it.what == RemoteUse and it.consumer == consumer and it.port == each
+        )
+      expect asks == 1, "opening it asked " & $asks & " times for one of its addresses"
+    if lost == laReleased:
+      o.leave()
+      expect o.call().alive, "the session ended with the binding"
+    bad.add w.decide(
+      rule(vError, RemoteUse, consumer, port = port), allow(RemoteUse, consumer)
+    )
+    let undecided = o.call().code
+    expect undecided == Opt.some(ecNotAuthorised),
+      "without a decision for one address a call gave " & $undecided
+    let kept = w.p.src.srcRouteForTests(consumer, route)
+    expect kept == "ready", "without that decision the route is " & kept
+    bad.add w.decide(allow(RemoteUse, consumer))
+    expect o.call().alive, "the session carries no call after the next decision"
+    bad.add w.refused(o, route, port)
+    o.letGo()
+    if lost != laReleased:
+      o.leave()
+    bad
+
+  proc returnedCase*(w: var OpenWorld, o: Opener, continued: bool): seq[string] =
+    ## [SPEC RUNTIME §9.3.8, §9.3.16; G1379] The session of a route that a
+    ## binding to `w.second` returned last, `continued` by that renewal or not,
+    ## depends on that Control address, and no longer on `w.control`'s.
+    let consumer = o.consumer
+    let route = "route-scripted-" & $(w.cases + 1)
+    var bad = w.openMoved(o, route)
+    template expect(cond: bool, what: string) =
+      if not cond:
+        bad.add(what)
+
+    if bad.len > 0:
+      return bad
+    o.leave()
+    w.second.movedPort.store(
+      if continued:
+        int(w.first.port)
+      else:
+        0
+    )
+    if o.connect(w.second.port) != Opt.some(ecOk):
+      return @["the second control connection was refused"]
+    let renewed = o.control(
+      "renew_route",
+      encode(
+        LogosNSRuntimeControlRenewRouteRequest(
+          request_key: "renew-" & route, route: route
+        )
+      ).tryGet,
+    )
+    expect renewed == Opt.some(ecOk), "the renewal gave " & $renewed
+    bad.add w.decide(
+      rule(vDeny, RemoteUse, consumer, port = w.control.port),
+      allow(RemoteUse, consumer),
+    )
+    expect o.call().alive, "the session depends on the first Control address still"
+    bad.add w.refused(o, route, w.second.port)
+    o.letGo()
+    o.leave()
     bad

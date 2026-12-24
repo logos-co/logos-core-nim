@@ -1722,6 +1722,9 @@ type
     remoteUseTarget*: string ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: target Runtime id
     remoteUseBinding*: seq[byte]
       ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: canonical invocation binding
+    remoteUseControl*: seq[byte]
+      ## [G1379] rqEnterSrcRoute, rqUpdateSrcRoute, rqConnectRemoteAuth: the
+      ## canonical binding of the route's Runtime Control address
     remoteUseIssuedAt*: uint64
       ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: remote_use_scope issued_at
     remoteUseUntil*: Opt[uint64]

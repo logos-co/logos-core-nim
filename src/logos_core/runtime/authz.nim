@@ -376,3 +376,21 @@ func answers*(a: Authorizer): seq[AuthzAnswer] =
 func allows*(x: AuthzAnswer): bool =
   ## The operation may proceed: an allow that does not exclude it.
   x.outcome == azAllow and not x.narrowed
+
+func together*(xs: openArray[AuthzAnswer]): AuthzAnswer =
+  ## [SPEC CA §3.7 l.488; G1379] What several decisions, each of
+  ## which must allow, say as one: a refusal if there is one, else that one is
+  ## missing, else the allow that ends first, under the grants of all.
+  for x in xs:
+    if x.outcome in {azAllow, azDeny} and not x.allows:
+      return x
+  for x in xs:
+    if not x.allows:
+      return x
+  result = xs[0]
+  for i in 1 .. xs.high:
+    let grants = result.grants & xs[i].grants
+    if xs[i].validUntil.isSome and
+        (result.validUntil.isNone or xs[i].validUntil.get < result.validUntil.get):
+      result = xs[i]
+    result.grants = grants

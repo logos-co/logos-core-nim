@@ -9363,8 +9363,9 @@ proc setSrcRemoteUseValidity(
     r.remoteUseRenewMono = Opt.some(st.monoNow + max(remMs - margin, 1'i64) * 1_000_000)
   st.srcTimed.incl(k)
 
-func srcReauthRequest(r: Route): AuthzRequest =
-  AuthzRequest(
+func srcReauthRequests(r: Route): seq[AuthzRequest] =
+  ## One for each address the route depends on [G1379].
+  var q = AuthzRequest(
     action: aaRemoteUse,
     operation: "connect_remote",
     consumer: r.consumer,
@@ -9374,6 +9375,10 @@ func srcReauthRequest(r: Route): AuthzRequest =
     contract: @(r.selected.root),
     fresh: true,
   )
+  result.add(q)
+  if r.remoteUseControl.len > 0 and r.remoteUseControl != r.remoteUseBinding:
+    q.binding = r.remoteUseControl
+    result.add(q)
 
 proc releaseSrcReauthWaiters(st: State, r: Route) =
   var waiting: seq[SrcWaiter]
@@ -9478,7 +9483,7 @@ proc startSrcReauth(st: State, r: Route, blockOps = true) =
     st.srcProactive.excl((r.consumer, r.id))
   inc st.reauthBusy
   let attempt = r.reauthTry
-  var q = srcReauthRequest(r)
+  var reqs = srcReauthRequests(r)
   r.remoteUseHurried = false
   if r.remoteUseMono.isSome and not r.remoteUseExpired and not r.signerEnded:
     # [IMPL; G1368] One that gets no answer must not decide the session's end
@@ -9487,12 +9492,14 @@ proc startSrcReauth(st: State, r: Route, blockOps = true) =
     let left = r.remoteUseMono.get - st.monoNow
     let half = initDuration(nanoseconds = left div 2)
     if left >= SrcReauthAgainNs and half < st.evaluationDeadline:
-      q.decideBy = Opt.some(getMonoTime() + half)
+      let by = getMonoTime() + half
+      for q in reqs.mitems:
+        q.decideBy = Opt.some(by)
       r.remoteUseHurried = true
   st.decideDetached(
-    @[q],
+    reqs,
     proc(got: seq[AuthzAnswer]) =
-      st.srcReauthorized(r, attempt, got[0]),
+      st.srcReauthorized(r, attempt, got.together),
     proc() =
       dec st.reauthBusy
       st.srcProactive.excl((r.consumer, r.id))
@@ -15451,12 +15458,13 @@ proc hostedReleased(st: State, q: Request) =
 
 proc remoteUseInForce(st: State, q: Request, consumer: string): Opt[Reply] =
   ## [SPEC RUNTIME §9.3.16 l.3614; G1368] The validity of the decision under
-  ## which the route `q` names is used, when it is for the address `q` names and
+  ## which the route `q` names is used, when it is for the addresses `q` names and
   ## nothing has put it in doubt: never more than what either clock leaves.
   let r = st.srcRoutes.getOrDefault((consumer, q.route))
   if r.isNil or r.isTerminal or not r.authority or r.reauth != raNone or r.signerEnded or
       r.remoteUseTarget != q.instance or r.remoteUseBinding != q.payload or
-      r.remoteUseUntil.isNone or r.remoteUseMono.isNone or r.remoteUseExpired or
+      r.remoteUseControl != q.remoteUseControl or r.remoteUseUntil.isNone or
+      r.remoteUseMono.isNone or r.remoteUseExpired or
       r.remoteUseOver(st.wallNow, st.monoNow):
     return Opt.none(Reply)
   let left = min(
@@ -15479,7 +15487,9 @@ func nearlyFull(inForce: Reply, wallNow: uint64): bool =
 proc connectRemoteAuth(st: State, q: Request) =
   ## [SPEC CA §3.7; RUNTIME §9.3.8; PLAN-C1] Checks the consumer's attempt and
   ## evaluates one exact `remote_use_scope` for `q.payload` (canonical
-  ## `remote_binding_input`) targeting `q.instance`. The decision is in `answers`.
+  ## `remote_binding_input`) targeting `q.instance`, and for a route one for
+  ## `q.remoteUseControl` too, if that is another address [G1379]. The decision,
+  ## or both as one (`together`), is in `answers`.
   ## With `q.route`, for a successor of that route's session [G1368]: the
   ## decision in force is the answer, in `remoteUseUntil`, while it has nearly
   ## its full validity, and when none comes by `q.decideBy`.
@@ -15492,33 +15502,36 @@ proc connectRemoteAuth(st: State, q: Request) =
     if inForce.isSome and inForce.get.nearlyFull(st.wallNow):
       q.reply.answer(inForce.get)
       return
-  let d = st.decide(
-    [
-      AuthzRequest(
-        action: aaRemoteUse,
-        operation: "connect_remote",
-        consumer: x.id,
-        target: q.instance,
-        targetRuntime: q.instance,
-        binding: q.payload,
-        contract: @(q.root),
-        fresh: q.rebuilt,
-        decideBy: q.decideBy,
-      )
-    ]
-  ).valueOr:
+  var reqs = @[
+    AuthzRequest(
+      action: aaRemoteUse,
+      operation: "connect_remote",
+      consumer: x.id,
+      target: q.instance,
+      targetRuntime: q.instance,
+      binding: q.payload,
+      contract: @(q.root),
+      fresh: q.rebuilt,
+      decideBy: q.decideBy,
+    )
+  ]
+  if q.remoteUseControl.len > 0 and q.remoteUseControl != q.payload:
+    reqs.add(reqs[0])
+    reqs[1].binding = q.remoteUseControl
+  let answers = st.decide(reqs).valueOr:
     return
-  if renews and d[0].outcome in {azEvaluationFailed, azRefused}:
+  let d = answers.together
+  if renews and d.outcome in {azEvaluationFailed, azRefused}:
     # [SPEC RUNTIME §9.3.8 l.2840] No answer withdraws nothing.
     let inForce = st.remoteUseInForce(q, x.id)
     if inForce.isSome:
       q.reply.answer(inForce.get)
       return
-  if not d[0].allows:
-    q.reply.answer(Reply(error: Opt.some(notAuthorised()), answers: d))
+  if not d.allows:
+    q.reply.answer(Reply(error: Opt.some(notAuthorised()), answers: @[d]))
     return
   st.requireReady(q)
-  q.reply.answer(Reply(answers: d))
+  q.reply.answer(Reply(answers: @[d]))
 
 proc authorizeRemoteTrust(st: State, q: Request) =
   ## [SPEC CA §3.4; RUNTIME l.1733; G1363] The decisions on remote trust changes
@@ -15555,21 +15568,31 @@ proc adoptSrcExpiry(r: Route, q: Request) =
 proc adoptSrcRemoteUse(st: State, r: Route, q: Request) =
   ## [SPEC RUNTIME §9.3.8] The `remote_use_scope` decision `q` brings. One taken
   ## before the authority changed again authorizes nothing: a route without
-  ## another decision for this address is evaluated anew before its first use,
-  ## and any other stays as the change left it.
-  if q.remoteUseBinding.len == 0 or not st.authorityMode:
+  ## another decision for these addresses is evaluated anew before its first use,
+  ## and any other stays as the change left it. Without a decision [G1379]: a
+  ## route that came back through another Runtime Control address depends on that
+  ## one from here on, and is evaluated for it at once.
+  if not st.authorityMode:
+    return
+  if q.remoteUseBinding.len == 0:
+    if r.authority and q.remoteUseControl.len > 0 and
+        q.remoteUseControl != r.remoteUseControl:
+      r.remoteUseControl = q.remoteUseControl
+      if r.reauth notin {raQueued, raNeeded}:
+        st.startSrcReauth(r)
     return
   let k = (r.consumer, r.id)
   let current = q.authSeq == st.srcAuthSeq
   let first =
     not r.authority or r.remoteUseBinding != q.remoteUseBinding or
-    r.remoteUseTarget != q.remoteUseTarget
+    r.remoteUseControl != q.remoteUseControl or r.remoteUseTarget != q.remoteUseTarget
   if first:
     inc r.reauthTry # an evaluation under way is of another address
     st.srcProactive.excl(k)
     r.authority = true
     r.remoteUseTarget = q.remoteUseTarget
     r.remoteUseBinding = q.remoteUseBinding
+    r.remoteUseControl = q.remoteUseControl
   if first or current:
     r.grants = q.remoteUseGrants
     st.setSrcRemoteUseValidity(r, q.remoteUseIssuedAt, q.remoteUseUntil)

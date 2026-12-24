@@ -3994,6 +3994,102 @@ when defined(posix) or defined(windows):
           checkpoint $change & " during " & $wait
           check openCase(world, o, wait, change) == newSeq[string]()
 
+    test "[SPEC RUNTIME §9.3.8, §9.3.13; CA §3.7] [IMPL-DECISION G1379] a session needs a decision for its route's Control address and one for its invocation address: without either it carries no call, the refusal of either ends it, the first also after its binding was released, a renewal through another binding, also during the opening, puts that one's address in place of the first, and the decision that ends first bounds both the route and a continued session":
+      resetFake()
+      defer:
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true))
+      defer:
+        p.finish()
+      let cfg = ScriptConfig(
+        server: partyB,
+        client: partyA,
+        mode: smProviderSession,
+        providerName: MeterModule,
+        providerRoot: p.meterRoot,
+      )
+      let control = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(control)
+      let first = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(first)
+      let second = startScriptedTarget(cfg)
+      defer:
+        stopScriptedTarget(second)
+      var world = OpenWorld(p: p, control: control, first: first, second: second)
+      let o = directOpener(p)
+      for lost in LostAddress:
+        checkpoint $lost
+        check addressCase(world, o, lost) == newSeq[string]()
+      for continued in [true, false]:
+        checkpoint "continued: " & $continued
+        check returnedCase(world, o, continued) == newSeq[string]()
+
+      # The first of the two decisions to end bounds the route and its session.
+      proc renewOn(
+          port: uint16, route: string
+      ): LogosNSRuntimeControlRenewRouteResponse =
+        var rb: LogosRuntimeControlBinding
+        doAssert connectRem(p.c1Rc, partyB.id, port, p.rcRoot, rb).code == ecOk
+        defer:
+          rb.vtable.release(addr rb)
+        let req = LogosNSRuntimeControlRenewRouteRequest(
+          request_key: "k-" & route, route: route
+        )
+        let r = rcCall(addr rb, "renew_route", encode(req).tryGet)
+        doAssert r.code == ecOk, r.msg
+        result = LogosNSRuntimeControlRenewRouteResponse.decode(r.bytes).tryGet
+
+      const ShortMs = 120_000
+      for port in [control.port, first.port]:
+        checkpoint "first to end: that of " &
+          (if port == control.port: "Control" else: "the invocation")
+        let route = "route-scripted-" & $(world.cases + 1)
+        require openMoved(
+          world,
+          o,
+          route,
+          allow("remote-use", "c1", validMs = ShortMs, port = port),
+          allow("remote-use", "c1"),
+        ) == newSeq[string]()
+        let ends = int64(p.src.srcRemoteUseForTests("c1", route))
+        check ends - getTime().toUnix * 1000 in 1'i64 .. ShortMs + 1_000'i64
+        let session = renewOn(control.port, route).session
+        require session.isSome and
+          session.get.kind ==
+          LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_continued
+        check session.get.arm_logos_NS_runtime_control_Renewal_session_continued.valid_for_ms in
+          1'u64 .. uint64(ShortMs)
+        o.letGo()
+        o.leave()
+
+      # A renewal during the opening, before the engine has the route.
+      let route = "route-scripted-" & $(world.cases + 1)
+      second.movedPort.store(int(first.port))
+      check decide(world, allow("remote-use", "c1")) == newSeq[string]()
+      require o.connect(control.port) == Opt.some(ecOk)
+      require establish(world, o, route) == Opt.some(ecOk)
+      let pauses = openPausesForTests()
+      pauseOpenForTests(osPopped)
+      defer:
+        pauseOpenForTests(osNone)
+      o.begin(route)
+      check until(openPausesForTests() > pauses)
+      discard renewOn(second.port, route)
+      pauseOpenForTests(osNone)
+      require o.finish() == Opt.some(ecOk)
+      check decide(
+        world,
+        rule(vDeny, "remote-use", "c1", port = control.port),
+        allow("remote-use", "c1"),
+      ) == newSeq[string]()
+      check o.call().alive
+      check refused(world, o, route, second.port) == newSeq[string]()
+      o.letGo()
+      o.leave()
+
     test "[SPEC TRANSPORT §8.1.1; RUNTIME §9.3.16] a route renewed while its session is opened is opened with the renewal's ticket, since its Runtime refuses the older one":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC)
@@ -4207,8 +4303,12 @@ when defined(posix) or defined(windows):
       defer:
         rb.vtable.release(addr rb)
       require establishOn(addr rb, "k-late", p.meterRoot, "p-scripted").code == ecOk
-      proc asked(): int =
-        received().countIt(it.what == "remote-use" and it.consumer == "c1")
+      let ports = [control.port, st.port]
+      proc asked(): seq[int] =
+        for port in ports:
+          result.add received().countIt(
+            it.what == "remote-use" and it.consumer == "c1" and it.port == port
+          )
 
       let pauses = openPausesForTests()
       setScript(allow("remote-use", "c1", validMs = ValidMs))
@@ -4226,7 +4326,9 @@ when defined(posix) or defined(windows):
       if code == Opt.some(ecOk):
         check o.call().alive
         o.letGo()
-      check asked() == before + 1
+      # One more of each of its two addresses (G1379).
+      let after = asked()
+      check after == before.mapIt(it + 1)
       check st.ticketOffers.load == 1
       o.leave()
 

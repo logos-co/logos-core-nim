@@ -3313,7 +3313,7 @@ when defined(posix) or defined(windows):
           discard c[].run("rrelease 0"),
       )
 
-    test "[SPEC RUNTIME §9.3.8, §9.3.13, §9.3.16] whatever changes during any wait of a hosted consumer's first materialize_route holds for the route before its first call, and only an address the authority allowed is contacted":
+    test "[SPEC RUNTIME §9.3.8, §9.3.13, §9.3.16] whatever changes during any wait of a hosted consumer's first materialize_route holds for the route before its first call, and only an address the authority allowed is contacted; [IMPL-DECISION G1379] a session needs a decision for its route's Control address and one for its invocation address":
       resetFake()
       defer:
         resetFake()
@@ -3355,6 +3355,12 @@ when defined(posix) or defined(windows):
         for wait in OpenWait:
           checkpoint $change & " during " & $wait
           check openCase(world, o, wait, change) == newSeq[string]()
+      for lost in LostAddress:
+        checkpoint $lost
+        check addressCase(world, o, lost) == newSeq[string]()
+      for continued in [true, false]:
+        checkpoint "continued: " & $continued
+        check returnedCase(world, o, continued) == newSeq[string]()
       check p.src.stop("hp7").tryGet.state == msUnloaded
 
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session of a hosted consumer lives on over several remote-use decisions, each replaced in time, once after an evaluation that failed; it ends at once when the policy denies, and at the last decision's end when the authority gives no other; a decision that ends while the handle connects gives no handle":

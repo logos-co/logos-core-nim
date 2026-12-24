@@ -152,7 +152,12 @@ type
       ## the target Runtime id governed by ongoing `remote_use_scope`.
     remoteUseBinding*: seq[byte]
       ## [SPEC CA §3.7; RUNTIME §9.3.8] Exact deterministic-CBOR
-      ## `remote_binding_input` for ongoing `remote_use_scope` verification.
+      ## `remote_binding_input` for ongoing `remote_use_scope` verification: that
+      ## of its invocation address.
+    remoteUseControl*: seq[byte]
+      ## [SPEC CA §3.7 l.488; G1379] As `remoteUseBinding`, of the Runtime Control
+      ## address the route was returned through last. What the fields below say
+      ## of one decision holds for both addresses together (`together`).
     remoteUseIssuedAt*: uint64
     remoteUseUntil*: Opt[uint64]
       ## [SPEC RUNTIME §9.3.8] The current `remote_use_scope` decision's validity.

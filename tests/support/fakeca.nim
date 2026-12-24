@@ -74,6 +74,7 @@ type
       ## `rc:<method>`, `rcev:<event>` (a Runtime Control event, bare name),
       ## `execute`, `stop`, `renew-execution` (an `execute` with
       ## `execution_renewal`), `remote-use`, `admission`
+    port*: uint16 ## `remote-use`: only of the address with this port; 0: of any
     verdict*: Verdict
     validMs*: int64 ## allow: `valid_until` this far after `issued_at`
     grants*: seq[string]
@@ -101,6 +102,7 @@ type
     thread*: int
     order*: int
     request*: seq[byte]
+    port*: uint16 ## of the address, for `remote-use`; otherwise 0
 
 const
   CaModuleName* = AuthorityModule
@@ -261,6 +263,7 @@ proc encodeRule(r: Rule): string =
     encodeNarrows(r.narrowControl),
     r.permName,
     hexOf(r.permConstraints),
+    $r.port,
   ].join("\x1F")
 
 proc decodeRule(s: string): Rule =
@@ -276,6 +279,7 @@ proc decodeRule(s: string): Rule =
       retainRequest: 'q' in f[8],
       retainResponse: 's' in f[8],
       code: parseInt(f[9]),
+      port: uint16(parseInt(f[13])),
     )
   except ValueError:
     return Rule(verdict: vStatus)
@@ -295,15 +299,29 @@ proc decodeRule(s: string): Rule =
 # Test controls -------------------------------------------------------------------------
 
 func allow*(
-    what = "", consumer = "", validMs = Everything, grants: seq[string] = @[]
+    what = "",
+    consumer = "",
+    validMs = Everything,
+    grants: seq[string] = @[],
+    port = 0'u16,
 ): Rule =
   Rule(
-    what: what, consumer: consumer, verdict: vAllow, validMs: validMs, grants: grants
+    what: what,
+    consumer: consumer,
+    port: port,
+    verdict: vAllow,
+    validMs: validMs,
+    grants: grants,
   )
 
-func rule*(verdict: Verdict, what = "", consumer = "", code = 0): Rule =
+func rule*(verdict: Verdict, what = "", consumer = "", code = 0, port = 0'u16): Rule =
   Rule(
-    what: what, consumer: consumer, verdict: verdict, validMs: Everything, code: code
+    what: what,
+    consumer: consumer,
+    port: port,
+    verdict: verdict,
+    validMs: Everything,
+    code: code,
   )
 
 proc setScript*(rules: varargs[Rule]) =
@@ -351,6 +369,7 @@ proc received*(): seq[Received] =
           request: unhex(f[5]),
           callerRuntimeLen: parseInt(f[6]),
           callerModuleLen: parseInt(f[7]),
+          port: uint16(parseInt(f[8])),
         )
       )
     except ValueError:
@@ -462,10 +481,19 @@ proc primary(scopes: openArray[Scope]): int =
       return i
   0
 
-proc matching(rules: seq[Rule], what, consumer: string): Rule =
+proc portOf(s: Scope): uint16 =
+  ## The port of the address a `remote_use_scope` names, which core makes for
+  ## tls-tcp only; 0 for another scope.
+  if s.kind == skRemoteUse:
+    s.ru.binding.address.arm_logos_NS_runtime_Tls_tcp_runtime_address.port
+  else:
+    0
+
+proc matching(rules: seq[Rule], what, consumer: string, port: uint16): Rule =
   for r in rules:
     if (r.what.len == 0 or r.what == what) and
-        (r.consumer.len == 0 or r.consumer == consumer):
+        (r.consumer.len == 0 or r.consumer == consumer) and
+        (r.port == 0 or r.port == port):
       return r
   allow()
 
@@ -685,6 +713,11 @@ proc fakeDispatch(
         whatOf(req.scopes[primary(req.scopes)])
       else:
         "?"
+    let port =
+      if req.scopes.len > 0:
+        portOf(req.scopes[primary(req.scopes)])
+      else:
+        0'u16
     let at = revision.load
     let consumer =
       if req.consumer.isModule:
@@ -717,12 +750,13 @@ proc fakeDispatch(
           hexOf(bytes),
           $rtLen,
           $modLen,
+          $port,
         ].join("\x1F") & "\x1E"
       )
       for part in text.split('\x1E'):
         if part.len > 0:
           rules.add(decodeRule(part))
-    var r = matching(rules, what, consumer)
+    var r = matching(rules, what, consumer, port)
     if r.verdict == vHang and hangGate.load and hangPasses.fetchSub(1) > 0:
       r.verdict = vAllow
     if r.verdict == vHang:

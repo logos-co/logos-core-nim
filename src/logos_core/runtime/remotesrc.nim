@@ -346,6 +346,9 @@ type
     targetRcProfile*: string
     targetRcRoot*: Digest
     rcBindingBytes*: seq[byte]
+      ## [SPEC RUNTIME §9.3.8, CA §3.7 l.488; G1379] canonical
+      ## `remote_binding_input` for the Runtime Control address it was returned
+      ## through last: its sessions depend on this decision too
     provider*: string
     selectedContract*: Digest
     access*: LogosNSRuntimeControlRouteAccess
@@ -444,6 +447,7 @@ type
     target: string
     root: Digest
     bindingBytes: seq[byte]
+    control: seq[byte] ## the route's `rcBindingBytes`, for its renewal or expiry
     respBytes: seq[byte]
     decideBy: MonoTime ## `decideBy` of a renewal
 
@@ -907,6 +911,7 @@ proc authorize(
     consumer, attempt, targetRuntime: string,
     expectedRoot: Digest,
     bindingBytes: seq[byte],
+    control: seq[byte] = @[],
     fresh = false,
     route = "",
     decideBy = Opt.none(MonoTime),
@@ -922,7 +927,9 @@ proc authorize(
 ] =
   ## [SPEC CA §3.7; RUNTIME §9.3.8; PLAN-C1] One evaluation of the consumer's
   ## `remote_use_scope` for exact `bindingBytes`. The outcome decides, never a
-  ## code. `by` is the evaluation's decision; none when nothing was evaluated.
+  ## code. For a route, `control` is the address it was returned through: both must
+  ## be allowed, and the answer is that of both together [G1379].
+  ## `by` is the evaluation's decision; none when nothing was evaluated.
   ## `seq`: the authority changes it is known to be as new as. With `route`,
   ## for a successor of that route's session [G1368]: `inForce` when the answer
   ## is the decision the engine has for it already, which it is while that has
@@ -936,6 +943,7 @@ proc authorize(
       instance: targetRuntime,
       root: expectedRoot,
       payload: bindingBytes,
+      remoteUseControl: control,
       rebuilt: fresh,
       route: route,
       decideBy: decideBy,
@@ -1003,6 +1011,7 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
         j.target,
         j.root,
         j.bindingBytes,
+        j.control,
         fresh = true,
         route = j.route,
         decideBy = Opt.some(j.decideBy),
@@ -1037,6 +1046,7 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
             sessionValidForMs: inst.sessionValidForMs,
             remoteUseTarget: j.target,
             remoteUseBinding: (if a.inForce: @[] else: j.bindingBytes),
+            remoteUseControl: j.control,
             remoteUseIssuedAt: a.issuedAt,
             remoteUseUntil: a.until,
             remoteUseGrants: a.grants,
@@ -1052,6 +1062,7 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
             route: j.route,
             expiresAt: inst.expiresAt,
             routeRev: inst.rev,
+            remoteUseControl: j.control,
             sessionContinued: false,
           )
         )
@@ -1075,6 +1086,7 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
             route: j.route,
             expiresAt: j.expiresAt,
             routeRev: j.routeRev,
+            remoteUseControl: j.control,
             sessionContinued: false,
           )
         )
@@ -1911,6 +1923,7 @@ proc completePendingRenewal(
           ok: true,
           bytes: enc.get,
           textA: p.routeId,
+          bytesC: p.route.rcBindingBytes,
           expiresAt: p.route.expiresAt,
           rev: p.route.rev,
         ),
@@ -1930,6 +1943,7 @@ proc completePendingRenewal(
             asyncId: p.asyncId.get,
             expiresAt: p.route.expiresAt,
             routeRev: p.route.rev,
+            control: p.route.rcBindingBytes,
             respBytes: enc.get,
           )
         )
@@ -2202,6 +2216,7 @@ proc handleAsyncResponse(
         asyncId: a.id,
         expiresAt: kept.expiresAt,
         routeRev: kept.rev,
+        control: kept.bytesC,
         respBytes: (if kept.bytes.len > 0: kept.bytes else: outcome.get),
       )
     )
@@ -2894,6 +2909,7 @@ proc intercept(
         ok: true,
         bytes: enc,
         textA: resp.route.route,
+        bytesC: (if held != nil: held.rcBindingBytes else: @[]),
         # The replayed record may be older than the state of the route held.
         expiresAt: (if held != nil: held.expiresAt else: resp.route.expires_at),
         rev: (if held != nil: held.rev else: 0'u64),
@@ -2937,6 +2953,7 @@ proc intercept(
           ok: true,
           bytes: enc,
           textA: resp.route.route,
+          bytesC: sr.rcBindingBytes,
           expiresAt: resp.route.expires_at,
           rev: sr.rev,
         )
@@ -2972,6 +2989,7 @@ proc intercept(
       ok: true,
       bytes: enc,
       textA: resp.route.route,
+      bytesC: (if sr != nil: sr.rcBindingBytes else: @[]),
       expiresAt: resp.route.expires_at,
       rev: (if sr != nil: sr.rev else: 0'u64),
     )
@@ -3515,6 +3533,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
                     root: sr.targetRcRoot,
                     bytes: baseBytes,
                     bytesB: sr.live.invBindingBytes,
+                    bytesC: sr.rcBindingBytes,
                     decideBy: decideBy,
                   ),
                 )
@@ -3530,6 +3549,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
                       target: sr.descRuntime,
                       root: sr.targetRcRoot,
                       bindingBytes: sr.live.invBindingBytes,
+                      control: sr.rcBindingBytes,
                       run: sr.live.run,
                       connId: sr.live.connId,
                       revision: act.revision,
@@ -4467,6 +4487,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         SrcReply(
           ok: true,
           bytes: invBinding,
+          bytesC: sr.rcBindingBytes,
           textA: sr.descRuntime,
           rev: sr.rev,
           root: sr.targetRcRoot,
@@ -4659,6 +4680,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       m.reply,
       SrcReply(
         ok: true,
+        bytesC: (if sr != nil: sr.rcBindingBytes else: @[]),
         expiresAt: (if sr != nil: sr.expiresAt else: Opt.none(uint64)),
         rev: (if sr != nil: sr.rev else: 0'u64),
         sessionExpiresAt: sessWall,
@@ -5333,6 +5355,7 @@ proc interceptRcResponse(
       ans.textB,
       ans.root,
       ans.bytesB,
+      ans.bytesC,
       fresh = true,
       route = ans.textA,
       decideBy = Opt.some(ans.decideBy),
@@ -5369,6 +5392,7 @@ proc interceptRcResponse(
           sessionValidForMs: inst.sessionValidForMs,
           remoteUseTarget: ans.textB,
           remoteUseBinding: (if auth.inForce: @[] else: ans.bytesB),
+          remoteUseControl: ans.bytesC,
           remoteUseIssuedAt: auth.issuedAt,
           remoteUseUntil: auth.until,
           remoteUseGrants: auth.grants,
@@ -5384,6 +5408,7 @@ proc interceptRcResponse(
           route: ans.textA,
           expiresAt: inst.expiresAt,
           routeRev: inst.rev,
+          remoteUseControl: ans.bytesC,
           sessionContinued: false,
         )
       )
@@ -5398,6 +5423,7 @@ proc interceptRcResponse(
         route: ans.textA,
         expiresAt: ans.expiresAt,
         routeRev: ans.rev,
+        remoteUseControl: ans.bytesC,
         sessionContinued: false,
       )
     )
@@ -5791,7 +5817,9 @@ proc openRouteOnce(
   )
   if not peek.ok:
     return err(peek.failure)
-  let auth = r.authorize(consumer, attempt, peek.textA, peek.root, peek.bytes)
+  # The route's Runtime Control address must be allowed as well [G1379].
+  let auth =
+    r.authorize(consumer, attempt, peek.textA, peek.root, peek.bytes, peek.bytesC)
   if auth.verdict != avAllow:
     return err(
       InvocationFailure(
@@ -5896,6 +5924,7 @@ proc openRouteOnce(
       routeRev: pop.rev,
       remoteUseTarget: peek.textA,
       remoteUseBinding: peek.bytes,
+      remoteUseControl: peek.bytesC,
       remoteUseIssuedAt: auth.issuedAt,
       remoteUseUntil: auth.until,
       remoteUseGrants: auth.grants,
@@ -6011,6 +6040,20 @@ proc openRouteOnce(
     if recorded.flag:
       r.closeEngineRoute(consumer, attempt, routeId, recorded.code)
     return err(recorded.failure)
+  if recorded.bytesC != peek.bytesC:
+    # [G1379] A renewal since the peek returned the route through another Runtime
+    # Control address, which it may have reported before the engine had the route.
+    discard r.engine.call(
+      plumbing.Request(
+        kind: rqUpdateSrcRoute,
+        origin: moduleOrigin(consumer),
+        attempt: attempt,
+        route: routeId,
+        expiresAt: recorded.expiresAt,
+        routeRev: recorded.rev,
+        remoteUseControl: recorded.bytesC,
+      )
+    )
   let accBytes = encode(access).get(newSeq[byte]())
   openingClaimed = false
   when defined(lcnTestHooks):
