@@ -372,7 +372,9 @@ A pattern covers a requested scope when everything the scope asks for is inside 
   pattern that lists `events` and has no `methods` covers no method call, in an allow or a deny rule. In a
   `deny` rule, a pattern that lists `methods` and has no `events` covers no event subscription. In an allow
   rule such a pattern does cover events. To deny events, write them: `methods: []` with the `events`, or with
-  no `events` for every one. *A policy from before G701:* a `deny` with `methods` and no `events` refused
+  no `events` for every one. A method request carries no event list, so a `deny` that lists a method and has
+  `events` beside it, an empty list too, would refuse none of its methods: it is refused at load (DECISIONS G1381).
+  Write two patterns. *A policy from before G701:* a `deny` with `methods` and no `events` refused
   event subscriptions too, and no longer does; add that scope to keep it so.
   A pattern that names no `runtimes` covers this Runtime only
   (existing local admin rules never grant outbound `connect_remote`, DECISIONS G574). A pattern with

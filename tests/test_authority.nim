@@ -1282,6 +1282,68 @@ suite "cap.evaluate: decisions":
       )
     ).isOk
 
+  test "[IMPL-DECISION G1381] a runtime-control deny that lists events beside a method is refused at load, and at a replacement; the same lists in two patterns refuse both":
+    let
+      list = decls(@[declName("list_modules")])
+      changed = decls(@[declName("inventory_changed")])
+      none = decls(@[])
+
+    proc policyWith(deny: varargs[LcnApScope]): seq[byte] =
+      policyBytes(@[allowRule(anyone(), @[rcPattern()]), denyRule(anyone(), @deny)])
+
+    # What the Runtime asks before a list, and before a subscription.
+    let
+      call = toScope(
+        RuntimeControlScope(
+          runtime: Rt,
+          contract: rcContract(),
+          methods: Opt.some(@[rcMethodRoot("list_modules")]),
+        )
+      )
+      watch = toScope(
+        RuntimeControlScope(
+          runtime: Rt,
+          contract: rcContract(),
+          methods: Opt.some(newSeq[Root]()),
+          events: Opt.some(@[rcEventRoot("inventory_changed")]),
+        )
+      )
+    var e =
+      open(policyWith(rcPattern(methods = none, events = changed), rcPattern(list)))
+    check not e.evaluate("m-a", @[call]).decisionOf.allowed
+    check not e.evaluate("m-a", @[watch]).decisionOf.allowed
+    for deny in [
+      rcPattern(methods = list, events = changed),
+      rcPattern(methods = list, events = none),
+      rcPattern(
+        methods = list,
+        events = changed,
+        targets = Opt.some(subject(modules = @["beta"])),
+      ),
+    ]:
+      let refused = loadPolicy(policyWith(deny))
+      check refused.isErr
+      if refused.isErr:
+        check refused.error.contains("in a pattern of their own")
+      check e.a.replacePolicy(policyWith(deny)).isErr
+    # The policy in force is still the first.
+    check not e.evaluate("m-a", @[call]).decisionOf.allowed
+    check not e.evaluate("m-a", @[watch]).decisionOf.allowed
+    e.close()
+    # A deny of methods, one of events, and an allow with both lists load as before.
+    for deny in [
+      rcPattern(methods = list),
+      rcPattern(events = changed),
+      rcPattern(methods = none, events = changed),
+      rcPattern(methods = none),
+    ]:
+      check loadPolicy(policyWith(deny)).isOk
+    check loadPolicy(
+      policyBytes(
+        @[allowRule(anyone(), @[rcPattern(methods = list, events = changed)])]
+      )
+    ).isOk
+
   test "[IMPL-DECISION G574] a runtime-control deny with runtimes that lists methods, events or targets is refused at load, and at a replacement; one with runtimes alone refuses connect_remote, and an allow that lists them loads and is reported":
     const Far = "3f0c2f4e-2f51-4d55-8a0e-6c0c1c9b7a11"
 

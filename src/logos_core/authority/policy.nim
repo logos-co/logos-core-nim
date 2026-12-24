@@ -631,6 +631,9 @@ proc compileRule(
     # or a module, so it is refused here: a deny must not fail open.
     # [G574] The source asks about a remote Runtime once, with no list, so a
     # deny that lists anything there would never match. It is refused too.
+    # [G1381] A method request carries no event list, so a deny with an event
+    # list, an empty one too, refuses no method. One that names a method beside
+    # it says what it does not do, and is refused as well.
     for i, p in r.deny:
       if p.kind != pkControl:
         continue
@@ -642,11 +645,18 @@ proc compileRule(
               "or targets: connect_remote is refused whole or not at all; a rule " &
               "in the target Runtime's policy refuses a part"
           )
-      elif p.targets.isSome and not p.targets.get.modulesOnly:
+        continue
+      if p.targets.isSome and not p.targets.get.modulesOnly:
         return err(
           where & "the targets of a runtime-control deny name modules alone: any " &
             "other refuses no lifecycle or observation request of an instance or a " &
             "module; leave targets out to deny every target"
+        )
+      if p.methods.get(@[]).len > 0 and p.events.isSome:
+        return err(
+          where & "a runtime-control deny that lists methods and events refuses no " &
+            "method: write the methods in one pattern without events, and the events " &
+            "in a pattern of their own, with methods: []"
         )
     ok(r)
   of LcnApRuleKind.lcn_Ap_issue:

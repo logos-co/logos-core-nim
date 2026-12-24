@@ -5641,6 +5641,25 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   ("cap.audit").
 - **Status:** built after fix round 513c, part 3.
 
+### G1381 — A deny of Runtime Control methods has no event list beside them
+- **Kind:** IMPL, beside G295 and G574 (the load refuses a deny that would refuse nothing) · **Specs:** CA l.126-129,
+  §3.4; BCP l.364-365 (the policy document is ours). **Report:** N1 of the check of online configuration, phases 3
+  and 4.
+- **Decision:** the load, and a live replacement, refuse a `deny` rule with a `runtime-control` pattern that lists a
+  method and has `events` beside it. A method request carries no event list, and a pattern that has one never covers it
+  (`listCovers`). So such a deny refused the events and let the named method through, although its writer named both: a
+  deny must not fail open. The two lists go into two patterns, `methods` alone and `events` with `methods: []`.
+  - **An empty `events` beside a method is refused too** (narrow reading of "an event list"). It reads as "the method,
+    and no events", and it refused nothing at all.
+  - **Unchanged:** a deny with `methods` alone (no event, G701), with `events` alone or beside `methods: []` (S3, S7 and
+    S9 of logosd), and with neither. An allow or issue rule with both lists loads as before: it allows the events and
+    not the method, which is less than its writer meant.
+  - **A policy that has the shape** stops loading, so a daemon with it does not start until the pattern is split. No
+    rule that logosd composes, no test policy, and no policy that Basecamp or `lcn-node` writes has it.
+- **Tests:** `tests/test_authority.nim` ([IMPL-DECISION G1381] "a runtime-control deny that lists events beside a method
+  is refused at load, and at a replacement; the same lists in two patterns refuse both").
+- **Status:** built with the fixes to online configuration, phases 3 and 4 (I238).
+
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
 - **Description:** a host shares an address space with module code, so what authority it may hold
@@ -22191,6 +22210,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1367 | What a policy change ends: containment as the proof | IMPL | 5 |
 | G1368 | A remote session follows the remote-use decision, not the one it was opened under | IMPL, SPEC | 5 |
 | G1370 | What others are told of strangers' routes costs them nothing | IMPL | 5 |
+| G1381 | A deny of Runtime Control methods has no event list beside them | IMPL | 5 |
 
 ---
 
