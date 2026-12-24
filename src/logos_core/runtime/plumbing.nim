@@ -1632,7 +1632,10 @@ type
     instance*: string
     module*: string ## rqStart, rqStop: the expected module name, when given
     record*: ModuleRecord
-    configuration*: Opt[AcceptedConfiguration] ## rqCreate: `record`'s declaration
+      ## rqCreate; rqRegisterDeclaration, with `configuration` and
+      ## `persistentState`: the declaration's fields, which are not repeated in
+      ## a field of their own (each message carries every field, G276)
+    configuration*: Opt[AcceptedConfiguration] ## `record`'s declaration
     expectedRevision*: Opt[uint64]
     requestKey*: Opt[string] ## [SPEC RUNTIME §9.3] keyed `start_module`
     attempt*: string ## the attempt token of the binding a module called through
@@ -1724,7 +1727,8 @@ type
       ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: the authority changes the
       ## remote_use_scope decision is as new as (`RemoteSrcHooks.authorityChanged`)
     packagePin*: PackagePin ## [5-8 D1(b)] rqSetPackagePin: exact package pin
-    persistentState*: bool ## [5-8 D1(b)] rqSetPackagePin: fresh state assignment
+    persistentState*: bool
+      ## [5-8 D1(b)] rqSetPackagePin, rqRegisterDeclaration: fresh state assignment
     pinPlacement*: string ## [G1139; D1-C1] rqSetPackagePin: `"process"` or `"sandbox"`
     hostProgram*: Opt[string] ## [G1126] rqSetHostProgram: the program, or none
     channelRule*: HostChannelRule ## [G1132] rqSetHostChannel: module-wide rule
@@ -1740,11 +1744,11 @@ type
     facadeRefresh*: FacadeRefreshCommit ## [5-7b] rqFacadeRefreshCommit
     enrolledRuntimes*: seq[string] ## [RDC-F4] rqUpdateRemoteEnrolled
     authz*: seq[AuthzRequest] ## rqAuthorizeRemoteTrust
-    facadeConfig*: RemoteFacadeConfig ## [RDC-F5] rqAddFacade
+    facadeConfig*: seq[RemoteFacadeConfig]
+      ## [RDC-F5] rqAddFacade: the one facade, on the heap (G276)
     routingRules*: seq[RoutingRule] ## [RDC-F5] rqSetRouting
     orderingPairs*: seq[(string, string)] ## [RDC-F5] rqSetOrdering
     stopDeadlineMs*: Opt[uint64] ## [RDC-F5] rqSetStopDeadline
-    declaration*: ModuleDeclaration ## [RDC-F5] rqRegisterDeclaration
     reply*: ReplyChannel
 
   JobKind* = enum

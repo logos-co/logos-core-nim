@@ -11472,7 +11472,7 @@ proc addFacade(st: State, q: Request) =
   if st.shuttingDown:
     q.reply.answerError(ecNotReady, "the Runtime is shutting down")
     return
-  let fc = q.facadeConfig
+  let fc = q.facadeConfig[0]
   if fc.provider.len < 1 or fc.provider.len > MaxInstanceIdBytes or
       not isValidUtf8(fc.provider):
     q.reply.answerError(
@@ -11728,7 +11728,9 @@ proc registerDeclaration(st: State, q: Request) =
   if st.shuttingDown:
     q.reply.answerError(ecNotReady, "the Runtime is shutting down")
     return
-  var d = q.declaration
+  var d = ModuleDeclaration(
+    record: q.record, configuration: q.configuration, persistentState: q.persistentState
+  )
   if d.record.pendingPackage.isSome:
     q.reply.answerError(
       ecInvalidParams,
@@ -21693,7 +21695,7 @@ proc addFacade*(e: Engine, fc: RemoteFacadeConfig): Result[void, EngineError] =
   ## [SPEC RUNTIME §9.3.10; RDC-F5] Adds a remote-module facade live. If
   ## `fc.started`, starts its target process and activates it (rolling back on
   ## failure).
-  let r = e.call(Request(kind: rqAddFacade, facadeConfig: fc))
+  let r = e.call(Request(kind: rqAddFacade, facadeConfig: @[fc]))
   if r.error.isSome:
     return err(r.error.get)
   if fc.started:
@@ -21765,7 +21767,14 @@ proc registerDeclaration*(
 ): Result[void, EngineError] =
   ## [SPEC CFG §7 l.256-260; RDC-F5] Registers a new non-package declaration
   ## for future `create_module` calls without mutating existing declarations.
-  let r = e.call(Request(kind: rqRegisterDeclaration, declaration: decl))
+  let r = e.call(
+    Request(
+      kind: rqRegisterDeclaration,
+      record: decl.record,
+      configuration: decl.configuration,
+      persistentState: decl.persistentState,
+    )
+  )
   if r.error.isSome:
     return err(r.error.get)
   ok()
