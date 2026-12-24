@@ -968,6 +968,13 @@ proc noteRefused(r: RemoteSrc, consumer, targetRuntime, what, how: string) =
     )
   )
 
+proc noteFull(r: RemoteSrc, consumer, targetRuntime: string, ans: SrcReply) =
+  ## [SPEC RUNTIME l.3427-3440 (RUN-1326)] A dial refused at a limit
+  ## (`outgoingRefusal`) is observed as that, apart from a refusal under a
+  ## decision and from no decision.
+  if ans.flag:
+    r.noteRefused(consumer, targetRuntime, "limit", ans.msg)
+
 proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
   while true:
     let j = jobs.recv()
@@ -1228,6 +1235,36 @@ proc closeOpenAssoc(
   closeRemote = true,
   releaseTarget = true,
 )
+
+proc outgoingRefusal(r: RemoteSrc, st: ActorState, consumer: string): Opt[SrcReply] =
+  ## [SPEC TRANSPORT §8.6 (TRN-0378, TRN-0381); IMPL] The refusal of one more
+  ## Open Admission association for `consumer`, if a limit is reached: those live
+  ## and those being opened count alike. Exhaustion is MODULE_ERROR (RUNTIME
+  ## l.3593; INTERFACE l.2009). `flag` tells `openRcConn` that it is this one.
+  let limits = r.engine.limits
+  var all, its = 0
+  for a in st.openAssocsById.values:
+    inc all
+    if a.consumer == consumer:
+      inc its
+  for k in st.openPending.keys:
+    inc all
+    if k.consumer == consumer:
+      inc its
+  let whose =
+    if its >= limits.openMaxOutgoingPerConsumer:
+      "one consumer"
+    elif all >= limits.openMaxOutgoing:
+      "this Runtime"
+    else:
+      return Opt.none(SrcReply)
+  var full = refusal(
+    ecModule,
+    "the limit of Open Admission associations of " & whose & " is reached",
+    flOwn,
+  )
+  full.flag = true
+  Opt.some(full)
 
 proc maybeCloseOpenAssoc(r: RemoteSrc, st: var ActorState, a: OpenAssoc) =
   if a == nil or a.closed:
@@ -3646,6 +3683,11 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         pw.sharedWaiters.add((b, m.reply))
         m.reply = nil
         return true
+    let full = r.outgoingRefusal(st, consumer)
+    if full.isSome:
+      # Before a target process is started for the dial.
+      answer(m.reply, full.get)
+      return true
     answer(m.reply, SrcReply(ok: true, flag: false))
   of smCallOpenAssoc:
     # [SPEC RUNTIME §9.3.9.2] Forward `renew_route` / `close_route` directly over
@@ -3785,6 +3827,11 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           pw.sharedWaiters.add((b, m.reply))
           m.reply = nil
           return true
+      # Others may have dialed since `smCheckOpenAssoc`.
+      let full = r.outgoingRefusal(st, m.textB)
+      if full.isSome:
+        answer(m.reply, full.get)
+        return true
       openKeyOpt = Opt.some(key)
     inc st.nextConnId
     let connId = st.nextConnId
@@ -5440,6 +5487,7 @@ proc openRcConn(
       )
     )
     if not pre.ok:
+      r.noteFull(consumer, targetRuntime, pre)
       return err(callError(pre.code, pre.msg, pre.cause))
     if pre.flag:
       return ok((pre.u64, pre.gate, pre.u64b))
@@ -5492,6 +5540,7 @@ proc openRcConn(
   )
   if not opened.ok:
     r.sup.releaseTarget(targetRuntime, run, key = targetKey)
+    r.noteFull(consumer, targetRuntime, opened)
     return err(callError(opened.code, opened.msg, opened.cause))
   if opened.u64c == 1'u64:
     # Shared an already-open or concurrently-opened OpenAssoc: release extra handle.

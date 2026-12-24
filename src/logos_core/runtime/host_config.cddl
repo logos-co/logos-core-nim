@@ -280,6 +280,8 @@ lcn.app_open_admission = {
   ? diagnostics_kept: uint32,
   ? pending_request_bytes: uint32,
   ? max_reevaluations: uint32,
+  ? max_outgoing_associations: uint32,
+  ? max_outgoing_per_consumer: uint32,
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.

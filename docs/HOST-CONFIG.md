@@ -317,6 +317,8 @@ lcn.app_open_admission = {
   ? diagnostics_kept: uint32,
   ? pending_request_bytes: uint32,
   ? max_reevaluations: uint32,
+  ? max_outgoing_associations: uint32,
+  ? max_outgoing_per_consumer: uint32,
 }
 
 ; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.
@@ -1243,7 +1245,8 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   [IMPL]). What consumers without an enrollment may use of this Runtime, all of them together unless the
   table says otherwise. An absent field keeps its default; a value outside its range refuses the
   configuration, naming the range. Enrolled Runtimes and local modules have limits of their own, which
-  none of this counts toward.
+  none of this counts toward. The two `max_outgoing_` fields are for the other direction: what this
+  Runtime's own modules open to Runtimes that admit them without an enrollment.
 
   | Field | Default | Range | At the limit |
   |---|---|---|---|
@@ -1262,6 +1265,8 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   | `diagnostics_kept` | 256 | 16–4,096 | their diagnostics kept for observation, apart from the 4,096 of everything else; the oldest goes first |
   | `pending_request_bytes` | 65,536 | 1,024–16,777,216 | the Runtime Control requests of one admission that wait or run, each counted with 1 KiB of its own; past it nothing more is read from its connection until enough of them have ended |
   | `max_reevaluations` | 16 | 1–256 | live admissions, and routes of theirs, evaluated again at once after a policy change; the others wait their turn, blocked, and end at their deadline all the same |
+  | `max_outgoing_associations` | 256 | 1–65,536 | associations this Runtime opens to others for its own modules (`connect_remote` over Open Admission), live or being opened; one more `connect_remote` is `MODULE_ERROR` and contacts nobody. Several bindings to one target and export share one |
+  | `max_outgoing_per_consumer` | 64 | 1–65,536 | the same, for one module |
 
   When an admission ends, its replay answers, its ended routes and its cached decisions go with it; only
   audit records stay. A route holds one unused ticket at a time: `renew_route` ends the one before, which

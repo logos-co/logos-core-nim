@@ -654,6 +654,7 @@ when defined(posix) or defined(windows):
       extraSrcBindings: seq[LcnApRemoteBinding] = @[],
       exportNonOpting = false,
       dstFakeCa = false,
+      srcLimits: proc(l: var EngineLimits) = nil,
   ): OpenPair =
     ## `dstFakeCa`: `support/fakeca` as the target's Capability Authority, whose
     ## evaluations a test can hold.
@@ -855,6 +856,8 @@ when defined(posix) or defined(windows):
     )
     srcCfg.facts = srcFacts
     srcCfg.remote = Opt.some(RemoteSetup(driver: srcSup.driver))
+    if srcLimits != nil:
+      srcLimits(srcCfg.limits)
     let src = newEngine(srcCfg)
     let srcRsrc =
       newRemoteSrc(src, srcSup, partyA.id, enrolled = @[], openTrusted = @[partyB.id])
@@ -2412,6 +2415,106 @@ when defined(posix) or defined(windows):
         addr rh,
       )
       (code: ErrorCode(r.code))
+
+    test "[RUN-1299] [TRN-0378] [TRN-0379] [TRN-0381] what this Runtime opens to others has a limit for each consumer and one for all: a connect_remote past either is MODULE_ERROR and contacts nobody, one being opened counts, and a place comes back with its end":
+      let
+        srv = startMockOpenServer(partyB, shareControlConn = false)
+        stalled =
+          startMockOpenServer(partyB, shareControlConn = false, stallHello = true)
+      defer:
+        stopMockOpenServer(srv)
+        stopMockOpenServer(stalled)
+      var binds = @[openApBinding(partyB.id, stalled.port, stalled.port, "prov-s")]
+      for n in 1 .. 4:
+        binds.add(openApBinding(partyB.id, srv.port, srv.port, "prov-" & $n))
+      let p = newOpenPair(
+        extraSrcBindings = binds,
+        srcLimits = proc(l: var EngineLimits) =
+          l.openMaxOutgoingPerConsumer = 2
+          l.openMaxOutgoing = 3,
+      )
+      defer:
+        p.close()
+      discard p.src.create(
+        ModuleRecord(module: ClientModule, strategy: stDirectStatic, binding: "client"),
+        "c2",
+      ).tryGet
+      doAssert p.src.start("c2").tryGet.state == msReady
+      let c2Rc = lastClientRc()
+
+      proc dial(
+          rc: ptr LogosRuntimeControlBinding, n: int, rb: var LogosRuntimeControlBinding
+      ): tuple[code: ErrorCode, msg: string] =
+        var until = 0'u64
+        rc.connectOpen(
+          openBindingBytes(partyB.id, srv.port, srv.port, "prov-" & $n),
+          p.rcRoot,
+          rb,
+          until,
+        )
+
+      type Stall = object
+        rc: ptr LogosRuntimeControlBinding
+        ep: seq[byte]
+        root: Digest
+        code: Atomic[int]
+
+      proc stall(s: ptr Stall) {.thread.} =
+        var rb: LogosRuntimeControlBinding
+        var until = 0'u64
+        let r = s.rc.connectOpen(s.ep, s.root, rb, until)
+        if r.code == ecOk:
+          rb.vtable.release(addr rb)
+        s.code.store(ord(r.code))
+
+      # One live and one whose Hello has no answer yet.
+      var a1, a1too, a2, b1, b2: LogosRuntimeControlBinding
+      check p.c1Rc.dial(1, a1).code == ecOk
+      var pending = Stall(
+        rc: p.c1Rc,
+        ep: openBindingBytes(partyB.id, stalled.port, stalled.port, "prov-s"),
+        root: p.rcRoot,
+      )
+      pending.code.store(-1)
+      var th: Thread[ptr Stall]
+      createThread(th, stall, addr pending)
+      check waitUntil(
+        proc(): bool =
+          stalled.hellos.load == 1
+      )
+      let past = p.c1Rc.dial(2, a2)
+      check past.code == ecModule
+      check "of one consumer" in past.msg
+      check a2.vtable == nil
+      # Another binding to a target and export it has is no further association.
+      check p.c1Rc.dial(1, a1too).code == ecOk
+      a1too.vtable.release(addr a1too)
+
+      # The other consumer has room, the Runtime for one more.
+      check c2Rc.dial(1, b1).code == ecOk
+      let full = c2Rc.dial(2, b2)
+      check full.code == ecModule
+      check "of this Runtime" in full.msg
+      check srv.accepts.load == 2
+      # The answer may come first.
+      let noted = proc(): bool {.gcsafe.} =
+        {.cast(gcsafe).}:
+          p.src.diagnostics().countIt("limit of Open Admission associations of" in it) ==
+            2
+      check waitUntil(noted)
+
+      # A released one leaves its place, and so does one that never opened.
+      b1.vtable.release(addr b1)
+      let room = proc(): bool {.gcsafe.} =
+        {.cast(gcsafe).}:
+          c2Rc.dial(2, b2).code == ecOk
+      check waitUntil(room)
+      stalled.stopping.store(true)
+      joinThread(th)
+      check pending.code.load == ord(ecTransport)
+      check p.c1Rc.dial(2, a2).code == ecOk
+      for rb in [addr a1, addr a2, addr b2]:
+        rb.vtable.release(rb)
 
     test "[CORE3D-F1] TargetCore.armFold preserves openCtx after folded handshake failures so subsequent Open Admission succeeds":
       # Wrong-cert server presenting `partyC` while source trusts `partyB` ->

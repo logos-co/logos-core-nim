@@ -471,6 +471,11 @@ type
     openMaxReevals*: int
       ## [IMPL; SPEC CA §8] live admissions, and routes of theirs, evaluated
       ## again at once after a policy change; the rest wait their turn; default 16
+    openMaxOutgoing*: int
+      ## [IMPL; SPEC TRANSPORT §8.6] Open Admission associations this Runtime
+      ## has with others for its own consumers, live or being opened; default 256
+    openMaxOutgoingPerConsumer*: int
+      ## [IMPL; SPEC TRANSPORT §8.6] the same, of one consumer; default 64
 
   OpenLimit* = enum
     ## [IMPL; SPEC RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6] The limits of
@@ -491,6 +496,8 @@ type
     olLinesKept = "diagnostics_kept"
     olPending = "pending_request_bytes"
     olReevals = "max_reevaluations"
+    olOutgoing = "max_outgoing_associations"
+    olOutgoingPerConsumer = "max_outgoing_per_consumer"
 
   TerminationHook* =
     proc(data: pointer, unresolved: seq[string]) {.nimcall, gcsafe, raises: [].}
@@ -2187,6 +2194,8 @@ const OpenLimitBounds*: array[OpenLimit, tuple[default, least, most: int]] = [
   olLinesKept: (256, 16, 4096),
   olPending: (64 * 1024, 1024, 16 * 1024 * 1024),
   olReevals: (16, 1, 256),
+  olOutgoing: (256, 1, 65_536),
+  olOutgoingPerConsumer: (64, 1, 65_536),
 ]
   ## [IMPL] Each limit's default and the range `remote.open_admission` takes.
   ## The engine's own setting takes any value above 0: tests set them small.
@@ -2224,6 +2233,10 @@ func open*(l: var EngineLimits, o: OpenLimit): var int =
     result = l.openPendingBytes
   of olReevals:
     result = l.openMaxReevals
+  of olOutgoing:
+    result = l.openMaxOutgoing
+  of olOutgoingPerConsumer:
+    result = l.openMaxOutgoingPerConsumer
 
 func effective*(l: EngineLimits): EngineLimits =
   ## The limits with every 0 replaced by its default.
