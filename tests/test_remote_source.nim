@@ -2586,9 +2586,14 @@ when defined(posix) or defined(windows):
       check closeOn(addr rc) == ecTimeout
       check c.closeRequests.load == 1
       check callRoute(addr h, "read", read).code == ecModule
+      # [G1380] It fails when the route has ended everywhere here, and not before.
+      setLateCloseMsForTests(300 * Slow)
+      defer:
+        setLateCloseMsForTests(0)
       check closeOn(addr rb) == ecTimeout
       check b.closeRequests.load == 1
-      check until(callRoute(addr h, "read", read).code == ecNotReady)
+      check p.src.srcRouteForTests("c1", "route-silent").startsWith("closed")
+      check callRoute(addr h, "read", read).code == ecNotReady
       h.vtable.release(addr h)
       check until(b.activeConns.load == 1) # the Runtime Control connection
       check materializeOn(addr rb, "route-silent", p.meterRoot, p.meterSchema, h).code ==

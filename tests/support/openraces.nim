@@ -237,7 +237,9 @@ when defined(posix) or defined(windows):
       expect close() == Opt.some(ecOk), "the close failed"
     of ocUnanswered:
       control.muteClose.store(true)
+      setLateCloseMsForTests(300 * Slow)
       expect close() == Opt.some(ecTimeout), "the close was answered"
+      setLateCloseMsForTests(0)
       control.muteClose.store(false)
     of ocUntrusted:
       p.srcRsrc.updateTrust(@[])

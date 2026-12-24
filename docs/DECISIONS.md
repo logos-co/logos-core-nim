@@ -5163,8 +5163,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     refusal is an answer and changes nothing. A `close_route` that was never sent (the dial failed, or no decision
     came) leaves the route.
   - **What ends:** in the source actor the route is `closed`, its ticket is wiped and its sessions close; the engine
-    closes its record and handles after it, through the job queue. An Open Admission association that nothing else
-    uses closes with it, so the next `connect_remote` dials a new one. Other routes of the association stay.
+    closes its record and handles after it, through the job queue, and then the call fails (G1380). An Open Admission
+    association that nothing else uses closes with it, so the next `connect_remote` dials a new one. Other routes of the
+    association stay.
   - **An Open Admission that ends while the close is under way** ends the route itself, once, as without the close:
     `revoked` when its connection is lost, its time is over or its authority is withdrawn, since RUNTIME §7.5 puts
     `NOT_AUTHORISED` before a readiness failure; `failed` when this Runtime closes the association, as at the
@@ -5688,6 +5689,21 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   `test_remote_source`: the same during an opening; the first of the two ends. `test_remote_facades`: a facade's own
   target and that of a continuation. The Control address alone is refused in `test_remote_source` (Part A of
   `connect_remote`'s order).
+- **Status:** built with fix round 513c.
+
+### G1380 — An unanswered `close_route` fails when the route has ended everywhere here
+- **Kind:** IMPL · **Specs:** RUNTIME §7.5, §9.3.16. Amends G1352.
+- **What was wrong:** the call failed as soon as the source actor had ended the route. The engine, which has a record of
+  its own, heard of it a moment later. A `materialize_route` under way could go on in between: the engine still held the
+  route as ready and connected its handle with a ticket that the ended session had taken with it, and the consumer got
+  that refusal, `NOT_AUTHORISED`, in place of the closed route's `NOT_READY`.
+- **Decision:** the call, synchronous or prepared, fails after the engine has closed its record too, as a successful
+  `close_route` returns after it. Its code and its limit stay as they are; the wait for the engine comes on top.
+- **Limit:** a `materialize_route` that goes on between the two ends, while the close is still under way, can meet the
+  same moment, answered close or not: it gives that code, or a handle that ends at once. The consumer has not been told
+  of an end by then.
+- **Tests:** a hook lets the engine hear of a route's end later. `openraces.nim`, an unanswered close at all five waits,
+  direct and hosted; `test_remote_source`, a prepared `close_route` and the handle.
 - **Status:** built with fix round 513c.
 
 ### G1381 — A deny of Runtime Control methods has no event list beside them
@@ -22305,6 +22321,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1368 | A remote session follows the remote-use decision, not the one it was opened under | IMPL, SPEC | 5 |
 | G1370 | What others are told of strangers' routes costs them nothing | IMPL | 5 |
 | G1379 | A remote route depends on the decisions for its Control address and for its invocation address | SPEC, IMPL | 5 |
+| G1380 | An unanswered `close_route` fails when the route has ended everywhere here | IMPL | 5 |
 | G1381 | A deny of Runtime Control methods has no event list beside them | IMPL | 5 |
 | G1395 | A runtime-control deny that names `runtimes` refuses every remote use of those Runtimes | IMPL | 5 |
 

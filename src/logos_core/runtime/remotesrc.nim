@@ -84,6 +84,11 @@ when defined(lcnTestHooks):
     openPausedForTests: Atomic[int]
     openQueuedForTests: Atomic[int]
     sessionsEndedForTests: Atomic[int]
+    lateCloseMsForTests: Atomic[int]
+
+  proc setLateCloseMsForTests*(ms: int) =
+    ## The engine hears this much later that a route ended here.
+    lateCloseMsForTests.store(ms, moRelease)
 
   proc pauseOpenForTests*(at: OpenStage) =
     ## The openings that reach `at` from now on stay there until this is called
@@ -425,6 +430,7 @@ type
     limit: Opt[MonoTime]
       ## the end of the caller's own time, which stays when the call is decided
     response: seq[byte] ## a closed route's, until the engine closed it too
+    failure: Opt[InvocationFailure] ## in place of it, for an unanswered `close_route`
 
   LaneKind = enum
     lkEvents
@@ -450,6 +456,8 @@ type
     control: seq[byte] ## the route's `rcBindingBytes`, for its renewal or expiry
     respBytes: seq[byte]
     decideBy: MonoTime ## `decideBy` of a renewal
+    reply: ptr Channel[SrcReply] ## who gets `answer` once the route is closed
+    answer: SrcReply
 
   AuthVerdict = enum ## What an evaluation says of a binding's scope (G574).
     avFailed ## no decision
@@ -1113,6 +1121,8 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
         )
       )
       continue
+    when defined(lcnTestHooks):
+      sleep(lateCloseMsForTests.load(moAcquire))
     if r.engine != nil:
       let closeCode = if j.closeCode != ecOk: j.closeCode else: ecNotReady
       discard r.engine.call(
@@ -1126,6 +1136,8 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
       )
     if j.asyncId != 0:
       r.tell(SrcMsg(kind: smRouteClosed, u64: j.asyncId))
+    var waiting = j.reply
+    answer(waiting, j.answer)
 
 proc engineMain(r: RemoteSrc) {.thread.} =
   r.runJobs(r.engineJobs)
@@ -1633,8 +1645,27 @@ proc giveUp(r: RemoteSrc, b: RemoteBindingObj, reqId: uint64) =
     r.sup.post(b.run, [toMessage(LcnRchRcOut(id: b.connId, frame: frame.get))])
 
 proc closeUnanswered(
-  r: RemoteSrc, st: var ActorState, b: RemoteBindingObj, route: string
-)
+  r: RemoteSrc,
+  st: var ActorState,
+  consumer, targetRuntime, route: string,
+  then: sink EngineJob,
+): bool
+
+proc failCall(
+    r: RemoteSrc,
+    st: var ActorState,
+    consumer, targetRuntime: string,
+    pc: PendingCall,
+    ans: SrcReply,
+) =
+  ## Ends a synchronous call that got no answer. An unanswered `close_route`
+  ## returns when the route has ended everywhere here (`closeUnanswered`).
+  if r.closeUnanswered(
+    st, consumer, targetRuntime, pc.route, EngineJob(reply: pc.reply, answer: ans)
+  ):
+    pc.reply = nil
+  else:
+    answer(pc.reply, ans)
 
 proc endCall(
     r: RemoteSrc, st: var ActorState, a: AsyncEntry, code: ErrorCode, why: string
@@ -1646,14 +1677,12 @@ proc endCall(
     return
   if a.reqId.isSome and a.binding.phase in {bpOpen, bpStopping}:
     r.giveUp(a.binding, a.reqId.get)
-  r.closeUnanswered(st, a.binding, a.route)
-  r.complete(
-    st,
-    a,
-    Result[seq[byte], InvocationFailure].err(
-      InvocationFailure(code: code, message: Opt.some(why))
-    ),
-  )
+  let failure = InvocationFailure(code: code, message: Opt.some(why))
+  a.failure = Opt.some(failure)
+  if not r.closeUnanswered(
+    st, a.binding.consumer, a.binding.targetRuntime, a.route, EngineJob(asyncId: a.id)
+  ):
+    r.complete(st, a, Result[seq[byte], InvocationFailure].err(failure))
 
 proc endSub(
     r: RemoteSrc, st: var ActorState, b: RemoteBindingObj, id: uint64, code: ErrorCode
@@ -1830,8 +1859,7 @@ proc failBinding(
       if a != nil:
         r.endCall(st, a, began, msg)
     else:
-      r.closeUnanswered(st, b, pc.route)
-      answer(pc.reply, refusal(began, msg, cause))
+      r.failCall(st, b.consumer, b.targetRuntime, pc, refusal(began, msg, cause))
   var subs: seq[PendingSub]
   for ps in b.subs.values:
     subs.add(ps)
@@ -2020,40 +2048,39 @@ proc leaveAssoc(r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute) =
       r.maybeCloseOpenAssoc(st, a)
 
 proc closeUnanswered(
-    r: RemoteSrc, st: var ActorState, consumer, targetRuntime, route: string
-) =
+    r: RemoteSrc,
+    st: var ActorState,
+    consumer, targetRuntime, route: string,
+    then: sink EngineJob,
+): bool =
   ## [IMPL; G1352] A `close_route` for `route` was sent and ended without an
   ## answer: whether its Runtime closed it is unknown, and the call fails with
   ## what ended it. The route ends here, as its consumer asked and as after a
   ## success, in both records, so that nothing here is kept or given out again
-  ## for it. A Runtime ends only its own routes.
+  ## for it. A Runtime ends only its own routes. [G1380] The call fails once the
+  ## engine has closed its record too: true, and `then` says whom to tell then.
+  ## False: nothing ended that the caller has to wait for.
   let sr = st.routes.getOrDefault((consumer, route))
   if sr == nil or sr.state != rtReady or sr.targetRuntime != targetRuntime:
-    return
+    return false
   if sr.openAssocId != 0 and
       st.openAssocsById.getOrDefault(sr.openAssocId).openAssocExpired():
     # [SPEC RUNTIME §7.5, §9.3.9.2] Its admission ended, and that ends the route:
     # `closeOpenAssoc` does it, which is under way or comes with the next tick.
-    return
+    return false
   r.endRoute(st, sr, rtClosed)
   let k: CloseKey = (consumer, sr.consumerAttempt, targetRuntime)
   r.closeSent(st, k)
   r.closeEnded(st, k, route, closed = false)
   if r.engineStarted:
-    r.postEngine(
-      EngineJob(
-        consumer: consumer,
-        attempt: sr.consumerAttempt,
-        route: route,
-        closeCode: ecNotReady,
-      )
-    )
+    var job = then
+    job.consumer = consumer
+    job.attempt = sr.consumerAttempt
+    job.route = route
+    job.closeCode = ecNotReady
+    r.postEngine(job)
+    result = true
   r.leaveAssoc(st, sr)
-
-proc closeUnanswered(
-    r: RemoteSrc, st: var ActorState, b: RemoteBindingObj, route: string
-) =
-  r.closeUnanswered(st, b.consumer, b.targetRuntime, route)
 
 proc fenceLiveIfClosed(r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute) =
   ## [SPEC RUNTIME §4.1, §9.3.16; CORE3C-F2] Synchronously fences `sr.live` if
@@ -2120,8 +2147,7 @@ proc closeOpenAssoc(
     if pc.closing:
       r.closeEnded(st, (a.consumer, a.attempt, a.targetRuntime), pc.route, false)
     else:
-      r.closeUnanswered(st, a.consumer, a.targetRuntime, pc.route)
-      answer(pc.reply, refusal(began, msg, cause))
+      r.failCall(st, a.consumer, a.targetRuntime, pc, refusal(began, msg, cause))
   for bid in toSeq(a.bindingIds):
     let b = st.bindings.getOrDefault(bid)
     if b != nil:
@@ -3134,19 +3160,17 @@ proc tickDeadlines(r: RemoteSrc, st: var ActorState) =
     if pc.done:
       continue
     pc.done = true
+    let timeout = refusal(
+      ecTimeout, "timed out waiting for remote Runtime Control response", flTimedOut
+    )
     if a != nil:
       r.giveUp(a, pc.id)
-      r.closeUnanswered(st, a.consumer, a.targetRuntime, pc.route)
+      r.failCall(st, a.consumer, a.targetRuntime, pc, timeout)
     else:
-      pc.binding.calls.del(pc.id)
-      r.giveUp(pc.binding, pc.id)
-      r.closeUnanswered(st, pc.binding, pc.route)
-    answer(
-      pc.reply,
-      refusal(
-        ecTimeout, "timed out waiting for remote Runtime Control response", flTimedOut
-      ),
-    )
+      let b = pc.binding
+      b.calls.del(pc.id)
+      r.giveUp(b, pc.id)
+      r.failCall(st, b.consumer, b.targetRuntime, pc, timeout)
     r.maybeCloseOpenAssoc(st, a)
   var stopped: seq[RemoteBindingObj]
   for b in st.bindings.values:
@@ -4021,7 +4045,10 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
   of smRouteClosed:
     let a = st.asyncs.getOrDefault(m.u64)
     if a != nil and not a.posted:
-      r.complete(st, a, Result[seq[byte], InvocationFailure].ok(a.response))
+      if a.failure.isSome:
+        r.complete(st, a, Result[seq[byte], InvocationFailure].err(a.failure.get))
+      else:
+        r.complete(st, a, Result[seq[byte], InvocationFailure].ok(a.response))
   of smBindingTarget:
     let b = st.bindings.getOrDefault(m.u64)
     answer(
@@ -4315,8 +4342,13 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         b.calls.del(pc.id)
         if b.phase in {bpOpen, bpStopping}:
           r.giveUp(b, pc.id)
-        r.closeUnanswered(st, b, pc.route)
-        answer(pc.reply, refusal(ecNotReady, "the remote binding was released", flOwn))
+        r.failCall(
+          st,
+          b.consumer,
+          b.targetRuntime,
+          pc,
+          refusal(ecNotReady, "the remote binding was released", flOwn),
+        )
       for ps in b.subs.values:
         ps.gate.shut()
         if b.openAssoc != nil:
