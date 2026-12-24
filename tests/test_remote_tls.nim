@@ -2592,14 +2592,21 @@ when defined(posix):
         l.core.sendRcOut(LcnRchRcOut(id: id, frame: newSeq[byte](Large - 64 * 1024)))
       # Two are sealed, and less than half of each fits in the sockets' buffers.
       check l.core.listener.sharedUsed in Large .. cfg.sharedLimit
-      let third = proc(): bool =
-        l.ended == @[l.judged[2]]
-      check waitUntil(third, 900)
       let rest = proc(): bool =
         l.held == 0
       check waitUntil(rest, 6_000)
       check l.core.listener.sharedUsed == 0
-      for s in all:
+      # The third found no room, so its connection ends at once and first, closed
+      # as TLS closes one. The others are cut. How soon after it they are is no
+      # matter: their time begins when their output is sealed, and under a
+      # sanitizer this thread seals for longer than that time.
+      check l.ended.len == 3 and l.ended[0] == l.judged[2]
+      for i, s in all:
+        let last = waitFor s.readFrame()
+        if i == 2:
+          check last.isOk and last.get.isNone # close_notify
+        else:
+          check last.isErr # in the middle of its frame
         waitFor s.close()
       l.stop()
 
