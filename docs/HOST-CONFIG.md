@@ -317,6 +317,8 @@ lcn.app_open_admission = {
   ? diagnostics_kept: uint32,
   ? pending_request_bytes: uint32,
   ? max_reevaluations: uint32,
+  ? control_workers: uint32,
+  ? evaluation_workers: uint32,
   ? max_outgoing_associations: uint32,
   ? max_outgoing_per_consumer: uint32,
 }
@@ -1265,6 +1267,8 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   | `diagnostics_kept` | 256 | 16–4,096 | their diagnostics kept for observation, apart from the 4,096 of everything else; the oldest goes first |
   | `pending_request_bytes` | 65,536 | 1,024–16,777,216 | the Runtime Control requests of one admission that wait or run, each counted with 1 KiB of its own; past it nothing more is read from its connection until enough of them have ended |
   | `max_reevaluations` | 16 | 1–256 | live admissions, and routes of theirs, evaluated again at once after a policy change; the others wait their turn, blocked, and end at their deadline all the same |
+  | `control_workers` | 4 | 1–7 | of the 8 threads that serve all remote Runtime Control, those that may be busy for these consumers; what else they ask for waits, and enrolled Runtimes have the other threads |
+  | `evaluation_workers` | 2 | 1–3 | of the 4 threads that ask the Capability Authority, those that may be busy for these consumers; up to 256 further evaluations wait apart from everyone else's, and one more fails as an evaluation without an answer does |
   | `max_outgoing_associations` | 256 | 1–65,536 | associations this Runtime opens to others for its own modules (`connect_remote` over Open Admission), live or being opened; one more `connect_remote` is `MODULE_ERROR` and contacts nobody. Several bindings to one target and export share one |
   | `max_outgoing_per_consumer` | 64 | 1–65,536 | the same, for one module |
 
@@ -1904,7 +1908,7 @@ this file; the others are fixed (tests set the engine limits smaller).
 | overflow call workers (`MaxNestedCallWorkers`) | 64 more, the same way; when calls still wait for `refuseDelay` (1 s) with all 128 busy, the oldest call that has not started completes `LOGOS_ERR_MODULE` "no call worker is available" through its callback (G242). For a refusal, a call worker is busy while it runs a job: one started but not yet running one is not. If no call worker takes or finishes a job for 10 × `refuseDelay` (10 s) while calls wait at the bound, the oldest is refused anyway, one each such period | fixed |
 | call workers the Package Manager can hold at once | 58 of the 128: 16 watches, 34 operations (2 running, 32 queued) and 8 page calls (readers' handoffs among them), each holding one for its whole length; a stated limit with no lane of its own, which leaves 70 for every other module's hosted calls (DECISIONS G501). Its system-service binding uses a worker of its own (G493) | fixed |
 | asynchronous calls prepared and not released (`MaxAsyncCalls`) | 4096; one more is `LOGOS_ERR_MODULE` (INTERFACE l.1998) | fixed |
-| evaluation workers and queue (`EvalWorkers`, `EvalQueue`) | 4 threads, 256 waiting | fixed |
+| evaluation workers and queue (`EvalWorkers`, `EvalQueue`) | 4 threads, 256 waiting; for consumers without an enrollment "Open Admission limits" | fixed |
 | handler passes per operation (`MaxPasses`) | 8; more is an evaluation failure | fixed |
 | Runtime Control event workers (`MaxEventWorkers`) | 64 | fixed |
 | observation: pages, snapshots, `observe_end` registrations | "Observation", Limits | fixed |

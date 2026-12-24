@@ -476,6 +476,14 @@ type
       ## has with others for its own consumers, live or being opened; default 256
     openMaxOutgoingPerConsumer*: int
       ## [IMPL; SPEC TRANSPORT §8.6] the same, of one consumer; default 64
+    openControlWorkers*: int
+      ## [IMPL; SPEC TRANSPORT §8.6] of the 8 workers that serve remote Runtime
+      ## Control (`remoterc.nim`), those Open Admission connections may keep
+      ## busy; default 4
+    openEvalWorkers*: int
+      ## [IMPL; SPEC TRANSPORT §8.6] of the ordinary evaluation lane's
+      ## `EvalWorkers`, those evaluations for Open Admission consumers may keep
+      ## busy; default 2
 
   OpenLimit* = enum
     ## [IMPL; SPEC RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6] The limits of
@@ -496,6 +504,8 @@ type
     olLinesKept = "diagnostics_kept"
     olPending = "pending_request_bytes"
     olReevals = "max_reevaluations"
+    olControlWorkers = "control_workers"
+    olEvalWorkers = "evaluation_workers"
     olOutgoing = "max_outgoing_associations"
     olOutgoingPerConsumer = "max_outgoing_per_consumer"
 
@@ -2194,6 +2204,8 @@ const OpenLimitBounds*: array[OpenLimit, tuple[default, least, most: int]] = [
   olLinesKept: (256, 16, 4096),
   olPending: (64 * 1024, 1024, 16 * 1024 * 1024),
   olReevals: (16, 1, 256),
+  olControlWorkers: (4, 1, 7),
+  olEvalWorkers: (2, 1, 3),
   olOutgoing: (256, 1, 65_536),
   olOutgoingPerConsumer: (64, 1, 65_536),
 ]
@@ -2233,6 +2245,10 @@ func open*(l: var EngineLimits, o: OpenLimit): var int =
     result = l.openPendingBytes
   of olReevals:
     result = l.openMaxReevals
+  of olControlWorkers:
+    result = l.openControlWorkers
+  of olEvalWorkers:
+    result = l.openEvalWorkers
   of olOutgoing:
     result = l.openMaxOutgoing
   of olOutgoingPerConsumer:

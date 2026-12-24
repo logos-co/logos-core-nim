@@ -44,7 +44,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[sequtils, tables, typedthreads]
+import std/[deques, sequtils, tables, typedthreads]
 import results
 import logos_sdk_common/base/[perthread, wipe]
 import logos_sdk_common/cbor
@@ -101,6 +101,7 @@ type
     response: seq[byte] ## ikDone: the encoded response value
     failure: InvocationFailure ## ikDone, ikSubResult
     closeConn: bool ## ikDone: the payload check ends the connection
+    open: bool ## the job's `open`
     cost: int ## ikDone, ikSubResult, ikUnsubResult: the job's `cost`
 
   JobKind = enum
@@ -133,6 +134,7 @@ type
     schemaOk: bool ## jbOpenRouteAdmit: Hello schema well-formed
     schemaRoot: Digest ## jbOpenRouteAdmit: Hello schema root
     cost: int ## what an Open Admission request holds here (`Conn.held`)
+    open: bool ## for an Open Admission connection: `queue` holds it back
 
   ConnKey = (uint64, uint64) ## the process run, its connection number
 
@@ -181,6 +183,11 @@ type
     workers: array[MaxWorkers, Thread[ptr RemoteRcObj]]
     spawned: int ## session thread only
     busy: int ## session thread only
+    openBusy: int
+      ## the jobs of Open Admission connections with the workers; session thread
+      ## only
+    openWaiting: Deque[Job]
+      ## those that wait for one of the workers they may have; session thread only
     limits: TransportLimits
 
   RemoteRc* = ptr RemoteRcObj
@@ -292,7 +299,8 @@ when defined(lcnTestHooks):
 proc invoke(r: RemoteRc, j: var Job): Inbox =
   ## One Runtime Control Request of a forwarded consumer, in RUNTIME's order
   ## of checks (l.1824-1835).
-  result = Inbox(kind: ikDone, run: j.run, conn: j.conn, id: j.id, cost: j.cost)
+  result =
+    Inbox(kind: ikDone, open: j.open, run: j.run, conn: j.conn, id: j.id, cost: j.cost)
   let bare = j.methodName
   let marked = rcBoundary().marked(bare).request
   defer:
@@ -352,6 +360,7 @@ proc workerMain(r: RemoteRc) {.thread.} =
       r.inbox.send(
         Inbox(
           kind: ikAdmitted,
+          open: j.open,
           run: j.run,
           conn: j.conn,
           token: t.get(""),
@@ -366,6 +375,7 @@ proc workerMain(r: RemoteRc) {.thread.} =
       r.inbox.send(
         Inbox(
           kind: ikOpenAdmitted,
+          open: j.open,
           run: j.run,
           conn: j.conn,
           token: (if a.isOk: a.get.token else: ""),
@@ -381,6 +391,7 @@ proc workerMain(r: RemoteRc) {.thread.} =
       r.inbox.send(
         Inbox(
           kind: ikOpenRoutePrepped,
+          open: j.open,
           run: j.run,
           conn: j.conn,
           ok: p.isOk,
@@ -400,6 +411,7 @@ proc workerMain(r: RemoteRc) {.thread.} =
       r.inbox.send(
         Inbox(
           kind: ikRouteAdmitted,
+          open: j.open,
           run: j.run,
           conn: j.conn,
           token: (if a.isOk: a.get.token else: ""),
@@ -417,6 +429,7 @@ proc workerMain(r: RemoteRc) {.thread.} =
       r.inbox.send(
         Inbox(
           kind: ikRouteAdmitted,
+          open: j.open,
           run: j.run,
           conn: j.conn,
           token: (if a.isOk: a.get.token else: ""),
@@ -431,6 +444,7 @@ proc workerMain(r: RemoteRc) {.thread.} =
       r.inbox.send(
         Inbox(
           kind: ikRouteRenewed,
+          open: j.open,
           run: j.run,
           conn: j.conn,
           ok: res.isOk,
@@ -447,6 +461,7 @@ proc workerMain(r: RemoteRc) {.thread.} =
       r.inbox.send(
         Inbox(
           kind: ikSubResult,
+          open: j.open,
           run: j.run,
           conn: j.conn,
           id: j.id,
@@ -458,12 +473,19 @@ proc workerMain(r: RemoteRc) {.thread.} =
     of jbUnsubscribe:
       r.engine.remoteRcUnsubscribe(j.consumer, j.token, j.id)
       r.inbox.send(
-        Inbox(kind: ikUnsubResult, run: j.run, conn: j.conn, id: j.id, cost: j.cost)
+        Inbox(
+          kind: ikUnsubResult,
+          open: j.open,
+          run: j.run,
+          conn: j.conn,
+          id: j.id,
+          cost: j.cost,
+        )
       )
 
 # The session thread ------------------------------------------------------------------------
 
-proc queue(r: RemoteRc, j: sink Job) =
+proc give(r: RemoteRc, j: sink Job) =
   ## A job for the workers; one more worker while all are busy.
   inc r.busy
   if r.busy > r.spawned and r.spawned < MaxWorkers:
@@ -473,6 +495,42 @@ proc queue(r: RemoteRc, j: sink Job) =
     except ResourceExhaustedError:
       discard # a busy worker takes it
   r.jobs.send(j)
+
+proc queue(r: RemoteRc, j: sink Job) =
+  ## [SPEC TRANSPORT §8.6; IMPL] A job, given to the workers at once unless it is
+  ## for an Open Admission connection and those keep as many workers busy as
+  ## they may (`openControlWorkers`). It then waits here. A worker is in the
+  ## engine for as long as the Capability Authority evaluates: without this a
+  ## few slow evaluations for strangers held up every enrolled Runtime.
+  if j.open:
+    if r.openBusy >= r.engine.limits.openControlWorkers:
+      r.openWaiting.addLast(j)
+      return
+    inc r.openBusy
+  r.give(j)
+
+proc served(r: RemoteRc, m: Inbox) =
+  ## `m` is a worker's answer: the worker is free for the next job.
+  dec r.busy
+  if m.open:
+    dec r.openBusy
+    while r.openWaiting.len > 0 and r.openBusy < r.engine.limits.openControlWorkers:
+      inc r.openBusy
+      r.give(r.openWaiting.popFirst())
+
+proc forget(r: RemoteRc, k: ConnKey) =
+  ## Connection `k` is gone: what waits here for it is not begun, so that
+  ## connections that come and go leave nothing behind.
+  if r.openWaiting.anyIt((it.run, it.conn) == k):
+    var rest: Deque[Job]
+    while r.openWaiting.len > 0:
+      var j = r.openWaiting.popFirst()
+      if (j.run, j.conn) == k:
+        wipe(j.params) # a ticket
+        wipe(j.channel)
+      else:
+        rest.addLast(move j)
+    r.openWaiting = move rest
 
 proc send(r: RemoteRc, run: uint64, msgs: varargs[LcnRchMessage]) =
   r.sup.post(run, msgs)
@@ -551,6 +609,7 @@ proc act(r: RemoteRc, k: ConnKey, c: var Conn, acts: seq[CalleeAction]) =
             params: move params,
             commitment: a.request.commitment,
             cost: cost,
+            open: c.openAdmission,
           )
         )
     of caSend:
@@ -570,6 +629,7 @@ proc act(r: RemoteRc, k: ConnKey, c: var Conn, acts: seq[CalleeAction]) =
           id: a.subId,
           methodName: a.event,
           cost: c.hold(0),
+          open: c.openAdmission,
         )
       )
     of caUnsubscribe:
@@ -582,6 +642,7 @@ proc act(r: RemoteRc, k: ConnKey, c: var Conn, acts: seq[CalleeAction]) =
           token: c.token,
           id: a.id,
           cost: c.hold(0),
+          open: c.openAdmission,
         )
       )
     of caSessionRenewal:
@@ -671,6 +732,7 @@ proc onFrame(
             conn: h.id,
             params: hello.token,
             certDeadlineMs: h.cert_deadline_ms,
+            open: true,
           )
         )
         return
@@ -701,6 +763,7 @@ proc onFrame(
           methodName: hello.module,
           params: tok.ticket,
           channel: h.binding,
+          open: true,
         )
       )
       return
@@ -770,6 +833,7 @@ proc onFrame(
           params: c.openTicket,
           channel: c.openChannel,
           certDeadlineMs: c.openCertDeadlineMs,
+          open: true,
         )
       wipe(c.openProof)
       wipe(c.openTicket)
@@ -814,6 +878,7 @@ proc onFrame(
                 conn: k[1],
                 token: c.token,
                 params: act.ticket,
+                open: c.openAdmission,
               )
             )
         else:
@@ -830,6 +895,7 @@ proc onFrame(
       wipe(c.openProof)
       wipe(c.openTicket)
       wipe(c.openChannel)
+      r.forget(k)
       if c.route:
         c.renewal.close()
       else:
@@ -888,6 +954,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
           wipe(c.openProof)
           wipe(c.openTicket)
           wipe(c.openChannel)
+          r.forget(k)
           if c.token.len > 0:
             r.queue(Job(kind: jbClosed, token: c.token))
     of ikClose:
@@ -901,7 +968,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
           if c.token.len == 0:
             c.closed.add(unmet)
     of ikAdmitted:
-      dec r.busy
+      r.served(m)
       let k = (m.run, m.conn)
       var found = false
       conns.withValue(k, c):
@@ -924,7 +991,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
         # Ended while it was being admitted.
         r.queue(Job(kind: jbClosed, token: m.token))
     of ikOpenAdmitted:
-      dec r.busy
+      r.served(m)
       let k = (m.run, m.conn)
       var found = false
       var admitOk = false
@@ -974,7 +1041,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
       elif not found and m.code == ecOk:
         r.queue(Job(kind: jbClosed, token: m.token))
     of ikOpenRoutePrepped:
-      dec r.busy
+      r.served(m)
       let k = (m.run, m.conn)
       var sentExport = false
       var found = false
@@ -1004,7 +1071,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
       if found and not sentExport:
         conns.del(k)
     of ikRouteAdmitted:
-      dec r.busy
+      r.served(m)
       let k = (m.run, m.conn)
       var found = false
       conns.withValue(k, c):
@@ -1037,7 +1104,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
       elif not found and m.code == ecOk:
         r.queue(Job(kind: jbClosed, token: m.token))
     of ikRouteRenewed:
-      dec r.busy
+      r.served(m)
       let k = (m.run, m.conn)
       conns.withValue(k, c):
         if not c.ending and c.route and c.admitted:
@@ -1054,7 +1121,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
           if bytes.isSome:
             r.send(k[0], toMessage(LcnRchRcOut(id: k[1], frame: bytes.get)))
     of ikDone:
-      dec r.busy
+      r.served(m)
       let k = (m.run, m.conn)
       conns.withValue(k, c):
         r.letGo(k, c[], m.cost)
@@ -1074,7 +1141,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
             r.send(k[0], toMessage(LcnRchRcOut(id: k[1], frame: bytes.get)))
           r.act(k, c[], c.session.workEnded(m.id))
     of ikSubResult:
-      dec r.busy
+      r.served(m)
       let k = (m.run, m.conn)
       conns.withValue(k, c):
         r.letGo(k, c[], m.cost)
@@ -1088,7 +1155,7 @@ proc sessionMain(r: RemoteRc) {.thread.} =
           if res.isSome:
             r.send(k[0], toMessage(LcnRchRcOut(id: k[1], frame: res.get)))
     of ikUnsubResult:
-      dec r.busy
+      r.served(m)
       let k = (m.run, m.conn)
       conns.withValue(k, c):
         r.letGo(k, c[], m.cost)

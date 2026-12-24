@@ -264,13 +264,13 @@ when defined(posix) or defined(windows):
   # Common helpers -----------------------------------------------------------------------------
 
   proc openTlsAt(
-      port: uint16, host = "127.0.0.1"
+      port: uint16, host = "127.0.0.1", profile = RemoteOpenTlsTcp
   ): rc_types.LogosNSRuntimeRemoteListenerAddress =
     rc_types.LogosNSRuntimeRemoteListenerAddress(
       kind:
         rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
       arm_logos_NS_runtime_Tls_tcp_runtime_address: rc_types.LogosNSRuntimeTlsTcpRuntimeAddress(
-        host: host, port: port, profile: RemoteOpenTlsTcp
+        host: host, port: port, profile: profile
       ),
     )
 
@@ -655,9 +655,11 @@ when defined(posix) or defined(windows):
       exportNonOpting = false,
       dstFakeCa = false,
       srcLimits: proc(l: var EngineLimits) = nil,
+      mutualPort: uint16 = 0,
   ): OpenPair =
     ## `dstFakeCa`: `support/fakeca` as the target's Capability Authority, whose
-    ## evaluations a test can hold.
+    ## evaluations a test can hold. `mutualPort`: the target also has a listener
+    ## for enrolled Runtimes there, and `partyA` is one.
     resetClientSlots()
     resetOpenMeterObs()
     let (w, s) = nextCaseDir()
@@ -683,7 +685,12 @@ when defined(posix) or defined(windows):
     # --- Target Runtime B (Open Admission listener(s), ZERO enrolled clients!) ---
     let dstDir = w / "dst"
     createDir(dstDir / "state" / "ca")
-    let dstSnap = snapshotMessage(emptyTrustSnapshot()).encode.get
+    let dstTrust =
+      if mutualPort > 0:
+        enrolled([partyA])
+      else:
+        emptyTrustSnapshot()
+    let dstSnap = snapshotMessage(dstTrust).encode.get
     let dstHooks = RemoteHooks(
       certificate: partyB.cert,
       sign: signHook,
@@ -706,6 +713,14 @@ when defined(posix) or defined(windows):
       listeners.add(
         LogosNSRuntimeControlRemoteListenerRecord(
           address: openTlsAt(invPort), enabled: true, runtime_control_enabled: false
+        )
+      )
+    if mutualPort > 0:
+      listeners.add(
+        LogosNSRuntimeControlRemoteListenerRecord(
+          address: openTlsAt(mutualPort, profile = RemoteTlsTcp),
+          enabled: true,
+          runtime_control_enabled: true,
         )
       )
 
@@ -742,6 +757,12 @@ when defined(posix) or defined(windows):
     dstSup.startListener(addressKey(openTlsAt(ctrlPort)), "127.0.0.1", ctrlPort).tryGet
     if separateListeners:
       dstSup.startListener(addressKey(openTlsAt(invPort)), "127.0.0.1", invPort).tryGet
+    if mutualPort > 0:
+      dstSup.startListener(
+        addressKey(openTlsAt(mutualPort, profile = RemoteTlsTcp)),
+        "127.0.0.1",
+        mutualPort,
+      ).tryGet
 
     # Create target provider records first so we know their runtime-assigned providerIds
     # before wiring the target CA policy.
@@ -2415,6 +2436,65 @@ when defined(posix) or defined(windows):
         addr rh,
       )
       (code: ErrorCode(r.code))
+
+    test "[TRN-0378] [TRN-0379] an enrolled Runtime is admitted and served while more strangers than there are workers wait for an authority that does not answer them, and a Hello that was refused meanwhile is not evaluated any more":
+      resetFake()
+      let mutualPort = freePort()
+      putEnv("LCN_REMOTE_TEST_VERDICT_MS", $(3_000 * Slow))
+      let p = newOpenPair(dstFakeCa = true, mutualPort = mutualPort)
+      delEnv("LCN_REMOTE_TEST_VERDICT_MS")
+      defer:
+        release()
+        p.close()
+      setScript(rule(vHang, "admission"))
+      hold()
+      # `remoterc.nim` has eight workers for all connections.
+      var strangers: seq[tlsstream.TlsStream]
+      for _ in 1 .. 12:
+        strangers.add(p.sentOpenHello())
+      check waitUntil(
+        proc(): bool =
+          hanging.load == 2
+      )
+
+      let s = (
+        waitFor tlsstream.connect(
+          TlsTcpAddress(host: "127.0.0.1", port: mutualPort, profile: TlsTcpProfile),
+          clientContext(partyA),
+          pinnedCheck([partyB]),
+          keySigner(partyA.key, tlsClient),
+          fastConfig(),
+        )
+      ).tryGet
+      let who = encode(
+        rc_types.LogosNSRuntimeModuleInstanceAddress(
+          runtime_instance_id: partyA.id, module_instance_id: "c1"
+        )
+      ).tryGet
+      let hello = helloRequest(
+        "logos_runtime_control", who, p.rcRoot, peerLimit = MinFrameLimit
+      ).tryGet
+      check (waitFor s.writeFrame(hello)).isOk
+      check s.openAnswer().get.kind == mkHello
+      var conn = rcCaller()
+      let request = session.request(conn, "list_routes", parseDiag("{}").tryGet).tryGet
+      check (waitFor s.writeFrame(request[1])).isOk
+      let answer = s.openAnswer().get
+      check answer.kind == mkResponse
+      check answer.response.ok
+      check hanging.load == 2
+      waitFor s.close()
+
+      # No Hello waits longer than the verdict limit. Of the twelve only the four
+      # that had a worker are decided after it.
+      for x in strangers:
+        check x.openAnswer().get.kind == mkProtocolError
+        waitFor x.close()
+      release()
+      let again = p.sentOpenHello()
+      check again.openAnswer().get.kind == mkHello
+      check p.dst.diagnostics().countIt("admitted for provider" in it) in 1 .. 5
+      waitFor again.close()
 
     test "[RUN-1299] [TRN-0378] [TRN-0379] [TRN-0381] what this Runtime opens to others has a limit for each consumer and one for all: a connect_remote past either is MODULE_ERROR and contacts nobody, one being opened counts, and a place comes back with its end":
       let

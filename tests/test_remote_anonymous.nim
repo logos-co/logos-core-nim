@@ -304,16 +304,23 @@ when defined(posix) or defined(windows):
       openKey, a.token, module, true, root, ticket, newSeq[byte](32), Opt.none(uint64)
     )
 
-  type Ask = object ## A Runtime Control request that may wait, on a thread of its own.
+  type Ask = object
+    ## A Runtime Control request that may wait, on a thread of its own; with
+    ## `conn`, a Hello.
     e: plumbing.Engine
+    conn: uint64
     consumer, token, bare: string
-    request: seq[byte]
+    request, listener: seq[byte]
     done: Atomic[bool]
     ok: bool
     thread: Thread[ptr Ask]
 
   proc asking(x: ptr Ask) {.thread.} =
-    x.ok = x.e.rcInvoke(x.consumer, x.token, x.bare, x.request).isOk
+    x.ok =
+      if x.conn > 0:
+        x.e.openAdmissionAdmit(x.listener, x.request, 1, x.conn).isOk
+      else:
+        x.e.rcInvoke(x.consumer, x.token, x.bare, x.request).isOk
     x.done.store(true)
 
   proc ask(f: Fx, consumer, token, bare: string, request: seq[byte]): ptr Ask =
@@ -339,6 +346,16 @@ when defined(posix) or defined(windows):
       "renew_route",
       encode(LogosNSRuntimeControlRenewRouteRequest(request_key: key, route: route)).tryGet,
     )
+
+  proc askHello(f: Fx, provider: string): ptr Ask =
+    ## `hello` on a thread of its own.
+    inc f.conns
+    result = createShared(Ask)
+    result.e = f.e
+    result.listener = openKey
+    result.request = exportOf(provider)
+    result.conn = f.conns
+    createThread(result.thread, asking, result)
 
   proc askList(f: Fx): ptr Ask =
     ## The enrolled Runtime's `list_routes`.
@@ -998,6 +1015,7 @@ when defined(posix) or defined(windows):
       let f = newFx(
         proc(c: var EngineConfig) =
           c.limits.openMaxReevals = 2
+          c.limits.openEvalWorkers = 3 # more than are to be busy
       )
       var
         all: seq[Admission]
@@ -1051,6 +1069,54 @@ when defined(posix) or defined(windows):
           ("Open Admission " & a.token & " ") in it and "ended (authority-expired" in it
         )
       release()
+      f.finish()
+
+  suite "run.remote_anonymous: slow evaluations (TRANSPORT §8.6)":
+    teardown:
+      leftover()
+
+    proc manyAgain(f: Fx, n: int): seq[Admission] =
+      ## `n` admissions that a policy change makes the Runtime evaluate again, by
+      ## an authority that does not answer.
+      for i in 1 .. n:
+        result.add(f.hello(f.meterP).tryGet)
+      setScript(rule(vHang, "admission"))
+      hold()
+      check publish(PolicyChangedName, policyChanged(1, 2))
+      check until(hanging.load == 2)
+
+    test "[TRN-0379] [IMPL] evaluations for strangers keep evaluation_workers of the lane's threads busy and no more: an enrolled Runtime's request is decided while all of theirs hang and the lane's length again waits; theirs are decided when the authority answers":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openMaxAssociationsPerListener = 1_000
+          c.limits.openMaxReevals = 1_000
+      )
+      let all = f.manyAgain(EvalQueue)
+      let theirs = f.askList()
+      check until(theirs.done.load)
+      check hanging.load == 2
+      release()
+      check theirs.granted
+      for i, a in all:
+        doAssert f.establish(a, "k1").isOk, $i
+      f.finish()
+
+    test "[IMPL] an evaluation that waits has the deadline every evaluation has, and gives its place up then":
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.limits.openMaxAssociationsPerListener = 1_000
+          c.limits.openMaxReevals = 1_000
+          c.authority.get.evaluationDeadline = initDuration(seconds = 2 * Slow)
+      )
+      discard f.manyAgain(EvalQueue + 40)
+      # Every place is taken, by evaluations whose operations have their answer
+      # once the deadline is over: failures.
+      os.sleep(2_500 * Slow)
+      let x = f.askHello(f.meterP)
+      os.sleep(300)
+      check not x.done.load # it has a place, and waits for a worker
+      release()
+      check x.granted
       f.finish()
 else:
   echo "run.remote_anonymous: no remote transport on this platform"

@@ -106,6 +106,9 @@ type
     renewal*: bool
       ## [SPEC CA §5.1 l.569-570] an execution decision asked again for an
       ## execution that is already running (`execution_renewal`)
+    delivery*: bool
+      ## [IMPL] a subscriber's authority to receive one event, asked as it is
+      ## published: the publishing thread waits for the answer
     hosted*: bool
       ## [SPEC CA l.320-321; plan §2.11; G272] an execution in a Module Host:
       ## mode `local-transport` with `placement` (`process` or `sandbox`);
