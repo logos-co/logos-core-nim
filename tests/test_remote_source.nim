@@ -14,6 +14,7 @@ when defined(posix) or defined(windows):
   import ./support/requirelog
   import results
   import logos_sdk_common/abi/types
+  from logos_sdk_common/base/clock import nil
   import logos_sdk_common/cbor
   import logos_sdk_common/contracts/rc_types
   import logos_sdk_common/iface/[accept, outcome]
@@ -30,7 +31,7 @@ when defined(posix) or defined(windows):
       [modulehostbuild, remotebuild, shortdir, slowdown, tls_fixtures]
   from ../src/logos_core/remote/failfold import FoldWindowMs
   from ../src/logos_core/transport/tls/params import FailureCause, HandshakeFailure
-  import ./support/[fakeca, openraces, remotepair, scriptedtarget]
+  import ./support/[fakeca, heldsession, openraces, remotepair, scriptedtarget]
   when defined(windows):
     import ./support/winproc
 
@@ -4170,7 +4171,7 @@ when defined(posix) or defined(windows):
           check st.ticketOffers.load == 0
         o.leave()
 
-    test "[SPEC CA §8; RUNTIME §9.3.8, §9.3.16] an opening whose decision ran out before the engine had the route goes on with one more evaluation, and its session is bound by that one":
+    test "[SPEC CA §8; RUNTIME §9.3.8] an opening whose decision ran out before the engine had the route goes on with one more evaluation, and its session carries a call under that one":
       resetFake()
       defer:
         resetFake()
@@ -4292,6 +4293,100 @@ when defined(posix) or defined(windows):
         o.letGo()
       for o in [first, next, waiting]:
         o.leave()
+
+    proc heldRoute(p: RemotePair, key: string): (DirectHold, string) =
+      ## A handle of `c1` on a new route to the meter, whose binding to the
+      ## target it released, and the route.
+      var rb: LogosRuntimeControlBinding
+      doAssert connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      let est = establishOn(addr rb, key, p.meterRoot, p.meterP)
+      doAssert est.code == ecOk, est.msg
+      let d = DirectHold()
+      let route = est.routes[0].route
+      let made = materializeOn(addr rb, route, p.meterRoot, p.meterSchema, d.handle)
+      doAssert made.code == ecOk, made.msg
+      rb.vtable.release(addr rb)
+      (d, route)
+
+    proc renewal(key, route: string): seq[byte] =
+      encode(LogosNSRuntimeControlRenewRouteRequest(request_key: key, route: route)).tryGet
+
+    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session of a consumer in this process lives on over several remote-use decisions, each replaced in time, once after an evaluation that failed; it ends at once when the policy denies, and at the last decision's end when the authority gives no other":
+      resetFake()
+      defer:
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true, dstAllowVault: true)
+      )
+      defer:
+        p.finish()
+      defer:
+        release()
+      var revision = 0'u64
+      for how in HeldEnd:
+        checkpoint $how
+        decideShortly("c1")
+        let (d, route) = p.heldRoute("k-held-" & $ord(how))
+        var session = d.held("c1")
+        session.revision = revision
+        check heldCase(session, how) == newSeq[string]()
+        revision = session.revision
+        if how == heSilent:
+          # The route waits for the answer, and can be used again with it.
+          check p.src.srcRouteForTests("c1", route).startsWith("ready")
+          decideShortly("c1")
+          release()
+          let again = rcCall(p.c1Rc, "renew_route", renewal("k-held-again", route))
+          check again.code == ecOk
+          check LogosNSRuntimeControlRenewRouteResponse.decode(again.bytes).tryGet.route.invocation.isSome
+        else:
+          check until(p.src.srcRouteForTests("c1", route).startsWith("revoked"))
+        d.letGo()
+
+    test "[SPEC CA §5] [IMPL-DECISION G1368] a remote-use decision whose valid_until the wall clock has passed carries no call of a session and no call of a remote binding, though the monotonic clock stood still":
+      resetFake()
+      const ValidMs = 120_000
+      var frozen = newTestClock(getTime().toUnix * 1000)
+      useClock(frozen)
+      defer:
+        useClock(clock.systemClock())
+        freeClock(frozen)
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(srcFakeCa: true, dstAllowVault: true, srcClock: frozen),
+      )
+      defer:
+        p.finish()
+      defer:
+        release()
+        resetRemoteSrcWallOffsetMsForTests()
+      setScript(allow("remote-use", "c1", validMs = ValidMs))
+      let (d, route) = p.heldRoute("k-wall")
+      let session = d.held("c1")
+      check session.call(1) == Opt.some(ecOk)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecOk
+      setScript(rule(vHang, "remote-use", "c1"))
+      hold()
+      frozen.setWall(frozen.wallMs + ValidMs)
+      check session.call(1) == Opt.some(ecNotAuthorised)
+      check session.awaitEnd() == Opt.some(ecNotAuthorised)
+      check p.src.srcRouteForTests("c1", route).startsWith("ready")
+      release()
+      setScript(rule(vDeny, "remote-use", "c1"))
+      setRemoteSrcWallOffsetMsForTests(ValidMs)
+      check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecNotAuthorised
+      d.letGo()
 
   for p in [partyA, partyB, partyC]:
     p.free()

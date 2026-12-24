@@ -5355,6 +5355,13 @@ proc expireIfDue(st: State, r: Route) =
   if r != nil and not r.isTerminal and st.expired(r):
     st.endRoute(r, rtRevoked, Opt.some(rfAuthorityExpired))
 
+func remoteUseOver(r: Route, wallNow: uint64, monoNow: int64): bool =
+  ## [SPEC CA §5 l.642; RUNTIME §9.3.8] Whether the remote route's
+  ## `remote_use_scope` decision is over, by whichever clock says so first: the
+  ## monotonic one may stand still while the machine sleeps.
+  (r.remoteUseMono.isSome and monoNow >= r.remoteUseMono.get) or
+    (r.remoteUseUntil.isSome and wallNow >= r.remoteUseUntil.get)
+
 proc srcExpireIfDue(st: State, r: Route) {.gcsafe.}
 
 proc expireRoutes(st: State) =
@@ -5380,7 +5387,7 @@ proc expireRoutes(st: State) =
         (r.remoteUseMono.isNone and r.remoteUseRenewMono.isNone):
       srcGone.add(k)
     elif (r.remoteUseRenewMono.isSome and st.monoNow >= r.remoteUseRenewMono.get) or (
-      r.remoteUseMono.isSome and st.monoNow >= r.remoteUseMono.get and
+      r.remoteUseOver(st.wallNow, st.monoNow) and
       (not r.remoteUseExpired or r.reauth != raPending)
     ):
       srcDue.add(r)
@@ -9054,6 +9061,7 @@ proc startReauth(st: State, r: Route) =
     ,
   )
 
+proc expireLinkSessionIfDue(st: State, l: Link): bool {.gcsafe.}
 proc linkCall(st: State, q: var Request, waitedTry = -1) {.gcsafe.}
 proc linkSubmit(st: State, a: AsyncRec, c: ptr AsyncCall, waitedTry = -1) {.gcsafe.}
 proc dispatchLinkDrain(st: State, ls: LinkSub) {.gcsafe.}
@@ -9154,6 +9162,10 @@ proc resumeSrcLinkDrains(st: State, r: Route) =
         if ls.active and not ls.paused and ls.queue.len > 0 and not ls.draining:
           st.dispatchLinkDrain(ls)
 
+const SrcReauthAgainNs = 50_000_000'i64
+  ## [IMPL; G1368] A failed `remote_use_scope` evaluation is not asked again this
+  ## short before the decision's end, which bounds how often it is.
+
 proc srcReauthorized(st: State, r: Route, attempt: int, a: AuthzAnswer) =
   ## [SPEC RUNTIME §9.3.8; CA l.937-941; CORE3B-F2] Settles one
   ## `remote_use_scope` re-evaluation for a materialized remote route.
@@ -9177,11 +9189,18 @@ proc srcReauthorized(st: State, r: Route, attempt: int, a: AuthzAnswer) =
         elif r.remoteUseExpired or
             (r.remoteUseMono.isSome and st.monoNow >= r.remoteUseMono.get):
           st.revokeSrcRoute(r, rfAuthorityExpired)
-        elif r.reauth == raPending:
-          # [SPEC RUNTIME §9.3.8] Temporary authority unavailability before
-          # `valid_until`: keep session & queued events alive; fail new ops
-          # with NOT_AUTHORISED; retry on next op/event.
-          r.reauth = raFailed
+        else:
+          if r.reauth == raPending:
+            # [SPEC RUNTIME §9.3.8] Temporary authority unavailability before
+            # `valid_until`: keep session & queued events alive; fail new ops
+            # with NOT_AUTHORISED; retry on next op/event.
+            r.reauth = raFailed
+          if r.remoteUseMono.isSome and r.remoteUseRenewMono.isNone:
+            # [IMPL; G1368] The session ends with the decision, so one failure
+            # must not decide it: asked again after half of what is left.
+            let left = r.remoteUseMono.get - st.monoNow
+            if left >= SrcReauthAgainNs:
+              r.remoteUseRenewMono = Opt.some(st.monoNow + left div 2)
   st.pumpReauth()
   st.releaseSrcReauthWaiters(r)
   if not r.isTerminal and r.reauth == raNone:
@@ -9205,25 +9224,46 @@ proc startSrcReauth(st: State, r: Route, blockOps = true) =
       st.abortSrcReauthWaiters(r),
   )
 
+proc endSrcSessions(st: State, r: Route) =
+  ## [SPEC RUNTIME §9.3.8 l.2841; G1368] The provider sessions of a remote route
+  ## whose decision ran out without a replacement end NOT_AUTHORISED, now and
+  ## not when the authority has answered. One whose handle still connects ends
+  ## at its first use.
+  var open: seq[Link]
+  for l in st.links.values:
+    if l.remoteSrc and l.route == r.id and l.consumer == r.consumer and
+        l.state != lkClosed:
+      l.sessionMonoDeadline = Opt.some(st.monoNow)
+      if l.state == lkOpen:
+        open.add(l)
+  for l in open:
+    discard st.expireLinkSessionIfDue(l)
+
 proc srcExpireIfDue(st: State, r: Route) =
+  ## What is due of the route's `remote_use_scope` decision: a new evaluation
+  ## ahead of its end; at the end, that of its sessions and a last evaluation,
+  ## on which the route itself depends.
   if r.isNil or r.isTerminal or not r.authority or r.remoteUseBinding.len == 0:
     return
   let k = (r.consumer, r.id)
-  if r.remoteUseMono.isSome and st.monoNow >= r.remoteUseMono.get:
+  if r.remoteUseExpired or r.remoteUseOver(st.wallNow, st.monoNow):
     r.remoteUseRenewMono = Opt.none(int64)
     if not r.remoteUseExpired:
       r.remoteUseExpired = true
+      st.endSrcSessions(r)
       if k in st.srcProactive:
         r.reauth = raPending
       elif r.reauth != raPending:
         st.startSrcReauth(r, blockOps = true)
     elif r.reauth != raPending:
       st.revokeSrcRoute(r, rfAuthorityExpired)
-  elif r.reauth == raNone and k notin st.srcProactive and r.remoteUseRenewMono.isSome and
-      st.monoNow >= r.remoteUseRenewMono.get:
+  elif r.remoteUseRenewMono.isSome and st.monoNow >= r.remoteUseRenewMono.get:
     r.remoteUseRenewMono = Opt.none(int64)
-    st.srcProactive.incl(k)
-    st.startSrcReauth(r, blockOps = false)
+    if r.reauth == raNone and k notin st.srcProactive:
+      st.srcProactive.incl(k)
+      st.startSrcReauth(r, blockOps = false)
+    elif r.reauth in {raNeeded, raFailed}:
+      st.startSrcReauth(r, blockOps = true)
 
 proc srcRouteCallGate(st: State, r: Route, waitedTry: int): Opt[EngineError] =
   ## [SPEC RUNTIME §9.3.8; CORE3B-F2] Gates `linkCall` and `linkSubmit` on a
@@ -14432,9 +14472,11 @@ proc monoDeadlineFromValidMs(st: State, validForMs: Opt[uint64]): Opt[int64] =
 proc expireSrcRouteWallIfDue(st: State, r: Route) =
   ## [SPEC RUNTIME §9.3.16; CORE3C-F1] Expires a logical source-side remote
   ## route via `revokeSrcRoute` (never local `endRoute`) when its own logical
-  ## `expiresAt` / `monoDeadline` has elapsed.
+  ## `expiresAt` / `monoDeadline` has elapsed; its sessions, when its
+  ## `remote_use_scope` decision has.
   if r != nil and not r.isTerminal and st.expired(r):
     st.revokeSrcRoute(r, rfAuthorityExpired)
+  st.srcExpireIfDue(r)
 
 proc linkSessionExpired(st: State, l: Link): bool =
   ## [SPEC RUNTIME §9.3.16; TRANSPORT §3.5; CORE3C-F1] Whether a remote link's
@@ -15241,9 +15283,7 @@ proc enterSrcRoute(st: State, q: Request) =
     return
   st.requireReady(q)
   st.requireSrcRouteOp(q, r)
-  q.reply.answer(
-    Reply(remoteUseIssuedAt: r.remoteUseIssuedAt, remoteUseUntil: r.remoteUseUntil)
-  )
+  q.reply.answer(Reply())
 
 proc materializeRemote(st: State, q: Request) =
   ## [G416, G573, G125 (b)] Attaches a link to a source-side remote route that
@@ -15285,6 +15325,10 @@ proc materializeRemote(st: State, q: Request) =
     return
   if r.isTerminal:
     failAdopted(r.endCode, "the remote route is " & $r.state)
+    return
+  if r.remoteUseExpired:
+    # [SPEC RUNTIME §9.3.8 l.2841] Since the session was opened (G1368).
+    failAdopted(ecNotAuthorised, "the remote-use decision has expired")
     return
   r.provider = q.module
   r.selected = selectContractFromSet(set, q.root, q.module, st.ctx)

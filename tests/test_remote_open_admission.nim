@@ -42,6 +42,7 @@ when defined(posix) or defined(windows):
   import logos_sdk_common/crypto/blake3
   import logos_sdk_common/hash/hashinput
   import logos_sdk_common/iface/[accept, outcome, surface]
+  from logos_sdk_common/pins import HashSuiteId
   import logos_sdk_common/testing/[repopaths, specdata]
   import logos_sdk/testing/generated/[meter_module_calls, meter_module_types]
   import logos_sdk/testing/fixtures/meter_impl
@@ -59,8 +60,11 @@ when defined(posix) or defined(windows):
   import ../src/logos_core/transport/tls
   import ../src/logos_core/transport/tls/stream as tlsstream
   import
-    ../src/logos_core/testing/[kittree, remotebuild, shortdir, slowdown, tls_fixtures]
-  import ./support/[remotepair, requirelog, roomytransport]
+    ../src/logos_core/testing/[
+      kittree, modulehostbuild, remotebuild, sanitizerenv, shortdir, slowdown,
+      tls_fixtures,
+    ]
+  import ./support/[heldsession, remotepair, requirelog, roomytransport]
   from ./support/fakeca import
     Verdict, fakeCaRecord, fakeCaRegistration, hanging, hold, release, resetFake, rule,
     setScript
@@ -694,12 +698,16 @@ when defined(posix) or defined(windows):
       publisher = "",
       openIdleMs = 0,
       dstAdmissionOff = false,
+      srcFakeCa = false,
+      withModuleHost = false,
   ): OpenPair =
     ## `dstFakeCa`: `support/fakeca` as the target's Capability Authority, whose
     ## evaluations a test can hold. `mutualPort`: the target also has a listener
     ## for enrolled Runtimes there, and `partyA` is one. `openIdleMs`: the
     ## target's limit, with a keep-alive probe on each connection every second.
     ## `dstAdmissionOff`: the target starts with Open Admission switched off.
+    ## `srcFakeCa`: `support/fakeca` as the source's. `withModuleHost`: the source
+    ## hosts modules.
     resetClientSlots()
     resetOpenMeterObs()
     let (w, s) = nextCaseDir()
@@ -907,16 +915,22 @@ when defined(posix) or defined(windows):
       srcBindings.add(eb)
     let srcPol = buildSourcePolicy(partyB.id, remoteUseBindings = srcBindings)
     let srcCaDir = srcDir / "state" / "ca"
-    wireAuthority(
-      srcCaDir, AuthorityWiring(policy: srcPol, runtimeId: partyA.id, facts: srcFacts)
-    ).tryGet
+    if not srcFakeCa:
+      wireAuthority(
+        srcCaDir, AuthorityWiring(policy: srcPol, runtimeId: partyA.id, facts: srcFacts)
+      ).tryGet
     var srcCfg = defaultConfig(srcDir)
     srcCfg.runtimeInstanceId = partyA.id
     srcCfg.stateRoot = Opt.some(srcDir / "state")
     srcCfg.endpointDir = s / "src"
     srcCfg.transport = Opt.some(roomyTransport())
     srcCfg.stopDeadline = initDuration(seconds = 10 * Slow)
-    srcCfg.statics = @[clientStatic, caStaticRegistration()]
+    srcCfg.statics =
+      @[clientStatic, (if srcFakeCa: fakeCaRegistration()
+        else: caStaticRegistration())]
+    if withModuleHost:
+      srcCfg.moduleHost = Opt.some(moduleHostProgram())
+      srcCfg.moduleHostEnv = @SanitizerEnv
     srcCfg.authority = Opt.some(
       AuthorityPolicy(
         instance: CaInstance, evaluationDeadline: initDuration(seconds = 60)
@@ -931,7 +945,8 @@ when defined(posix) or defined(windows):
       newRemoteSrc(src, srcSup, partyA.id, enrolled = @[], openTrusted = @[partyB.id])
     src.remoteSrc = srcRsrc
     src.remoteSrcHooks = makeRemoteSrcHooks()
-    discard src.create(caRecord(), CaInstance).tryGet
+    discard
+      src.create((if srcFakeCa: fakeCaRecord() else: caRecord()), CaInstance).tryGet
     let srcCaStart = src.start(CaInstance).tryGet
     doAssert srcCaStart.state == msReady, "src CA failed: " & $srcCaStart.failure
     discard src.create(
@@ -3806,6 +3821,109 @@ when defined(posix) or defined(windows):
       var vuOpen3 = 0'u64
       require p.c1Rc.connectOpen(epOpen, p.rcRoot, rbOpen3, vuOpen3).code == ecOk
       rbOpen3.vtable.release(addr rbOpen3)
+
+    proc heldPair(withModuleHost = false): OpenPair =
+      ## Its admissions and the target's own decisions outlast `heldCase`.
+      newOpenPair(
+        admissionValidityMs = 600_000,
+        decisionValidityMs = 600_000,
+        publisher = OpenMeterId,
+        srcFakeCa = true,
+        withModuleHost = withModuleHost,
+      )
+
+    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session under Open Admission of a consumer in this process lives on over several remote-use decisions, each replaced in time, once after an evaluation that failed; it ends at once when the policy denies, and at the last decision's end when the authority gives no other":
+      resetFake()
+      defer:
+        resetFake()
+      let p = heldPair()
+      defer:
+        p.close()
+      defer:
+        release()
+      var revision = 0'u64
+      for how in HeldEnd:
+        checkpoint $how
+        decideShortly("c1")
+        var
+          rb: LogosRuntimeControlBinding
+          until = 0'u64
+        require p.c1Rc.connectOpen(
+          openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv),
+          p.rcRoot,
+          rb,
+          until,
+        ).code == ecOk
+        let est = rcCall(
+          addr rb, "establish_route", p.establishReq(p.meterProv, "k-held-" & $ord(how))
+        )
+        require est.code == ecOk
+        let d = DirectHold()
+        require materializeRoute(
+          addr rb,
+          LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[0].route,
+          p.meterRoot,
+          p.meterSchema,
+          d.handle,
+        ).code == ecOk
+        rb.vtable.release(addr rb)
+        var session = d.held("c1")
+        session.revision = revision
+        session.decisions = 2
+        check heldCase(session, how) == newSeq[string]()
+        revision = session.revision
+        release()
+        d.letGo()
+
+    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session under Open Admission of a hosted consumer lives on over several remote-use decisions, each replaced in time, once after an evaluation that failed; it ends at once when the policy denies, and at the last decision's end when the authority gives no other":
+      resetFake()
+      defer:
+        resetFake()
+      let p = heldPair(withModuleHost = true)
+      defer:
+        p.close()
+      defer:
+        release()
+      let probe = buildKitLibrary("probe_impl.nim", "oaprobe")
+      let library = readFile(probe)
+      let h = HostedHold(dir: p.srcCaDir.parentDir / "hp")
+      createDir(h.dir)
+      writeFile(h.dir / "probe.cmd", "serve\n")
+      let rec = ModuleRecord(
+        module: "probe_module",
+        strategy: stHostedDynamic,
+        placement: "process",
+        artifact: ArtifactRecord(
+          id: "probe",
+          localPath: probe,
+          hash: blake3(library.toOpenArrayByte(0, library.high)),
+          hashSuite: HashSuiteId,
+        ),
+        stateAssignment: Opt.some("hp"),
+      )
+      discard p.src.create(rec, "hp").tryGet
+      require p.src.start("hp").tryGet.state == msReady
+      var revision = 0'u64
+      for how in HeldEnd:
+        checkpoint $how
+        decideShortly("hp")
+        discard h.opened(
+          ord(how),
+          openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv),
+          p.rcRoot,
+          p.establishReq(p.meterProv, "k-hosted-" & $ord(how)),
+          p.meterRoot,
+          p.meterSchema,
+        )
+        var session = h.held(ord(how), "hp")
+        session.revision = revision
+        session.decisions = 2
+        check heldCase(session, how) == newSeq[string]()
+        revision = session.revision
+        release()
+        h.letGo(ord(how))
+      decideShortly("hp")
+      check p.src.stop("hp").tryGet.state == msUnloaded
 
   partyA.free()
   partyB.free()

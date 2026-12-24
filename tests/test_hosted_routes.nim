@@ -63,7 +63,7 @@ when defined(posix) or defined(windows):
     ../src/logos_core/testing/generated/[bulk_module_calls, bulk_module_types],
     logos_sdk/testing/generated/[meter_module_calls, meter_module_types]
   import ./support/trnowner except Provider, now, binding, issue, live, release, gate
-  import ./support/[openraces, remotepair, scriptedtarget]
+  import ./support/[heldsession, openraces, remotepair, scriptedtarget]
   from ../src/logos_core/testing/tls_fixtures import IdA, IdB, IdC, newParty, free
   from ../src/logos_core/host/selected import
     earlierInputOf, keepProvider, publishedBy, schemaAnswer, selectedFor
@@ -3355,6 +3355,67 @@ when defined(posix) or defined(windows):
           checkpoint $change & " during " & $wait
           check openCase(world, o, wait, change) == newSeq[string]()
       check p.src.stop("hp7").tryGet.state == msUnloaded
+
+    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session of a hosted consumer lives on over several remote-use decisions, each replaced in time, once after an evaluation that failed; it ends at once when the policy denies, and at the last decision's end when the authority gives no other":
+      let (pA, pB, pC) = (newParty(IdA), newParty(IdB), newParty(IdC))
+      defer:
+        pA.free()
+        pB.free()
+        pC.free()
+      resetFake()
+      defer:
+        resetFake()
+      let rw = work / "remote-hosted-8"
+      let rs = shortBase / "rh8"
+      createDir(rw)
+      createDir(rs)
+      let p = newRemotePair(
+        rw,
+        rs,
+        pA,
+        pB,
+        pC,
+        PairOpts(srcFakeCa: true, dstAllowVault: true, withModuleHost: true),
+      )
+      defer:
+        p.finish()
+      defer:
+        release()
+      let h = HostedHold(dir: remoteProbe(p, rw, "hp8").dir)
+      var revision = 0'u64
+      for how in HeldEnd:
+        checkpoint $how
+        decideShortly("hp8")
+        let route = h.opened(
+          ord(how),
+          endpointBytes(pB.id, p.dstPort),
+          p.rcRoot,
+          encode(
+            LogosNSRuntimeControlEstablishRouteRequest(
+              request_key: "hp8-" & $ord(how),
+              contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+              cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+                kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+              ),
+              provider: Opt.some(
+                rc_types.LogosNSRuntimeModuleProviderAddress(provider: p.meterP)
+              ),
+              access: LogosNSRuntimeControlRouteAccess(),
+            )
+          ).tryGet,
+          p.meterRoot,
+          p.meterSchema,
+        )
+        var session = h.held(ord(how), "hp8")
+        session.revision = revision
+        check heldCase(session, how) == newSeq[string]()
+        revision = session.revision
+        let kept = p.src.srcRouteForTests("hp8", route).startsWith("ready")
+        check kept == (how == heSilent) # it waits for the answer
+        release()
+        h.letGo(ord(how))
+      decideShortly("hp8")
+      check p.src.stop("hp8").tryGet.state == msUnloaded
 
     test "[SPEC RUNTIME §9.3.16] Phase 3C same-Runtime local-transport materialize_route handle renews in place past predecessor expiry and omits session":
       resetFake()

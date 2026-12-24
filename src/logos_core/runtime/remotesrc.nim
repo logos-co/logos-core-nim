@@ -1485,6 +1485,12 @@ proc onLastFrame(
   if answered:
     r.endLast(st, k)
 
+proc authOver(deadline: Opt[MonoTime], until: Opt[uint64]): bool =
+  ## [SPEC CA §5 l.642] Whether a decision is over, by whichever clock says so
+  ## first: the monotonic one may stand still while the machine sleeps.
+  (deadline.isSome and getMonoTime() >= deadline.get) or
+    (until.isSome and nowWallMs() >= until.get)
+
 proc dropBinding(r: RemoteSrc, st: var ActorState, b: RemoteBindingObj) =
   ## Nothing of the binding is left: its connection, its use of the target
   ## process and its record go. For Open Admission bindings, the shared Control
@@ -1518,8 +1524,8 @@ proc dropBinding(r: RemoteSrc, st: var ActorState, b: RemoteBindingObj) =
   if assoc != nil:
     r.maybeCloseOpenAssoc(st, assoc)
     if not assoc.closed and assoc.bindingIds.len == 0 and not assoc.exempt:
-      if assoc.authSeq != st.authSeq or (
-        assoc.authDeadlineMono.isSome and getMonoTime() >= assoc.authDeadlineMono.get
+      if assoc.authSeq != st.authSeq or authOver(
+        assoc.authDeadlineMono, assoc.authUntil
       ):
         r.reauthorizeOpenAssoc(st, assoc)
   r.settleLanes(st, b.consumer, b.attempt)
@@ -1664,8 +1670,8 @@ proc current(st: ActorState, b: RemoteBindingObj): bool =
   ## [SPEC CA l.928-931, l.942; RUNTIME §9.3.8] Whether the decision under the
   ## binding is as new as the last change heard of, and still valid.
   b.exempt or (
-    b.authSeq == st.authSeq and
-    (b.authDeadlineMono.isNone or getMonoTime() < b.authDeadlineMono.get)
+    b.authSeq == st.authSeq and not b.authExpired and
+    not authOver(b.authDeadlineMono, b.authUntil)
   )
 
 proc reauthorizeOpenAssoc(r: RemoteSrc, st: var ActorState, a: OpenAssoc) =
@@ -3090,7 +3096,7 @@ proc tickDeadlines(r: RemoteSrc, st: var ActorState) =
         now >= b.stopDeadline.get:
       stopped.add(b)
     elif b.phase == bpOpen and not b.exempt:
-      if b.authDeadlineMono.isSome and now >= b.authDeadlineMono.get:
+      if b.authExpired or authOver(b.authDeadlineMono, b.authUntil):
         if not b.authExpired:
           b.authExpired = true
           b.authRenewMono = Opt.none(MonoTime)
@@ -3137,7 +3143,7 @@ proc tickDeadlines(r: RemoteSrc, st: var ActorState) =
       # [SPEC RUNTIME §9.3.8, §9.3.9.2; CA §8; CORE3D-F2] Re-evaluate and tear
       # down retained Open Admission associations when source `remote_use_scope`
       # reaches its renew/expiry deadline after all binding handles are released.
-      if a.authDeadlineMono.isSome and now >= a.authDeadlineMono.get:
+      if a.authExpired or authOver(a.authDeadlineMono, a.authUntil):
         if not a.authExpired:
           a.authExpired = true
           a.authRenewMono = Opt.none(MonoTime)
@@ -4531,7 +4537,9 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         else:
           Opt.none(uint64)
       # [SPEC RUNTIME §9.3.16] The expiry its ticket came with: a renewal since
-      # continues a session only through a `SessionRenewal` on it.
+      # continues a session only through a `SessionRenewal` on it. The
+      # `remote_use_scope` decision is no part of it: replaced in time, it keeps
+      # the session, and the engine ends it when it is not (§9.3.8; G1368).
       var effWall = sr.popped.expiresAt
       if certDl.isSome:
         effWall =
@@ -4539,12 +4547,6 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
             Opt.some(min(effWall.get, certDl.get))
           else:
             certDl
-      if m.authUntil.isSome:
-        effWall =
-          if effWall.isSome:
-            Opt.some(min(effWall.get, m.authUntil.get))
-          else:
-            m.authUntil
       let srOpenAssoc =
         if sr.openAssocId != 0:
           st.openAssocsById.getOrDefault(sr.openAssocId)
@@ -4588,31 +4590,9 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
           let assocMonoRem = monoRemainingMs(Opt.some(srOpenAssoc.validUntilMono), mNow)
           if assocMonoRem.isSome:
             rem = min(rem, assocMonoRem.get)
-        if m.authUntil.isSome:
-          let authMax =
-            if m.authUntil.get > m.authIssuedAt:
-              m.authUntil.get - m.authIssuedAt
-            else:
-              0'u64
-          rem = min(rem, authMax)
         remOpt = Opt.some(rem)
         let remMs = int64(min(rem, uint64(high(int64) div 2_000_000)))
         effMono = Opt.some(mNow + initDuration(milliseconds = remMs))
-      if m.authUntil.isSome:
-        let (_, authDl) = authDeadlines(m.authIssuedAt, m.authUntil)
-        if authDl.isSome:
-          effMono =
-            if effMono.isSome:
-              Opt.some(min(effMono.get, authDl.get))
-            else:
-              authDl
-          let mRem = monoRemainingMs(effMono, mNow)
-          if mRem.isSome:
-            remOpt =
-              if remOpt.isSome:
-                Opt.some(min(remOpt.get, mRem.get))
-              else:
-                mRem
       sessWall = effWall
       sessValid = remOpt
       let live = LiveRemoteSession(
@@ -5969,9 +5949,6 @@ proc openRouteOnce(
       textC: rt,
       textD: targetKey,
       opening: pop.opening,
-      # The session is bound by the decision that admitted the dial.
-      authIssuedAt: entered.remoteUseIssuedAt,
-      authUntil: entered.remoteUseUntil,
     )
   )
   if not recorded.ok:

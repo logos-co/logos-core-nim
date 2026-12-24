@@ -1,0 +1,359 @@
+## What keeps an open remote provider session and what ends it, while each of
+## the source's `remote_use_scope` decisions for it is short (RUNTIME §9.3.8;
+## G1368): `heldCase`, for a consumer in this process (`DirectHold`) and one in
+## a Module Host (`HostedHold`, over `kit/probe_impl`'s commands), under Mutual
+## Runtime Enrollment (`test_remote_source.nim`, `test_hosted_routes.nim`) and
+## Open Admission (`test_remote_open_admission.nim`). The source's Capability
+## Authority is `support/fakeca`.
+
+when defined(posix) or defined(windows):
+  import std/[atomics, monotimes, os, sequtils, strutils, times]
+  import results
+  import logos_sdk_common/abi/types
+  import logos_sdk_common/contracts/rc_types
+  import logos_sdk_common/iface/outcome
+  import logos_sdk/testing/generated/meter_module_types
+  import ../../src/logos_core/runtime/[authz, remotesrc]
+  import ../../src/logos_core/testing/slowdown
+  import ./fakeca
+
+  type
+    HeldSession* = object
+      ## A handle on a remote route to the meter, with a subscription to the
+      ## meter's event and an observer of the handle's end.
+      consumer*: string
+      call*: proc(channel: uint32): Opt[ErrorCode]
+        ## `read` through the handle; on channel 15 the meter publishes one event
+      events*: proc(): int ## the events its handler got
+      ended*: proc(): Opt[ErrorCode] ## what its observer got
+      revision*: uint64 ## the policy's
+      decisions*: int
+        ## how many it depends on: one for its route, and under Open Admission
+        ## one for the admission's own connection
+
+    DirectHold* = ref object ## What a consumer in this process holds.
+      handle*: LogosRouteHandle
+      heard, code: Atomic[int]
+
+    HostedHold* = ref object ## A serving probe's command files.
+      dir*: string ## its state directory
+      n: int ## the commands posted
+
+    HeldEnd* = enum
+      heDenied = "a policy change that denies"
+      heSilent = "an authority that no longer answers"
+      heFailing = "an authority that answers with an error"
+
+  const
+    DecisionMs* =
+      (when defined(windows): 8_000
+      elif defined(macosx): 4_000
+      else: 2_000) * min(Slow, 4)
+      ## what each decision is valid for; the next is asked a fifth of it earlier
+    SoonMs = (when defined(windows): 4_000 else: 1_000) * Slow
+      ## how long after its cause an end may show on a loaded machine: a wrong
+      ## one takes a minute at least (an unanswered evaluation) or never comes
+    RemoteUse = "remote-use"
+    MeterEvent = "meter.changed_event"
+
+  proc until(cond: proc(): bool, ms = 10_000 * Slow): bool =
+    let dl = getMonoTime() + initDuration(milliseconds = ms)
+    while getMonoTime() < dl:
+      if cond():
+        return true
+      sleep(2)
+    cond()
+
+  # A consumer in this process ----------------------------------------------------------------
+
+  proc onHeldEvent(
+      name: cstring, data: ptr UncheckedArray[uint8], len: csize_t, userData: pointer
+  ) {.cdecl, gcsafe, raises: [].} =
+    discard cast[ptr Atomic[int]](userData)[].fetchAdd(1)
+
+  proc onHeldEnd(code: CErrorCode, userData: pointer) {.cdecl, gcsafe, raises: [].} =
+    cast[ptr Atomic[int]](userData)[].store(int(code))
+
+  proc read(d: DirectHold, channel: uint32): Opt[ErrorCode] =
+    let params = encode(MeterReadRequest(channel: channel)).tryGet
+    let h = addr d.handle
+    var bytes: ptr UncheckedArray[uint8]
+    var len: csize_t
+    let r = h.vtable.call(
+      h,
+      "read",
+      cast[ptr UncheckedArray[uint8]](unsafeAddr params[0]),
+      csize_t(params.len),
+      addr bytes,
+      addr len,
+    )
+    if bytes != nil:
+      h.vtable.releaseResponse(h, bytes, len)
+    errorCode(r.code)
+
+  proc held*(d: DirectHold, consumer: string): HeldSession =
+    ## Subscribes and observes through `d.handle`.
+    d.heard.store(0)
+    d.code.store(-1)
+    let h = addr d.handle
+    var id: LogosSubscriptionId
+    doAssert h.vtable.observeEnd(h, onHeldEnd, addr d.code).code == 0
+    doAssert h.vtable.subscribe(h, MeterEvent, onHeldEvent, addr d.heard, addr id).code ==
+      0
+    HeldSession(
+      consumer: consumer,
+      decisions: 1,
+      call: proc(channel: uint32): Opt[ErrorCode] =
+        d.read(channel),
+      events: proc(): int =
+        d.heard.load,
+      ended: proc(): Opt[ErrorCode] =
+        if d.code.load < 0:
+          Opt.none(ErrorCode)
+        else:
+          errorCode(d.code.load),
+    )
+
+  proc letGo*(d: DirectHold) =
+    d.handle.vtable.release(addr d.handle)
+
+  # A consumer in a Module Host ---------------------------------------------------------------
+
+  func hex(b: openArray[byte]): string =
+    for x in b:
+      result.add(toHex(x, 2).toLowerAscii)
+
+  proc run*(h: HostedHold, line: string): string =
+    ## The probe's answer to a command, `<code> <hex value or message>`.
+    inc h.n
+    let command = h.dir / ("cmd-" & $h.n)
+    let answer = h.dir / ("out-" & $h.n)
+    writeFile(command & ".tmp", line)
+    moveFile(command & ".tmp", command)
+    doAssert until(
+      proc(): bool =
+        fileExists(answer),
+      40_000 * Slow,
+    ), "no answer to " & line
+    for attempt in 0 ..< 50:
+      try:
+        return readFile(answer)
+      except IOError:
+        sleep(2) # Windows: the probe still closes it
+
+  proc ran(h: HostedHold, line: string): string =
+    ## The value of a command that must succeed.
+    let answer = h.run(line)
+    doAssert answer.startsWith("0"), line.split(' ')[0] & ": " & answer
+    answer.split(' ', 1)[^1]
+
+  func codeOf(answer: string): Opt[ErrorCode] =
+    try:
+      errorCode(parseBiggestInt(answer.split(' ', 1)[0]))
+    except ValueError:
+      Opt.none(ErrorCode)
+
+  proc lines(h: HostedHold, file, tag: string): seq[string] =
+    ## What a callback of the probe wrote under `tag`.
+    try:
+      readFile(h.dir / file).splitLines.filterIt(it.startsWith(tag & " "))
+    except IOError:
+      @[]
+
+  proc opened*(
+      h: HostedHold,
+      slot: int,
+      endpoint: seq[byte],
+      rcRoot: openArray[byte],
+      establish: seq[byte], ## the request for the one route
+      root, schema: openArray[byte],
+  ): string =
+    ## The probe's handle `slot` on a new route, whose binding to the target it
+    ## released; the route.
+    discard h.ran("connect-remote-keep 0 " & hex(endpoint) & " " & hex(rcRoot))
+    let response = h.ran("rrc 0 establish_route " & hex(establish))
+    result =
+      LogosNSRuntimeControlEstablishRouteResponse.decode(
+        cast[seq[byte]](parseHexStr(response))
+      ).tryGet.routes[0].route
+    discard h.ran(
+      "rmaterialize 0 " & $slot & " " & result & " " & hex(root) & " " & hex(schema)
+    )
+    discard h.run("rrelease 0")
+
+  proc held*(h: HostedHold, slot: int, consumer: string): HeldSession =
+    ## Subscribes and observes through the probe's handle `slot`.
+    let (subscribed, observed) = ("s" & $slot, "e" & $slot)
+    discard h.ran("observe-end " & $slot & " " & observed)
+    discard h.ran("subscribe " & $slot & " " & MeterEvent & " " & subscribed)
+    HeldSession(
+      consumer: consumer,
+      decisions: 1,
+      call: proc(channel: uint32): Opt[ErrorCode] =
+        let params = encode(MeterReadRequest(channel: channel)).tryGet
+        codeOf(h.run("call " & $slot & " read " & hex(params))),
+      events: proc(): int =
+        h.lines("deliveries", subscribed).len,
+      ended: proc(): Opt[ErrorCode] =
+        let ends = h.lines("ends", observed)
+        if ends.len == 0:
+          Opt.none(ErrorCode)
+        else:
+          codeOf(ends[0].split(' ', 1)[1]),
+    )
+
+  proc letGo*(h: HostedHold, slot: int) =
+    discard h.run("release " & $slot)
+
+  # The cases ---------------------------------------------------------------------------------
+
+  proc msSince(t: MonoTime): int =
+    int((getMonoTime() - t).inMilliseconds)
+
+  proc asked*(consumer: string): int =
+    ## The evaluations of its remote use since `forget`.
+    received().countIt(it.what == RemoteUse and it.consumer == consumer)
+
+  proc decideShortly*(consumer: string) =
+    ## Each decision on its remote use is valid for `DecisionMs` from now on.
+    setScript(allow(RemoteUse, consumer, validMs = DecisionMs))
+
+  proc awaitEnd*(s: HeldSession): Opt[ErrorCode] =
+    ## What the observer of the handle's end got; none if it got nothing in time.
+    let ended = s.ended
+    discard until(
+      proc(): bool =
+        ended().isSome
+    )
+    ended()
+
+  proc newPolicy(s: var HeldSession) =
+    ## The authority says that its policy changed: every decision is asked again.
+    discard publish(
+      PolicyChangedName,
+      policyChanged(s.revision, s.revision + 1, Opt.some(newSeq[(string, string)]())),
+    )
+    inc s.revision
+
+  proc decideAnew(
+      s: var HeldSession
+  ): tuple[code: Opt[ErrorCode], first, last: MonoTime] =
+    ## New decisions under the current script, made between `first` and `last`:
+    ## the call waits for the route's. None is still asked for when this returns.
+    let consumer = s.consumer
+    forget()
+    result.first = getMonoTime()
+    s.newPolicy()
+    result.code = s.call(1)
+    result.last = getMonoTime()
+    var n = 0
+    while n < s.decisions or msSince(result.last) < DecisionMs div 10:
+      if asked(consumer) > n:
+        n = asked(consumer)
+        result.last = getMonoTime()
+      elif msSince(result.first) > 10_000 * Slow:
+        break
+      sleep(2)
+
+  proc livesOn(s: HeldSession, decisions: int): seq[string] =
+    ## Uses the session for `decisions` validities; what is not as it must be.
+    let start = getMonoTime()
+    let events = s.events
+    let before = events()
+    forget()
+    var calls = 0
+    while msSince(start) < decisions * DecisionMs:
+      let code = s.call(15)
+      if code != Opt.some(ecOk):
+        return @["a call gave " & $code & " after " & $msSince(start) & " ms"]
+      inc calls
+      sleep(DecisionMs div 10)
+    if s.ended().isSome:
+      result.add("the handle ended with " & $s.ended())
+    if not until(
+      proc(): bool =
+        events() == before + calls
+    ):
+      result.add($(events() - before) & " events of " & $calls)
+    if asked(s.consumer) < decisions:
+      result.add("only " & $asked(s.consumer) & " decisions were asked for")
+
+  proc outlivesFailure(s: var HeldSession): seq[string] =
+    ## One evaluation ahead of the decision's end fails, and the next succeeds:
+    ## of a decision that leaves time for it on a loaded machine.
+    const LongerMs = 3 * DecisionMs
+    setScript(allow(RemoteUse, s.consumer, validMs = LongerMs))
+    let code = s.decideAnew().code
+    if code != Opt.some(ecOk):
+      return @["the session does not carry a call: " & $code]
+    forget()
+    let consumer = s.consumer
+    setScript(rule(vError, RemoteUse, consumer))
+    if not until(
+      proc(): bool =
+        asked(consumer) > 0,
+      LongerMs,
+    ):
+      return @["no decision was asked for ahead of the end"]
+    decideShortly(consumer)
+    s.livesOn(2).mapIt("after a failed evaluation: " & it)
+
+  proc endsWith(s: var HeldSession, how: HeldEnd): seq[string] =
+    ## Brings `how` about; what of the session's end is not as it must be.
+    var bad: seq[string]
+    template expect(cond: bool, what: string) =
+      if not cond:
+        bad.add(what)
+
+    if how == heDenied:
+      setScript(allow(RemoteUse, s.consumer)) # its own end is far away
+    let (code, first, last) = s.decideAnew()
+    if code != Opt.some(ecOk):
+      return @["the session does not carry a call: " & $code]
+    forget()
+    var since = last
+    case how
+    of heDenied:
+      setScript(rule(vDeny, RemoteUse, s.consumer))
+      since = getMonoTime()
+      s.newPolicy()
+    of heSilent:
+      setScript(rule(vHang, RemoteUse, s.consumer))
+      hold()
+    of heFailing:
+      setScript(rule(vError, RemoteUse, s.consumer))
+    let ended = s.awaitEnd()
+    let (atLeast, atMost) = (msSince(first), msSince(since))
+    expect ended == Opt.some(ecNotAuthorised), "the handle ended with " & $ended
+    if how == heDenied:
+      expect atMost <= SoonMs, "it took " & $atMost & " ms to end"
+    else:
+      # Not before the last decision's end, and not after it: an evaluation
+      # that is not answered goes on for a minute in these fixtures.
+      expect atLeast >= DecisionMs, "it ended after " & $atLeast & " ms"
+      expect atMost <= DecisionMs + SoonMs, "it ended after " & $atMost & " ms"
+      let n = asked(s.consumer)
+      expect n in 1 .. 40, $n & " decisions were asked for"
+    let after = s.call(1)
+    expect after == Opt.some(ecNotAuthorised), "a later call gave " & $after
+    bad
+
+  proc heldCase*(s: var HeldSession, how: HeldEnd): seq[string] =
+    ## The session, opened after `decideShortly`, lives on over several
+    ## decisions and one failed evaluation, and ends by `how`; what is not as it
+    ## must be. The authority is still silent after `heSilent`.
+    let before = sessionEndsForTests()
+    if how == heDenied:
+      var bad = s.livesOn(3)
+      if bad.len == 0:
+        bad = s.outlivesFailure()
+      if bad.len > 0:
+        return bad
+      if sessionEndsForTests() != before:
+        return @["the session was replaced"]
+    result = s.endsWith(how)
+    if not until(
+      proc(): bool =
+        sessionEndsForTests() == before + 1
+    ):
+      result.add($(sessionEndsForTests() - before) & " sessions ended")

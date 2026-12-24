@@ -14,6 +14,7 @@ when defined(posix) or defined(windows):
   import std/[atomics, monotimes, os, times]
   import results
   import logos_sdk_common/abi/types
+  from logos_sdk_common/base/clock import nil
   import logos_sdk_common/cbor
   import logos_sdk_common/contracts/rc_types
   import logos_sdk_common/crypto/blake3
@@ -437,6 +438,7 @@ when defined(posix) or defined(windows):
       srcStopDeadlineMs*: int
       srcOpenTimeoutMs*: int
       srcEvaluationDeadlineMs*: int ## with `srcFakeCa`; 0: a minute
+      srcClock*: clock.Clock ## the source engine's
       srcFacades*: seq[RemoteFacadeConfig]
       srcFacadeFreshnessMs*: uint32
       srcMaxContinuationHops*: uint8
@@ -722,6 +724,7 @@ when defined(posix) or defined(windows):
       )
     )
     srcCfg.policy = opts.srcPolicy
+    srcCfg.clock = opts.srcClock
     srcCfg.stopDeadline = initDuration(
       milliseconds =
         (if opts.srcStopDeadlineMs > 0: opts.srcStopDeadlineMs

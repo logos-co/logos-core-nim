@@ -28,6 +28,7 @@
   "test_realizer",
   "test_remote_continuations",
   "test_remote_facades",
+  "test_remote_open_admission",
   "test_remote_routes",
   "test_sandbox",
   "test_sandbox_c",
