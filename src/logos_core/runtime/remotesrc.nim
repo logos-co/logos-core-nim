@@ -4192,6 +4192,8 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         if pc.asyncId.isNone and not pc.done and not pc.closing:
           sync.add(pc)
       for pc in sync:
+        if pc.done:
+          continue
         pc.done = true
         b.calls.del(pc.id)
         if b.phase in {bpOpen, bpStopping}:

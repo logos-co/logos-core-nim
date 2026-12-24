@@ -38,6 +38,7 @@ when defined(posix) or defined(windows):
         "the end of the trust in its consumer's signer, which leaves it undecided"
       ocAllowed = "a policy that still allows it"
       ocEnded = "the end of the route"
+      ocUnanswered = "a close of the route that its Runtime does not answer"
       ocUntrusted = "the end of its Runtime's enrollment"
 
     Opener* = object ## One consumer's steps. `begin` returns at once.
@@ -227,6 +228,10 @@ when defined(posix) or defined(windows):
       ), "the Runtime did not hear of the change"
     of ocEnded:
       expect close() == Opt.some(ecOk), "the close failed"
+    of ocUnanswered:
+      control.muteClose.store(true)
+      expect close() == Opt.some(ecTimeout), "the close was answered"
+      control.muteClose.store(false)
     of ocUntrusted:
       p.srcRsrc.updateTrust(@[])
       p.srcSup.updateTrust(snapshotMessage(enrolled([p.extraParty])).encode.tryGet)
@@ -273,6 +278,13 @@ when defined(posix) or defined(windows):
     of ocEnded:
       expect code == Opt.some(ecNotReady), "an ended route was opened" & seen
       expect not state().startsWith("ready"), "an ended route has a ready record" & seen
+    of ocUnanswered:
+      # [IMPL-DECISION G-TBD (a)] The engine closes its record after the call ended.
+      expect code == Opt.some(ecNotReady), "an ended route was opened" & seen
+      expect until(
+        proc(): bool =
+          not state().startsWith("ready")
+      ), "an ended route has a ready record" & seen
     of ocUntrusted:
       expect not tried.alive, "a call went to a Runtime no longer enrolled" & seen
     # [SPEC RUNTIME §9.3.13] No address without the authority to use it, and one
@@ -315,7 +327,7 @@ when defined(posix) or defined(windows):
     if change == ocUntrusted:
       p.srcRsrc.updateTrust(@[p.dstParty.id])
       p.srcSup.updateTrust(snapshotMessage(enrolled([p.dstParty])).encode.tryGet)
-    if change != ocEnded:
+    if change notin {ocEnded, ocUnanswered}:
       discard close()
     o.leave()
     expect until(

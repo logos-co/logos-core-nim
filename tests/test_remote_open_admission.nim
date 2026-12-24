@@ -1271,13 +1271,13 @@ when defined(posix) or defined(windows):
       owner.release(owner.state)
     cast[ptr Atomic[int]](userData)[].store(int(res.code))
 
-  proc prepareClose(
+  proc prepareCloseWith(
       rb: var LogosRuntimeControlBinding,
-      route: string,
+      params: seq[byte],
       call: var LogosAsyncCall,
       code: var Atomic[int],
       timeoutMs = 0,
-  ) =
+  ): ErrorCode =
     ## `timeoutMs`: the caller's limit; 0: it sets none.
     var opts = LogosAsyncOptions(
       abiVersion: AsyncCallAbiVersion,
@@ -1291,8 +1291,7 @@ when defined(posix) or defined(windows):
       complete: onCloseDone,
       userData: addr code,
     )
-    let params = closeReq(route)
-    doAssert ErrorCode(
+    ErrorCode(
       rb.vtable.prepareCall(
         addr rb,
         "close_route",
@@ -1302,7 +1301,16 @@ when defined(posix) or defined(windows):
         addr cbs,
         addr call,
       ).code
-    ) == ecOk
+    )
+
+  proc prepareClose(
+      rb: var LogosRuntimeControlBinding,
+      route: string,
+      call: var LogosAsyncCall,
+      code: var Atomic[int],
+      timeoutMs = 0,
+  ) =
+    doAssert prepareCloseWith(rb, closeReq(route), call, code, timeoutMs) == ecOk
 
   # Raw Open Admission client helper (runs on chronos to test wire-level guards) --------------
 
@@ -2720,6 +2728,28 @@ when defined(posix) or defined(windows):
       check again.code == ecOk
       check LogosNSRuntimeControlCloseRouteResponse.decode(again.bytes).tryGet.state.kind ==
         LogosNSRuntimeControlRouteStateKind.Revoked
+      rb.vtable.release(addr rb)
+
+    test "[IMPL-DECISION G-TBD (a)] a close_route that is no close_route request is refused before it is sent, so none waits without a limit":
+      let srv = startMockOpenServer(partyB, shareControlConn = false)
+      defer:
+        stopMockOpenServer(srv)
+      let p = newOpenPair(
+        extraSrcBindings = @[openApBinding(partyB.id, srv.port, srv.port, OpenMeterId)]
+      )
+      defer:
+        p.close()
+      let ep = openBindingBytes(partyB.id, srv.port, srv.port, OpenMeterId)
+      var rb: LogosRuntimeControlBinding
+      var vu = 0'u64
+      require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+      const EmptyMap = @[0xA0'u8]
+      for rc in [p.c1Rc, addr rb]:
+        check rcCall(rc, "close_route", EmptyMap).code == ecInvalidParams
+      var code: Atomic[int]
+      var call: LogosAsyncCall
+      check prepareCloseWith(rb, EmptyMap, call, code) == ecInvalidParams
+      check srv.requests.load == 0
       rb.vtable.release(addr rb)
 
     test "[IMPL-DECISION G-TBD (a)] of two routes of one Open Admission association, an unanswered close_route ends its own: the other one, and the association, stay usable":
