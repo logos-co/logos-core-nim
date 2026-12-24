@@ -4376,6 +4376,53 @@ when defined(posix) or defined(windows):
       check p.src.srcRouteForTests("c1", route).startsWith("ready")
       d.letGo()
 
+    test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a route is asked for once more at its decision's end, with the whole evaluation deadline, when the evaluation ahead of the end had less than that and got no answer, whether the Runtime noticed the end before that evaluation's time was over or after":
+      resetFake()
+      const ValidMs = 120_000
+      var moved = newTestClock(getTime().toUnix * 1000)
+      useClock(moved)
+      defer:
+        useClock(clock.systemClock())
+        freeClock(moved)
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(srcFakeCa: true, dstAllowVault: true, srcClock: moved),
+      )
+      defer:
+        p.finish()
+      defer:
+        release()
+      for noticed in [false, true]:
+        checkpoint "noticed before: " & $noticed
+        setScript(allow("remote-use", "c1", validMs = ValidMs))
+        let (d, route) = p.heldRoute("k-last-" & $noticed)
+        check d.held("c1").call(1) == Opt.some(ecOk)
+        proc record(): string = # and the engine looks at its deadlines
+          p.src.srcRouteForTests("c1", route)
+
+        forget()
+        setScript(rule(vHang, "remote-use", "c1"))
+        hold()
+        let cancels = sawCancel.load
+        moved.advance(ValidMs - 1_000)
+        require until(record() == "ready" and hanging.load > 0)
+        moved.advance(1_000)
+        if noticed:
+          check record() == "ready"
+        check until(sawCancel.load > cancels)
+        check until(asked("c1") == 2)
+        check record() == "ready"
+        release()
+        check until(hanging.load == 0)
+        check record() == "ready"
+        d.letGo()
+
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a consumer in this process gets no handle on a session whose remote-use decision ended while the handle connected: the session ends, and a new ticket opens another":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(dstAllowVault: true))

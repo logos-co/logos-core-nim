@@ -163,6 +163,9 @@ type
       ## Proactive re-evaluation deadline before `remoteUseMono`.
     remoteUseExpired*: bool
       ## True once `remoteUseMono` elapsed without a replacement allow.
+    remoteUseHurried*: bool
+      ## [IMPL; G1368] The latest evaluation was asked ahead of `remoteUseMono` and
+      ## given less than the evaluation deadline: it is not the route's last.
     signerEnded*: bool
       ## [IMPL-DECISION G1350] The trust in its consumer's signer ended, and no
       ## `remote_use_scope` allow came since: a failed evaluation ends it.

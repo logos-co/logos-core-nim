@@ -5540,8 +5540,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - **Ahead of the end** the next decision is asked as before (a fifth of the validity, 5 s at most). The engine asks
     again for a route's decision if that evaluation fails: after half of what is left, down to 50 ms. An authority that
     does not answer counts as failed after half of what is left, so with the default settings, where the evaluation
-    deadline is those 5 s, it is asked four times. The decisions of Runtime Control bindings and Open Admission
-    associations are asked for once ahead of their end, then with their next operation or event.
+    deadline is those 5 s, it is asked four times. None of these is the last evaluation above, which is asked at the end
+    and has the whole evaluation deadline. The decisions of Runtime Control bindings and Open Admission associations are
+    asked for once ahead of their end, then with their next operation or event.
   - **A binding or an association is held** where a session is ended: past its decision's end its operations wait and its
     events are kept, and it ends only when the last evaluation gives no allow. For the session l.2841 is read by the
     letter ("expires without replacement"); the binding keeps the older reading, and nothing passes on it meanwhile.
@@ -5569,10 +5570,11 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   decision is held to it.
 - **Tests:** `tests/support/heldsession.nim`, for a consumer in the Runtime's process and a hosted one, under Mutual
   Runtime Enrollment (`test_remote_source`, `test_hosted_routes`) and Open Admission (`test_remote_open_admission`):
-  calls and events over several short decisions and one failed evaluation, then the end by a denial, by an authority that
-  is silent and by one that fails. `test_remote_source` and `test_hosted_routes`: a decision that ends while the handle
-  connects. `test_remote_source`: one unanswered evaluation; the wall clock; the validity of a continued session with a
-  fresh, a new, a failed and an unanswered decision; a prepared `renew_route` with its own limit.
+  calls and events over several short decisions and one failed evaluation, then the end by a denial, by an authority
+  that is silent and by one that fails. `test_remote_source` and `test_hosted_routes`: a decision that ends while the
+  handle connects. `test_remote_source`: one unanswered evaluation; the last one after it; the wall clock; the validity
+  of a continued session with a fresh, a new, a failed and an unanswered decision; a prepared `renew_route` with its own
+  limit.
 - **Status:** built with fix round 513c, N5.
 
 ### G267 — Authority with a hosted module

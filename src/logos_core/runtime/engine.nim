@@ -9193,7 +9193,8 @@ proc srcReauthorized(st: State, r: Route, attempt: int, a: AuthzAnswer) =
       of azEvaluationFailed, azRefused:
         if r.signerEnded:
           st.revokeSrcRoute(r, rfAuthorityRevoked)
-        elif r.remoteUseExpired or r.remoteUseOver(st.wallNow, st.monoNow):
+        elif r.remoteUseExpired or
+            (r.remoteUseOver(st.wallNow, st.monoNow) and not r.remoteUseHurried):
           st.revokeSrcRoute(r, rfAuthorityExpired)
         else:
           if r.reauth == raPending:
@@ -9220,13 +9221,16 @@ proc startSrcReauth(st: State, r: Route, blockOps = true) =
   inc st.reauthBusy
   let attempt = r.reauthTry
   var q = srcReauthRequest(r)
+  r.remoteUseHurried = false
   if r.remoteUseMono.isSome and not r.remoteUseExpired and not r.signerEnded:
     # [IMPL; G1368] One that gets no answer must not decide the session's end
     # either: it has half of what is left, and is then asked again as a failed one
     # (`srcReauthorized`).
     let left = r.remoteUseMono.get - st.monoNow
-    if left >= SrcReauthAgainNs:
-      q.decideBy = Opt.some(getMonoTime() + initDuration(nanoseconds = left div 2))
+    let half = initDuration(nanoseconds = left div 2)
+    if left >= SrcReauthAgainNs and half < st.evaluationDeadline:
+      q.decideBy = Opt.some(getMonoTime() + half)
+      r.remoteUseHurried = true
   st.decideDetached(
     @[q],
     proc(got: seq[AuthzAnswer]) =
@@ -9256,7 +9260,8 @@ proc endSrcSessions(st: State, r: Route) =
 proc srcExpireIfDue(st: State, r: Route) =
   ## What is due of the route's `remote_use_scope` decision: a new evaluation
   ## ahead of its end; at the end, that of its sessions and a last evaluation,
-  ## on which the route itself depends.
+  ## on which the route itself depends: the one under way, unless it has less
+  ## than the evaluation deadline.
   if r.isNil or r.isTerminal or not r.authority or r.remoteUseBinding.len == 0:
     return
   let k = (r.consumer, r.id)
@@ -9265,9 +9270,9 @@ proc srcExpireIfDue(st: State, r: Route) =
     if not r.remoteUseExpired:
       r.remoteUseExpired = true
       st.endSrcSessions(r)
-      if k in st.srcProactive:
+      if k in st.srcProactive and not r.remoteUseHurried:
         r.reauth = raPending
-      elif r.reauth != raPending:
+      elif r.reauth != raPending or r.remoteUseHurried:
         st.startSrcReauth(r, blockOps = true)
     elif r.reauth != raPending:
       st.revokeSrcRoute(r, rfAuthorityExpired)
