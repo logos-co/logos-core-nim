@@ -2529,7 +2529,7 @@ when defined(posix) or defined(windows):
         if not released:
           rb.vtable.release(addr rb)
 
-    test "[SPEC INTERFACE l.2036] [IMPL-DECISION G-TBD (a)] a close_route the target does not answer ends within 5 s, on every path, and closes the route here: nothing holds the association, and the next connect_remote opens a new connection":
+    test "[SPEC INTERFACE l.2036] [IMPL-DECISION G-TBD (a)] a close_route the target does not answer ends within 5 s, on every path, and ends the route here: nothing holds the association, and the next connect_remote opens a new connection":
       let srv = startMockOpenServer(partyB, shareControlConn = false)
       defer:
         stopMockOpenServer(srv)
@@ -2637,20 +2637,30 @@ when defined(posix) or defined(windows):
           proc(): bool =
             srv.pumps.load == 0
         )
+        # [SPEC RUNTIME §7.5, §9.3.9.2] The lost connection ended the admission,
+        # and that revoked the route. In every other case the route is closed.
+        # Closing it again says which.
+        if how == scLost:
+          check waitUntil(
+            proc(): bool =
+              p.src.srcRouteForTests("c1", route).startsWith("revoked")
+          )
+          check p.c1Rc[].materializeCode(p, route) == ecNotAuthorised
         # [IMPL; G573] One line for the operator, with the route.
         let lines = p.src.diagnostics.filterIt(
           "close_route at the Runtime " in it and "\"" & route & "\"" in it
         )
-        check lines.len == 1
+        check lines.len == (if how == scLost: 0 else: 1)
         check lines.allIt(
           "1 route ended here not closed there (0 refused, 1 not answered)" in it
         )
-        # The route is closed, also where the lost connection would have revoked
-        # it, and closing it again says so.
         let again = p.c1Rc.rcCall("close_route", closeReq(route))
         check again.code == ecOk
         check LogosNSRuntimeControlCloseRouteResponse.decode(again.bytes).tryGet.state.kind ==
-          LogosNSRuntimeControlRouteStateKind.Closed
+        (
+          if how == scLost: LogosNSRuntimeControlRouteStateKind.Revoked
+          else: LogosNSRuntimeControlRouteStateKind.Closed
+        )
         check srv.requests.load == sent
       # The next connection of a consumer is a new one.
       let conns = srv.accepts.load
@@ -2658,6 +2668,58 @@ when defined(posix) or defined(windows):
       var vu = 0'u64
       check p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
       check srv.accepts.load == conns + 1
+      rb.vtable.release(addr rb)
+
+    test "[SPEC RUNTIME §7.5, §9.3.9.2] [IMPL-DECISION G-TBD (a)] an admission that expires while a close_route is under way ends its route revoked, whether the call or the admission ends first":
+      let srv = startMockOpenServer(
+        partyB, shareControlConn = false, validUntilOffsetMs = 3_000 + 2_000 * Slow
+      )
+      defer:
+        stopMockOpenServer(srv)
+      let p = newOpenPair(
+        extraSrcBindings = @[openApBinding(partyB.id, srv.port, srv.port, OpenMeterId)]
+      )
+      defer:
+        p.close()
+      let ep = openBindingBytes(partyB.id, srv.port, srv.port, OpenMeterId)
+      var rb: LogosRuntimeControlBinding
+      var vu = 0'u64
+      require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+      const route = "open-route-1"
+      check rcCall(addr rb, "establish_route", p.establishReq(OpenMeterId, "k-expires")).code ==
+        ecOk
+      proc sleepUntil(ms: uint64) =
+        while uint64(getTime().toUnixFloat * 1000) < ms:
+          sleep(1)
+
+      sleepUntil(vu - 3_000) # so that the call's own limit is not reached
+      var code: Atomic[int]
+      code.store(-1)
+      var call: LogosAsyncCall
+      prepareClose(rb, route, call, code)
+      call.vtable.submit(addr call)
+      check waitUntil(
+        proc(): bool =
+          srv.requests.load == 2
+      )
+      check code.load == -1
+      sleepUntil(vu)
+      call.vtable.cancel(addr call)
+      check waitUntil(
+        proc(): bool =
+          code.load != -1
+      )
+      call.vtable.release(addr call)
+      check code.load in [ord(ecCancelled), ord(ecTransport)]
+      check waitUntil(
+        proc(): bool =
+          p.src.srcRouteForTests("c1", route).startsWith("revoked")
+      )
+      check rb.materializeCode(p, route) == ecNotAuthorised
+      let again = p.c1Rc.rcCall("close_route", closeReq(route))
+      check again.code == ecOk
+      check LogosNSRuntimeControlCloseRouteResponse.decode(again.bytes).tryGet.state.kind ==
+        LogosNSRuntimeControlRouteStateKind.Revoked
       rb.vtable.release(addr rb)
 
     test "[IMPL-DECISION G-TBD (a)] of two routes of one Open Admission association, an unanswered close_route ends its own: the other one, and the association, stay usable":

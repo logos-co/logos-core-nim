@@ -1933,6 +1933,11 @@ proc closeUnanswered(
   let sr = st.routes.getOrDefault((consumer, route))
   if sr == nil or sr.state != rtReady or sr.targetRuntime != targetRuntime:
     return
+  if sr.openAssocId != 0 and
+      st.openAssocsById.getOrDefault(sr.openAssocId).openAssocExpired():
+    # [SPEC RUNTIME §7.5, §9.3.9.2] Its admission ended, and that ends the route:
+    # `closeOpenAssoc` does it, which is under way or comes with the next tick.
+    return
   r.endRoute(st, sr, rtClosed)
   let k: CloseKey = (consumer, sr.consumerAttempt, targetRuntime)
   r.closeSent(st, k)
