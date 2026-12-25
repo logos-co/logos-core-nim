@@ -5966,6 +5966,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   route to a provider in another Runtime, through a facade or `connect_remote` (its record has no provider instance here),
   for a request refused because its access lists an interface's name, and for an event dropped because the module has no
   `publish-event` on the interface.
+  A **deny** on a module's contract stopped its interfaces' methods and events until 0.7.0, and stops none of them now.
+  One that was meant for an interface has to be repeated on the interface's root, before the allow there. The update
+  alone opens nothing, since nothing allows the interface yet. No diagnostic names such a deny.
 - **Preparations** (G562): a method of an interface is refused unless the entry names the interface as its contract. The
   note gives the root. Choosing the interface without being told would ask for a permission that nobody wrote.
 - **Two Runtimes of which one is older:** the wire is the same. The provider's Runtime decides for its own rules, so it is

@@ -388,6 +388,10 @@ A pattern covers a requested scope when everything the scope asks for is inside 
   methods and events too, so an `allow` on that contract without `access` gave them, and a `deny` on the
   interface did not stop it. Such an `allow` now gives the module's own methods and events. The policy still
   loads.
+  A `deny` on the module's contract stopped the interfaces' methods and events too, and now it stops none of
+  them. The update alone opens nothing, since no pattern allows the interface yet. Where such a `deny` was meant
+  for a method or an event of an interface, repeat it on the interface's root before you allow the interface.
+  No diagnostic names such a rule.
   *Where to look:* when a module calls a method of an interface, or subscribes to its event, on a route to
   the contract of another module of this Runtime, a diagnostic names the caller, the method or event, and
   the interface's root, which is the `contract` of the pattern to write. One line for a caller and an
