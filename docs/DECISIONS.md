@@ -5916,6 +5916,44 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   wait, with the source part late. After each, no note is left.
 - **Status:** built with fix round 513c.
 
+### G1425 — A route carries the contract it selected, and no interface which that contract implements
+- **Kind:** Reading (owner, 2026-12-25), replaces G394 r12 · **Specs:** RUNTIME l.411-420, l.878-886; TRANSPORT l.728,
+  l.1054-1069; INTERFACE l.3250-3257; CA l.249-256. **Report:** the review of the host app's bridge, whose rules name
+  one contract each.
+- **What was wrong:** a route that selected a module's own contract (the primary, or an earlier concrete one) also
+  carried the methods and events of every interface it implements. The spec gives a route the selected contract alone,
+  and a client of a whole module one route for each contract. Every decision about a route is asked under the root it
+  selected, so two things followed:
+  - **A deny on the interface was not asked for.** Neither was a missing allow, a grant's end or a retention rule on it.
+    An allow on the module's contract without a method list gave the interface's methods too, to a module of this
+    Runtime, to a consumer of an enrolled Runtime and to one without an enrollment. Every version from v0.1.0 to
+    v0.7.0-rc has it.
+  - **The payload commitment** of such a call was under the interface's root, while the session had selected another.
+- **Decision:** the names of a route are those that the document of its selected contract defines
+  (`routes.selectContract`, `selectContractFromSet`; `boundary.boundary` at both ends of a session). An interface's
+  method is METHOD_NOT_FOUND there, before the authority is asked, its event is no event of the contract, and a route's
+  access that lists either is INVALID_PARAMS. The interface has a route of its own, whose requests carry its root.
+- **What it opens:** a route to a module's own contract was refused as a whole when one of its interfaces marks a
+  payload, over a remote profile (G1354) and in a refc build (G277). It is made now, with the module's own methods.
+- **Unchanged:** `logos.schema` on such a route still answers with the interfaces' documents (INTERFACE l.3250-3257);
+  the contracts that `describe_provider` lists and a session may select; what a provider may publish.
+- **What an operator has to do:** a rule on a module's contract no longer covers its interfaces. A rule on the
+  interface's root does, and its events need `publish-event` there for the module (AUTHORITY-POLICY.md). Nothing refuses
+  the old policy, and a consumer reads METHOD_NOT_FOUND. So the Runtime writes one diagnostic for a consumer and an
+  interface, when the name it refused is declared by an interface of that contract; it remembers the last 64 it wrote
+  about. A name that no interface declares causes none, so nothing a caller made up is in the log. A remote consumer
+  causes none either: such a name ends at its session's boundary.
+- **Preparations** (G562): a method of an interface is refused unless the entry names the interface as its contract. The
+  note gives the root. Choosing the interface without being told would ask for a permission that nobody wrote.
+- **Two Runtimes of which one is older:** the wire is the same. The provider's Runtime decides for its own rules, so it is
+  the one to update. For a rule on a facade the consumer's own is enough.
+- **Tests:** `test_interface_routes` ([IMPL-DECISION G1425]): under the real authority, for the four consumers (direct,
+  local transport, an enrolled Runtime's, Open Admission's), the module's contract and an earlier one, with no rule, an
+  allow, and the same allow with a deny on the interface; an interface's event; an interface that marks a payload; the
+  diagnostic. Every case fails on the source before this row. `test_transport`, `test_routes`, `test_orchestration`,
+  and `test_remote_open_admission` for the consumer's Runtime.
+- **Status:** built for 0.7.0.
+
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
 - **Description:** a host shares an address space with module code, so what authority it may hold
@@ -6785,7 +6823,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - `extends` is an optional array of the host configuration (`lcn.app_module`, `lcn.app_declaration`) and of the stored
     record, refused when present and empty (l.1357), and written to the store only when non-empty (the G160 note).
 - **Decision, the views (`runtime/routes.nim`, `runtime/engine.nim`):**
-  - **r12 (R l.1347, l.869; IF l.202).** A route that selects an earlier contract gets that contract's declarations and,
+  - **r12 (R l.1347, l.869; IF l.202).** *Replaced by G1425 (2026-12-25): a route carries no interface but the one it
+    selects.* A route that selects an earlier contract gets that contract's declarations and,
     for an earlier concrete contract, the interfaces its own `_implements` selects (`interfacesOf`); an earlier interface
     gets itself only. It is what the primary route gets today (R l.869 is read as the plan's §2.3 notes); the primary's
     branch, which adds every interface of the binding, is not reused.
@@ -22962,6 +23001,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1396 | Without a daemon, `logosctl` looks beside the logosd that would start | IMPL | 5 |
 | G1397 | During a shutdown the changes of one pass share one state write | IMPL | 6 |
 | G1399 | An Open Admission and its routes end by one reading of the clocks | IMPL | 5 |
+| G1425 | A route carries the contract it selected, and no interface which that contract implements | Reading | 5 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1457 | A route that its own Runtime ends gives its handle the cause, also when the connection closes first | IMPL | 5 |
 | G1458 | Under refc, an entry on a foreign thread records the top of its own frame as the stack's bottom | IMPL | 12 |

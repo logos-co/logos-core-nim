@@ -367,6 +367,15 @@ A pattern covers a requested scope when everything the scope asks for is inside 
   schemas. `actions` must hold the requested action. `providers`, when present, must match the
   instance backing the requested provider. `access`, when present, must hold every requested method
   and event root; when absent, any.
+  **A pattern covers its own contract only, never an interface that the contract implements** (DECISIONS
+  G1425). To let a consumer use an interface of a module, write a pattern on the interface's root, beside
+  the one on the module's contract; `actions` with `publish-event` on that root, for the module itself,
+  lets it deliver the interface's events. A `deny` on an interface holds the same way: it refuses the
+  interface whatever is allowed on the module's contract. *A policy from before 0.7.0:* the Runtime let a
+  route to the module's contract carry the interfaces' methods and events too, so an `allow` on that
+  contract without `access` gave them, and a `deny` on the interface did not stop it. Such an `allow` now
+  gives the module's own methods and events. The policy still loads, and a call of an interface's method
+  without the new pattern is answered `LOGOS_ERR_METHOD_NOT_FOUND`.
 - **`runtime-control`.** Runtime Control methods and events, and the instances they target. An absent
   list is any; an empty list is none. **Two exceptions keep methods and events apart** (DECISIONS G701). A
   pattern that lists `events` and has no `methods` covers no method call, in an allow or a deny rule. In a

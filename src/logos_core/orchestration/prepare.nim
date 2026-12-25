@@ -487,8 +487,20 @@ proc methodRoot*(set: ContractSet, methodName: string): Result[Digest, string] =
   ## contract of its own. No fixture a Runtime serves can reach it in a refc
   ## build, which refuses every route to a contract that marks a payload
   ## (DECISIONS G277).
+  ## [IMPL-DECISION G1425] A method of an interface that the contract implements
+  ## is refused too: a route to the contract does not carry it, and a route to
+  ## the interface is one that the deployment has to name, here and in its rules.
   let m = findMethod(callSurface(set), methodName).valueOr:
     return err("no such method")
+  if m.contract != set.primary.root:
+    var root = ""
+    for b in m.contract:
+      root.add(toHex(int(b), 2).toLowerAscii)
+    return err(
+      "the method belongs to the interface " & root &
+        ", which a route to this contract does not carry: name it as the " &
+        "preparation's contract"
+    )
   if m.sensitiveRequest or m.sensitiveResponse:
     return err(MarkedText)
   let docs = set.documents

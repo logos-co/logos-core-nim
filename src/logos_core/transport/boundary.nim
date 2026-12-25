@@ -69,9 +69,9 @@ func reject(
 func boundary*(
     s: ContractSet, selected: Digest, prepared: seq[PlannedSet] = @[]
 ): Result[Boundary, string] =
-  ## [SPEC TRANSPORT §3.1, §8.1] The session's selected contract: the primary
-  ## concrete contract (its whole call surface), or one implemented interface
-  ## (only that interface's methods and events; never the provider's others).
+  ## [SPEC TRANSPORT §3.1, §8.1 l.1054-1069; G1425] The session's selected
+  ## contract, the primary concrete contract or one implemented interface: only
+  ## the methods and events it defines, never the provider's others.
   ## `prepared`: the prepared sets of a validator built from `s`, one per
   ## document (`plannedSets`), taken as they are; without them each document
   ## is prepared here.
@@ -88,23 +88,20 @@ func boundary*(
   else:
     for c in s.documents:
       b.sets.add(planned(schemaSetFor(c.model, s.context)))
+  var found = selected == s.primary.root
+  for c in s.interfaces:
+    if c.root == selected:
+      found = true
+  if not found:
+    return
+      err("the selected contract is neither the primary nor an implemented interface")
   let full = s.callSurface
-  if selected == s.primary.root:
-    b.surface = full
-  else:
-    var found = false
-    for c in s.interfaces:
-      if c.root == selected:
-        found = true
-    if not found:
-      return
-        err("the selected contract is neither the primary nor an implemented interface")
-    for m in full.methods:
-      if m.contract == selected:
-        b.surface.methods.add(m)
-    for e in full.events:
-      if e.contract == selected:
-        b.surface.events.add(e)
+  for m in full.methods:
+    if m.contract == selected:
+      b.surface.methods.add(m)
+  for e in full.events:
+    if e.contract == selected:
+      b.surface.events.add(e)
   ok(b)
 
 func withAccess*(

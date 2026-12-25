@@ -4566,19 +4566,14 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       )
       return true
     # [SPEC §3.12; Fable §1] Defence-in-depth marked-method refusal BEFORE
-    # opening any TLS session or offering the ticket.
+    # opening any TLS session or offering the ticket. The route's own contract
+    # only, as `selectContractFromSet` (G1425).
     var sel = SelectedContract(root: expectedRoot, module: sr.descProvider)
     for meth in set.primary.model.methods:
       let bare = bareMethodName(meth.name, set.primary.model.namespace)
       sel.methods[bare] = declarationRoot(set.primary.model, meth)
       if meth.sensitiveRequest or meth.sensitiveResponse:
         sel.sensitive[bare] = (meth.sensitiveRequest, meth.sensitiveResponse)
-    for iface in set.interfaces:
-      for meth in iface.model.methods:
-        let bare = bareMethodName(meth.name, iface.model.namespace)
-        sel.methods[bare] = declarationRoot(iface.model, meth)
-        if meth.sensitiveRequest or meth.sensitiveResponse:
-          sel.sensitive[bare] = (meth.sensitiveRequest, meth.sensitiveResponse)
     let routeProfile = if sr.descProfile.len > 0: sr.descProfile else: RemoteTlsTcp
     if refusesMarked(routeProfile, sr.access, sel):
       answer(

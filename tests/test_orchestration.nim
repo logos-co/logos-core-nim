@@ -22,6 +22,7 @@ from ../src/logos_core/runtime/rcevents import setRcDrainDelayForTests
 import ../src/logos_core/orchestration
 import ../src/logos_core/orchestration/[accounting, prepare, testhooks]
 import logos_sdk_common/contracts/rc_arms, logos_sdk/kit/rcclient
+import logos_sdk_common/base/hex
 import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/accept
 import ../src/logos_core/loader/contract
@@ -1470,6 +1471,23 @@ stopper_marked.secret_response = {
     let root = methodRoot(set, "prepare").tryGet
     check root != default(Digest)
     check root == methodRoot(acceptContractSet(marked).tryGet, "prepare").tryGet
+
+  test "[IMPL-DECISION G1425] the method: one of an interface that the contract implements is refused with the interface's root, and taken when the preparation names the interface":
+    const iface =
+      "_interface = \"settle\"\n\nsettle.now_request = {}\nsettle.now_response = {}\n"
+    let
+      settle = acceptContractSet(iface).tryGet
+      hex = toHex(settle.primary.root)
+      module = acceptContractSet(
+        "_module = \"stopper_settling\"\n_implements = [h'" & hex & "']\n\n" &
+          "stopper_settling.prepare_request = {}\nstopper_settling.prepare_response = {}\n",
+        [iface],
+      ).tryGet
+    check methodRoot(module, "prepare").isOk
+    check methodRoot(module, "now").error ==
+      "the method belongs to the interface " & hex &
+      ", which a route to this contract does not carry: name it as the preparation's contract"
+    check methodRoot(settle, "now").isOk
 
   test "[IMPL-DECISION G562] the instance's entry wins over its module's; P5 lists each entry's methods":
     let es =

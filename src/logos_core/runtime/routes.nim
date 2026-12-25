@@ -7,9 +7,10 @@
 ## orders every change to it on the Runtime thread.
 ##
 ## The selected contract is resolved from the provider's validated call
-## surface (INTERFACE §2.6): the primary concrete contract exposes the methods
-## and events of the primary document and of every implemented interface, an
-## implemented interface exposes only its own (the same rule as the Transport
+## surface (INTERFACE §2.6), and exposes the methods and events that its own
+## document defines, whichever contract it is: a provider's interface is
+## selected by a route of its own, never through the contract that implements
+## it (RUNTIME l.878; DECISIONS G1425; the same rule as the Transport
 ## boundary, `transport/boundary.nim`). An access list item is the schema
 ## subtree root of a method or event declaration under that contract
 ## (COMMITMENT §9.2 `declarationRoot`); a method list may also hold the root of
@@ -238,11 +239,12 @@ func selectContract*(
   ## [SPEC RUNTIME §4.2, §9.3 l.2846-2848] The contract `root` selects on a
   ## provider with the validated binding `b`: its primary concrete contract,
   ## one implemented interface or one earlier contract it extends, else none.
+  ## [SPEC RUNTIME l.411-420, l.878-886; IMPL-DECISION G1425] Only that
+  ## contract's own methods and events: every decision about the route is asked
+  ## under its root, so an interface's would pass by the rules on the interface.
   var s = SelectedContract(root: root, module: b.module, wellKnown: wellKnownRoots(ctx))
   if b.primary.isSome and b.primary.get.root == root:
     s.addContract(b.primary.get)
-    for i in b.interfaces:
-      s.addContract(i)
     return Opt.some(s)
   for i in b.interfaces:
     if i.root == root:
@@ -250,13 +252,9 @@ func selectContract*(
       return Opt.some(s)
   for e in b.extends:
     if e.root == root:
-      # [SPEC RUNTIME §8 l.1347; INTERFACE §1.2 l.202; G394 r12] Only that
-      # contract's methods and events: an earlier concrete contract with the
-      # interfaces its own `_implements` selects (as the primary above, R
-      # l.869 noted in the plan's §2.3), an earlier interface alone.
+      # [SPEC RUNTIME §8 l.1347; INTERFACE §1.2 l.202; G1425] The same for an
+      # earlier contract.
       s.addContract(e)
-      for i in b.interfacesOf(e):
-        s.addContract(i)
       return Opt.some(s)
   Opt.none(SelectedContract)
 
@@ -264,11 +262,35 @@ func selectContractFromSet*(
     set: ContractSet, root: Digest, module: string, ctx: SchemaContext
 ): SelectedContract =
   ## [G416] Builds a `SelectedContract` from the validated `logos.schema_response`
-  ## of a remote route's materialization input.
+  ## of a remote route's materialization input: the selected contract is the
+  ## set's primary, and the interfaces in it are no part of the route (G1425).
   result = SelectedContract(root: root, module: module, wellKnown: wellKnownRoots(ctx))
   result.addContract(set.primary)
-  for i in set.interfaces:
-    result.addContract(i)
+
+func declaringInterface*(
+    b: ModuleBinding, selected: Digest, name: string, event = false
+): Opt[Digest] =
+  ## [IMPL-DECISION G1425] The interface that declares the method (its bare name)
+  ## or the event `name`, among those that the contract `selected` of the
+  ## provider implements; none when `selected` is an interface itself.
+  var c = b.primary
+  if c.isNone or c.get.root != selected:
+    c = Opt.none(Contract)
+    for e in b.extends:
+      if e.root == selected:
+        c = Opt.some(e)
+  if c.isNone:
+    return Opt.none(Digest)
+  for i in b.interfacesOf(c.get):
+    if event:
+      for e in i.model.events:
+        if e.name == name:
+          return Opt.some(i.root)
+    else:
+      for m in i.model.methods:
+        if bareMethodName(m.name, i.model.namespace) == name:
+          return Opt.some(i.root)
+  Opt.none(Digest)
 
 func methodRoot*(s: SelectedContract, bare: string): Opt[Digest] =
   ## The declaration root of a method the contract exposes, or of a

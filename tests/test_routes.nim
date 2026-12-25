@@ -1429,7 +1429,7 @@ suite "run.routes: earlier contracts a provider extends (RUNTIME §8 l.1340-1347
     check relayCalls.load == before + 3
     e.finish()
 
-  test "[TXT-0551] a route to an earlier view resolves only that contract's methods: A1 does not know the method it drops, and only a view whose contract selects the interface has its method (RUNTIME l.1347; INTERFACE l.202)":
+  test "[TXT-0551] a route to an earlier view resolves only that contract's methods: A1 does not know the method it drops, and no concrete contract has the method of the interface it implements (RUNTIME l.878, l.1347; INTERFACE l.202; G1425)":
     let e = fixtureEngine(config(extra = @[relayStatic()]))
     discard e.started(relayRecord(), "r")
     let (_, rc) = e.startClient()
@@ -1438,17 +1438,36 @@ suite "run.routes: earlier contracts a provider extends (RUNTIME §8 l.1340-1347
     var (c2, a2) = rc.relayHandle("a2", relayA2Root)
     require cb == ecOk and c1 == ecOk and c2 == ecOk
     check b.raw("reset", empty).code == ecOk
-    check b.raw("ping", empty).code == ecOk
+    check b.raw("ping", empty).code == ecMethodNotFound
     check a1.raw("reset", empty).code == ecMethodNotFound
-    check a1.raw("ping", empty).code == ecOk
+    check a1.raw("ping", empty).code == ecMethodNotFound
     check a1.raw("read", readParams(1)).code == ecOk
     check a2.raw("reset", empty).code == ecOk
     check a2.raw("ping", empty).code == ecMethodNotFound
     check a2.raw("read", readParams(1)).code == ecOk
+    var (cp, p) = rc.relayHandle("p", pulseRoot)
+    require cp == ecOk
+    check p.raw("ping", empty).code == ecOk
+    check p.raw("read", readParams(1)).code == ecMethodNotFound
+    p.release()
     b.release()
     a1.release()
     a2.release()
     e.finish()
+
+  test "[IMPL-DECISION G1425] a consumer's side of a remote route, which has only the construction input, reads the selected contract alone in it, and not the interface whose document it holds":
+    for (root, own, other) in [
+      (relayRoot, "read", "ping"),
+      (relayA1Root, "read", "ping"),
+      (pulseRoot, "ping", "read"),
+    ]:
+      let set = acceptSchemaResponse(relaySchema(root), root).tryGet
+      check set.interfaces.len == (if root == pulseRoot: 0 else: 1)
+      let s = selectContractFromSet(set, root, RelayModule, set.context)
+      check s.root == root
+      check s.methodRoot(own).isSome
+      check s.methodRoot(other).isNone
+      check s.isWellKnown("schema") # `logos.schema`, on every route
 
   test "[IFC-0958] logos.schema on a route to an earlier view answers that contract's own documents, never the extending contract's (INTERFACE l.203, l.3227-3234; RUNTIME l.432-434)":
     let e = fixtureEngine(config(extra = @[relayStatic()]))

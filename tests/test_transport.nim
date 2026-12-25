@@ -1828,7 +1828,9 @@ suite "trn.request: calls and payload commitments (TRANSPORT §4.1, §4.2, §8.3
     let r2 = sent(callee2.receive(rawRequest(0, "nope", garbage, PayloadCommitment())))
     check r2[0].response.failure.code == ecMethodNotFound
     let full = boundary(sensor, sensor.primary.root).get
-    check full.knowsMethod("configure") and full.knowsMethod("snapshot")
+    # [G1425] The module's own contract is no exception: the interface that it
+    # implements is another contract of the provider (TRANSPORT l.1050).
+    check full.knowsMethod("configure") and not full.knowsMethod("snapshot")
     check boundary(sensor, root).isErr
 
   test "[TRN-0091] logos.schema is committed under the common schema and answered by the boundary":
@@ -2078,7 +2080,10 @@ suite "trn.subscribe: subscriptions (TRANSPORT §5.1)":
       b = boundary(watcher, watchRoot).get
     check b.knowsEvent("watch.tick_event")
     check not b.knowsEvent("watcher.alarm_event")
-    check boundary(watcher, watcher.primary.root).get.knowsEvent("watcher.alarm_event")
+    # [G1425] And the module's own contract has its own event alone.
+    let own = boundary(watcher, watcher.primary.root).get
+    check own.knowsEvent("watcher.alarm_event")
+    check not own.knowsEvent("watch.tick_event")
     var callee = calleeConn(b)
     let r = sent(callee.receive(subscribeMsg(1, "watcher.alarm_event")))[0]
     check r.subscriptionResult.id == 1

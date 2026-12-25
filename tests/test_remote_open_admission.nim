@@ -1869,6 +1869,34 @@ when defined(posix) or defined(windows):
       let dialed = srv.accepts.load
       check rb.materializeCode(p, route, vaultRoot, schema) == ecInvalidParams
       check srv.accepts.load == dialed
+      # [IMPL-DECISION G1425] A contract whose interface marks the method, and
+      # which marks none itself: a route to it carries no method of the interface,
+      # so the provider is dialed.
+      const sealed =
+        "_interface = \"seal\"\n_sensitive = [\"seal.open_request\"]\n\n" &
+        "seal.open_request = {\n  key: bstr .size (1..32),\n}\nseal.open_response = {}\n"
+      var hex = ""
+      for b in acceptContractSet(sealed).tryGet.primary.root:
+        hex.add(toHex(int(b), 2).toLowerAscii)
+      let
+        plainSet = acceptContractSet(
+          "_module = \"plain\"\n_implements = [h'" & hex & "']\n\n" &
+            "plain.look_request = {}\nplain.look_response = {}\n",
+          [sealed],
+        ).tryGet
+        plainRoot = plainSet.primary.root
+        second = rcCall(
+          addr rb, "establish_route", p.establishReq(OpenMeterId, "k2", plainRoot)
+        )
+      require second.code == ecOk
+      let plainRoute =
+        LogosNSRuntimeControlEstablishRouteResponse.decode(second.bytes).tryGet.routes[
+          0
+        ].route
+      check rb.materializeCode(
+        p, plainRoute, plainRoot, encodeCbor(schemaResponse(plainSet, plainRoot).tryGet)
+      ) != ecInvalidParams
+      check srv.accepts.load > dialed
       rb.vtable.release(addr rb)
 
     test "[TRN-0484] [TRN-0485] [SPEC TRANSPORT §8.4.3.4] [PLAN-C3] constant-time exporter proof verified BEFORE one-time route_ticket redemption (bad proof does not consume ticket; valid proof redeems it once)":

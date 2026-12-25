@@ -830,6 +830,8 @@ type
       ## [IMPL; G1357] those about consumers without an enrollment, who cause them at
       ## will: they drop one another only
     openLog: OpenLog ## which of them are lines of their own, and the count
+    interfaceNotes: Deque[(string, Digest)]
+      ## [G1425] the last consumers and interfaces `noteInterface` wrote about
     diagnosed: uint64
       ## [I95 amended 2026-11-16] diagnostics recorded since start, of both kinds
     store: Store ## [IMPL] the persistent state; in memory without `storeDir`
@@ -1058,6 +1060,7 @@ type
 
 const
   MaxPasses = 8 ## [IMPL] handler passes per operation; more is an evaluation failure
+  MaxInterfaceNotes = 64 ## [IMPL; G1425] what `noteInterface` remembers it wrote
   ReauthBatch = 64
     ## [IMPL; S8b-2 interim] route re-authorizations evaluated at once after
     ## a notice, the rest queued, so they never fill the ordinary lane's queue
@@ -1438,6 +1441,37 @@ proc diagnoseOf(
     st.diagnoseOpen(news, cause, text, warn = warn)
   else:
     st.diagnose(text, warn)
+
+func digestText(d: openArray[byte]): string =
+  ## A digest's lowercase hex, for a diagnostic line.
+  for b in d:
+    result.add(toHex(int(b), 2).toLowerAscii)
+
+proc noteInterface(st: State, r: Route, name: string, event = false) =
+  ## [IMPL-DECISION G1425] Why the method or event `name`, which the contract of
+  ## `r` does not define, was refused, when an interface which that contract
+  ## implements declares it: it needs a route to the interface, and a rule on it.
+  ## Written once for a consumer and an interface, as long as `MaxInterfaceNotes`
+  ## others do not follow, and only for a declared name, so nothing that a caller
+  ## made up is in it. A consumer in another Runtime writes none: such a name ends
+  ## at its session's boundary.
+  if r.consumer.isRemoteConsumer:
+    return
+  let p = st.instances.getOrDefault(r.providerInstance)
+  if p.isNil or p.realization.isNil:
+    return
+  let i = p.realization.contracts.declaringInterface(r.selected.root, name, event)
+  if i.isNone or (r.consumer, i.get) in st.interfaceNotes:
+    return
+  while st.interfaceNotes.len >= MaxInterfaceNotes:
+    # Nim 2.2.14 leaks the result of a call that is alone in a `while`.
+    discard st.interfaceNotes.popFirst()
+  st.interfaceNotes.addLast((r.consumer, i.get))
+  st.diagnose(
+    r.consumer & " was refused " & name & " on a route to " & p.id &
+      ": it belongs to the interface " & digestText(i.get) &
+      ", which needs a route of its own and a rule that allows it"
+  )
 
 func moduleText(f: Failure): bool =
   ## [I95 amended 2026-11-16, G796] Whether `f`'s reason is text a module gave
@@ -13860,11 +13894,6 @@ func registered(st: State): HashSet[string] =
   for reg in st.cfg.statics:
     result.incl(reg.binding)
 
-func digestText(d: openArray[byte]): string =
-  ## A digest's lowercase hex, for a diagnostic line.
-  for b in d:
-    result.add(toHex(int(b), 2).toLowerAscii)
-
 proc reconcile(st: State, configured: seq[BootstrapInstance]): Opt[EngineError] =
   ## [IMPL-DECISION G160 (TF-08)] The configured instances against the
   ## retained ones, all checked before any is changed. A retired id is
@@ -15022,6 +15051,7 @@ proc linkAdmits(
   else:
     st.expireIfDue(r)
   if r.selected.methodRoot(bare).isNone:
+    st.noteInterface(r, bare)
     refuse(ecMethodNotFound, "unknown method " & bare)
   if not r.allowsMethod(bare):
     refuse(ecNotAuthorised, "the method is outside the route's access")
@@ -16176,6 +16206,7 @@ proc admit(st: State, q: Request) =
   st.expireIfDue(r)
   let declaration = r.selected.methodRoot(q.bare)
   if declaration.isNone:
+    st.noteInterface(r, q.bare)
     q.reply.answerError(ecMethodNotFound, "unknown method " & q.bare)
     return
   if not r.allowsMethod(q.bare):
@@ -16449,6 +16480,7 @@ proc subscribe(st: State, q: Request) =
   st.expireIfDue(r)
   let declaration = r.selected.eventRoot(q.bare)
   if declaration.isNone:
+    st.noteInterface(r, q.bare, event = true)
     q.reply.answerError(
       ecNotAuthorised, q.bare & " is not an event of the selected contract"
     )
@@ -16773,6 +16805,7 @@ proc linkSubscribeRefusal(
   else:
     st.expireIfDue(r)
   if r.selected.eventRoot(q.bare).isNone:
+    st.noteInterface(r, q.bare, event = true)
     refuse(ecNotAuthorised, q.bare & " is not an event of the selected contract")
   if q.bare in [GrantChangedName, PolicyChangedName] and
       st.isAuthorityContract(r.selected):

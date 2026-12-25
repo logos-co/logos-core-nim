@@ -1649,6 +1649,9 @@ lcn_orchestrator.override = {
     until its undo, the instance's next stop preparation, a shutdown phase, or the moment the module
     sees the stop; a shutdown phase's until `endPreparation`, the next phase, or quiescing's limit.
     So `undoPreparation` and `endPreparation` take no entries.
+  - **A method of an interface** that the module implements needs that interface as the entry's
+    `contract`. Without it the preparation is `failed`, and its note gives the interface's root to write
+    there (DECISIONS G1425).
   - **What it needs from the policy** (`preparationNeeds(entries)`), on the contract an entry names
     (else the instance's primary one): `discover`, for `describe_provider`, in a rule that names no
     providers (the request names none, CA l.249-256); and `establish_route` and `call` on that
