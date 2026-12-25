@@ -5318,21 +5318,24 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       r.closeOpenAssoc(
         st, a, ecNotAuthorised, "the target Runtime is no longer trusted", flOwn
       )
+    # [IMPL-DECISION G1457] Every ready route of such a target, also one that the
+    # engine ends by itself: it does not know those that were never opened.
+    var withdrawn: seq[RemoteSourceRoute]
     for sr in st.routes.values:
       if sr.state == rtReady and sr.openAssocId == 0 and
           sr.targetRuntime notin st.enrolled:
-        # [IMPL-DECISION G1457] The engine ends the routes it knows by itself, and
-        # it does not know those that were never opened.
-        r.endRoute(st, sr, rtRevoked)
-        if r.engineStarted:
-          r.postEngine(
-            EngineJob(
-              consumer: sr.consumer,
-              attempt: sr.consumerAttempt,
-              route: sr.routeId,
-              closeCode: ecNotAuthorised,
-            )
+        withdrawn.add(sr)
+    for sr in withdrawn:
+      r.endRoute(st, sr, rtRevoked)
+      if r.engineStarted:
+        r.postEngine(
+          EngineJob(
+            consumer: sr.consumer,
+            attempt: sr.consumerAttempt,
+            route: sr.routeId,
+            closeCode: ecNotAuthorised,
           )
+        )
   of smEndAttempt:
     let consumer = m.textA
     let attempt = m.textB

@@ -1564,6 +1564,8 @@ proc runtimeUpdateRemoteTrust*(
   ## of one part (the authority, the engine) is reported once every part was
   ## told: the others apply the new trust, and what the failed one still holds
   ## admits nothing they refuse. The caller must not go back to the old trust.
+  ## Nor may it let two calls overlap: the parts are told one after the other,
+  ## and could end with different trust.
   if rt == nil:
     return err(engineError(ecInvalidParams, "runtime is null"))
   let msg = LcnRchMessage.decode(snapshot).valueOr:

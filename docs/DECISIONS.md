@@ -5433,6 +5433,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   the engine and the listeners, in that order, and returns the first error after all were told. An error means that a
   part did not take the new trust, never that the old one is still in force. The host must not push the old snapshot
   again.
+- **One call at a time.** A host must not let two calls overlap: the parts are told one after the other, and could end
+  with different lists. logosd holds its reloader's lock over the whole reload.
 - **Why it is safe:** the listeners refuse a revoked peer's handshake and close its connections. An authority that still
   counts that Runtime as enrolled has nobody to decide for, and a peer it does not know yet is refused by it.
 - **Limit:** when the call returns, the authority and the engine have applied the update. The inbound Runtime Control,
@@ -5875,14 +5877,15 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **The trust in a target ends** (`runtimeUpdateRemoteTrust`). The engine itself revokes its routes to each Runtime that
   the new trust leaves out (`authority-revoked`), under Mutual Enrollment and Open Admission alike, and only then does
   the update reach the processes that close the connections. It waits for nothing in the source part, which can be late
-  (`updateRemoteEnrolled`). A route that is just being opened is refused before its ticket is offered (`enterSrcRoute`),
-  and the source ends those that were never opened, which the engine does not know.
+  (`updateRemoteEnrolled`). A route that is just being opened is refused before its ticket is offered (`enterSrcRoute`).
+  The source part ends every ready route of such a target too, whether the engine knows it or not: one that was never
+  opened it does not.
   - **What it changes for an enrolled target:** before, its handles got no cause, and its routes stayed `ready` and could
     be renewed when the enrollment came back. Now they have ended for good, and the consumer needs a new one, which a
     route lease makes by itself (common's `ROUTE-LEASE.md`, R4).
   - **The code is required, the end of the route is a reading.** The withdrawal is a cause that the source knows, so the
-    handles say NOT_AUTHORISED (l.1274-1275; INTERFACE l.1457-1460). That the route ends with its sessions no sentence
-    says for this case. It is the better reading: a target that is not enrolled MUST NOT be used for remote routes
+    handles say NOT_AUTHORISED (l.1271, l.1274-1275; INTERFACE l.1457-1460). That the route ends with its sessions no
+    sentence says for this case. It is the better reading: a target that is not enrolled MUST NOT be used for remote routes
     (l.1701-1702) and its record permits no session (l.2738), while `ready` means usable (l.3177); routes whose provider
     is no longer usable are revoked or failed (l.3360); and enrollment is among the rules that reach the route itself
     (l.3584).
@@ -5910,7 +5913,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   connection, and with the whole source part late, while the target process closes the connection. `test_remote_inproc`,
   through `runtimeUpdateRemoteTrust`: an enrolled target with newer active records, then without its enrollment, and with
   it again. The opening races of `test_remote_source` and `test_hosted_routes`: the end of the enrollment during each
-  wait. After each, no note is left.
+  wait, with the source part late. After each, no note is left.
 - **Status:** built with fix round 513c.
 
 ### G267 — Authority with a hosted module
@@ -18041,12 +18044,17 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   - **No distance is added** to a local's address: no distance is right for every frame.
 - **Extent.** The fault is as old as the entry itself (I71, 2026-11-11), so every release up to core's `v0.7.0-rc` and
   common's `v0.2.0-rc` has it. The core, logosd and the hosts we publish are orc and never ran it. The storage and
-  delivery modules are refc; their exported entries hold no such local (by reading).
+  delivery modules are refc and need no patch: their exported entries hold no such local. That was read in the source
+  and checked in the built libraries for Linux (x86-64) and Android (arm64, x86-64), where nothing that holds one is
+  inlined into an entry; the libraries for macOS and iOS come from the same source and were not looked at. Two failure
+  texts are the exceptions. One is an entry's own for a null argument, which a host must not pass. The other is that of a
+  completion that failed, in delivery alone, which calls other modules: `onCompleteCb` of the Nim SDK
+  (`codegen/consumert.nim` l.1525-1528) copies it and wipes it, and neither step allocates.
 - **Tests:** common's `test_entry` ([DECISIONS G1458]), on Android and iOS too: a thread that C started enters by
   `bindingEnter`, `{.lcnCallback.}` and `{.lcnModuleThread.}`, collects, and compares what its own frame held. It is
   built with the stack protector, which puts arrays above such a local, so the fault shows whatever flags a program is
   built with. The core's is G1457's hosted case under refc.
-- **Status:** built with fix round 513c.
+- **Status:** built with fix round 513c, in common; the core has it from this round's relock on.
 
 ### G466 — Fresh threads in tests: the probe, `freshthread`, and the first delivery on a new thread
 - **Kind:** IMPL · **Specs:** planning's rulings 4 and 5 (Fable's (d1), then (d2)).

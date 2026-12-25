@@ -244,6 +244,8 @@ when defined(posix) or defined(windows):
       setLateCloseMsForTests(0)
       control.muteClose.store(false)
     of ocUntrusted:
+      # The source part acts on it after everything else (G1457).
+      setLateTrustMsForTests(300 * Slow)
       p.srcRsrc.updateTrust(@[])
       expect p.src.updateRemoteEnrolled(@[], @[]).isOk,
         "the Runtime did not hear of it"
@@ -262,6 +264,8 @@ when defined(posix) or defined(windows):
         o.call()
       else:
         (code, false)
+    if change == ocUntrusted:
+      setLateTrustMsForTests(0)
     let again = change == ocExtended and life.tooSoon
     let offers1 = first.ticketOffers.load - offered1
     let offers2 = second.ticketOffers.load - offered2
