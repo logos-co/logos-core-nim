@@ -2519,7 +2519,7 @@ when defined(posix) or defined(windows):
       )
       (ErrorCode(r.code), (if r.message == nil: "" else: $r.message))
 
-    test "[TRN-0378] [TRN-0379] an enrolled Runtime is admitted and served while more strangers than there are workers wait for an authority that does not answer them, and a Hello that was refused meanwhile is not evaluated any more":
+    test "[TRN-0378] [TRN-0379] an enrolled Runtime is admitted and served while more strangers than there are workers wait for an authority that does not answer them, and a Hello that waits is not evaluated any more once the Runtime knows that its connection is gone":
       resetFake()
       let mutualPort = freePort()
       putEnv("LCN_REMOTE_TEST_VERDICT_MS", $(3_000 * Slow))
@@ -2530,7 +2530,8 @@ when defined(posix) or defined(windows):
         p.close()
       setScript(rule(vHang, "admission"))
       hold()
-      # `remoterc.nim` has eight workers for all connections.
+      # `remoterc.nim` has eight workers for all connections, four of them for
+      # strangers.
       var strangers: seq[tlsstream.TlsStream]
       for _ in 1 .. 12:
         strangers.add(p.sentOpenHello())
@@ -2568,10 +2569,17 @@ when defined(posix) or defined(windows):
       waitFor s.close()
 
       # No Hello waits longer than the verdict limit. Of the twelve only the four
-      # that had a worker are decided after it.
+      # that had a worker are decided after it. The listener's process refuses the
+      # others before it tells the Runtime that they are gone; a worker that
+      # became free in between would take one, so the authority is silent until
+      # the Runtime has dropped them all.
       for x in strangers:
         check x.openAnswer().get.kind == mkProtocolError
         waitFor x.close()
+      check waitUntil(
+        proc(): bool =
+          openWaitingForTests() == 0
+      )
       release()
       let again = p.sentOpenHello()
       check again.openAnswer().get.kind == mkHello

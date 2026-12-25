@@ -269,6 +269,7 @@ when defined(lcnTestHooks):
     holdAdmitted: Atomic[bool]
     heldAdmitted: Atomic[int]
     mostHeld: Atomic[int]
+    openWaiting: Atomic[int]
 
   proc setCloseRouteDelayForTests*(ms: int) =
     ## [IMPL; G573] Each `close_route` a forwarded consumer sends here waits
@@ -289,6 +290,10 @@ when defined(lcnTestHooks):
     ## [IMPL; G1358] The most one Open Admission connection held here (`Conn.held`)
     ## since the last call.
     mostHeld.exchange(0)
+
+  proc openWaitingForTests*(): int =
+    ## [IMPL] The jobs of Open Admission connections that wait for a worker.
+    openWaiting.load
 
   proc awaitAdmittedForTests() =
     heldAdmitted += 1
@@ -505,6 +510,8 @@ proc queue(r: RemoteRc, j: sink Job) =
   if j.open:
     if r.openBusy >= r.engine.limits.openControlWorkers:
       r.openWaiting.addLast(j)
+      when defined(lcnTestHooks):
+        openWaiting.store(r.openWaiting.len)
       return
     inc r.openBusy
   r.give(j)
@@ -517,6 +524,8 @@ proc served(r: RemoteRc, m: Inbox) =
     while r.openWaiting.len > 0 and r.openBusy < r.engine.limits.openControlWorkers:
       inc r.openBusy
       r.give(r.openWaiting.popFirst())
+      when defined(lcnTestHooks):
+        openWaiting.store(r.openWaiting.len)
 
 proc forget(r: RemoteRc, k: ConnKey) =
   ## Connection `k` is gone: what waits here for it is not begun, so that
@@ -531,6 +540,8 @@ proc forget(r: RemoteRc, k: ConnKey) =
       else:
         rest.addLast(move j)
     r.openWaiting = move rest
+    when defined(lcnTestHooks):
+      openWaiting.store(r.openWaiting.len)
 
 proc send(r: RemoteRc, run: uint64, msgs: varargs[LcnRchMessage]) =
   r.sup.post(run, msgs)

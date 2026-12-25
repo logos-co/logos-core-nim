@@ -2145,7 +2145,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     Admission listeners. No byte extends it. Past it the connection is closed without a ProtocolError.
   - **The Runtime's verdict:** 90 s (`VerdictWaitMs`), longer than an authority evaluation can take (60 s at most, and
     the wait for a worker). A shorter bound would cut honest peers whenever the authority is slow. Past it the
-    connection is closed, and an admission that comes later is dropped with it.
+    connection is closed, and an admission that comes later is dropped with it. An evaluation may also begin after the
+    listener's refusal, for as long as the notice of the closed connection is on its way to the Runtime; its admission
+    ends with that notice, and the peer never has it [SPEC RUNTIME §9.3.9.1, l.2980 at `513c8faa`].
   - **The code at that limit** is MODULE_ERROR, since the check could not be completed. The Hello of an Open Admission
     Control connection alone gets the uniform NOT_AUTHORISED; the listener tells it by the Hello's module name.
 - **Limit:** this implementation's own caller waits `handshake_timeout_ms` for the answer, 10 s by default. The 90 s
