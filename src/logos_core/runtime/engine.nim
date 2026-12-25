@@ -328,6 +328,8 @@ type
       ## this run's registration does not supply with its retained facts
       ## (`staticMismatches`): never realized in this run
     pending: bool ## [IMPL] a committed change not yet written, so not yet exposed (I82)
+    interfaceNotes: seq[Digest]
+      ## [G1425] the interfaces `noteInterface` wrote a line about for this consumer
     shown: InstanceView ## the view last exposed, which observers see while `pending`
     awaitsWrite: bool
       ## [G1397] its changes wait for a shared write (`State.waiting`), which has
@@ -830,8 +832,6 @@ type
       ## [IMPL; G1357] those about consumers without an enrollment, who cause them at
       ## will: they drop one another only
     openLog: OpenLog ## which of them are lines of their own, and the count
-    interfaceNotes: Deque[(string, Digest)]
-      ## [G1425] the last consumers and interfaces `noteInterface` wrote about
     diagnosed: uint64
       ## [I95 amended 2026-11-16] diagnostics recorded since start, of both kinds
     store: Store ## [IMPL] the persistent state; in memory without `storeDir`
@@ -1060,7 +1060,7 @@ type
 
 const
   MaxPasses = 8 ## [IMPL] handler passes per operation; more is an evaluation failure
-  MaxInterfaceNotes = 64 ## [IMPL; G1425] what `noteInterface` remembers it wrote
+  MaxInterfaceNotes = 8 ## [IMPL; G1425] lines `noteInterface` writes for an instance
   ReauthBatch = 64
     ## [IMPL; S8b-2 interim] route re-authorizations evaluated at once after
     ## a notice, the rest queued, so they never fill the ordinary lane's queue
@@ -1451,22 +1451,20 @@ proc noteInterface(st: State, r: Route, name: string, event = false) =
   ## [IMPL-DECISION G1425] Why the method or event `name`, which the contract of
   ## `r` does not define, was refused, when an interface which that contract
   ## implements declares it: it needs a route to the interface, and a rule on it.
-  ## Written once for a consumer and an interface, as long as `MaxInterfaceNotes`
-  ## others do not follow, and only for a declared name, so nothing that a caller
-  ## made up is in it. A consumer in another Runtime writes none: such a name ends
-  ## at its session's boundary.
-  if r.consumer.isRemoteConsumer:
+  ## One line for an interface, at most `MaxInterfaceNotes` for a module instance,
+  ## so that no module fills the log, and only for a declared name, so nothing that
+  ## a caller made up is in it. A consumer in another Runtime has no instance here
+  ## and writes none: such a name ends at its session's boundary.
+  let c = st.instances.getOrDefault(r.consumer)
+  if c.isNil or c.interfaceNotes.len >= MaxInterfaceNotes:
     return
   let p = st.instances.getOrDefault(r.providerInstance)
   if p.isNil or p.realization.isNil:
     return
   let i = p.realization.contracts.declaringInterface(r.selected.root, name, event)
-  if i.isNone or (r.consumer, i.get) in st.interfaceNotes:
+  if i.isNone or i.get in c.interfaceNotes:
     return
-  while st.interfaceNotes.len >= MaxInterfaceNotes:
-    # Nim 2.2.14 leaks the result of a call that is alone in a `while`.
-    discard st.interfaceNotes.popFirst()
-  st.interfaceNotes.addLast((r.consumer, i.get))
+  c.interfaceNotes.add(i.get)
   st.diagnose(
     r.consumer & " was refused " & name & " on a route to " & p.id &
       ": it belongs to the interface " & digestText(i.get) &

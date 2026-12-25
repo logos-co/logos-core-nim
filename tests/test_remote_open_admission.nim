@@ -1122,9 +1122,11 @@ when defined(posix) or defined(windows):
       res: LogosNSRuntimeControlOpenAdmissionResult,
       routeId: string,
       root: seq[byte],
+      access: LogosNSRuntimeControlRouteAccess,
       lie: OpenLie,
   ): LogosNSRuntimeControlRouteRecord =
-    ## The route of admission `res`, with what `lie` names wrong in it.
+    ## The route of admission `res`, with the access asked for, whatever it lists,
+    ## and with what `lie` names wrong in it.
     const OtherRuntime = "11111111-2222-4333-8444-555555555555"
     var admission = res.admission
     if lie == olConsumer:
@@ -1166,6 +1168,7 @@ when defined(posix) or defined(windows):
       state:
         LogosNSRuntimeControlRouteState(kind: LogosNSRuntimeControlRouteStateKind.Ready),
       expected_contract: Opt.some(SchemaCommitment(schema_root: root)),
+      access: access,
       expires_at: Opt.some(res.valid_until),
       invocation: Opt.some(
         LogosNSRuntimeControlInvocationDescriptor(
@@ -1209,7 +1212,12 @@ when defined(posix) or defined(windows):
       let resp = LogosNSRuntimeControlEstablishRouteResponse(
         routes: @[
           mockOpenRecord(
-            w, res, "open-route-" & $n, er.contract.schema_root, OpenLie(s.lie.load)
+            w,
+            res,
+            "open-route-" & $n,
+            er.contract.schema_root,
+            er.access,
+            OpenLie(s.lie.load),
           )
         ]
       )
@@ -1897,6 +1905,37 @@ when defined(posix) or defined(windows):
         p, plainRoute, plainRoot, encodeCbor(schemaResponse(plainSet, plainRoot).tryGet)
       ) != ecInvalidParams
       check srv.accepts.load > dialed
+      # A target that lets a scope pass which names what the contract does not
+      # define: the interface's marked method, or nothing that anyone declares. Its
+      # provider is not dialed, and gets no ticket.
+      let model = acceptContractSet(sealed).tryGet.primary.model
+      for (key, item) in [
+        ("k3", @(declarationRoot(model, model.find("seal.open").get))),
+        ("k4", newSeq[byte](32)),
+      ]:
+        checkpoint key
+        let
+          before = srv.accepts.load
+          foreign = rcCall(
+            addr rb,
+            "establish_route",
+            p.establishReq(
+              OpenMeterId,
+              key,
+              plainRoot,
+              LogosNSRuntimeControlRouteAccess(methods: Opt.some(@[item])),
+            ),
+          )
+        require foreign.code == ecOk
+        check rb.materializeCode(
+          p,
+          LogosNSRuntimeControlEstablishRouteResponse.decode(foreign.bytes).tryGet.routes[
+            0
+          ].route,
+          plainRoot,
+          encodeCbor(schemaResponse(plainSet, plainRoot).tryGet),
+        ) == ecInvalidParams
+        check srv.accepts.load == before
       rb.vtable.release(addr rb)
 
     test "[TRN-0484] [TRN-0485] [SPEC TRANSPORT §8.4.3.4] [PLAN-C3] constant-time exporter proof verified BEFORE one-time route_ticket redemption (bad proof does not consume ticket; valid proof redeems it once)":

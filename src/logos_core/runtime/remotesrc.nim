@@ -4565,23 +4565,22 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         ),
       )
       return true
-    # [SPEC §3.12; Fable §1] Defence-in-depth marked-method refusal BEFORE
-    # opening any TLS session or offering the ticket. The route's own contract
-    # only, as `selectContractFromSet` (G1425).
-    var sel = SelectedContract(root: expectedRoot, module: sr.descProvider)
-    for meth in set.primary.model.methods:
-      let bare = bareMethodName(meth.name, set.primary.model.namespace)
-      sel.methods[bare] = declarationRoot(set.primary.model, meth)
-      if meth.sensitiveRequest or meth.sensitiveResponse:
-        sel.sensitive[bare] = (meth.sensitiveRequest, meth.sensitiveResponse)
+    # [SPEC RUNTIME l.3139-3141, l.3149-3154; TRANSPORT l.1315-1319; G1425]
+    # Before a session is opened and the ticket offered, for a target that let
+    # it pass: a scope that lists what the route's contract does not define (a
+    # method of an interface it implements, say), or that permits a marked one.
+    let sel = selectContractFromSet(set, expectedRoot, sr.descProvider, set.context)
     let routeProfile = if sr.descProfile.len > 0: sr.descProfile else: RemoteTlsTcp
-    if refusesMarked(routeProfile, sr.access, sel):
+    let outside = checkAccessRoots(sr.access, sel)
+    if outside.isErr or refusesMarked(routeProfile, sr.access, sel):
       answer(
         m.reply,
         SrcReply(
           ok: false,
-          failure:
-            InvocationFailure(code: ecInvalidParams, message: Opt.some(MarkedRemote)),
+          failure: InvocationFailure(
+            code: ecInvalidParams,
+            message: Opt.some(if outside.isErr: outside.error else: MarkedRemote),
+          ),
         ),
       )
       return true

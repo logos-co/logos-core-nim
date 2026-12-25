@@ -13,8 +13,9 @@
 ## the interface's names under the module's contract, as a Runtime before G1425
 ## did: so what refuses a call is this Runtime.
 ##
-## A second provider, the notice module, implements two interfaces: `alert`, which
-## has an event, and `seal`, which marks a payload.
+## A second provider, the notice module (`support/noticefixture`), implements
+## `alert`, which has an event, `seal`, which marks a payload, and enough others for
+## a module to ask for more interfaces than the diagnostic names (`spareDocs`).
 
 import std/[atomics, monotimes, os, sequtils, strutils, times, typedthreads]
 import chronos except milliseconds, seconds, minutes, hours
@@ -41,6 +42,7 @@ import ../src/logos_core/transport/io/peercred
 import ../src/logos_core/testing/shortdir
 import logos_sdk_common/abi/types
 import logos_sdk_common/base/hex
+from logos_sdk_common/base/wipe import ChannelsMove
 import logos_sdk_common/cbor
 import logos_sdk_common/codegen/common_types
 import logos_sdk_common/commitment
@@ -49,7 +51,7 @@ import logos_sdk_common/iface/[accept, cmap, outcome, provider, surface]
 import logos_sdk_common/testing/kitruntime
 import logos_sdk/testing/fixtures/meter_impl
 import logos_sdk/testing/generated/meter_module_calls
-import ./support/openprovider
+import ./support/[noticefixture, openprovider]
 
 let
   repo = repoRoot(1)
@@ -66,119 +68,6 @@ const
   Client = "client-1"
   Relay = "relay-1"
   Notice = "notice-1"
-  NoticeModule = "notice_module"
-
-# The notice module ------------------------------------------------------------------
-
-const
-  AlertDoc =
-    "_interface = \"alert\"\n\nalert.clear_request = {}\nalert.clear_response = {}\n\n" &
-    "alert.raised_event = {\n  channel: uint32,\n}\n"
-  SealDoc =
-    "_interface = \"seal\"\n_sensitive = [\"seal.take_response\"]\n\n" &
-    "seal.take_request = {}\nseal.take_response = {\n  key: bstr .size (0..32),\n}\n"
-  RaisedEvent = "alert.raised_event"
-
-let
-  alertRoot = acceptContractSet(AlertDoc).tryGet.primary.root
-  sealRoot = acceptContractSet(SealDoc).tryGet.primary.root
-  implemented =
-    if toHex(alertRoot) < toHex(sealRoot):
-      @[alertRoot, sealRoot]
-    else:
-      @[sealRoot, alertRoot]
-  noticeDoc =
-    "_module = \"" & NoticeModule & "\"\n_implements = [" &
-    implemented.mapIt("h'" & toHex(it) & "'").join(", ") &
-    "]\n\nnotice.status_request = {}\nnotice.status_response = {\n  value: uint64,\n}\n"
-  notice = acceptBinding(
-    NoticeModule,
-    Opt.some(noticeDoc),
-    implemented.mapIt(if it == alertRoot: AlertDoc else: SealDoc),
-    [],
-    AcceptOptions(),
-  ).tryGet
-  noticeRoot = notice.primary.get.root
-
-var
-  noticeCalls: Atomic[int]
-  noticePublish, noticeData: Atomic[pointer]
-  noticeBytes: ptr UncheckedArray[uint8]
-  noticeLen: int
-
-block:
-  let d = callSurfaceDescriptor(notice).tryGet
-  noticeLen = d.len
-  noticeBytes = cast[ptr UncheckedArray[uint8]](allocShared0(d.len))
-  copyMem(noticeBytes, unsafeAddr d[0], d.len)
-
-proc noticeName(): cstring {.cdecl, gcsafe, raises: [].} =
-  NoticeModule
-
-proc noticeSurface(outLen: ptr csize_t): ptr uint8 {.cdecl, gcsafe, raises: [].} =
-  {.cast(gcsafe).}:
-    outLen[] = csize_t(noticeLen)
-    cast[ptr uint8](noticeBytes)
-
-proc noticeInit(
-    input: ptr LogosModuleInitInput, outContext: ptr ptr LogosModuleContext
-): LogosResult {.cdecl, gcsafe, raises: [].} =
-  noticePublish.store(cast[pointer](input.publish))
-  noticeData.store(input.publishUserData)
-  outContext[] = cast[ptr LogosModuleContext](allocShared0(8))
-
-proc noticeDestroy(module: ptr LogosModuleContext) {.cdecl, gcsafe, raises: [].} =
-  deallocShared(module)
-
-proc noticeFree(
-    module: ptr LogosModuleContext, p: pointer
-) {.cdecl, gcsafe, raises: [].} =
-  if p != nil:
-    deallocShared(p)
-
-proc noticeDispatch(
-    module: ptr LogosModuleContext,
-    methodName: cstring,
-    params: ptr UncheckedArray[uint8],
-    paramsLen: csize_t,
-    outResp: ptr ptr UncheckedArray[uint8],
-    outLen: ptr csize_t,
-): LogosResult {.cdecl, gcsafe, raises: [].} =
-  noticeCalls.atomicInc
-  let response =
-    case $methodName
-    of "status":
-      encodeCbor(cborMap((cbor("value"), cbor(7'u64))))
-    of "take":
-      encodeCbor(cborMap((cbor("key"), cbor(newSeq[byte](4)))))
-    else:
-      encodeCbor(cborMap())
-  let buf = cast[ptr UncheckedArray[uint8]](allocShared0(response.len))
-  copyMem(buf, unsafeAddr response[0], response.len)
-  outResp[] = buf
-  outLen[] = csize_t(response.len)
-
-proc noticeTable(): seq[(string, pointer)] =
-  result = @[
-    ("logos_notice_module_MODULE_name", cast[pointer](noticeName)),
-    ("logos_notice_module_MODULE_call_surface", cast[pointer](noticeSurface)),
-    ("logos_notice_module_MODULE_init", cast[pointer](noticeInit)),
-    ("logos_notice_module_MODULE_destroy", cast[pointer](noticeDestroy)),
-    ("logos_notice_module_MODULE_dispatch", cast[pointer](noticeDispatch)),
-    ("logos_notice_module_MODULE_free", cast[pointer](noticeFree)),
-  ]
-  for c in cLayout(cSchemaSet(notice)).tryGet.calls:
-    result.add((c.symbol, cast[pointer](noticeDispatch)))
-
-proc raise1(channel: uint32): CErrorCode =
-  ## The module publishes its interface's event.
-  let data = encodeCbor(cborMap((cbor("channel"), cbor(uint64(channel)))))
-  cast[LogosPublishFn](noticePublish.load)(
-    noticeData.load,
-    RaisedEvent,
-    cast[ptr UncheckedArray[uint8]](unsafeAddr data[0]),
-    csize_t(data.len),
-  )
 
 let
   relayOpen = checkStaticRegistration(
@@ -188,15 +77,6 @@ let
     "notice", takingAdmissions(1, NoticeModule, noticeTable())
   ).tryGet
   shortBase = makeShortBase("lcnir", "/c99/12345678/logos_notice_module.sock")
-
-proc noticeRecord(): ModuleRecord =
-  ModuleRecord(
-    module: NoticeModule,
-    strategy: stDirectStatic,
-    binding: "notice",
-    primaryContract: Opt.some(noticeRoot),
-    implements: implemented,
-  )
 
 # Who asks, and the policy ---------------------------------------------------------------
 
@@ -635,10 +515,48 @@ suite "run.interface_routes: a rule on an interface holds however its provider i
       check i.call("clear") == ecOk
       heard.store(0)
       check i.subscribe(RaisedEvent) == ecOk
-      check raise1(3) == CErrorCode(ord(ecOk))
+      check raiseAlert(3) == CErrorCode(ord(ecOk))
       check i.hears()
       i.close()
       s.close()
+      w.down()
+
+    test "[RUN-0567] [IMPL-DECISION G1425] " & $who &
+      ": a route asked for without an access list has none in its record, which the authority allowed, and one with a list has that list":
+      # So a consumer's Runtime that refuses a list with a name from outside the
+      # contract refuses no route whose consumer listed nothing.
+      var w = world(who, noticeRoot, sealRoot, allowed)
+      w.enter(w.providers[1])
+      check w.routeTo("open", w.providers[1], noticeRoot).expect("a route").access ==
+        LogosNSRuntimeControlRouteAccess()
+      let model = notice.primary.get.model
+      let list = onlyMethod(declarationRoot(model, model.methods[0]))
+      check w
+        .routeTo("listed", w.providers[1], noticeRoot, list)
+        .expect("a route").access == list
+      w.down()
+
+  for who in [direct, transported]:
+    test "[IMPL-DECISION G1425] [IMPL-DECISION G277] " & $who &
+      ": a method that an interface marks leaves the route to the module's contract as it is, in a refc build too, which refuses the interface's":
+      var w = world(who, noticeRoot, sealRoot, allowed)
+      var s = w.open(
+        w.routeTo("own", w.providers[1], noticeRoot).expect("a route"),
+        NoticeModule,
+        notice,
+      )
+      noticeCalls.store(0)
+      check s.call("status") == ecOk
+      check s.call("take") == ecMethodNotFound
+      check noticeCalls.load == 1
+      s.close()
+      let r = w.routeTo("interface", w.providers[1], sealRoot)
+      when ChannelsMove:
+        var i = w.open(r.expect("a route"), NoticeModule, notice)
+        check i.call("take") == ecOk
+        i.close()
+      else:
+        check r.codeOf == ecModule
       w.down()
 
   for who in [enrolled, stranger]:
@@ -689,6 +607,24 @@ suite "run.interface_routes: why an interface's name was refused":
       for _ in 1 .. 3:
         check s.call("take") == ecMethodNotFound
       check w.lines(sealRoot).len == 1
+      s.close()
+      w.down()
+
+    test "[IMPL-DECISION G1425] " & $who &
+      ": a module that asks for one interface after the other gets eight diagnostics, however often it asks":
+      var w = world(who, noticeRoot, alertRoot, unruled)
+      var s = w.open(
+        w.routeTo("own", w.providers[1], noticeRoot).expect("a route"),
+        NoticeModule,
+        notice,
+      )
+      for _ in 1 .. 2:
+        for i in 0 ..< spareDocs.len:
+          check s.call("hit" & $i) == ecMethodNotFound
+        check s.call("clear") == ecMethodNotFound
+        check s.call("take") == ecMethodNotFound
+      check w.e.diagnostics.countIt("belongs to the interface" in it) == 8
+      check w.lines(alertRoot).len == 0
       s.close()
       w.down()
 

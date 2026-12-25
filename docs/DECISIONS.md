@@ -5918,8 +5918,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 
 ### G1425 — A route carries the contract it selected, and no interface which that contract implements
 - **Kind:** Reading (owner, 2026-12-25), replaces G394 r12 · **Specs:** RUNTIME l.411-420, l.878-886; TRANSPORT l.728,
-  l.1054-1069; INTERFACE l.3250-3257; CA l.249-256. **Report:** the review of the host app's bridge, whose rules name
-  one contract each.
+  l.1054-1069; INTERFACE l.3250-3257; CA l.293-305, l.307-314. **Report:** the review of the host app's bridge, whose
+  rules name one contract each.
 - **What was wrong:** a route that selected a module's own contract (the primary, or an earlier concrete one) also
   carried the methods and events of every interface it implements. The spec gives a route the selected contract alone,
   and a client of a whole module one route for each contract. Every decision about a route is asked under the root it
@@ -5927,22 +5927,32 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - **A deny on the interface was not asked for.** Neither was a missing allow, a grant's end or a retention rule on it.
     An allow on the module's contract without a method list gave the interface's methods too, to a module of this
     Runtime, to a consumer of an enrolled Runtime and to one without an enrollment. Every version from v0.1.0 to
-    v0.7.0-rc has it.
+    v0.7.0-rc selects a contract this way. None of them has Open Admission, so a consumer without an enrollment could do
+    it on the main branch only.
   - **The payload commitment** of such a call was under the interface's root, while the session had selected another.
 - **Decision:** the names of a route are those that the document of its selected contract defines
   (`routes.selectContract`, `selectContractFromSet`; `boundary.boundary` at both ends of a session). An interface's
   method is METHOD_NOT_FOUND there, before the authority is asked, its event is no event of the contract, and a route's
   access that lists either is INVALID_PARAMS. The interface has a route of its own, whose requests carry its root.
+- **The consumer's Runtime checks a remote route's access too**, before it opens a session and offers the ticket: a list
+  that names something outside the contract, or permits a marked method, is INVALID_PARAMS (RUNTIME l.3139-3141,
+  l.3149-3154). It matters for a target that lets such a list pass; a target with this row refuses it itself. An absent
+  list stays absent in the record: the Capability Authority allows the access as it was asked, in every version.
 - **What it opens:** a route to a module's own contract was refused as a whole when one of its interfaces marks a
-  payload, over a remote profile (G1354) and in a refc build (G277). It is made now, with the module's own methods.
+  payload, over a remote profile (G1354) and in a refc build (G277). It is made now, with the module's own methods, and
+  a hosted consumer materializes it (`host/consumer` asks for the selected contract's marks alone). Over a remote
+  profile it needs this row in both Runtimes: an older consumer's still refuses such a route before it dials.
 - **Unchanged:** `logos.schema` on such a route still answers with the interfaces' documents (INTERFACE l.3250-3257);
   the contracts that `describe_provider` lists and a session may select; what a provider may publish.
 - **What an operator has to do:** a rule on a module's contract no longer covers its interfaces. A rule on the
   interface's root does, and its events need `publish-event` there for the module (AUTHORITY-POLICY.md). Nothing refuses
   the old policy, and a consumer reads METHOD_NOT_FOUND. So the Runtime writes one diagnostic for a consumer and an
-  interface, when the name it refused is declared by an interface of that contract; it remembers the last 64 it wrote
-  about. A name that no interface declares causes none, so nothing a caller made up is in the log. A remote consumer
-  causes none either: such a name ends at its session's boundary.
+  interface, when the name it refused is declared by an interface of that contract, and at most eight for a module
+  instance: with a window over the last ones, a module that asks for more interfaces than the window holds, one after
+  the other, would write a line with every call. A name that no interface declares causes none, so nothing a caller made
+  up is in the log. **It stays silent** for a consumer in another Runtime (such a name ends at its session's boundary), for a
+  route to a facade (no provider instance here), for a request refused because its access lists an interface's name, and
+  for an event dropped because the module has no `publish-event` on the interface.
 - **Preparations** (G562): a method of an interface is refused unless the entry names the interface as its contract. The
   note gives the root. Choosing the interface without being told would ask for a permission that nobody wrote.
 - **Two Runtimes of which one is older:** the wire is the same. The provider's Runtime decides for its own rules, so it is
@@ -5950,8 +5960,13 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_interface_routes` ([IMPL-DECISION G1425]): under the real authority, for the four consumers (direct,
   local transport, an enrolled Runtime's, Open Admission's), the module's contract and an earlier one, with no rule, an
   allow, and the same allow with a deny on the interface; an interface's event; an interface that marks a payload; the
-  diagnostic. Every case fails on the source before this row. `test_transport`, `test_routes`, `test_orchestration`,
-  and `test_remote_open_admission` for the consumer's Runtime.
+  diagnostic and its limit; the record of a route asked with and without a list. All but the last fail on the source
+  before this row. `test_hosted_routes` C-10b for a hosted consumer, which fails in a refc build. `test_transport`,
+  `test_routes`, `test_orchestration`, and `test_remote_open_admission` for the consumer's Runtime.
+- **Open, none of them lets a consumer do more:** (1) `Selected.validator` still knows the interfaces' payloads; every
+  use comes after admission. (2) An access that an authority narrowed is not checked against the contract in the target's
+  Runtime; ours allows what was asked, unchanged. (3) `selectContractFromSet` trusts its one caller, which has compared
+  the set's primary with the selected root.
 - **Status:** built for 0.7.0.
 
 ### G267 — Authority with a hosted module

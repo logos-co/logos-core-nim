@@ -1654,7 +1654,7 @@ lcn_orchestrator.override = {
     there (DECISIONS G1425).
   - **What it needs from the policy** (`preparationNeeds(entries)`), on the contract an entry names
     (else the instance's primary one): `discover`, for `describe_provider`, in a rule that names no
-    providers (the request names none, CA l.249-256); and `establish_route` and `call` on that
+    providers (the request names none, CA l.293-305); and `establish_route` and `call` on that
     module's providers, for the named method and its `undo`; and, with any entry, the Runtime Control
     methods of each call's route, `describe_provider`, `establish_route` and `close_route`
     (`PreparationRcMethods`). Under `allow-all` nothing

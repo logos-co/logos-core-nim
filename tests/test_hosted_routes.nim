@@ -52,7 +52,7 @@ when defined(posix) or defined(windows):
     LogosNSRuntimeModuleProviderId, LogosNSRuntimeModuleStateAssignmentId,
     LogosNSRuntimeRouteId, LogosNSRuntimeRuntimeInstanceId
   import
-    ./support/fakeca,
+    ./support/[fakeca, noticefixture],
     ../src/logos_core/testing/[kittree, modulehostbuild, shortdir, signals],
     logos_sdk_common/testing/[kitruntime, testdirs],
     logos_sdk/testing/kitbuild
@@ -2278,6 +2278,32 @@ when defined(posix) or defined(windows):
         check e.routes().len == 1
       else:
         check e.routes().len == 0
+      e.finish()
+      check noHostLeft()
+
+    test "[IMPL-DECISION G1425] [IMPL-DECISION G277] C-10b a hosted consumer uses the route to a module's contract though an interface of that module marks a payload; a refc build refuses the interface's route only":
+      var cfg = hosted()
+      cfg.statics.add(checkStaticRegistration("notice", noticeTable()).tryGet)
+      var c = cfg.serving()
+      let e = fixtureEngine(cfg)
+      discard e.started(noticeRecord(), "n")
+      check e.started(consumerRecord(), "c").state == msReady
+      let own = c.establishRecVia("k", noticeRoot)
+      require own.isSome
+      let made = c.run(
+        "materialize 0 " & own.get.route & " " & hexOf(noticeRoot) & " " &
+          hexOf(encodeCbor(schemaResponse(notice, noticeRoot).tryGet))
+      )
+      checkpoint("materialize: " & made)
+      check codeIn(made) == Opt.some(ecOk)
+      if codeIn(made) == Opt.some(ecOk):
+        noticeCalls.store(0)
+        check codeIn(c.run("call 0 status a0")) == Opt.some(ecOk)
+        check codeIn(c.run("call 0 take a0")) == Opt.some(ecMethodNotFound)
+        check noticeCalls.load == 1
+        check codeIn(c.run("release 0")) == Opt.some(ecOk)
+      let other = c.run("rc establish_route " & hexOf(establishReq("k2", sealRoot)))
+      check codeIn(other) == Opt.some(when ChannelsMove: ecOk else: ecModule)
       e.finish()
       check noHostLeft()
 

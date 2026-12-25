@@ -368,14 +368,31 @@ A pattern covers a requested scope when everything the scope asks for is inside 
   instance backing the requested provider. `access`, when present, must hold every requested method
   and event root; when absent, any.
   **A pattern covers its own contract only, never an interface that the contract implements** (DECISIONS
-  G1425). To let a consumer use an interface of a module, write a pattern on the interface's root, beside
-  the one on the module's contract; `actions` with `publish-event` on that root, for the module itself,
-  lets it deliver the interface's events. A `deny` on an interface holds the same way: it refuses the
-  interface whatever is allowed on the module's contract. *A policy from before 0.7.0:* the Runtime let a
-  route to the module's contract carry the interfaces' methods and events too, so an `allow` on that
-  contract without `access` gave them, and a `deny` on the interface did not stop it. Such an `allow` now
-  gives the module's own methods and events. The policy still loads, and a call of an interface's method
-  without the new pattern is answered `LOGOS_ERR_METHOD_NOT_FOUND`.
+  G1425). Two things are needed for a consumer to use an interface of a module:
+  - *The consumer asks for a route to the interface.* On a route to the module's contract an interface's
+    method is answered `LOGOS_ERR_METHOD_NOT_FOUND` and a subscription to its event
+    `LOGOS_ERR_NOT_AUTHORISED`, whatever the rules say. A request for a route to the module's contract whose
+    access lists a method or an event of an interface is `LOGOS_ERR_INVALID_PARAMS` as a whole: there is no
+    route, not for the module's own methods either.
+  - *A pattern on the interface's root allows it*, beside the one on the module's contract. Without it the
+    route to the interface is `LOGOS_ERR_NOT_AUTHORISED`. In the `access` of a pattern on the module's
+    contract, an interface's method or event gives nothing: move it to the interface's pattern.
+
+  For the interface's events the module itself needs `publish-event` on the interface's root. Without it
+  the events are dropped: the subscriber hears nothing, and neither side gets an error. (Only for an event
+  that the module publishes within a call does the module read `LOGOS_ERR_NOT_AUTHORISED`.)
+  A `deny` on an interface holds the same way: it refuses the interface whatever is allowed on the module's
+  contract.
+  *A policy from before 0.7.0:* the Runtime let a route to the module's contract carry the interfaces'
+  methods and events too, so an `allow` on that contract without `access` gave them, and a `deny` on the
+  interface did not stop it. Such an `allow` now gives the module's own methods and events. The policy still
+  loads.
+  *Where to look:* when a module calls a method of an interface, or subscribes to its event, on a route to
+  the contract of another module of this Runtime, a diagnostic names the caller, the method or event, and
+  the interface's root, which is the `contract` of the pattern to write. There is one for an interface, and
+  at most eight for a module instance. There is none for a consumer in another Runtime, for a call through a
+  facade, for a request refused because its access lists an interface's method or event, or for an event
+  dropped because `publish-event` is missing.
 - **`runtime-control`.** Runtime Control methods and events, and the instances they target. An absent
   list is any; an empty list is none. **Two exceptions keep methods and events apart** (DECISIONS G701). A
   pattern that lists `events` and has no `methods` covers no method call, in an allow or a deny rule. In a
