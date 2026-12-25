@@ -111,6 +111,8 @@ when defined(posix) or defined(windows):
     openMeterLastAdmId: array[32, byte]
     openMeterSurfacePtr: ptr UncheckedArray[uint8]
     openMeterSurfaceLen: int
+    openMeterHolds: Atomic[bool] ## a read of channel 14 does not return
+    openMeterHeld: Atomic[int] ## how many reads of it came
 
   initLock(openMeterLock)
 
@@ -224,6 +226,10 @@ when defined(posix) or defined(windows):
       copyMem(addr reqBytes[0], paramsCbor, int(paramsLen))
     let req = MeterReadRequest.decode(reqBytes).valueOr:
       return LogosResult(code: CErrorCode(ecInvalidParams))
+    if req.channel == 14:
+      openMeterHeld.atomicInc
+      while openMeterHolds.load:
+        sleep(2)
     if req.channel == 15 and ctx != nil and ctx.publish != nil:
       # As the kit's meter does: `meter.changed_event` with value 150.
       let event = encode(MeterChangedEvent(value: 150)).valueOr:
@@ -3950,6 +3956,27 @@ when defined(posix) or defined(windows):
         withModuleHost = withModuleHost,
       )
 
+    proc hostedProbe(p: OpenPair): HostedHold =
+      ## The serving probe as `hp`, not started yet.
+      let probe = buildKitLibrary("probe_impl.nim", "oaprobe")
+      let library = readFile(probe)
+      result = HostedHold(dir: p.srcCaDir.parentDir / "hp")
+      createDir(result.dir)
+      writeFile(result.dir / "probe.cmd", "serve\n")
+      let rec = ModuleRecord(
+        module: "probe_module",
+        strategy: stHostedDynamic,
+        placement: "process",
+        artifact: ArtifactRecord(
+          id: "probe",
+          localPath: probe,
+          hash: blake3(library.toOpenArrayByte(0, library.high)),
+          hashSuite: HashSuiteId,
+        ),
+        stateAssignment: Opt.some("hp"),
+      )
+      discard p.src.create(rec, "hp").tryGet
+
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session under Open Admission of a consumer in this process lives on over several remote-use decisions, each replaced in time, once after an evaluation that failed; it ends at once when the policy denies, and at the last decision's end when the authority gives no other":
       resetFake()
       defer:
@@ -4065,24 +4092,7 @@ when defined(posix) or defined(windows):
         p.close()
       defer:
         release()
-      let probe = buildKitLibrary("probe_impl.nim", "oaprobe")
-      let library = readFile(probe)
-      let h = HostedHold(dir: p.srcCaDir.parentDir / "hp")
-      createDir(h.dir)
-      writeFile(h.dir / "probe.cmd", "serve\n")
-      let rec = ModuleRecord(
-        module: "probe_module",
-        strategy: stHostedDynamic,
-        placement: "process",
-        artifact: ArtifactRecord(
-          id: "probe",
-          localPath: probe,
-          hash: blake3(library.toOpenArrayByte(0, library.high)),
-          hashSuite: HashSuiteId,
-        ),
-        stateAssignment: Opt.some("hp"),
-      )
-      discard p.src.create(rec, "hp").tryGet
+      let h = p.hostedProbe()
       require p.src.start("hp").tryGet.state == msReady
       var revision = 0'u64
       for how, n in heldRounds():
@@ -4110,6 +4120,181 @@ when defined(posix) or defined(windows):
         h.letGo(n)
       decideShortly("hp")
       check p.src.stop("hp").tryGet.state == msUnloaded
+
+    type
+      RouteEnd = enum
+        reUntrusted = "the target Runtime is not trusted any more"
+        reClosed = "the consumer closes the route"
+        reLost = "the provider session alone is lost"
+
+      Aside = object ## What `asideMain` does for a consumer in this process.
+        handle: ptr LogosRouteHandle ## reads channel 14 through it, or
+        binding: ptr LogosRuntimeControlBinding ## closes a route over it
+        request: seq[byte]
+        code: ptr Atomic[int]
+
+    proc asideMain(a: Aside) {.thread.} =
+      a.code[].store(
+        ord(
+          if a.handle != nil:
+            callRouteRead(a.handle, 14).code
+          else:
+            rcCall(a.binding, "close_route", a.request).code
+        )
+      )
+
+    test "[SPEC RUNTIME §7.5, §9.3.9.2] [SPEC INTERFACE §2.5] [IMPL-DECISION G1457] a route that its own Runtime ends gives the handle that cause even if the connection's close is seen first, to the observer, a new call and unsubscribe, in this process and in a Module Host: NOT_AUTHORISED when the target is not trusted any more, NOT_READY when the consumer closes it; the loss of the provider session alone is TRANSPORT_ERROR, as is each call under way":
+      for hosted in [false, true]:
+        resetFake()
+        let p = heldPair(withModuleHost = hosted)
+        defer:
+          openMeterHolds.store(false)
+          setLateCloseMsForTests(0)
+          p.close()
+          resetFake()
+        let
+          consumer = if hosted: "hp" else: "c1"
+          ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+          h =
+            if hosted:
+              p.hostedProbe()
+            else:
+              HostedHold()
+        if hosted:
+          require p.src.start("hp").tryGet.state == msReady
+        for n, how in RouteEnd.toSeq:
+          if hosted and how == reClosed:
+            continue # it would need a second thread in the probe
+          checkpoint consumer & ": " & $how
+          let establish = p.establishReq(p.meterProv, "k-first-" & $n)
+          let d = DirectHold()
+          var
+            rb: LogosRuntimeControlBinding
+            until = 0'u64
+            route: string
+            session: HeldSession
+          if hosted:
+            route = h.established(ep, p.rcRoot, establish)
+            require h.materialized(n, route, p.meterRoot, p.meterSchema) ==
+              Opt.some(ecOk)
+            session = h.held(n, "hp")
+          else:
+            require p.c1Rc.connectOpen(ep, p.rcRoot, rb, until).code == ecOk
+            let est = rcCall(addr rb, "establish_route", establish)
+            require est.code == ecOk
+            route =
+              LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[
+                0
+              ].route
+            require materializeRoute(
+              addr rb, route, p.meterRoot, p.meterSchema, d.handle
+            ).code == ecOk
+            session = d.held("c1")
+          check session.call(15) == Opt.some(ecOk)
+          check session.awaitEvents(1)
+
+          var
+            caller, closer: Thread[Aside]
+            called, closed: Atomic[int]
+          openMeterHeld.store(0)
+          openMeterHolds.store(true)
+          if hosted:
+            h.callAside(n, 14)
+          else:
+            createThread(
+              caller, asideMain, Aside(handle: addr d.handle, code: addr called)
+            )
+          require waitUntil(
+            proc(): bool =
+              openMeterHeld.load == 1
+          )
+          # The Runtime's own record of the route ends only when this is 0 again.
+          setLateCloseMsForTests(600_000)
+          case how
+          of reUntrusted:
+            p.srcRsrc.updateTrust(@[], @[])
+          of reClosed:
+            let request =
+              encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet
+            createThread(
+              closer,
+              asideMain,
+              Aside(binding: addr rb, request: request, code: addr closed),
+            )
+          of reLost:
+            check p.dst.closeSessionsForTests(route).isOk
+          let cause =
+            case how
+            of reUntrusted: ecNotAuthorised
+            of reClosed: ecNotReady
+            of reLost: ecTransport
+          check session.awaitEnd == Opt.some(cause)
+          check session.call(1) == Opt.some(cause)
+          # [SPEC INTERFACE l.1486-1487] Only the end of the path alone is OK here.
+          check session.unsubscribe() == Opt.some(if how == reLost: ecOk else: cause)
+          if hosted:
+            check h.asideEnd() == Opt.some(ecTransport)
+          else:
+            joinThread(caller)
+            check ErrorCode(called.load) == ecTransport
+          check p.src.srcRouteForTests(consumer, route) == "ready"
+          check p.srcRsrc.routeEndsForTests == (if how == reLost: 0 else: 1)
+          openMeterHolds.store(false)
+          setLateCloseMsForTests(0)
+
+          let ended =
+            case how
+            of reUntrusted: "revoked authority-revoked"
+            of reClosed: "closed"
+            of reLost: "ready"
+          check waitUntil(
+            proc(): bool =
+              {.cast(gcsafe).}:
+                p.src.srcRouteForTests(consumer, route) == ended and
+                  p.srcRsrc.routeEndsForTests == 0
+          )
+          checkpoint "the route: " & p.src.srcRouteForTests(consumer, route)
+          check session.ended() == Opt.some(cause)
+          case how
+          of reUntrusted:
+            p.srcRsrc.updateTrust(@[], @[partyB.id])
+          of reClosed:
+            joinThread(closer)
+            check ErrorCode(closed.load) == ecOk
+          of reLost:
+            # [SPEC RUNTIME §9.3.9.2] The admission stands: the association renews
+            # the route, and a new session carries a call.
+            let renewal = encode(
+              LogosNSRuntimeControlRenewRouteRequest(
+                route: route, request_key: "k-first-renew"
+              )
+            ).tryGet
+            let renewed =
+              if hosted:
+                h.answered("renew_route", renewal)
+              else:
+                rcCall(addr rb, "renew_route", renewal).bytes
+            check LogosNSRuntimeControlRenewRouteResponse.decode(renewed).tryGet.route.invocation.isSome
+            if hosted:
+              require h.materialized(n + 1, route, p.meterRoot, p.meterSchema) ==
+                Opt.some(ecOk)
+              check h.held(n + 1, "hp").call(1) == Opt.some(ecOk)
+              h.letGo(n + 1)
+            else:
+              let second = DirectHold()
+              require materializeRoute(
+                addr rb, route, p.meterRoot, p.meterSchema, second.handle
+              ).code == ecOk
+              check callRouteRead(addr second.handle, 1).code == ecOk
+              second.letGo()
+          if hosted:
+            h.letGo(n)
+            discard h.run("rrelease 0")
+          else:
+            d.letGo()
+            rb.vtable.release(addr rb)
+        if hosted:
+          check p.src.stop("hp").tryGet.state == msUnloaded
 
   partyA.free()
   partyB.free()

@@ -1158,6 +1158,11 @@ proc hookLinkClosed(
 ) {.nimcall, gcsafe, raises: [].} =
   cast[RemoteSrc](src).notifyLinkClosed(consumer, routeId, conn, closeRemote)
 
+proc hookRouteEndCause(
+    src: pointer, consumer, routeId: string
+): Opt[ErrorCode] {.nimcall, gcsafe, raises: [].} =
+  cast[RemoteSrc](src).routeEndCause(consumer, routeId)
+
 proc hookResolveFacades(
     src: pointer, work: FacadeEstablishWork
 ): FacadeResolveResult {.nimcall, gcsafe, raises: [].} =
@@ -1170,6 +1175,7 @@ proc makeRemoteSrcHooks*(): RemoteSrcHooks =
     authorityChanged: hookAuthorityChanged,
     revokeRoute: hookRevokeRoute,
     linkClosed: hookLinkClosed,
+    routeEndCause: hookRouteEndCause,
     hasRoute: hookHasRoute,
     forwardRouteOp: hookForwardRouteOp,
     connectRemote: hookConnectRemote,

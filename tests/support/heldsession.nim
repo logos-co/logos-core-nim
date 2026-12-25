@@ -39,6 +39,7 @@ when defined(posix) or defined(windows):
         ## `read` through the handle; on channel 15 the meter publishes one event
       events*: proc(): int ## the events its handler got
       ended*: proc(): Opt[ErrorCode] ## what its observer got
+      unsubscribe*: proc(): Opt[ErrorCode]
       route*: proc(): string ## the Runtime's record of its route, for `heldCase`
       revision*: uint64 ## the policy's
       decisions*: int
@@ -148,6 +149,9 @@ when defined(posix) or defined(windows):
           Opt.none(ErrorCode)
         else:
           errorCode(d.code.load),
+      unsubscribe: proc(): Opt[ErrorCode] =
+        let h = addr d.handle
+        errorCode(h.vtable.unsubscribe(h, id).code),
     )
 
   proc letGo*(d: DirectHold) =
@@ -196,6 +200,10 @@ when defined(posix) or defined(windows):
     except IOError:
       @[]
 
+  proc answered*(h: HostedHold, name: string, params: openArray[byte]): seq[byte] =
+    ## The response to a call over the binding that `established` kept.
+    cast[seq[byte]](parseHexStr(h.ran("rrc 0 " & name & " " & hex(params))))
+
   proc established*(
       h: HostedHold,
       endpoint: seq[byte],
@@ -204,9 +212,8 @@ when defined(posix) or defined(windows):
   ): string =
     ## A new route over a new binding to the target, which the probe keeps.
     discard h.ran("connect-remote-keep 0 " & hex(endpoint) & " " & hex(rcRoot))
-    let response = h.ran("rrc 0 establish_route " & hex(establish))
     LogosNSRuntimeControlEstablishRouteResponse.decode(
-      cast[seq[byte]](parseHexStr(response))
+      h.answered("establish_route", establish)
     ).tryGet.routes[0].route
 
   proc control*(h: HostedHold, name: string, params: openArray[byte]): Opt[ErrorCode] =
@@ -244,7 +251,7 @@ when defined(posix) or defined(windows):
     ## Subscribes and observes through the probe's handle `slot`.
     let (subscribed, observed) = ("s" & $slot, "e" & $slot)
     discard h.ran("observe-end " & $slot & " " & observed)
-    discard h.ran("subscribe " & $slot & " " & MeterEvent & " " & subscribed)
+    let id = h.ran("subscribe " & $slot & " " & MeterEvent & " " & subscribed)
     HeldSession(
       consumer: consumer,
       decisions: 1,
@@ -259,7 +266,17 @@ when defined(posix) or defined(windows):
           Opt.none(ErrorCode)
         else:
           codeOf(ends[0].split(' ', 1)[1]),
+      unsubscribe: proc(): Opt[ErrorCode] =
+        codeOf(h.run("unsubscribe " & $slot & " " & id)),
     )
+
+  proc callAside*(h: HostedHold, slot: int, channel: uint32) =
+    ## `read` on a thread of its own, one at a time; `asideEnd` gives its outcome.
+    let params = encode(MeterReadRequest(channel: channel)).tryGet
+    discard h.ran("aside call " & $slot & " read " & hex(params))
+
+  proc asideEnd*(h: HostedHold): Opt[ErrorCode] =
+    codeOf(h.run("aside-end"))
 
   proc letGo*(h: HostedHold, slot: int) =
     discard h.run("release " & $slot)

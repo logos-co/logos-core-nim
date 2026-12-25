@@ -761,6 +761,12 @@ type
       ## [SPEC RUNTIME §4.1, §9.3.16; CORE3C-F2] Synchronously fences `sr.live`
       ## when the local link of a shared remote provider session is closing or
       ## released.
+    routeEndCause*: proc(src: pointer, consumer, routeId: string): Opt[ErrorCode] {.
+      nimcall, gcsafe, raises: []
+    .}
+      ## [G1457] The code with which `remotesrc` ended a route itself, until its
+      ## request to end the engine's record of it is done. Runtime thread; it
+      ## waits for nobody.
     hasRoute*: proc(src: pointer, consumer, routeId: string): bool {.
       nimcall, gcsafe, raises: []
     .}

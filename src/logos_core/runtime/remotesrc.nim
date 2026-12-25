@@ -614,6 +614,11 @@ type
     closeRemote: bool
     next: ptr ClosedConnNode
 
+  RouteEndNode = object ## [G1457] A route that ended here (`noteRouteEnd`).
+    consumer, route: cstring
+    code: ErrorCode
+    next: ptr RouteEndNode
+
   RemoteSrcObj = object
     engine: Engine
     sup: RemoteSupervisor
@@ -634,6 +639,8 @@ type
     allSlots: ptr SrcReplySlot
     closedLock: Lock
     closedConns: ptr ClosedConnNode
+    endedLock: Lock
+    endedRoutes: ptr RouteEndNode
     actorThread: Thread[ptr RemoteSrcObj]
     engineThread, closeThread: Thread[ptr RemoteSrcObj]
     actorStarted: bool
@@ -788,6 +795,79 @@ proc freeClosedConns(r: RemoteSrc) =
       freeShared(cur)
       cur = next
     r.closedConns = nil
+
+proc sharedText(s: string): cstring =
+  let p = cast[cstring](allocShared0(s.len + 1))
+  if s.len > 0:
+    copyMem(p, unsafeAddr s[0], s.len)
+  p
+
+proc free(node: ptr RouteEndNode) =
+  deallocShared(node.consumer)
+  deallocShared(node.route)
+  freeShared(node)
+
+proc noteRouteEnd(r: RemoteSrc, consumer, route: string, code: ErrorCode) =
+  ## [IMPL-DECISION G1457] The route ended here with `code`, and its sessions are
+  ## about to close. The engine can see that before it is told of the end, so it
+  ## finds the cause here (`routeEndCause`) until then (`closeEngineRoute`).
+  let node = createShared(RouteEndNode)
+  node.consumer = sharedText(consumer)
+  node.route = sharedText(route)
+  node.code = code
+  withLock r.endedLock:
+    node.next = r.endedRoutes
+    r.endedRoutes = node
+
+proc routeEndCause*(r: RemoteSrc, consumer, route: string): Opt[ErrorCode] =
+  ## The code of `noteRouteEnd`, for the Runtime thread; none for a route that
+  ## did not end here, or whose end the engine knows.
+  withLock r.endedLock:
+    var cur = r.endedRoutes
+    while cur != nil:
+      if cur.consumer == cstring(consumer) and cur.route == cstring(route):
+        result = Opt.some(cur.code)
+        break
+      cur = cur.next
+
+proc forgetRouteEnd(r: RemoteSrc, consumer, route: string) =
+  withLock r.endedLock:
+    var p = addr r.endedRoutes
+    while p[] != nil:
+      let cur = p[]
+      if cur.consumer == cstring(consumer) and cur.route == cstring(route):
+        p[] = cur.next
+        free(cur)
+      else:
+        p = addr cur.next
+
+proc freeRouteEnds(r: RemoteSrc) =
+  withLock r.endedLock:
+    while r.endedRoutes != nil:
+      let cur = r.endedRoutes
+      r.endedRoutes = cur.next
+      free(cur)
+
+proc closeEngineRoute(
+    r: RemoteSrc, consumer, attempt, routeId: string, code: ErrorCode
+) =
+  ## Ends the engine's record of a route that ended here, on the caller's thread.
+  when defined(lcnTestHooks):
+    let began = getMonoTime()
+    while getMonoTime() - began <
+        initDuration(milliseconds = lateCloseMsForTests.load(moAcquire)):
+      sleep(1)
+  if r.engine != nil:
+    discard r.engine.call(
+      plumbing.Request(
+        kind: rqCloseRemoteRoute,
+        origin: moduleOrigin(consumer),
+        attempt: attempt,
+        route: routeId,
+        code: code,
+      )
+    )
+  r.forgetRouteEnd(consumer, routeId)
 
 proc encodeBindingInput*(
     runtimeId, host: string, port: uint16, serverName = "", profile = RemoteTlsTcp
@@ -1128,19 +1208,8 @@ proc runJobs(r: RemoteSrc, jobs: var Channel[EngineJob]) =
         )
       )
       continue
-    when defined(lcnTestHooks):
-      sleep(lateCloseMsForTests.load(moAcquire))
-    if r.engine != nil:
-      let closeCode = if j.closeCode != ecOk: j.closeCode else: ecNotReady
-      discard r.engine.call(
-        plumbing.Request(
-          kind: rqCloseRemoteRoute,
-          origin: moduleOrigin(j.consumer),
-          attempt: j.attempt,
-          route: j.route,
-          code: closeCode,
-        )
-      )
+    let closeCode = if j.closeCode != ecOk: j.closeCode else: ecNotReady
+    r.closeEngineRoute(j.consumer, j.attempt, j.route, closeCode)
     if j.asyncId != 0:
       r.tell(SrcMsg(kind: smRouteClosed, u64: j.asyncId))
     var waiting = j.reply
@@ -2034,11 +2103,20 @@ proc closeLiveSession(
     wakeOpenWaiters(sr, SrcReply(ok: false, code: f.code, failure: f))
 
 proc endRoute(
-    r: RemoteSrc, st: var ActorState, sr: RemoteSourceRoute, state: RouteState
+    r: RemoteSrc,
+    st: var ActorState,
+    sr: RemoteSourceRoute,
+    state: RouteState,
+    known = false, ## the engine began it
 ) =
   ## The route ends here in `state`: its ticket is wiped, and its provider
-  ## sessions close.
+  ## sessions close. The engine sees none of those closes before the cause if the
+  ## end is `known` to it. Else the caller tells it afterwards (`closeEngineRoute`).
   sr.state = state
+  if not known and r.engineStarted:
+    r.noteRouteEnd(
+      sr.consumer, sr.routeId, (if state == rtRevoked: ecNotAuthorised else: ecNotReady)
+    )
   sr.ticketSpent = true
   wipe(sr.ticket)
   r.closeLiveSession(st, sr, closeRemote = true)
@@ -2537,7 +2615,7 @@ proc endAttemptRoutes(
     st.routes.del(k)
   for sr in st.routes.values:
     if sr.consumer == consumer and sr.consumerAttempt == attempt and sr.state == rtReady:
-      r.endRoute(st, sr, state)
+      r.endRoute(st, sr, state, known = true)
       r.closeAtTarget(st, sr)
       r.leaveAssoc(st, sr)
 
@@ -5192,7 +5270,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     # has already latched `rtRevoked`/`NOT_AUTHORISED` on the Runtime thread.
     let sr = st.routes.getOrDefault((m.textA, m.textB))
     if sr != nil and sr.state == rtReady:
-      r.endRoute(st, sr, rtRevoked)
+      r.endRoute(st, sr, rtRevoked, known = true)
       r.leaveAssoc(st, sr)
   of smUpdateTrust:
     # [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Update active enrolled & Open
@@ -5224,7 +5302,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     var closed: seq[string]
     for sr in st.routes.values:
       if sr.facadeProvider == prov and sr.state == rtReady:
-        r.endRoute(st, sr, rtFailed)
+        r.endRoute(st, sr, rtFailed, known = true)
         r.closeAtTarget(st, sr)
         closed.add(sr.consumer & "\x1F" & sr.routeId)
     answer(m.reply, SrcReply(ok: true, list: closed))
@@ -5471,15 +5549,7 @@ proc interceptRcResponse(
       )
     )
   if ans.flag and bare == "close_route":
-    discard r.engine.call(
-      plumbing.Request(
-        kind: rqCloseRemoteRoute,
-        origin: moduleOrigin(consumer),
-        attempt: attempt,
-        route: ans.textA,
-        code: ecNotReady,
-      )
-    )
+    r.closeEngineRoute(consumer, attempt, ans.textA, ecNotReady)
   if ans.bytes.len > 0:
     return ok(ans.bytes)
   ok(respBytes)
@@ -5818,20 +5888,6 @@ proc releaseBinding*(r: RemoteSrc, bid: uint64, gate: ptr CbGate = nil) =
 const OpenTries = 8
   ## [IMPL; G1345] How often one `materialize_route` starts over because the
   ## route or the authority changed under it (the engine's `MaxPasses`).
-
-proc closeEngineRoute(
-    r: RemoteSrc, consumer, attempt, routeId: string, code: ErrorCode
-) =
-  if r.engine != nil:
-    discard r.engine.call(
-      plumbing.Request(
-        kind: rqCloseRemoteRoute,
-        origin: moduleOrigin(consumer),
-        attempt: attempt,
-        route: routeId,
-        code: code,
-      )
-    )
 
 proc openRouteOnce(
     r: RemoteSrc,
@@ -6310,15 +6366,12 @@ proc forwardRouteOp*(
   let state = RouteState(lu.u64b)
   if state == rtReady and lu.u64c == 0'u64:
     return forwarded
-  if lu.u64c == 1'u64 and r.engine != nil:
-    discard r.engine.call(
-      plumbing.Request(
-        kind: rqCloseRemoteRoute,
-        origin: moduleOrigin(consumer),
-        attempt: attempt,
-        route: routeId,
-        code: (if state == rtRevoked: ecNotAuthorised else: ecNotReady),
-      )
+  if lu.u64c == 1'u64:
+    r.closeEngineRoute(
+      consumer,
+      attempt,
+      routeId,
+      (if state == rtRevoked: ecNotAuthorised else: ecNotReady),
     )
   let closed = encode(
     LogosNSRuntimeControlCloseRouteResponse(route: routeId, state: routeState(state))
@@ -7153,6 +7206,14 @@ when defined(lcnTestHooks):
     ## refused or given up. Its record, if any, is written before it drops.
     r.closesOpen.load
 
+  proc routeEndsForTests*(r: RemoteSrc): int =
+    ## The ended routes whose cause the engine can still ask for (G1457).
+    withLock r.endedLock:
+      var cur = r.endedRoutes
+      while cur != nil:
+        inc result
+        cur = cur.next
+
   proc authorityChangesForTests*(r: RemoteSrc): uint64 =
     ## [G574] How many changes of the authority `r` has heard of.
     r.authSeqAtomic.load(moAcquire)
@@ -7188,6 +7249,7 @@ proc newRemoteSrc*(
   r.openTimeoutMs = openTimeoutMs
   initLock(r.slotLock)
   initLock(r.closedLock)
+  initLock(r.endedLock)
   r.inbox.open()
   r.engineJobs.open()
   r.closeJobs.open()
@@ -7262,6 +7324,8 @@ proc freeRemoteSrc*(r: RemoteSrc) =
   r.closeJobs.close()
   r.closeSlots()
   r.freeClosedConns()
+  r.freeRouteEnds()
+  deinitLock(r.endedLock)
   deinitLock(r.closedLock)
   deinitLock(r.slotLock)
   if r.localRuntimeIdBuf != nil:

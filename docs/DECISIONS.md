@@ -5852,6 +5852,28 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   tested instead.
 - **Status:** built with fix round 513c.
 
+### G1457 — A route that its own Runtime ends gives its handle the cause, also when the connection closes first
+- **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME §7.5 (l.1271-1281), §9.3.9.2 (l.2992, l.3006); INTERFACE §2.5
+  (l.1457-1460, l.1486-1487). Beside G1352 and G1380. **Report:** a red run of the case of G1395 under Open Admission on
+  a busy machine; the codes were checked in `tier5-plans/fable-checks/route-end-first-cause-reading.md`.
+- **What was wrong:** the source part (`remotesrc`) ends some routes itself: those of an Open Admission that ends, and a
+  route after its `close_route`, answered or not. It closes their provider sessions and tells the engine afterwards. When
+  the engine saw the close first, it knew no cause. So the observer got TRANSPORT_ERROR, which stays (l.1460), a new call
+  the same until the engine knew better, and `unsubscribe` was LOGOS_OK, as after the loss of a connection alone.
+- **Decision:** before it closes the sessions, the source notes the route with its code (`noteRouteEnd`): NOT_AUTHORISED
+  for a revoked route, else NOT_READY. When a remote link closes and has no cause yet, the engine asks for the note and
+  goes on as if the route had ended before (`closeCode`), for a handle in a Module Host too, whose first cause it names
+  (`hostedClosed`). The note goes when the engine's own record of the route has ended.
+  - **A note never replaces a cause.** An end that the engine begins needs none: the end of a realization or of its
+    attempt, a revoked route, a facade's end. The engine has its cause before it looks at the close, and it can be more
+    exact than the source's, as for a facade that the authority denied.
+  - **A loss that nobody ordered stays TRANSPORT_ERROR,** and its route `ready`. So does each call under way (l.1281).
+- **Limit:** a Module Host's `unsubscribe` that the Runtime admitted before it heard of the close is still LOGOS_OK.
+- **Tests:** `test_remote_open_admission` ([IMPL-DECISION G1457]): with the engine's end of the route held back, the
+  target that is not trusted any more, the closed route and the lost session, each with an observer, a new call,
+  `unsubscribe` and a call under way, for a consumer in this process and, but for the closed route, for a hosted one.
+- **Status:** built with fix round 513c.
+
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
 - **Description:** a host shares an address space with module code, so what authority it may hold
@@ -22864,6 +22886,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1397 | During a shutdown the changes of one pass share one state write | IMPL | 6 |
 | G1399 | An Open Admission and its routes end by one reading of the clocks | IMPL | 5 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
+| G1457 | A route that its own Runtime ends gives its handle the cause, also when the connection closes first | IMPL | 5 |
 
 ---
 

@@ -15184,6 +15184,23 @@ proc linkLocalFailure(st: State, ev: IoEvent) =
     st.diagnose("transport: " & ev.localMsg)
   st.settleLink(l)
 
+proc closeCode(st: State, l: Link, code: ErrorCode): ErrorCode =
+  ## What `l` ends with now that its connection closed with `code`: its route's
+  ## cause, if the route ended first. [IMPL-DECISION G1457] The remote source ends
+  ## some routes itself and closes their sessions before it can tell this thread,
+  ## so `l` takes the cause from it, as from `linksEnded` (RUNTIME l.1276, l.3006;
+  ## INTERFACE l.1457-1460). Else a remote session past its bound is a known end.
+  if l.remoteSrc and l.routeCause.isNone and st.shared.remoteSrc != nil and
+      st.shared.remoteSrcHooks.routeEndCause != nil:
+    l.routeCause =
+      st.shared.remoteSrcHooks.routeEndCause(st.shared.remoteSrc, l.consumer, l.route)
+  if l.routeCause.isSome:
+    l.routeCause.get
+  elif l.remoteSrc and st.linkSessionExpired(l):
+    ecNotAuthorised
+  else:
+    code
+
 proc linkClosed(st: State, ev: IoEvent) =
   ## [plan §2.6, §2.8 step 5; Rev R4] The link's connection ended. Calls still
   ## awaiting it were answered TRANSPORT_ERROR by the I/O thread first (T
@@ -15218,13 +15235,9 @@ proc linkClosed(st: State, ev: IoEvent) =
   # Its subscriptions deactivate with it; if the route itself remains ready,
   # `pathLoss = true` lets local `unsubscribe` return LOGOS_OK without firing
   # `observe_subscription_end`.
-  let closeCode =
-    if l.remoteSrc and st.linkSessionExpired(l):
-      ecNotAuthorised
-    else:
-      closedCode(ev.cause, ev.code)
-  st.endLinkSubs(l, l.routeCause.get(closeCode), pathLoss = l.routeCause.isNone)
-  if (l.held or l.handles.len > 0) and l.observe(closeCode):
+  let code = st.closeCode(l, closedCode(ev.cause, ev.code))
+  st.endLinkSubs(l, code, pathLoss = l.routeCause.isNone)
+  if (l.held or l.handles.len > 0) and l.observe(code):
     st.linkObserved(l)
   st.settleLink(l)
 
@@ -15455,11 +15468,10 @@ proc hostedResult(st: State, q: Request) =
 proc hostedClosed(st: State, l: Link, code: ErrorCode) =
   ## [plan §2.6, §2.8 step 5; Rev R4; CORE3C-R2-F1] The host's connection for
   ## `l` ended with `code` (TF-15, G256): unless the route ended first, that is
-  ## the handle's first cause (upgraded to NOT_AUTHORISED if a remote session's
-  ## verified bound elapsed).
+  ## the handle's first cause (`closeCode`).
   if l.state == lkClosed:
     return
-  let effCode = if l.remoteSrc and st.linkSessionExpired(l): ecNotAuthorised else: code
+  let effCode = st.closeCode(l, code)
   l.state = lkClosed
   if l.remoteSrc and st.shared.remoteSrc != nil and
       st.shared.remoteSrcHooks.linkClosed != nil:
@@ -15582,10 +15594,8 @@ proc hostedClosedReport(st: State, q: Request) =
   if l.isNil:
     q.reply.answer(Reply(first: q.code))
     return
-  let effCode =
-    if l.remoteSrc and st.linkSessionExpired(l): ecNotAuthorised else: q.code
-  st.hostedClosed(l, effCode)
-  q.reply.answer(Reply(first: l.observed.get(l.routeCause.get(effCode))))
+  st.hostedClosed(l, q.code)
+  q.reply.answer(Reply(first: l.observed.get(st.closeCode(l, q.code))))
 
 proc hostedReleased(st: State, q: Request) =
   ## [SPEC INTERFACE §5.2 l.3926-3928] A hosted handle was released: its pin
