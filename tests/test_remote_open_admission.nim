@@ -3822,19 +3822,47 @@ when defined(posix) or defined(windows):
       check callRouteRead(addr rhMut, 4).code == ecOk
 
       # 3. Disable Open Admission Runtime-wide (`NC-P1-4`):
+      proc told(what: string): int =
+        ## The target's diagnostics with `what` in them.
+        p.dst.diagnostics().countIt(what in it)
+
+      let admitted = told("admitted for provider")
       check p.dst.setOpenAdmissionEnabled(false).isOk
       check not p.dst.openAdmissionEnabled()
+      # The target has withdrawn the admission when it answers.
+      check p.dst.openKeptForTests().admissions == 0
+      check told("ended (authority-revoked)") == 1
 
       # Active Open Admission route is withdrawn (`authority-revoked`) and fails calls!
       check waitUntil(
         proc(): bool =
           callRouteRead(addr rhOpen, 5).code != ecOk
       )
-      # New Open Admission attempt is immediately refused!
-      var rbOpen2: LogosRuntimeControlBinding
-      var vuOpen2 = 0'u64
-      check p.c1Rc.connectOpen(epOpen, p.rcRoot, rbOpen2, vuOpen2).code ==
-        ecNotAuthorised
+      # New Open Admission attempt is refused by the target! That route's failure
+      # does not show that the consumer's Runtime knows of the loss of its
+      # connection too. Until it does, it gives one more binding over that
+      # connection, and nothing sent over the binding is granted.
+      var
+        n = 0
+        given, granted: set[ErrorCode]
+      check waitUntil(
+        proc(): bool =
+          {.cast(gcsafe).}:
+            inc n
+            var rb: LogosRuntimeControlBinding
+            var vu = 0'u64
+            let code = p.c1Rc.connectOpen(epOpen, p.rcRoot, rb, vu).code
+            given.incl(code)
+            if code == ecOk:
+              let req = p.establishReq(p.meterProv, "oa-sw-off-" & $n)
+              granted.incl(rcCall(addr rb, "establish_route", req).code)
+              rb.vtable.release(addr rb)
+            code == ecNotAuthorised
+      )
+      check given <= {ecOk, ecNotAuthorised}
+      check granted <= {ecTransport, ecNotAuthorised}
+      check told("Open Admission Hello refused: Open Admission is disabled") == 1
+      check told("admitted for provider") == admitted
 
       # Mutual Runtime Enrollment route stays 100% alive and usable!
       check callRouteRead(addr rhMut, 6).code == ecOk
@@ -3845,6 +3873,7 @@ when defined(posix) or defined(windows):
       var rbOpen3: LogosRuntimeControlBinding
       var vuOpen3 = 0'u64
       require p.c1Rc.connectOpen(epOpen, p.rcRoot, rbOpen3, vuOpen3).code == ecOk
+      check told("admitted for provider") == admitted + 1
       rbOpen3.vtable.release(addr rbOpen3)
 
     test "[SPEC RUNTIME §9.3.8, §9.3.9] [IMPL-DECISION G1395] under the real authority a runtime-control deny that names a Runtime reached over Open Admission, which has no enrollment, refuses connect_remote though the binding is allowed, and ends the association with its session when it arrives, also after the module released the binding":
