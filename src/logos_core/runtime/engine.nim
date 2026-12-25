@@ -9078,7 +9078,7 @@ proc establish(st: State, q: Request, x: Inst) =
       q.reply.answerError(ecNotAuthorised, "not authorised")
       return
     if d[0].source == psAuthority:
-      # [SPEC CA l.249; CAP-0041] A discover allow may disclose fewer
+      # [SPEC CA l.293; CAP-0041] A discover allow may disclose fewer
       # providers; the others are not candidates.
       shown = providersOf(d[0], st.requestBytes(discover), st.runtimeId)
   # [SPEC RUNTIME §9.3 l.2988-3008; 5-7b] Candidates: local provider records
@@ -12950,7 +12950,7 @@ proc describeProvider(st: State, q: Request, x: Inst) =
       contracts.add(owner.record.primaryContract.get)
     for c in owner.record.implements:
       contracts.add(c)
-    # [SPEC CA l.249-256; G394 r15] One `discover` decision per earlier view
+    # [SPEC CA l.293-305; G394 r15] One `discover` decision per earlier view
     # too: a consumer whose rules name only the current contract is refused
     # once the provider states one.
     for c in owner.record.extends:
@@ -12975,7 +12975,7 @@ proc describeProvider(st: State, q: Request, x: Inst) =
       q.reply.answerError(ecNotAuthorised, "not authorised")
       return
     if a.source == psAuthority:
-      # [SPEC CA l.249] A discover allow may disclose fewer providers.
+      # [SPEC CA l.293] A discover allow may disclose fewer providers.
       let shown = providersOf(a, st.requestBytes(reqs[i]), st.runtimeId)
       if shown.isSome and p.provider notin shown.get:
         q.reply.answerError(ecNotAuthorised, "not authorised")

@@ -618,7 +618,7 @@ Contract extension in the Runtime at 6cac8335 (DECISIONS I112 part b, G394, G391
 - **Routes to an earlier view** (RUNTIME l.90-91, l.1347, l.1368, l.2852, l.2995; INTERFACE §1.2): claimed over direct
   routes, the Runtime's local-transport endpoint and a hosted consumer's session (IFC-0957, IFC-0958's route half). A
   hosted provider that extends is checked in process only: no kit or generator takes `extends`.
-- **Discovery** (CA l.249-256): one `discover` decision per extended view (G394 r15).
+- **Discovery** (CA l.293-305): one `discover` decision per extended view (G394 r15).
 - **The handoff's `extends`** (PM §12; PKG-0338, PKG-0347, PKG-0351): deferred by name to 5-8 (G391).
 
 ### What the re-pin's P9 changes

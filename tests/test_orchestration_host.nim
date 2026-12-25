@@ -893,7 +893,7 @@ proc prepPolicy(route: bool): host_config_types.LcnAuthorityPolicy =
   ]
   for n in preparationNeeds([stopperPrep()]):
     check n.module == StopperModule and n.methodName == "prepare"
-    # `discover` asks with no provider (CA l.249-256), so its rule names none.
+    # `discover` asks with no provider (CA l.293-305), so its rule names none.
     scopes.add(
       paPattern(
         @[policy_types.LcnApActionKind.Discover],

@@ -601,7 +601,7 @@ proc allowedAccess*(
 proc allowedProviders*(
     x: AuthzAnswer, request: EvaluateRequest, localRuntime: string
 ): Opt[Opt[seq[string]]] =
-  ## [SPEC CA l.249; CAP-0041] For a discover allow: the providers it
+  ## [SPEC CA l.293; CAP-0041] For a discover allow: the providers it
   ## discloses (none inside: unconstrained); none when no allowed scope fits
   ## the operation in everything but its providers.
   if request.scopes.len != 1 or request.scopes[0].kind != skProvider:

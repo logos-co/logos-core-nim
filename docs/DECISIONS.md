@@ -5945,8 +5945,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   list pass would have to tell a marked method of an interface from an unmarked one.
 - **What an authority allows is held against the contract too** (`engine.withinContract`): a decision whose access names
   a root that the route's contract does not define is malformed (CA l.307-308, l.637-638), so it is an evaluation
-  failure. There is no route to that provider, and with no other the answer is NOT_AUTHORISED. Our authority allows what
-  was asked, unchanged. For a route to a facade the list goes to the target with the request, and the target checks it.
+  failure. There is no route to that provider, and with no other the answer is NOT_AUTHORISED. The check looks at the
+  scope that the route gets, not at every alternative of the decision. Our authority allows what was asked, unchanged.
+  For a route to a facade the list goes to the target with the request, and the target checks it.
 - **What it opens:** a route to a module's own contract was refused as a whole when one of its interfaces marks a
   payload, over a remote profile (G1354) and in a refc build (G277). It is made now, with the module's own methods, and
   a hosted consumer materializes it (`host/consumer` asks for the selected contract's marks alone). A provider in a refc
@@ -6872,7 +6873,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     first such session and kept (`callee.boundaryFor`), so its payload commitment is taken under the earlier root.
     [IMPL] The input rides each such session's verdict, so a first session that ends before its verdict lands leaves
     nothing unaccepted.
-  - **r15 (CA l.249-256; RG-9; UF-13).** `describe_provider` asks one `discover` decision per extended view too: before
+  - **r15 (CA l.293-305; RG-9; UF-13).** `describe_provider` asks one `discover` decision per extended view too: before
     the bind from the record's `extends`, after it from the validated surface, and any denial fails the request with
     NOT_AUTHORISED. So adding an `extends` entry to a provider makes `describe_provider` fail for a consumer whose
     discover rules name only the current contract.

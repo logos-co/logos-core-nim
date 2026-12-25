@@ -857,7 +857,7 @@ suite "run.rc: describe_provider (RUNTIME §2.4 l.422-432)":
 
 # Permission settings ------------------------------------------------------------------
 
-suite "run.rc: a provider that extends earlier contracts (RUNTIME §2.4 l.411-416, l.1966; CA l.249-256) [IMPL-DECISION G394]":
+suite "run.rc: a provider that extends earlier contracts (RUNTIME §2.4 l.411-416, l.1966; CA l.293-305) [IMPL-DECISION G394]":
   func byBytes(a, b: seq[byte]): int =
     cmpBytes(a, b)
 
