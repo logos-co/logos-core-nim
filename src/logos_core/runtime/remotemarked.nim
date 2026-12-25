@@ -1,16 +1,16 @@
 ## The marked-method refusal of the remote profiles (RUNTIME §9.3.12
-## l.3196-3201, §4.2 l.1918; TRANSPORT §8.4 l.1315-1319; DECISIONS G277,
+## l.3149-3153, §4.2 l.1877; TRANSPORT §8.4 l.1315-1319; DECISIONS G277,
 ## G1354).
 ##
 ## A route whose permitted method scope includes a method with a payload that
-## `_sensitive` marks is refused with `INVALID_PARAMS` without detail (l.1918),
+## `_sensitive` marks is refused with `INVALID_PARAMS` without detail (l.1877),
 ## by `establish_route` and `renew_route` before a ticket is issued or a ready
-## route published (l.3197), unless this Runtime has evidence that every
+## route published (l.3150), unless this Runtime has evidence that every
 ## participant on the path handles such payloads as INTERFACE §1.4.1 asks. No
 ## provider session is established for it either (TRANSPORT l.1315-1316).
 ##
 ## No profile gives that evidence by being selected, nor does an enrollment or
-## an admission (l.3198; TRANSPORT l.1318-1319), and nothing in this revision
+## an admission (l.3151; TRANSPORT l.1318-1319), and nothing in this revision
 ## carries it. The TLS library also keeps decrypted records in buffers it
 ## releases unerased (G327). So the profiles that may carry marked payloads are
 ## a list, `CarryMarked`, which is empty: a profile added to this Runtime is
@@ -39,9 +39,9 @@ import ./routes
 const
   MarkedRemote* =
     "the route permits a marked method that the remote profile cannot carry"
-    ## [SPEC RUNTIME l.1918] the message of the INVALID_PARAMS refusal
+    ## [SPEC RUNTIME l.1877] the message of the INVALID_PARAMS refusal
   CarryMarked: seq[string] = @[]
-    ## [SPEC RUNTIME l.3197-3199; IMPL; G1354] The remote profiles whose paths
+    ## [SPEC RUNTIME l.3150-3152; IMPL; G1354] The remote profiles whose paths
     ## are known to handle marked payloads as INTERFACE §1.4.1 asks: none.
 
 func refusesMarked*(
@@ -49,7 +49,7 @@ func refusesMarked*(
     access: LogosNSRuntimeControlRouteAccess,
     contract: SelectedContract,
 ): bool =
-  ## [SPEC RUNTIME l.1918, l.3196-3201; TRANSPORT l.1315-1319] True when a
+  ## [SPEC RUNTIME l.1877, l.3149-3153; TRANSPORT l.1315-1319] True when a
   ## route on `profile`, an unknown one included, with the permitted scope
   ## `access` (after authority narrowed it) would permit a method of `contract`
   ## whose request or response is marked.

@@ -4204,10 +4204,13 @@ when defined(posix) or defined(windows):
             createThread(
               caller, asideMain, Aside(handle: addr d.handle, code: addr called)
             )
-          require waitUntil(
+          if not waitUntil(
             proc(): bool =
               openMeterHeld.load == 1
-          )
+          ):
+            if hosted: # the call has ended before it reached the provider
+              checkpoint "aside-out: " & h.run("aside-end")
+            require openMeterHeld.load == 1
           # The Runtime's own record of the route ends only when this is 0 again.
           setLateCloseMsForTests(600_000)
           case how

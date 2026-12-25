@@ -5220,7 +5220,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 
 ### G1354 — No remote profile carries a marked payload
 - **Kind:** SPEC reading, amends G277 (its last sentences on "another remote profile") · **Specs:** RUNTIME
-  l.3196-3201; TRANSPORT l.1315-1319; INTERFACE §1.4.1. **Report:** V2.
+  l.3149-3153; TRANSPORT l.1315-1319; INTERFACE §1.4.1. **Report:** V2.
 - **Decision:** the remote profiles that may carry a marked payload are a list, and the list is empty. The two mutual
   profiles, the two of Open Admission and every name this Runtime does not know are refused alike. The spec allows such a
   route only to a target that knows that every participant erases those payloads. A profile is no evidence of that, and
@@ -5868,7 +5868,14 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     attempt, a revoked route, a facade's end. The engine has its cause before it looks at the close, and it can be more
     exact than the source's, as for a facade that the authority denied.
   - **A loss that nobody ordered stays TRANSPORT_ERROR,** and its route `ready`. So does each call under way (l.1281).
-- **Limit:** a Module Host's `unsubscribe` that the Runtime admitted before it heard of the close is still LOGOS_OK.
+- **Limit:** an operation that a Module Host had admitted before the Runtime heard of the close goes on as one under
+  way. An `unsubscribe` is LOGOS_OK if the host has seen the close by then, and the connection's code if it was
+  waiting for the provider; a call ends TRANSPORT_ERROR.
+- **The target's close can come before its answer to `close_route`,** and there is no note yet. That close carries
+  NOT_READY (TRANSPORT §8.1, l.1076), so the observer and a new call get the same code. `unsubscribe` is LOGOS_OK until
+  the answer: the source still has the route as `ready`, and only the path has ended (INTERFACE l.1486-1487).
+- **The note is C text and compared so.** Neither name can hold a zero byte: the schema of the route's record refuses
+  one (INTERFACE §1.7 l.476, §2.2 l.901-903), and a consumer's name is a module's.
 - **Tests:** `test_remote_open_admission` ([IMPL-DECISION G1457]): with the engine's end of the route held back, the
   target that is not trusted any more, the closed route and the lost session, each with an observer, a new call,
   `unsubscribe` and a call under way, for a consumer in this process and, but for the closed route, for a hosted one.
@@ -17940,7 +17947,8 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   `rcclient` took any `cdecl` procedure.
 - **Decision.**
   - `base/entry.enterForeignThread` registers the calling thread (`setupForeignThreadGc`,
-    `enterThread`, and under refc the stack bottom raised to the caller's frame); the kit's `kitEnter`
+    `enterThread`, and under refc the stack bottom raised to the caller's frame: since G1458, to the
+    top of it); the kit's `kitEnter`
     (which also clears the thread's last failure) and the bindings' `bindingEnter` are it.
     `callbackEnter` is gone.
   - `{.lcnCallback.}` marks a procedure a binding runs: it gets the C calling convention, `gcsafe`,
@@ -17978,6 +17986,35 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Tests:** `sdk/tests/test_entry.nim`, in a child process: a marked procedure called on another
   thread dies by SIGABRT with that line.
 - **Status:** built 2026-11-22 (kit-foreign-entry step 1; I124).
+
+### G1458 — Under refc, an entry on a foreign thread records the top of its own frame as the stack's bottom
+- **Kind:** IMPL · **Specs:** none · Corrects G464. **Report:** the hosted case of G1457, red on every run under refc and
+  under refc alone: a Module Host refused the call INVALID_PARAMS (`malformed-cbor`), with its request empty.
+- **What was wrong:** refc frees a cell that no counted reference holds and that no word of the stack names, from the
+  stack pointer up to the bottom recorded for the thread. `enterForeignThread` recorded the address of a local of the
+  entry's own frame. The locals above that one were not looked at, so what only they held was freed while in use. In the
+  report that was the request's copy in `host/consumer.routeCallOp`: the thread's first call loads its tables, and the
+  collector ran about 150 times before the copy was read.
+  - **It is no race.** The compiler's layout of the frame decides which locals are lost, and a build loses the same ones
+    each time. An entry that keeps what it holds in a callee's frame loses nothing.
+  - **It needs three things:** refc, a thread that this library's Nim runtime did not start, and an entry with `seq`,
+    `string` or `ref` locals of its own across an allocation. orc looks at no stack.
+- **Decision (common's `base/entry`):** under refc the entry records its frame's top, which every local lies below.
+  - **The canonical frame address,** `__builtin_dwarf_cfa()`: gcc on x86-64 and arm64, clang on x86-64. It is
+    evaluated in the entry's own frame. In an entry inlined into its caller, it is the caller's.
+  - **`__builtin_sponentry()`** where the compiler has it (clang on ARM). There `__builtin_dwarf_cfa()` gives the frame
+    record's address, and clang puts locals above that record on Linux and Android.
+  - **Any other compiler or target is refused** when a refc build compiles it, clang on x86-64 Windows among them:
+    there the first gives an address inside the frame, and the second does not exist. No target we build is one.
+  - **No distance is added** to a local's address: no distance is right for every frame.
+- **Extent.** The fault is as old as the entry itself (I71, 2026-11-11), so every release up to core's `v0.7.0-rc` and
+  common's `v0.2.0-rc` has it. The core, logosd and the hosts we publish are orc and never ran it. The storage and
+  delivery modules are refc; their exported entries hold no such local (by reading).
+- **Tests:** common's `test_entry` ([DECISIONS G1458]), on Android and iOS too: a thread that C started enters by
+  `bindingEnter`, `{.lcnCallback.}` and `{.lcnModuleThread.}`, collects, and compares what its own frame held. It is
+  built with the stack protector, which puts arrays above such a local, so the fault shows whatever flags a program is
+  built with. The core's is G1457's hosted case under refc.
+- **Status:** built with fix round 513c.
 
 ### G466 — Fresh threads in tests: the probe, `freshthread`, and the first delivery on a new thread
 - **Kind:** IMPL · **Specs:** planning's rulings 4 and 5 (Fable's (d1), then (d2)).
@@ -22887,6 +22924,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1399 | An Open Admission and its routes end by one reading of the clocks | IMPL | 5 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1457 | A route that its own Runtime ends gives its handle the cause, also when the connection closes first | IMPL | 5 |
+| G1458 | Under refc, an entry on a foreign thread records the top of its own frame as the stack's bottom | IMPL | 12 |
 
 ---
 

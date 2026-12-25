@@ -263,7 +263,7 @@ G414). What differs:
 - **The decision.** Only the bound capability authority decides for a forwarded consumer (G415); an
   export authorizes nothing by itself. The `establish-route` decision narrows the scope as for a local
   consumer. If the narrowed scope still permits a method whose request or response is marked
-  sensitive, the request is INVALID_PARAMS, before readiness and before any ticket (l.3196-3201;
+  sensitive, the request is INVALID_PARAMS, before readiness and before any ticket (l.3149-3153;
   TRANSPORT l.1315-1319): no marked payload crosses a remote profile, over Mutual Runtime Enrollment or
   Open Admission. Neither the profile nor the admission is evidence that every participant erases such
   payloads, and this Runtime knows no other, so its list of profiles that may carry them is empty and

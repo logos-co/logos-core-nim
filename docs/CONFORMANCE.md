@@ -309,8 +309,8 @@ host; a refc build of either never carries a marked payload. So:
   `local-transport` paths, hosted ends included, and refused MODULE_ERROR only on a path kind without
   erasure (a remote mode, once Tier 5 adds one); no switch turns the refusal off (IFC-0578,
   IFC-0579). No remote profile carries a marked payload, those of Open Admission included: a route on
-  one whose permitted scope includes a marked method is refused INVALID_PARAMS (RUNTIME l.1918,
-  l.3196-3201; TRANSPORT l.1315-1319; `runtime/remotemarked`) at `establish_route` and `renew_route`,
+  one whose permitted scope includes a marked method is refused INVALID_PARAMS (RUNTIME l.1877,
+  l.3149-3153; TRANSPORT l.1315-1319; `runtime/remotemarked`) at `establish_route` and `renew_route`,
   and no provider session is admitted or renewed for it (G414).
 - **Builds** (G277's build condition, IF l.388-389): a participant erases only in an orc or arc
   build, where a channel moves a message's heap parts; under refc a channel deep-copies each message

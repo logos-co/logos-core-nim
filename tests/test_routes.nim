@@ -2109,7 +2109,7 @@ suite "run.routes: what is kept per consumer [IMPL-DECISION G1355]":
       check k.replay(anon(1), key, "renew_route", request).tryGet.isNone
     check k.replay("m1", "a", "establish_route", request).tryGet == Opt.some(answer)
 
-suite "run.routes: marked methods on the remote profiles (RUNTIME l.3196-3201; TRANSPORT l.1315-1319)":
+suite "run.routes: marked methods on the remote profiles (RUNTIME l.3149-3153; TRANSPORT l.1315-1319)":
   # [DECISIONS G277] The check called where remote routes and provider
   # sessions are made (`runtime/remotemarked.nim`), over the vault contract,
   # which marks `store`'s request, `fetch`'s response and both of `exchange`.
@@ -2139,8 +2139,8 @@ suite "run.routes: marked methods on the remote profiles (RUNTIME l.3196-3201; T
       roots.add(@(c.methodRoot(n).get))
     LogosNSRuntimeControlRouteAccess(methods: Opt.some(roots))
 
-  # [SPEC RUNTIME l.3196-3201] No profile, admission or claim of conformance is
-  # evidence that every participant handles marked payloads (l.3198-3199), so
+  # [SPEC RUNTIME l.3149-3153] No profile, admission or claim of conformance is
+  # evidence that every participant handles marked payloads (l.3151-3152), so
   # the list of profiles that may carry them is empty: the two mutual ones, the
   # two of Open Admission and any other are refused alike.
   const Profiles = [

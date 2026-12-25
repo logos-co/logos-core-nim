@@ -6,7 +6,7 @@
 ## admissions and hold an evaluation. `test_remote_open_admission.nim` has the
 ## same consumers over TLS.
 ##
-## - marked methods: no remote profile's route permits one (RUNTIME l.3196;
+## - marked methods: no remote profile's route permits one (RUNTIME l.3149;
 ##   TRANSPORT l.1315), at each of the target's four checks;
 ## - what the Runtime keeps for them, all of it within limits: once an admission
 ##   ended, its audit records and the records of its ended routes, for an
@@ -529,7 +529,7 @@ when defined(posix) or defined(windows):
         if ev.kind == ceSubscription and ev.id == id:
           return ev.failure.isNone
 
-  suite "run.remote_anonymous: marked methods (RUNTIME l.3196-3201; TRANSPORT l.1315-1319)":
+  suite "run.remote_anonymous: marked methods (RUNTIME l.3149-3153; TRANSPORT l.1315-1319)":
     teardown:
       leftover()
 
