@@ -5,6 +5,19 @@
 ## Runtime Enrollment (`test_remote_source.nim`, `test_hosted_routes.nim`) and
 ## Open Admission (`test_remote_open_admission.nim`). The source's Capability
 ## Authority is `support/fakeca`.
+##
+## The decisions end in real time, and this process asks for each a fifth of its
+## time ahead of the last one's end. A machine that keeps the process from running
+## for longer than that ends a session that nothing is wrong with. So a round that
+## failed shows nothing if `beat` saw such a stop in it: `heldRounds` starts it
+## again with twice the time, as `support/realend` does, and twice at most. Then
+## the case fails, and says that the machine is the cause. Any other failure
+## stands, however long a call took.
+##
+## The Runtime asks for the next decision while the session is being opened too,
+## but a loaded machine can bring it too late, and then the opening is refused, as
+## it must be. So a refusal that comes when the decision can be over starts the
+## round again in the same way (`openedLate`), and any earlier one stands.
 
 when defined(posix) or defined(windows):
   import std/[atomics, monotimes, os, sequtils, strutils, times]
@@ -45,19 +58,36 @@ when defined(posix) or defined(windows):
       heFailing = "an authority that answers with an error"
 
   const
-    DecisionMs* =
+    FirstMs =
       (when defined(windows): 8_000
       elif defined(macosx): 4_000
-      else: 2_000) * min(Slow, 4)
-      ## what each decision is valid for; the next is asked a fifth of it earlier
-    OpeningMs = 5 * DecisionMs
-      ## and the one that a session is opened under, which must not end while its
-      ## handle connects (G1368): a loaded sanitized build can need 20 s to open it
+      else: 2_000) * min(Slow, 4) ## what each decision is valid for at first
+    LongestMs = 4 * FirstMs ## and in a round that is never started again
     SoonMs = (when defined(windows): 4_000 else: 1_000) * Slow
-      ## how long after its cause an end may show on a loaded machine: a wrong
-      ## one takes a minute at least (an unanswered evaluation) or never comes
+      ## how long after its cause an end may show on a loaded machine at first: a
+      ## wrong one takes a minute at least (an unanswered evaluation) or never
+      ## comes
     RemoteUse = "remote-use"
     MeterEvent = "meter.changed_event"
+
+  var
+    decisionMs = FirstMs
+      ## what each decision of this round is valid for; the next is asked a fifth
+      ## of it earlier
+    again: bool ## the machine held the round up
+    decided: MonoTime ## the opening's decision is no older than this
+    beating: Atomic[bool]
+    longestStop: Atomic[int] ## ms for which `beat` did not run though it was due
+
+  proc openingMs(): int =
+    ## The validity that a session is opened under, which must not end while its
+    ## handle connects (G1368): a loaded sanitized build can need 20 s to open it,
+    ## and seldom longer (`openedLate`).
+    5 * decisionMs
+
+  proc soonMs(): int =
+    ## `SoonMs`, longer in a round that is started again.
+    SoonMs * (decisionMs div FirstMs)
 
   proc until(cond: proc(): bool, ms = 10_000 * Slow): bool =
     let dl = getMonoTime() + initDuration(milliseconds = ms)
@@ -180,15 +210,16 @@ when defined(posix) or defined(windows):
     ## What a call over the binding that `established` kept gives.
     codeOf(h.run("rrc 0 " & name & " " & hex(params)))
 
+  proc materialize(
+      h: HostedHold, slot: int, route: string, root, schema: openArray[byte]
+  ): string =
+    h.run("rmaterialize 0 " & $slot & " " & route & " " & hex(root) & " " & hex(schema))
+
   proc materialized*(
       h: HostedHold, slot: int, route: string, root, schema: openArray[byte]
   ): Opt[ErrorCode] =
     ## What the probe gets for its handle `slot` on `route`.
-    codeOf(
-      h.run(
-        "rmaterialize 0 " & $slot & " " & route & " " & hex(root) & " " & hex(schema)
-      )
-    )
+    codeOf(h.materialize(slot, route, root, schema))
 
   proc opened*(
       h: HostedHold,
@@ -197,12 +228,12 @@ when defined(posix) or defined(windows):
       rcRoot: openArray[byte],
       establish: seq[byte], ## the request for the one route
       root, schema: openArray[byte],
-  ): string =
+  ): tuple[route: string, code: Opt[ErrorCode], answer: string] =
     ## The probe's handle `slot` on a new route, whose binding to the target it
-    ## released; the route.
-    result = h.established(endpoint, rcRoot, establish)
-    let code = h.materialized(slot, result, root, schema)
-    doAssert code == Opt.some(ecOk), "rmaterialize: " & $code
+    ## released; the route, and what the probe got for the handle.
+    result.route = h.established(endpoint, rcRoot, establish)
+    result.answer = h.materialize(slot, result.route, root, schema)
+    result.code = codeOf(result.answer)
     discard h.run("rrelease 0")
 
   proc held*(h: HostedHold, slot: int, consumer: string): HeldSession =
@@ -239,19 +270,21 @@ when defined(posix) or defined(windows):
     received().countIt(it.what == RemoteUse and it.consumer == consumer)
 
   proc decideShortly*(consumer: string) =
-    ## Each decision on its remote use is valid for `DecisionMs` from now on.
-    setScript(allow(RemoteUse, consumer, validMs = DecisionMs))
+    ## Each decision on its remote use is valid for `decisionMs` from now on.
+    setScript(allow(RemoteUse, consumer, validMs = decisionMs))
 
   proc decideForOpening*(consumer: string) =
-    ## The same for `OpeningMs`, for a session that is opened next.
-    setScript(allow(RemoteUse, consumer, validMs = OpeningMs))
+    ## The same for `openingMs`, for a session that is opened next.
+    decided = getMonoTime()
+    setScript(allow(RemoteUse, consumer, validMs = openingMs()))
 
   proc awaitEnd*(s: HeldSession): Opt[ErrorCode] =
     ## What the observer of the handle's end got; none if it got nothing in time.
     let ended = s.ended
     discard until(
       proc(): bool =
-        ended().isSome
+        ended().isSome,
+      decisionMs + 10_000 * Slow,
     )
     ended()
 
@@ -283,7 +316,7 @@ when defined(posix) or defined(windows):
     result.code = s.call(1)
     result.last = getMonoTime()
     var n = 0
-    while n < s.decisions or msSince(result.last) < DecisionMs div 10:
+    while n < s.decisions or msSince(result.last) < decisionMs div 10:
       if asked(consumer) > n:
         n = asked(consumer)
         result.last = getMonoTime()
@@ -298,12 +331,12 @@ when defined(posix) or defined(windows):
     let before = events()
     forget()
     var calls = 0
-    while msSince(start) < decisions * DecisionMs:
+    while msSince(start) < decisions * decisionMs:
       let code = s.call(15)
       if code != Opt.some(ecOk):
         return @["a call gave " & $code & " after " & $msSince(start) & " ms"]
       inc calls
-      sleep(DecisionMs div 10)
+      sleep(decisionMs div 10)
     if s.ended().isSome:
       result.add("the handle ended with " & $s.ended())
     if not until(
@@ -362,23 +395,20 @@ when defined(posix) or defined(windows):
     let (atLeast, atMost) = (msSince(first), msSince(since))
     expect ended == Opt.some(ecNotAuthorised), "the handle ended with " & $ended
     if how == heDenied:
-      expect atMost <= SoonMs, "it took " & $atMost & " ms to end"
+      expect atMost <= soonMs(), "it took " & $atMost & " ms to end"
     else:
       # Not before the last decision's end, and not after it: an evaluation
       # that is not answered goes on for a minute in these fixtures. The end is
       # counted from the whole millisecond in which the decision was made.
-      expect atLeast >= DecisionMs - 1, "it ended after " & $atLeast & " ms"
-      expect atMost <= DecisionMs + SoonMs, "it ended after " & $atMost & " ms"
+      expect atLeast >= decisionMs - 1, "it ended after " & $atLeast & " ms"
+      expect atMost <= decisionMs + soonMs(), "it ended after " & $atMost & " ms"
       let n = asked(s.consumer)
       expect n in 1 .. 40, $n & " decisions were asked for"
     let after = s.call(1)
     expect after == Opt.some(ecNotAuthorised), "a later call gave " & $after
     bad
 
-  proc heldCase*(s: var HeldSession, how: HeldEnd): seq[string] =
-    ## The session, opened after `decideForOpening`, lives on over that decision,
-    ## several others and one failed evaluation, and ends by `how`; what is not as
-    ## it must be. The authority is still silent after `heSilent`.
+  proc livesAndEnds(s: var HeldSession, how: HeldEnd): seq[string] =
     let before = sessionEndsForTests()
     let consumer = s.consumer
     forget()
@@ -387,12 +417,12 @@ when defined(posix) or defined(windows):
       if not until(
         proc(): bool =
           asked(consumer) > 0,
-        OpeningMs,
+        openingMs(),
       ):
         return @["no decision was asked for ahead of the end of the first"]
       var bad = s.livesOn(3)
       if bad.len == 0:
-        bad = s.outlives(vError, 3 * DecisionMs)
+        bad = s.outlives(vError, 3 * decisionMs)
       if bad.len > 0:
         return bad
       if sessionEndsForTests() != before:
@@ -403,3 +433,104 @@ when defined(posix) or defined(windows):
         sessionEndsForTests() == before + 1
     ):
       result.add($(sessionEndsForTests() - before) & " sessions ended")
+
+  proc deny(s: var HeldSession) =
+    ## Ends the session and its route, so that no decision is asked for them in
+    ## the next round, whatever state this one left them in.
+    release()
+    forget()
+    let consumer = s.consumer
+    let decisions = s.decisions
+    setScript(rule(vDeny, RemoteUse, consumer))
+    s.newPolicy()
+    discard until(
+      proc(): bool =
+        asked(consumer) >= decisions,
+      2_000 * Slow,
+    )
+    discard s.awaitEnd()
+
+  proc openedLate*(
+      consumer: string,
+      code: Opt[ErrorCode],
+      answer: string,
+      revision: var uint64, ## the policy's
+      decisions = 1, ## as in `HeldSession`
+  ): bool =
+    ## Whether the opening after `decideForOpening`, which gave `code`, says
+    ## nothing: it was refused, but its decision can have been over by then. What is
+    ## left of it is ended, and `heldRounds` starts the round again. Any other
+    ## refusal fails the case.
+    if code == Opt.some(ecOk):
+      return false
+    let ms = msSince(decided)
+    let what = "the opening gave " & $code & " (" & answer & ") after " & $ms & " ms"
+    doAssert code == Opt.some(ecNotAuthorised) and ms >= openingMs(),
+      what & ", under a decision valid for " & $openingMs() & " ms"
+    doAssert decisionMs < LongestMs,
+      what & ", when its decision was over, as in each round before: it says nothing " &
+        "about the session"
+    echo "    ", what, ", when its decision was over, so again"
+    var s = HeldSession(
+      consumer: consumer,
+      ended: proc(): Opt[ErrorCode] =
+        code,
+      revision: revision,
+      decisions: decisions,
+    )
+    s.deny()
+    revision = s.revision
+    again = true
+    true
+
+  proc beat() {.thread.} =
+    ## Only sleeps, and measures how much longer than asked for.
+    var last = getMonoTime()
+    while beating.load:
+      sleep(10)
+      longestStop.store(max(longestStop.load, msSince(last) - 10))
+      last = getMonoTime()
+
+  proc heldCase*(s: var HeldSession, how: HeldEnd): seq[string] =
+    ## The session, opened after `decideForOpening`, lives on over that decision,
+    ## several others and one failed evaluation, and ends by `how`; what is not as
+    ## it must be, and nothing if the round is started again (`heldUp`). The
+    ## authority is still silent after `heSilent`, but not in such a round.
+    var beater: Thread[void]
+    beating.store(true)
+    longestStop.store(0)
+    createThread(beater, beat)
+    result = s.livesAndEnds(how)
+    beating.store(false)
+    joinThread(beater)
+    if result.len == 0:
+      return
+    let ms = longestStop.load
+    let what = "the machine held this process up for " & $ms & " ms"
+    if ms <= decisionMs div 5:
+      result.add(what & " at most, which does not explain it")
+    elif decisionMs == LongestMs:
+      result.add(what & ", as in each round before: it says nothing about the session")
+    else:
+      echo "    ", how, ": ", what, ", so again; ", result
+      result = @[]
+      again = true
+      s.deny()
+
+  proc heldUp*(): bool =
+    ## Whether the last `heldCase` says nothing, so that `heldRounds` starts the
+    ## round again, which needs another session.
+    again
+
+  iterator heldRounds*(): tuple[how: HeldEnd, n: int] =
+    ## Each end, with a number of its own for each round.
+    var n = 0
+    for how in HeldEnd:
+      while true:
+        again = false
+        yield (how, n)
+        inc n
+        if not again:
+          break
+        decisionMs *= 2
+      decisionMs = FirstMs

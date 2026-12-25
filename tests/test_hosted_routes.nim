@@ -3425,25 +3425,28 @@ when defined(posix) or defined(windows):
         ).tryGet
 
       var revision = 0'u64
-      for how in HeldEnd:
+      for how, n in heldRounds():
         checkpoint $how
         decideForOpening("hp8")
-        let route = h.opened(
-          ord(how),
+        let (route, made, answer) = h.opened(
+          n,
           endpointBytes(pB.id, p.dstPort),
           p.rcRoot,
-          request("hp8-" & $ord(how)),
+          request("hp8-" & $n),
           p.meterRoot,
           p.meterSchema,
         )
-        var session = h.held(ord(how), "hp8")
+        if openedLate("hp8", made, answer, revision):
+          continue
+        var session = h.held(n, "hp8")
         session.revision = revision
         check heldCase(session, how) == newSeq[string]()
         revision = session.revision
-        let kept = p.src.srcRouteForTests("hp8", route).startsWith("ready")
-        check kept == (how == heSilent) # it waits for the answer
+        if not heldUp():
+          let kept = p.src.srcRouteForTests("hp8", route).startsWith("ready")
+          check kept == (how == heSilent) # it waits for the answer
         release()
-        h.letGo(ord(how))
+        h.letGo(n)
       decideForOpening("hp8")
 
       checkpoint "the decision ends while the handle connects"
@@ -3452,7 +3455,7 @@ when defined(posix) or defined(windows):
       )
       let ends = sessionEndsForTests()
       check p.src.endConnectingForTests().isOk
-      check h.materialized(8, route, p.meterRoot, p.meterSchema) ==
+      check h.materialized(9, route, p.meterRoot, p.meterSchema) ==
         Opt.some(ecNotAuthorised)
       check waitUntil(
         proc(): bool =
@@ -3468,9 +3471,9 @@ when defined(posix) or defined(windows):
           )
         ).tryGet,
       ) == Opt.some(ecOk)
-      check h.materialized(9, route, p.meterRoot, p.meterSchema) == Opt.some(ecOk)
-      check h.held(9, "hp8").call(1) == Opt.some(ecOk)
-      h.letGo(9)
+      check h.materialized(10, route, p.meterRoot, p.meterSchema) == Opt.some(ecOk)
+      check h.held(10, "hp8").call(1) == Opt.some(ecOk)
+      h.letGo(10)
       discard h.run("rrelease 0")
       check p.src.stop("hp8").tryGet.state == msUnloaded
 

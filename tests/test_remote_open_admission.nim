@@ -2507,7 +2507,7 @@ when defined(posix) or defined(windows):
         root: Digest,
         schema: seq[byte],
         rh: var LogosRouteHandle,
-    ): tuple[code: ErrorCode] =
+    ): tuple[code: ErrorCode, msg: string] =
       var mRoot = ContractRoot(root)
       let r = rc.vtable.materializeRoute(
         rc,
@@ -2517,7 +2517,7 @@ when defined(posix) or defined(windows):
         csize_t(schema.len),
         addr rh,
       )
-      (code: ErrorCode(r.code))
+      (ErrorCode(r.code), (if r.message == nil: "" else: $r.message))
 
     test "[TRN-0378] [TRN-0379] an enrolled Runtime is admitted and served while more strangers than there are workers wait for an authority that does not answer them, and a Hello that was refused meanwhile is not evaluated any more":
       resetFake()
@@ -3920,7 +3920,7 @@ when defined(posix) or defined(windows):
       defer:
         release()
       var revision = 0'u64
-      for how in HeldEnd:
+      for how, n in heldRounds():
         checkpoint $how
         decideForOpening("c1")
         var
@@ -3933,18 +3933,20 @@ when defined(posix) or defined(windows):
           until,
         ).code == ecOk
         let est = rcCall(
-          addr rb, "establish_route", p.establishReq(p.meterProv, "k-held-" & $ord(how))
+          addr rb, "establish_route", p.establishReq(p.meterProv, "k-held-" & $n)
         )
         require est.code == ecOk
         let d = DirectHold()
-        require materializeRoute(
+        let made = materializeRoute(
           addr rb,
           LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[0].route,
           p.meterRoot,
           p.meterSchema,
           d.handle,
-        ).code == ecOk
+        )
         rb.vtable.release(addr rb)
+        if openedLate("c1", Opt.some(made.code), made.msg, revision, decisions = 2):
+          continue
         var session = d.held("c1")
         session.revision = revision
         session.decisions = 2
@@ -4043,24 +4045,26 @@ when defined(posix) or defined(windows):
       discard p.src.create(rec, "hp").tryGet
       require p.src.start("hp").tryGet.state == msReady
       var revision = 0'u64
-      for how in HeldEnd:
+      for how, n in heldRounds():
         checkpoint $how
         decideForOpening("hp")
-        discard h.opened(
-          ord(how),
+        let (_, made, answer) = h.opened(
+          n,
           openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv),
           p.rcRoot,
-          p.establishReq(p.meterProv, "k-hosted-" & $ord(how)),
+          p.establishReq(p.meterProv, "k-hosted-" & $n),
           p.meterRoot,
           p.meterSchema,
         )
-        var session = h.held(ord(how), "hp")
+        if openedLate("hp", made, answer, revision, decisions = 2):
+          continue
+        var session = h.held(n, "hp")
         session.revision = revision
         session.decisions = 2
         check heldCase(session, how) == newSeq[string]()
         revision = session.revision
         release()
-        h.letGo(ord(how))
+        h.letGo(n)
       decideShortly("hp")
       check p.src.stop("hp").tryGet.state == msUnloaded
 

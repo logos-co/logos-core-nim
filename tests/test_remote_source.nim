@@ -4624,9 +4624,11 @@ when defined(posix) or defined(windows):
       for o in [first, next, waiting]:
         o.leave()
 
-    proc heldRoute(p: RemotePair, key: string): (DirectHold, string) =
+    proc openedRoute(
+        p: RemotePair, key: string
+    ): tuple[d: DirectHold, route: string, made: tuple[code: ErrorCode, msg: string]] =
       ## A handle of `c1` on a new route to the meter, whose binding to the
-      ## target it released, and the route.
+      ## target it released, the route, and what `c1` got for the handle.
       var rb: LogosRuntimeControlBinding
       doAssert connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
       let est = establishOn(addr rb, key, p.meterRoot, p.meterP)
@@ -4634,8 +4636,13 @@ when defined(posix) or defined(windows):
       let d = DirectHold()
       let route = est.routes[0].route
       let made = materializeOn(addr rb, route, p.meterRoot, p.meterSchema, d.handle)
-      doAssert made.code == ecOk, made.msg
       rb.vtable.release(addr rb)
+      (d, route, made)
+
+    proc heldRoute(p: RemotePair, key: string): (DirectHold, string) =
+      ## The same for a handle that must be given.
+      let (d, route, made) = p.openedRoute(key)
+      doAssert made.code == ecOk, made.msg
       (d, route)
 
     proc renewal(key, route: string): seq[byte] =
@@ -4720,15 +4727,17 @@ when defined(posix) or defined(windows):
       defer:
         release()
       var revision = 0'u64
-      for how in HeldEnd:
+      for how, n in heldRounds():
         checkpoint $how
         decideForOpening("c1")
-        let (d, route) = p.heldRoute("k-held-" & $ord(how))
+        let (d, route, made) = p.openedRoute("k-held-" & $n)
+        if openedLate("c1", Opt.some(made.code), made.msg, revision):
+          continue
         var session = d.held("c1")
         session.revision = revision
         check heldCase(session, how) == newSeq[string]()
         revision = session.revision
-        if how == heSilent:
+        if how == heSilent and not heldUp():
           # The route waits for the answer, and can be used again with it.
           check p.src.srcRouteForTests("c1", route).startsWith("ready")
           decideShortly("c1")
