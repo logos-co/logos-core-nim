@@ -1044,35 +1044,25 @@ suite "run.permissions: permission_settings_changed (RUNTIME l.2531-2532)":
     var
       snapshotPath: array[1024, char] ## of the store that `onSettled` reads
       settledAs: Atomic[int]
-        ## the state the store had `s` in when its settings were published as
+        ## the state the store had `t` in when its settings were published as
         ## `applied`; -1 before, -2 when it could not be read
+      streaming: Atomic[bool] ## the messages that keep a pass going go on
 
     proc onSettled(
         name: cstring, data: ptr UncheckedArray[uint8], len: csize_t, userData: pointer
     ) {.cdecl, gcsafe, raises: [].} =
       onSettings(name, data, len, userData)
-      let applied =
-        try:
-          events()[^1] == ("s", 2'u64, "applied")
-        except CatchableError:
-          false
-      if not applied:
-        return
-      settledAs.store(-2)
+      var state = -2
       try:
+        if events()[^1] != ("t", 2'u64, "applied"):
+          return
         let text = readFile($cast[cstring](addr snapshotPath[0]))
         for x in decodeSnapshot(text.toOpenArrayByte(0, text.high)).tryGet.instances:
-          if x.instance == "s":
-            settledAs.store(ord(x.state))
+          if x.instance == "t":
+            state = ord(x.state)
       except CatchableError:
         discard
-
-    type Update = object
-      rc: ptr LogosRuntimeControlBinding
-      request: seq[byte]
-
-    proc updateOn(a: Update) {.thread.} =
-      discard rcCall(a.rc, "update_permission_settings", a.request)
+      settledAs.store(state)
 
     test "[RUN-0482] [IMPL-DECISION G1397] settings that a stop settles during a shutdown are published after the state that settles them is written":
       inc stores
@@ -1082,7 +1072,8 @@ suite "run.permissions: permission_settings_changed (RUNTIME l.2531-2532)":
       let e = persistent(cfg)
       let (_, rc) = e.startClient("c")
       discard e.startClient("h")
-      discard e.started(slow(), "s")
+      let slotOfH = (clientInits.load - 1) mod MaxClients
+      discard e.startClient("t")
       let path = cfg.storeDir.get / SnapshotName
       for i, ch in path:
         snapshotPath[i] = ch
@@ -1093,36 +1084,36 @@ suite "run.permissions: permission_settings_changed (RUNTIME l.2531-2532)":
       check toResult(
         rc.vtable.subscribe(rc, SettingsEvent, onSettled, addr seen, addr id)
       ).code == ecOk
+      # `t`, which its new settings stop, ends in the shutdown and before `h`.
       clientDestroyGate.store(true)
-      defer:
-        clientDestroyGate.store(false)
-        setFlushDelayForTests(0)
-      # In one pass: the settings, whose replacement stops `s`, and the shutdown.
-      # So `s` ends in the shutdown. A write takes long enough to be seen missing.
-      setFlushDelayForTests(100 * Slow)
-      var
-        busy: Thread[(Engine, int)]
-        updating: Thread[Update]
-        asked: Thread[Engine]
-      let request = encode(
-        LogosNSRuntimeControlUpdatePermissionSettingsRequest(
-          target: e.target("s"), expected_revision: 1, permissions: @[]
+      clientCalls[slotOfH] += 1
+      check rc.writeSettings(e.target("t"), 1, @[]).written.status == "pending"
+      e.requestShutdown()
+      check waitUntil(
+        proc(): bool =
+          e.view("h").tryGet.state == msStopping
+      )
+      # Two threads keep the Runtime thread in one pass. So the event is delivered
+      # before the write at the end of the pass in which `t` ended.
+      streaming.store(true)
+      var streams: array[2, Thread[Engine]]
+      for t in streams.mitems:
+        createThread(
+          t,
+          proc(e: Engine) {.thread.} =
+            while streaming.load:
+              e.occupyForTests(2),
+          e,
         )
-      ).tryGet
-      createThread(busy, occupyOn, (e, 150 * Slow))
-      sleep(50 * Slow)
-      createThread(updating, updateOn, Update(rc: rc, request: request))
-      sleep(30 * Slow)
-      createThread(asked, requestShutdownOn, e)
-      joinThread(busy)
-      joinThread(updating)
-      joinThread(asked)
+      clientDestroyGate.store(false)
       check waitUntil(
         proc(): bool =
           settledAs.load != -1
       )
+      streaming.store(false)
+      joinThreads(streams)
       check settledAs.load == ord(msUnloaded)
-      clientDestroyGate.store(false)
+      clientCalls[slotOfH] -= 1
       check e.awaitShutdown().isOk
       e.finish()
 
