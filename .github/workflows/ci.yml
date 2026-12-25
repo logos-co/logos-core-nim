@@ -10,9 +10,10 @@ name: CI
 # over two hours for every check on Linux x86_64, and 86 of its 90 minutes on macOS (5bd731f,
 # 2026-11-13). Each check is in exactly one group, and the first orc-spec shard also evaluates every
 # flake output. Linux has six groups; macOS has no sanitizer checks, so only orc-spec, refc and
-# orc-release. On Linux orc-spec runs as four shards, refc and orc-release as three, asan and
-# tsan as four and msan as five (flake.nix `ciShards`, balanced by each check's minutes in a saved
-# run, nix/ci-weights.json). A shard's heaviest check, when it takes 25 minutes or more, is its head:
+# orc-release. On Linux orc-spec runs as four shards, refc and orc-release as three, tsan as four
+# and asan and msan as five (flake.nix `ciShards`, balanced by each check's minutes in a saved
+# run, nix/ci-weights.json; a suite it lacks weighs its group's mean, so a run after new heavy
+# suites is worth saving). A shard's heaviest check, when it takes 25 minutes or more, is its head:
 # it builds on one build slot from the start and the rest beside it on three, since Nix starts a
 # build's checks in no order of weight. On 0a459c9 (2026-11-21, run 44888184613) the x86_64 shards
 # holding test_lcn_call under asan and msan, and orc-spec's holding kit-toolchains, passed the
@@ -25,11 +26,12 @@ name: CI
 # orc-spec's two shards took 88 and 83 minutes. Its seven jobs and the nimble job's six share the
 # five macOS runners a public repository has at once, so some wait for one; a job's timeout-minutes
 # count from when it starts.
-# The sanitizer jobs (asan, tsan, msan) have 150 minutes and every other job 90 (the nix job's
-# `timeout-minutes`): on b823baa one suite alone takes up to 73 minutes there (test_logosd under
-# asan on x86_64), so a shard holding it cannot be balanced under 90 by more shards. They do not
-# fail the run between waves; the repository variable SANITIZERS_BLOCKING makes them block again
-# (the nix job's `continue-on-error`).
+# The sanitizer jobs (asan, tsan, msan) have 240 minutes, orc-spec 150 and every other job 90 (the
+# nix job's `timeout-minutes`): on f1f4a70 (2026-12-24, run 51666210032) the asan shard, of then
+# four, that held test_package_selection was cancelled at 150 minutes on x86_64. That suite alone
+# was cut there after 148 and needs an estimated 153, and 111 under tsan, which more shards do not
+# shorten. They do not fail the run between waves; the repository variable SANITIZERS_BLOCKING
+# makes them block again (the nix job's `continue-on-error`).
 
 on:
   pull_request:
@@ -54,7 +56,7 @@ concurrency:
 jobs:
   nix:
     if: ${{ !inputs.windows_only && !inputs.nimble_only }}
-    name: nix (${{ matrix.os }}, ${{ matrix.group }}${{ (matrix.os != 'macos-latest' && format(' {0}/{1}', matrix.shard, (matrix.group == 'msan' && 5) || ((matrix.group == 'refc' || matrix.group == 'orc-release') && 3) || 4)) || format(' {0}/{1}', matrix.shard, (matrix.group == 'orc-spec' && 3) || 2) }})
+    name: nix (${{ matrix.os }}, ${{ matrix.group }}${{ (matrix.os != 'macos-latest' && format(' {0}/{1}', matrix.shard, ((matrix.group == 'asan' || matrix.group == 'msan') && 5) || ((matrix.group == 'refc' || matrix.group == 'orc-release') && 3) || 4)) || format(' {0}/{1}', matrix.shard, (matrix.group == 'orc-spec' && 3) || 2) }})
     # ATTIC_TOKEN_PUBLIC only exists in the public-cache environment.
     environment: ${{ github.ref == 'refs/heads/master' && 'public-cache' || '' }}
     strategy:
@@ -62,8 +64,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
         group: [orc-spec, refc, orc-release, asan, tsan, msan]
-        # `shardCount` in flake.nix's `legacyPackages`. On Linux: 4 for orc-spec, 3 for refc and
-        # orc-release, 4 for asan and tsan and 5 for msan (the shards past 2 in `include`). On
+        # `shardCount` in flake.nix's `legacyPackages`. On Linux: 4 for orc-spec and tsan, 3 for
+        # refc and orc-release and 5 for asan and msan (the shards past 2 in `include`). On
         # macOS: 3 for orc-spec and 2 for refc and orc-release.
         shard: [1, 2]
         # nix/sdk.nix defines the sanitizer variants on Linux only.
@@ -115,6 +117,12 @@ jobs:
             group: asan
             shard: 4
           - os: ubuntu-latest
+            group: asan
+            shard: 5
+          - os: ubuntu-24.04-arm
+            group: asan
+            shard: 5
+          - os: ubuntu-latest
             group: tsan
             shard: 3
           - os: ubuntu-24.04-arm
@@ -145,9 +153,9 @@ jobs:
             group: msan
             shard: 5
     runs-on: ${{ matrix.os }}
-    # 150 minutes for sanitizer groups and orc-spec (which builds the Windows UCRT
-    # cross-toolchain when cold), 90 for the others.
-    timeout-minutes: ${{ contains(fromJSON('["asan", "tsan", "msan", "orc-spec"]'), matrix.group) && 150 || 90 }}
+    # 240 minutes for the sanitizer groups (the header says why), 150 for orc-spec (which builds
+    # the Windows UCRT cross-toolchain when cold), 90 for the others.
+    timeout-minutes: ${{ (contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && 240) || (matrix.group == 'orc-spec' && 150) || 90 }}
     # The owner's decision of 2026-11-21: between waves the sanitizer groups do not block. A failed
     # asan, tsan or msan job still shows as failed, but the run succeeds, and planning triages each
     # run. For the end-of-tier sanitizer pass, set the repository variable SANITIZERS_BLOCKING to
