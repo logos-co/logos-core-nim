@@ -22324,9 +22324,7 @@ proc updateRemoteEnrolled*(
   ## Runtime Enrollment, `openTrusted` under Open Admission.
   let r = e.call(
     Request(
-      kind: rqUpdateRemoteEnrolled,
-      enrolledRuntimes: enrolled,
-      openTrusted: openTrusted,
+      kind: rqUpdateRemoteEnrolled, enrolledRuntimes: enrolled, openTrusted: openTrusted
     )
   )
   if r.error.isSome:

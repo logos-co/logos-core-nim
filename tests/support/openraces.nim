@@ -247,8 +247,7 @@ when defined(posix) or defined(windows):
       # The source part acts on it after everything else (G1457).
       setLateTrustMsForTests(300 * Slow)
       p.srcRsrc.updateTrust(@[])
-      expect p.src.updateRemoteEnrolled(@[], @[]).isOk,
-        "the Runtime did not hear of it"
+      expect p.src.updateRemoteEnrolled(@[], @[]).isOk, "the Runtime did not hear of it"
       p.srcSup.updateTrust(snapshotMessage(enrolled([p.extraParty])).encode.tryGet)
       expect until(
         proc(): bool =

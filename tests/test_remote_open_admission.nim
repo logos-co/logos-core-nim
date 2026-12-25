@@ -4124,7 +4124,8 @@ when defined(posix) or defined(windows):
     type
       RouteEnd = enum
         reUntrusted = "the target Runtime is not trusted any more"
-        reWithdrawn = "the same, and its connection closes before the source hears of it"
+        reWithdrawn =
+          "the same, and its connection closes before the source hears of it"
         reClosed = "the consumer closes the route"
         reLost = "the provider session alone is lost"
 
