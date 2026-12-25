@@ -5813,6 +5813,142 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   each of the four places.
 - **Status:** built with fix round 513c.
 
+### G1400 to G1415 — The route lease of the SDKs
+- **Kind:** IMPL · **Specs** (`513c8faa`): in each row. **Rules:** `docs/ROUTE-LEASE.md` in `logos-sdk-common`, R1 to R12.
+- **What it is:** a lease keeps a route usable for a consumer: it renews the route, carries the subscriptions to a new
+  handle, and tells the end once. It is in the SDKs (C++, Nim kit, Rust), and the core has no part in it. The rows are here
+  because every decision's row is.
+- **Status:** built (I240 to I243).
+
+### G1400 — A renewal keeps the lease's handle unless the answer calls for a new one
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** A renewal keeps the lease's handle unless the answer calls for a new one [SPEC RUNTIME l.3588,
+  l.3598-3643]. No `session` or `continued`: the handle stays and the end moves. `not-continued` with a descriptor:
+  one new handle, the end stays; the same answer again on that handle keeps it, and counts as failed. `not-continued`
+  without one, or `unconfirmed`: the handle stays and the renewal counts as failed. The end moves in three cases only:
+  a success in the same Runtime, `continued`, or a handle made after the old one's end was reported.
+
+### G1401 — A lease counts on a wall clock and a monotonic one
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** A lease counts on a wall clock and a monotonic one, and what is left is the smaller. Both are
+  parameters. Reason: a monotonic clock may stand still during sleep, and a wall clock can be set back.
+
+### G1402 — The pause after a renewal that failed or moved nothing
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** After a renewal that failed or did not move the end, the lease waits a quarter of what is left, at
+  least 100 ms, on the monotonic clock, before the next one. A use that the handle fits gets the handle meanwhile. One
+  that needs more time renews at once after a failure, and waits too after a success that moved nothing. A handle that
+  ended or refused a call is renewed at once. The lease's own `NOT_READY` is no handle's refusal, and is not retried.
+  A gain ends the pause.
+
+### G1403 — A lease over a remote binding ends with it
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** A lease over a `connect_remote` binding ends with it and gets no new admission. Under Open Admission
+  it has ended at the deadline, at the binding's release, or when a renewal and the open after it were both refused
+  with `NOT_AUTHORISED` and the handle reported its end. Then: the carried subscriptions' ends, the lease's end once,
+  and every later use answers the code without a Runtime Control call. The admission's deadline caps the end, and no
+  renewal is made at it.
+
+### G1404 — In a confined module a lease makes its handles on a thread of their own
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** On a confined module's thread the lease makes each new handle on a thread of its own, one at a time.
+  Nothing on the module's thread waits for it; only the module's stop does, also when the lease and its set were never
+  closed.
+
+### G1405 — A route set over a remote binding holds the binding for one operation at a time
+- **Kind:** IMPL · **For:** the Nim kit and the Rust SDK
+- **Decision:** A route set over a `connect_remote` binding holds the binding for one operation at a time, not for its
+  own life. So the binding's release waits for the operations that run, and not for the set: it ends the set's leases
+  and empties the set, which answers `NOT_READY` from then on. Its owner still closes it. (Nim kit, Rust SDK.)
+
+### G1406 — Nim kit: a lease stands where a route handle stands
+- **Kind:** IMPL · **For:** the Nim kit
+- **Decision:** Nim kit: a lease stands where a route handle stands. The generated calls (`invoke`, `prepareInvoke`,
+  `subscribe`) are generic over the two, so a consumer changes the type of one variable and nothing else. In a
+  confined module the futures are in a file of their own, `kit/confinedlease`, so that a plain module links no async
+  runtime.
+
+### G1407 — Rust SDK: one generated client over a route or a lease
+- **Kind:** IMPL · **For:** the Rust SDK
+- **Decision:** Rust SDK: the generated client is `Client<T>` over a route (the default) or a lease, through one
+  sealed trait. A subscription made on it is `T`'s own type. A method of a contract that is named `lease` is `lease_`
+  on the client, as `new` and `route` were already.
+
+### G1408 — A lease re-opens only when its handle has ended or has refused a call
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** A renewal refused while the handle lives is a failed renewal. The lease re-opens only when the handle
+  has ended (reported, or passed on a clock) or has refused a call. [SPEC RUNTIME l.2840]
+
+### G1409 — The release of a remote Runtime Control binding, and a module's stop during it
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** Releasing a remote Runtime Control binding, in this order: refuse new operations; close the route of
+  each lease over it by name and release its handles; tell the carried subscriptions and then the lease, with
+  `NOT_READY`; close the route sets over it; wait for what still runs; the Runtime's release [SPEC INTERFACE
+  l.3955-3958]. The plain form returns when all of it is done. The asynchronous form does the same without holding the
+  thread. Where the plain form cannot wait (a confined module's thread, a callback) an SDK whose release can answer
+  refuses with `NOT_READY`; one whose release cannot goes on in the background and calls nothing of the consumer.
+  Either writes one diagnostic line. A drop is silent. A module's stop that finds a release unfinished does the rest
+  itself, before `_MODULE_destroy` returns, and calls no callback of the consumer, as for a drop. The asynchronous
+  form's answer is not owed then; an SDK may still give it where that runs nothing of the module (Rust's future ends
+  with `Ok`, C++ does not call `cb`, Nim's future does not end). So whatever the consumer's end callbacks free, its
+  destroy must free too. In general: no callback of a lease begins once the module's own destroy has run, over a
+  remote binding or over the module's own. One that has begun goes on, and only the route set's close waits for it
+  (G1415), so a module that keeps a lease closes the set in its destroy, before it frees what they use.
+
+### G1410 — Where the callbacks of a lease run, and that each may close it
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** The hook, a carried subscription's end and the lease's end run after the lease's own work, never under
+  its lock, and never inside a native callback. In each the consumer may close the lease. A close takes the hook and
+  the end callback out on the closing thread, and stops the ends that were not told yet. In a confined module the hook
+  and the lease's end run on the module's thread. A carried subscription's end runs where that SDK runs the
+  subscription's other handlers: C++ and Nim on the module's thread, Rust on the subscription's own thread. The
+  lease's end is queued only after each subscription's end handler has returned, also one that the subscription's own
+  end had begun.
+
+### G1411 — `renew_now`, and `left`, which asks the Runtime nothing
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** `renew_now`: one renewal although none is due, also in a pause and at an admission's deadline. A
+  success when the Runtime renewed the route and the lease has a handle. It begins no pause; a gain ends one. For a
+  listener whose provider ends an admission without traffic (G1356). `left` answers what the handle still has, and
+  asks the Runtime nothing.
+
+### G1412 — An event already received is not lost when its subscription is carried
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** An event that the SDK had already received is not lost when its subscription is carried: the new part
+  delivers first what the old one had left. One event past the bound of G339 ends the subscription with
+  `MODULE_ERROR`, after what waits, and no thread that brings an event waits for the handler [SPEC INTERFACE
+  l.1474-1475]. C++ and Nim count each part's own events, so a move alone ends nothing, and all that waits, of
+  whatever parts, stays within twice the bound, 2,048; Rust counts all of it together against 1,024. Of two ends that
+  meet during a move the first one keeps its code. If the old part passes the bound during the move, what the new one
+  had brought is dropped too, since every event comes in order or the subscription ends (l.1474). The thread that
+  tells the end gives the part up at the binding first, and tells it also when that is refused.
+
+### G1413 — A blocking call that the SDK itself refuses is retried by its cause
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** A blocking call that the SDK itself refuses is retried by its cause, not by its code. Where the
+  calling thread may not block, it is not retried and starts nothing, a renewal that is due included. Inside a handler
+  of the lease's own route it is retried once on another handle for the same route, after a renewal; it is no refused
+  call for G1408, so a refused renewal opens no second route beside the live one, and the first failure stands. [SPEC
+  RUNTIME l.1279, l.743]
+
+### G1414 — A lease reads a given clock no more once it is closed
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** A clock given to a lease is its consumer's code, as the callbacks are. The lease reads it outside its
+  lock and no more once it is closed or the module is gone, and a close waits for a reading on another thread. Found
+  on 2026-12-25: a handle that was still being made ended after the route set's close and read a clock that its owner
+  had freed (Nim, by MemorySanitizer; C++ had the same gap). Rust's lease owns its clock with all that it uses, so
+  nothing changes there.
+
+### G1415 — What the close of a route set and of a lease waits for
+- **Kind:** IMPL · **For:** each SDK
+- **Decision:** A route set's close returns only when no hook and no end of one of its leases runs on another thread,
+  also of a lease that was closed before; made in one of them it waits for none that may be waiting for it, and
+  neither does a second close made there. A lease's own close waits for no hook and no lease's end. In a plain module
+  of C++ and Nim it does wait for a subscription's handler on another thread, since it releases the handles [SPEC
+  INTERFACE l.1436, l.1472; G225], also when it is made in the hook or in the lease's end. Rust's subscriptions have a
+  thread of their own, so there it does not. So whoever closes the set may free what the callbacks use. The release of
+  a remote binding closes its set, and waits too.
+
 ### G1450 — When a decision ends on the monotonic clock: one reading, and no end too far
 - **Kind:** IMPL · **Specs:** CA §5 (`timestamp`, any uint64; CAP-0342), §8; RUNTIME §9.3.8, §9.3.16. Beside G1368 and
   G1399. **Report:** the search for G1399's second reading elsewhere.
@@ -18094,6 +18230,15 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   thread dies by SIGABRT with that line.
 - **Status:** built 2026-11-22 (kit-foreign-entry step 1; I124).
 
+### G1454 — logosd's CI jobs are cut by the times its suites take
+- **Kind:** IMPL · **Specs:** none · Beside G951. **Report:** logosd's CI run 51734671500 (`2857cba`), which stopped
+  thirteen jobs at their time limits.
+- **Decision:** logosd's CI groups are cut by measured suite times (`nix/ci-weights.json`), separately for each system,
+  and each job is planned at two thirds of its limit or less, or is as long as its longest suite. The matrix names each
+  shard with their count, and each job compares that count with the flake's, so that no shard is left out unnoticed. The
+  nimble and Windows shards follow `tools/ci/suite-minutes.txt`.
+- **Status:** built with logosd's round 513c.
+
 ### G1458 — Under refc, an entry on a foreign thread records the top of its own frame as the stack's bottom
 - **Kind:** IMPL · **Specs:** none · Corrects G464. **Report:** the hosted case of G1457, red on every run under refc and
   under refc alone: a Module Host refused the call INVALID_PARAMS (`malformed-cbor`), with its request empty.
@@ -23034,8 +23179,25 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1396 | Without a daemon, `logosctl` looks beside the logosd that would start | IMPL | 5 |
 | G1397 | During a shutdown the changes of one pass share one state write | IMPL | 6 |
 | G1399 | An Open Admission and its routes end by one reading of the clocks | IMPL | 5 |
+| G1400 | A renewal keeps the lease's handle unless the answer calls for a new one | IMPL | 5 |
+| G1401 | A lease counts on a wall clock and a monotonic one | IMPL | 5 |
+| G1402 | The pause after a renewal that failed or moved nothing | IMPL | 5 |
+| G1403 | A lease over a remote binding ends with it | IMPL | 5 |
+| G1404 | In a confined module a lease makes its handles on a thread of their own | IMPL | 5 |
+| G1405 | A route set over a remote binding holds the binding for one operation at a time | IMPL | 5 |
+| G1406 | Nim kit: a lease stands where a route handle stands | IMPL | 5 |
+| G1407 | Rust SDK: one generated client over a route or a lease | IMPL | 5 |
+| G1408 | A lease re-opens only when its handle has ended or has refused a call | IMPL | 5 |
+| G1409 | The release of a remote Runtime Control binding, and a module's stop during it | IMPL | 5 |
+| G1410 | Where the callbacks of a lease run, and that each may close it | IMPL | 5 |
+| G1411 | `renew_now`, and `left`, which asks the Runtime nothing | IMPL | 5 |
+| G1412 | An event already received is not lost when its subscription is carried | IMPL | 5 |
+| G1413 | A blocking call that the SDK itself refuses is retried by its cause | IMPL | 5 |
+| G1414 | A lease reads a given clock no more once it is closed | IMPL | 5 |
+| G1415 | What the close of a route set and of a lease waits for | IMPL | 5 |
 | G1425 | A route carries the contract it selected, and no interface which that contract implements | Reading | 5 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
+| G1454 | logosd's CI jobs are cut by the times its suites take | IMPL | 12 |
 | G1457 | A route that its own Runtime ends gives its handle the cause, also when the connection closes first | IMPL | 5 |
 | G1458 | Under refc, an entry on a foreign thread records the top of its own frame as the stack's bottom | IMPL | 12 |
 
@@ -23214,6 +23376,10 @@ of work follows the tiers in `docs/SPEC-STATUS.md`: most settled areas first.
 | I234 | IMPL | Online configuration, phase 2, core part (A2, B2, O3, N1, N3, and C3b, C3c for the daemon; `tier5-plans/spec-513c8faa/phase2-fix-brief.md`) | **Built**, one commit for each: `runtimeAuthorizeRemoteTrust` and optional keys in `remote-trust` patterns (G1363); a trust update that reaches every part (G1364); the Open Admission switch before the start, with its errors (G1365); a host's configuration update as a staged value, also for `runtimeUpdateOrchestration` (G1366); `affected_executions` by containment, and by the authority's own record for host groups (G1367). `Request` no longer repeats a declaration's record and configuration, and passes a facade on the heap, so that `test_wipe`'s G276 case, red since `d863dd57`, holds with its list unchanged. **After Fable's review** (`tier5-plans/fable-checks/phase2-core-code-review.md`; the code stays as it was) the test with random policies also has grants and requests that name a module alone. | 2026-12-23 |
 | I235 | IMPL | Online configuration, phase 2, daemon part (A1, A2, B1, B3, B4, B5, G1, G2, O1, O2, O5 to O7, N1 to N6, W1, W2; `tier5-plans/spec-513c8faa/phase2-fix-brief.md`) | **Built** on core's part: G1369 and G1371 to G1377; G1378 has two commits of its own. The branch stands on `42aa001` (phases 3 and 4): the refusals name its offline `policy add-rule|remove-rule --file` beside `daemon config get, set`; that command asks for no rule, since whoever can write the session's files is the operator (`test_live_rules`, `test_ctl_builders`). The log line of a live change of policy, trust or exposure says what changed. `DEPLOYMENT.md` says what the holder of the `logosctl` socket can do, that a removed facade's provider id can be used again after a restart (B4), and what a withdrawn signer ends (PM l.407-408). **Limit:** `daemon-config.v1` has no fields for core's Open Admission limits (`remote.open_admission`, G1355 to G1361), its keep-alive settings, `audit.admission_records` or `call_audit.admission_call_records`, and does not pass them on: a logosd operator has core's defaults. | 2026-12-23 |
 | I238 | IMPL | Fixes to online configuration, phases 3 and 4 (A1 to A5, B1 to B9, C1 to C7, C9, N1 to N7, and the owner's "Any module"; `tier5-plans/spec-513c8faa/phase3-4-fix-brief.md`) | **Built**: core G1381; logosd G1382 to G1394 and G1396; Basecamp's `run-full-stack.sh` (each `[GRANT]` line names the grants that were made, and with a node a missing contract ends the script; the three `issue` calls say `--recipient-any --ttl any`; what the merge leaves out is printed; an error or a signal stops `lcn-node` and an incomplete run's logosd; a step whose output is hidden prints its error; the work directory is made new, 0700). `test_ctl_options` calls the program itself and compares the rule's bytes. **For operators:** a stored policy that core refuses (G1381) stops the start: logosd logs `the derived host configuration is refused: policy: rules[N].scopes[M]: …` and ends with 1, `logosctl daemon start` prints that line, and `daemon config check` says it without a start (tried with a pattern that G574 refuses; `N` counts logosd's own rules first). **Released versions:** v0.6.3's `grant issue --methods X` sends a request without a `methods` list, which means every method, and a misspelled `--provider` one without a provider (that version's own program, printing the request it builds; not sent to a v0.6.3 daemon). | 2026-12-24 |
+| I240 | IMPL | Route lease, `logos-sdk-common` | **Built:** `docs/ROUTE-LEASE.md` with the rules R1 to R12 (G1400 to G1404, G1408 to G1415); the stand-in's renewal, session and admission answers; 136 lease rows of `lcn-conform`, 81 plain, 35 for a confined module and 20 for a remote binding. |
+| I241 | IMPL | Route lease, `logos-sdk-cpp` | **Built:** the lease of 2026-12-23 brought under those rules. |
+| I242 | IMPL | Route lease, `logos-sdk-nim` | **Built:** `kit/leaseterm`, `kit/lease`, `kit/confinedlease` (G1406), route sets over a remote binding (G1405), and the binding's release in the order of G1409. No generated file changed. In a plain module at most 1,024 events of one part of a subscription wait while another thread runs its handler; one more ends the subscription (G339, G1412). |
+| I243 | IMPL | Route lease, `logos-sdk-rust` | **Built:** `RouteLease`, the generic client (G1407), route sets over a remote binding (G1405), and the binding's release in the order of G1409. All committed renderings changed with the generic client. |
 | I170 | IMPL | Tier 5: `logosctl daemon start` (G88's third follow-up, G560; the owner's "Yes, before run 2", 2026-11-26; planning's brief; Fable's review `tier5-plans/fable-checks/daemon-start.md` and planning's rulings on it) | **Built.** `src/logos_core/cli/daemonstart.nim` (which logosd: the one beside logosctl, links resolved, checked as `module_host` is; the log `logs/logosd.log`, three earlier ones kept, rotated under the session lock; the environment: `HOME`, `runtime.module_host_env`'s names read under the lock, the sanitizer settings, never `LOGOSCTL_SESSION_DIR`; the early exit reaped; the log's tail cleaned with `logtext.oneLine` and bounded) over `cli/daemonspawn.c` and its header (one `posix_spawn`: a session of its own, the session directory, the file mask 077, fd 0 `/dev/null`, the log on 1 and 2, every other descriptor close-on-exec first on every system, every signal at its default). `cli/startwait.nim`: the start list's wait, the node launcher's rule in one copy. `runtime/sanitizervars.nim`: the sanitizer settings logosd passes to its remote program and `daemon start` to logosd, one list (`remotesup` now passes `MSAN_OPTIONS` too); `tools/lint/layers.toml` lets the CLI import it. `src/logosctl.nim`: `daemon start [--wait-ready] [--log-level L]`; up when logosd lives, the socket answers `status` and its listener's pid is logosd's (`peerCred`); exits 0, 1 (`not-a-session`, `session-locked`, `logosd-unusable`, `logosd-ended` with 1), 2 (`logosd-ended`, `start-timeout` with its phase) and 4 (`instance-failed`); 120 s by default; a SIGINT or SIGTERM during the wait prints logosd's pid and log; a failed start names the session's deployment; the global `--timeout` takes a duration. `daemon/session.nim`: the layout gains `logs/`; each holder of the session lock records `<pid> <program>` through the lock's descriptor (`privateAccess`, so `durable.nim` is unchanged), parsed strictly (`parseHolder`, `holderOf`). The flake: `logosctl`'s package links its logosd into `bin/` (no store path compiled in, G145); `logosd-smoke` keeps its direct start and adds one through `logosctl daemon start --wait-ready`, stopped with `daemon stop --wait`, its clean stop read from the session's log: it checks the package's link, then starts from a copy of logosd's package with logosctl in its `bin/`, since the build sandbox shows the store as owned by nobody, which the program check refuses. `tests/support/daemonbuild.nim` links the suites' logosd beside their logosctl; `nix/msan-dlopen-suites.json` lists `test_daemon_start`, which loads a library (I77 (8)). **Docs.** DAEMON.md (the quick start; §2 `logs/` and the lock's advisory record; §12 where the log is and the exits; §13 the command, its environment contract and the platform caveats; §14 its wait), README, CONFORMANCE unchanged (no claim moves). **Tests.** `test_daemon_start` (new): the record's strict parse and the tail's cleaning; a start with JSON and text, its session, working directory, file mask (Linux) and the lock's record, `status`, `daemon stop --wait`, the rotation; a second start refused (1) with logosd's pid, its log untouched by inode and content, and with an unnamed holder; logosd's exit 1 (a lost store, G192) as 1 with the log's tail; a timeout under `test_hooks.ctl_command_delay_ms` (2, phase, pid, non-production); `--wait-ready` with a hosted instance ready and one failing its digest (4, logosd running); `--wait-ready` across an unclean end (the restored `error` waited on until recovered) and with an instance the operator stopped (named, not waited for); the environment of logosd and of its Module Host, no inherited descriptor (a pipe's EOF), SIGHUP, SIGINT and SIGCHLD at their defaults under an ignoring shell (Linux `SigIgn`) and a Module Host's end seen; a session path with spaces in a command substitution, `--log-level warn` and the NON-PRODUCTION notice; another logosd answering on a shared socket directory not taken as this start's; stand-ins beside a copy of logosctl (exit 3 as 2 with the escape sequences cleaned, exit 1 as 1, three old logs, the umask, a link resolved to its directory, a group-writable or missing logosd refused); the usage errors and an empty directory left empty for `init`. `tests/support/procinfo.nim`. | 2026-11-26 |
 | I171 | IMPL | Tier 5 wave 3 step W3-S, the core part: per-module stop deadlines, the orderly-end diagnostic and the preparation service (plan `tier5-plans/stepW3-S-plan.md` draft 3, §3.1-§3.7, §4.1; G561-G567; planning's build go and C3 go, 2026-11-26) | **Built.** C1 (`a0517c3`): the host field `stop_deadlines` (`runtime/host_config.cddl`, regenerated `host_config_types.nim`; `host_config.nim`'s checks; `plumbing.nim`'s lookup; `engine.nim`'s `newStopDeadline`, `stopDeadlineOf`, `drainDeadline`, `applyExpired`), HOST-CONFIG.md's `stop_deadlines` section and the `runtime` rows (G561, G566). C1d (`04a2185`): `daemon/daemon_config_types.nim` regenerated by `tools/regen_nim.nim`, nothing else (planning's C1d ruling). C2 (`d373b89`): `HostEndNote.clean` and `hostEnded`'s line (G567). C3 (`a5dbd6e`): `orchestration/prepare.nim` (the entries and their checks, the private thread layout, the schedule, one call's open, prepare and close), the worker's preparation service (`worker.nim`: requests and waiters in shared memory, the registry by `runtime_instance_id`, `closeService` from `destroyModule`, quiescing in `decideOne`, the run with at most 16 calls), P7 in `orchestration.nim`, P5's `preparationNeeds`, the test hooks `stallPreparations` and `setQuiesceLimitForTests`; the fixture `tests/kit/stopper_module.cddl` and `stopper_impl.nim` (direct, per-slot atomics) with its generated kit (`genfixtures_core.nim`); HOST-CONFIG.md's Preparations and P7 (G562-G565). C3b (`79e7389`): a phase's entries kept by the worker until the phase ends, `undoPreparation` and `endPreparation` taking none, the kept undo deadlines in the registry's block for the caller's wait, P7's protected-input and one-validator text (Fable's check §9). C4b: G569, the owner's acceptance in G562, and this row's deviation text. **Found while building.** `get_readiness` answers no provider address (`engine.nim`'s answer leaves `provider` out, while `list_modules`' record carries it), so a call reads the instance's record from `list_modules`; a follow-up for the engine, not changed here. A `discover` rule that names providers covers no discovery (the request names none), as I148 found for S14: P5's text and the capability-authority case grant it in a rule of its own. In a refc build `establish_route` refuses every route to a contract that marks a payload (G277), so no preparation of such a module succeeds there: the stopper fixture marks none, and the marked-method refusal is `test_orchestration`'s case on a contract of its own (`methodRoot`; C3d, after server.lan's refc run of `test_orchestration_host` failed on the marked stopper). **Gate fixes.** C3c: `?` hoisted out of the unpack constructors (lint-ctor-try), `test_orchestration_host` in `nix/msan-dlopen-suites.json`, IFC 3.9.1 read with `mirror()` (lint-xpkg); C1e: G561's hosted stop case holds the forced end, as S-24 does, since Linux confirms it before a poll sees `cleanup-timeout`; C3d as above. **Tests.** `test_host` (the `stop_deadlines` checks and lookup), `test_engine`, `test_hosted`, `test_hosted_permissions` (C1); `test_hosted`, `test_wipe_routes` (C2); `test_orchestration` (the checks, `entryFor`, the schedule and the squeeze, the layout's round trip, the line, P7 with no orchestrator) and `test_orchestration_host` (C3, 14 cases, first Fable's open limit: the `direct_static` orchestrator calls a `hosted_dynamic` provider over its own route, its comment naming Fable's evidence P-1, MX-4 and W-7; C3b's kept-entry case makes 15). **Found too:** the orchestrator's declaration cannot change under a retained store (G569). **Deviations from the plan.** The entries reach the orchestrator with each stop's or shutdown's P7 request, where plan §3.2 put `preparations` and `prepare_grace_ms` in the orchestrator's `config.cddl` and `settings.nim` checked them: planning's ruling (a), final after Fable's check §9, since a changed declaration makes every retained logosd store unrealizable (RUNTIME l.1319-1322; G569). `config.cddl`, its types and `settings.nim` are unchanged; Fable's four changes are built: the phase's entries kept until the phase ends (C3b), protected input only and the one validator with two callers (P7's doc comment, C3b; the daemon's caller in W3-S.3), and the Nim type in P7 with the daemon's own CDDL rule (C3; the rule in W3-S.3). P7 refuses only the orchestrator's own worker, not Runtime threads (W3-S.3's ctl instance calls from its handler; the wait is bounded). `endPreparation`'s bound is the grace passed, not the longest chain of undo deadlines. The quiescing limit has a test hook. No `observe_end` registration: one call per route, closed by the worker. **Limits.** A preparation's answer is released unread (G562). | 2026-11-26 |
 | I172 | IMPL | Tier 5 wave 3 step W3-S.3, the daemon part of W3-S: logosd's preparation requests (plan `tier5-plans/stepW3-S-plan.md` §4.2-§4.3, §6, §7; G568; planning's W3-S.3 brief, 2026-11-27, on X0.5's tip `199fd11`, rebased onto master `c214316`) | **Built.** D0 (`8637ae3`, core): the stopper fixture (`stopper_impl.nim`, `stopper_module.cddl` and its generated kit) moves to `logos_core/testing/kit` and `generated`, shared through `kittree` as G459's vault and bulk are, so `test_logosd` can host it. D0b (`637c041`, core): P5's `PreparationRcMethods` (`describe_provider`, `establish_route`, `close_route`) and HOST-CONFIG.md's needs. D1 (`ac793f4`): `daemon_config.cddl`'s `stop_deadlines`, `orchestration.preparations` (`lcn.dc_preparation`, `lcn.dc_preparation_undo`) and `prepare_grace_ms`, the regenerated types, `config.nim`'s checks (`PrepSettings`, `preparationContract`), compose's pass-through and S2's per-entry rules (`preparationGrants`), DAEMON.md §3, `orchestration/prepare` on lint-layers' daemon allowlist. D2 (`d09abee`): `preparing.nim` (the handoff), logosd's helper thread and second signal, `startDaemon`'s `startFailed` hook, the ctl instance's `stop_module` and `shutdown_runtime` flows, logosctl's waits, S2's Runtime Control methods, `test_hooks.prepare_unavailable`, RUN-1079's claim (core's and the SDK's files give it `out-of-scope:daemon`, X0.5's claimant rule), DAEMON.md §5, §7, §13, §14. D3 (`c846c95`): DEPLOYMENT.md §1 (G569's sentence), §13 (the Preparation row, the stop-timeout sum and table, the node's storage preparation), §26, the facts, the units' comments. D4: G568, this row, G563/G564/G569's status, I171's commit ids after the rebase onto X0.4 (`a0517c3`, `04a2185`, `d373b89`, `a5dbd6e`, `79e7389`), SPEC-STATUS. **Found while building.** P5's text named only provider-access actions, and logosd's S2 granted the orchestrator no `describe_provider`: every preparation failed `NOT_AUTHORISED` in the first live run. Core's own capability-authority case grants every Runtime Control method, so it could not show it; fixed in core by D0b. A failed start destroys the Runtime inside `startDaemon` before logosd marks the signal paths ended, so a first signal's late request could reach a destroyed handle: the `startFailed` hook clears the handle first (the window existed before W3-S.3 for a signal, and a preparation would have widened it to the phase's bound). **Tests.** `test_daemon_config` (the fields and checks, the contract under capability-authority, `stop_deadlines`' pass-through, G569's unchanged orchestrator record, S2 decided by the CA with the route's Runtime Control methods), `test_logosd` (a suite of six: SIGTERM, a second SIGTERM, `daemon stop`, `module stop` with its undo after a stale `--if-revision`, RUN-1079's hang and unavailable cases), `test_deployment` (the sixth default; the units' 90 s against the sum at the defaults and the node's figures). **Not tested:** another consumer's `shutdown_runtime` (no test module holds that grant; nothing but `ctlmodule.nim` calls P7). **Deviations from the plan.** A test hook, `prepare_unavailable`, makes the service unavailable by naming an unregistered Runtime, rather than failing the orchestrator's binding; the shell's waits read the bound from the session's daemon configuration as it is, which a configuration changed since the start can make shorter or longer than the running logosd's; DAEMON.md §7 and §14 say so, and that the stop or shutdown carries on (planning's acceptance of both deviations in its merge go, 2026-11-27). | 2026-11-27 |
