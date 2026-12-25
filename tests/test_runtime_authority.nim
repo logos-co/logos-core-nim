@@ -515,6 +515,35 @@ suite "run.authority: evaluation (CA §5, §7; RUNTIME l.1646-1653)":
     h.release()
     e.finish()
 
+  test "[CAP-0118] [IMPL-DECISION G1425] a decision whose access names a root that the route's contract does not define is malformed: an evaluation failure, and no route; the well-known logos.schema root is not one":
+    let (e, orch) = ready()
+    let readRoot = declRoot("meter.read")
+    let common = meterSet.context.commonModel
+    let schemaRoot = @(declarationRoot(common, common.find("logos.schema").get))
+    proc narrowedTo(roots: varargs[seq[byte]]): Rule =
+      result = allow("establish-route")
+      var list = @roots
+      sortSet(list)
+      result.narrowMethods = Opt.some(list)
+
+    # An event's root in the list of methods, and a root that nothing declares,
+    # beside a rightful one.
+    for i, item in [declRoot("meter.changed_event"), newSeq[byte](32)]:
+      for all in [false, true]:
+        checkpoint $i & (if all: " all" else: " single")
+        setScript(narrowedTo(readRoot, item))
+        check orch.establish("k" & $i & $all, all = all).code == ecNotAuthorised
+        let a = e.lastFor(aaRoute)
+        check a.outcome == azEvaluationFailed
+        check a.reason ==
+          "the decision is malformed: a method root is not a method of the selected contract"
+    let both = narrowedTo(readRoot, schemaRoot)
+    setScript(both, allow("call"))
+    let r = orch.establish("right")
+    check r.code == ecOk
+    check r.routesOf.routes[0].access.methods == both.narrowMethods
+    e.finish()
+
 suite "run.authority: the decision cache (CA §8 l.883-893)":
   test "[CAP-0119] [CAP-0120] [RUN-0867] [RUN-0571] [RUN-0572] [RUN-0799] an allow with a validity is reused until it ends; one without is asked each time":
     let (e, orch) = ready()

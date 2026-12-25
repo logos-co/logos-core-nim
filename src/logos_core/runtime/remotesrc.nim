@@ -4565,7 +4565,7 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         ),
       )
       return true
-    # [SPEC RUNTIME l.3139-3141, l.3149-3154; TRANSPORT l.1315-1319; G1425]
+    # [SPEC RUNTIME l.3136-3138, l.3148-3154; TRANSPORT l.1315-1319; G1425]
     # Before a session is opened and the ticket offered, for a target that let
     # it pass: a scope that lists what the route's contract does not define (a
     # method of an interface it implements, say), or that permits a marked one.

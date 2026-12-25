@@ -8959,6 +8959,28 @@ proc facadeEstablishRetain(st: State, q: Request) =
   st.retainAnswer(q.origin.instance, q.bare, "establish_route", q.payload, q.hello)
   q.reply.answer(Reply())
 
+proc withinContract(
+    st: State,
+    c: RouteCandidate,
+    q: AuthzRequest,
+    a: AuthzAnswer,
+    asked: LogosNSRuntimeControlRouteAccess,
+    root: Digest,
+): AuthzAnswer =
+  ## [SPEC CA l.307-308, l.637-638; IMPL-DECISION G1425] `a`, or an evaluation
+  ## failure in its place when the access it allows names a root that the route's
+  ## contract does not define: such a decision is malformed. A request that asks for
+  ## such a root itself is left to the check of the request.
+  if a.allows and a.source == psAuthority and c.kind == rcInst and c.inst.routable:
+    let
+      sel = selectContract(c.inst.realization.contracts, root, st.ctx)
+      access = routeAccessOf(a, st.requestBytes(q), st.runtimeId)
+    if sel.isSome and access.isSome and checkAccessRoots(asked, sel.get).isOk:
+      let within = checkAccessRoots(access.get, sel.get)
+      if within.isErr:
+        return st.failure(q, "the decision is malformed: " & within.error)
+  a
+
 proc establish(st: State, q: Request, x: Inst) =
   ## [SPEC RUNTIME §4.2, §9.3 l.2986-3089; 5-7b] Local direct/transported
   ## routes and remote-module facades for consumer `x`.
@@ -9171,8 +9193,9 @@ proc establish(st: State, q: Request, x: Inst) =
     continuations: seq[LogosNSRuntimeControlRouteContinuation]
     facadeTargets: seq[FacadeEstablishTarget]
   for i, c in candidates:
-    if answers[i].allows:
-      allowed.add((c, reqs[i], answers[i]))
+    let answer = st.withinContract(c, reqs[i], answers[i], req.access, root)
+    if answer.allows:
+      allowed.add((c, reqs[i], answer))
       if not all:
         # [M7] The first allowed candidate.
         break

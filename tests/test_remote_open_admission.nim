@@ -1907,16 +1907,22 @@ when defined(posix) or defined(windows):
       check srv.accepts.load > dialed
       # A target that lets a scope pass which names what the contract does not
       # define: the interface's marked method, or nothing that anyone declares. Its
-      # provider is not dialed, and gets no ticket.
-      let model = acceptContractSet(sealed).tryGet.primary.model
-      for (key, item) in [
-        ("k3", @(declarationRoot(model, model.find("seal.open").get))),
-        ("k4", newSeq[byte](32)),
+      # provider is not dialed, and gets no ticket. It is for the contract's own
+      # method, and for the well-known `logos.schema`.
+      let
+        model = acceptContractSet(sealed).tryGet.primary.model
+        own = plainSet.primary.model
+        common = plainSet.context.commonModel
+      for (key, item, defined) in [
+        ("k3", @(declarationRoot(model, model.find("seal.open").get)), false),
+        ("k4", newSeq[byte](32), false),
+        ("k5", @(declarationRoot(own, own.find("plain.look").get)), true),
+        ("k6", @(declarationRoot(common, common.find("logos.schema").get)), true),
       ]:
         checkpoint key
         let
           before = srv.accepts.load
-          foreign = rcCall(
+          listed = rcCall(
             addr rb,
             "establish_route",
             p.establishReq(
@@ -1926,16 +1932,17 @@ when defined(posix) or defined(windows):
               LogosNSRuntimeControlRouteAccess(methods: Opt.some(@[item])),
             ),
           )
-        require foreign.code == ecOk
-        check rb.materializeCode(
+        require listed.code == ecOk
+        let code = rb.materializeCode(
           p,
-          LogosNSRuntimeControlEstablishRouteResponse.decode(foreign.bytes).tryGet.routes[
+          LogosNSRuntimeControlEstablishRouteResponse.decode(listed.bytes).tryGet.routes[
             0
           ].route,
           plainRoot,
           encodeCbor(schemaResponse(plainSet, plainRoot).tryGet),
-        ) == ecInvalidParams
-        check srv.accepts.load == before
+        )
+        check (code == ecInvalidParams) != defined
+        check (srv.accepts.load > before) == defined
       rb.vtable.release(addr rb)
 
     test "[TRN-0484] [TRN-0485] [SPEC TRANSPORT §8.4.3.4] [PLAN-C3] constant-time exporter proof verified BEFORE one-time route_ticket redemption (bad proof does not consume ticket; valid proof redeems it once)":
@@ -2728,6 +2735,62 @@ when defined(posix) or defined(windows):
         rh.vtable.release(addr rh)
         rb.vtable.release(addr rb)
 
+    test "[RUN-0567] [IMPL-DECISION G1425] a route whose access lists what its contract defines, a method of its own or logos.schema, is opened by the consumer's Runtime and served, and it carries no other method":
+      let p = newOpenPair()
+      defer:
+        p.close()
+      let
+        meterSet = acceptSchemaResponse(p.meterSchema).tryGet
+        own = meterSet.primary.model
+        common = meterSet.context.commonModel
+      var
+        rb: LogosRuntimeControlBinding
+        until = 0'u64
+      require p.c1Rc.connectOpen(
+        openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv),
+        p.rcRoot,
+        rb,
+        until,
+      ).code == ecOk
+      for (key, item, reads) in [
+        ("own", @(declarationRoot(own, own.find("meter.read").get)), true),
+        ("schema", @(declarationRoot(common, common.find("logos.schema").get)), false),
+      ]:
+        checkpoint key
+        let est = rcCall(
+          addr rb,
+          "establish_route",
+          p.establishReq(
+            p.meterProv,
+            key,
+            access = LogosNSRuntimeControlRouteAccess(methods: Opt.some(@[item])),
+          ),
+        )
+        require est.code == ecOk
+        let route =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[0].route
+        var rh: LogosRouteHandle
+        require materializeRoute(addr rb, route, p.meterRoot, p.meterSchema, rh).code ==
+          ecOk
+        check callRouteRead(addr rh, 7).code == (if reads: ecOk else: ecNotAuthorised)
+        let empty = [0xA0'u8]
+        var
+          answer: ptr UncheckedArray[uint8]
+          len: csize_t
+        let r = rh.vtable.call(
+          addr rh,
+          "schema",
+          cast[ptr UncheckedArray[uint8]](unsafeAddr empty[0]),
+          1,
+          addr answer,
+          addr len,
+        )
+        check ErrorCode(r.code) == (if reads: ecNotAuthorised else: ecOk)
+        if answer != nil:
+          check @(answer.toOpenArray(0, int(len) - 1)) == p.meterSchema
+          rh.vtable.releaseResponse(addr rh, answer, len)
+        rh.vtable.release(addr rh)
+      rb.vtable.release(addr rb)
     test "[RUN-1299] [TRN-0378] [TRN-0379] [TRN-0381] what this Runtime opens to others has a limit for each consumer and one for all: a connect_remote past either is MODULE_ERROR and contacts nobody, one being opened counts, and a place comes back with its end":
       let
         srv = startMockOpenServer(partyB, shareControlConn = false)
