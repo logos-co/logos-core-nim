@@ -1489,9 +1489,10 @@ suite "run.host-config: logos-core-nim.app-config.v1 (RUNTIME §13.3; G76)":
       var errBuf: array[256, char]
       check winProtectPath(cstring(fakeProg), 0'i32, addr errBuf[0], cint(errBuf.len)) ==
         0
-    c.runtime.module_host = Opt.some(fakeProg)
-    c.runtime.host_programs =
-      Opt.some(@[LcnAppHostProgram(name: "ui_prog", path: fakeProg)])
+    when not DirectStaticOnly: # which refuses a module_host before it reads host_groups
+      c.runtime.module_host = Opt.some(fakeProg)
+      c.runtime.host_programs =
+        Opt.some(@[LcnAppHostProgram(name: "ui_prog", path: fakeProg)])
     var dig = newSeq[byte](32)
     dig[0] = 0x11'u8
     var sig = newSeq[byte](48)
@@ -4074,48 +4075,58 @@ suite "run.host-api: Phase 1 live primitives (RDC-F1, RDC-F5, Open Admission swi
 
     # --- Routing: applies ONLY to subsequent route establishments, never retargets existing ---
     when defined(posix):
-      if unixStreamSupported():
-        let (est1Code, est1Bytes) = rcCall(
-          rc,
-          "establish_route",
-          encode(
-            LogosNSRuntimeControlEstablishRouteRequest(
-              contract: SchemaCommitment(schema_root: @meterRoot),
-              cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
-                kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
-              ),
-              provider: Opt.some(
-                rc_types.LogosNSRuntimeModuleProviderAddress(
-                  provider: e.view("meter-1").tryGet.providerId
-                )
-              ),
-              access: LogosNSRuntimeControlRouteAccess(),
-              request_key: "rt-direct-1",
-            )
-          ).tryGet,
-        )
-        require est1Code == ecOk
-        let r1 =
-          LogosNSRuntimeControlEstablishRouteResponse.decode(est1Bytes).tryGet.routes[0]
-        check r1.invocation.isNone
+      let (est1Code, est1Bytes) = rcCall(
+        rc,
+        "establish_route",
+        encode(
+          LogosNSRuntimeControlEstablishRouteRequest(
+            contract: SchemaCommitment(schema_root: @meterRoot),
+            cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+              kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+            ),
+            provider: Opt.some(
+              rc_types.LogosNSRuntimeModuleProviderAddress(
+                provider: e.view("meter-1").tryGet.providerId
+              )
+            ),
+            access: LogosNSRuntimeControlRouteAccess(),
+            request_key: "rt-direct-1",
+          )
+        ).tryGet,
+      )
+      require est1Code == ecOk
+      let r1 =
+        LogosNSRuntimeControlEstablishRouteResponse.decode(est1Bytes).tryGet.routes[0]
+      check r1.invocation.isNone
 
-        check runtimeSetRouting(
-          rt, @[RoutingRule(callee: "meter_module", mode: rmLocalTransport)]
-        ).isOk
-        # Existing route r1 stays Ready (not torn down or retargeted)!
-        let (lrCode, lrBytes) = rcCall(
-          rc, "list_routes", encode(LogosNSRuntimeControlListRoutesRequest()).tryGet
-        )
-        require lrCode == ecOk
-        let routesBefore =
-          LogosNSRuntimeControlListRoutesResponse.decode(lrBytes).tryGet.routes
-        var r1FoundReady = false
-        for rec in routesBefore:
-          if rec.route == r1.route:
-            check rec.state.kind == LogosNSRuntimeControlRouteStateKind.Ready
-            r1FoundReady = true
-        check r1FoundReady
-        # New route established afterward gets Local_transport!
+      # [DECISIONS G254, G904] Refused where the platform has no unix-stream
+      # profile (iOS); then the rules stay as they were.
+      let localRule = runtimeSetRouting(
+        rt, @[RoutingRule(callee: "meter_module", mode: rmLocalTransport)]
+      )
+      if unixStreamSupported():
+        check localRule.isOk
+      else:
+        check localRule.isErr and localRule.error.code == ecInvalidParams and
+          "local-transport is not supported on this platform (" & unixStreamAbsent & ")" in
+          localRule.error.message
+      # Existing route r1 stays Ready (not torn down or retargeted)!
+      let (lrCode, lrBytes) = rcCall(
+        rc, "list_routes", encode(LogosNSRuntimeControlListRoutesRequest()).tryGet
+      )
+      require lrCode == ecOk
+      let routesBefore =
+        LogosNSRuntimeControlListRoutesResponse.decode(lrBytes).tryGet.routes
+      var r1FoundReady = false
+      for rec in routesBefore:
+        if rec.route == r1.route:
+          check rec.state.kind == LogosNSRuntimeControlRouteStateKind.Ready
+          r1FoundReady = true
+      check r1FoundReady
+      # New route established afterward gets Local_transport! Not on a phone: iOS has
+      # no such profile, and adb's shell may create no unix-stream endpoint on Android
+      # (tests/mobile.list).
+      when not deviceTarget:
         let (est2Code, est2Bytes) = rcCall(
           rc,
           "establish_route",
@@ -4140,10 +4151,10 @@ suite "run.host-api: Phase 1 live primitives (RDC-F1, RDC-F5, Open Admission swi
           LogosNSRuntimeControlEstablishRouteResponse.decode(est2Bytes).tryGet.routes[0]
         check r2.invocation.isSome and
           r2.invocation.get.kind == LogosNSRuntimeControlInvocationDescriptorKind.Case0
-        # Invalid routing rule (Loader) rejected.
-        check runtimeSetRouting(
-          rt, @[RoutingRule(callee: LoaderModuleName, mode: rmDirect)]
-        ).isErr
+      # Invalid routing rule (Loader) rejected.
+      check runtimeSetRouting(
+        rt, @[RoutingRule(callee: LoaderModuleName, mode: rmDirect)]
+      ).isErr
 
     # --- Stop deadlines: valid updates + system-instance guards ---
     check runtimeSetStopDeadline(
