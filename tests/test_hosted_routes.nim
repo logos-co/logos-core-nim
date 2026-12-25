@@ -3428,7 +3428,7 @@ when defined(posix) or defined(windows):
       for how, n in heldRounds():
         checkpoint $how
         decideForOpening("hp8")
-        let (route, made, answer) = h.opened(
+        let (route, made, msg) = h.opened(
           n,
           endpointBytes(pB.id, p.dstPort),
           p.rcRoot,
@@ -3436,14 +3436,17 @@ when defined(posix) or defined(windows):
           p.meterRoot,
           p.meterSchema,
         )
-        if openedLate("hp8", made, answer, revision):
+        let recorded = proc(): string =
+          p.src.srcRouteForTests("hp8", route)
+        if openedLate("hp8", made, msg, recorded, revision):
           continue
         var session = h.held(n, "hp8")
+        session.route = recorded
         session.revision = revision
         check heldCase(session, how) == newSeq[string]()
         revision = session.revision
         if not heldUp():
-          let kept = p.src.srcRouteForTests("hp8", route).startsWith("ready")
+          let kept = recorded().startsWith("ready")
           check kept == (how == heSilent) # it waits for the answer
         release()
         h.letGo(n)

@@ -3976,18 +3976,18 @@ when defined(posix) or defined(windows):
           addr rb, "establish_route", p.establishReq(p.meterProv, "k-held-" & $n)
         )
         require est.code == ecOk
+        let route =
+          LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[0].route
         let d = DirectHold()
-        let made = materializeRoute(
-          addr rb,
-          LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[0].route,
-          p.meterRoot,
-          p.meterSchema,
-          d.handle,
-        )
+        let made =
+          materializeRoute(addr rb, route, p.meterRoot, p.meterSchema, d.handle)
         rb.vtable.release(addr rb)
-        if openedLate("c1", Opt.some(made.code), made.msg, revision, decisions = 2):
+        let recorded = proc(): string =
+          p.src.srcRouteForTests("c1", route)
+        if openedLate("c1", Opt.some(made.code), made.msg, recorded, revision):
           continue
         var session = d.held("c1")
+        session.route = recorded
         session.revision = revision
         session.decisions = 2
         check heldCase(session, how) == newSeq[string]()
@@ -4088,7 +4088,7 @@ when defined(posix) or defined(windows):
       for how, n in heldRounds():
         checkpoint $how
         decideForOpening("hp")
-        let (_, made, answer) = h.opened(
+        let (route, made, msg) = h.opened(
           n,
           openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv),
           p.rcRoot,
@@ -4096,9 +4096,12 @@ when defined(posix) or defined(windows):
           p.meterRoot,
           p.meterSchema,
         )
-        if openedLate("hp", made, answer, revision, decisions = 2):
+        let recorded = proc(): string =
+          p.src.srcRouteForTests("hp", route)
+        if openedLate("hp", made, msg, recorded, revision):
           continue
         var session = h.held(n, "hp")
+        session.route = recorded
         session.revision = revision
         session.decisions = 2
         check heldCase(session, how) == newSeq[string]()

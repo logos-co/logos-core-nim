@@ -4731,22 +4731,25 @@ when defined(posix) or defined(windows):
         checkpoint $how
         decideForOpening("c1")
         let (d, route, made) = p.openedRoute("k-held-" & $n)
-        if openedLate("c1", Opt.some(made.code), made.msg, revision):
+        let recorded = proc(): string =
+          p.src.srcRouteForTests("c1", route)
+        if openedLate("c1", Opt.some(made.code), made.msg, recorded, revision):
           continue
         var session = d.held("c1")
+        session.route = recorded
         session.revision = revision
         check heldCase(session, how) == newSeq[string]()
         revision = session.revision
         if how == heSilent and not heldUp():
           # The route waits for the answer, and can be used again with it.
-          check p.src.srcRouteForTests("c1", route).startsWith("ready")
+          check recorded().startsWith("ready")
           decideShortly("c1")
           release()
           let again = rcCall(p.c1Rc, "renew_route", renewal("k-held-again", route))
           check again.code == ecOk
           check LogosNSRuntimeControlRenewRouteResponse.decode(again.bytes).tryGet.route.invocation.isSome
         else:
-          check until(p.src.srcRouteForTests("c1", route).startsWith("revoked"))
+          check until(recorded().startsWith("revoked"))
         d.letGo()
 
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session outlives an evaluation of its remote use that gets no answer, though the next decision is asked for no more than the evaluation deadline ahead of the end, as with the default settings":

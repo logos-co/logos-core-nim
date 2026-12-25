@@ -16,8 +16,8 @@
 ##
 ## The Runtime asks for the next decision while the session is being opened too,
 ## but a loaded machine can bring it too late, and then the opening is refused, as
-## it must be. So a refusal that comes when the decision can be over starts the
-## round again in the same way (`openedLate`), and any earlier one stands.
+## it must be. So a refusal for that reason, when the decision can be over, starts
+## the round again in the same way (`openedLate`), and any other one stands.
 
 when defined(posix) or defined(windows):
   import std/[atomics, monotimes, os, sequtils, strutils, times]
@@ -39,6 +39,7 @@ when defined(posix) or defined(windows):
         ## `read` through the handle; on channel 15 the meter publishes one event
       events*: proc(): int ## the events its handler got
       ended*: proc(): Opt[ErrorCode] ## what its observer got
+      route*: proc(): string ## the Runtime's record of its route, for `heldCase`
       revision*: uint64 ## the policy's
       decisions*: int
         ## how many it depends on: one for its route, and under Open Admission
@@ -68,6 +69,8 @@ when defined(posix) or defined(windows):
       ## wrong one takes a minute at least (an unanswered evaluation) or never
       ## comes
     RemoteUse = "remote-use"
+    DecisionOver = "the remote-use decision has expired"
+      ## why an opening is refused whose decision ran out meanwhile
     MeterEvent = "meter.changed_event"
 
   var
@@ -166,7 +169,7 @@ when defined(posix) or defined(windows):
     doAssert until(
       proc(): bool =
         fileExists(answer),
-      40_000 * Slow,
+      openingMs() + 40_000 * Slow, # an opening may outlast its decision (`openedLate`)
     ), "no answer to " & line
     for attempt in 0 ..< 50:
       try:
@@ -228,12 +231,13 @@ when defined(posix) or defined(windows):
       rcRoot: openArray[byte],
       establish: seq[byte], ## the request for the one route
       root, schema: openArray[byte],
-  ): tuple[route: string, code: Opt[ErrorCode], answer: string] =
+  ): tuple[route: string, code: Opt[ErrorCode], msg: string] =
     ## The probe's handle `slot` on a new route, whose binding to the target it
     ## released; the route, and what the probe got for the handle.
     result.route = h.established(endpoint, rcRoot, establish)
-    result.answer = h.materialize(slot, result.route, root, schema)
-    result.code = codeOf(result.answer)
+    let answer = h.materialize(slot, result.route, root, schema)
+    result.code = codeOf(answer)
+    result.msg = answer.split(' ', 1)[^1]
     discard h.run("rrelease 0")
 
   proc held*(h: HostedHold, slot: int, consumer: string): HeldSession =
@@ -435,48 +439,51 @@ when defined(posix) or defined(windows):
       result.add($(sessionEndsForTests() - before) & " sessions ended")
 
   proc deny(s: var HeldSession) =
-    ## Ends the session and its route, so that no decision is asked for them in
-    ## the next round, whatever state this one left them in.
+    ## Ends the session and its route, whatever state this round left them in. The
+    ## case fails unless they ended and a policy change makes nobody ask for a
+    ## decision any more: the next round would count it as its own.
     release()
-    forget()
-    let consumer = s.consumer
-    let decisions = s.decisions
-    setScript(rule(vDeny, RemoteUse, consumer))
-    s.newPolicy()
-    discard until(
-      proc(): bool =
-        asked(consumer) >= decisions,
-      2_000 * Slow,
-    )
-    discard s.awaitEnd()
+    setScript(rule(vDeny, RemoteUse, s.consumer))
+    let began = getMonoTime()
+    while true:
+      forget()
+      s.newPolicy()
+      sleep(decisionMs div 10)
+      let n = asked(s.consumer)
+      let route = s.route()
+      if n == 0 and not route.startsWith("ready"):
+        break
+      doAssert msSince(began) < 40_000 * Slow,
+        "a denial did not end what this round left: the route is " & route & ", and " &
+          $n & " decisions were asked for"
+    doAssert s.awaitEnd().isSome, "a denial did not end the handle"
 
   proc openedLate*(
       consumer: string,
-      code: Opt[ErrorCode],
-      answer: string,
+      code: Opt[ErrorCode], ## what the opening after `decideForOpening` gave,
+      msg: string, ## with its message
+      route: proc(): string, ## as in `HeldSession`
       revision: var uint64, ## the policy's
-      decisions = 1, ## as in `HeldSession`
   ): bool =
-    ## Whether the opening after `decideForOpening`, which gave `code`, says
-    ## nothing: it was refused, but its decision can have been over by then. What is
-    ## left of it is ended, and `heldRounds` starts the round again. Any other
-    ## refusal fails the case.
+    ## Whether that opening says nothing: it was refused because its decision had
+    ## run out, and that can have been so by then. What is left of it is ended, and
+    ## `heldRounds` starts the round again. Any other refusal fails the case.
     if code == Opt.some(ecOk):
       return false
     let ms = msSince(decided)
-    let what = "the opening gave " & $code & " (" & answer & ") after " & $ms & " ms"
-    doAssert code == Opt.some(ecNotAuthorised) and ms >= openingMs(),
-      what & ", under a decision valid for " & $openingMs() & " ms"
+    let what = "the opening gave " & $code & " (" & msg & ") after " & $ms & " ms"
+    doAssert code == Opt.some(ecNotAuthorised) and msg == DecisionOver and
+      ms >= openingMs(), what & ", under a decision valid for " & $openingMs() & " ms"
     doAssert decisionMs < LongestMs,
       what & ", when its decision was over, as in each round before: it says nothing " &
         "about the session"
     echo "    ", what, ", when its decision was over, so again"
     var s = HeldSession(
       consumer: consumer,
+      route: route,
       ended: proc(): Opt[ErrorCode] =
         code,
       revision: revision,
-      decisions: decisions,
     )
     s.deny()
     revision = s.revision
