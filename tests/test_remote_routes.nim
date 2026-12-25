@@ -37,13 +37,14 @@ when defined(posix) or defined(windows):
   elif defined(windows):
     import ../src/logos_core/transport/io/sock except OsError
     from ../src/logos_core/transport/io/winasync import closeWait
-  from std/times import initDuration, epochTime
+  from std/times import initDuration
   import unittest2
   import logos_sdk_common/testing/repopaths
   import ./support/requirelog
   import logos_sdk_common/cbor
   import logos_sdk_common/crypto/blake3
   import logos_sdk_common/base/hex
+  import logos_sdk_common/base/clock as baseclock
   import logos_sdk_common/iface/[accept, outcome]
   import logos_sdk_common/contracts/rc_types
   import logos_sdk_common/pins
@@ -87,9 +88,9 @@ when defined(posix) or defined(windows):
 
   const
     AnswerMs = 20_000 * Slow ## a Hello's or a call's answer
-    GrantMs = 5_000 * Slow
-      ## an authority grant a case waits out: it outlasts the establishment,
-      ## the answer's way back, the session's open and a call on a loaded host
+    GrantMs = 30_000
+      ## an authority grant whose end a case brings about (`pass`); a ticket
+      ## issued with it or after it lives longer (`MaxTicketLifetime`)
     EndMs = 5_000 * Slow ## a session's end reaches its connection
     RcModule = "logos_runtime_control"
     MeterModule = "meter_module"
@@ -228,6 +229,7 @@ when defined(posix) or defined(windows):
     port: uint16
     other: uint16 ## a second listener exporting nothing; 0: none
     meterP, vaultP: string ## the provider ids `create` gave the meter and the vault
+    clock: baseclock.Clock ## the engine's and the authority's
 
   func providerOf(f: Fx, instance: string): string =
     ## [SPEC RUNTIME l.2862-2871] The provider id of the meter's or the vault's
@@ -279,7 +281,11 @@ when defined(posix) or defined(windows):
     result.admissionTimeout = int64(AnswerMs) * 1_000_000
 
   proc startFx(
-      hosted, other: bool, snap = snapshot, persist = false, rcSnap: seq[byte] = @[]
+      hosted, other: bool,
+      snap = snapshot,
+      persist = false,
+      rcSnap: seq[byte] = @[],
+      clock = baseclock.systemClock(),
   ): Fx =
     ## A started Runtime: the listener serving, the authority, the meter
     ## (`hosted`: in a Module Host) and the vault ready, nothing exported yet
@@ -288,7 +294,7 @@ when defined(posix) or defined(windows):
     ## `persist`: an exposure store (`persistHook`). `rcSnap`, when given: the
     ## snapshot the Hello is judged against, apart from the one the listener's
     ## process verifies handshakes with (a test-only split: logosd gives both
-    ## the same).
+    ## the same). `clock`: the engine's and the authority's.
     inc cases
     resetFake()
     persistFails.store(false)
@@ -307,6 +313,8 @@ when defined(posix) or defined(windows):
     )
     cfg.endpointDir = shortBase / ("c" & $cases)
     cfg.transport = Opt.some(roomy())
+    cfg.clock = clock
+    useClock(clock)
     if hosted:
       cfg.stateRoot = Opt.some(cfg.workDir / "state")
       createDir(cfg.stateRoot.get / "m")
@@ -333,7 +341,7 @@ when defined(posix) or defined(windows):
     let e = newEngine(cfg)
     let rrc = newRemoteRc(e, sup, (if rcSnap.len > 0: rcSnap else: snap))
     doAssert rrc != nil
-    result = Fx(e: e, sup: sup, rrc: rrc, port: port, other: port2)
+    result = Fx(e: e, sup: sup, rrc: rrc, port: port, other: port2, clock: clock)
     live = result
     sup.startListener(addressKey(tlsAt(port)), "127.0.0.1", port).tryGet
     if other:
@@ -595,13 +603,14 @@ when defined(posix) or defined(windows):
       snap = snapshot,
       persist = false,
       rcSnap: seq[byte] = @[],
+      clock = baseclock.systemClock(),
   ): Fx =
     ## `startFx`, with the instances `exports` exported through the first
     ## listener. A provider id is made at `create`, from a prefix random per
     ## engine start, so no export of it can be in the configuration the
     ## engine starts with: they are set through Runtime Control as the
     ## forwarded consumer, which the fake authority allows.
-    result = startFx(hosted, other, snap, persist, rcSnap)
+    result = startFx(hosted, other, snap, persist, rcSnap, clock)
     if exports.len > 0:
       var rc = result.rcOpen()
       for p in exports:
@@ -682,6 +691,11 @@ when defined(posix) or defined(windows):
   proc failureOf(e: plumbing.Engine, route: string): string =
     let r = e.routeOf(route)
     if r.isSome and r.get.failure.isSome: r.get.failure.get.code else: ""
+
+  proc pass(f: Fx, ms: int) =
+    ## `ms` pass on the test clock of `f`; the engine then looks at it.
+    f.clock.advance(ms)
+    discard f.e.routes()
 
   proc seen(f: Fx, text: string): bool =
     ## [G570] A line of the Runtime's diagnostics holds `text`.
@@ -1217,81 +1231,66 @@ when defined(posix) or defined(windows):
       f.finish()
 
     test "[RUN-0525] [RUN-0550] [RUN-0591] [RUN-1164] [TRN-0232] [DECISIONS G570] at expires_at the route is revoked with authority-expired and its session ends, for that end":
-      let f = newFx()
+      var clk = newTestClock()
+      defer:
+        useClock(baseclock.systemClock())
+        clk.freeClock()
+      let f = newFx(clock = clk)
+      defer:
+        f.finish()
       setScript(allow("establish-route", validMs = GrantMs))
       var rc = f.rcOpen()
+      defer:
+        rc.close()
       let routes = rc.established("k1")
       let route = routes[0].route
       let (code, s) = f.session(routes[0].ticketOf)
       var k = s
-      let readOk = code == ecOk and k.read(1).ok
-      # [IMPL; G570] The premise: the session opened and read before the
-      # route's expires_at. Past it, the case would race the expiry and prove
-      # nothing, so its checks wait for the premise. The case prints how late;
-      # a sanitized build, which a loaded host can make that slow, skips it,
-      # and any other build fails it. The establishment is outside the
-      # premise: `established` fails it on every build.
-      let lateMs = int64(epochTime() * 1000) - int64(routes[0].expires_at.get)
-      if lateMs >= 0:
-        echo "  premise failed: the session's read ended ",
-          lateMs, " ms after the route's expires_at, of a ", GrantMs, " ms grant"
-        when Slow > 1:
-          skip()
-        else:
-          fail()
-      else:
-        check code == ecOk
-        check readOk
-        let ending = k.s.endOf(GrantMs + EndMs)
-        check ending.ended
-        check ending.code == Opt.some(ecNotAuthorised)
-        check f.e.failureOf(route) == "authority-expired"
-        check f.logged(" of route " & route & " ended: its route ended (")
-        check f.seen("authority-expired)")
-      rc.close()
-      f.finish()
+      check code == ecOk
+      check k.read(1).ok
+      f.pass(GrantMs)
+      let ending = k.s.endOf()
+      check ending.ended
+      check ending.code == Opt.some(ecNotAuthorised)
+      check f.e.failureOf(route) == "authority-expired"
+      check f.logged(" of route " & route & " ended: its route ended (")
+      check f.seen("authority-expired)")
 
     test "[RUN-1333] a renewal gives a fresh ticket and expires_at; the open session keeps its own expiry":
-      let f = newFx()
+      var clk = newTestClock()
+      defer:
+        useClock(baseclock.systemClock())
+        clk.freeClock()
+      let f = newFx(clock = clk)
+      defer:
+        f.finish()
       setScript(allow("establish-route", validMs = GrantMs))
       var rc = f.rcOpen()
+      defer:
+        rc.close()
       let routes = rc.established("k1")
       let route = routes[0].route
       let (code, s) = f.session(routes[0].ticketOf)
+      check code == ecOk
       var k = s
       setScript(allow("renew-route", validMs = 600_000))
       let (rcode, renewed) = rc.renew("k2", route)
-      # [IMPL; G570] The premise: the session opened and the renewal was
-      # answered before the first grant's expires_at, as for G570's case above;
-      # the checks wait for it.
-      let lateMs = int64(epochTime() * 1000) - int64(routes[0].expires_at.get)
-      if lateMs >= 0:
-        echo "  premise failed: the renewal was answered ",
-          lateMs, " ms after the first route's expires_at, of a ", GrantMs, " ms grant"
-        when Slow > 1:
-          skip()
-        else:
-          fail()
-      elif code != ecOk or rcode != ecOk:
-        check code == ecOk
-        check rcode == ecOk
-      else:
-        check renewed.ticketOf != routes[0].ticketOf
-        check renewed.expires_at.isSome and
-          renewed.expires_at.get > routes[0].expires_at.get
-        # The first session ends at its own redemption's expiry...
-        let ending = k.s.endOf(GrantMs + EndMs)
-        check ending.ended
-        # ...while the route stays ready and the renewed ticket opens another.
-        let rec = f.e.routeOf(route)
-        check rec.isSome and rec.get.failure.isNone
-        let (ok2, s2) = f.session(renewed.ticketOf)
-        check ok2 == ecOk
-        var k2 = s2
-        check k2.read(2).ok
-        k2.close()
-      rc.close()
-      f.finish()
+      require rcode == ecOk
+      check renewed.ticketOf != routes[0].ticketOf
+      check renewed.expires_at.isSome and
+        renewed.expires_at.get > routes[0].expires_at.get
+      # The first session ends at its own redemption's expiry...
+      f.pass(GrantMs)
+      let ending = k.s.endOf()
+      check ending.ended
+      # ...while the route stays ready and the renewed ticket opens another.
+      let rec = f.e.routeOf(route)
+      check rec.isSome and rec.get.failure.isNone
+      let (ok2, s2) = f.session(renewed.ticketOf)
+      check ok2 == ecOk
+      var k2 = s2
+      check k2.read(2).ok
+      k2.close()
 
   suite "run.remote-routes: the retained observation (RUNTIME l.3140-3156; TRANSPORT l.993-997)":
     teardown:
@@ -2734,7 +2733,11 @@ when defined(posix) or defined(windows):
       leftover()
 
     test "[TRN-0404] [TRN-0405] [TRN-0408] [TRN-0409] [TRN-0410] [TRN-0411] [TRN-0412] [TRN-0413] [TRN-0414] [TRN-0422] [TRN-0424] [TRN-0426] [TRN-0427] [TRN-0429] [TRN-0430] [TRN-0431] [TRN-0435] [TRN-0440] [TRN-0457] [TRN-0458] [TRN-0459] [RUN-1225] [RUN-1226] [RUN-1337] [RUN-1339] [RUN-1340] [RUN-1341] [RUN-1342] [TRANSPORT §3.5] [RUNTIME §9.3.16] target SessionRenewal extends live session past predecessor expiry, rejects replayed ticket preserving predecessor, narrows active subscriptions with NOT_AUTHORISED, and closes on wrong counter":
-      let f = newFx()
+      var clk = newTestClock()
+      defer:
+        useClock(baseclock.systemClock())
+        clk.freeClock()
+      let f = newFx(clock = clk)
       defer:
         f.finish()
       setScript(
@@ -2787,6 +2790,7 @@ when defined(posix) or defined(windows):
       check res0.sessionRenewalResult.exchange == 0'u64
       check res0.sessionRenewalResult.revision == 1'u64
       check res0.sessionRenewalResult.expiresAt > routes[0].expires_at.get
+      f.pass(GrantMs)
 
       # Replaying the consumed ticket at exchange=1, revision=1 MUST be refused
       # with NOT_AUTHORISED (revision unchanged = 1) while preserving predecessor!

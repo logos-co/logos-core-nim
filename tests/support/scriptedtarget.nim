@@ -30,7 +30,8 @@ when defined(posix) or defined(windows):
     ## What a scripted route lives before its renewal, less what the target's
     ## clock in whole seconds rounds off: longer than establishing it, opening
     ## its session and asking for the renewal take together, which on a loaded
-    ## Windows machine is several seconds. The cases wait for this end.
+    ## Windows machine is several seconds. The cases wait for this end, and start
+    ## again with a later one when those steps took more than half of it.
 
   type
     ScriptMode* = enum

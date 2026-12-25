@@ -64,7 +64,7 @@ when defined(posix) or defined(windows):
       kittree, modulehostbuild, remotebuild, sanitizerenv, shortdir, slowdown,
       tls_fixtures,
     ]
-  import ./support/[heldsession, remotepair, requirelog, roomytransport]
+  import ./support/[heldsession, realend, remotepair, requirelog, roomytransport]
   from ./support/fakeca import
     Verdict, allow, fakeCaRecord, fakeCaRegistration, hanging, hold, policyChanged,
     publish, release, resetFake, rule, sawCancel, setScript
@@ -454,8 +454,8 @@ when defined(posix) or defined(windows):
       exports: seq[string],
       allowAdmission = true,
       allowProviderAccess = true,
-      admissionValidityMs = 60_000'u64,
-      decisionValidityMs = 60_000'u64,
+      admissionValidityMs = 600_000'u64,
+      decisionValidityMs = 600_000'u64,
       publisher = "",
   ): seq[byte] =
     ## `publisher`: the instance that may publish the meter's events.
@@ -686,8 +686,8 @@ when defined(posix) or defined(windows):
   proc newOpenPair(
       separateListeners = false,
       allowAdmission = true,
-      admissionValidityMs = 60_000'u64,
-      decisionValidityMs = 60_000'u64,
+      admissionValidityMs = 600_000'u64,
+      decisionValidityMs = 600_000'u64,
       openAssocLimit = 0,
       conflictCtrlPort: uint16 = 0,
       extraSrcBindings: seq[LcnApRemoteBinding] = @[],
@@ -1029,6 +1029,26 @@ when defined(posix) or defined(windows):
       )
     ).tryGet
 
+  proc openRoute(
+      p: OpenPair,
+      ep: seq[byte],
+      provider, key: string,
+      rb: var LogosRuntimeControlBinding,
+      vu: var uint64,
+  ): tuple[code: ErrorCode, msg, route: string] =
+    ## `rb` to `ep` and a route to `provider` over it, or what refused one of
+    ## them; `rb` is released then.
+    (result.code, result.msg) = p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu)
+    if result.code != ecOk:
+      return
+    let est = rcCall(addr rb, "establish_route", p.establishReq(provider, key))
+    (result.code, result.msg) = (est.code, est.msg)
+    if est.code == ecOk:
+      result.route =
+        LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[0].route
+    else:
+      rb.vtable.release(addr rb)
+
   proc materializeCode(
       rb: var LogosRuntimeControlBinding,
       p: OpenPair,
@@ -1312,7 +1332,7 @@ when defined(posix) or defined(windows):
   proc startMockOpenServer(
       p: Party,
       shareControlConn: bool,
-      validUntilOffsetMs = 60_000'u64,
+      validUntilOffsetMs = 600_000'u64,
       stallHello = false,
   ): MockOpenServer =
     result = createShared(MockOpenServerObj)
@@ -1718,9 +1738,12 @@ when defined(posix) or defined(windows):
       check waitFor testWrongAlpn(p.ctrlPort, partyB, partyA)
 
       # 3. Continuous server `notAfter` expiry closes a live Open Admission stream!
-      proc testServerNotAfterExpiry(): Future[bool] {.async.} =
+      proc testServerNotAfterExpiry(ms: int): Future[Opt[bool]] {.async.} =
+        ## None: with `ms` it came too soon.
+        var life = realEnd(ms)
+        life.begin()
         let shortParty =
-          newParty(IdC, notBefore = nowPosix() - 60, notAfter = nowPosix() + 2)
+          newParty(IdC, notBefore = nowPosix() - 60, notAfter = life.notAfter)
         defer:
           shortParty.free()
         let sCtx = newOpenServerTlsContext(shortParty.cert, TlsOpenTcpProfile).tryGet
@@ -1749,23 +1772,32 @@ when defined(posix) or defined(windows):
           try:
             await tlsstream.connect(address, cCtx, expectCheck(shortParty), nil, cfg)
           except CancelledError:
-            return false
+            return Opt.some(false)
+        if life.tooSoon:
+          if cliRes.isOk:
+            await cliRes.get.close()
+          return Opt.none(bool)
         if cliRes.isErr:
-          return false
+          return Opt.some(false)
         let cli = cliRes.get
         defer:
           await cli.close()
-        # Wait up to 5s for continuous `notAfter` timer to close the live stream
+        # The continuous `notAfter` timer closes the live stream
         let r =
           try:
-            await cli.readFrame().wait(chronos.milliseconds(5000))
+            await cli.readFrame().wait(chronos.milliseconds(ms + 5_000 * Slow))
           except AsyncTimeoutError:
-            return false
+            return Opt.some(false)
           except CancelledError:
-            return false
-        r.isErr or r.get.isNone
+            return Opt.some(false)
+        Opt.some(r.isErr or r.get.isNone)
 
-      check waitFor testServerNotAfterExpiry()
+      var ms = 2_000
+      var closed = Opt.none(bool)
+      while closed.isNone:
+        closed = waitFor testServerNotAfterExpiry(ms)
+        ms *= 2
+      check closed == Opt.some(true)
 
     test "[RUN-1290] [RUN-1291] [RUN-1292] [RUN-1293] [RUN-1294] [RUN-1295] [SPEC RUNTIME §9.3.9.1] [PLAN-C2] consumer rejects share_control_connection: true on logos.remote.open.tls-tcp and accepts false":
       let badSrv = startMockOpenServer(partyB, shareControlConn = true)
@@ -2354,59 +2386,43 @@ when defined(posix) or defined(windows):
       # Part B: CA §8 policy re-evaluation NEVER extends original valid_until +
       #         exact revocation cause `authority-expired`!
       block:
-        # On Windows connecting and `establish_route` can take longer than 2.5 s.
-        let shortMs = uint64((when defined(windows): 10_000 else: 2500) * Slow)
-        let p =
-          newOpenPair(admissionValidityMs = shortMs, decisionValidityMs = 60_000'u64)
-        defer:
-          p.close()
-        let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
-        var rb: LogosRuntimeControlBinding
-        var vu = 0'u64
-        require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
-        let estReq = encode(
-          LogosNSRuntimeControlEstablishRouteRequest(
-            contract: SchemaCommitment(schema_root: @(p.meterRoot)),
-            cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
-              kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
-            ),
-            provider: Opt.some(
-              rc_types.LogosNSRuntimeModuleProviderAddress(
-                runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
-              )
-            ),
-            access: LogosNSRuntimeControlRouteAccess(),
-            request_key: "oa-exp-1",
+        var life = realEnd((when defined(windows): 10_000 else: 2_500) * Slow)
+        while true:
+          let p = newOpenPair(admissionValidityMs = uint64(life.ms))
+          defer:
+            p.close()
+          let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+          var rb: LogosRuntimeControlBinding
+          var vu = 0'u64
+          life.begin()
+          let opened = p.openRoute(ep, p.meterProv, "oa-exp-1", rb, vu)
+          if life.tooSoon:
+            if opened.code == ecOk:
+              rb.vtable.release(addr rb)
+            continue
+          checkpoint opened.msg
+          require opened.code == ecOk
+          # Replace CA policy with a MUCH longer admission validity (600 s):
+          # CA §8 / PLAN-C1 MUST NOT extend the live admission past `vu`!
+          let ca = authorityFor(p.dstCaDir).get
+          let longerPol = buildOpenTargetPolicy(
+            p.invPort,
+            p.meterRoot,
+            @[p.meterProv],
+            allowAdmission = true,
+            admissionValidityMs = 600_000'u64,
+            decisionValidityMs = 600_000'u64,
           )
-        ).tryGet
-        let estCall = rcCall(addr rb, "establish_route", estReq)
-        if estCall.code != ecOk:
-          echo "  establish_route failed: ", estCall.code, " ", estCall.msg
-        require estCall.code == ecOk
-        let routeId =
-          LogosNSRuntimeControlEstablishRouteResponse.decode(estCall.bytes).tryGet.routes[
-            0
-          ].route
-        # Replace CA policy with a MUCH longer admission validity (600 s):
-        # CA §8 / PLAN-C1 MUST NOT extend the live admission past `vu`!
-        let ca = authorityFor(p.dstCaDir).get
-        let longerPol = buildOpenTargetPolicy(
-          p.invPort,
-          p.meterRoot,
-          @[p.meterProv],
-          allowAdmission = true,
-          admissionValidityMs = 600_000'u64,
-          decisionValidityMs = 600_000'u64,
-        )
-        check ca.replacePolicy(longerPol).isOk
-        # It ends at its first deadline: before it, the target records another
-        # cause.
-        check waitUntil(
-          proc(): bool =
-            p.dstAdminRc.failureCodeOf(routeId) == "authority-expired",
-          ms = int(shortMs) + 4000,
-        )
-        rb.vtable.release(addr rb)
+          check ca.replacePolicy(longerPol).isOk
+          # It ends at its first deadline: before it, the target records another
+          # cause.
+          check waitUntil(
+            proc(): bool =
+              p.dstAdminRc.failureCodeOf(opened.route) == "authority-expired",
+            ms = life.ms + 10_000,
+          )
+          rb.vtable.release(addr rb)
+          break
 
       # Part C: Exact revocation causes `export-disabled`, `listener-disabled`,
       #         and `authority-revoked`!
@@ -3196,61 +3212,67 @@ when defined(posix) or defined(windows):
       rb.vtable.release(addr rb)
 
     test "[SPEC RUNTIME §7.5, §9.3.9.2] [IMPL-DECISION G1352] an admission that expires while a close_route is under way ends its route revoked, whether the call or the admission ends first":
-      let srv = startMockOpenServer(
-        partyB,
-        shareControlConn = false,
-        # The time to connect and to establish a route, longer on Windows, and
-        # then 3 s with the call under way.
-        validUntilOffsetMs =
-          uint64(3_000 + (when defined(windows): 10_000 else: 2_000) * Slow),
-      )
-      defer:
-        stopMockOpenServer(srv)
-      let p = newOpenPair(
-        extraSrcBindings = @[openApBinding(partyB.id, srv.port, srv.port, OpenMeterId)]
-      )
-      defer:
-        p.close()
-      let ep = openBindingBytes(partyB.id, srv.port, srv.port, OpenMeterId)
-      var rb: LogosRuntimeControlBinding
-      var vu = 0'u64
-      require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
-      const route = "open-route-1"
-      check rcCall(addr rb, "establish_route", p.establishReq(OpenMeterId, "k-expires")).code ==
-        ecOk
-      proc sleepUntil(ms: uint64) =
-        while uint64(getTime().toUnixFloat * 1000) < ms:
-          sleep(1)
+      # The time to connect and to establish a route, longer on Windows, and
+      # then 3 s with the call under way.
+      var life = realEnd(3_000 + (when defined(windows): 10_000 else: 2_000) * Slow)
+      while true:
+        let srv = startMockOpenServer(
+          partyB, shareControlConn = false, validUntilOffsetMs = uint64(life.ms)
+        )
+        defer:
+          stopMockOpenServer(srv)
+        let p = newOpenPair(
+          extraSrcBindings =
+            @[openApBinding(partyB.id, srv.port, srv.port, OpenMeterId)]
+        )
+        defer:
+          p.close()
+        let ep = openBindingBytes(partyB.id, srv.port, srv.port, OpenMeterId)
+        var rb: LogosRuntimeControlBinding
+        var vu = 0'u64
+        life.begin()
+        let opened = p.openRoute(ep, OpenMeterId, "k-expires", rb, vu)
+        if life.tooSoon:
+          if opened.code == ecOk:
+            rb.vtable.release(addr rb)
+          continue
+        checkpoint opened.msg
+        require opened.code == ecOk
+        let route = opened.route
+        proc sleepUntil(ms: uint64) =
+          while uint64(getTime().toUnixFloat * 1000) < ms:
+            sleep(1)
 
-      sleepUntil(vu - 3_000) # so that the call's own limit is not reached
-      var code: Atomic[int]
-      code.store(-1)
-      var call: LogosAsyncCall
-      prepareClose(rb, route, call, code)
-      call.vtable.submit(addr call)
-      check waitUntil(
-        proc(): bool =
-          srv.requests.load == 2
-      )
-      check code.load == -1
-      sleepUntil(vu)
-      call.vtable.cancel(addr call)
-      check waitUntil(
-        proc(): bool =
-          code.load != -1
-      )
-      call.vtable.release(addr call)
-      check code.load in [ord(ecCancelled), ord(ecTransport)]
-      check waitUntil(
-        proc(): bool =
-          p.src.srcRouteForTests("c1", route).startsWith("revoked")
-      )
-      check rb.materializeCode(p, route) == ecNotAuthorised
-      let again = p.c1Rc.rcCall("close_route", closeReq(route))
-      check again.code == ecOk
-      check LogosNSRuntimeControlCloseRouteResponse.decode(again.bytes).tryGet.state.kind ==
-        LogosNSRuntimeControlRouteStateKind.Revoked
-      rb.vtable.release(addr rb)
+        sleepUntil(vu - 3_000) # so that the call's own limit is not reached
+        var code: Atomic[int]
+        code.store(-1)
+        var call: LogosAsyncCall
+        prepareClose(rb, route, call, code)
+        call.vtable.submit(addr call)
+        check waitUntil(
+          proc(): bool =
+            srv.requests.load == 2
+        )
+        check code.load == -1
+        sleepUntil(vu)
+        call.vtable.cancel(addr call)
+        check waitUntil(
+          proc(): bool =
+            code.load != -1
+        )
+        call.vtable.release(addr call)
+        check code.load in [ord(ecCancelled), ord(ecTransport)]
+        check waitUntil(
+          proc(): bool =
+            p.src.srcRouteForTests("c1", route).startsWith("revoked")
+        )
+        check rb.materializeCode(p, route) == ecNotAuthorised
+        let again = p.c1Rc.rcCall("close_route", closeReq(route))
+        check again.code == ecOk
+        check LogosNSRuntimeControlCloseRouteResponse.decode(again.bytes).tryGet.state.kind ==
+          LogosNSRuntimeControlRouteStateKind.Revoked
+        rb.vtable.release(addr rb)
+        break
 
     test "[IMPL-DECISION G1352] a close_route that is no close_route request is refused before it is sent, so none waits without a limit":
       let srv = startMockOpenServer(partyB, shareControlConn = false)
@@ -3427,61 +3449,47 @@ when defined(posix) or defined(windows):
       # Use a MockOpenServer? No, real OpenPair with short `admissionValidityMs`,
       # spinning right to `vu` so we catch pre-tick (and verify post-tick parity too).
       for subcase in ["close_route", "materialize_wrong_root"]:
-        # On Windows `establish_route` alone can take longer than 1.8 s.
-        let shortMs = uint64((when defined(windows): 10_000 else: 1800) * Slow)
-        let p =
-          newOpenPair(admissionValidityMs = shortMs, decisionValidityMs = 60_000'u64)
-        defer:
-          p.close()
-        let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
-        var rb: LogosRuntimeControlBinding
-        var vu = 0'u64
-        require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
-        let estReq = encode(
-          LogosNSRuntimeControlEstablishRouteRequest(
-            contract: SchemaCommitment(schema_root: @(p.meterRoot)),
-            cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
-              kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
-            ),
-            provider: Opt.some(
-              rc_types.LogosNSRuntimeModuleProviderAddress(
-                runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
-              )
-            ),
-            access: LogosNSRuntimeControlRouteAccess(),
-            request_key: "oa-f3-" & subcase,
+        var life = realEnd((when defined(windows): 10_000 else: 1_800) * Slow)
+        while true:
+          let p = newOpenPair(admissionValidityMs = uint64(life.ms))
+          defer:
+            p.close()
+          let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+          var rb: LogosRuntimeControlBinding
+          var vu = 0'u64
+          life.begin()
+          let opened = p.openRoute(ep, p.meterProv, "oa-f3-" & subcase, rb, vu)
+          defer:
+            if opened.code == ecOk:
+              rb.vtable.release(addr rb)
+          if life.tooSoon:
+            continue
+          checkpoint opened.msg
+          require opened.code == ecOk
+          # Wait right until `valid_until` elapses (`nowWallMs >= vu`).
+          while nowWallMsLocal() < vu:
+            sleep(1)
+          if subcase == "close_route":
+            let clsReq =
+              encode(LogosNSRuntimeControlCloseRouteRequest(route: opened.route)).tryGet
+            let clsRes = p.c1Rc.rcCall("close_route", clsReq)
+            require clsRes.code == ecOk
+            let clsBody =
+              LogosNSRuntimeControlCloseRouteResponse.decode(clsRes.bytes).tryGet
+            check clsBody.state.kind == LogosNSRuntimeControlRouteStateKind.Revoked
+          else:
+            var wrongRoot: Digest
+            wrongRoot[0] = 0xAA'u8
+            var rh: LogosRouteHandle
+            let matRes =
+              materializeRoute(addr rb, opened.route, wrongRoot, p.meterSchema, rh)
+            check matRes.code == ecNotAuthorised
+          # It ended at its deadline: before it, the target records another cause.
+          check waitUntil(
+            proc(): bool =
+              p.dstAdminRc.failureCodeOf(opened.route) == "authority-expired"
           )
-        ).tryGet
-        let estCall = rcCall(addr rb, "establish_route", estReq)
-        require estCall.code == ecOk
-        let routeId =
-          LogosNSRuntimeControlEstablishRouteResponse.decode(estCall.bytes).tryGet.routes[
-            0
-          ].route
-        defer:
-          rb.vtable.release(addr rb)
-        # Wait right until `valid_until` elapses (`nowWallMs >= vu`).
-        while nowWallMsLocal() < vu:
-          sleep(1)
-        if subcase == "close_route":
-          let clsReq =
-            encode(LogosNSRuntimeControlCloseRouteRequest(route: routeId)).tryGet
-          let clsRes = p.c1Rc.rcCall("close_route", clsReq)
-          require clsRes.code == ecOk
-          let clsBody =
-            LogosNSRuntimeControlCloseRouteResponse.decode(clsRes.bytes).tryGet
-          check clsBody.state.kind == LogosNSRuntimeControlRouteStateKind.Revoked
-        else:
-          var wrongRoot: Digest
-          wrongRoot[0] = 0xAA'u8
-          var rh: LogosRouteHandle
-          let matRes = materializeRoute(addr rb, routeId, wrongRoot, p.meterSchema, rh)
-          check matRes.code == ecNotAuthorised
-        # It ended at its deadline: before it, the target records another cause.
-        check waitUntil(
-          proc(): bool =
-            p.dstAdminRc.failureCodeOf(routeId) == "authority-expired"
-        )
+          break
 
       # Part (c): Untrusted targetRuntime returns NOT_AUTHORISED BEFORE
       # conflicting-address NOT_READY even while an Open Admission dial is pending!
@@ -3986,6 +3994,7 @@ when defined(posix) or defined(windows):
       prepareClose(bindings[1], routes[1], call, code, CloseMs)
       call.vtable.submit(addr call)
       setScript(rule(vHang, "remote-use", "c1"), allow("remote-use"))
+      let cancelled = sawCancel.load # in the cases before
       hold()
       discard publish(
         PolicyChangedName, policyChanged(0, 1, Opt.some(newSeq[(string, string)]()))
@@ -4001,7 +4010,7 @@ when defined(posix) or defined(windows):
         10_000,
       )
       check code.load == ord(ecTimeout)
-      check sawCancel.load == 0 # it is still asked
+      check sawCancel.load == cancelled # it is still asked
       call.vtable.release(addr call)
       bindings[1].vtable.release(addr bindings[1])
 

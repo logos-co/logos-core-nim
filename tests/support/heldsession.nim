@@ -50,9 +50,9 @@ when defined(posix) or defined(windows):
       elif defined(macosx): 4_000
       else: 2_000) * min(Slow, 4)
       ## what each decision is valid for; the next is asked a fifth of it earlier
-    OpeningMs = 3 * DecisionMs
-      ## and the one that a session is opened under, as a loaded machine needs
-      ## seconds for the opening
+    OpeningMs = 5 * DecisionMs
+      ## and the one that a session is opened under, which must not end while its
+      ## handle connects (G1368): a loaded sanitized build can need 20 s to open it
     SoonMs = (when defined(windows): 4_000 else: 1_000) * Slow
       ## how long after its cause an end may show on a loaded machine: a wrong
       ## one takes a minute at least (an unanswered evaluation) or never comes
@@ -314,7 +314,7 @@ when defined(posix) or defined(windows):
     if asked(s.consumer) < decisions:
       result.add("only " & $asked(s.consumer) & " decisions were asked for")
 
-  proc outlives*(s: var HeldSession, how: Verdict, validMs: int): seq[string] =
+  proc outlives(s: var HeldSession, how: Verdict, validMs: int): seq[string] =
     ## One evaluation ahead of the end of a decision valid for `validMs`, which
     ## leaves time for another on a loaded machine, ends by `how`, and the next
     ## succeeds.
@@ -327,7 +327,7 @@ when defined(posix) or defined(windows):
     setScript(rule(how, RemoteUse, consumer))
     if not until(
       proc(): bool =
-        asked(consumer) > 0 and (how != vHang or hanging.load > 0),
+        asked(consumer) > 0,
       validMs,
     ):
       return @["no decision was asked for ahead of the end"]

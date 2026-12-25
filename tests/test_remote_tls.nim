@@ -10,7 +10,7 @@
 
 import std/[sequtils, strutils, sysrand]
 import unittest2
-import ./support/[requirelog, tcptimes]
+import ./support/[realend, requirelog, tcptimes]
 import results
 import logos_sdk_common/base/[wipe, wipeaudit]
 from logos_sdk_common/iface/outcome import ErrorCode
@@ -1854,79 +1854,98 @@ suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
       check cause == Opt.some(fcVersionMismatch)
 
   test "[SPEC TRANSPORT §8.4] continuous notAfter enforcement terminates an idle open connection no later than peer or own certificate expiry":
-    # 1. Peer cert expires 2 seconds after issuance
+    # 1. The peer's certificate expires soon after issuance
     block:
-      let now = nowPosix()
-      let shortClient = newParty(IdC, notBefore = now - 60, notAfter = now + 2)
-      defer:
-        shortClient.free()
-      let cCtx = newTlsContext(tlsClient, shortClient.cert).get
-      defer:
-        cCtx.free()
-      let t = enrolled([shortClient, b])
-      let seen = Seen()
-      let l = listen(b, seen, [], check = anyEnrolled(t, fixedClock(now)))
-      defer:
-        waitFor l.close()
-      let s = waitFor connect(
-        TlsTcpAddress(host: "127.0.0.1", port: l.localPort),
-        cCtx,
-        expectRuntime(t, b.id, fixedClock(now)),
-        keySigner(shortClient.key, tlsClient),
-        fastConfig(),
-      )
-      require s.isOk
-      let st = s.get
-      # Works before notAfter
-      let first = st.roundTrip(@[0x42'u8])
-      check first.isOk and first.get == @[0x42'u8]
-      # Stay idle across notAfter: continuous timer closes the stream automatically
-      check waitUntil(
-        proc(): bool =
-          st.isClosed and l.registry.len == 0,
-        5_000 * Slow,
-      )
-      check (waitFor st.writeFrame(@[0x43'u8])).isErr
-      waitFor st.close()
+      var life = realEnd(2_000)
+      while true:
+        life.begin()
+        let now = nowPosix()
+        let shortClient = newParty(IdC, notBefore = now - 60, notAfter = life.notAfter)
+        defer:
+          shortClient.free()
+        let cCtx = newTlsContext(tlsClient, shortClient.cert).get
+        defer:
+          cCtx.free()
+        let t = enrolled([shortClient, b])
+        let seen = Seen()
+        let l = listen(b, seen, [], check = anyEnrolled(t, fixedClock(now)))
+        defer:
+          waitFor l.close()
+        let s = waitFor connect(
+          TlsTcpAddress(host: "127.0.0.1", port: l.localPort),
+          cCtx,
+          expectRuntime(t, b.id, fixedClock(now)),
+          keySigner(shortClient.key, tlsClient),
+          fastConfig(),
+        )
+        var works = false
+        if s.isOk:
+          let first = s.get.roundTrip(@[0x42'u8])
+          works = first.isOk and first.get == @[0x42'u8]
+        if life.tooSoon:
+          if s.isOk:
+            waitFor s.get.close()
+          continue
+        require s.isOk
+        let st = s.get
+        check works # before notAfter
+        # Stay idle across notAfter: continuous timer closes the stream automatically
+        check waitUntil(
+          proc(): bool =
+            st.isClosed and l.registry.len == 0,
+          life.ms + 5_000 * Slow,
+        )
+        check (waitFor st.writeFrame(@[0x43'u8])).isErr
+        waitFor st.close()
+        break
 
-    # 2. Server own cert expires 2 seconds after issuance
+    # 2. The server's own certificate expires soon after issuance
     block:
-      let now = nowPosix()
-      let shortServer = newParty(IdC, notBefore = now - 60, notAfter = now + 2)
-      defer:
-        shortServer.free()
-      let sCtx = newTlsContext(tlsServer, shortServer.cert).get
-      defer:
-        sCtx.free()
-      let t = enrolled([a, shortServer])
-      let seen = Seen()
-      let l = serve(
-        "127.0.0.1",
-        0,
-        sCtx,
-        anyEnrolled(t, fixedClock(now)),
-        keySigner(shortServer.key, tlsServer),
-        fastConfig(),
-        echoHandler(seen),
-      ).get
-      defer:
-        waitFor l.close()
-      let s = waitFor connect(
-        TlsTcpAddress(host: "127.0.0.1", port: l.localPort),
-        clientContext(a),
-        expectRuntime(t, shortServer.id, fixedClock(now)),
-        keySigner(a.key, tlsClient),
-        fastConfig(),
-      )
-      require s.isOk
-      let st = s.get
-      check st.roundTrip(@[0x55'u8]).isOk
-      check waitUntil(
-        proc(): bool =
-          st.isClosed and l.registry.len == 0,
-        5_000 * Slow,
-      )
-      waitFor st.close()
+      var life = realEnd(2_000)
+      while true:
+        life.begin()
+        let now = nowPosix()
+        let shortServer = newParty(IdC, notBefore = now - 60, notAfter = life.notAfter)
+        defer:
+          shortServer.free()
+        let sCtx = newTlsContext(tlsServer, shortServer.cert).get
+        defer:
+          sCtx.free()
+        let t = enrolled([a, shortServer])
+        let seen = Seen()
+        let l = serve(
+          "127.0.0.1",
+          0,
+          sCtx,
+          anyEnrolled(t, fixedClock(now)),
+          keySigner(shortServer.key, tlsServer),
+          fastConfig(),
+          echoHandler(seen),
+        ).get
+        defer:
+          waitFor l.close()
+        let s = waitFor connect(
+          TlsTcpAddress(host: "127.0.0.1", port: l.localPort),
+          clientContext(a),
+          expectRuntime(t, shortServer.id, fixedClock(now)),
+          keySigner(a.key, tlsClient),
+          fastConfig(),
+        )
+        let works = s.isOk and s.get.roundTrip(@[0x55'u8]).isOk
+        if life.tooSoon:
+          if s.isOk:
+            waitFor s.get.close()
+          continue
+        require s.isOk
+        let st = s.get
+        check works
+        check waitUntil(
+          proc(): bool =
+            st.isClosed and l.registry.len == 0,
+          life.ms + 5_000 * Slow,
+        )
+        waitFor st.close()
+        break
 
   test "[SPEC TRANSPORT §8.4] [SPEC RUNTIME §9.3.7] live SPKI and trust-anchor revocation closes affected open connections immediately while preserving unaffected ones and pure revision bumps":
     let now = nowPosix()
@@ -2046,10 +2065,10 @@ proc drip(s: TlsStream) {.async: (raises: []).} =
     discard
 
 suite "tls.expiry clocks":
-  proc expiresWithClockSetBack(client, server: Party): bool =
+  proc expiresWithClockSetBack(client, server: Party, life: var RealEnd): Opt[bool] =
     ## Whether a connection of these two, more than one timer step before the
-    ## earlier `notAfter`, still ends by it when the wall clock is then set
-    ## back an hour.
+    ## earlier `notAfter`, that of `life`, still ends by it when the wall clock is
+    ## then set back an hour; none if that came too soon.
     setCertTimerStepMsForTests(500)
     defer:
       setCertTimerStepMsForTests(0)
@@ -2059,27 +2078,35 @@ suite "tls.expiry clocks":
     defer:
       waitFor l.close()
       ctx.free()
-    let s = dialAs(l.localPort, client, server).get
+    let dialled = dialAs(l.localPort, client, server)
     defer:
-      waitFor s.close()
-    doAssert s.roundTrip(@[1'u8]).isOk
+      if dialled.isOk:
+        waitFor dialled.get.close()
+    let works = dialled.isOk and dialled.get.roundTrip(@[1'u8]).isOk
+    if life.tooSoon:
+      return Opt.none(bool)
+    doAssert works
+    let s = dialled.get
     setTlsWallOffsetMsForTests(-3_600_000)
     let ended = proc(): bool =
       s.isClosed and l.registry.len == 0
-    result = waitUntil(ended, 6_000)
+    Opt.some(waitUntil(ended, life.ms + 5_000 * Slow))
 
   test "[TRN-0462] a wall clock set back does not keep a connection past the earlier notAfter, the peer's or this side's own, also with more than one timer step left":
-    let now = nowPosix()
-    block:
-      let short = newParty(IdC, notBefore = now - 60, notAfter = nowPosix() + 4)
-      defer:
-        short.free()
-      check expiresWithClockSetBack(short, b)
-    block:
-      let short = newParty(IdC, notBefore = now - 60, notAfter = nowPosix() + 4)
-      defer:
-        short.free()
-      check expiresWithClockSetBack(a, short)
+    for own in [false, true]:
+      var life = realEnd(4_000)
+      var expired = Opt.none(bool)
+      while expired.isNone:
+        life.begin()
+        let short = newParty(IdC, notBefore = nowPosix() - 60, notAfter = life.notAfter)
+        defer:
+          short.free()
+        expired =
+          if own:
+            expiresWithClockSetBack(a, short, life)
+          else:
+            expiresWithClockSetBack(short, b, life)
+      check expired == Opt.some(true)
 
   test "[TRN-0462] a wall clock set forward ends an idle connection at the next timer step, and a notAfter in the year 9999 overflows no timer":
     let now = nowPosix()

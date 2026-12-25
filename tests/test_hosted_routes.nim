@@ -63,7 +63,7 @@ when defined(posix) or defined(windows):
     ../src/logos_core/testing/generated/[bulk_module_calls, bulk_module_types],
     logos_sdk/testing/generated/[meter_module_calls, meter_module_types]
   import ./support/trnowner except Provider, now, binding, issue, live, release, gate
-  import ./support/[heldsession, openraces, remotepair, scriptedtarget]
+  import ./support/[heldsession, openraces, realend, remotepair, scriptedtarget]
   from ../src/logos_core/runtime/remotesrc import sessionEndsForTests
   from ../src/logos_core/testing/tls_fixtures import IdA, IdB, IdC, newParty, free
   from ../src/logos_core/host/selected import
@@ -3197,92 +3197,113 @@ when defined(posix) or defined(windows):
         pA.free()
         pB.free()
         pC.free()
-      let rw = work / "remote-hosted-6"
-      let rs = shortBase / "rh6"
-      createDir(rw)
-      createDir(rs)
-      let p = newRemotePair(
-        rw, rs, pA, pB, pC, PairOpts(dstAllowVault: true, withModuleHost: true)
-      )
-      defer:
-        p.finish()
-      let st = startScriptedTarget(
-        ScriptConfig(
-          server: pB,
-          client: pA,
-          mode: smProviderSession,
-          providerName: MeterModule,
-          providerRoot: p.meterRoot,
-          routeId: "r-hp6-f1",
+      var life = realEnd(FirstExpiryMs)
+      var tries = 0
+      while true:
+        inc tries
+        let rw = work / ("remote-hosted-6-" & $tries)
+        let rs = shortBase / ("rh6-" & $tries)
+        createDir(rw)
+        createDir(rs)
+        let p = newRemotePair(
+          rw, rs, pA, pB, pC, PairOpts(dstAllowVault: true, withModuleHost: true)
         )
-      )
-      defer:
-        stopScriptedTarget(st)
-      st.nextExpiryOffsetMs.store(int64(FirstExpiryMs))
-      var c = remoteProbe(p, rw, "hp6")
-      let ep = hexOf(endpointBytes(pB.id, st.port))
-      require codeIn(c.run("connect-remote-keep 0 " & ep & " " & hexOf(p.rcRoot))) ==
-        Opt.some(ecOk)
-      let estReq = encode(
-        LogosNSRuntimeControlEstablishRouteRequest(
-          request_key: "hp6-est",
-          contract: SchemaCommitment(schema_root: @(p.meterRoot)),
-          cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
-            kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
-          ),
-          provider: Opt.some(
-            rc_types.LogosNSRuntimeModuleProviderAddress(provider: "p-scripted")
-          ),
-          access: LogosNSRuntimeControlRouteAccess(),
+        defer:
+          p.finish()
+        let st = startScriptedTarget(
+          ScriptConfig(
+            server: pB,
+            client: pA,
+            mode: smProviderSession,
+            providerName: MeterModule,
+            providerRoot: p.meterRoot,
+            routeId: "r-hp6-f1",
+          )
         )
-      ).tryGet
-      require codeIn(c.run("rrc 0 establish_route " & hexOf(estReq))) == Opt.some(ecOk)
-      require codeIn(
-        c.run(
-          "rmaterialize 0 0 r-hp6-f1 " & hexOf(p.meterRoot) & " " & hexOf(p.meterSchema)
+        defer:
+          stopScriptedTarget(st)
+        st.nextExpiryOffsetMs.store(int64(life.ms))
+        var c = remoteProbe(p, rw, "hp6")
+        let ep = hexOf(endpointBytes(pB.id, st.port))
+        require codeIn(c.run("connect-remote-keep 0 " & ep & " " & hexOf(p.rcRoot))) ==
+          Opt.some(ecOk)
+        let estReq = encode(
+          LogosNSRuntimeControlEstablishRouteRequest(
+            request_key: "hp6-est",
+            contract: SchemaCommitment(schema_root: @(p.meterRoot)),
+            cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+              kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+            ),
+            provider: Opt.some(
+              rc_types.LogosNSRuntimeModuleProviderAddress(provider: "p-scripted")
+            ),
+            access: LogosNSRuntimeControlRouteAccess(),
+          )
+        ).tryGet
+        life.begin()
+        let established = codeIn(c.run("rrc 0 establish_route " & hexOf(estReq)))
+        let opened = codeIn(
+          c.run(
+            "rmaterialize 0 0 r-hp6-f1 " & hexOf(p.meterRoot) & " " &
+              hexOf(p.meterSchema)
+          )
         )
-      ) == Opt.some(ecOk)
-      require codeIn(c.run("observe-end 0 e1")) == Opt.some(ecOk)
-      # Extend logical route to T+60s while refusing SessionRenewal (`not-continued`):
-      # handle 0's predecessor session still expires at its first bound while the
-      # logical route remains ready.
-      st.nextExpiryOffsetMs.store(60_000'i64)
-      st.renewalAction.store(1)
-      let renReq1 = encode(
-        LogosNSRuntimeControlRenewRouteRequest(request_key: "hp6-r1", route: "r-hp6-f1")
-      ).tryGet
-      let renOut1 = c.run("rrc 0 renew_route " & hexOf(renReq1))
-      require codeIn(renOut1) == Opt.some(ecOk)
-      let renResp1 =
-        LogosNSRuntimeControlRenewRouteResponse.decode(unhexOf(valueIn(renOut1))).tryGet
-      require renResp1.session.isSome
-      check renResp1.session.get.kind ==
-        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
-      # Wait for the predecessor session to expire at its first bound: observe_end
-      # MUST report NOT_AUTHORISED (not TRANSPORT_ERROR), and unsubscribe(unknownId)
-      # / observe_end MUST also report NOT_AUTHORISED.
-      require c.noted("ends", "e1 ")
-      check c.linesOf("ends") == @[endLine("e1", ecNotAuthorised)]
-      check codeIn(c.run("unsubscribe 0 9999")) == Opt.some(ecNotAuthorised)
-      check codeIn(c.run("observe-end 0 e2")) == Opt.some(ecNotAuthorised)
-      check codeIn(c.run("release 0")) == Opt.some(ecOk)
-      # Logical route stayed ready: fresh renew_route + materialize_route succeeds!
-      let renReq2 = encode(
-        LogosNSRuntimeControlRenewRouteRequest(request_key: "hp6-r2", route: "r-hp6-f1")
-      ).tryGet
-      let renOut2 = c.run("rrc 0 renew_route " & hexOf(renReq2))
-      require codeIn(renOut2) == Opt.some(ecOk)
-      let renResp2 =
-        LogosNSRuntimeControlRenewRouteResponse.decode(unhexOf(valueIn(renOut2))).tryGet
-      check renResp2.route.invocation.isSome
-      require codeIn(
-        c.run(
-          "rmaterialize 0 1 r-hp6-f1 " & hexOf(p.meterRoot) & " " & hexOf(p.meterSchema)
-        )
-      ) == Opt.some(ecOk)
-      check codeIn(c.run("release 1")) == Opt.some(ecOk)
-      check codeIn(c.run("rrelease 0")) == Opt.some(ecOk)
-      check p.src.stop("hp6").tryGet.state == msUnloaded
+        let observed = codeIn(c.run("observe-end 0 e1"))
+        # Extend logical route to T+600s while refusing SessionRenewal (`not-continued`):
+        # handle 0's predecessor session still expires at its first bound while the
+        # logical route remains ready.
+        st.nextExpiryOffsetMs.store(600_000)
+        st.renewalAction.store(1)
+        let renReq1 = encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "hp6-r1", route: "r-hp6-f1"
+          )
+        ).tryGet
+        let renOut1 = c.run("rrc 0 renew_route " & hexOf(renReq1))
+        if life.tooSoon:
+          discard c.run("release 0")
+          discard c.run("rrelease 0")
+          continue
+        require established == Opt.some(ecOk)
+        require opened == Opt.some(ecOk)
+        require observed == Opt.some(ecOk)
+        require codeIn(renOut1) == Opt.some(ecOk)
+        let renResp1 = LogosNSRuntimeControlRenewRouteResponse.decode(
+          unhexOf(valueIn(renOut1))
+        ).tryGet
+        require renResp1.session.isSome
+        check renResp1.session.get.kind ==
+          LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
+        # Wait for the predecessor session to expire at its first bound: observe_end
+        # MUST report NOT_AUTHORISED (not TRANSPORT_ERROR), and unsubscribe(unknownId)
+        # / observe_end MUST also report NOT_AUTHORISED.
+        require c.noted("ends", "e1 ", seconds = life.ms div 1_000 + Answer)
+        check c.linesOf("ends") == @[endLine("e1", ecNotAuthorised)]
+        check codeIn(c.run("unsubscribe 0 9999")) == Opt.some(ecNotAuthorised)
+        check codeIn(c.run("observe-end 0 e2")) == Opt.some(ecNotAuthorised)
+        check codeIn(c.run("release 0")) == Opt.some(ecOk)
+        # Logical route stayed ready: fresh renew_route + materialize_route succeeds!
+        let renReq2 = encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            request_key: "hp6-r2", route: "r-hp6-f1"
+          )
+        ).tryGet
+        let renOut2 = c.run("rrc 0 renew_route " & hexOf(renReq2))
+        require codeIn(renOut2) == Opt.some(ecOk)
+        let renResp2 = LogosNSRuntimeControlRenewRouteResponse.decode(
+          unhexOf(valueIn(renOut2))
+        ).tryGet
+        check renResp2.route.invocation.isSome
+        require codeIn(
+          c.run(
+            "rmaterialize 0 1 r-hp6-f1 " & hexOf(p.meterRoot) & " " &
+              hexOf(p.meterSchema)
+          )
+        ) == Opt.some(ecOk)
+        check codeIn(c.run("release 1")) == Opt.some(ecOk)
+        check codeIn(c.run("rrelease 0")) == Opt.some(ecOk)
+        check p.src.stop("hp6").tryGet.state == msUnloaded
+        break
 
     proc hostedOpener(p: RemotePair, c: ref Consumer, name: string): Opener =
       ## The steps of the probe `c`, instance `name` of `p`'s source.

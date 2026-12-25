@@ -666,7 +666,16 @@ when defined(posix) or defined(windows):
       f.finish()
 
     test "[RUN-0584] after an admission ended an observer reads in list_routes how each of its routes ended, with the cause; route_state_changed told it when, and the diagnostic of the admission's end names them":
-      let f = newFx()
+      const ValidMs = 60_000
+      var clk = newTestClock()
+      defer:
+        useClock(systemClock())
+        clk.freeClock()
+      let f = newFx(
+        proc(c: var EngineConfig) =
+          c.clock = clk
+          useClock(clk)
+      )
       proc events(): seq[LogosNSRuntimeControlRouteStateChangedEvent] =
         while true:
           let (ok, bytes) = observed.tryRecv()
@@ -681,7 +690,7 @@ when defined(posix) or defined(windows):
         checkpoint(cause)
         discard events()
         if cause == "authority-expired":
-          setScript(allow("admission", validMs = 500 * Slow))
+          setScript(allow("admission", validMs = ValidMs))
         let a = f.hello(f.meterP).tryGet
         let routes =
           @[f.establish(a, "k1").tryGet.route, f.establish(a, "k2").tryGet.route]
@@ -689,6 +698,7 @@ when defined(posix) or defined(windows):
         let closed = f.establish(a, "k3").tryGet.route
         f.close(a, closed)
         if cause == "authority-expired":
+          clk.advance(ValidMs)
           check until(f.kept.admissions == 0)
         f.hangUp(a)
         check until(f.kept.admissions == 0 and f.kept.live == 0)

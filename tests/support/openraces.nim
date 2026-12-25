@@ -18,7 +18,7 @@ when defined(posix) or defined(windows):
   import ../../src/logos_core/runtime/[authz, engine, remotesrc, remotesup]
   from ../../src/logos_core/testing/pmfixture import nil
   import ../../src/logos_core/testing/[slowdown, tls_fixtures]
-  import ./[fakeca, remotepair, scriptedtarget]
+  import ./[fakeca, realend, remotepair, scriptedtarget]
 
   type
     OpenWait* = enum
@@ -122,11 +122,11 @@ when defined(posix) or defined(windows):
       req.provider = Opt.some(LogosNSRuntimeModuleProviderAddress(provider: o.provider))
     o.control("establish_route", encode(req).tryGet)
 
-  proc openCase*(
-      w: var OpenWorld, o: Opener, wait: OpenWait, change: OpenChange
+  proc openOnce(
+      w: var OpenWorld, o: Opener, wait: OpenWait, change: OpenChange, life: var RealEnd
   ): seq[string] =
-    ## Opens a new route, makes `change` during `wait`, and gives what of the
-    ## outcome is not as it must be.
+    ## `openCase`, once; the route lives for `life` before the renewal of
+    ## `ocExtended`.
     var bad: seq[string]
     template expect(cond: bool, what: string) =
       if not cond:
@@ -151,7 +151,7 @@ when defined(posix) or defined(windows):
     control.movedPort.store(int(first.port))
     control.nextExpiryOffsetMs.store(
       if change == ocExtended:
-        int64(FirstExpiryMs)
+        int64(life.ms)
       else:
         0
     )
@@ -175,6 +175,7 @@ when defined(posix) or defined(windows):
       )
     if o.connect(control.port) != Opt.some(ecOk):
       return @["the control connection was refused"]
+    life.begin()
     let established = w.establish(o, route)
     if established != Opt.some(ecOk):
       return @["establish_route gave " & $established]
@@ -259,6 +260,7 @@ when defined(posix) or defined(windows):
         o.call()
       else:
         (code, false)
+    let again = change == ocExtended and life.tooSoon
     let offers1 = first.ticketOffers.load - offered1
     let offers2 = second.ticketOffers.load - offered2
     let seen =
@@ -317,22 +319,22 @@ when defined(posix) or defined(windows):
       let nowMs = uint64(getTime().toUnixFloat * 1000)
       expect p.src.srcRouteExpiryForTests(o.consumer, route) > nowMs + 300_000,
         "the route keeps the expiry it was opened with" & seen
-      if wait notin {owEvaluation, owDecided} and code == Opt.some(ecOk):
+      if wait notin {owEvaluation, owDecided} and code == Opt.some(ecOk) and not again:
         # [SPEC RUNTIME §9.3.16] The session has its own ticket's bound.
         expect until(
           proc(): bool =
             o.call().code == Opt.some(ecNotAuthorised),
-          ms = FirstExpiryMs + 10_000 * Slow,
+          ms = life.ms + 10_000 * Slow,
         ), "the session outlives the authorization it was opened with" & seen
     if code == Opt.some(ecOk):
       o.letGo()
     if change in {ocMoved, ocExtended} and wait notin {owEvaluation, owDecided}:
       # The renewal's ticket is still there, and nothing holds the route.
       o.begin(route)
-      let again = o.finish()
-      expect again == Opt.some(ecOk) and o.call().alive,
-        "the renewed route cannot be opened again: " & $again
-      if again == Opt.some(ecOk):
+      let reopened = o.finish()
+      expect reopened == Opt.some(ecOk) and o.call().alive,
+        "the renewed route cannot be opened again: " & $reopened
+      if reopened == Opt.some(ecOk):
         o.letGo()
 
     if change == ocUntrusted:
@@ -346,6 +348,18 @@ when defined(posix) or defined(windows):
         control.activeConns.load + first.activeConns.load + second.activeConns.load == 0
     ), "a connection stayed open"
     bad
+
+  proc openCase*(
+      w: var OpenWorld, o: Opener, wait: OpenWait, change: OpenChange
+  ): seq[string] =
+    ## Opens a new route, makes `change` during `wait`, and gives what of the
+    ## outcome is not as it must be.
+    var life = realEnd(FirstExpiryMs)
+    while true:
+      let ms = life.ms
+      result = w.openOnce(o, wait, change, life)
+      if life.ms == ms:
+        return
 
   proc decide*(w: var OpenWorld, rules: varargs[Rule]): seq[string] =
     ## The authority decides by `rules` from now on, and says so.

@@ -33,7 +33,7 @@ when defined(posix) or defined(windows):
       [modulehostbuild, remotebuild, shortdir, slowdown, tls_fixtures]
   from ../src/logos_core/remote/failfold import FoldWindowMs
   from ../src/logos_core/transport/tls/params import FailureCause, HandshakeFailure
-  import ./support/[fakeca, heldsession, openraces, remotepair, scriptedtarget]
+  import ./support/[fakeca, heldsession, openraces, realend, remotepair, scriptedtarget]
   when defined(windows):
     import ./support/winproc
 
@@ -2231,6 +2231,7 @@ when defined(posix) or defined(windows):
     test "[SPEC CA l.929-943] [IMPL-DECISION G574] after a policy or grant change, or the end of the trust in its consumer's signer, an open connect_remote binding is evaluated again before its next operation: kept, unusable until an evaluation allows it, or failed":
       resetFake()
       defer:
+        resetRemoteSrcWallOffsetMsForTests()
         resetFake()
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true))
@@ -2242,7 +2243,7 @@ when defined(posix) or defined(windows):
         stopScriptedTarget(st)
       const
         Connect = "remote-use"
-        ValidMs = max(2_000, 400 * Slow) ## the dial ends within it
+        ValidMs = 120_000
       proc asked(): int =
         received().countIt(it.what == Connect and it.consumer == "c1")
 
@@ -2274,7 +2275,7 @@ when defined(posix) or defined(windows):
         if refusal == "validity":
           # [SPEC CA l.942] Its decision's end is as good as a notice.
           setScript(rule(vDeny, Connect, "c1"))
-          sleep(ValidMs + 100 * Slow)
+          setRemoteSrcWallOffsetMsForTests(ValidMs)
           check call(rb) == ecNotAuthorised
           check until(st.activeConns.load == 0)
           rb.vtable.release(addr rb)
@@ -2849,16 +2850,26 @@ when defined(posix) or defined(windows):
       for mode in ["policy_changed", "valid_until"]:
         checkpoint mode
         resetFake()
+        const ValidMs = 120_000
+        var moved = newTestClock(getTime().toUnix * 1000)
+        useClock(moved)
+        defer:
+          useClock(clock.systemClock())
+          freeClock(moved)
+          resetFake()
         let (w, s) = nextCaseDir()
         let p = newRemotePair(
-          w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true, dstAllowVault: true)
+          w,
+          s,
+          partyA,
+          partyB,
+          partyC,
+          PairOpts(srcFakeCa: true, dstAllowVault: true, srcClock: moved),
         )
         defer:
           p.finish()
-          resetFake()
-        const ShortValidMs = max(2_000, 1_500 * Slow)
         if mode == "valid_until":
-          setScript(allow("remote-use", "c1", validMs = ShortValidMs))
+          setScript(allow("remote-use", "c1", validMs = ValidMs))
         var rb: LogosRuntimeControlBinding
         require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
         let est = establishOn(addr rb, "k-surv-" & mode, p.meterRoot, p.meterP)
@@ -2884,7 +2895,9 @@ when defined(posix) or defined(windows):
             PolicyChangedName, policyChanged(0, 1, Opt.some(newSeq[(string, string)]()))
           )
         else:
-          sleep(ShortValidMs + 200 * Slow)
+          moved.advance(ValidMs)
+          # The engine looks at its deadlines with this question.
+          discard p.src.srcRouteForTests("c1", est.routes[0].route)
         check until(endBox.fired.load == 1)
         check ErrorCode(endBox.code.load) == ecNotAuthorised
         check callRoute(addr h, "read", readReq).code == ecNotAuthorised
@@ -3593,104 +3606,121 @@ when defined(posix) or defined(windows):
         LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_unconfirmed
 
     test "[SPEC RUNTIME §9.3.16; CORE3C-F1] non-continued renew_route extends logical srcRoutes expiry while predecessor link expires at original bound without revoking route":
-      let (w, s) = nextCaseDir()
-      let p = newRemotePair(w, s, partyA, partyB, partyC)
-      defer:
-        p.finish()
-      let st = startScriptedTarget(
-        ScriptConfig(
-          server: partyB,
-          client: partyA,
-          mode: smProviderSession,
-          providerName: MeterModule,
-          providerRoot: p.meterRoot,
-          routeId: "r-p3c-f1",
+      var life = realEnd(FirstExpiryMs)
+      while true:
+        let (w, s) = nextCaseDir()
+        let p = newRemotePair(w, s, partyA, partyB, partyC)
+        defer:
+          p.finish()
+        let st = startScriptedTarget(
+          ScriptConfig(
+            server: partyB,
+            client: partyA,
+            mode: smProviderSession,
+            providerName: MeterModule,
+            providerRoot: p.meterRoot,
+            routeId: "r-p3c-f1",
+          )
         )
-      )
-      defer:
-        stopScriptedTarget(st)
-      # The route's first expiry is soon; renew_route extends the logical route to
-      # T + 60s while SessionRenewal is refused (`not-continued`). The session must
-      # be open before the first expiry.
-      st.nextExpiryOffsetMs.store(int64(FirstExpiryMs))
-      var rb: LogosRuntimeControlBinding
-      require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
-      defer:
-        rb.vtable.release(addr rb)
-      require establishOn(addr rb, "k-f1-est", p.meterRoot, "p-scripted").code == ecOk
-      var h1: LogosRouteHandle
-      require materializeOn(addr rb, "r-p3c-f1", p.meterRoot, p.meterSchema, h1).code ==
-        ecOk
-      var endCodeF1: Atomic[int]
-      endCodeF1.store(-1)
-      proc onEndF1(code: CErrorCode, userData: pointer) {.cdecl, gcsafe, raises: [].} =
-        cast[ptr Atomic[int]](userData)[].store(int(code))
+        defer:
+          stopScriptedTarget(st)
+        # The route's first expiry is soon; renew_route extends the logical route to
+        # T + 600s while SessionRenewal is refused (`not-continued`). The session must
+        # be open, and the renewal answered, before the first expiry.
+        st.nextExpiryOffsetMs.store(int64(life.ms))
+        var rb: LogosRuntimeControlBinding
+        require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+        defer:
+          rb.vtable.release(addr rb)
+        life.begin()
+        let established =
+          establishOn(addr rb, "k-f1-est", p.meterRoot, "p-scripted").code
+        var h1: LogosRouteHandle
+        let opened =
+          materializeOn(addr rb, "r-p3c-f1", p.meterRoot, p.meterSchema, h1).code
+        if life.tooSoon:
+          if opened == ecOk:
+            h1.vtable.release(addr h1)
+          continue
+        require established == ecOk
+        require opened == ecOk
+        var endCodeF1: Atomic[int]
+        endCodeF1.store(-1)
+        proc onEndF1(
+            code: CErrorCode, userData: pointer
+        ) {.cdecl, gcsafe, raises: [].} =
+          cast[ptr Atomic[int]](userData)[].store(int(code))
 
-      require ErrorCode(h1.vtable.observeEnd(addr h1, onEndF1, addr endCodeF1).code) ==
-        ecOk
-      let readReq = encode(MeterReadRequest(channel: 1)).tryGet
-      let beforeExp = callRoute(addr h1, "read", readReq)
-      check beforeExp.code == ecModule and "scripted-provider-alive" in beforeExp.msg
+        let observed =
+          ErrorCode(h1.vtable.observeEnd(addr h1, onEndF1, addr endCodeF1).code)
+        let readReq = encode(MeterReadRequest(channel: 1)).tryGet
+        let beforeExp = callRoute(addr h1, "read", readReq)
 
-      st.nextExpiryOffsetMs.store(60_000'i64)
-      st.renewalAction.store(1) # refuse SessionRenewal -> not-continued
-      let ren1 = rcCall(
-        addr rb,
-        "renew_route",
-        encode(
-          LogosNSRuntimeControlRenewRouteRequest(
-            request_key: "k-f1-r1", route: "r-p3c-f1"
-          )
-        ).tryGet,
-      )
-      require ren1.code == ecOk
-      let resp1 = LogosNSRuntimeControlRenewRouteResponse.decode(ren1.bytes).tryGet
-      require resp1.session.isSome
-      check resp1.session.get.kind ==
-        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
+        st.nextExpiryOffsetMs.store(600_000)
+        st.renewalAction.store(1) # refuse SessionRenewal -> not-continued
+        let ren1 = rcCall(
+          addr rb,
+          "renew_route",
+          encode(
+            LogosNSRuntimeControlRenewRouteRequest(
+              request_key: "k-f1-r1", route: "r-p3c-f1"
+            )
+          ).tryGet,
+        )
+        if life.tooSoon:
+          h1.vtable.release(addr h1)
+          continue
+        require observed == ecOk
+        check beforeExp.code == ecModule and "scripted-provider-alive" in beforeExp.msg
+        require ren1.code == ecOk
+        let resp1 = LogosNSRuntimeControlRenewRouteResponse.decode(ren1.bytes).tryGet
+        require resp1.session.isSome
+        check resp1.session.get.kind ==
+          LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
 
-      # Wait past predecessor session's first bound (well before T+60s logical
-      # route expiry): h1 MUST stop accepting new calls with NOT_AUTHORISED,
-      # observe_end MUST report NOT_AUTHORISED, and unsubscribe(unknownId) /
-      # observe_end MUST also report NOT_AUTHORISED without revoking st.srcRoutes!
-      check waitUntil(
-        proc(): bool =
-          endCodeF1.load >= 0,
-        ms = FirstExpiryMs + 5_000 * Slow,
-      )
-      check endCodeF1.load == ord(ecNotAuthorised)
-      let afterExp = callRoute(addr h1, "read", readReq)
-      check afterExp.code == ecNotAuthorised
-      check ErrorCode(h1.vtable.unsubscribe(addr h1, LogosSubscriptionId(9999)).code) ==
-        ecNotAuthorised
-      check ErrorCode(h1.vtable.observeEnd(addr h1, onEndF1, addr endCodeF1).code) ==
-        ecNotAuthorised
-      h1.vtable.release(addr h1)
+        # Wait past predecessor session's first bound (well before T+600s logical
+        # route expiry): h1 MUST stop accepting new calls with NOT_AUTHORISED,
+        # observe_end MUST report NOT_AUTHORISED, and unsubscribe(unknownId) /
+        # observe_end MUST also report NOT_AUTHORISED without revoking st.srcRoutes!
+        check waitUntil(
+          proc(): bool =
+            endCodeF1.load >= 0,
+          ms = life.ms + 5_000 * Slow,
+        )
+        check endCodeF1.load == ord(ecNotAuthorised)
+        let afterExp = callRoute(addr h1, "read", readReq)
+        check afterExp.code == ecNotAuthorised
+        check ErrorCode(h1.vtable.unsubscribe(addr h1, LogosSubscriptionId(9999)).code) ==
+          ecNotAuthorised
+        check ErrorCode(h1.vtable.observeEnd(addr h1, onEndF1, addr endCodeF1).code) ==
+          ecNotAuthorised
+        h1.vtable.release(addr h1)
 
-      # Logical route is still ready (extended to T+60s): fresh renew_route +
-      # materialize_route MUST succeed and serve calls!
-      let ren2 = rcCall(
-        addr rb,
-        "renew_route",
-        encode(
-          LogosNSRuntimeControlRenewRouteRequest(
-            request_key: "k-f1-r2", route: "r-p3c-f1"
-          )
-        ).tryGet,
-      )
-      require ren2.code == ecOk
-      let resp2 = LogosNSRuntimeControlRenewRouteResponse.decode(ren2.bytes).tryGet
-      check resp2.route.invocation.isSome
-      require resp2.session.isSome
-      check resp2.session.get.kind ==
-        LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
-      var h2: LogosRouteHandle
-      require materializeOn(addr rb, "r-p3c-f1", p.meterRoot, p.meterSchema, h2).code ==
-        ecOk
-      defer:
-        h2.vtable.release(addr h2)
-      let onH2 = callRoute(addr h2, "read", readReq)
-      check onH2.code == ecModule and "scripted-provider-alive" in onH2.msg
+        # Logical route is still ready (extended to T+600s): fresh renew_route +
+        # materialize_route MUST succeed and serve calls!
+        let ren2 = rcCall(
+          addr rb,
+          "renew_route",
+          encode(
+            LogosNSRuntimeControlRenewRouteRequest(
+              request_key: "k-f1-r2", route: "r-p3c-f1"
+            )
+          ).tryGet,
+        )
+        require ren2.code == ecOk
+        let resp2 = LogosNSRuntimeControlRenewRouteResponse.decode(ren2.bytes).tryGet
+        check resp2.route.invocation.isSome
+        require resp2.session.isSome
+        check resp2.session.get.kind ==
+          LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_not_continued
+        var h2: LogosRouteHandle
+        require materializeOn(addr rb, "r-p3c-f1", p.meterRoot, p.meterSchema, h2).code ==
+          ecOk
+        defer:
+          h2.vtable.release(addr h2)
+        let onH2 = callRoute(addr h2, "read", readReq)
+        check onH2.code == ecModule and "scripted-provider-alive" in onH2.msg
+        break
 
     test "[SPEC RUNTIME §4.1, §9.3.16; CORE3C-F2] direct consumer release of last handle synchronously fences sr.live before immediate renew_route and materialize_route":
       let (w, s) = nextCaseDir()
@@ -4712,9 +4742,20 @@ when defined(posix) or defined(windows):
 
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a session outlives an evaluation of its remote use that gets no answer, though the next decision is asked for no more than the evaluation deadline ahead of the end, as with the default settings":
       resetFake()
+      const
+        DeadlineMs = 20_000
+        # The next decision is asked for a fifth of this ahead of the end, so this
+        # long. The authority is silent for the first half of it, on the machine's
+        # clock; the evaluation that comes half of the rest later must have its
+        # answer in half of what is left then, 5 s: a loaded sanitized build can
+        # need most of a second, and an answer after that time does not count.
+        ValidMs = 5 * DeadlineMs
+      var moved = newTestClock(getTime().toUnix * 1000)
+      useClock(moved)
       defer:
+        useClock(clock.systemClock())
+        freeClock(moved)
         resetFake()
-      const ValidMs = 5 * DecisionMs
       let (w, s) = nextCaseDir()
       let p = newRemotePair(
         w,
@@ -4725,21 +4766,39 @@ when defined(posix) or defined(windows):
         PairOpts(
           srcFakeCa: true,
           dstAllowVault: true,
-          srcEvaluationDeadlineMs: min(ValidMs div 5, 5_000),
+          srcClock: moved,
+          srcEvaluationDeadlineMs: DeadlineMs,
         ),
       )
       defer:
         p.finish()
       defer:
         release()
-      decideForOpening("c1")
+      setScript(allow("remote-use", "c1", validMs = ValidMs))
       let (d, route) = p.heldRoute("k-unanswered")
-      var session = d.held("c1")
+      let session = d.held("c1")
       let ends = sessionEndsForTests()
+      let validUntil = p.src.srcRemoteUseForTests("c1", route)
+      let cancelled = sawCancel.load
+      setScript(rule(vHang, "remote-use", "c1"))
       hold()
-      check session.outlives(vHang, ValidMs) == newSeq[string]()
+      moved.advance(int64(validUntil) - moved.wallMs - DeadlineMs)
+      # The engine looks at its deadlines with each question.
+      check p.src.srcRouteForTests("c1", route) == "ready"
+      require until(hanging.load > 0)
+      setScript(allow("remote-use", "c1", validMs = ValidMs))
+      check waitUntil(
+        proc(): bool =
+          sawCancel.load > cancelled,
+        ms = DeadlineMs * Slow,
+      )
+      check p.src.srcRouteForTests("c1", route) == "ready"
+      moved.advance(DeadlineMs div 2)
+      check p.src.srcRouteForTests("c1", route) == "ready"
+      check until(p.src.srcRemoteUseForTests("c1", route) > validUntil)
+      moved.advance(int64(validUntil) - moved.wallMs)
+      check session.call(1) == Opt.some(ecOk)
       check sessionEndsForTests() == ends
-      check p.src.srcRouteForTests("c1", route).startsWith("ready")
       d.letGo()
 
     test "[SPEC RUNTIME §9.3.8] [IMPL-DECISION G1368] a route is asked for once more at its decision's end, with the whole evaluation deadline, when the evaluation ahead of the end had less than that and got no answer, whether the Runtime noticed the end before that evaluation's time was over or after":
