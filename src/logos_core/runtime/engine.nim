@@ -976,6 +976,8 @@ type
     srcAuthSeq: uint64
       ## the authority changes `remotesrc` was told of: a `remote_use_scope`
       ## decision of another `Request.authSeq` is not of the present authority
+    trusted: Opt[tuple[enrolled, open: HashSet[string]]]
+      ## the Runtimes trusted since the last live trust change; none before one
     srcTimed: HashSet[(string, string)]
       ## ready source-side remote routes with a `remote_use_scope` validity end
     srcProactive: HashSet[(string, string)]
@@ -11737,12 +11739,23 @@ proc setOpenAdmissionEnabled(st: State, q: Request) =
       st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
   q.reply.answer(Reply())
 
+func trusts(st: State, r: Route): bool =
+  ## Whether the owner of the source-side remote route `r` is still trusted.
+  if st.trusted.isNone:
+    true
+  elif r.srcOpen:
+    r.srcTarget in st.trusted.get.open
+  else:
+    r.srcTarget in st.trusted.get.enrolled
+
 proc updateRemoteEnrolled(st: State, q: Request) =
   ## [SPEC RUNTIME §9.3.7 l.2738; RDC-F4] Updates the engine after live remote
   ## trust enrollment changes: increments `invalidations`, evicts cached
   ## decisions for revoked forwarded consumers, revokes active inbound routes
   ## (`authority-revoked`), and clears remote RC subscriptions/connections for
-  ## revoked peer Runtimes.
+  ## revoked peer Runtimes. [IMPL-DECISION G1457] It revokes the source-side
+  ## routes of a target that is not trusted any more as well, before the caller
+  ## has their connections closed.
   var activeSet = initHashSet[string]()
   for id in q.enrolledRuntimes:
     activeSet.incl(id)
@@ -11764,6 +11777,13 @@ proc updateRemoteEnrolled(st: State, q: Request) =
     st.remoteConns.del(token)
   if revokedConns.len > 0:
     st.closeRemote(revokedConns)
+  st.trusted = Opt.some((enrolled: activeSet, open: q.openTrusted.toHashSet))
+  var untrusted: seq[Route]
+  for r in st.srcRoutes.values:
+    if not r.isTerminal and not st.trusts(r):
+      untrusted.add(r)
+  for r in untrusted:
+    st.revokeSrcRoute(r, rfAuthorityRevoked)
   q.reply.answer(Reply())
 
 proc invalidatePackageTrust(st: State, q: Request) =
@@ -15815,8 +15835,12 @@ proc enterSrcRoute(st: State, q: Request) =
       state: rtReady,
       mode: rmLocalTransport,
       consumerAttempt: q.attempt,
+      srcTarget: q.remoteUseTarget,
+      srcOpen: q.remoteOpen,
     )
     st.srcRoutes[k] = r
+  if not st.trusts(r):
+    st.revokeSrcRoute(r, rfAuthorityRevoked)
   if not r.isTerminal:
     r.adoptSrcExpiry(q)
     if not r.authority or st.op.isNil or st.op.passes == 0:
@@ -22292,11 +22316,19 @@ proc activateConfiguredFacade*(
   ok()
 
 proc updateRemoteEnrolled*(
-    e: Engine, enrolled: seq[string]
+    e: Engine, enrolled, openTrusted: seq[string]
 ): Result[void, EngineError] =
   ## [SPEC RUNTIME §9.3.7; RDC-F4] Updates the engine's forwarded-consumer
-  ## state after a live remote trust enrollment update.
-  let r = e.call(Request(kind: rqUpdateRemoteEnrolled, enrolledRuntimes: enrolled))
+  ## state after a live remote trust enrollment update, and ends every
+  ## source-side route whose target its list leaves out: `enrolled` under Mutual
+  ## Runtime Enrollment, `openTrusted` under Open Admission.
+  let r = e.call(
+    Request(
+      kind: rqUpdateRemoteEnrolled,
+      enrolledRuntimes: enrolled,
+      openTrusted: openTrusted,
+    )
+  )
   if r.error.isSome:
     return err(r.error.get)
   ok()

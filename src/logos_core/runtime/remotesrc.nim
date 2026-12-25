@@ -88,10 +88,21 @@ when defined(lcnTestHooks):
     openQueuedForTests: Atomic[int]
     sessionsEndedForTests: Atomic[int]
     lateCloseMsForTests: Atomic[int]
+    lateRoutesMsForTests: Atomic[int]
+    lateTrustMsForTests: Atomic[int]
 
   proc setLateCloseMsForTests*(ms: int) =
     ## The engine hears this much later that a route ended here.
     lateCloseMsForTests.store(ms, moRelease)
+
+  proc setLateRoutesMsForTests*(ms: int) =
+    ## An association's routes end this much later than its connection closes.
+    lateRoutesMsForTests.store(ms, moRelease)
+
+  proc setLateTrustMsForTests*(ms: int) =
+    ## This part comes this much later to a change of trust, and to each route the
+    ## engine ended.
+    lateTrustMsForTests.store(ms, moRelease)
 
   proc pauseOpenForTests*(at: OpenStage) =
     ## The openings that reach `at` from now on stay there until this is called
@@ -2102,21 +2113,25 @@ proc closeLiveSession(
         )
     wakeOpenWaiters(sr, SrcReply(ok: false, code: f.code, failure: f))
 
+proc noteRouteEnd(r: RemoteSrc, sr: RemoteSourceRoute, state: RouteState) =
+  if r.engineStarted:
+    r.noteRouteEnd(
+      sr.consumer, sr.routeId, (if state == rtRevoked: ecNotAuthorised else: ecNotReady)
+    )
+
 proc endRoute(
     r: RemoteSrc,
     st: var ActorState,
     sr: RemoteSourceRoute,
     state: RouteState,
-    known = false, ## the engine began it
+    known = false, ## the engine began it, or the caller noted it
 ) =
   ## The route ends here in `state`: its ticket is wiped, and its provider
   ## sessions close. The engine sees none of those closes before the cause if the
-  ## end is `known` to it. Else the caller tells it afterwards (`closeEngineRoute`).
+  ## end is `known`. Else the caller tells it afterwards (`closeEngineRoute`).
   sr.state = state
-  if not known and r.engineStarted:
-    r.noteRouteEnd(
-      sr.consumer, sr.routeId, (if state == rtRevoked: ecNotAuthorised else: ecNotReady)
-    )
+  if not known:
+    r.noteRouteEnd(sr, state)
   sr.ticketSpent = true
   wipe(sr.ticket)
   r.closeLiveSession(st, sr, closeRemote = true)
@@ -2208,11 +2223,22 @@ proc closeOpenAssoc(
   ## [SPEC TRANSPORT §3.2], as a lost one does.
   if a == nil or a.closed:
     return
-  let began = if code == ecNotAuthorised: ecTransport else: code
+  let
+    began = if code == ecNotAuthorised: ecTransport else: code
+    ended = if code == ecNotAuthorised: rtRevoked else: rtFailed
   a.closed = true
   st.openAssocs.del(a.key)
   st.openAssocsById.del(a.id)
   st.openByConn.del((a.run, a.connId))
+  # [IMPL-DECISION G1457] Before the connection closes: the provider sessions of
+  # its routes close with it (`remote/target_core.closeConn`), and the engine can
+  # see that before the routes end below.
+  var ending: seq[RemoteSourceRoute]
+  for routeId in a.activeRouteIds:
+    let sr = st.routes.getOrDefault((a.consumer, routeId))
+    if sr != nil and sr.state == rtReady:
+      r.noteRouteEnd(sr, ended)
+      ending.add(sr)
   discard a.conn.close()
   if a.connOpen:
     a.connOpen = false
@@ -2222,6 +2248,8 @@ proc closeOpenAssoc(
     a.targetHeld = false
     if releaseTarget:
       r.sup.releaseTarget(a.targetRuntime, a.run, key = a.targetKey)
+  when defined(lcnTestHooks):
+    sleep(lateRoutesMsForTests.load(moAcquire))
   var directCalls: seq[PendingCall]
   for pc in a.calls.values:
     if pc.binding == nil and not pc.done:
@@ -2237,19 +2265,18 @@ proc closeOpenAssoc(
     let b = st.bindings.getOrDefault(bid)
     if b != nil:
       r.failBinding(st, b, code, msg, cause, began = began)
-  for routeId in toSeq(a.activeRouteIds):
-    let sr = st.routes.getOrDefault((a.consumer, routeId))
-    if sr != nil and sr.state == rtReady:
-      r.endRoute(st, sr, (if code == ecNotAuthorised: rtRevoked else: rtFailed))
-      if r.engineStarted:
-        r.postEngine(
-          EngineJob(
-            consumer: a.consumer,
-            attempt: a.attempt,
-            route: routeId,
-            closeCode: (if code == ecNotAuthorised: ecNotAuthorised else: ecNotReady),
-          )
+  for sr in ending:
+    if sr.state == rtReady:
+      r.endRoute(st, sr, ended, known = true)
+    if r.engineStarted: # each of them: this takes its note back
+      r.postEngine(
+        EngineJob(
+          consumer: a.consumer,
+          attempt: a.attempt,
+          route: sr.routeId,
+          closeCode: (if code == ecNotAuthorised: ecNotAuthorised else: ecNotReady),
         )
+      )
   a.activeRouteIds.clear()
 
 proc intercept(
@@ -5268,14 +5295,19 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
   of smRevokeRoute:
     # [CORE3B-F1/F2] Called from `engine.nim:revokeSrcRoute` AFTER `endSrcRoute`
     # has already latched `rtRevoked`/`NOT_AUTHORISED` on the Runtime thread.
+    when defined(lcnTestHooks):
+      sleep(lateTrustMsForTests.load(moAcquire))
     let sr = st.routes.getOrDefault((m.textA, m.textB))
     if sr != nil and sr.state == rtReady:
       r.endRoute(st, sr, rtRevoked, known = true)
       r.leaveAssoc(st, sr)
   of smUpdateTrust:
     # [SPEC TRANSPORT §8.4; RUNTIME §9.3.7] Update active enrolled & Open
-    # Admission trusted Runtime sets and close Open Admission associations
-    # whose target Runtime is no longer actively trusted.
+    # Admission trusted Runtime sets, close Open Admission associations whose
+    # target Runtime is no longer actively trusted, and end the routes of a
+    # target that is not enrolled any more.
+    when defined(lcnTestHooks):
+      sleep(lateTrustMsForTests.load(moAcquire))
     st.enrolled = m.list
     st.openTrusted = m.listB
     var untrusted: seq[OpenAssoc]
@@ -5286,6 +5318,21 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       r.closeOpenAssoc(
         st, a, ecNotAuthorised, "the target Runtime is no longer trusted", flOwn
       )
+    for sr in st.routes.values:
+      if sr.state == rtReady and sr.openAssocId == 0 and
+          sr.targetRuntime notin st.enrolled:
+        # [IMPL-DECISION G1457] The engine ends the routes it knows by itself, and
+        # it does not know those that were never opened.
+        r.endRoute(st, sr, rtRevoked)
+        if r.engineStarted:
+          r.postEngine(
+            EngineJob(
+              consumer: sr.consumer,
+              attempt: sr.consumerAttempt,
+              route: sr.routeId,
+              closeCode: ecNotAuthorised,
+            )
+          )
   of smEndAttempt:
     let consumer = m.textA
     let attempt = m.textB
@@ -6022,6 +6069,7 @@ proc openRouteOnce(
       expiresAt: pop.expiresAt,
       routeRev: pop.rev,
       remoteUseTarget: peek.textA,
+      remoteOpen: isOpen,
       remoteUseBinding: peek.bytes,
       remoteUseControl: peek.bytesC,
       remoteUseIssuedAt: auth.issuedAt,

@@ -1708,7 +1708,7 @@ when defined(posix) or defined(windows):
         f.visit()
       check f.settled
       check asked() == 2
-      check f.e.updateRemoteEnrolled(@[PeerRuntime]).isOk
+      check f.e.updateRemoteEnrolled(@[PeerRuntime], @[]).isOk
       check until(asked() >= 3)
       for i in 1 .. 3:
         f.visit()

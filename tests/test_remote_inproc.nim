@@ -29,6 +29,7 @@ when defined(posix):
   import ../src/logos_core/testing/slowdown
   from ../src/logos_core/runtime/bindings import
     bindingLegClosesForTests, resetBindingLegClosesForTests
+  from ../src/logos_core/runtime/remotesrc import setLateTrustMsForTests
   import ../src/logos_core/testing/kit/vault_impl
   import ../src/logos_core/testing/generated/[vault_module_calls, vault_module_types]
   from ../src/logos_core/transport/tls/mldsa65 import toPkcs8
@@ -835,6 +836,11 @@ when defined(posix):
   ) {.cdecl, gcsafe, raises: [].} =
     withLock rcEvCap.lock:
       inc rcEvCap.count
+
+  proc onHandleEnd(code: CErrorCode, userData: pointer) {.cdecl, gcsafe, raises: [].} =
+    ## `userData`: the codes it was called with, joined; 0 before.
+    let seen = cast[ptr Atomic[int]](userData)
+    seen[].store(seen[].load * 1000 + int(code))
 
   # Reusable parties -----------------------------------------------------------------------
 
@@ -2808,6 +2814,148 @@ when defined(posix):
       # The same trust again, once the authority takes it, is no error.
       refuseEnrolledForTests(rtB, false)
       check runtimeUpdateRemoteTrust(rtB, revokedSnap).isOk
+
+    test "[SPEC RUNTIME §7.5, §9.3.7, §9.3.8] [SPEC TRANSPORT §8.4] [SPEC INTERFACE §2.5] [IMPL-DECISION G1457] a newer record of an enrolled target leaves its route ready, also one without the key in use; the end of its enrollment gives the handle NOT_AUTHORISED, though the connection closes long before the source part hears of it, and the target's routes, opened or not, do not come back with the enrollment, a new one does":
+      resetClients()
+      let dir = caseDir("target-untrusted")
+      let portB = freePort()
+      let keyA = writeKeyFile(dir / "a", partyA)
+      let keyB = writeKeyFile(dir / "b", partyB)
+      let (rtB, rcB) = startInProcRuntime(
+        makeRuntimeConfig(
+          dir / "b",
+          partyB,
+          buildSnapshot([partyA], snapshotRev = 1, recRev = 1),
+          keyB,
+          buildPolicy(@[partyA.id], @[meterRoot]),
+          listeners = @[cfgListener(portB)],
+          withMeter = true,
+        ),
+        withMeter = true,
+      )
+      defer:
+        stopAndDestroy(rtB)
+      require startMod(rcB, MeterModule) == ecOk
+      let meterProv = providerIdOf(rcB, MeterId)
+      require setExport(rcB, portB, meterProv, true) == ecOk
+      let (rtA, rcA) = startInProcRuntime(
+        makeRuntimeConfig(
+          dir / "a",
+          partyA,
+          buildSnapshot([partyB, partyC], snapshotRev = 1, recRev = 1),
+          keyA,
+          buildPolicy(@[], @[meterRoot], @[(partyB.id, portB)]),
+        )
+      )
+      defer:
+        stopAndDestroy(rtA)
+      defer:
+        setLateTrustMsForTests(0)
+      var revision = 1'u64
+      let trust = proc(parties: seq[Party], keys: seq[seq[byte]] = @[]): bool =
+        inc revision
+        runtimeUpdateRemoteTrust(
+          rtA,
+          buildSnapshot(
+            parties, snapshotRev = revision, recRev = revision, overrideKeys = keys
+          ),
+        ).isOk
+      let readReq = encode(MeterReadRequest(channel: 1'u32)).tryGet
+
+      var first, again, last: LogosRuntimeControlBinding
+      let connRes = connectRem(rcA, partyB.id, portB, first)
+      must connRes.code == ecOk, $connRes.code & " " & connRes.msg
+      defer:
+        first.vtable.release(addr first)
+      let est = establishOn(addr first, "untrusted-k1", meterRoot, Opt.some(meterProv))
+      must est.code == ecOk, $est.code & " " & est.msg
+      let routeId = est.resp.routes[0].route
+      let est2 = establishOn(addr first, "untrusted-k2", meterRoot, Opt.some(meterProv))
+      must est2.code == ecOk, $est2.code & " " & est2.msg
+      let unopened = est2.resp.routes[0].route
+      check unopened != routeId
+      var h, h2, h3: LogosRouteHandle
+      require materializeOn(addr first, routeId, meterRoot, meterSchemaBytes, h).code ==
+        ecOk
+      defer:
+        h.vtable.release(addr h)
+      check callRoute(addr h, "read", readReq).code == ecOk
+
+      # 1. A newer active record. With the key in use the session goes on; without it
+      #    the connection closes, and the route is renewed once the key is back.
+      check trust(@[partyB], @[partyB.spki, partyC.spki])
+      check callRoute(addr h, "read", readReq).code == ecOk
+      check trust(@[partyB], @[partyC.spki])
+      check waitUntil(
+        proc(): bool =
+          callRoute(addr h, "read", readReq).code != ecOk
+      )
+      check trust(@[partyB, partyC])
+      let conn2 = connectRem(rcA, partyB.id, portB, again)
+      must conn2.code == ecOk, $conn2.code & " " & conn2.msg
+      defer:
+        again.vtable.release(addr again)
+      let renewed = rcCall(
+        addr again,
+        "renew_route",
+        encode(
+          LogosNSRuntimeControlRenewRouteRequest(
+            route: routeId, request_key: "untrusted-renew"
+          )
+        ).tryGet,
+      )
+      must renewed.code == ecOk, $renewed.code & " " & renewed.msg
+      require materializeOn(addr again, routeId, meterRoot, meterSchemaBytes, h2).code ==
+        ecOk
+      defer:
+        h2.vtable.release(addr h2)
+      check callRoute(addr h2, "read", readReq).code == ecOk
+
+      # 2. The enrollment ends.
+      var
+        seen: Atomic[int]
+        sub: LogosSubscriptionId
+      require ErrorCode(h2.vtable.observeEnd(addr h2, onHandleEnd, addr seen).code) ==
+        ecOk
+      require ErrorCode(
+        h2.vtable.subscribe(
+          addr h2, MeterChangedEventName, onMeterChanged, nil, addr sub
+        ).code
+      ) == ecOk
+      setLateTrustMsForTests(500)
+      check trust(@[partyC])
+      check waitUntil(
+        proc(): bool =
+          seen.load != 0
+      )
+      check seen.load == ord(ecNotAuthorised)
+      check callRoute(addr h2, "read", readReq).code == ecNotAuthorised
+      check ErrorCode(h2.vtable.unsubscribe(addr h2, sub).code) == ecNotAuthorised
+
+      # 3. It comes back, and none of the routes with it.
+      check trust(@[partyB, partyC])
+      setLateTrustMsForTests(0)
+      let conn3 = connectRem(rcA, partyB.id, portB, last)
+      must conn3.code == ecOk, $conn3.code & " " & conn3.msg
+      defer:
+        last.vtable.release(addr last)
+      for ended in [routeId, unopened]:
+        check materializeOn(addr last, ended, meterRoot, meterSchemaBytes, h3).code ==
+          ecNotAuthorised
+      let fresh = establishOn(addr last, "untrusted-k3", meterRoot, Opt.some(meterProv))
+      must fresh.code == ecOk, $fresh.code & " " & fresh.msg
+      require materializeOn(
+        addr last, fresh.resp.routes[0].route, meterRoot, meterSchemaBytes, h3
+      ).code == ecOk
+      defer:
+        h3.vtable.release(addr h3)
+      check callRoute(addr h3, "read", readReq).code == ecOk
+      check callRoute(addr h2, "read", readReq).code == ecNotAuthorised
+      check seen.load == ord(ecNotAuthorised) # and only once
+      check waitUntil(
+        proc(): bool =
+          remoteRouteEndsForTests(rtA) == 0
+      )
 
   for p in [partyA, partyB, partyC, partyUnenrolled, partyExpired]:
     p.free()

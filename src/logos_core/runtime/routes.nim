@@ -147,6 +147,10 @@ type
     srcRev*: uint64
       ## Of a source-side remote route (`st.srcRoutes`): the state of it that
       ## `expiresAt` is of (`Request.routeRev`)
+    srcTarget*: string
+      ## Of a source-side remote route: the Runtime that owns it, and whether it
+      ## is under Open Admission (`updateRemoteEnrolled`)
+    srcOpen*: bool
     remoteUseTarget*: string
       ## [SPEC RUNTIME §9.3.8] For a source-side remote route (`st.srcRoutes`),
       ## the target Runtime id governed by ongoing `remote_use_scope`.

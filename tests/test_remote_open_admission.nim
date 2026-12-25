@@ -4124,6 +4124,7 @@ when defined(posix) or defined(windows):
     type
       RouteEnd = enum
         reUntrusted = "the target Runtime is not trusted any more"
+        reWithdrawn = "the same, and its connection closes before the source hears of it"
         reClosed = "the consumer closes the route"
         reLost = "the provider session alone is lost"
 
@@ -4150,6 +4151,8 @@ when defined(posix) or defined(windows):
         defer:
           openMeterHolds.store(false)
           setLateCloseMsForTests(0)
+          setLateRoutesMsForTests(0)
+          setLateTrustMsForTests(0)
           p.close()
           resetFake()
         let
@@ -4211,11 +4214,26 @@ when defined(posix) or defined(windows):
             if hosted: # the call has ended before it reached the provider
               checkpoint "aside-out: " & h.run("aside-end")
             require openMeterHeld.load == 1
+          # The source has handled all of the round before: no cause of it is left.
+          require waitUntil(
+            proc(): bool =
+              {.cast(gcsafe).}:
+                p.srcRsrc.routeEndsForTests == 0
+          )
           # The Runtime's own record of the route ends only when this is 0 again.
           setLateCloseMsForTests(600_000)
           case how
           of reUntrusted:
+            # The association's connection takes the session along, long before the
+            # source gets to the route itself.
+            setLateRoutesMsForTests(500)
             p.srcRsrc.updateTrust(@[], @[])
+          of reWithdrawn:
+            # As `runtimeUpdateRemoteTrust` tells them.
+            setLateTrustMsForTests(500)
+            p.srcRsrc.updateTrust(@[], @[])
+            check p.src.updateRemoteEnrolled(@[], @[]).isOk
+            p.srcSup.updateTrust(snapshotMessage(emptyTrustSnapshot()).encode.get)
           of reClosed:
             let request =
               encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet
@@ -4228,7 +4246,7 @@ when defined(posix) or defined(windows):
             check p.dst.closeSessionsForTests(route).isOk
           let cause =
             case how
-            of reUntrusted: ecNotAuthorised
+            of reUntrusted, reWithdrawn: ecNotAuthorised
             of reClosed: ecNotReady
             of reLost: ecTransport
           check session.awaitEnd == Opt.some(cause)
@@ -4240,16 +4258,20 @@ when defined(posix) or defined(windows):
           else:
             joinThread(caller)
             check ErrorCode(called.load) == ecTransport
-          check p.src.srcRouteForTests(consumer, route) == "ready"
-          check p.srcRsrc.routeEndsForTests == (if how == reLost: 0 else: 1)
-          openMeterHolds.store(false)
-          setLateCloseMsForTests(0)
-
           let ended =
             case how
-            of reUntrusted: "revoked authority-revoked"
+            of reUntrusted, reWithdrawn: "revoked authority-revoked"
             of reClosed: "closed"
             of reLost: "ready"
+          if how == reWithdrawn: # the Runtime itself ended it, before the source
+            check p.src.srcRouteForTests(consumer, route) == ended
+          else:
+            check p.src.srcRouteForTests(consumer, route) == "ready"
+            check p.srcRsrc.routeEndsForTests == (if how == reLost: 0 else: 1)
+          openMeterHolds.store(false)
+          setLateCloseMsForTests(0)
+          setLateRoutesMsForTests(0)
+          setLateTrustMsForTests(0)
           check waitUntil(
             proc(): bool =
               {.cast(gcsafe).}:
@@ -4261,6 +4283,14 @@ when defined(posix) or defined(windows):
           case how
           of reUntrusted:
             p.srcRsrc.updateTrust(@[], @[partyB.id])
+          of reWithdrawn:
+            # The trust is back, the route is not: the next round makes a new one.
+            p.srcRsrc.updateTrust(@[], @[partyB.id])
+            check p.src.updateRemoteEnrolled(@[], @[partyB.id]).isOk
+            p.srcSup.updateTrust(
+              snapshotMessage(openTrustSnapshot([partyB])).encode.get
+            )
+            check p.src.srcRouteForTests(consumer, route) == ended
           of reClosed:
             joinThread(closer)
             check ErrorCode(closed.load) == ecOk

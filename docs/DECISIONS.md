@@ -5854,23 +5854,50 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 
 ### G1457 — A route that its own Runtime ends gives its handle the cause, also when the connection closes first
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME §7.5 (l.1271-1281), §9.3.9.2 (l.2992, l.3006); INTERFACE §2.5
-  (l.1457-1460, l.1486-1487). Beside G1352 and G1380. **Report:** a red run of the case of G1395 under Open Admission on
-  a busy machine; the codes were checked in `tier5-plans/fable-checks/route-end-first-cause-reading.md`.
+  (l.1457-1460, l.1486-1487); those on the trust in a target are named there. Beside G1352, G1364 and G1380.
+  **Reports:** a red run of the case of G1395 under Open Admission on a busy machine, and two of this row's own case in
+  60; the readings are in `tier5-plans/fable-checks/route-end-first-cause-reading.md` and
+  `revoked-enrollment-source-route-reading.md`.
 - **What was wrong:** the source part (`remotesrc`) ends some routes itself: those of an Open Admission that ends, and a
   route after its `close_route`, answered or not. It closes their provider sessions and tells the engine afterwards. When
   the engine saw the close first, it knew no cause. So the observer got TRANSPORT_ERROR, which stays (l.1460), a new call
   the same until the engine knew better, and `unsubscribe` was LOGOS_OK, as after the loss of a connection alone.
 - **Decision:** before it closes the sessions, the source notes the route with its code (`noteRouteEnd`): NOT_AUTHORISED
-  for a revoked route, else NOT_READY. When a remote link closes and has no cause yet, the engine asks for the note and
-  goes on as if the route had ended before (`closeCode`), for a handle in a Module Host too, whose first cause it names
-  (`hostedClosed`). The note goes when the engine's own record of the route has ended.
+  for a revoked route, else NOT_READY. When an Open Admission ends, the notes come before the close of its Control
+  connection, for the target process closes the sessions with it (`closeOpenAssoc`). When a remote link closes and has
+  no cause yet, the engine asks for the note and goes on as if the route had ended before (`closeCode`), for a handle in
+  a Module Host too, whose first cause it names (`hostedClosed`). The note goes when the engine's own record of the
+  route has ended.
   - **A note never replaces a cause.** An end that the engine begins needs none: the end of a realization or of its
     attempt, a revoked route, a facade's end. The engine has its cause before it looks at the close, and it can be more
     exact than the source's, as for a facade that the authority denied.
   - **A loss that nobody ordered stays TRANSPORT_ERROR,** and its route `ready`. So does each call under way (l.1281).
+- **The trust in a target ends** (`runtimeUpdateRemoteTrust`). The engine itself revokes its routes to each Runtime that
+  the new trust leaves out (`authority-revoked`), under Mutual Enrollment and Open Admission alike, and only then does
+  the update reach the processes that close the connections. It waits for nothing in the source part, which can be late
+  (`updateRemoteEnrolled`). A route that is just being opened is refused before its ticket is offered (`enterSrcRoute`),
+  and the source ends those that were never opened, which the engine does not know.
+  - **What it changes for an enrolled target:** before, its handles got no cause, and its routes stayed `ready` and could
+    be renewed when the enrollment came back. Now they have ended for good, and the consumer needs a new one, which a
+    route lease makes by itself (common's `ROUTE-LEASE.md`, R4).
+  - **The code is required, the end of the route is a reading.** The withdrawal is a cause that the source knows, so the
+    handles say NOT_AUTHORISED (l.1274-1275; INTERFACE l.1457-1460). That the route ends with its sessions no sentence
+    says for this case. It is the better reading: a target that is not enrolled MUST NOT be used for remote routes
+    (l.1701-1702) and its record permits no session (l.2738), while `ready` means usable (l.3177); routes whose provider
+    is no longer usable are revoked or failed (l.3360); and enrollment is among the rules that reach the route itself
+    (l.3584).
+  - **Only a target that is not enrolled any more.** A newer active record leaves the route `ready` (TRANSPORT
+    l.1352-1357). If it leaves out the key in use, the connection closes, the handle has TRANSPORT_ERROR, and the route
+    can be renewed over a connection with an accepted key.
+  - **The target's own record can stay `ready`** until it expires, when only this side withdrew the trust: nothing can be
+    sent there any more.
 - **Limit:** an operation that a Module Host had admitted before the Runtime heard of the close goes on as one under
   way. An `unsubscribe` is LOGOS_OK if the host has seen the close by then, and the connection's code if it was
   waiting for the provider; a call ends TRANSPORT_ERROR.
+- **An Open Admission whose Control connection or target process is lost by itself** takes its sessions along at the same
+  time. The Runtime treats the admission's end as the loss of authority once it knows of it (l.3006). Before that, a
+  session that closes has no known cause, and its handle has TRANSPORT_ERROR and keeps it (INTERFACE l.1458-1460). So
+  either code is right, by which close the Runtime sees first.
 - **The target's close can come before its answer to `close_route`,** and there is no note yet. That close carries
   NOT_READY (TRANSPORT §8.1, l.1076), so the observer and a new call get the same code. `unsubscribe` is LOGOS_OK until
   the answer: the source still has the route as `ready`, and only the path has ended (INTERFACE l.1486-1487).
@@ -5879,6 +5906,11 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_remote_open_admission` ([IMPL-DECISION G1457]): with the engine's end of the route held back, the
   target that is not trusted any more, the closed route and the lost session, each with an observer, a new call,
   `unsubscribe` and a call under way, for a consumer in this process and, but for the closed route, for a hosted one.
+  The end of the trust is tried twice: with the source's end of the route long after its close of the Control
+  connection, and with the whole source part late, while the target process closes the connection. `test_remote_inproc`,
+  through `runtimeUpdateRemoteTrust`: an enrolled target with newer active records, then without its enrollment, and with
+  it again. The opening races of `test_remote_source` and `test_hosted_routes`: the end of the enrollment during each
+  wait. After each, no note is left.
 - **Status:** built with fix round 513c.
 
 ### G267 — Authority with a hosted module

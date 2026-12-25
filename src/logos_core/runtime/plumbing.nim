@@ -1726,6 +1726,7 @@ type
       ## rqEnterSrcRoute, rqMaterializeRemote, rqUpdateSrcRoute: which state of
       ## the route `expiresAt` is of (`RemoteSourceRoute.rev`)
     remoteUseTarget*: string ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: target Runtime id
+    remoteOpen*: bool ## rqEnterSrcRoute: the route is under Open Admission
     remoteUseBinding*: seq[byte]
       ## [SPEC RUNTIME §9.3.8] rqEnterSrcRoute: canonical invocation binding
     remoteUseControl*: seq[byte]
@@ -1759,6 +1760,8 @@ type
     facadeStops*: uint64 ## `RemoteWork.facadeStops`
     facadeRefresh*: FacadeRefreshCommit ## [5-7b] rqFacadeRefreshCommit
     enrolledRuntimes*: seq[string] ## [RDC-F4] rqUpdateRemoteEnrolled
+    openTrusted*: seq[string]
+      ## rqUpdateRemoteEnrolled: the Runtimes trusted as Open Admission targets
     authz*: seq[AuthzRequest] ## rqAuthorizeRemoteTrust
     facadeConfig*: seq[RemoteFacadeConfig]
       ## [RDC-F5] rqAddFacade: the one facade, on the heap (G276)

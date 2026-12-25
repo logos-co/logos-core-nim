@@ -245,6 +245,8 @@ when defined(posix) or defined(windows):
       control.muteClose.store(false)
     of ocUntrusted:
       p.srcRsrc.updateTrust(@[])
+      expect p.src.updateRemoteEnrolled(@[], @[]).isOk,
+        "the Runtime did not hear of it"
       p.srcSup.updateTrust(snapshotMessage(enrolled([p.extraParty])).encode.tryGet)
       expect until(
         proc(): bool =
@@ -299,6 +301,10 @@ when defined(posix) or defined(windows):
       ), "an ended route has a ready record" & seen
     of ocUntrusted:
       expect not tried.alive, "a call went to a Runtime no longer enrolled" & seen
+      if wait in {owEvaluation, owDecided, owPopped}:
+        # [IMPL-DECISION G1457] The Runtime knew of it before the dial.
+        expect tried.code == Opt.some(ecNotAuthorised), "not NOT_AUTHORISED" & seen
+        expect offers1 == 0, "the ticket was offered after it" & seen
     # [SPEC RUNTIME §9.3.13] No address without the authority to use it, and one
     # opening offers one ticket.
     if offers1 > 0:
@@ -339,6 +345,8 @@ when defined(posix) or defined(windows):
 
     if change == ocUntrusted:
       p.srcRsrc.updateTrust(@[p.dstParty.id])
+      expect p.src.updateRemoteEnrolled(@[p.dstParty.id], @[]).isOk,
+        "the Runtime did not hear of it"
       p.srcSup.updateTrust(snapshotMessage(enrolled([p.dstParty])).encode.tryGet)
     if change notin {ocEnded, ocUnanswered}:
       discard close()
@@ -347,6 +355,10 @@ when defined(posix) or defined(windows):
       proc(): bool =
         control.activeConns.load + first.activeConns.load + second.activeConns.load == 0
     ), "a connection stayed open"
+    expect until(
+      proc(): bool =
+        p.srcRsrc.routeEndsForTests == 0
+    ), "the cause of an end the engine knows was kept"
     bad
 
   proc openCase*(

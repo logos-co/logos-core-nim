@@ -392,6 +392,10 @@ when defined(lcnTestHooks):
     if rt != nil:
       hostOf(rt).refuseEnrolled.store(refuse)
 
+  proc remoteRouteEndsForTests*(rt: ptr LogosRuntimeHandle): int =
+    ## A test hook: `routeEndsForTests` of its source part.
+    hostOf(rt).remoteSrc.routeEndsForTests
+
 proc policyOf(h: ptr HostRuntime, c: HostConfig): AuthzPolicy =
   ## The configured policy, or a test's (`setPolicyForTests`).
   when defined(lcnTestHooks):
@@ -1618,7 +1622,9 @@ proc runtimeUpdateRemoteTrust*(
     rrc.updateTrust(snapCopy)
   if rsrc != nil:
     rsrc.updateTrust(enrolled, openTrusted)
-  let engineTold = e.updateRemoteEnrolled(enrolled)
+  # [IMPL-DECISION G1457] The engine before the supervisor, whose processes close
+  # the connections: the handles of their routes have the cause then.
+  let engineTold = e.updateRemoteEnrolled(enrolled, openTrusted)
   if engineTold.isErr and first.isOk:
     first = engineTold
   sup.updateTrust(snapCopy)
