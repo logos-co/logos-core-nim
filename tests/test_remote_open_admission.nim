@@ -3050,8 +3050,11 @@ when defined(posix) or defined(windows):
             code == ecNotAuthorised
         )
         check seen <= {ecTransport, ecNotAuthorised}
-        # That answer does not wait for the route's end in the Runtime; until
-        # then its handle has only lost its connection.
+        # That answer does not wait for the route's end in the Runtime. Until then
+        # its handle has only lost its connection: a call under way then, or made
+        # before that end is known, has no cause for it if this Runtime closed the
+        # connection itself [SPEC TRANSPORT §3.2; SPEC INTERFACE l.1457-1458]. None
+        # succeeds.
         seen = {}
         check waitUntil(
           proc(): bool =
@@ -3059,7 +3062,7 @@ when defined(posix) or defined(windows):
             seen.incl(code)
             code == ecNotAuthorised
         )
-        check seen <= {ecNotReady, ecNotAuthorised}
+        check seen <= {ecTransport, ecNotReady, ecNotAuthorised}
         let closed = p.c1Rc.rcCall(
           "close_route",
           encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet,
