@@ -173,6 +173,13 @@ when defined(posix) or defined(windows):
         "close_route",
         encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet,
       )
+    let distrust = proc() =
+      ## The processes that hold the connections hear of the end of the enrollment.
+      p.srcSup.updateTrust(snapshotMessage(enrolled([p.extraParty])).encode.tryGet)
+      expect until(
+        proc(): bool =
+          control.activeConns.load == 0
+      ), "the connection to a Runtime no longer enrolled stayed"
     if o.connect(control.port) != Opt.some(ecOk):
       return @["the control connection was refused"]
     life.begin()
@@ -248,11 +255,8 @@ when defined(posix) or defined(windows):
       setLateTrustMsForTests(300 * Slow)
       p.srcRsrc.updateTrust(@[])
       expect p.src.updateRemoteEnrolled(@[], @[]).isOk, "the Runtime did not hear of it"
-      p.srcSup.updateTrust(snapshotMessage(enrolled([p.extraParty])).encode.tryGet)
-      expect until(
-        proc(): bool =
-          control.activeConns.load == 0
-      ), "the connection to a Runtime no longer enrolled stayed"
+      if wait in {owDial, owOpened}:
+        distrust()
 
     release()
     pauseOpenForTests(osNone)
@@ -264,6 +268,9 @@ when defined(posix) or defined(windows):
       else:
         (code, false)
     if change == ocUntrusted:
+      if wait notin {owDial, owOpened}:
+        # Told only now: they would refuse the dial by themselves (G1457).
+        distrust()
       setLateTrustMsForTests(0)
     let again = change == ocExtended and life.tooSoon
     let offers1 = first.ticketOffers.load - offered1
