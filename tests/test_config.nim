@@ -12,7 +12,7 @@ when defined(posix):
 import unittest2
 import logos_sdk_common/testing/repopaths
 import ../src/logos_core/runtime/engine
-import ../src/logos_core/runtime/store
+import ../src/logos_core/runtime/[stateadmin, store]
 import logos_sdk_common/abi/types
 import logos_sdk_common/cbor
 import logos_sdk_common/codegen/nimrt
@@ -1237,6 +1237,63 @@ suite "cfg.sources: configuration state across restarts (CONFIG §4, §7; G141; 
     check latestClient().state(e.target("t1")).staged.get.value == a
     e.finish()
 
+  test "[IMPL] [I245] the offline reader says what the next start does: the value it uses, and whether it stages the provided one":
+    let dir = work / "store-shown"
+    let (a, b, mine) = (tunerValue("a"), tunerValue("b"), tunerValue("mine"))
+    proc shown(provided: seq[byte]): ShownInstance =
+      let held = HeldValue(
+        instance: "t1", declaration: Opt.some(tunerDeclBytes()), value: provided
+      )
+      showState(dir, Opt.some("t1"), [held]).tryGet[0]
+
+    proc used(c: ShownConfiguration): ShownRecord =
+      if c.selected == selStaged: c.staged.get else: c.current.get
+
+    proc declared(p: seq[byte]): BootstrapInstance =
+      tunerAt("t1", tunerAccepted(provisioned = Opt.some(p)))
+
+    var e = storeEngine(dir)
+    check e.boot(@[declared(a)]).isOk
+    check e.start("t1").tryGet.state == msReady
+    # While the Runtime runs nobody reads.
+    check showState(dir).isErr
+    check latestClient().stage(e.target("t1"), 2, mine).code == ecOk
+    var seen = latestClient().state(e.target("t1"))
+    e.finish()
+
+    # Waiting, and the file provides what it did: the start uses what waits.
+    var s = shown(a)
+    var c = s.configuration.get
+    check c.selected == selStaged and c.stateRevision == seen.state_revision
+    check c.staged.get.value.get == seen.staged.get.value
+    check @(c.staged.get.valueRoot) == seen.staged.get.value_root
+    check c.current.get.value.get == seen.current.get.value
+    check s.provided.get.valueRoot == c.lastProvisioned
+    e = storeEngine(dir)
+    check e.boot(@[declared(a)]).isOk
+    check e.start("t1").tryGet.state == msReady
+    check lastInput() == Opt.some(inputFor(mine, c.used.valueRevision))
+    e.finish()
+
+    # In force, and the file still provides what it did.
+    s = shown(a)
+    c = s.configuration.get
+    check c.selected == selCurrent and c.staged.isNone
+    check c.used.provenance == pvRuntimeControlUpdate
+    check s.provided.get.valueRoot == c.lastProvisioned
+    # Another provided value: the roots differ, and the start puts it over the
+    # Runtime Control update.
+    s = shown(b)
+    c = s.configuration.get
+    check s.provided.get.valueRoot != c.lastProvisioned
+    check c.used.value.get == mine
+    e = storeEngine(dir)
+    check e.boot(@[declared(b)]).isOk
+    seen = latestClient().state(e.target("t1"))
+    check seen.staged.get.value == b
+    check @(s.provided.get.valueRoot.get) == seen.staged.get.value_root
+    e.finish()
+
   test "[CFG-0151] a default discarded before the first start is not staged again, after a restart either: the start reports `configuration-missing`":
     let dir = work / "store-default"
     let declared = tunerAt("t1", tunerAccepted(default = Opt.some(tunerValue())))
@@ -1286,8 +1343,16 @@ suite "cfg.sources: configuration state across restarts (CONFIG §4, §7; G141; 
     check e.boot(@[tunerAt("t1", tunerAccepted(provisioned = Opt.some(big)))]).isOk
     check e.start("t1").tryGet.state == msReady
     e.finish()
-    e = storeEngine(dir)
     let other = tunerValue("b", pad = 8_388_500)
+    # [I245] The offline reader refuses what the start refuses.
+    let read = showState(
+      dir,
+      held = [
+        HeldValue(instance: "t1", declaration: Opt.some(tunerDeclBytes()), value: other)
+      ],
+    )
+    check read.isErr and read.error.code == ecModule and "t1" in read.error.message
+    e = storeEngine(dir)
     let r = e.boot(@[tunerAt("t1", tunerAccepted(provisioned = Opt.some(other)))])
     check r.isErr and r.error.code == ecModule and "t1" in r.error.message
     e.finish()

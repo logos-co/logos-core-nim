@@ -1,6 +1,6 @@
 ## Offline administration of module state (`runtime/stateadmin.nim`; Tier 4b
-## step 4b-7, part 7c; DECISIONS G143 as re-decided 2026-11-15, I96): what
-## `logosctl state list` and `state purge` do. Stores are written directly
+## step 4b-7, part 7c; DECISIONS G143 as re-decided 2026-11-15, I96, I245): what
+## `logosctl state list`, `state show` and `state purge` do. Stores are written directly
 ## (`store.nim`), as a stopped Runtime leaves them; state directories live in
 ## the worktree's `build/` (renames and modes need POSIX semantics).
 
@@ -10,8 +10,12 @@ when defined(posix):
 elif defined(windows):
   import std/osproc
 import unittest2
+import logos_sdk_common/crypto/blake3
 import logos_sdk_common/testing/repopaths
-import ../src/logos_core/runtime/[plumbing, records, stateadmin, statexfer, store]
+import
+  ../src/logos_core/runtime/
+    [config, configcheck, plumbing, records, settings, stateadmin, statexfer, store]
+import ./support/coretuner
 import logos_sdk/testing/kitbuild
 
 let work = scratchBase(repoRoot(1) / "build") / "stateadmin" / kitVariant
@@ -312,3 +316,344 @@ suite "run.state: offline state list and purge (G143; I96, part 7c)":
     check not dirExists(dir)
     check readFile(outside / "keep") == "kept"
     check reserved(base) == @[stagingName("z-state")]
+
+# state show -------------------------------------------------------------------------
+
+func root(name: string): Digest =
+  blake3(name.toOpenArrayByte(0, name.high))
+
+let
+  tuned = tunerAccepted(provisioned = Opt.some(tunerValue("file")))
+  tunedLive = tunerAccepted(live = true)
+
+proc tunedInstance(id: string, n: uint64): StoredInstance =
+  result = live(id, id & "-state", n)
+  result.record.module = "tuner_module"
+  result.record.configuration = Opt.some(tuned.digest)
+
+proc packaged(id: string, n: uint64, resolved: bool): StoredInstance =
+  let pin = PackagePin(package: "example.tuner", version: "1.2.3")
+  result = live(id, id & "-state", n)
+  result.created = true
+  result.packagePin = Opt.some(pin)
+  result.record = ModuleRecord(
+    module: "tuner_module",
+    strategy: stHostedDynamic,
+    placement: "process",
+    stateAssignment: Opt.some(id & "-state"),
+  )
+  if resolved:
+    result.record.artifact = ArtifactRecord(
+      id: "tuner",
+      localPath: "/opt/libtuner.so",
+      hashSuite: "logos.hash-suite.blake3-256",
+    )
+    result.packageSelection = Opt.some(
+      RetainedPackageSelection(
+        package: pin.package,
+        version: pin.version,
+        manifestCommitment: ManifestCommitment(
+          commitmentModel: "logos.commitment-model.2026-10",
+          hashProfile: "logos.hash-profile.2026-08.choice-index",
+          hashSuite: "logos.hash-suite.blake3-256",
+        ),
+        signerProfile: PackageSigningProfileId,
+        signerPublicKey: newSeqWith(PackageSignerKeyBytes, 0xAB'u8),
+      )
+    )
+  else:
+    result.record.pendingPackage = Opt.some(pin)
+
+proc stage(s: var ConfigState, value: seq[byte], provenance = pvRuntimeControlUpdate) =
+  ## Stages `value` as `update_configuration` does.
+  let root = checkValue(
+    s.binding.digest, s.binding.document, s.binding.root,
+    s.binding.commitment.subtreeRoot, value,
+  ).tryGet
+  let b = newBlob(value)
+  s.adopt(s.withStaged(b, root, provenance))
+  drop(b)
+
+proc promote(s: var ConfigState) =
+  s.adopt(s.withAttempt(s.staged.get))
+  s.adopt(s.promoted)
+
+proc putConfig(base, id: string, s: var ConfigState) =
+  ## Writes the `cfg` record and lets go of the state.
+  var (st, _) = openStore(storeOf(base)).tryGet
+  st.putSide(ConfigSide, id, configBytes(s).tryGet).tryGet
+  st.close()
+  s.release()
+
+proc putSettings(base, id: string, s: SettingsState) =
+  var (st, _) = openStore(storeOf(base)).tryGet
+  st.putSide(PrmSide, id, prmBytes(s).tryGet).tryGet
+  st.close()
+
+proc named(xs: seq[ShownInstance], id: string): ShownInstance =
+  for x in xs:
+    if x.instance == id:
+      return x
+
+proc heldTuner(id: string, value: seq[byte], live = false): HeldValue =
+  HeldValue(
+    instance: id, declaration: Opt.some(tunerDeclBytes(live = live)), value: value
+  )
+
+suite "run.state: offline state show (I245)":
+  setup:
+    let blobs = liveConfigBlobs()
+
+  teardown:
+    check liveConfigBlobs() == blobs
+
+  test "[IMPL] [I245] what an instance does not have is absent, never empty":
+    let base = freshBase()
+    var full = live("full", "full-state", 1)
+    full.providerId = "p-1"
+    full.record.primaryContract = Opt.some(root("primary"))
+    full.record.implements = @[root("interface")]
+    full.record.extends = @[root("earlier")]
+    var only = live("interfaces", "interfaces-state", 2)
+    only.providerId = "p-2"
+    only.record.implements = @[root("interface")]
+    writeStore(
+      base,
+      @[
+        only,
+        live("bare", "bare-state", 3),
+        full,
+        packaged("new", 4, resolved = false),
+        packaged("done", 5, resolved = true),
+      ],
+      @[],
+    )
+    putSettings(base, "full", initialSettings(@[]))
+    putSettings(
+      base,
+      "interfaces",
+      SettingsState(
+        revision: 7,
+        permissions: @[PermissionSetting(permission: "a.b", constraints: @[0xA0'u8])],
+        application: saPending,
+      ),
+    )
+    let before = snapshotBytes(base)
+    let xs = showState(storeOf(base)).tryGet
+    check xs.mapIt(it.instance) == @["bare", "done", "full", "interfaces", "new"]
+    let bare = xs.named("bare")
+    check bare.module == "holder_module" and not bare.created
+    check bare.stateAssignment == Opt.some("bare-state")
+    check bare.settings.isNone and bare.configuration.isNone
+    check bare.provider.isNone and bare.provided.isNone and bare.package.isNone
+    # No permission at all is a list, at a revision.
+    let f = xs.named("full")
+    check f.settings.isSome and f.settings.get.permissions.len == 0
+    check f.settings.get.revision == 1 and f.settings.get.application == saApplied
+    check f.provider.get.id == "p-1"
+    check f.provider.get.primaryContract == Opt.some(root("primary"))
+    check f.provider.get.implements == @[root("interface")]
+    check f.provider.get.extends == @[root("earlier")]
+    # A module of interfaces only has a provider record without a primary contract;
+    # a pending status is given as stored.
+    let i = xs.named("interfaces")
+    check i.provider.get.id == "p-2" and i.provider.get.primaryContract.isNone
+    check i.settings.get.revision == 7 and i.settings.get.application == saPending
+    check i.settings.get.permissions[0].constraints == @[0xA0'u8]
+    for (id, resolved) in [("new", false), ("done", true)]:
+      let p = xs.named(id)
+      check p.created and p.packageResolved == resolved
+      check p.package == Opt.some(
+        PackagePin(package: "example.tuner", version: "1.2.3")
+      )
+      check p.provider.isNone and p.configuration.isNone
+    check snapshotBytes(base) == before
+
+  test "[IMPL] [I245] [CFG-0047] both records are given as stored, with what a start selects: staged, current, none or ineligible":
+    let base = freshBase()
+    writeStore(
+      base,
+      @[
+        tunedInstance("staged", 1),
+        tunedInstance("current", 2),
+        tunedInstance("none", 3),
+        tunedInstance("ineligible", 4),
+      ],
+      @[],
+    )
+    var s = tuned.initialState
+    s.promote()
+    s.stage(tunerValue("mine"))
+    putConfig(base, "staged", s)
+    s = tuned.initialState
+    s.promote()
+    putConfig(base, "current", s)
+    s = tuned.initialState
+    s.adopt(s.discarded)
+    putConfig(base, "none", s)
+    s = tuned.initialState
+    s.promote()
+    s.stage(tunerValue("mine"))
+    s.staged.get.commitment.schemaRoot = root("another schema")
+    putConfig(base, "ineligible", s)
+    let provided = tuned.provisioned.get.valueRoot
+
+    let xs = showState(storeOf(base)).tryGet
+    for x in xs:
+      checkpoint x.instance
+      let c = x.configuration.get
+      check $c.selected == x.instance
+      check c.root == TunerRoot and c.commitment == tuned.roots
+      check c.lastProvisioned == Opt.some(provided)
+      # [O-1] The values are left out unless the instance is named.
+      for rec in [c.current, c.staged]:
+        if rec.isSome:
+          check rec.get.value.isNone and rec.get.bytes > 0
+    let w = xs.named("staged").configuration.get
+    check w.current.get.valueRoot == provided
+    check w.current.get.provenance == pvProtectedProvisioning
+    check w.staged.get.provenance == pvRuntimeControlUpdate
+    check w.staged.get.valueRoot != provided
+    check w.staged.get.valueRevision == w.stateRevision
+    check w.current.get.eligible and w.staged.get.eligible
+    let n = xs.named("none").configuration.get
+    check n.current.isNone and n.staged.isNone and n.stateRevision == 2
+    let i = xs.named("ineligible").configuration.get
+    check i.current.get.eligible and not i.staged.get.eligible
+    check i.staged.get.commitment.schemaRoot == root("another schema")
+
+    let one = showState(storeOf(base), Opt.some("staged")).tryGet
+    check one.len == 1
+    check one[0].configuration.get.staged.get.value == Opt.some(tunerValue("mine"))
+    check one[0].configuration.get.current.get.value == Opt.some(tunerValue("file"))
+
+  test "[IMPL] [I245] what a start refuses is refused, naming the instance":
+    proc refused(base: string, code: ErrorCode, texts: varargs[string]): bool =
+      result = true
+      for instance in [Opt.none(string), Opt.some("t")]:
+        let r = showState(storeOf(base), instance)
+        result = result and r.isErr and r.error.code == code
+        for text in texts:
+          result = result and r.isErr and text in r.error.message
+        if not result:
+          echo "state show: ", (if r.isErr: r.error.message else: "answered")
+
+    block missing:
+      let base = freshBase()
+      writeStore(base, @[tunedInstance("t", 1)], @[])
+      check refused(base, ecModule, "configuration of instance t", "is missing")
+    block another:
+      let base = freshBase()
+      writeStore(base, @[tunedInstance("t", 1)], @[])
+      var s = tunedLive.initialState
+      putConfig(base, "t", s)
+      check refused(base, ecModule, "configuration of instance t", "cannot be restored")
+    block malformed:
+      let base = freshBase()
+      writeStore(base, @[live("t", "t-state", 1)], @[])
+      var (st, _) = openStore(storeOf(base)).tryGet
+      st.putSide(PrmSide, "t", [0x01'u8]).tryGet
+      st.close()
+      check refused(base, ecModule, "permission settings of instance t")
+    block held:
+      let base = freshBase()
+      writeStore(base, @[live("t", "t-state", 1)], @[])
+      var (st, _) = openStore(storeOf(base)).tryGet
+      check refused(base, ecModule, "in use")
+      st.close()
+      check showState(storeOf(base)).isOk
+    block nothing:
+      let base = freshBase()
+      check refused(base, ecInvalidParams, "there is no Runtime store")
+      check not dirExists(storeOf(base))
+    block unknown:
+      let base = freshBase()
+      writeStore(
+        base,
+        @[live("t", "t-state", 1)],
+        @[RetiredId(instance: "old", stateAssignment: Opt.none(string))],
+      )
+      let gone = showState(storeOf(base), Opt.some("old"))
+      check gone.isErr and gone.error.code == ecInvalidParams
+      check "old is retired" in gone.error.message
+      let none = showState(storeOf(base), Opt.some("never"))
+      check none.isErr and none.error.code == ecInvalidParams
+      check "no instance never" in none.error.message
+
+  test "[IMPL] [I245] [G141] the root of what the held configuration provides, under the declaration that the instance has":
+    let base = freshBase()
+    var ready = packaged("ready", 3, resolved = true)
+    ready.record.configuration = Opt.some(tuned.digest)
+    writeStore(
+      base,
+      @[
+        tunedInstance("t", 1),
+        live("bare", "bare-state", 2),
+        ready,
+        packaged("new", 4, resolved = false),
+        packaged("plain", 5, resolved = true),
+      ],
+      @[],
+    )
+    for id in ["t", "ready"]:
+      var s = tuned.initialState
+      putConfig(base, id, s)
+
+    proc given(h: HeldValue): Result[ShownInstance, StateError] =
+      ok((?showState(storeOf(base), Opt.some(h.instance), [h]))[0])
+
+    let (same, other) = (tunerValue("file"), tunerValue("other"))
+    let last = Opt.some(tuned.provisioned.get.valueRoot)
+    for h in [heldTuner("t", same), HeldValue(instance: "ready", value: same)]:
+      checkpoint h.instance
+      let x = given(h).tryGet
+      check x.provided.get.kind == pkAccepted and x.provided.get.valueRoot == last
+      check x.configuration.get.lastProvisioned == last
+    for h in [heldTuner("t", other), HeldValue(instance: "ready", value: other)]:
+      checkpoint h.instance
+      let x = given(h).tryGet
+      check x.provided.get.kind == pkAccepted
+      check x.provided.get.valueRoot.isSome and x.provided.get.valueRoot != last
+    # Another declaration, and one that is not known yet: no root to compare.
+    for (h, kind) in [
+      (heldTuner("t", same, live = true), pkOtherDeclaration),
+      (heldTuner("bare", same), pkOtherDeclaration),
+      (HeldValue(instance: "t", value: same), pkOtherDeclaration),
+      (heldTuner("ready", same), pkOtherDeclaration),
+      (HeldValue(instance: "new", value: same), pkNoDeclaration),
+    ]:
+      checkpoint h.instance
+      let x = given(h).tryGet
+      check x.provided.get.kind == kind and x.provided.get.valueRoot.isNone
+    # What a start refuses.
+    for h in [
+      heldTuner("t", @[0x01'u8]),
+      HeldValue(instance: "ready", value: @[0x01'u8]),
+      HeldValue(instance: "plain", value: same),
+    ]:
+      checkpoint h.instance
+      let r = given(h)
+      check r.isErr and r.error.code == ecInvalidParams
+      check "instance " & h.instance in r.error.message
+    # A value that a start cannot stage: no revision is left, or it does not fit
+    # beside the current one. One that is already accepted needs neither.
+    var s = tuned.initialState
+    s.revision = high(uint64) - s.headroom
+    putConfig(base, "t", s)
+    let worn = given(heldTuner("t", other))
+    check worn.isErr and worn.error.code == ecModule
+    check "instance t" in worn.error.message and "is exhausted" in worn.error.message
+    check given(heldTuner("t", same)).tryGet.provided.get.valueRoot == last
+    let (big, bigger) =
+      (tunerValue("a", pad = 8_388_500), tunerValue("b", pad = 8_388_500))
+    s = tunerAccepted(provisioned = Opt.some(big)).initialState
+    s.promote()
+    putConfig(base, "t", s)
+    let wide = given(heldTuner("t", bigger))
+    check wide.isErr and wide.error.code == ecModule
+    check "instance t" in wide.error.message and "would not fit" in wide.error.message
+    check given(heldTuner("t", big)).isOk
+    # A value for an instance that the store does not have says nothing here.
+    check showState(storeOf(base), held = [heldTuner("later", same)]).tryGet.allIt(
+      it.provided.isNone
+    )

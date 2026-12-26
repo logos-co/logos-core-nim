@@ -1,8 +1,8 @@
 ## Offline administration of module state (Tier 4b step 4b-7, part 7c;
-## DECISIONS G143 as re-decided 2026-11-15, I96): what `logosctl state list`
-## and `logosctl state purge` do, with the Runtime stopped.
+## DECISIONS G143 as re-decided 2026-11-15, I96, I245): what `logosctl state
+## list`, `state show` and `state purge` do, with the Runtime stopped.
 ##
-## Both read the Runtime's store under its lock (`store.openStore`: refused
+## All read the Runtime's store under its lock (`store.openStore`: refused
 ## while a Runtime holds it) and never write its snapshot: the engine stays
 ## its only writer. A purge removes the preserved state directory of a
 ## retired instance (RUNTIME l.3452-3453: retirement is not deletion; this is
@@ -12,16 +12,24 @@
 ## removes (`engine.sweepTransfers`). The tombstone keeps reserving the
 ## assignment: it is never reused.
 ##
+## `showState` reads the records with the engine's own procs (`configOf`,
+## `settingsOf`, `config.select`, and `configcheck` for a provided value), so
+## it cannot say another thing than the next start does.
+##
 ## Every proc returns its failure; none raises.
 
 {.push raises: [], gcsafe.}
 
 import std/[algorithm, os, strutils, sysrand, tables]
 import results
+import logos_sdk_common/cbor
 import logos_sdk_common/iface/outcome
-import ./[statexfer, store]
+import ./[config, configcheck, records, settings, statexfer, store]
 
 export results, outcome
+export
+  config.Digest, config.Provenance, config.SchemaRoots, config.Selection,
+  records.PackagePin, settings.SettingsState, settings.SettingsApplication
 
 type
   Holder* = enum
@@ -53,6 +61,78 @@ type
     removed*: bool ## false: there was no directory
     bytes*: uint64
     files*: uint64
+
+  HeldValue* = object
+    ## [I245] One instance's provisioned value in the configuration that the
+    ## session holds: what the next start provides.
+    instance*: string
+    declaration*: Opt[seq[byte]]
+      ## its entry's configuration declaration; none for an entry that names a
+      ## package, whose handoff supplies it
+    value*: seq[byte]
+
+  ProvidedKind* = enum
+    ## [I245] What a start makes of a provided value. One that is not a
+    ## complete value of its declaration, or that it cannot stage, refuses the
+    ## start, and `showState`.
+    pkAccepted = "accepted" ## a value of the instance's own declaration
+    pkOtherDeclaration = "other-declaration"
+      ## the entry declares another configuration than the instance has, so no
+      ## root compares: a start refuses a dynamic instance for it, and leaves a
+      ## static one's records as they are
+    pkNoDeclaration = "no-declaration"
+      ## the instance's package has not supplied its declaration yet
+
+  ProvidedValue* = object
+    kind*: ProvidedKind
+    valueRoot*: Opt[Digest]
+      ## with `pkAccepted`: a start stages the value when this differs from
+      ## `ShownConfiguration.lastProvisioned`
+
+  ShownRecord* = object ## [I245] One configuration record as stored.
+    valueRoot*: Digest
+    valueRevision*: uint64
+    provenance*: Provenance
+    commitment*: SchemaRoots
+    eligible*: bool
+      ## [SPEC CONFIG l.145] under the instance's own commitment: only such a
+      ## record may start it
+    bytes*: int
+    value*: Opt[seq[byte]] ## none unless the instance was named
+
+  ShownConfiguration* = object ## [I245] One instance's `cfg` record.
+    root*: string ## the declaration's root type
+    commitment*: SchemaRoots
+    stateRevision*: uint64
+    current*, staged*: Opt[ShownRecord]
+    selected*: Selection ## what a start uses
+    lastProvisioned*: Opt[Digest] ## the root of the last provisioned value
+
+  ShownProvider* = object
+    ## [I245] An instance's provider record. `primaryContract` is none for a
+    ## module that provides interfaces only.
+    id*: string
+    primaryContract*: Opt[Digest]
+    implements*, extends*: seq[Digest]
+
+  ShownInstance* = object
+    ## [I245] A live instance as the store has it. What is none is not there;
+    ## it never stands for something empty.
+    instance*: string
+    module*: string
+    created*: bool ## made by `create_module`, not by the host's configuration
+    stateAssignment*: Opt[string]
+    package*: Opt[PackagePin]
+    packageResolved*: bool ## the package's first handoff supplied its facts
+    provider*: Opt[ShownProvider] ## none: it provides no contract
+    settings*: Opt[SettingsState]
+      ## as stored: not checked against a profile, and a `pending` status not
+      ## settled. None: no profile was selected when a start last wrote it
+    configuration*: Opt[ShownConfiguration]
+      ## none: its module declares no configuration, or its package has not
+      ## supplied the declaration yet
+    provided*: Opt[ProvidedValue]
+      ## what the held configuration provides now; none: no value
 
 func stateError(code: ErrorCode, message: string): StateError =
   StateError(code: code, message: message)
@@ -157,6 +237,190 @@ proc listState*(storeDir, stateRoot: string): Result[seq[StateEntry], StateError
   found.sort(
     proc(a, b: StateEntry): int =
       cmp(a.name, b.name)
+  )
+  ok(found)
+
+func `$`*(s: Selection): string =
+  ## [I245] The words `state show` uses for what a start selects.
+  case s
+  of selNone: "none"
+  of selIneligible: "ineligible"
+  of selStaged: "staged"
+  of selCurrent: "current"
+
+proc shown(s: ConfigState, r: ValueRecord, values: bool): ShownRecord =
+  ShownRecord(
+    valueRoot: r.valueRoot,
+    valueRevision: r.valueRevision,
+    provenance: r.provenance,
+    commitment: r.commitment,
+    eligible: s.eligible(r),
+    bytes: r.value.len,
+    value:
+      if values:
+        Opt.some(r.value.toBytes)
+      else:
+        Opt.none(seq[byte]),
+  )
+
+proc shownConfiguration(
+    o: Opened, x: StoredInstance, values: bool
+): Result[Opt[ShownConfiguration], StateError] =
+  ## [SPEC CONFIG §4 l.142-146; §7] The records as a start restores them
+  ## (`engine.restoreConfigs`), refused where it refuses: a missing record,
+  ## or one that does not hold the binding the instance names, is not the
+  ## absence of a configuration.
+  if x.record.configuration.isNone:
+    return ok(Opt.none(ShownConfiguration))
+  let what = "the configuration of instance " & x.instance
+  let data = o.store.getSide(ConfigSide, x.instance).valueOr:
+    return err(stateError(ecModule, what & " cannot be read: " & error))
+  if data.isNone:
+    return err(stateError(ecModule, what & " is missing"))
+  var s = configOf(data.get, x.record.configuration.get).valueOr:
+    return err(stateError(ecModule, what & " cannot be restored: " & error))
+  defer:
+    s.release()
+  var c = ShownConfiguration(
+    root: s.binding.root,
+    commitment: s.binding.commitment,
+    stateRevision: s.revision,
+    selected: s.select,
+    lastProvisioned: s.lastProvisioned,
+  )
+  if s.current.isSome:
+    c.current = Opt.some(s.shown(s.current.get, values))
+  if s.staged.isSome:
+    c.staged = Opt.some(s.shown(s.staged.get, values))
+  ok(Opt.some(c))
+
+proc shownSettings(
+    o: Opened, x: StoredInstance
+): Result[Opt[SettingsState], StateError] =
+  ## [SPEC RUNTIME l.2542-2552] The saved settings (`engine.restoreSettings`).
+  let what = "the permission settings of instance " & x.instance
+  let data = o.store.getSide(PrmSide, x.instance).valueOr:
+    return err(stateError(ecModule, what & " cannot be read: " & error))
+  if data.isNone:
+    return ok(Opt.none(SettingsState))
+  let s = settingsOf(data.get).valueOr:
+    return err(stateError(ecModule, what & " cannot be restored: " & error))
+  ok(Opt.some(s))
+
+proc providedValue(
+    o: Opened, x: StoredInstance, h: HeldValue, depth: int
+): Result[ProvidedValue, StateError] =
+  ## [G141] What `engine.reprovision` makes of `h` at the next start, its two
+  ## refusals to stage a value included.
+  let what = "the provisioned configuration of instance " & x.instance
+  let packaged = x.packagePin.isSome
+  var given = Opt.none(Digest)
+  if h.declaration.isSome:
+    let a = acceptConfiguration(h.declaration.get, Opt.some(h.value), depth).valueOr:
+      return err(stateError(ecInvalidParams, what & ": " & error))
+    if packaged or x.record.configuration != Opt.some(a.digest):
+      return ok(ProvidedValue(kind: pkOtherDeclaration))
+    given = Opt.some(a.provisioned.get.valueRoot)
+  elif not packaged:
+    return ok(ProvidedValue(kind: pkOtherDeclaration))
+  elif x.packageSelection.isNone:
+    return ok(ProvidedValue(kind: pkNoDeclaration))
+  elif x.record.configuration.isNone:
+    return
+      err(stateError(ecInvalidParams, what & ": its package declares no configuration"))
+  let data = o.store.getSide(ConfigSide, x.instance).valueOr:
+    return err(stateError(ecModule, what & ": the store cannot be read: " & error))
+  if data.isNone:
+    return err(stateError(ecModule, what & ": its stored declaration is missing"))
+  var s = configOf(data.get, x.record.configuration.get).valueOr:
+    return err(stateError(ecModule, what & ": " & error))
+  defer:
+    s.release()
+  if given.isNone:
+    let root = checkValue(
+      s.binding.digest, s.binding.document, s.binding.root,
+      s.binding.commitment.subtreeRoot, h.value, depth,
+    ).valueOr:
+      return err(
+        stateError(
+          ecInvalidParams, what & " is not a complete value of " & s.binding.root
+        )
+      )
+    given = Opt.some(root)
+  if s.lastProvisioned != given:
+    if not s.canMutate:
+      return
+        err(stateError(ecModule, what & ": the configuration revision is exhausted"))
+    let blob = newBlob(h.value)
+    let fits = s.withStaged(blob, given.get, pvProtectedProvisioning).admissible
+    drop(blob)
+    if not fits:
+      return
+        err(stateError(ecModule, what & " would not fit a get_configuration response"))
+  ok(ProvidedValue(kind: pkAccepted, valueRoot: given))
+
+proc showState*(
+    storeDir: string,
+    instance = Opt.none(string),
+    held: openArray[HeldValue] = [],
+    depth = DefaultMaxDepth,
+): Result[seq[ShownInstance], StateError] =
+  ## [I245] The live instances of the store by name, the Module Loader's
+  ## included, or `instance` alone: their permission settings, configuration
+  ## records and provider record, and the root of what `held` provides for
+  ## them. The values themselves only for a named instance: one may have
+  ## 8 MiB. Where a start refuses an instance's records, this fails and names
+  ## it. Nothing is written.
+  ##
+  ## [SPEC CONFIG l.268] Reading is the act of who may read the store; it
+  ## authorizes nothing for a replacement instance.
+  var o = ?open(storeDir)
+  defer:
+    o.store.close()
+  var found: seq[ShownInstance] = @[]
+  for x in o.snap.instances:
+    if instance.isSome and x.instance != instance.get:
+      continue
+    let
+      settings = ?o.shownSettings(x)
+      configuration = ?o.shownConfiguration(x, values = instance.isSome)
+    var s = ShownInstance(
+      instance: x.instance,
+      module: x.record.module,
+      created: x.created,
+      stateAssignment: x.record.stateAssignment,
+      package: x.packagePin,
+      packageResolved: x.packageSelection.isSome,
+      settings: settings,
+      configuration: configuration,
+    )
+    if x.providerId.len > 0:
+      s.provider = Opt.some(
+        ShownProvider(
+          id: x.providerId,
+          primaryContract: x.record.primaryContract,
+          implements: x.record.implements,
+          extends: x.record.extends,
+        )
+      )
+    for h in held:
+      if h.instance == x.instance:
+        s.provided = Opt.some(?o.providedValue(x, h, depth))
+    found.add(s)
+  if instance.isSome and found.len == 0:
+    for r in o.snap.retired:
+      if r.instance == instance.get:
+        return err(
+          stateError(
+            ecInvalidParams,
+            "instance " & r.instance &
+              " is retired: its settings, configuration and provider record ended with it",
+          )
+        )
+    return err(stateError(ecInvalidParams, "the store has no instance " & instance.get))
+  found.sort(
+    proc(a, b: ShownInstance): int =
+      cmp(a.instance, b.instance)
   )
   ok(found)
 

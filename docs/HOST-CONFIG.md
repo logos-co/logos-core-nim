@@ -1164,6 +1164,16 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   new instance's first start. Retire the old instance afterwards. To keep its module state too, give
   the new instance a `state_transfers` entry, which retires the old one ("State transfer to a
   replacement instance", below).
+  - **With the Runtime stopped** the store gives the old value, before the start that retires the old
+    instance: logosd's `logosctl state show`
+    ([DAEMON.md](https://github.com/logos-co/logosd-nim/blob/master/docs/DAEMON.md) §11; DECISIONS I245).
+    It says which value the next start uses, who set it, and whether the start would put the provided
+    value over it. It gives the instance's permission settings and provider id too: all of them end
+    with the instance.
+  - **Two acts, each with an authorization of its own** (CONFIG l.268). Reading the old instance: the
+    policy decides on `get_configuration`; offline, who may read the store's files may read it.
+    Configuring the new one: the host's own configuration, or `update_configuration` under the policy.
+    The one never allows the other.
 
 ## What the host can expect
 
