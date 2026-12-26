@@ -2145,6 +2145,12 @@ type
         ## [G242 revised] when each of the first eight was refused (ticks)
       refusedTakeForTests*: array[8, Atomic[int64]]
         ## [G242 revised] the latest take the Runtime had seen then (ticks)
+      releasesForTests*: Atomic[int]
+        ## releases the Module Loader answered, each answer posted
+      mostSharedForTests*: Atomic[int]
+        ## [G1397] the most changes one state write covered, of those that waited
+      onePassForTests*: Atomic[bool]
+        ## the messages of `shutdownInOnePassForTests` are all posted
 
   Engine* = ptr Shared
 

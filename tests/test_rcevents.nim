@@ -1555,10 +1555,11 @@ suite "run.rc: realization changes (G227)":
       check rc.subscribe(ModuleState, addr watches[0], states) == ecOk
       check rc.subscribe(ExecutionState, addr watches[1], executions) == ecOk
       clientDestroyGate.store(true)
-      e.shutdownInOnePass()
+      e.shutdownInOnePassForTests(ends = ids.len)
       # Two of each meter, and the `stopping` of `h`.
       check watches[0].reached(2 * ids.len + 1)
       check watches[1].reached(2 * ids.len + 1)
+      check e.changesInOneWriteForTests >= 2 * ids.len + 1 # with one state write
       for i, id in ids:
         check watches[0].transitions(id) == @["ready>stopping", "stopping>unloaded"]
         var seen: seq[uint64]

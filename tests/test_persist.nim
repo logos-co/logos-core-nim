@@ -1329,9 +1329,11 @@ suite "run.persist: the changes of one pass share a state write during a shutdow
       discard e.started(keeper(), "k" & $i)
     let before = e.changes.len
     let writes = writesForTests()
-    e.shutdownInOnePass()
+    e.shutdownInOnePassForTests(ends = n)
     check e.awaitShutdown().isOk
     check writesForTests() - writes < n
+    # Both changes of each instance waited for the same one.
+    check e.changesInOneWriteForTests >= 2 * n
     let all = e.changes[before ..^ 1]
     for i in 1 ..< all.len:
       check all[i].serial == all[i - 1].serial + 1

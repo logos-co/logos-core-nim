@@ -911,6 +911,8 @@ type
         ## [core-pm-stop] a Hello on any endpoint but a system one waits,
         ## unjudged, until the hold ends: a provider that never answers
       heldHellos: seq[IoEvent] ## [core-pm-stop] the Hellos waiting, in order
+      boundOffForTests: bool
+        ## [G1397] a write owed now comes at the end of its pass, however long that is
       erasureMissing: set[RouteMode]
         ## [4b-3b plan §2.6] path kinds to treat as without erasure
       remoteTicketLife: int64
@@ -1199,6 +1201,9 @@ proc workerLoop(s: ptr Shared) =
           s.faults.stallHere()
       let reply = readReply(j.meth, j.instance, j.realization, res)
       s.post(Msg(kind: mkLoaderReply, job: job.id, loaderReply: reply))
+      when defined(lcnTestHooks):
+        if j.meth == lmRelease:
+          s.releasesForTests += 1
 
 proc workerMain(s: ptr Shared) {.thread.} =
   markRuntimeThread()
@@ -2834,6 +2839,9 @@ proc settleWaiting(st: State, isWritten: bool) =
   ## answers are MODULE_ERROR (I82).
   st.writeOwed = false
   let waiting = move st.waiting
+  when defined(lcnTestHooks):
+    if isWritten and waiting.len > st.shared.mostSharedForTests.load:
+      st.shared.mostSharedForTests.store(waiting.len)
   for c in waiting:
     c.inst.awaitsWrite = false
     if not isWritten:
@@ -2875,6 +2883,9 @@ proc oweWrite(st: State) =
   if not st.writeOwed:
     st.writeOwed = true
     st.writeOwedSince = getMonoTime()
+    when defined(lcnTestHooks):
+      if st.boundOffForTests:
+        st.writeOwedSince = st.writeOwedSince + initDuration(minutes = 1)
 
 proc writeShared(st: State) =
   ## [G1397] The state write of a pass, if one is due.
@@ -17745,6 +17756,12 @@ proc handlerReturned(st: State, subscriber: string) {.gcsafe.} =
 when defined(lcnTestHooks):
   proc hello(st: State, ev: IoEvent) {.gcsafe.}
 
+  template holdForTests(done: untyped) =
+    ## Until `done`; a minute at most, so that a test ends with its own checks.
+    let last = getMonoTime() + initDuration(minutes = 1)
+    while not done and getMonoTime() < last:
+      sleep(1)
+
   proc transportHook(st: State, q: Request) =
     ## [4b-2 plan §4.1] `closeSessionsForTests`: the provider side closes every
     ## session of route `q.route` at once, so its handles lose their
@@ -17760,10 +17777,27 @@ when defined(lcnTestHooks):
     ## `holdHellosForTests`: Hellos wait unjudged while the hold is on; its end
     ## judges the ones still open, in order. `occupyForTests`: the Runtime
     ## thread does nothing else for `q.generation` milliseconds.
+    ## `shutdownInOnePassForTests`: it does nothing else until that hook's
+    ## messages are all there, or until `q.generation` releases have ended.
     case q.reason
     of "occupy":
       sleep(int(q.generation))
       q.reply.answer(Reply())
+    of "until-posted":
+      holdForTests(st.shared.onePassForTests.load)
+      # The write that this pass will owe comes at its end alone, also when the
+      # pass takes longer than the bound (G1397).
+      st.boundOffForTests = true
+    of "until-released":
+      let n = int(q.generation)
+      let began = getMonoTime()
+      # Always longer than that bound, as on a slow machine: a write in between
+      # shows on each one.
+      holdForTests(
+        st.shared.releasesForTests.load >= n and
+          getMonoTime() - began >= SharedWriteBound
+      )
+      st.boundOffForTests = false
     of "hold-hellos":
       st.holdHellos = q.generation != 0
       if not st.holdHellos:
@@ -21593,6 +21627,34 @@ when defined(lcnTestHooks):
     ## message, so what is sent meanwhile is handled in the same pass of its loop.
     discard
       e.call(Request(kind: rqTransportHook, reason: "occupy", generation: uint64(ms)))
+
+  proc changesInOneWriteForTests*(e: Engine): int =
+    ## [G1397] The most changes that one state write covered so far, of those that
+    ## waited for a shared one.
+    e.mostSharedForTests.load
+
+  proc shutdownInOnePassForTests*(e: Engine, ends: int) =
+    ## Test hook: requests the shutdown and returns at once. The pass of the
+    ## Runtime thread's loop that begins the stops also handles the next `ends`
+    ## ends of releases, and one state write covers them all, however slow the
+    ## machine is: the thread waits first until all three messages are posted, then
+    ## for those ends. Once per engine, as a shutdown is.
+    let ended = e.releasesForTests.load + ends
+    e.post(
+      Msg(
+        kind: mkRequest, request: Request(kind: rqTransportHook, reason: "until-posted")
+      )
+    )
+    e.post(Msg(kind: mkRequest, request: Request(kind: rqRequestShutdown)))
+    e.post(
+      Msg(
+        kind: mkRequest,
+        request: Request(
+          kind: rqTransportHook, reason: "until-released", generation: uint64(ended)
+        ),
+      )
+    )
+    e.onePassForTests.store(true)
 
   proc breakMemberCarrierForTests*(
       e: Engine, instance: string
