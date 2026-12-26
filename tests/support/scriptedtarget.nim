@@ -944,10 +944,11 @@ when defined(posix) or defined(windows):
       except CatchableError:
         discard
     let srv = tlsstream.serve(
-      "127.0.0.1", t.port, ctx, peer, signer, fastConfig(5_000), handler, reg
+      "127.0.0.1", 0, ctx, peer, signer, fastConfig(5_000), handler, reg
     ).valueOr:
       t.ready.store(true)
       return
+    t.port = srv.localPort
     t.ready.store(true)
     while not t.stopping.load:
       try:
@@ -1006,14 +1007,16 @@ when defined(posix) or defined(windows):
     t.establishes.open()
     t.tokens.open()
     t.cfgChan.send(wire)
-    t.port = freePort()
     try:
       createThread(t.thread, serverThread, t)
       t.started = true
     except ResourceExhaustedError:
-      t.started = false
+      t.ready.store(true)
     while not t.ready.load:
       sleep(5)
+    # Its own port from the start: one picked first and listened on later can be
+    # somebody else's by then.
+    doAssert t.port != 0, "the scripted target does not listen"
     t
 
   proc stopScriptedTarget*(t: ScriptedTarget) =
