@@ -661,6 +661,9 @@ type
     closesOpen: Atomic[int]
       ## [IMPL; G573] `closeAtTarget`'s calls without an outcome; written by
       ## the actor thread only
+    when defined(lcnTestHooks):
+      changesSeenForTests: Atomic[uint64] ## of the authority, acted on
+      reevaluationsForTests: Atomic[int] ## asked for, their answers not acted on
 
   RemoteSrc* = ptr RemoteSrcObj
 
@@ -1832,6 +1835,8 @@ proc reauthorizeOpenAssoc(r: RemoteSrc, st: var ActorState, a: OpenAssoc) =
   if a.authAsked or a.closed or a.exempt or not r.engineStarted:
     return
   a.authAsked = true
+  when defined(lcnTestHooks):
+    r.reevaluationsForTests += 1
   r.postEngine(
     EngineJob(
       openAssocId: a.id,
@@ -1855,6 +1860,8 @@ proc reauthorize(r: RemoteSrc, st: var ActorState, b: RemoteBindingObj) =
     )
     return
   b.authAsked = true
+  when defined(lcnTestHooks):
+    r.reevaluationsForTests += 1
   r.postEngine(
     EngineJob(
       bid: b.id,
@@ -5442,6 +5449,20 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
     answer(m.reply, SrcReply(ok: true))
   true
 
+proc handleNext(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
+  when defined(lcnTestHooks):
+    let kind = m.kind
+  result = r.handleMsg(st, m)
+  when defined(lcnTestHooks):
+    # After it, so that what it asked for is counted already.
+    case kind
+    of smAuthorityChanged:
+      r.changesSeenForTests += 1
+    of smReauthorized:
+      r.reevaluationsForTests -= 1
+    else:
+      discard
+
 proc actorMain(r: RemoteSrc) {.thread.} =
   defer:
     releasePerThread()
@@ -5450,14 +5471,14 @@ proc actorMain(r: RemoteSrc) {.thread.} =
     if st.hasActiveDeadlines():
       var (got, m) = r.inbox.tryRecv()
       if got:
-        if not r.handleMsg(st, m):
+        if not r.handleNext(st, m):
           return
       else:
         sleep(StopPollMs)
       r.tickDeadlines(st)
     else:
       var m = r.inbox.recv()
-      if not r.handleMsg(st, m):
+      if not r.handleNext(st, m):
         return
 
 # Outbound callbacks from RemoteSupervisor (supervision thread: NEVER block) -----------------
@@ -7262,6 +7283,13 @@ when defined(lcnTestHooks):
   proc authorityChangesForTests*(r: RemoteSrc): uint64 =
     ## [G574] How many changes of the authority `r` has heard of.
     r.authSeqAtomic.load(moAcquire)
+
+  proc reevaluatedForTests*(r: RemoteSrc): bool =
+    ## [G574] `r` has acted on each of them, and waits for no evaluation of a
+    ## binding or an association that one of them made it ask for, also when what
+    ## needed it is gone by now.
+    let changes = r.authorityChangesForTests
+    r.changesSeenForTests.load == changes and r.reevaluationsForTests.load == 0
 
 # Lifecycle ----------------------------------------------------------------------------------
 

@@ -17779,7 +17779,13 @@ when defined(lcnTestHooks):
     ## thread does nothing else for `q.generation` milliseconds.
     ## `shutdownInOnePassForTests`: it does nothing else until that hook's
     ## messages are all there, or until `q.generation` releases have ended.
+    ## `evaluationsForTests`: how many run, or wait for one that does.
     case q.reason
+    of "evaluations":
+      let n =
+        st.evals.len + st.openEvalQueue.len + st.reauthQueue.len + st.srcReauthQueue.len +
+        st.openReauthQueue.len
+      q.reply.answer(Reply(generation: uint64(n)))
     of "occupy":
       sleep(int(q.generation))
       q.reply.answer(Reply())
@@ -21627,6 +21633,11 @@ when defined(lcnTestHooks):
     ## message, so what is sent meanwhile is handled in the same pass of its loop.
     discard
       e.call(Request(kind: rqTransportHook, reason: "occupy", generation: uint64(ms)))
+
+  proc evaluationsForTests*(e: Engine): int =
+    ## Test hook: the evaluations that run now, those nobody waits for any more
+    ## included, and those that wait for a place.
+    int(e.call(Request(kind: rqTransportHook, reason: "evaluations")).generation)
 
   proc changesInOneWriteForTests*(e: Engine): int =
     ## [G1397] The most changes that one state write covered so far, of those that

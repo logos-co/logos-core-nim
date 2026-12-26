@@ -72,7 +72,6 @@ when defined(posix) or defined(windows):
   const
     RemoteUse = "remote-use"
     Grant = "g-open"
-    QuietMs = (when defined(windows): 500 else: 100) * Slow
 
   proc until(cond: proc(): bool, ms = 10_000 * Slow): bool =
     let dl = getMonoTime() + initDuration(milliseconds = ms)
@@ -395,20 +394,21 @@ when defined(posix) or defined(windows):
     ):
       result.add("the Runtime did not hear of the policy")
 
-  proc forgetSettled() =
-    ## Forgets the evaluations so far, once no other has come for a while. One
-    ## that a change overtakes is asked for again, also when what needed it is
+  proc forgetSettled(w: OpenWorld): seq[string] =
+    ## Forgets the questions so far, once no other can come of what was before:
+    ## one that a change overtakes is asked again, also when what needed it is
     ## gone by then, as the binding of the case before; and a change asks again
     ## for each route that an earlier case left, though its Runtime's enrolment
-    ## has ended.
-    var n = -1
-    var last = getMonoTime()
-    while (getMonoTime() - last).inMilliseconds < QuietMs:
-      let asked = received().len
-      if asked != n:
-        n = asked
-        last = getMonoTime()
-      sleep(5)
+    ## has ended. No clock tells: a worker that starts late asks late.
+    let (rsrc, src) = (w.p.srcRsrc, w.p.src)
+    if not until(
+      proc(): bool =
+        # The source part's once more: the end of one in the engine may have made
+        # it ask between the two.
+        rsrc.reevaluatedForTests and src.evaluationsForTests == 0 and
+          rsrc.reevaluatedForTests
+    ):
+      result.add("an evaluation asked for before is still under way")
     forget()
 
   proc openMoved*(
@@ -423,7 +423,7 @@ when defined(posix) or defined(windows):
         w.decide(rules)
       else:
         w.decide(allow(RemoteUse, o.consumer))
-    forgetSettled()
+    result.add w.forgetSettled()
     if o.connect(w.control.port) != Opt.some(ecOk):
       return @["the control connection was refused"]
     let established = w.establish(o, route)
@@ -466,11 +466,18 @@ when defined(posix) or defined(windows):
 
     if bad.len > 0:
       return bad
-    for each in ports:
-      let asks = received().countIt(
-          it.what == RemoteUse and it.consumer == consumer and it.port == each
-        )
-      expect asks == 1, "opening it asked " & $asks & " times for one of its addresses"
+    let questions = received()
+    for i, each in ports:
+      let asks = questions.countIt(
+        it.what == RemoteUse and it.consumer == consumer and it.port == each
+      )
+      expect asks == 1,
+        "opening it asked " & $asks & " times for the " & RemoteUse & " of its " &
+          ["Control", "invocation"][i] & " address, port " & $each &
+          "; all questions, in order: " &
+          questions.mapIt(it.what & " of " & it.consumer & ", port " & $it.port).join(
+            "; "
+          )
     if lost == laReleased:
       o.leave()
       expect o.call().alive, "the session ended with the binding"
