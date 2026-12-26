@@ -1332,8 +1332,9 @@ suite "run.persist: the changes of one pass share a state write during a shutdow
     e.shutdownInOnePassForTests(ends = n)
     check e.awaitShutdown().isOk
     check writesForTests() - writes < n
-    # Both changes of each instance waited for the same one.
-    check e.changesInOneWriteForTests >= 2 * n
+    # Both changes of each instance waited for the same one, and the `stopping` of
+    # the Module Loader, which nothing needs once the last of them is `unloaded`.
+    check e.changesInOneWriteForTests >= 2 * n + 1
     let all = e.changes[before ..^ 1]
     for i in 1 ..< all.len:
       check all[i].serial == all[i - 1].serial + 1

@@ -1078,6 +1078,11 @@ const
     ## Runtime thread still has messages to handle
   RevisionMask = 0xFFFF_FFFF'u64
 
+when defined(lcnTestHooks):
+  const HoldLimitForTests = initDuration(minutes = 1)
+    ## How long a test hook holds the Runtime thread at most, and so how much longer
+    ## a write owed meanwhile may wait (G1397).
+
 func hosted(x: Inst): bool =
   ## [R28; 4b-4 plan §2.15] The instance's strategy and placement, read from
   ## its accepted record: a Module Host realizes it.
@@ -2885,7 +2890,7 @@ proc oweWrite(st: State) =
     st.writeOwedSince = getMonoTime()
     when defined(lcnTestHooks):
       if st.boundOffForTests:
-        st.writeOwedSince = st.writeOwedSince + initDuration(minutes = 1)
+        st.writeOwedSince = st.writeOwedSince + HoldLimitForTests
 
 proc writeShared(st: State) =
   ## [G1397] The state write of a pass, if one is due.
@@ -17757,8 +17762,8 @@ when defined(lcnTestHooks):
   proc hello(st: State, ev: IoEvent) {.gcsafe.}
 
   template holdForTests(done: untyped) =
-    ## Until `done`; a minute at most, so that a test ends with its own checks.
-    let last = getMonoTime() + initDuration(minutes = 1)
+    ## Until `done`, or `HoldLimitForTests`, so that a test ends with its own checks.
+    let last = getMonoTime() + HoldLimitForTests
     while not done and getMonoTime() < last:
       sleep(1)
 
