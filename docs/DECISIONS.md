@@ -6172,6 +6172,38 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   the selected root.
 - **Status:** built for 0.7.0.
 
+### G1426 — lcn-node keeps the operator's own rules and settings in a file of the operator's
+- **Kind:** Decision (owner, 2026-12-26), for `lcn-node` · **Specs:** RUNTIME l.2640; CONFIGURATION l.144-145. Goes
+  with G160, G1382-G1384, G1393, G1425.
+- **What was wrong:** the configuration is the launcher's, and each start and upgrade sets it anew. A rule that the
+  operator had added was gone then. What a deny rule had refused was allowed again. The first launchers said nothing;
+  from `68669b7` of `lcn-node` a start named the rules that went.
+- **Decision:** `config/own-changes` in the data directory holds the operator's own lines, each a command of
+  `logosctl`: `policy add-rule`, or `daemon config module-config` with `--set` or `--patch-json`. With logosd stopped,
+  the launcher makes its configuration and has `logosctl` run the lines on it.
+- **Names:** every name that the launcher gave an instance means the present one. That is safe, since the Runtime
+  never gives a used name to another instance. The name of a module or an interface means this build's contract. Names
+  are read only where an option takes an instance, a module or a contract. The launcher's list of options is held to
+  `logosctl`'s own table when it is compiled.
+- **Versions:** a deny rule without a version becomes a rule for each version of the contract that has the method. An
+  allow rule is for the current version, and an upgrade names those that move to a new one. `lcn-node ctl` reads names
+  and versions in the same way.
+- **A line that names what this build does not have stops the start.** `logosctl` and logosd take most of these
+  without a word. All faults are named at once, and nothing is changed. One procedure checks for the start, for
+  `upgrade` (before it stops the node) and for `lcn-node changes`.
+- **A deny rule that is in the held configuration and not in the file is written into the file.** The line has to give
+  exactly that rule again, else the start stops and shows the rule. Other rules go, and are printed as lines. A line
+  that was taken out of the file is not taken over again.
+- **The launcher only appends:** it writes a new file and renames it over the old one, and reads again when the file
+  has changed meanwhile.
+- **Rights:** the file is 0600, and only its owner can write its directory, since whoever writes it decides who may do
+  what. Each start names the lines that give control of the Runtime. The values of settings are never printed.
+- **Grants issued by hand** to an instance that gets a new name are listed by `upgrade`, not carried over.
+- **Tests:** in `lcn-node`, `own_changes_check` ([IMPL-DECISION G1426]: names, versions, faults, from a rule to a line
+  and back, rights) and `launcher_check` 19, 20 and 23 to 29.
+- **Status:** built in `lcn-node` for 0.7.0, for the lines of the file. Not built yet: a setting that was changed on
+  the running node only, and not in the file, is not carried over an upgrade.
+
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
 - **Description:** a host shares an address space with module code, so what authority it may hold
@@ -23347,6 +23379,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1416 | A generated client is for one contract, and an interface's comes from the interface's description | IMPL | 5 |
 | G1417 | A route lease tries a refused resubscription again, and ends the subscription when the refusal stays | IMPL | 5 |
 | G1425 | A route carries the contract it selected, and no interface which that contract implements | Reading | 5 |
+| G1426 | lcn-node keeps the operator's own rules and settings in a file of the operator's | Owner | 5 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1451 | `blockchain_module` v4 and its two public interfaces | Owner | 11 |
 | G1452 | What `send_transaction` checks, and what the operator must set | IMPL | 11 |
