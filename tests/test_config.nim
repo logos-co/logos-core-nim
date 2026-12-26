@@ -1344,14 +1344,18 @@ suite "cfg.sources: configuration state across restarts (CONFIG §4, §7; G141; 
     check e.start("t1").tryGet.state == msReady
     e.finish()
     let other = tunerValue("b", pad = 8_388_500)
-    # [I245] The offline reader refuses what the start refuses.
-    let read = showState(
-      dir,
-      held = [
-        HeldValue(instance: "t1", declaration: Opt.some(tunerDeclBytes()), value: other)
-      ],
-    )
-    check read.isErr and read.error.code == ecModule and "t1" in read.error.message
+    # [I245] The offline reader says that the start is refused.
+    let read =
+      showState(
+        dir,
+        Opt.some("t1"),
+        [
+          HeldValue(
+            instance: "t1", declaration: Opt.some(tunerDeclBytes()), value: other
+          )
+        ],
+      ).tryGet[0].provided.get
+    check read.kind == pkRefused and "t1" in read.refusal
     e = storeEngine(dir)
     let r = e.boot(@[tunerAt("t1", tunerAccepted(provisioned = Opt.some(other)))])
     check r.isErr and r.error.code == ecModule and "t1" in r.error.message

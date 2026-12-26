@@ -72,22 +72,28 @@ type
     value*: seq[byte]
 
   ProvidedKind* = enum
-    ## [I245] What a start makes of a provided value. One that is not a
-    ## complete value of its declaration, or that it cannot stage, refuses the
-    ## start, and `showState`.
-    pkAccepted = "accepted" ## a value of the instance's own declaration
+    ## [I245] What a start makes of a provided value.
+    pkAccepted = "accepted"
+      ## a value of the instance's own declaration. A start that leaves a static
+      ## instance out for another reason than its configuration stages nothing;
+      ## the store does not show that
     pkOtherDeclaration = "other-declaration"
       ## the entry declares another configuration than the instance has, so no
-      ## root compares: a start refuses a dynamic instance for it, and leaves a
-      ## static one's records as they are
+      ## root compares: a start leaves a static instance's records as they are,
+      ## and is refused for any other one, and for an entry that names a package
+      ## where the instance has none, or the reverse
     pkNoDeclaration = "no-declaration"
       ## the instance's package has not supplied its declaration yet
+    pkRefused = "refused"
+      ## a start is refused for this value (`ProvidedValue.refusal`). An answer
+      ## and no failure: who corrects the configuration reads the store first
 
   ProvidedValue* = object
     kind*: ProvidedKind
     valueRoot*: Opt[Digest]
       ## with `pkAccepted`: a start stages the value when this differs from
       ## `ShownConfiguration.lastProvisioned`
+    refusal*: string ## with `pkRefused`: why, naming the instance
 
   ShownRecord* = object ## [I245] One configuration record as stored.
     valueRoot*: Digest
@@ -263,25 +269,24 @@ proc shown(s: ConfigState, r: ValueRecord, values: bool): ShownRecord =
         Opt.none(seq[byte]),
   )
 
-proc shownConfiguration(
-    o: Opened, x: StoredInstance, values: bool
-): Result[Opt[ShownConfiguration], StateError] =
+proc restored(o: Opened, x: StoredInstance): Result[Opt[ConfigState], StateError] =
   ## [SPEC CONFIG §4 l.142-146; §7] The records as a start restores them
   ## (`engine.restoreConfigs`), refused where it refuses: a missing record,
   ## or one that does not hold the binding the instance names, is not the
-  ## absence of a configuration.
+  ## absence of a configuration. The caller releases them.
   if x.record.configuration.isNone:
-    return ok(Opt.none(ShownConfiguration))
+    return ok(Opt.none(ConfigState))
   let what = "the configuration of instance " & x.instance
   let data = o.store.getSide(ConfigSide, x.instance).valueOr:
     return err(stateError(ecModule, what & " cannot be read: " & error))
   if data.isNone:
     return err(stateError(ecModule, what & " is missing"))
-  var s = configOf(data.get, x.record.configuration.get).valueOr:
+  let s = configOf(data.get, x.record.configuration.get).valueOr:
     return err(stateError(ecModule, what & " cannot be restored: " & error))
-  defer:
-    s.release()
-  var c = ShownConfiguration(
+  ok(Opt.some(s))
+
+proc shownConfiguration(s: ConfigState, values: bool): ShownConfiguration =
+  result = ShownConfiguration(
     root: s.binding.root,
     commitment: s.binding.commitment,
     stateRevision: s.revision,
@@ -289,10 +294,9 @@ proc shownConfiguration(
     lastProvisioned: s.lastProvisioned,
   )
   if s.current.isSome:
-    c.current = Opt.some(s.shown(s.current.get, values))
+    result.current = Opt.some(s.shown(s.current.get, values))
   if s.staged.isSome:
-    c.staged = Opt.some(s.shown(s.staged.get, values))
-  ok(Opt.some(c))
+    result.staged = Opt.some(s.shown(s.staged.get, values))
 
 proc shownSettings(
     o: Opened, x: StoredInstance
@@ -308,56 +312,79 @@ proc shownSettings(
   ok(Opt.some(s))
 
 proc providedValue(
-    o: Opened, x: StoredInstance, h: HeldValue, depth: int
-): Result[ProvidedValue, StateError] =
+    x: StoredInstance, records: Opt[ConfigState], h: HeldValue, depth: int
+): ProvidedValue =
   ## [G141] What `engine.reprovision` makes of `h` at the next start, its two
-  ## refusals to stage a value included.
-  let what = "the provisioned configuration of instance " & x.instance
+  ## refusals to stage a value included. `records`: the instance's, restored.
+  template refused(why: string): ProvidedValue =
+    ProvidedValue(
+      kind: pkRefused,
+      refusal: "the provisioned configuration of instance " & x.instance & why,
+    )
+
   let packaged = x.packagePin.isSome
-  var given = Opt.none(Digest)
+  var root: Digest
   if h.declaration.isSome:
     let a = acceptConfiguration(h.declaration.get, Opt.some(h.value), depth).valueOr:
-      return err(stateError(ecInvalidParams, what & ": " & error))
+      return refused(": " & error)
     if packaged or x.record.configuration != Opt.some(a.digest):
-      return ok(ProvidedValue(kind: pkOtherDeclaration))
-    given = Opt.some(a.provisioned.get.valueRoot)
+      return ProvidedValue(kind: pkOtherDeclaration)
+    root = a.provisioned.get.valueRoot
   elif not packaged:
-    return ok(ProvidedValue(kind: pkOtherDeclaration))
+    return ProvidedValue(kind: pkOtherDeclaration)
   elif x.packageSelection.isNone:
-    return ok(ProvidedValue(kind: pkNoDeclaration))
-  elif x.record.configuration.isNone:
-    return
-      err(stateError(ecInvalidParams, what & ": its package declares no configuration"))
-  let data = o.store.getSide(ConfigSide, x.instance).valueOr:
-    return err(stateError(ecModule, what & ": the store cannot be read: " & error))
-  if data.isNone:
-    return err(stateError(ecModule, what & ": its stored declaration is missing"))
-  var s = configOf(data.get, x.record.configuration.get).valueOr:
-    return err(stateError(ecModule, what & ": " & error))
-  defer:
-    s.release()
-  if given.isNone:
-    let root = checkValue(
+    return ProvidedValue(kind: pkNoDeclaration)
+  if records.isNone:
+    return refused(": its package declares no configuration")
+  let s = records.get
+  if h.declaration.isNone:
+    root = checkValue(
       s.binding.digest, s.binding.document, s.binding.root,
       s.binding.commitment.subtreeRoot, h.value, depth,
     ).valueOr:
-      return err(
-        stateError(
-          ecInvalidParams, what & " is not a complete value of " & s.binding.root
-        )
-      )
-    given = Opt.some(root)
-  if s.lastProvisioned != given:
+      return refused(" is not a complete value of " & s.binding.root)
+  if s.lastProvisioned != Opt.some(root):
     if not s.canMutate:
-      return
-        err(stateError(ecModule, what & ": the configuration revision is exhausted"))
+      return refused(": the configuration revision is exhausted")
     let blob = newBlob(h.value)
-    let fits = s.withStaged(blob, given.get, pvProtectedProvisioning).admissible
+    let fits = s.withStaged(blob, root, pvProtectedProvisioning).admissible
     drop(blob)
     if not fits:
-      return
-        err(stateError(ecModule, what & " would not fit a get_configuration response"))
-  ok(ProvidedValue(kind: pkAccepted, valueRoot: given))
+      return refused(" would not fit a get_configuration response")
+  ProvidedValue(kind: pkAccepted, valueRoot: Opt.some(root))
+
+proc shownInstance(
+    o: Opened, x: StoredInstance, held: openArray[HeldValue], values: bool, depth: int
+): Result[ShownInstance, StateError] =
+  let settings = ?o.shownSettings(x)
+  var records = ?o.restored(x)
+  defer:
+    if records.isSome:
+      records.get.release()
+  var s = ShownInstance(
+    instance: x.instance,
+    module: x.record.module,
+    created: x.created,
+    stateAssignment: x.record.stateAssignment,
+    package: x.packagePin,
+    packageResolved: x.packageSelection.isSome,
+    settings: settings,
+  )
+  if records.isSome:
+    s.configuration = Opt.some(records.get.shownConfiguration(values))
+  if x.providerId.len > 0:
+    s.provider = Opt.some(
+      ShownProvider(
+        id: x.providerId,
+        primaryContract: x.record.primaryContract,
+        implements: x.record.implements,
+        extends: x.record.extends,
+      )
+    )
+  for h in held:
+    if h.instance == x.instance:
+      s.provided = Opt.some(x.providedValue(records, h, depth))
+  ok(s)
 
 proc showState*(
     storeDir: string,
@@ -370,7 +397,8 @@ proc showState*(
   ## records and provider record, and the root of what `held` provides for
   ## them. The values themselves only for a named instance: one may have
   ## 8 MiB. Where a start refuses an instance's records, this fails and names
-  ## it. Nothing is written.
+  ## it; a value of `held` that a start refuses is an answer (`pkRefused`), the
+  ## other instances' answers with it. Nothing is written.
   ##
   ## [SPEC CONFIG l.268] Reading is the act of who may read the store; it
   ## authorizes nothing for a replacement instance.
@@ -381,32 +409,7 @@ proc showState*(
   for x in o.snap.instances:
     if instance.isSome and x.instance != instance.get:
       continue
-    let
-      settings = ?o.shownSettings(x)
-      configuration = ?o.shownConfiguration(x, values = instance.isSome)
-    var s = ShownInstance(
-      instance: x.instance,
-      module: x.record.module,
-      created: x.created,
-      stateAssignment: x.record.stateAssignment,
-      package: x.packagePin,
-      packageResolved: x.packageSelection.isSome,
-      settings: settings,
-      configuration: configuration,
-    )
-    if x.providerId.len > 0:
-      s.provider = Opt.some(
-        ShownProvider(
-          id: x.providerId,
-          primaryContract: x.record.primaryContract,
-          implements: x.record.implements,
-          extends: x.record.extends,
-        )
-      )
-    for h in held:
-      if h.instance == x.instance:
-        s.provided = Opt.some(?o.providedValue(x, h, depth))
-    found.add(s)
+    found.add(?o.shownInstance(x, held, values = instance.isSome, depth))
   if instance.isSome and found.len == 0:
     for r in o.snap.retired:
       if r.instance == instance.get:

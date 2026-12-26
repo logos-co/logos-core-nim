@@ -625,35 +625,64 @@ suite "run.state: offline state show (I245)":
       checkpoint h.instance
       let x = given(h).tryGet
       check x.provided.get.kind == kind and x.provided.get.valueRoot.isNone
-    # What a start refuses.
-    for h in [
-      heldTuner("t", @[0x01'u8]),
-      HeldValue(instance: "ready", value: @[0x01'u8]),
-      HeldValue(instance: "plain", value: same),
+    # What a start refuses is an answer too, with the reason.
+    proc refusal(h: HeldValue): string =
+      let p = given(h).tryGet.provided.get
+      if p.kind == pkRefused and p.valueRoot.isNone: p.refusal else: ""
+
+    for (h, why) in [
+      (heldTuner("t", @[0x01'u8]), "is not a complete value of"),
+      (HeldValue(instance: "ready", value: @[0x01'u8]), "is not a complete value of"),
+      (HeldValue(instance: "plain", value: same), "declares no configuration"),
     ]:
-      checkpoint h.instance
-      let r = given(h)
-      check r.isErr and r.error.code == ecInvalidParams
-      check "instance " & h.instance in r.error.message
+      checkpoint h.instance & ": " & h.refusal
+      check "instance " & h.instance in h.refusal and why in h.refusal
     # A value that a start cannot stage: no revision is left, or it does not fit
     # beside the current one. One that is already accepted needs neither.
     var s = tuned.initialState
     s.revision = high(uint64) - s.headroom
     putConfig(base, "t", s)
-    let worn = given(heldTuner("t", other))
-    check worn.isErr and worn.error.code == ecModule
-    check "instance t" in worn.error.message and "is exhausted" in worn.error.message
+    let worn = heldTuner("t", other).refusal
+    check "instance t" in worn and "is exhausted" in worn
     check given(heldTuner("t", same)).tryGet.provided.get.valueRoot == last
     let (big, bigger) =
       (tunerValue("a", pad = 8_388_500), tunerValue("b", pad = 8_388_500))
     s = tunerAccepted(provisioned = Opt.some(big)).initialState
     s.promote()
     putConfig(base, "t", s)
-    let wide = given(heldTuner("t", bigger))
-    check wide.isErr and wide.error.code == ecModule
-    check "instance t" in wide.error.message and "would not fit" in wide.error.message
-    check given(heldTuner("t", big)).isOk
+    let wide = heldTuner("t", bigger).refusal
+    check "instance t" in wide and "would not fit" in wide
+    check given(heldTuner("t", big)).tryGet.provided.get.kind == pkAccepted
     # A value for an instance that the store does not have says nothing here.
     check showState(storeOf(base), held = [heldTuner("later", same)]).tryGet.allIt(
       it.provided.isNone
     )
+
+  test "[IMPL] [I245] a held value that a start refuses leaves the other instances' answers whole; a fault of the store is still a failure":
+    let base = freshBase()
+    writeStore(base, @[tunedInstance("bad", 1), tunedInstance("good", 2)], @[])
+    for id in ["bad", "good"]:
+      var s = tuned.initialState
+      putConfig(base, id, s)
+    let value = tunerValue("file")
+    let last = Opt.some(tuned.provisioned.get.valueRoot)
+    let held = [heldTuner("bad", @[0x01'u8]), heldTuner("good", value)]
+    let xs = showState(storeOf(base), held = held).tryGet
+    check xs.mapIt(it.instance) == @["bad", "good"]
+    let (bad, good) = (xs.named("bad"), xs.named("good"))
+    check bad.provided.get.kind == pkRefused and bad.provided.get.valueRoot.isNone
+    check "instance bad" in bad.provided.get.refusal
+    # What the store holds of it is there all the same: the old value can be read.
+    check bad.configuration.get.lastProvisioned == last
+    let named = showState(storeOf(base), Opt.some("bad"), held).tryGet[0]
+    check named.configuration.get.staged.get.value == Opt.some(value)
+    check good.provided.get.kind == pkAccepted and good.provided.get.valueRoot == last
+    check good.provided.get.refusal.len == 0
+    # The store's own fault, with either value held.
+    var (st, _) = openStore(storeOf(base)).tryGet
+    st.putSide(ConfigSide, "bad", [0x01'u8]).tryGet
+    st.close()
+    for h in [held[0], heldTuner("bad", value)]:
+      let r = showState(storeOf(base), held = [h])
+      check r.isErr and r.error.code == ecModule
+      check "configuration of instance bad" in r.error.message
