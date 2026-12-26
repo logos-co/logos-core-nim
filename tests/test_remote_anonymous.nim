@@ -1102,11 +1102,13 @@ when defined(posix) or defined(windows):
       # Channel 19 answers with its caller's id, which is longer than a label
       # may be: the answer the call waited for is the kit's refusal of it.
       check waiting.answerOf(running) == Opt.some(ecModule)
+      # A call's end counts when the Runtime hears of it, which can be after its
+      # caller has the answer. The clock stands still until it heard of all.
+      check until(f.e.asyncCallsForTests == 0)
+      check f.admissions == 5
       clk.advance(59_000)
       check f.admissions == 5
-      # A call's end counts when the Runtime hears of it, a moment after its
-      # answer came: more than idle_ms from there.
-      clk.advance(61_000)
+      clk.advance(1_500)
       check until(f.admissions == 0)
       for k in [calling, hearing, waiting, speaking]:
         waitFor k.leg.closeWait()
