@@ -587,7 +587,7 @@ when defined(windows):
         check runCmdOk("icacls " & quoteShell(parent) & " /setowner *S-1-5-32-544")
         check checkEndpointBase(base).isOk
 
-    test "[TRN-0353] [IMPL-DECISION G1466] the root of a second drive as Windows formats it is no obstacle; more rights there are, and so is the folder behind a letter of subst":
+    test "[TRN-0353] [IMPL-DECISION G1466] the root of a second drive as Windows formats it is no obstacle; more rights there are, and so are the folder behind a letter of subst and those above it":
       proc freeLetter(): string =
         for c in countdown('Z', 'H'):
           if not dirExists(c & ":\\"):
@@ -599,7 +599,9 @@ when defined(windows):
       # all but delete-child and the rights to change the security.
       let modify = "(A;;0x1301bf;;;AU)"
       block: # A letter of `subst` names a plain folder, which others could rename here.
-        let folder = work / "behind"
+        let above = work / "above"
+        let folder = above / "behind"
+        createDir(above)
         createDir(folder)
         createDir(folder / "b")
         check protectEndpointBase(folder / "b").isOk
@@ -614,6 +616,19 @@ when defined(windows):
         check r.isErr
         if r.isErr:
           check letter & "\\ is writable by others" in r.error.msg
+        # So could they the folder above it, which the letter hides.
+        setDacl(folder, "D:P" & mine)
+        setDacl(above, "D:P" & mine & modify)
+        let hidden = checkEndpointBase(letter & "\\b")
+        check hidden.isErr
+        if hidden.isErr:
+          check letter & "\\ stands for " in hidden.error.msg
+          check "\\above\\behind: " in hidden.error.msg
+          check "\\above is writable by others" in hidden.error.msg
+        check runCmdOk("subst " & letter & " /D")
+        # A letter for a whole drive names its root.
+        check runCmdOk("subst " & letter & " " & epBase[0 .. 1] & "\\")
+        check checkEndpointBase(letter & epBase[2 .. ^1]).isOk
 
       if not runCmdOk("net session"):
         skip() # only an elevated process can make a drive
@@ -636,6 +651,7 @@ when defined(windows):
         # A run that is killed here leaves the drive, until a restart or `detach vdisk`.
         defer:
           discard diskpart(select, "detach vdisk")
+          check not dirExists(letter & "\\")
           removeFile(disk)
         let made = diskpart(
           "create vdisk file=\"" & disk & "\" maximum=200 type=expandable",
@@ -653,6 +669,19 @@ when defined(windows):
           createDir(root & "b")
           check protectEndpointBase(root & "b").isOk
           check checkEndpointBase(root & "b").isOk # with the rights Windows gave
+          # What somebody copied there has the drive's list, until its user runs the two
+          # commands of a refusal. After them the folders below only inherit theirs.
+          let copied = root & "copied"
+          createDir(copied)
+          createDir(copied / "state")
+          check ensurePrivateDir(copied / "state").isErr
+          check runCmdOk("icacls " & quoteShell(copied) & " /reset /T /Q")
+          check runCmdOk(
+            "icacls " & quoteShell(copied) & " /inheritance:r /grant:r \"*" & selfSid() &
+              ":(OI)(CI)F\""
+          )
+          check ensurePrivateDir(copied / "state").isOk
+          check checkEndpointBase(copied / "state").isOk
           setDacl(root, "D:P" & mine & modify)
           check checkEndpointBase(root & "b").isOk
           for more in ["0x40", "WD", "WO", "FA"]:

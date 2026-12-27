@@ -20460,7 +20460,8 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **What was wrong:** Windows formats a second drive with the right "Modify" for every signed-in user at its root. That has the
   right to delete the root itself, though not the entries below it (delete-child), nor to change its security. The check of the
   folders above counted the right, so it refused every private folder, store, endpoint base and file of rules on such a drive,
-  whatever the folders below the root allowed. People who moved their profile to a second drive are among those it met.
+  whatever the folders below the root allowed. People who moved their profile to a second drive are among those it met, and people
+  who copied a session there: once they closed its folder, those below inherit their lists, so the check goes up to the root.
 - **Measured (Windows 11, a new NTFS volume, as an administrator with every right):** a rename of the root by path or by an open
   handle fails with ERROR_ACCESS_DENIED, a delete with ERROR_DIR_NOT_EMPTY (Windows keeps a folder of its own there), and the
   root is there after each. The same calls rename and delete a plain folder on that volume.
@@ -20473,10 +20474,11 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **What "Modify" gives there beside it:** to add files and folders, and to write attributes. Neither was ever counted for a
   folder above. The attribute that changes what a name means is a folder's case flag: Windows refuses it at the root, to an
   administrator since the root is not empty, and to a user without those rights with ERROR_ACCESS_DENIED (tried on such a drive).
-- **Known:** for a path below a letter of `subst`, the folders above the one behind the letter are not looked at, so nothing says
-  whether others may change them. Such a letter belongs to the user's own session.
-- **Status:** built for 0.7.0. **Tests:** `test_windows_profile` (a letter of `subst`; on an elevated run, a volume that the test
-  makes and removes).
+- **A letter that is no root:** it hid the folders above the one that it stands for. The check now goes on from the real folder up
+  to its volume's root, and the refusal names both. A letter for a share of the network passes as before: the folders above a
+  share are its server's. A place for endpoints or for a file of rules on one was refused before that already.
+- **Status:** built for 0.7.0. **Tests:** `test_windows_profile` (letters of `subst`; on an elevated run, a volume that the test
+  makes and removes, with a folder that was copied to it).
 
 ### G745 — A host that cannot drop SeBackup and SeRestore does not start (amends G332)
 - **Kind:** IMPL · **Specs:** TRANSPORT l.1154-1156 through G332.

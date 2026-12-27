@@ -2030,35 +2030,11 @@ static int is_volume_root(HANDLE h) {
   return n == 1 && name[0] == L'\\';
 }
 
-int lcn_win_check_ancestors(const char *path, int check_leaf_write, char *errbuf,
-                            int errcap) {
-  WCHAR wpath[1024];
-  int r = utf8_to_wide(path, wpath, (int)(sizeof wpath / sizeof wpath[0]));
-  if (r < 0) {
-    set_err(errbuf, errcap, "invalid UTF-8 path");
-    return r;
-  }
-  WCHAR full[2048];
-  DWORD fn = GetFullPathNameW(wpath, (DWORD)(sizeof full / sizeof full[0]), full, NULL);
-  if (fn == 0 || fn >= (DWORD)(sizeof full / sizeof full[0])) {
-    set_err(errbuf, errcap, "GetFullPathNameW failed");
-    return -EINVAL;
-  }
-  /* Trim trailing backslashes except root like C:\ */
-  size_t flen = wcslen(full);
-  while (flen > 3 && (full[flen - 1] == L'\\' || full[flen - 1] == L'/')) {
-    full[--flen] = L'\0';
-  }
-  /* Reject UNC paths (network shares) */
-  if (flen >= 2 && full[0] == L'\\' && full[1] == L'\\') {
-    set_err(errbuf, errcap, "UNC/network paths are not supported");
-    return -EACCES;
-  }
-  if (flen < 3 || full[1] != L':' || full[2] != L'\\') {
-    set_err(errbuf, errcap, "path must be a local drive path");
-    return -EINVAL;
-  }
-
+/* The folders of `full`, from the top of its letter down to itself. `top_is_root`: that top is
+   the root of a volume. */
+static int check_folders(const WCHAR *full, int check_leaf_write, int *top_is_root,
+                         char *errbuf, int errcap) {
+  *top_is_root = 0;
   /* Collect ancestors from leaf up to root */
   WCHAR parts[48][2048];
   int count = 0;
@@ -2084,7 +2060,7 @@ int lcn_win_check_ancestors(const char *path, int check_leaf_write, char *errbuf
   }
 
   PSID self_sid = NULL, sys_sid = NULL, adm_sid = NULL, ti_sid = NULL;
-  r = get_self_sid(&self_sid, NULL, 0);
+  int r = get_self_sid(&self_sid, NULL, 0);
   if (r < 0) {
     set_err(errbuf, errcap, "cannot read current user SID");
     return r;
@@ -2132,6 +2108,7 @@ int lcn_win_check_ancestors(const char *path, int check_leaf_write, char *errbuf
       break;
     }
     int is_root = is_volume_root(h);
+    if (idx == count - 1) *top_is_root = is_root;
     PSID owner = NULL;
     PACL dacl = NULL;
     PSECURITY_DESCRIPTOR psd = NULL;
@@ -2208,6 +2185,71 @@ int lcn_win_check_ancestors(const char *path, int check_leaf_write, char *errbuf
   if (adm_sid) LocalFree(adm_sid);
   if (ti_sid) LocalFree(ti_sid);
   return rc;
+}
+
+int lcn_win_check_ancestors(const char *path, int check_leaf_write, char *errbuf,
+                            int errcap) {
+  WCHAR wpath[1024];
+  int r = utf8_to_wide(path, wpath, (int)(sizeof wpath / sizeof wpath[0]));
+  if (r < 0) {
+    set_err(errbuf, errcap, "invalid UTF-8 path");
+    return r;
+  }
+  WCHAR full[2048];
+  DWORD fn = GetFullPathNameW(wpath, (DWORD)(sizeof full / sizeof full[0]), full, NULL);
+  if (fn == 0 || fn >= (DWORD)(sizeof full / sizeof full[0])) {
+    set_err(errbuf, errcap, "GetFullPathNameW failed");
+    return -EINVAL;
+  }
+  /* Trim trailing backslashes except root like C:\ */
+  size_t flen = wcslen(full);
+  while (flen > 3 && (full[flen - 1] == L'\\' || full[flen - 1] == L'/')) {
+    full[--flen] = L'\0';
+  }
+  /* Reject UNC paths (network shares) */
+  if (flen >= 2 && full[0] == L'\\' && full[1] == L'\\') {
+    set_err(errbuf, errcap, "UNC/network paths are not supported");
+    return -EACCES;
+  }
+  if (flen < 3 || full[1] != L':' || full[2] != L'\\') {
+    set_err(errbuf, errcap, "path must be a local drive path");
+    return -EINVAL;
+  }
+
+  int top_is_root = 0;
+  r = check_folders(full, check_leaf_write, &top_is_root, errbuf, errcap);
+  if (r < 0 || top_is_root) return r;
+
+  /* [G1466] The letter names a folder, as one of `subst` does: on above that folder. */
+  WCHAR top[4] = {full[0], L':', L'\\', L'\0'};
+  WCHAR behind[2048];
+  HANDLE h = open_nofollow_w(top, FILE_READ_ATTRIBUTES);
+  DWORD n = 0;
+  if (h != INVALID_HANDLE_VALUE) {
+    n = GetFinalPathNameByHandleW(h, behind, (DWORD)(sizeof behind / sizeof behind[0]),
+                                  FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+  }
+  if (n == 0 || n >= (DWORD)(sizeof behind / sizeof behind[0]) || n < 7 ||
+      wcsncmp(behind, L"\\\\?\\", 4) != 0) {
+    set_err(errbuf, errcap, "%c:\\ is not the root of a drive, and its folder is not known",
+            (char)full[0]);
+    return -EACCES;
+  }
+  /* The folders above a share are its server's, and a letter for one was never asked. */
+  if (wcsncmp(behind + 4, L"UNC\\", 4) == 0) return 0;
+  char why[512] = "";
+  r = check_folders(behind + 4, 0, &top_is_root, why, (int)sizeof why);
+  if (r == 0 && !top_is_root) {
+    snprintf(why, sizeof why, "it is on no drive");
+    r = -EACCES;
+  }
+  if (r < 0) {
+    char u8[512] = "";
+    wide_to_utf8(behind + 4, u8, (int)sizeof u8);
+    set_err(errbuf, errcap, "%c:\\ stands for %s: %s", (char)full[0], u8, why);
+  }
+  return r;
 }
 
 int lcn_win_delete_file(const char *path) {
