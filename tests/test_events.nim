@@ -1363,6 +1363,20 @@ suite "run.events: queued delivery (INTERFACE §2.5 l.1402-1408, l.1472-1473; G1
     h.release()
     e.finish()
 
+  test "a registration after a release says that, not that one is there already [IMPL]":
+    var ends: Ends
+    var taken, closed: SubscriptionEndSlot
+    check toResult(taken.register(onSubEnd, addr ends)).code == ecOk
+    let second = taken.register(onSubEnd, addr ends)
+    check second.code == CErrorCode(ord(ecInvalidParams))
+    check "already registered" in $second.message
+    closed.suppress()
+    let late = closed.register(onSubEnd, addr ends)
+    check late.code == CErrorCode(ord(ecInvalidParams))
+    check "already registered" notin $late.message
+    check "released" in $late.message
+    check not closed.installed
+
 when declared(caParity):
   proc evaluations(what: string): int =
     received().countIt(it.what == what)
@@ -1545,20 +1559,6 @@ when declared(caParity):
       setReportDelayForTests(0)
       setScript()
       e.finish()
-
-    test "a registration after a release says that, not that one is there already [IMPL]":
-      var ends: Ends
-      var taken, closed: SubscriptionEndSlot
-      check toResult(taken.register(onSubEnd, addr ends)).code == ecOk
-      let second = taken.register(onSubEnd, addr ends)
-      check second.code == CErrorCode(ord(ecInvalidParams))
-      check "already registered" in $second.message
-      closed.suppress()
-      let late = closed.register(onSubEnd, addr ends)
-      check late.code == CErrorCode(ord(ecInvalidParams))
-      check "already registered" notin $late.message
-      check "released" in $late.message
-      check not closed.installed
 
     test "releasing a route handle from its own observe_subscription_end or event handler does not deadlock [IMPL]":
       type SelfRelCtx = object
