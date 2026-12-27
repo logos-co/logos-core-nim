@@ -8,7 +8,9 @@
 ## modes and locks need POSIX semantics). `holder_module` records the state
 ## directory it is given and appends to `inits` there.
 
-import std/[algorithm, atomics, monotimes, os, sequtils, strutils, times, typedthreads]
+import
+  std/
+    [algorithm, atomics, monotimes, os, osproc, sequtils, strutils, times, typedthreads]
 when defined(posix):
   import std/posix
 elif defined(windows):
@@ -170,6 +172,30 @@ proc writeHosted(base: string, intent: Intent, soloHosted = false) =
       ],
     ),
   )
+
+proc makeByHand(workDir, lock: string) =
+  ## The commands that HOST-CONFIG.md gives a person once no Module Host runs.
+  let hosts = workDir / "hosts"
+  proc ran(command: string) =
+    let (output, code) = execCmdEx(
+      when defined(windows):
+        "cmd /c " & command
+      else:
+        "umask 022; " & command
+    )
+    doAssert code == 0, command & ": " & output
+
+  when defined(windows):
+    if not dirExists(hosts):
+      ran("mkdir \"" & hosts & "\"")
+      ran(
+        "icacls \"" & hosts &
+          "\" /inheritance:r /grant:r \"%USERDOMAIN%\\%USERNAME%:(OI)(CI)F\""
+      )
+    ran("type nul > \"" & lock & "\"")
+  else:
+    ran("mkdir -p -m 700 \"" & hosts & "\"")
+    ran("(umask 077; : > \"" & lock & "\")")
 
 proc xferOn(base, instance: string): Opt[XferRecord] =
   ## `instance`'s `xfer` record, read from the files without the store lock
@@ -708,9 +734,7 @@ suite "run.transfer: a replacement instance filled by move (I96; RUNTIME l.3411-
       check dirExists(stateOf(base, "a-state"))
       check not dirExists(stateOf(base, "b-state"))
       e.finish()
-      # What HOST-CONFIG.md tells a person to do once no Module Host runs.
-      createDir(base / "work" / "hosts")
-      writeFile(lockPath(base / "work", "a"), "")
+      makeByHand(base / "work", lockPath(base / "work", "a"))
       e = openAt(base)
       check e.boot(
         @[BootstrapInstance(instance: "b", record: holder("b-state"))], @[mv("a", "b")]

@@ -3728,6 +3728,13 @@ proc groupCreationAllows(st: State, g: GroupHost, cur: HostGroupDef, x: Inst): b
     x.record.module, packageBacked, signerKeyOf(x), @(x.record.artifact.hash)
   )
 
+proc unconfirmed(st: State, locks: openArray[string]): seq[string] =
+  ## The locks of `locks`, basenames, that are held, or whose file is missing: neither
+  ## says that the Module Host has ended.
+  for lk in locks:
+    if not lockExistsAndFree(groupLockPath(st.cfg.workDir, lk)):
+      result.add(lk)
+
 proc pruneGroupHosts(st: State, x: Inst): bool =
   ## [C3-C7] Drops confirmed former GroupHosts and prunes their persisted
   ## `grp-<uuid>.lock` basenames from `x.groupLocks`. Returns true if
@@ -6955,15 +6962,17 @@ proc realizeThroughLoader(st: State, a: Attempt) =
         )
         fail("the Module Host restart lock cannot be made")
       a.groupLockName = lockName
-      let hadLock = lockName in x.groupLocks
+      let hadLocks = x.groupLocks
       let hadHosted = x.groupHosted
-      if not hadLock:
+      # An earlier attempt that never had a host left a name: its file is free, and the
+      # list would grow with each attempt.
+      x.groupLocks = st.unconfirmed(hadLocks)
+      if lockName notin x.groupLocks:
         x.groupLocks.add(lockName)
       x.groupHosted = true
       let w = st.persist()
       if w.isErr:
-        if not hadLock:
-          x.groupLocks.setLen(x.groupLocks.len - 1)
+        x.groupLocks = hadLocks
         x.groupHosted = hadHosted
         st.storeFailure(w.error)
         fail(NotPersisted)

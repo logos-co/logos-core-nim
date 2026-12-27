@@ -2311,11 +2311,43 @@ removes the file before its initialization.
 | `copy`: more than `max_bytes`, 1,000,000 entries or 64 levels, or too little free space | `LOGOS_ERR_MODULE` |
 | The store cannot be written, a `copy` cannot read or write a file (the staging directory is removed), or the rename fails | `LOGOS_ERR_MODULE` |
 
-A restart lock file that is missing was lost, or an older version never made it. The Runtime cannot tell
-whether a Module Host of `a` still runs, so a person has to: look for `logos-module-host`, or the host
-program that `a` is assigned, and for processes that `a`'s module started, and end them. Then make the
-empty file that the message names, readable and writable by its owner alone, and start again (DECISIONS
-G1427).
+**A restart lock file that is missing** (DECISIONS G1427). The refusal names the file, `<hash>.lock` or
+`grp-<uuid>.lock` in `<work_dir>/hosts/`. There are two ways to it:
+
+- A version before 0.7.0 wrote the store. It made the file only just before a Module Host ran, so there
+  is none for an instance whose start ended earlier than that, or that was only stopped. For a host
+  group it stored the file's name first, so the store can name a file that was never made.
+- The file was there and was lost: `hosts/` was cleaned, or `work_dir` was changed.
+
+The Runtime cannot tell these from a Module Host that still runs without its lock file. If one does and
+the state is given to a new instance, two hosts write one state and can destroy it. So a person makes
+the file, and only after making sure that no Module Host runs:
+
+1. Stop the Runtime; with logosd, stop logosd.
+2. Either restart the computer, and do step 3 before logosd starts again (stop it, if it starts by
+   itself). This is the sure way for everybody. Or look for the processes:
+
+   - Linux, macOS: `ps -A -o pid,user,args | grep logos-module-host`
+   - Windows, in PowerShell:
+     `Get-CimInstance Win32_Process -Filter "Name='logos-module-host.exe'" | Format-List ProcessId, CommandLine`
+
+   Look for the programs of `runtime.host_programs` in the same way. (`grep` may list itself.) The
+   number after `--parent=` is the process id of the Runtime that started the host. Leave a host only
+   if that process is another Runtime that still runs, for example a second logosd. End every other
+   (`kill <pid>`, on Windows `taskkill /F /PID <pid>`) and look again, until none is left. A program
+   that a module started has another name and is not found in this way. If you are not sure, restart
+   the computer.
+3. Make the file that the message names, empty, as the user that logosd runs as:
+
+   - Linux, macOS: `mkdir -p -m 700 "<work_dir>/hosts"`, then `(umask 077; : > "<file>")`
+   - Windows, in the Command Prompt: `type nul > "<file>"`
+
+   On Windows this gives the file the right access list by itself: a new file takes the list of its
+   directory, and the Runtime made `hosts` for its user alone. A file that is moved there from
+   elsewhere keeps its old list. If `hosts` is gone too, make it first, with such a list:
+   `mkdir "<work_dir>\hosts"`, then
+   `icacls "<work_dir>\hosts" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:(OI)(CI)F"`.
+4. Start again. With another file missing the refusal comes again and names that one.
 
 A held restart lock stays refused until the process holding it is gone: nothing ends a host of an
 earlier run. Find it with `lsof <file>` or `fuser <file>`, end it, and start again (RUNTIME l.2568,

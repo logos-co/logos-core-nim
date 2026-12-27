@@ -1219,11 +1219,13 @@ else:
       broken.artifact.localPath = dir / "missing"
       let e = openEngine(cfg).tryGet
       let rtId = e.runtimeInstanceId
+      var names: seq[string]
       discard cfg.prepareAt("p1")
       writeFile(cfg.stateRoot.get / "p1" / "payload.txt", "hello-group-state")
       check e.create(broken, "p1").isOk
       check e.create(client(), "orch").isOk
-      check e.start("p1").tryGet.state == msError
+      for attempt in 1 .. 3:
+        check e.start("p1").tryGet.state == msError
       e.shutdown()
       discard e.close()
       check noHostLeft()
@@ -1235,6 +1237,31 @@ else:
         check p1.groupHosted and not p1.soloHosted and p1.groupLocks.len == 1
         for name in p1.groupLocks:
           check lockExistsAndFree(groupLockPath(cfg.workDir, name))
+        names = p1.groupLocks
+      block:
+        # The next start takes it off the list, which does not grow with the attempts.
+        var next = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+        next.runtimeInstanceId = rtId
+        let g = openEngine(next).tryGet
+        check g.bootstrap(
+          @[
+            BootstrapInstance(instance: "orch", record: client()),
+            BootstrapInstance(instance: "p1", record: broken),
+          ],
+          "orch",
+          @[],
+        ).isOk
+        proc stored(): seq[string] =
+          let text = readFile(cfg.storeDir.get / SnapshotName)
+          for x in decodeSnapshot(text.toOpenArrayByte(0, text.high)).tryGet.instances:
+            if x.instance == "p1":
+              return x.groupLocks
+
+        check stored().len == 0
+        check g.start("p1").tryGet.state == msError
+        check stored().len == 1 and stored() != names
+        g.shutdown()
+        discard g.close()
       var again = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
       again.runtimeInstanceId = rtId
       let f = openEngine(again).tryGet

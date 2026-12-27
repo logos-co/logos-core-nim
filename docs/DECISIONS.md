@@ -6237,10 +6237,13 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   of both is not seen.
 - **A host group's lock file** had the same fault: its name was stored before the supervisor made the file, so an attempt that
   ended in between, with a missing library for example, left a name that nothing takes off the list, and every later move was
-  refused. The file is made before its name is stored.
+  refused. The file is made before its name is stored, so the next attempt, or
+  the next start, sees it free and takes the name off the list, which does not grow with the attempts.
 - **Known:** an older core's instance whose start was accepted and ended before its lock, or that was only stopped once, stays
-  refused, as before. `HOST-CONFIG.md` says what a person can do; there is no command, since it would have to know whether a
-  host still runs, which is what the missing file cannot say.
+  refused, as before; so does one whose store names a group's lock file that was never made. `HOST-CONFIG.md` says what a
+  person can do, the same as for a file that was lost later: make sure that no host runs, best by a restart of the computer,
+  and make the file. There is no command, since it would have to know whether a host still runs, which is what the missing
+  file cannot say.
 - **A start does not see a Module Host that is left when its lock file is gone.** Tried on 2026-12-27: the module got ready
   beside what held the lock. So whoever finds the file missing has to look for a host first.
 - **Tests:** `test_transfer`, `test_host_groups` (HG-11, HG-15).
