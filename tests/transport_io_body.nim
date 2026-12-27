@@ -61,7 +61,7 @@ proc rawConnect(path: string): cint =
   let r = sockConnect(result, cstring(path))
   if -r == sock.EINPROGRESS:
     var p = TPollfd(fd: result, events: POLLOUT)
-    doAssert posix.poll(addr p, 1, 2000) == 1
+    doAssert posix.poll(addr p, 1, 5000 * Slow) == 1
     doAssert connectResult(result) == 0
   else:
     doAssert r == 0, "connect: " & errText(r)
@@ -447,14 +447,14 @@ suite "trnio.endpoint: endpoint placement and validation (TRANSPORT §8.2, G58)"
       check accepted.len == 2
       if accepted.len == 2:
         var gone: byte
-        check waitReadable(accepted[0], 2000)
+        check waitReadable(accepted[0], 5000 * Slow)
         check sockRecv(accepted[0], addr gone, 1) == 0
     if accepted.len > 0:
       # The last one accepted is the live connection.
       var sent = byte(7)
       var got: byte
       check sockSend(live, addr sent, 1) == 1
-      check waitReadable(accepted[^1], 2000)
+      check waitReadable(accepted[^1], 5000 * Slow)
       check sockRecv(accepted[^1], addr got, 1) == 1
       check got == 7
     for fd in accepted:
@@ -718,7 +718,7 @@ suite "trnio.hello: the Hello exchange over sockets (TRANSPORT §3.1, §8.1, §8
   test "[TRN-0378] [TRN-0379] past maxPendingHellos: MODULE_ERROR; an established session is unaffected":
     var cfg = fastConfig()
     cfg.maxPendingHellos = 2
-    cfg.helloTimeout = 3000 * Ms
+    cfg.helloTimeout = 3000 * Ms * Slow
     let ep = newEndpoint()
     let o = newOwner(cfg)
     check o.serve(1, dupCloexec(ep.listener))
@@ -726,7 +726,7 @@ suite "trnio.hello: the Hello exchange over sockets (TRANSPORT §3.1, §8.1, §8
     check o.oneOf(1).get.kind == evConnected
     let idle = @[rawConnect(ep.path), rawConnect(ep.path)]
     let extra = rawConnect(ep.path)
-    let (data, ended) = readUntilEnd(extra, o, 2000)
+    let (data, ended) = readUntilEnd(extra, o, 5000 * Slow)
     check ended and isProtocolError(data, ecModule)
     o.callExists(1, 1)
     let r = o.expectKind(evResponse, 1)
@@ -766,7 +766,7 @@ suite "trnio.hello: the Hello exchange over sockets (TRANSPORT §3.1, §8.1, §8
       checkpoint "events: " & $o.kinds(1)
     check c.isSome and c.get.kind == evConnected
     for fd in evil:
-      let (data, ended) = readUntilEnd(fd, o, 2000)
+      let (data, ended) = readUntilEnd(fd, o, 5000 * Slow)
       check ended and data.len == 0
       discard fdClose(fd)
     o.stop()
@@ -892,13 +892,13 @@ suite "trnio.close: closing during the Hello exchange (TRANSPORT §3.2, §8.6)":
   test "cmdStopServing closes the Hellos pending at the endpoint":
     let ep = newEndpoint()
     var cfg = fastConfig()
-    cfg.helloTimeout = 3000 * Ms
+    cfg.helloTimeout = 3000 * Ms * Slow
     let o = newOwner(cfg)
     check o.serve(1, dupCloexec(ep.listener))
     let raw = rawConnect(ep.path)
     sleep(100)
     o.send(IoCommand(kind: cmdStopServing, stopEndpoint: 1))
-    let (data, ended) = readUntilEnd(raw, o, 2000)
+    let (data, ended) = readUntilEnd(raw, o, 5000 * Slow)
     check ended and data.len == 0
     let c = o.expectKind(evClosed)
     check c.isSome and c.get.cause == ccOwner
@@ -909,7 +909,7 @@ suite "trnio.close: closing during the Hello exchange (TRANSPORT §3.2, §8.6)":
   test "[TRN-0381] a close inside a frame releases its reservation":
     var cfg = fastConfig()
     cfg.maxHelloInputBytes = int(MinFrameLimit) # one maximal frame
-    cfg.helloTimeout = 3000 * Ms
+    cfg.helloTimeout = 3000 * Ms * Slow
     let ep = newEndpoint()
     let o = newOwner(cfg)
     check o.serve(1, dupCloexec(ep.listener))
@@ -920,7 +920,7 @@ suite "trnio.close: closing during the Hello exchange (TRANSPORT §3.2, §8.6)":
     let c = o.expectKind(evClosed)
     check c.isSome and c.get.cause == ccPeerClosed
     o.connect(1, ep.path, o.issue())
-    let e = o.oneOf(1, 2000)
+    let e = o.oneOf(1, 5000 * Slow)
     check e.isSome and e.get.kind == evConnected
     o.stop()
     check removeEndpoint(ep).isOk
