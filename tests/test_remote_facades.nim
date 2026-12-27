@@ -3,7 +3,7 @@
 ## §9.3.10, §9.3.14, §9.3.17-§9.3.19).
 
 when defined(posix) or defined(windows):
-  import std/[atomics, locks, monotimes, os, strutils, times]
+  import std/[atomics, locks, monotimes, os, sequtils, strutils, times]
   import unittest2
   import logos_sdk_common/testing/repopaths
   import ./support/requirelog
@@ -426,6 +426,8 @@ when defined(posix) or defined(windows):
     meterEvents: Atomic[int]
     vaultEvents: Atomic[int]
     facadeEvents: Atomic[int]
+    failures: Atomic[int] ## events with a failure's code
+    reasons: Atomic[int] ## of these, the ones with words
 
   proc onRcEvent(
       name: cstring, data: ptr UncheckedArray[uint8], len: csize_t, userData: pointer
@@ -437,6 +439,10 @@ when defined(posix) or defined(windows):
       copyMem(addr bytes[0], data, int(len))
       let ev = LogosNSRuntimeControlModuleStateChangedEvent.decode(bytes)
       if ev.isOk:
+        if ev.get.failure.isSome:
+          if ev.get.reason.isSome:
+            discard w.reasons.fetchAdd(1)
+          discard w.failures.fetchAdd(1)
         if ev.get.module == MeterModule:
           discard w.meterEvents.fetchAdd(1)
           if ev.get.instance.isNone and ev.get.provider.isSome:
@@ -2525,6 +2531,99 @@ when defined(posix) or defined(windows):
 
       # Clean unsubscribe works
       check ErrorCode(rb.vtable.unsubscribe(addr rb, subId).code) == ecOk
+
+    test "[RUN-0870] [RUN-0871] [RUN-0872] [IMPL-DECISION G1464] why a library is not available is told to observers of its own Runtime; another Runtime gets the code alone, in the record, the readiness answer and the event":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(dstCustomExports: true, dstExportMeter: true),
+      )
+      defer:
+        p.finish()
+      const Broken = "meter-broken"
+      let provider = p.dst.create(
+        ModuleRecord(
+          module: MeterModule,
+          strategy: stDirectDynamic,
+          artifact: ArtifactRecord(
+            id: Broken, localPath: w / "no-such-library", hashSuite: HashSuiteId
+          ),
+          primaryContract: Opt.some(p.meterRoot),
+        ),
+        Broken,
+      ).tryGet.providerId
+      let expReq = encode(
+        LogosNSRuntimeControlSetProviderExportRequest(
+          `export`: LogosNSRuntimeControlProviderExportRecord(
+            listener: tlsAt(p.dstPort),
+            provider: LogosNSRuntimeModuleProviderAddress(provider: provider),
+            enabled: true,
+          )
+        )
+      ).tryGet
+      require rcCall(p.dstAdminRc, "set_provider_export", expReq).code == ecOk
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+
+      var watches: array[2, RcEventWatch] # the Runtime's own, the other one's
+      var subs: array[2, LogosSubscriptionId]
+      let observers = [p.dstAdminRc, addr rb]
+      for i, rc in observers:
+        require ErrorCode(
+          rc.vtable.subscribe(
+            rc,
+            "logos.runtime_control.module_state_changed_event",
+            onRcEvent,
+            addr watches[i],
+            addr subs[i],
+          ).code
+        ) == ecOk
+      let started = p.dst.start(Broken).tryGet
+      require started.state == msError
+      const Code = "loader-artifact-unavailable"
+      for i, rc in observers:
+        checkpoint(if i == 0: "its own Runtime" else: "another Runtime")
+        let words =
+          if i == 0:
+            Opt.some("the artifact cannot be read")
+          else:
+            Opt.none(string)
+        let list = listModulesFor(rc, module = Opt.some(MeterModule))
+        require list.code == ecOk
+        let records = list.resp.modules.filterIt(
+          it.provider.isSome and it.provider.get.provider == provider
+        )
+        require records.len == 1
+        check records[0].failure == Opt.some(Code)
+        check records[0].reason == words
+        let ready = rcCall(
+          rc,
+          "get_readiness",
+          encode(
+            LogosNSRuntimeControlGetReadinessRequest(
+              module: MeterModule, instance: Opt.some(Broken)
+            )
+          ).tryGet,
+        )
+        checkpoint(ready.msg)
+        require ready.code == ecOk
+        let answer =
+          LogosNSRuntimeControlGetReadinessResponse.decode(ready.bytes).tryGet
+        check answer.failure == Opt.some(Code)
+        check answer.reason == words
+        check waitUntil(
+          proc(): bool =
+            watches[i].failures.load >= 1
+        )
+        check watches[i].reasons.load == (if i == 0: watches[i].failures.load
+        else: 0)
+        check ErrorCode(rc.vtable.unsubscribe(rc, subs[i]).code) == ecOk
 
   for p in [partyA, partyB, partyC]:
     p.free()

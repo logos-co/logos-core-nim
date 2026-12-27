@@ -1884,16 +1884,28 @@ proc enqueueRc(st: State, rec: RcRec, e: RcEntry) =
   rec.queue.addLast(e)
   st.scheduleRc(rec)
 
-proc publishRc(st: State, event: RcEvent, subject: Subject, bytes: seq[byte]) =
+proc publishRc(
+    st: State,
+    event: RcEvent,
+    subject: Subject,
+    bytes: seq[byte],
+    toPeer: seq[byte] = @[],
+) =
   ## [C29; G178] One committed change, `subject` its observed facts (G226),
-  ## to every active subscription of `event`.
+  ## to every active subscription of `event`. `toPeer`, when given, goes to another
+  ## Runtime's subscriptions in place of `bytes` [G1464].
   if st.rcByEvent[event].len == 0:
     return
   let blob = RcBlob(name: event.qualified, bytes: bytes)
+  let peers =
+    if toPeer.len > 0:
+      RcBlob(name: event.qualified, bytes: toPeer)
+    else:
+      blob
   # A copy: refc shares a `let` seq, and a loss in the loop removes from it.
   var subs = st.rcByEvent[event]
   for rec in subs:
-    st.offerRc(rec, RcEntry(blob: blob, subject: subject))
+    st.offerRc(rec, RcEntry(blob: (if rec.remote: peers else: blob), subject: subject))
 
 proc hintRc(st: State, collection: InvKind, subject: Subject) =
   ## [SPEC RUNTIME l.3273-3279; G178 (D2)] A membership or record change of
@@ -8348,10 +8360,13 @@ proc observedRc(st: State, x: Inst, v: InstanceView) {.gcsafe.} =
         old_state: rcState(x.seenState),
         new_state: rcState(v.state),
       )
+      var toPeer: seq[byte]
       if v.failure.isSome:
         ev.failure = Opt.some(v.failure.get.classification)
-        ev.reason = disclosedReason(v.failure.get)
-      st.publishRc(reModuleState, subject, encode(ev).get(newSeq[byte]()))
+        ev.reason = disclosedReason(v.failure.get, toPeer = true)
+        toPeer = encode(ev).get(newSeq[byte]())
+        ev.reason = disclosedReason(v.failure.get, toPeer = false)
+      st.publishRc(reModuleState, subject, encode(ev).get(newSeq[byte]()), toPeer)
     if st.rcByEvent[reExecutionState].len > 0:
       st.publishRc(
         reExecutionState,
@@ -8430,7 +8445,7 @@ proc readiness(st: State, q: Request, x: Inst) =
     )
     if v.failure.isSome:
       response.failure = Opt.some(v.failure.get.classification)
-      response.reason = disclosedReason(v.failure.get)
+      response.reason = disclosedReason(v.failure.get, toPeer = x.id.isForwarded)
     q.reply.answerEncoded(encode(response))
 
 proc rcRecover(st: State, q: Request, x: Inst) =
@@ -10442,10 +10457,13 @@ func providerOf(st: State, provider: string): LogosNSRuntimeModuleProviderAddres
     provider: provider, runtime_instance_id: Opt.some(st.runtimeId)
   )
 
-proc moduleRecord(st: State, y: Inst): (LogosNSRuntimeControlModuleRecord, Subject) =
+proc moduleRecord(
+    st: State, y: Inst, toPeer: bool
+): (LogosNSRuntimeControlModuleRecord, Subject) =
   ## [SPEC RUNTIME l.3358, l.3264-3271; RUN-0627] A local instance's record:
   ## its state, execution and failure from one committed view; `provider`
-  ## when it has a provider record (keyed by it); never `remote`.
+  ## when it has a provider record (keyed by it); never `remote`. `toPeer`: another
+  ## Runtime reads it [G1464].
   let v = y.exposed
   var r = LogosNSRuntimeControlModuleRecord(
     module: v.module,
@@ -10472,7 +10490,7 @@ proc moduleRecord(st: State, y: Inst): (LogosNSRuntimeControlModuleRecord, Subje
     r.extends = Opt.some(cs)
   if v.failure.isSome:
     r.failure = Opt.some(v.failure.get.classification)
-    r.reason = disclosedReason(v.failure.get)
+    r.reason = disclosedReason(v.failure.get, toPeer)
   (r, instanceSubject(v.module, v.instance, y.providerId))
 
 proc listAuthority(
@@ -10602,7 +10620,7 @@ proc listModules(st: State, q: Request, x: Inst) =
       # [IMPL; G413] by analogy with RUNTIME l.2765-2767: forwarded listing
       # keeps only providers with an enabled export through an enabled listener.
       continue
-    let (r, subject) = st.moduleRecord(y)
+    let (r, subject) = st.moduleRecord(y, toPeer = x.id.isForwarded)
     if not st.admits(a, $rmListModules, subject):
       continue
     # [SPEC RUNTIME l.3265-3269] Instance keys before provider keys, each by

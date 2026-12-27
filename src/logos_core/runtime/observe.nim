@@ -23,6 +23,8 @@
 import std/strutils
 import results
 import logos_sdk_common/base/utf8clip
+import logos_sdk_common/cbor/utf8
+from logos_sdk_common/base/logtext import oneLine
 import ../authority/scopes
 import ./[authscopes, authz, plumbing]
 from ./realizer import LoaderErrorCode
@@ -116,17 +118,20 @@ func reasonText*(s: string): string =
   ## boundary.
   clipUtf8(s, 512)
 
-func disclosedReason*(f: Failure): Opt[string] =
+func disclosedReason*(f: Failure, toPeer: bool): Opt[string] =
   ## [SPEC RUNTIME l.1862-1866; RUN-0870 to RUN-0873; IMPL] The `reason` an
   ## observation discloses with a failure: the Runtime's or the module's text, cut
   ## at 512 bytes. None for a Module Loader's error, whose message may name host
-  ## paths, with one exception [IMPL-DECISION G1464]: why a library is not available,
-  ## and only a text without a slash of either kind, so that no path is in it.
+  ## paths, with one exception [IMPL-DECISION G1464]: why a library is not available.
+  ## It is for observers of this Runtime alone, never for another Runtime (`toPeer`),
+  ## and only a text without a slash of either kind, so that no path is in it, and one
+  ## that is UTF-8: the platform repeats names that it read in the library.
   if f.reason.len == 0:
     return Opt.none(string)
-  if f.internal and (
-    f.kind != fkLoader or f.loader != lecArtifactUnavailable or
-    f.reason.contains({'/', '\\'})
-  ):
+  if not f.internal:
+    return Opt.some(reasonText(f.reason))
+  if toPeer or f.kind != fkLoader or f.loader != lecArtifactUnavailable or
+      f.reason.contains({'/', '\\'}) or
+      not isValidUtf8(f.reason.toOpenArrayByte(0, f.reason.high)):
     return Opt.none(string)
-  Opt.some(reasonText(f.reason))
+  Opt.some(reasonText(oneLine(f.reason)))
