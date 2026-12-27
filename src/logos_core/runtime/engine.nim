@@ -6945,6 +6945,15 @@ proc realizeThroughLoader(st: State, a: Attempt) =
           existing.get
         else:
           newGroupLockName()
+      if existing.isNone and not makeGroupLock(st.cfg.workDir, lockName):
+        # [IMPL-DECISION G1427] Before its name is stored: an attempt that ends before
+        # the group's host has the lock leaves a file that is free, not one that is
+        # missing and refuses every later transfer.
+        st.diagnose(
+          "the restart lock of the host group of " & x.id & " cannot be made: " &
+            groupLockPath(st.cfg.workDir, lockName)
+        )
+        fail("the Module Host restart lock cannot be made")
       a.groupLockName = lockName
       let hadLock = lockName in x.groupLocks
       let hadHosted = x.groupHosted

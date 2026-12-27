@@ -1196,6 +1196,7 @@ else:
       # Case C (C3-C7 group-only instance after host exited cleanly): lock file exists & is free,
       # NO solo lock file exists -> transfer SUCCEEDS!
       writeFile(groupLockPath(cfg.workDir, lockFile), "")
+      removeFile(lockPath(cfg.workDir, "p1"))
       block:
         var cfgC = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
         cfgC.runtimeInstanceId = rtId
@@ -1210,6 +1211,46 @@ else:
         )
         check brC.isOk
         check readFile(cfgC.stateRoot.get / "p3" / "payload.txt") == "hello-group-state"
+
+    test "[RUN-A008] [IMPL-DECISION G1427] HG-15: a member whose first attempt ended before its group had a host is moved":
+      let dir = freshDir("hg15")
+      let cfg = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+      var broken = probeRec("p1")
+      broken.artifact.localPath = dir / "missing"
+      let e = openEngine(cfg).tryGet
+      let rtId = e.runtimeInstanceId
+      discard cfg.prepareAt("p1")
+      writeFile(cfg.stateRoot.get / "p1" / "payload.txt", "hello-group-state")
+      check e.create(broken, "p1").isOk
+      check e.create(client(), "orch").isOk
+      check e.start("p1").tryGet.state == msError
+      e.shutdown()
+      discard e.close()
+      check noHostLeft()
+      block:
+        # The store names a lock that no host ever held; its file is there.
+        var (st, snap) = openStore(cfg.storeDir.get).tryGet
+        st.close()
+        let p1 = snap.get.instances.filterIt(it.instance == "p1")[0]
+        check p1.groupHosted and not p1.soloHosted and p1.groupLocks.len == 1
+        for name in p1.groupLocks:
+          check lockExistsAndFree(groupLockPath(cfg.workDir, name))
+      var again = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+      again.runtimeInstanceId = rtId
+      let f = openEngine(again).tryGet
+      let r = f.bootstrap(
+        @[
+          BootstrapInstance(instance: "orch", record: client()),
+          BootstrapInstance(instance: "p3", record: probeRec("p3")),
+        ],
+        "orch",
+        @[StateTransfer(source: "p1", target: "p3", mode: tmCopy)],
+      )
+      checkpoint(if r.isErr: r.error.message else: "")
+      check r.isOk
+      check fileExists(cfg.stateRoot.get / "p3" / "payload.txt")
+      f.shutdown()
+      discard f.close()
 
     test "[LDR-A020] HG-12: join racing the last member's release / host end succeeds cleanly":
       let dir = freshDir("hg12")

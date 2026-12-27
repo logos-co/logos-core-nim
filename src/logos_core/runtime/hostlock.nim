@@ -123,12 +123,11 @@ proc closeLock*(h: HostLock) =
     if h != 0'u64:
       discard winCloseHandle(uint(h))
 
-proc makeHostLock*(workDir, instance: string): bool =
-  ## [IMPL-DECISION G1427] Makes `instance`'s restart lock file, held by nobody, when
-  ## it is not there; false: it cannot be made. Its directory entry is on the disk
-  ## when this returns. On POSIX no lock is taken: a process that another thread forks
-  ## meanwhile would hold it until its exec.
-  let path = lockPath(workDir, instance)
+proc makeLockAt(workDir, path: string): bool =
+  ## [IMPL-DECISION G1427] Makes the lock file `path`, held by nobody, when it is not
+  ## there; false: it cannot be made. Its directory entry is on the disk when this
+  ## returns. On POSIX no lock is taken: a process that another thread forks meanwhile
+  ## would hold it until its exec.
   when defined(posix):
     let dir = workDir / "hosts"
     let fresh = not dirExists(dir)
@@ -150,6 +149,15 @@ proc makeHostLock*(workDir, instance: string): bool =
     taken != loFailed
   else:
     true
+
+proc makeHostLock*(workDir, instance: string): bool =
+  ## [IMPL-DECISION G1427] Makes `instance`'s restart lock file, held by nobody, when
+  ## it is not there; false: it cannot be made.
+  makeLockAt(workDir, lockPath(workDir, instance))
+
+proc makeGroupLock*(workDir, lockFileName: string): bool =
+  ## [IMPL-DECISION G1427] The same for a host group's lock file.
+  makeLockAt(workDir, groupLockPath(workDir, lockFileName))
 
 proc lockFree*(workDir, instance: string): bool =
   ## [G275] No process holds `instance`'s restart lock: there is no lock

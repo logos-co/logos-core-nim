@@ -6235,11 +6235,14 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **What the reading rests on:** the store and the host are of one history. A store that was put back from a copy, or a new store
   beside an old `state_root`, can say `uninitialized` while a host runs. A lock file that is there still decides then; the loss
   of both is not seen.
+- **A host group's lock file** had the same fault: its name was stored before the supervisor made the file, so an attempt that
+  ended in between, with a missing library for example, left a name that nothing takes off the list, and every later move was
+  refused. The file is made before its name is stored.
 - **Known:** an older core's instance whose start was accepted and ended before its lock, or that was only stopped once, stays
   refused, as before.
 - **A start does not see a Module Host that is left when its lock file is gone.** Tried on 2026-12-27: the module got ready
   beside what held the lock. So whoever finds the file missing has to look for a host first.
-- **Tests:** `test_transfer`, `test_host_groups`.
+- **Tests:** `test_transfer`, `test_host_groups` (HG-11, HG-15).
 
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
