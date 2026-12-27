@@ -23,7 +23,6 @@
 import std/strutils
 import results
 import logos_sdk_common/base/utf8clip
-import logos_sdk_common/cbor/utf8
 from logos_sdk_common/base/logtext import oneLine
 import ../authority/scopes
 import ./[authscopes, authz, plumbing]
@@ -124,14 +123,13 @@ func disclosedReason*(f: Failure, toPeer: bool): Opt[string] =
   ## at 512 bytes. None for a Module Loader's error, whose message may name host
   ## paths, with one exception [IMPL-DECISION G1464]: why a library is not available.
   ## It is for observers of this Runtime alone, never for another Runtime (`toPeer`),
-  ## and only a text without a slash of either kind, so that no path is in it, and one
-  ## that is UTF-8: the platform repeats names that it read in the library.
+  ## and only a text without a slash of either kind, so that no path is in it. No
+  ## observation gives a reason that did not pass here, and each has to say who reads.
   if f.reason.len == 0:
     return Opt.none(string)
   if not f.internal:
     return Opt.some(reasonText(f.reason))
   if toPeer or f.kind != fkLoader or f.loader != lecArtifactUnavailable or
-      f.reason.contains({'/', '\\'}) or
-      not isValidUtf8(f.reason.toOpenArrayByte(0, f.reason.high)):
+      f.reason.contains({'/', '\\'}):
     return Opt.none(string)
   Opt.some(reasonText(oneLine(f.reason)))

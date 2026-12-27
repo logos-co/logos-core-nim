@@ -855,6 +855,9 @@ type
     leftLocks: Table[string, seq[string]]
       ## [G1430] by retired id: the restart locks, as basenames, of its Module Hosts
       ## that were not confirmed ended when it was retired
+    saidMissing: HashSet[string]
+      ## [G1427] the restart locks, as basenames, whose missing file a diagnostic of
+      ## this run has named
     createKeys: seq[CreateKey] ## `create_module` key associations
     xfers: Table[string, XferRecord]
       ## [I96] the `xfer` records of live transfer targets: the sweep reads
@@ -3758,12 +3761,16 @@ proc unconfirmed(st: State, locks: openArray[string]): seq[string] =
 
 proc sayLockMissing(st: State, whose, name: string) =
   ## [IMPL-DECISION G1427] A start goes on when the lock file of an earlier host is
-  ## gone; whoever cleaned `hosts/` reads here what the start cannot see.
+  ## gone; whoever cleaned `hosts/` reads here what the start cannot see. Once for each
+  ## loss: a group's name stays on the list, and its file away.
   let path = groupLockPath(st.cfg.workDir, name)
-  if not fileExists(path):
+  if fileExists(path):
+    st.saidMissing.excl(name)
+  elif not st.saidMissing.containsOrIncl(name):
     st.diagnose(
       "the restart lock file " & whose & " is missing: " & path &
-        ". If a Module Host of an earlier run still runs, this start does not see it"
+        ". If a Module Host of an earlier run still runs, this start does not see it. " &
+        "What to do: HOST-CONFIG.md, \"A restart lock file that is missing\""
     )
 
 proc dropCreationDef(st: State, key: uint) =

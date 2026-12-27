@@ -2324,8 +2324,9 @@ removes the file before its initialization.
 - The file was there and was lost, for example because somebody cleaned `hosts/`.
 
 The Runtime cannot tell the last two from a Module Host that still runs without its lock file. If one
-does and the state is given to a new instance, two hosts write one state and can destroy it. So a
-person makes the file, and only after making sure that no Module Host runs:
+does and the state is given to a new instance, two hosts write one state and can destroy it. **The sure
+way to end every Module Host is to restart the computer.** So a person makes the file, and only after
+that, or after making sure in another way that no Module Host runs:
 
 1. Stop the Runtime; with logosd, stop logosd.
 2. Either restart the computer, and do step 3 before logosd starts again (stop it, if it starts by
@@ -2354,7 +2355,7 @@ person makes the file, and only after making sure that no Module Host runs:
 4. Start again. With another file missing the refusal comes again and names that one.
 
 A start of an instance itself is not refused when its file is gone: the file is made again, or a new
-one for a host group, and a diagnostic names the missing one. If a host of an earlier run still runs,
+one for a host group, and one diagnostic names the missing one. If a host of an earlier run still runs,
 that start does not see it, so do steps 1 and 2 then as well.
 
 A held restart lock stays refused until the process holding it is gone: nothing ends a host of an

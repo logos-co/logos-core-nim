@@ -23,6 +23,7 @@ from ../src/logos_core/directstatic import DirectStaticOnly
 import ../src/logos_core/runtime/realizer
 import logos_sdk_common/crypto/blake3
 import logos_sdk_common/abi/types
+import logos_sdk_common/cbor/utf8
 import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/[accept, names]
 import logos_sdk_common/pins
@@ -657,6 +658,30 @@ suite "run.realizer: verified dynamic libraries (RUNTIME §2.1, §3.6; LOADER §
     check x.error.message.len > Refused.len + 10
     check work notin x.error.message and '/' notin x.error.message and
       '\\' notin x.error.message
+
+  test "[IMPL-DECISION G1464] a Loader's message is UTF-8 whatever the library has for names, and is cut at a character":
+    const
+      Q = "\xEF\xBF\xBD" # U+FFFD
+      Said = "undefined symbol: "
+    for (name, given) in {
+      "café": "café",
+      "caf\xE9": "caf" & Q,
+      "\xE9t\xE9": Q & "t" & Q,
+      "a\xC3": "a" & Q, # a sequence that the end cuts
+      "\xC0\xAF": Q & Q, # an overlong form
+      "\xED\xA0\x80x": Q & Q & Q & "x", # half of a surrogate pair
+      "\xF0\x9F\x90\xA7": "\xF0\x9F\x90\xA7",
+      "": "",
+    }:
+      let said = loaderError(lecArtifactUnavailable, Said & name).message
+      check said == Said & given
+      check isValidUtf8(said.toOpenArrayByte(0, said.high))
+    for pad in 0 .. 3:
+      let said = loaderError(
+        lecArtifactUnavailable, repeat('x', 508 + pad) & "\xE9" & repeat('y', 9)
+      ).message
+      check said.len <= 512 and said.len >= 508
+      check isValidUtf8(said.toOpenArrayByte(0, said.high))
 
   test "[IMPL-DECISION G1464] [LDR-0132] what the platform loader says is given without its paths":
     const Lib = "/srv/José N/lcn-artifacts-1/7-x.so"

@@ -18601,11 +18601,14 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Decision (the record, amends I86):** a module's record, its readiness answer and its state event have that reason beside the
   code `loader-artifact-unavailable`, so `logosctl module list` shows it. **Observers of the same Runtime get it; another Runtime,
   which sees the module through an export, gets the code alone** (RUNTIME l.1862-1866). The Runtime gives it only when it holds no
-  slash of either kind, so a text with a path in it is left out, and only when it is UTF-8: the platform repeats names that it
-  read in the library, and a reader refuses an answer with such a text in it. It becomes one line. The texts of the Loader's other
+  slash of either kind, so a text with a path in it is left out. It becomes one line. The texts of the Loader's other
   failures stay in the log alone. A caller whose route or start fails gets the code alone, as before. The reason is not stored:
   after a restart of the Runtime the record has the code.
-- **Known:** a Loader module's own words for this code go the same way; core asks them for a slash and for UTF-8, and relies on
+- **Decision (UTF-8):** the platform repeats names that it read in the library, a symbol for example, and those are bytes of
+  whoever made it. Every message of the Loader is repaired where it is made (`loaderError`): each byte that does not begin a
+  valid character becomes U+FFFD, and the limit of 512 bytes cuts between two characters. A reader would refuse the whole answer
+  that has such a text in it.
+- **Known:** a Loader module's own words for this code go the same way; core asks them for a slash, and relies on
   LOADER l.619-621 for the rest. Of a folder's name with two spaces or more, outside quotes, a middle word can stay in the text.
   On macOS the platform names a missing library by its path, so the log says `...` for it.
 - **Status:** built for 0.7.0.

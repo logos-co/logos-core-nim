@@ -330,10 +330,30 @@ func clipMessage*(s: string): string =
   ## At most 512 bytes, cut at a UTF-8 boundary.
   clipUtf8(s, MaxLoaderMessageBytes)
 
+func repairUtf8*(s: string): string =
+  ## `s` with each byte that does not begin valid UTF-8 replaced by U+FFFD, by the same
+  ## check as a decoder's: what passes here is a `tstr`.
+  if isValidUtf8(s.toOpenArrayByte(0, s.high)):
+    return s
+  var i = 0
+  while i < s.len:
+    var n = 1
+    while n <= min(4, s.len - i) and not isValidUtf8(s.toOpenArrayByte(i, i + n - 1)):
+      inc n
+    if n > min(4, s.len - i):
+      result.add("\xEF\xBF\xBD")
+      inc i
+    else:
+      result.add(s[i ..< i + n])
+      i += n
+
 func loaderError*(
     code: LoaderErrorCode, message: string, cause = Opt.none(AbiFailure)
 ): LoaderError =
-  LoaderError(code: code, message: clipMessage(message), cause: cause)
+  ## [IMPL-DECISION G1464] The platform loader's words repeat names that it read in the
+  ## library, a symbol for example: bytes of whoever made it. They are repaired here,
+  ## before the message stands in a log, on a carrier or in a record.
+  LoaderError(code: code, message: clipMessage(repairUtf8(message)), cause: cause)
 
 template fail(code: LoaderErrorCode, message: string): untyped =
   err(loaderError(code, message))

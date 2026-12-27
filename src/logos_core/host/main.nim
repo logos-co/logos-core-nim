@@ -34,7 +34,6 @@
 {.push raises: [], gcsafe.}
 
 import std/[atomics, locks, strutils]
-from std/unicode import validateUtf8
 when defined(posix):
   import std/posix
 elif defined(windows):
@@ -358,18 +357,6 @@ proc destroyOnMain(fn: ModuleDestroyFn, ctx: ptr LogosModuleContext) =
   closeAllCallouts()
   when defined(lcnTestHooks):
     afterCalloutsForTests()
-
-func repairUtf8(s: string): string =
-  ## Each byte that does not begin valid UTF-8 replaced by U+FFFD.
-  var rest = s
-  while true:
-    let i = validateUtf8(rest)
-    if i < 0:
-      result.add(rest)
-      return
-    result.add(rest[0 ..< i])
-    result.add("\xEF\xBF\xBD")
-    rest = rest[i + 1 .. ^1]
 
 proc beforeLoad(m: LcnCarrierInit): Opt[string] =
   ## [G1113; docs/HOST-PROGRAM.md §6.1] The host program's answer, before the

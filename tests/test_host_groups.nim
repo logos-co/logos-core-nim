@@ -1272,6 +1272,10 @@ else:
         check g.start("p1").tryGet.state == msError
         check told() == 1
         check stored().len == 2
+        # Once for each loss, however many attempts follow.
+        check g.start("p1").tryGet.state == msError
+        check told() == 1
+        check stored().len == 2 and gone.extractFilename in stored()
         writeFile(gone, "")
         g.shutdown()
         discard g.close()

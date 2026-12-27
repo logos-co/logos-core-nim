@@ -419,16 +419,22 @@ when defined(posix) or defined(windows):
       check hosted == direct
       check hostedChanges.byInstance == directChanges.byInstance
 
-    test "[IMPL-DECISION G1427] a start that finds its restart lock file gone goes on, and says what it cannot see":
+    test "[IMPL-DECISION G1427] a start that finds its restart lock file gone goes on, and says once what it cannot see":
       let cfg = hostedConfig()
       discard cfg.prepare()
       let e = fixtureEngine(cfg)
       discard e.create(probe(), "p").tryGet
       let lock = lockPath(cfg.workDir, "p")
+      const Heading = "A restart lock file that is missing"
       proc told(): int =
-        e.diagnostics().countIt("the restart lock file of p is missing: " & lock in it)
+        e.diagnostics().countIt(
+          "the restart lock file of p is missing: " & lock in it and
+            "HOST-CONFIG.md, \"" & Heading & "\"" in it
+        )
 
-      for lost in [false, false, true]:
+      check "**" & Heading & "**" in readFile(repo / "docs/HOST-CONFIG.md")
+      # Before the first start no host can have run, so nothing is said there.
+      for (lost, said) in [(true, 0), (false, 0), (true, 1), (false, 1), (true, 2)]:
         if lost:
           check waitUntil(
             proc(): bool =
@@ -436,7 +442,7 @@ when defined(posix) or defined(windows):
           )
           removeFile(lock)
         check e.start("p").tryGet.state == msReady
-        check told() == ord(lost)
+        check told() == said
         check fileExists(lock)
         check e.stop("p").tryGet.state == msUnloaded
       e.finish()

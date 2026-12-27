@@ -533,7 +533,7 @@ suite "run.rc: list_modules (RUNTIME §9.3 l.3213-3217, l.3230-3271)":
     check c.failure.isNone and c.reason.isNone
     e.finish()
 
-  test "[RUN-0870] [RUN-0871] [RUN-0872] [IMPL-DECISION G1464] of a Loader's texts only that of an unavailable library is disclosed, to no other Runtime, and none with a path or that is not UTF-8":
+  test "[RUN-0870] [RUN-0871] [RUN-0872] [IMPL-DECISION G1464] of a Loader's texts only that of an unavailable library is disclosed, to no other Runtime, on one line, and none with a path":
     proc shown(code: LoaderErrorCode, reason: string, toPeer = false): Opt[string] =
       disclosedReason(
         Failure(kind: fkLoader, loader: code, reason: reason, internal: true), toPeer
@@ -544,8 +544,6 @@ suite "run.rc: list_modules (RUNTIME §9.3 l.3213-3217, l.3230-3271)":
     check shown(lecArtifactUnavailable, "m.dll: Windows error 126", toPeer = true).isNone
     for text in ["", "no /srv/ana/m.so", "no C:\\Users\\ana\\m.dll", "a/b"]:
       check shown(lecArtifactUnavailable, text).isNone
-    # A symbol's name is bytes of whoever made the library.
-    check shown(lecArtifactUnavailable, "undefined symbol: caf\xe9").isNone
     check shown(lecArtifactUnavailable, "undefined symbol: café\n\e[2J") ==
       someText("undefined symbol: café  [2J")
     for code in LoaderErrorCode:
