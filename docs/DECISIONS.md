@@ -14558,6 +14558,25 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Tests:** logosd's `test_ctl_options`, `test_live_admin`.
 - **Status:** built in `logosd-nim`.
 
+### G1430 — A retired instance's state is moved only when its Module Hosts ended
+- **Kind:** GAP · **Specs:** RUNTIME l.3413 (before a transfer, "confirm quiescence and cleanup of every realization that could
+  still access that state"), l.3453. **Amends** I96.
+- **What was wrong:** a transfer from a live source asks the restart locks (G275, G1303). One from a retired source asked
+  nothing: the retirement removed the record that names them. Two ways lead to a host, or what it left, that still writes while
+  the state is copied or moved. A member of a host group is retired while its group runs on, as when one app of several is
+  removed, and this Runtime then ends uncleanly. Or a module forked a process that outlives its Module Host and holds the lock.
+- **Decision:** at the retirement the locks that are not free, or whose file is missing, are kept with the tombstone
+  (`lcn.rs_retired`'s `host_locks`). A transfer from the retired source needs each to be there and free, and is NOT_READY
+  otherwise, naming the file. The next start takes off the list what has become free. After a retirement no host is started for
+  the instance, so a lock that was free then needs no second look.
+- **Why the retirement itself is not refused:** its realization is gone, which is what l.3428 asks, and an app has to be
+  removable while the others of its group run.
+- **The store:** the field is written only where a lock is left. A store without one is unchanged; a core before 0.7.0 refuses a
+  store that has one.
+- **Known:** a tombstone that an older core wrote names no lock. The instance's own lock still decides when it is held; a
+  group's is not seen. The purge of a retired instance's state (`stateadmin`) asks no lock: it deletes what nobody uses again.
+- **Tests:** `test_transfer`, `test_host_groups` (HG-16), `test_store`.
+
 ### G1461 — Which rules refuse a runtime package pin
 - **Kind:** IMPL · **Specs:** RUNTIME l.1381. **Amends** the pin rules of step 5-8.
 - **Decision:** a rule of `policy.rules` that names a module and no signer refuses the pin, the stored pin at a start, and

@@ -815,6 +815,87 @@ suite "run.transfer: a replacement instance filled by move (I96; RUNTIME l.3411-
     ).isOk
     e.finish()
 
+  test "[RUN-1020] [RUN-0927] [IMPL-DECISION G1430] the restart lock of a retired hosted source is asked as a live one's":
+    when not (defined(posix) or defined(windows)):
+      skip()
+      break
+    type Left = enum
+      ended ## no Module Host is left when it is retired
+      held ## what the module forked, say, still holds the lock
+      lost ## the lock's file is gone, which says neither
+      older ## held, and an older core retired it, which wrote no name
+
+    for left in Left:
+      checkpoint($left)
+      let base = freshBase()
+      writeHosted(base, inStopped, soloHosted = true)
+      let lock = lockPath(base / "work", "a")
+      createDir(base / "work" / "hosts")
+      writeFile(lock, "")
+      var e = openAt(base)
+      check e.boot(@[]).isOk
+      let (_, rc) = e.startClient("c")
+      var fd = InvalidHostLock
+      if left in {held, older}:
+        let (taken, got) = takeHostLock(base / "work", "a")
+        check taken == loTaken
+        fd = got
+      elif left == lost:
+        removeFile(lock)
+      let r = rcCall(
+        rc,
+        "retire_module",
+        encode(
+          LogosNSRuntimeControlRetireModuleRequest(
+            target: LogosNSRuntimeModuleInstanceAddress(
+              runtime_instance_id: e.runtimeInstanceId, module_instance_id: "a"
+            ),
+            expected_execution_revision: e.view("a").tryGet.execution.revision,
+          )
+        ).tryGet,
+      )
+      check r.code == ecOk
+      discard e.stop("c").tryGet
+      e.finish()
+      check retiredOf(base).mapIt(it.hostLocks) ==
+        @[
+          if left == ended:
+            @[]
+          else:
+            @[lock.extractFilename]
+        ]
+      if left == ended:
+        removeFile(lock) # it was asked in time
+      elif left == older:
+        var snap = stored(base)
+        snap.retired[0].hostLocks.setLen(0)
+        writeSnapshot(base, snap)
+      let to = @[BootstrapInstance(instance: "b", record: holder("b-state"))]
+      for mode in [tmMove, tmCopy]:
+        if left == ended:
+          break
+        e = openAt(base)
+        let refused = e.boot(to, @[StateTransfer(source: "a", target: "b", mode: mode)])
+        check refused.isErr and refused.error.code == ecNotReady
+        if refused.isErr:
+          check lock in refused.error.message
+          check (
+            if left == lost: "a restart lock is missing"
+            else: "may still hold the retired transfer source's state"
+          ) in refused.error.message
+        check dirExists(stateOf(base, "a-state"))
+        check not dirExists(stateOf(base, "b-state"))
+        e.finish()
+      closeLock(fd)
+      if left == lost:
+        removeDir(base / "work" / "hosts") # the directory with it
+        makeByHand(base / "work", lock)
+      e = openAt(base)
+      check e.boot(to, @[mv("a", "b")]).isOk
+      check readFile(stateOf(base, "b-state") / "data") == "a's state"
+      e.finish()
+      check retiredOf(base).allIt(it.hostLocks.len == 0)
+
   test "[RUN-0998] [RUN-0927] a hosted source whose lock is held is refused until the holder ends":
     when not (defined(posix) or defined(windows)):
       skip()

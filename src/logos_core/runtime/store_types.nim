@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.runtime-state.v2: the Runtime\'s persistent state (DECISIONS\x0A; I82). One Logos deterministic-CBOR lcn.rs_state value in\x0A; <store_dir>/runtime-state.cbor, written by runtime/store.nim and nothing else.\x0A;\x0A; Arrays may be empty here. The checks the schema cannot express (unique ids,\x0A; intent fields, keys naming known instances, unshared state assignments) are\x0A; applied when the store is read; a failure leaves the file as it is.\x0A;\x0A; The lcn.rs_record rules repeat host_config.cddl\'s lcn.app_module rules\x0A; without `instance` and the configuration inputs (test_nimgen compares\x0A; them), plus the accepted configuration binding\'s digest (DECISIONS I87).\x0A\x0A; v2 (re-pin P5a; DECISIONS G357): completed_shutdown and enforced. A v1 store\x0A; is read as a v2 store without them; it is always written as v2, which older\x0A; builds refuse. completed_shutdown is present only in the snapshots a\x0A; completed shutdown writes (RUNTIME l.3637): the next run\'s first write drops it.\x0Alcn.rs_state = {\x0A  format: \"logos-core-nim.runtime-state.v1\" / \"logos-core-nim.runtime-state.v2\",\x0A  runtime_instance_id: tstr .size (1..128),\x0A  epoch: uint64,\x0A  instances: [* lcn.rs_instance],\x0A  retired: [* lcn.rs_retired],\x0A  create_keys: [* lcn.rs_create_key],\x0A  ? completed_shutdown: true,\x0A}\x0A\x0Alcn.rs_instance = {\x0A  instance: tstr .size (1..128),\x0A  ? provider: tstr .size (1..128),\x0A  source: \"host\" / \"create_module\",\x0A  record: lcn.rs_record,\x0A  state: \"unloaded\" / \"loaded\" / \"ready\" / \"stopping\" / \"error\",\x0A  ? failure: lcn.rs_failure,\x0A  revision: uint64,\x0A  intent: \"uninitialized\" / \"requested\" / \"stopped\",\x0A  ? intent_revision: uint64,\x0A  ? origin: lcn.rs_origin,\x0A  ? enforced: lcn.rs_failure,\x0A  ; [5-8; D2] Package-backed selection: package_pin is the exact pin for a\x0A  ; package-backed instance; package_selection holds the retained handoff facts\x0A  ; once the first handoff has resolved. Both absent for non-package instances.\x0A  ? package_pin: lcn.rs_package_pin,\x0A  ? package_selection: lcn.rs_package_selection,\x0A  ; [AMEND RUNTIME \xC2\xA75.3; C3-C7] State-transfer quiescence for host-group runs:\x0A  ; `group_locks` holds the `<work_dir>/hosts/grp-<uuid>.lock` basenames of\x0A  ; unconfirmed group Module Hosts this instance ran in (persisted before\x0A  ; spawn/join; pruned when confirmed ended in-run or confirmed existing and\x0A  ; free after an unclean restart). `group_hosted` and `solo_hosted` distinguish\x0A  ; group-only instances (whose own restart lock no host ever holds) from\x0A  ; instances with solo-hosted history.\x0A  ? group_locks: [* tstr .size (1..128)],\x0A  ? group_hosted: true,\x0A  ? solo_hosted: true,\x0A  ; [SPEC RUNTIME \xC2\xA79.3] Keyed start_module receipt retained atomically with the\x0A  ; currently retained requested intent; cleared when the intent is replaced.\x0A  ? start_receipt: lcn.rs_start_receipt,\x0A}\x0A\x0Alcn.rs_start_receipt = {\x0A  consumer: tstr .size (1..128),\x0A  ? consumer_runtime: tstr .size (1..128),\x0A  key: tstr .size (1..128),\x0A}\x0A\x0A; a classification as RUNTIME l.3605 spells it, loader-<code> included (l.3607).\x0A; enforced: the classification an enforcement stop leaves when it completes\x0A; (RUNTIME l.3613), kept aside while the instance is `stopping`.\x0Alcn.rs_failure = {\x0A  classification: tstr .size (1..64),\x0A  ? reason: tstr .size (1..512),\x0A}\x0A\x0A; [G413] runtime: the Runtime of a forwarded consumer, a module instance of\x0A; another Runtime whose request established the intent over remote Runtime\x0A; Control (RUNTIME l.3407); absent for a local instance. Present only with such\x0A; an origin, so a store without one is unchanged; a build before 5-7a-2\x0A; refuses a store that has one.\x0Alcn.rs_origin =\x0A  { kind: \"host\" } /\x0A  { kind: \"instance\", instance: tstr .size (1..128), ? runtime: tstr .size (1..128) }\x0A\x0A; A retired instance id kept as a tombstone, and the state assignment it keeps\x0A; reserved: every host-assigned id, and a Runtime-assigned one that holds a\x0A; state assignment (engine.nim, retireMutation).\x0Alcn.rs_retired = {\x0A  instance: tstr .size (1..128),\x0A  ? state_assignment: tstr .size (1..128),\x0A}\x0A\x0A; one create_module key association (RUNTIME l.3496-3497); consumer_runtime:\x0A; a forwarded consumer\'s Runtime (G413), as in lcn.rs_origin\x0Alcn.rs_create_key = {\x0A  consumer: tstr .size (1..128),\x0A  ? consumer_runtime: tstr .size (1..128),\x0A  key: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  instance: tstr .size (1..128),\x0A}\x0A\x0Alcn.rs_record = {\x0A  module: tstr .size (1..64),\x0A  implementation: lcn.rs_implementation,\x0A  ? primary_contract: logos.schema_commitment,\x0A  ? implements: [* logos.schema_commitment],\x0A  ? extends: [* logos.schema_commitment],\x0A  ? requires: [* lcn.rs_requirement],\x0A  ? requested_permissions: [* lcn.rs_permission],\x0A  ? state_assignment: tstr .size (1..128),\x0A  ? configuration_commitment: bstr .size 32,\x0A}\x0A\x0Alcn.rs_path = tstr .size (1..4096)\x0A\x0A; hosted_dynamic: Tier 4b step 4b-3; package: Tier 5 step 5-8 pending placeholder\x0A; before the first authenticated Package Manager handoff resolves. A store\x0A; holding either is refused by older builds. Nothing about a Module Host (pid,\x0A; path, descriptor) is stored.\x0Alcn.rs_implementation =\x0A  { strategy: \"direct_static\", binding: tstr .size (1..128) } /\x0A  { strategy: \"direct_dynamic\", artifact: lcn.rs_artifact } /\x0A  { strategy: \"hosted_dynamic\", placement: \"process\", artifact: lcn.rs_artifact } /\x0A  { strategy: \"hosted_dynamic\", placement: \"sandbox\", artifact: lcn.rs_artifact } /\x0A  { strategy: \"package\", placement: \"process\", package: lcn.rs_package_pin } /\x0A  { strategy: \"package\", placement: \"sandbox\", package: lcn.rs_package_pin }\x0A\x0Alcn.rs_package_pin = {\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A}\x0A\x0Alcn.rs_manifest_commitment = {\x0A  commitment_model: tstr .size (1..128),\x0A  schema_root: bstr .size 32,\x0A  schema_subtree_root: bstr .size 32,\x0A  value_root: bstr .size 32,\x0A  hash_profile: tstr .size (1..128),\x0A  hash_suite: tstr .size (1..128),\x0A}\x0A\x0Alcn.rs_package_signer = {\x0A  profile: tstr .size (1..128),\x0A  public_key: bstr .size (1..4096),\x0A}\x0A\x0Alcn.rs_package_selection = {\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  manifest_commitment: lcn.rs_manifest_commitment,\x0A  signer: lcn.rs_package_signer,\x0A}\x0A\x0Alcn.rs_artifact = {\x0A  id: tstr .size (1..128),\x0A  local_path: lcn.rs_path,\x0A  hash: bstr .size 32,\x0A  hash_suite: \"logos.hash-suite.blake3-256\",\x0A}\x0A\x0Alcn.rs_requirement = {\x0A  contract: logos.schema_commitment,\x0A  cardinality: \"single\" / \"all-runtime-visible\",\x0A}\x0A\x0Alcn.rs_permission = {\x0A  permission: tstr .size (1..128),\x0A  constraints: bstr .size (1..1048576),\x0A  ? reason: tstr .size (1..512),\x0A}\x0A\x0A; one side record (runtime/store.nim putSide): the instance it belongs to\x0Alcn.rs_side = {\x0A  instance: tstr .size (1..128),\x0A  value: bstr,\x0A}\x0A\x0A; [IMPL-DECISION I87] one configurable instance\'s configuration (side record\x0A; kind `cfg`): the whole accepted binding, so an instance restores from its\x0A; side record alone, and its state. Both are deterministic-CBOR CONFIG\x0A; values (logos.module_configuration.schema_binding and\x0A; .configuration_state), never the in-flight attempted record. The binding\'s\x0A; blake3 digest is the instance record\'s configuration_commitment.\x0Alcn.cfg_record = {\x0A  binding: bstr,\x0A  state: bstr,\x0A  ? last_provisioned: bstr .size 32,\x0A}\x0A\x0A; [I93] one instance\'s permission settings (side record kind `prm`), present\x0A; for every instance while a permission profile is selected\x0A; (docs/PERMISSIONS.md): the logos.runtime_control.permission_settings_state\x0A; it reports. The revision is at least 1 and failure is present only with\x0A; failed (checked when it is read, runtime/settings.nim).\x0Alcn.prm_record = {\x0A  revision: uint64,\x0A  permissions: [* lcn.rs_permission_setting],\x0A  application: \"pending\" / \"applied\" / \"failed\",\x0A  ? failure: \"enforcement-failed\",\x0A}\x0A\x0Alcn.rs_permission_setting = {\x0A  permission: tstr .size (1..128),\x0A  constraints: bstr .size (1..1048576),\x0A}\x0A\x0A; [IMPL-DECISION I96] where a transferred instance\'s state came from (side\x0A; record kind `xfer`, keyed by the replacement): the deployment\'s\x0A; state_transfers entry as applied (DECISIONS G305, G306). Written before the\x0A; commit that creates the replacement; kept while the replacement is known or\x0A; retired (RUNTIME l.3453); reaped at open only for an id neither is (a crash\x0A; before the commit). bytes and files: copied, or 0 for a move, which reads\x0A; nothing. epoch: the revision epoch of the start that applied it; at: Unix\x0A; seconds.\x0Alcn.xfer_record = {\x0A  from: tstr .size (1..128),\x0A  from_assignment: tstr .size (1..128),\x0A  mode: \"move\" / \"copy\",\x0A  bytes: uint64,\x0A  files: uint64,\x0A  epoch: uint64,\x0A  at: uint64,\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.runtime-state.v2: the Runtime\'s persistent state (DECISIONS\x0A; I82). One Logos deterministic-CBOR lcn.rs_state value in\x0A; <store_dir>/runtime-state.cbor, written by runtime/store.nim and nothing else.\x0A;\x0A; Arrays may be empty here. The checks the schema cannot express (unique ids,\x0A; intent fields, keys naming known instances, unshared state assignments) are\x0A; applied when the store is read; a failure leaves the file as it is.\x0A;\x0A; The lcn.rs_record rules repeat host_config.cddl\'s lcn.app_module rules\x0A; without `instance` and the configuration inputs (test_nimgen compares\x0A; them), plus the accepted configuration binding\'s digest (DECISIONS I87).\x0A\x0A; v2 (re-pin P5a; DECISIONS G357): completed_shutdown and enforced. A v1 store\x0A; is read as a v2 store without them; it is always written as v2, which older\x0A; builds refuse. completed_shutdown is present only in the snapshots a\x0A; completed shutdown writes (RUNTIME l.3637): the next run\'s first write drops it.\x0Alcn.rs_state = {\x0A  format: \"logos-core-nim.runtime-state.v1\" / \"logos-core-nim.runtime-state.v2\",\x0A  runtime_instance_id: tstr .size (1..128),\x0A  epoch: uint64,\x0A  instances: [* lcn.rs_instance],\x0A  retired: [* lcn.rs_retired],\x0A  create_keys: [* lcn.rs_create_key],\x0A  ? completed_shutdown: true,\x0A}\x0A\x0Alcn.rs_instance = {\x0A  instance: tstr .size (1..128),\x0A  ? provider: tstr .size (1..128),\x0A  source: \"host\" / \"create_module\",\x0A  record: lcn.rs_record,\x0A  state: \"unloaded\" / \"loaded\" / \"ready\" / \"stopping\" / \"error\",\x0A  ? failure: lcn.rs_failure,\x0A  revision: uint64,\x0A  intent: \"uninitialized\" / \"requested\" / \"stopped\",\x0A  ? intent_revision: uint64,\x0A  ? origin: lcn.rs_origin,\x0A  ? enforced: lcn.rs_failure,\x0A  ; [5-8; D2] Package-backed selection: package_pin is the exact pin for a\x0A  ; package-backed instance; package_selection holds the retained handoff facts\x0A  ; once the first handoff has resolved. Both absent for non-package instances.\x0A  ? package_pin: lcn.rs_package_pin,\x0A  ? package_selection: lcn.rs_package_selection,\x0A  ; [AMEND RUNTIME \xC2\xA75.3; C3-C7] State-transfer quiescence for host-group runs:\x0A  ; `group_locks` holds the `<work_dir>/hosts/grp-<uuid>.lock` basenames of\x0A  ; unconfirmed group Module Hosts this instance ran in (persisted before\x0A  ; spawn/join; pruned when confirmed ended in-run or confirmed existing and\x0A  ; free after an unclean restart). `group_hosted` and `solo_hosted` distinguish\x0A  ; group-only instances (whose own restart lock no host ever holds) from\x0A  ; instances with solo-hosted history.\x0A  ? group_locks: [* tstr .size (1..128)],\x0A  ? group_hosted: true,\x0A  ? solo_hosted: true,\x0A  ; [SPEC RUNTIME \xC2\xA79.3] Keyed start_module receipt retained atomically with the\x0A  ; currently retained requested intent; cleared when the intent is replaced.\x0A  ? start_receipt: lcn.rs_start_receipt,\x0A}\x0A\x0Alcn.rs_start_receipt = {\x0A  consumer: tstr .size (1..128),\x0A  ? consumer_runtime: tstr .size (1..128),\x0A  key: tstr .size (1..128),\x0A}\x0A\x0A; a classification as RUNTIME l.3605 spells it, loader-<code> included (l.3607).\x0A; enforced: the classification an enforcement stop leaves when it completes\x0A; (RUNTIME l.3613), kept aside while the instance is `stopping`.\x0Alcn.rs_failure = {\x0A  classification: tstr .size (1..64),\x0A  ? reason: tstr .size (1..512),\x0A}\x0A\x0A; [G413] runtime: the Runtime of a forwarded consumer, a module instance of\x0A; another Runtime whose request established the intent over remote Runtime\x0A; Control (RUNTIME l.3407); absent for a local instance. Present only with such\x0A; an origin, so a store without one is unchanged; a build before 5-7a-2\x0A; refuses a store that has one.\x0Alcn.rs_origin =\x0A  { kind: \"host\" } /\x0A  { kind: \"instance\", instance: tstr .size (1..128), ? runtime: tstr .size (1..128) }\x0A\x0A; A retired instance id kept as a tombstone, and the state assignment it keeps\x0A; reserved: every host-assigned id, and a Runtime-assigned one that holds a\x0A; state assignment (engine.nim, retireMutation).\x0A; [G1430] host_locks: the `<work_dir>/hosts/` basenames of the restart locks of\x0A; its Module Hosts whose end was not confirmed at the retirement. A transfer of\x0A; its state asks them. Absent when all ended, as they mostly have, so a store\x0A; without one is unchanged; a build before 0.7.0 refuses a store that has one.\x0Alcn.rs_retired = {\x0A  instance: tstr .size (1..128),\x0A  ? state_assignment: tstr .size (1..128),\x0A  ? host_locks: [* tstr .size (1..128)],\x0A}\x0A\x0A; one create_module key association (RUNTIME l.3496-3497); consumer_runtime:\x0A; a forwarded consumer\'s Runtime (G413), as in lcn.rs_origin\x0Alcn.rs_create_key = {\x0A  consumer: tstr .size (1..128),\x0A  ? consumer_runtime: tstr .size (1..128),\x0A  key: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  instance: tstr .size (1..128),\x0A}\x0A\x0Alcn.rs_record = {\x0A  module: tstr .size (1..64),\x0A  implementation: lcn.rs_implementation,\x0A  ? primary_contract: logos.schema_commitment,\x0A  ? implements: [* logos.schema_commitment],\x0A  ? extends: [* logos.schema_commitment],\x0A  ? requires: [* lcn.rs_requirement],\x0A  ? requested_permissions: [* lcn.rs_permission],\x0A  ? state_assignment: tstr .size (1..128),\x0A  ? configuration_commitment: bstr .size 32,\x0A}\x0A\x0Alcn.rs_path = tstr .size (1..4096)\x0A\x0A; hosted_dynamic: Tier 4b step 4b-3; package: Tier 5 step 5-8 pending placeholder\x0A; before the first authenticated Package Manager handoff resolves. A store\x0A; holding either is refused by older builds. Nothing about a Module Host (pid,\x0A; path, descriptor) is stored.\x0Alcn.rs_implementation =\x0A  { strategy: \"direct_static\", binding: tstr .size (1..128) } /\x0A  { strategy: \"direct_dynamic\", artifact: lcn.rs_artifact } /\x0A  { strategy: \"hosted_dynamic\", placement: \"process\", artifact: lcn.rs_artifact } /\x0A  { strategy: \"hosted_dynamic\", placement: \"sandbox\", artifact: lcn.rs_artifact } /\x0A  { strategy: \"package\", placement: \"process\", package: lcn.rs_package_pin } /\x0A  { strategy: \"package\", placement: \"sandbox\", package: lcn.rs_package_pin }\x0A\x0Alcn.rs_package_pin = {\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A}\x0A\x0Alcn.rs_manifest_commitment = {\x0A  commitment_model: tstr .size (1..128),\x0A  schema_root: bstr .size 32,\x0A  schema_subtree_root: bstr .size 32,\x0A  value_root: bstr .size 32,\x0A  hash_profile: tstr .size (1..128),\x0A  hash_suite: tstr .size (1..128),\x0A}\x0A\x0Alcn.rs_package_signer = {\x0A  profile: tstr .size (1..128),\x0A  public_key: bstr .size (1..4096),\x0A}\x0A\x0Alcn.rs_package_selection = {\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  manifest_commitment: lcn.rs_manifest_commitment,\x0A  signer: lcn.rs_package_signer,\x0A}\x0A\x0Alcn.rs_artifact = {\x0A  id: tstr .size (1..128),\x0A  local_path: lcn.rs_path,\x0A  hash: bstr .size 32,\x0A  hash_suite: \"logos.hash-suite.blake3-256\",\x0A}\x0A\x0Alcn.rs_requirement = {\x0A  contract: logos.schema_commitment,\x0A  cardinality: \"single\" / \"all-runtime-visible\",\x0A}\x0A\x0Alcn.rs_permission = {\x0A  permission: tstr .size (1..128),\x0A  constraints: bstr .size (1..1048576),\x0A  ? reason: tstr .size (1..512),\x0A}\x0A\x0A; one side record (runtime/store.nim putSide): the instance it belongs to\x0Alcn.rs_side = {\x0A  instance: tstr .size (1..128),\x0A  value: bstr,\x0A}\x0A\x0A; [IMPL-DECISION I87] one configurable instance\'s configuration (side record\x0A; kind `cfg`): the whole accepted binding, so an instance restores from its\x0A; side record alone, and its state. Both are deterministic-CBOR CONFIG\x0A; values (logos.module_configuration.schema_binding and\x0A; .configuration_state), never the in-flight attempted record. The binding\'s\x0A; blake3 digest is the instance record\'s configuration_commitment.\x0Alcn.cfg_record = {\x0A  binding: bstr,\x0A  state: bstr,\x0A  ? last_provisioned: bstr .size 32,\x0A}\x0A\x0A; [I93] one instance\'s permission settings (side record kind `prm`), present\x0A; for every instance while a permission profile is selected\x0A; (docs/PERMISSIONS.md): the logos.runtime_control.permission_settings_state\x0A; it reports. The revision is at least 1 and failure is present only with\x0A; failed (checked when it is read, runtime/settings.nim).\x0Alcn.prm_record = {\x0A  revision: uint64,\x0A  permissions: [* lcn.rs_permission_setting],\x0A  application: \"pending\" / \"applied\" / \"failed\",\x0A  ? failure: \"enforcement-failed\",\x0A}\x0A\x0Alcn.rs_permission_setting = {\x0A  permission: tstr .size (1..128),\x0A  constraints: bstr .size (1..1048576),\x0A}\x0A\x0A; [IMPL-DECISION I96] where a transferred instance\'s state came from (side\x0A; record kind `xfer`, keyed by the replacement): the deployment\'s\x0A; state_transfers entry as applied (DECISIONS G305, G306). Written before the\x0A; commit that creates the replacement; kept while the replacement is known or\x0A; retired (RUNTIME l.3453); reaped at open only for an id neither is (a crash\x0A; before the commit). bytes and files: copied, or 0 for a move, which reads\x0A; nothing. epoch: the revision epoch of the start that applied it; at: Unix\x0A; seconds.\x0Alcn.xfer_record = {\x0A  from: tstr .size (1..128),\x0A  from_assignment: tstr .size (1..128),\x0A  mode: \"move\" / \"copy\",\x0A  bytes: uint64,\x0A  files: uint64,\x0A  epoch: uint64,\x0A  at: uint64,\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -262,6 +262,7 @@ type
     contract*: SchemaCommitment
 
   LcnRsRetired* = object
+    host_locks*: Opt[seq[string]]
     instance*: string
     state_assignment*: Opt[string]
 
@@ -1605,11 +1606,20 @@ proc fromChecked*(T: type LcnRsRequirement, v: CborValue): LcnRsRequirement =
 proc stepEncLcnRsRetired*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnRsRetired](src)
   var n = 1
+  if x.host_locks.isSome:
+    inc n
   if x.state_assignment.isSome:
     inc n
   let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
+  if x.host_locks.isSome:
+    node.entries[k].key = cbor("host_locks")
+    let a59 = newCborArray(x.host_locks.get.len)
+    node.entries[k].value = a59
+    for i60 in 0 ..< x.host_locks.get.len:
+      a59.items[i60] = cbor(x.host_locks.get[i60])
+    inc k
   node.entries[k].key = cbor("instance")
   node.entries[k].value = cbor(x.instance)
   inc k
@@ -1621,10 +1631,16 @@ proc stepEncLcnRsRetired*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnRsRetired*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRsRetired](dst)
   r[] = LcnRsRetired()
+  let f61 = v.lookup("host_locks")
+  if f61.isSome:
+    r.host_locks = Opt.some(default(seq[string]))
+    r.host_locks.get.setLen(f61.get.items.len)
+    for i62 in 0 ..< f61.get.items.len:
+      r.host_locks.get[i62] = f61.get.items[i62].text
   r.instance = v.lookup("instance").get.text
-  let f59 = v.lookup("state_assignment")
-  if f59.isSome:
-    r.state_assignment = Opt.some(f59.get.text)
+  let f63 = v.lookup("state_assignment")
+  if f63.isSome:
+    r.state_assignment = Opt.some(f63.get.text)
 
 proc toCbor*(x: LcnRsRetired): CborValue =
   runEnc(stepEncLcnRsRetired, addr x)
@@ -1683,9 +1699,9 @@ proc stepDecLcnRsStartReceipt*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRsStartReceipt](dst)
   r[] = LcnRsStartReceipt()
   r.consumer = v.lookup("consumer").get.text
-  let f60 = v.lookup("consumer_runtime")
-  if f60.isSome:
-    r.consumer_runtime = Opt.some(f60.get.text)
+  let f64 = v.lookup("consumer_runtime")
+  if f64.isSome:
+    r.consumer_runtime = Opt.some(f64.get.text)
   r.key = v.lookup("key").get.text
 
 proc toCbor*(x: LcnRsStartReceipt): CborValue =
@@ -1735,10 +1751,10 @@ proc stepEncLcnRsState*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     node.entries[k].value = cbor(true)
     inc k
   node.entries[k].key = cbor("create_keys")
-  let a62 = newCborArray(x.create_keys.len)
-  node.entries[k].value = a62
-  for i63 in 0 ..< x.create_keys.len:
-    w.later(stepEncLcnRsCreateKey, addr x.create_keys[i63], addr a62.items[i63])
+  let a66 = newCborArray(x.create_keys.len)
+  node.entries[k].value = a66
+  for i67 in 0 ..< x.create_keys.len:
+    w.later(stepEncLcnRsCreateKey, addr x.create_keys[i67], addr a66.items[i67])
   inc k
   node.entries[k].key = cbor("epoch")
   node.entries[k].value = cbor(uint64(x.epoch))
@@ -1747,16 +1763,16 @@ proc stepEncLcnRsState*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   w.later(stepEncLcnRsStateFormatChoice, addr x.format, addr node.entries[k].value)
   inc k
   node.entries[k].key = cbor("instances")
-  let a67 = newCborArray(x.instances.len)
-  node.entries[k].value = a67
-  for i68 in 0 ..< x.instances.len:
-    w.later(stepEncLcnRsInstance, addr x.instances[i68], addr a67.items[i68])
+  let a71 = newCborArray(x.instances.len)
+  node.entries[k].value = a71
+  for i72 in 0 ..< x.instances.len:
+    w.later(stepEncLcnRsInstance, addr x.instances[i72], addr a71.items[i72])
   inc k
   node.entries[k].key = cbor("retired")
-  let a71 = newCborArray(x.retired.len)
-  node.entries[k].value = a71
-  for i72 in 0 ..< x.retired.len:
-    w.later(stepEncLcnRsRetired, addr x.retired[i72], addr a71.items[i72])
+  let a75 = newCborArray(x.retired.len)
+  node.entries[k].value = a75
+  for i76 in 0 ..< x.retired.len:
+    w.later(stepEncLcnRsRetired, addr x.retired[i76], addr a75.items[i76])
   inc k
   node.entries[k].key = cbor("runtime_instance_id")
   node.entries[k].value = cbor(x.runtime_instance_id)
@@ -1765,24 +1781,24 @@ proc stepEncLcnRsState*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnRsState*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnRsState](dst)
   r[] = LcnRsState()
-  let f61 = v.lookup("completed_shutdown")
-  if f61.isSome:
+  let f65 = v.lookup("completed_shutdown")
+  if f65.isSome:
     r.completed_shutdown = Opt.some(true)
-  let f64 = v.lookup("create_keys").get
-  r.create_keys.setLen(f64.items.len)
-  for i65 in 0 ..< f64.items.len:
-    w.later(stepDecLcnRsCreateKey, f64.items[i65], addr r.create_keys[i65])
+  let f68 = v.lookup("create_keys").get
+  r.create_keys.setLen(f68.items.len)
+  for i69 in 0 ..< f68.items.len:
+    w.later(stepDecLcnRsCreateKey, f68.items[i69], addr r.create_keys[i69])
   r.epoch = uint64(v.lookup("epoch").get.uint)
-  let f66 = v.lookup("format").get
-  w.later(stepDecLcnRsStateFormatChoice, f66, addr r.format)
-  let f69 = v.lookup("instances").get
-  r.instances.setLen(f69.items.len)
-  for i70 in 0 ..< f69.items.len:
-    w.later(stepDecLcnRsInstance, f69.items[i70], addr r.instances[i70])
-  let f73 = v.lookup("retired").get
-  r.retired.setLen(f73.items.len)
+  let f70 = v.lookup("format").get
+  w.later(stepDecLcnRsStateFormatChoice, f70, addr r.format)
+  let f73 = v.lookup("instances").get
+  r.instances.setLen(f73.items.len)
   for i74 in 0 ..< f73.items.len:
-    w.later(stepDecLcnRsRetired, f73.items[i74], addr r.retired[i74])
+    w.later(stepDecLcnRsInstance, f73.items[i74], addr r.instances[i74])
+  let f77 = v.lookup("retired").get
+  r.retired.setLen(f77.items.len)
+  for i78 in 0 ..< f77.items.len:
+    w.later(stepDecLcnRsRetired, f77.items[i78], addr r.retired[i78])
   r.runtime_instance_id = v.lookup("runtime_instance_id").get.text
 
 proc toCbor*(x: LcnRsState): CborValue =
@@ -1855,8 +1871,8 @@ proc stepDecLcnXferRecord*(w: var DecWork, v: CborValue, dst: pointer) =
   r.files = uint64(v.lookup("files").get.uint)
   r.`from` = v.lookup("from").get.text
   r.from_assignment = v.lookup("from_assignment").get.text
-  let f75 = v.lookup("mode").get
-  w.later(stepDecLcnXferRecordModeChoice, f75, addr r.mode)
+  let f79 = v.lookup("mode").get
+  w.later(stepDecLcnXferRecordModeChoice, f79, addr r.mode)
 
 proc toCbor*(x: LcnXferRecord): CborValue =
   runEnc(stepEncLcnXferRecord, addr x)

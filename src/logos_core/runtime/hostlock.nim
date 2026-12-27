@@ -59,7 +59,7 @@ func isValid*(h: HostLock): bool =
   else:
     h >= 0
 
-func lockName(instance: string): string =
+func lockName*(instance: string): string =
   ## A fixed-length name: instance ids may be longer than a file name.
   let d = blake3(instance.toOpenArrayByte(0, instance.high))
   for i in 0 ..< 16:

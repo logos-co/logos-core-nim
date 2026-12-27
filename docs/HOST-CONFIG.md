@@ -2277,7 +2277,8 @@ removes the file before its initialization.
   qualifies once the Runtime holds the store lock, after a clean end or not. For a `hosted_dynamic`
   source the restart lock is the evidence ("Module Hosts", above): it must exist and be free. An
   instance that never accepted a start had no host, and a lock file that is missing does not
-  matter then (DECISIONS G1427).
+  matter then (DECISIONS G1427). A retired source is asked for the locks that were not free when it
+  was retired: a host group runs on without a member that was removed (DECISIONS G1430).
   Processes a module started on its own are outside this evidence, as for a restart.
 - **Interrupted transfers.** A crash before `b` is written leaves nothing: the transfer record is
   removed at the next start, and so is an unfinished staging directory (every `+transfer-…` and
@@ -2305,6 +2306,7 @@ removes the file before its initialization.
 | `state_root/<b's assignment>` exists ("the replacement's state directory already exists"): nothing is merged | `LOGOS_ERR_INVALID_PARAMS` |
 | `a` still has a realization or its cleanup | `LOGOS_ERR_NOT_READY` |
 | `a` is `hosted_dynamic`, has accepted a start, and its restart lock file is missing: an edited `work_dir` or a cleaned `hosts/` is no evidence that its host ended | `LOGOS_ERR_NOT_READY`, naming the file |
+| `a` is retired, and a restart lock that was held then is held still, or its file is missing | `LOGOS_ERR_NOT_READY`, naming the file |
 | A Module Host of an earlier run may still hold `a`'s state: its restart lock is held | `LOGOS_ERR_NOT_READY`, naming the file |
 | Another instance's retained `requested` intent names `a` as its origin (RUNTIME l.3433-3435) | `LOGOS_ERR_NOT_READY` |
 | `copy`: `a`'s directory holds an entry other than a directory or a regular file ("…: sub/link") | `LOGOS_ERR_INVALID_PARAMS` |

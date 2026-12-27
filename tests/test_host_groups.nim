@@ -1279,6 +1279,82 @@ else:
       f.shutdown()
       discard f.close()
 
+    test "[RUN-A008] [IMPL-DECISION G1430] HG-16: a member that was retired while its group ran on is not moved before the host ended":
+      let dir = freshDir("hg16")
+      let cfg = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+      let e = openEngine(cfg).tryGet
+      let rtId = e.runtimeInstanceId
+      discard cfg.prepareAt("p1")
+      discard cfg.prepareAt("p2")
+      writeFile(cfg.stateRoot.get / "p1" / "payload.txt", "hello-group-state")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(probeRec("p2"), "p2").isOk
+      check e.create(client(), "orch").isOk
+      let (_, rc) = startClient(e, "ctl")
+      check e.start("p1").isOk
+      check e.start("p2").isOk
+      let lockFile = e.groupLockForTests("p1")
+      check e.stop("p1").isOk
+      check e.view("p2").get.state == msReady
+      # An app is removed while the others of its group run: allowed as before.
+      let r = rcCall(
+        rc,
+        "retire_module",
+        encode(
+          LogosNSRuntimeControlRetireModuleRequest(
+            target: LogosNSRuntimeModuleInstanceAddress(
+              runtime_instance_id: rtId, module_instance_id: "p1"
+            ),
+            expected_execution_revision: e.view("p1").get.execution.revision,
+          )
+        ).tryGet,
+      )
+      check r.code == ecOk
+      block:
+        let text = readFile(cfg.storeDir.get / SnapshotName)
+        let snap = decodeSnapshot(text.toOpenArrayByte(0, text.high)).tryGet
+        check snap.retired.filterIt(it.instance == "p1").mapIt(it.hostLocks) ==
+          @[@[lockFile]]
+      e.shutdown()
+      discard e.close()
+      check noHostLeft()
+
+      let path = groupLockPath(cfg.workDir, lockFile)
+      for way in ["held", "missing", "free"]:
+        checkpoint(way)
+        var fd = InvalidHostLock
+        case way
+        of "held": # as after an unclean end of this Runtime, with p2 running on
+          let (taken, got) = takeGroupLock(cfg.workDir, lockFile)
+          check taken == loTaken
+          fd = got
+        of "missing":
+          removeFile(path)
+        else:
+          writeFile(path, "")
+        var again = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+        again.runtimeInstanceId = rtId
+        let f = openEngine(again).tryGet
+        let moved = f.bootstrap(
+          @[
+            BootstrapInstance(instance: "orch", record: client()),
+            BootstrapInstance(instance: "p2", record: probeRec("p2")),
+            BootstrapInstance(instance: "p3", record: probeRec("p3")),
+          ],
+          "orch",
+          @[StateTransfer(source: "p1", target: "p3", mode: tmCopy)],
+        )
+        if way == "free":
+          check moved.isOk
+          check readFile(cfg.stateRoot.get / "p3" / "payload.txt") == "hello-group-state"
+        else:
+          check moved.isErr and moved.error.code == ecNotReady
+          if moved.isErr:
+            check path in moved.error.message
+        f.shutdown()
+        discard f.close()
+        closeLock(fd)
+
     test "[LDR-A020] HG-12: join racing the last member's release / host end succeeds cleanly":
       let dir = freshDir("hg12")
       let cfg = baseCfg(dir, groups = @[groupDef("ui")])

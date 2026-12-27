@@ -80,6 +80,8 @@ type
     ## `create_module` instance id that keeps its state assignment reserved.
     instance*: string
     stateAssignment*: Opt[string] ## the assignment it keeps reserved
+    hostLocks*: seq[string]
+      ## [G1430] the restart locks whose Module Hosts were not confirmed ended
 
   CreateKey* = object ## One `create_module` key association.
     consumer*: string
@@ -574,6 +576,11 @@ func consumerOf(instance: string, runtime: Opt[string]): Result[string, string] 
     return err("a forwarded consumer's Runtime id is not valid")
   ok(id)
 
+func isHostLockName(name: string): bool =
+  ## A file in `<work_dir>/hosts/`, and nothing beside it.
+  name.len in 1 .. 128 and '/' notin name and '\\' notin name and '\0' notin name and
+    name != "." and name != ".."
+
 func fromRs(x: LcnRsInstance): Result[StoredInstance, string] =
   let record = ?fromRs(x.record)
   var s = StoredInstance(
@@ -681,8 +688,7 @@ func fromRs(x: LcnRsInstance): Result[StoredInstance, string] =
     if x.group_locks.get.len == 0:
       return err("instance " & x.instance & ": group_locks is present but empty")
     for lk in x.group_locks.get:
-      if lk.len == 0 or lk.len > 128 or '/' in lk or '\\' in lk or '\0' in lk or
-          lk == "." or lk == "..":
+      if not isHostLockName(lk):
         return err("instance " & x.instance & ": invalid group_locks entry")
       s.groupLocks.add(lk)
   s.groupHosted = x.group_hosted.isSome
@@ -701,7 +707,15 @@ proc encodeSnapshot*(snap: Snapshot): Result[seq[byte], string] =
     x.instances.add(toRs(i))
   for r in snap.retired:
     x.retired.add(
-      LcnRsRetired(instance: r.instance, state_assignment: r.stateAssignment)
+      LcnRsRetired(
+        instance: r.instance,
+        state_assignment: r.stateAssignment,
+        host_locks:
+          if r.hostLocks.len > 0:
+            Opt.some(r.hostLocks)
+          else:
+            Opt.none(seq[string]),
+      )
     )
   for k in snap.createKeys:
     x.create_keys.add(
@@ -786,7 +800,18 @@ proc decodeSnapshot*(data: openArray[byte]): Result[Snapshot, string] =
       if i.groupLocks.len > 0 or i.groupHosted or i.soloHosted:
         return err("a v1 state store carries host-group quiescence state")
   for r in x.retired:
-    s.retired.add(RetiredId(instance: r.instance, stateAssignment: r.state_assignment))
+    var retired = RetiredId(instance: r.instance, stateAssignment: r.state_assignment)
+    if r.host_locks.isSome:
+      if x.format.kind == LcnRsStateFormatChoiceKind.Case0:
+        return err("a v1 state store carries the restart locks of a retired instance")
+      if r.host_locks.get.len == 0:
+        return
+          err("retired instance " & r.instance & ": host_locks is present but empty")
+      for lk in r.host_locks.get:
+        if not isHostLockName(lk):
+          return err("retired instance " & r.instance & ": invalid host_locks entry")
+        retired.hostLocks.add(lk)
+    s.retired.add(retired)
   for k in x.create_keys:
     let consumer = ?consumerOf(k.consumer, k.consumer_runtime)
     s.createKeys.add(

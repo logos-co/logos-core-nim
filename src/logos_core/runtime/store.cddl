@@ -82,9 +82,14 @@ lcn.rs_origin =
 ; A retired instance id kept as a tombstone, and the state assignment it keeps
 ; reserved: every host-assigned id, and a Runtime-assigned one that holds a
 ; state assignment (engine.nim, retireMutation).
+; [G1430] host_locks: the `<work_dir>/hosts/` basenames of the restart locks of
+; its Module Hosts whose end was not confirmed at the retirement. A transfer of
+; its state asks them. Absent when all ended, as they mostly have, so a store
+; without one is unchanged; a build before 0.7.0 refuses a store that has one.
 lcn.rs_retired = {
   instance: tstr .size (1..128),
   ? state_assignment: tstr .size (1..128),
+  ? host_locks: [* tstr .size (1..128)],
 }
 
 ; one create_module key association (RUNTIME l.3496-3497); consumer_runtime:

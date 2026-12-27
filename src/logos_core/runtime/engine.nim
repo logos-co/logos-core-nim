@@ -852,6 +852,9 @@ type
       ## retired host-assigned instance ids, plus retired Runtime-assigned
       ## (`create_module`) ids that held a state assignment, with the state
       ## assignment each keeps reserved (RUNTIME l.3447, l.3452)
+    leftLocks: Table[string, seq[string]]
+      ## [G1430] by retired id: the restart locks, as basenames, of its Module Hosts
+      ## that were not confirmed ended when it was retired
     createKeys: seq[CreateKey] ## `create_module` key associations
     xfers: Table[string, XferRecord]
       ## [I96] the `xfer` records of live transfer targets: the sweep reads
@@ -2794,7 +2797,13 @@ proc snapshot(st: State): Snapshot =
       s.enforced = x.enforced
     result.instances.add(s)
   for id, assignment in st.tombstones:
-    result.retired.add(RetiredId(instance: id, stateAssignment: assignment))
+    result.retired.add(
+      RetiredId(
+        instance: id,
+        stateAssignment: assignment,
+        hostLocks: st.leftLocks.getOrDefault(id),
+      )
+    )
   result.createKeys = st.createKeys
 
 proc persist(st: State): Result[void, string] =
@@ -7469,6 +7478,13 @@ type RetireUndo = object
   keys: seq[CreateKey]
   tombstone: bool
 
+func hadSoloHost(y: Inst): bool =
+  ## Whether a Module Host of `y`'s own may have run, so that its restart lock has to
+  ## say that none is left. [IMPL-DECISION G1427] An instance that never accepted a
+  ## start had none: its stored intent says so.
+  y.record.strategy == stHostedDynamic and (not y.groupHosted or y.soloHosted) and
+    (y.intent != inUninitialized or y.soloHosted)
+
 proc retireMutation(st: State, y: Inst): RetireUndo =
   ## [SPEC RUNTIME l.3450-3453, l.3460] The in-memory part of a retirement,
   ## before its one durable write: the instance and its provider record leave
@@ -7494,6 +7510,16 @@ proc retireMutation(st: State, y: Inst): RetireUndo =
     # keeps its tombstone so the assignment stays reserved (l.3452) and
     # remains transferable (`state_transfers`) or purgeable (`stateadmin`).
     st.tombstones[y.id] = y.record.stateAssignment
+    if y.record.stateAssignment.isSome:
+      # [IMPL-DECISION G1430] What a transfer of this state has to ask later, when the
+      # instance is gone: a host group may run on without this member, and what a
+      # module forked holds the lock longer than its Module Host lives.
+      var locks = y.groupLocks
+      if y.hadSoloHost:
+        locks.add(lockName(y.id))
+      locks = st.unconfirmed(locks)
+      if locks.len > 0:
+        st.leftLocks[y.id] = locks
   st.createKeys.keepItIf(it.instance != y.id)
 
 proc undoRetire(st: State, u: RetireUndo) =
@@ -7502,6 +7528,7 @@ proc undoRetire(st: State, u: RetireUndo) =
   st.createKeys = u.keys
   if u.tombstone:
     st.tombstones.del(u.inst.id)
+    st.leftLocks.del(u.inst.id)
 
 proc initPermSettings(st: State, x: Inst, id: string, pkg: bool) =
   x.settings = initialSettings(
@@ -14322,15 +14349,11 @@ proc checkTransfers(
           )
         )
       when defined(posix) or defined(windows):
-        let needsSoloLock = not y.groupHosted or y.soloHosted
-        if y.record.strategy == stHostedDynamic and needsSoloLock and
-            (y.intent != inUninitialized or y.soloHosted) and
-            not fileExists(lockPath(st.cfg.workDir, y.id)):
+        if y.hadSoloHost and not fileExists(lockPath(st.cfg.workDir, y.id)):
           # 8a [owner's condition 1; G275; C3-C7] An absent restart lock is no
           # evidence that no solo host of an earlier run holds the state (an
           # edited work_dir, a cleaned hosts/). Group-only instances use
-          # `y.groupLocks` below instead. [IMPL-DECISION G1427] An instance that never
-          # accepted a start had no host: its stored intent says so.
+          # `y.groupLocks` below instead.
           return err(
             transferError(
               ecNotReady,
@@ -14384,6 +14407,28 @@ proc checkTransfers(
             transferError(
               ecNotReady, t,
               "the transfer source is the origin of retained execution intent",
+            )
+          )
+    else:
+      when defined(posix) or defined(windows):
+        # [IMPL-DECISION G1430] 8 and 8a for a retired source: its record is gone, and
+        # its tombstone names the locks that nobody saw free. A tombstone that an older
+        # core wrote names none; its own lock still decides when it is held.
+        var left = st.unconfirmed(st.leftLocks.getOrDefault(t.source))
+        if left.len == 0 and not lockFree(st.cfg.workDir, t.source):
+          left.add(lockName(t.source))
+        if left.len > 0:
+          let path = groupLockPath(st.cfg.workDir, left[0])
+          return err(
+            transferError(
+              ecNotReady,
+              t,
+              if fileExists(path):
+                "a Module Host of an earlier run may still hold the retired transfer source's state: " &
+                  path
+              else:
+                "the retired transfer source was hosted and a restart lock is missing, so its host's end cannot be confirmed: " &
+                  path,
             )
           )
     if t.mode == tmCopy:
@@ -20985,6 +21030,9 @@ proc restore(st: State, snap: Snapshot) =
     st.putFacts(x)
   for r in snap.retired:
     st.tombstones[r.instance] = r.stateAssignment
+    let left = st.unconfirmed(r.hostLocks)
+    if left.len > 0:
+      st.leftLocks[r.instance] = left
   st.createKeys = snap.createKeys
 
 proc restoreConfigs(st: State): Opt[string] =

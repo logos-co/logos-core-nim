@@ -327,6 +327,17 @@ suite "run.store: the Runtime state store [IMPL]":
     v1Enforced.instances[0].enforced =
       Opt.some(LcnRsFailure(classification: "authority-denied"))
     cases.add(("a v1 store with enforced", encodeCbor(toCbor(v1Enforced))))
+    # [G1430] The locks of a retired instance: names in one directory, not in a v1 store.
+    var v1Locks = LcnRsState.decode(good).tryGet
+    v1Locks.format = LcnRsStateFormatChoice(kind: LcnRsStateFormatChoiceKind.Case0)
+    v1Locks.retired[0].host_locks = Opt.some(@["x.lock"])
+    cases.add(("a v1 store with host_locks", encodeCbor(toCbor(v1Locks))))
+    var noLocks = LcnRsState.decode(good).tryGet
+    noLocks.retired[0].host_locks = Opt.some(newSeq[string]())
+    cases.add(("host_locks without a name", encodeCbor(toCbor(noLocks))))
+    var strayLock = LcnRsState.decode(good).tryGet
+    strayLock.retired[0].host_locks = Opt.some(@["x.lock", "../x.lock"])
+    cases.add(("a host_locks entry outside", encodeCbor(toCbor(strayLock))))
     let expected = {
       "truncated": "malformed-cbor",
       "non-deterministic": "non-deterministic-cbor",
@@ -343,6 +354,10 @@ suite "run.store: the Runtime state store [IMPL]":
       "a v1 store with completed_shutdown":
         "a v1 state store carries completed_shutdown",
       "a v1 store with enforced": "a v1 state store carries an enforced classification",
+      "a v1 store with host_locks":
+        "a v1 state store carries the restart locks of a retired instance",
+      "host_locks without a name": "old: host_locks is present but empty",
+      "a host_locks entry outside": "old: invalid host_locks entry",
     }.toTable
     check expected.len == cases.len
     for (name, bytes) in cases:
@@ -692,6 +707,14 @@ suite "run.store: the Runtime state store [IMPL]":
       Opt.some(PackagePin(package: "logos.alpha", version: "1.2.3"))
     check d2.instances[0].packageSelection == Opt.some(sel)
     check encodeSnapshot(d2).tryGet == b2
+
+    # [G1430] What a retired instance left: written only where there is something.
+    check "host_locks" notin cast[string](b2)
+    var left = s2
+    left.retired = @[RetiredId(instance: "gone", hostLocks: @["0a.lock", "grp-1.lock"])]
+    let b3 = encodeSnapshot(left).tryGet
+    check decodeSnapshot(b3).tryGet.retired == left.retired
+    check encodeSnapshot(decodeSnapshot(b3).tryGet).tryGet == b3
 
     # Invariant: mismatched package_pin vs package_selection refused.
     var bad = s2
