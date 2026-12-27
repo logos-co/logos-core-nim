@@ -7605,6 +7605,15 @@ proc createInst(
     for y in st.instances.values:
       if y.providerId == x.providerId:
         return err(engineError(ecModule, "a fresh provider id collided"))
+  if record.strategy == stHostedDynamic and st.cfg.workDir.len > 0 and
+      not makeHostLock(st.cfg.workDir, id):
+    # [IMPL-DECISION G1427] Before the commit, so that a restart lock that is missing
+    # later always was lost, also for an instance that never ran. Without a module host
+    # too: a start is accepted there, and a later run may have one.
+    st.diagnose(
+      "the restart lock of " & id & " cannot be made: " & lockPath(st.cfg.workDir, id)
+    )
+    return err(engineError(ecModule, "the Module Host restart lock cannot be made"))
   if configuration.isSome:
     # [SPEC CONFIG §4 l.139-142; G141] Its state, with the provisioned value
     # or the default staged; the side record before the snapshot names it
@@ -14297,11 +14306,13 @@ proc checkTransfers(
       when defined(posix) or defined(windows):
         let needsSoloLock = not y.groupHosted or y.soloHosted
         if y.record.strategy == stHostedDynamic and needsSoloLock and
+            (y.intent != inUninitialized or y.soloHosted) and
             not fileExists(lockPath(st.cfg.workDir, y.id)):
           # 8a [owner's condition 1; G275; C3-C7] An absent restart lock is no
           # evidence that no solo host of an earlier run holds the state (an
           # edited work_dir, a cleaned hosts/). Group-only instances use
-          # `y.groupLocks` below instead.
+          # `y.groupLocks` below instead. [IMPL-DECISION G1427] An instance that never
+          # accepted a start had no host: its stored intent says so.
           return err(
             transferError(
               ecNotReady,

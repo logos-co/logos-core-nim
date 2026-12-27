@@ -6215,6 +6215,32 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   and back, rights) and `launcher_check` 19, 20 and 23 to 31.
 - **Status:** built in `lcn-node` for 0.7.0.
 
+### G1427 — A moved state whose new instance never ran can be moved again
+- **Kind:** IMPL · **Specs:** RUNTIME §9.3 (acceptance establishes `requested` intent before startup). **Amends** G275 and I96
+  (the owner's condition 1: a missing restart lock is no evidence that no host runs).
+- **What was wrong:** the restart lock's file was made just before a host is started. An instance that never got that far had
+  none, so "missing" meant two things, lost or never made. A state that was moved into such an instance could not be moved on:
+  the start was refused for good. The likelier way there is an upgrade whose new build is refused.
+- **Decision, part A:** the file is made when a hosted instance is created, before the commit, and its directory entry is flushed.
+  From then on a missing file was always lost. It is made without a module host too, since a start is accepted there and a later
+  run may have one; only an empty `work_dir` skips it. No lock is taken for it on POSIX: a process that another thread forks at
+  that moment would hold it until its `exec`.
+- **Where the file cannot be made** the creation fails with MODULE_ERROR and a constant text; the path is in a diagnostic. A
+  configured instance refuses the Runtime's start then, where until now only that instance's start failed. For a transfer the
+  source stays as it is.
+- **Decision, part B:** an instance that never accepted a start needs no lock file. Its stored intent is `uninitialized`, which
+  nothing sets again, and every way to a host stores `requested` first. This is for stores that an older core left in that state.
+  A store that says both, no start and `solo_hosted`, contradicts itself and is refused. A lock file that is there must be free
+  for every intent.
+- **What the reading rests on:** the store and the host are of one history. A store that was put back from a copy, or a new store
+  beside an old `state_root`, can say `uninitialized` while a host runs. A lock file that is there still decides then; the loss
+  of both is not seen.
+- **Known:** an older core's instance whose start was accepted and ended before its lock, or that was only stopped once, stays
+  refused, as before.
+- **A start does not see a Module Host that is left when its lock file is gone.** Tried on 2026-12-27: the module got ready
+  beside what held the lock. So whoever finds the file missing has to look for a host first.
+- **Tests:** `test_transfer`, `test_host_groups`.
+
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
 - **Description:** a host shares an address space with module code, so what authority it may hold
@@ -23477,6 +23503,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1417 | A route lease tries a refused resubscription again, and ends the subscription when the refusal stays | IMPL | 5 |
 | G1425 | A route carries the contract it selected, and no interface which that contract implements | Reading | 5 |
 | G1426 | lcn-node keeps the operator's own rules and settings in a file of the operator's | Owner | 5 |
+| G1427 | A moved state whose new instance never ran can be moved again | IMPL | 6 |
 | G1428 | A patch from a file, and no value in a message | IMPL | 10 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1451 | `blockchain_module` v4 and its two public interfaces | Owner | 11 |

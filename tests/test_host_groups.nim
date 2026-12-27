@@ -1131,7 +1131,8 @@ else:
       let lockFile = e.groupLockForTests("p1")
       check lockFile.startsWith("grp-") and lockFile.endsWith(".lock")
       check fileExists(groupLockPath(cfg.workDir, lockFile))
-      check not fileExists(lockPath(cfg.workDir, "p1"))
+      # Made with the instance [IMPL-DECISION G1427], and no host ever took it.
+      check fileExists(lockPath(cfg.workDir, "p1")) and lockFree(cfg.workDir, "p1")
 
       check e.stop("p1").isOk
       check e.view("p1").get.state == msUnloaded

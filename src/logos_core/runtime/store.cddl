@@ -46,7 +46,7 @@ lcn.rs_instance = {
   ; unconfirmed group Module Hosts this instance ran in (persisted before
   ; spawn/join; pruned when confirmed ended in-run or confirmed existing and
   ; free after an unclean restart). `group_hosted` and `solo_hosted` distinguish
-  ; group-only instances (which never create a per-instance restart lock) from
+  ; group-only instances (whose own restart lock no host ever holds) from
   ; instances with solo-hosted history.
   ? group_locks: [* tstr .size (1..128)],
   ? group_hosted: true,

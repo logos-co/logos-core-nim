@@ -139,6 +139,38 @@ proc writeSnapshot(base: string, snap: Snapshot) =
   s.write(snap).tryGet
   s.close()
 
+func hosted(assignment: string): ModuleRecord =
+  ## A process-hosted instance whose library is not there: it never gets a host.
+  result = holder(assignment)
+  result.strategy = stHostedDynamic
+  result.binding = ""
+  result.placement = "process"
+  result.artifact = ArtifactRecord(
+    id: "holder", localPath: "/nonexistent/libholder.so", hashSuite: HashSuiteId
+  )
+
+proc writeHosted(base: string, intent: Intent, soloHosted = false) =
+  ## A store with the hosted instance `a` and its state, and no restart lock.
+  createDir(stateOf(base, "a-state"))
+  writeFile(stateOf(base, "a-state") / "data", "a's state")
+  writeSnapshot(
+    base,
+    Snapshot(
+      runtimeInstanceId: "rt-hosted",
+      epoch: 2_200_000,
+      instances: @[
+        StoredInstance(
+          instance: "a",
+          record: hosted("a-state"),
+          state: msUnloaded,
+          revision: (2_200_000'u64 shl 32) + 1,
+          intent: intent,
+          soloHosted: soloHosted,
+        )
+      ],
+    ),
+  )
+
 proc xferOn(base, instance: string): Opt[XferRecord] =
   ## `instance`'s `xfer` record, read from the files without the store lock
   ## (the engine may hold it).
@@ -657,44 +689,97 @@ suite "run.transfer: a replacement instance filled by move (I96; RUNTIME l.3411-
     when not (defined(posix) or defined(windows)):
       skip()
       break
+    # `solo_hosted` came after the lock: a store from before it has neither flag. A
+    # store that says both, no start and a host, contradicts itself.
+    for (intent, flagged) in [
+      (inStopped, false), (inStopped, true), (inUninitialized, true)
+    ]:
+      let base = freshBase()
+      writeHosted(base, intent, soloHosted = flagged)
+      var e = openAt(base)
+      let before = storeBytes(base)
+      let r = e.boot(
+        @[BootstrapInstance(instance: "b", record: holder("b-state"))], @[mv("a", "b")]
+      )
+      check r.isErr and r.error.code == ecNotReady
+      check "restart lock is missing" in r.error.message
+      check lockPath(base / "work", "a") in r.error.message
+      check storeBytes(base) == before
+      check dirExists(stateOf(base, "a-state"))
+      check not dirExists(stateOf(base, "b-state"))
+      e.finish()
+
+  test "[RUN-0998] [RUN-0927] [IMPL-DECISION G1427] a hosted source that never accepted a start needs no restart lock":
+    when not (defined(posix) or defined(windows)):
+      skip()
+      break
     let base = freshBase()
-    let ep = 2_200_000'u64
-    createDir(stateOf(base, "a-state"))
-    writeFile(stateOf(base, "a-state") / "data", "a's state")
-    var rec = holder("a-state")
-    rec.strategy = stHostedDynamic
-    rec.binding = ""
-    rec.placement = "process"
-    rec.artifact = ArtifactRecord(
-      id: "holder", localPath: "/nonexistent/libholder.so", hashSuite: HashSuiteId
-    )
-    writeSnapshot(
-      base,
-      Snapshot(
-        runtimeInstanceId: "rt-t19",
-        epoch: ep,
-        instances: @[
-          StoredInstance(
-            instance: "a",
-            record: rec,
-            state: msUnloaded,
-            revision: (ep shl 32) + 1,
-            intent: inUninitialized,
-          )
-        ],
-      ),
-    )
+    writeHosted(base, inUninitialized)
+    check not fileExists(lockPath(base / "work", "a"))
+    var e = openAt(base)
+    check e.boot(
+      @[BootstrapInstance(instance: "b", record: holder("b-state"))], @[mv("a", "b")]
+    ).isOk
+    check readFile(stateOf(base, "b-state") / "data") == "a's state"
+    e.finish()
+
+  test "[RUN-0998] [RUN-0927] [IMPL-DECISION G1427] a hosted target that never ran is moved again":
+    when not (defined(posix) or defined(windows)):
+      skip()
+      break
+    for started in [false, true]:
+      let base = freshBase()
+      writeHosted(base, inUninitialized)
+      var e = openAt(base)
+      check e.boot(
+        @[BootstrapInstance(instance: "b", record: hosted("b-state"))], @[mv("a", "b")]
+      ).isOk
+      check fileExists(lockPath(base / "work", "b"))
+      if started:
+        # Accepted, so its intent is `requested`, and over before any host.
+        check e.start("b").tryGet.state == msError
+      e.finish()
+      check stored(base).instances.anyIt(
+        it.instance == "b" and not it.soloHosted and
+          it.intent == (if started: inRequested else: inUninitialized)
+      )
+      e = openAt(base)
+      let r = e.boot(
+        @[BootstrapInstance(instance: "c", record: hosted("c-state"))], @[mv("b", "c")]
+      )
+      checkpoint("started: " & $started & (if r.isErr: ", " & r.error.message
+        else: ""))
+      check r.isOk
+      if r.isOk:
+        check readFile(stateOf(base, "c-state") / "data") == "a's state"
+      e.finish()
+
+  test "[RUN-0998] [IMPL-DECISION G1427] the restart lock of a new hosted instance cannot be made: nothing is created or moved":
+    when not (defined(posix) or defined(windows)):
+      skip()
+      break
+    let base = freshBase()
+    writeHosted(base, inUninitialized)
     var e = openAt(base)
     let before = storeBytes(base)
+    createDir(base / "work")
+    writeFile(base / "work" / "hosts", "not a directory")
     let r = e.boot(
-      @[BootstrapInstance(instance: "b", record: holder("b-state"))], @[mv("a", "b")]
+      @[BootstrapInstance(instance: "b", record: hosted("b-state"))], @[mv("a", "b")]
     )
-    check r.isErr and r.error.code == ecNotReady
-    check "restart lock is missing" in r.error.message
-    check lockPath(base / "work", "a") in r.error.message
+    check r.isErr and r.error.code == ecModule
+    if r.isErr:
+      check "restart lock cannot be made" in r.error.message
     check storeBytes(base) == before
+    check xferOn(base, "b").isNone
     check dirExists(stateOf(base, "a-state"))
     check not dirExists(stateOf(base, "b-state"))
+    e.finish()
+    removeFile(base / "work" / "hosts")
+    e = openAt(base)
+    check e.boot(
+      @[BootstrapInstance(instance: "b", record: hosted("b-state"))], @[mv("a", "b")]
+    ).isOk
     e.finish()
 
   test "[RUN-0998] [RUN-0927] a hosted source whose lock is held is refused until the holder ends":

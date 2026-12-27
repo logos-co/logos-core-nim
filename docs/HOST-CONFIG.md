@@ -1899,7 +1899,9 @@ ends it for the Module Loader; nothing restarts it (LOADER l.105). The packaged 
 - **The Module Loader's loss** ends every host it owned; each instance's cleanup resolves when its
   host's end is confirmed, and nothing is realized again until the Runtime restarts.
 - **The restart lock** (DECISIONS G275): `<work_dir>/hosts/` (made 0700) holds one lock file per
-  hosted instance, named by a hash of its id. The Runtime takes the lock before it starts a host and
+  hosted instance, named by a hash of its id. It is made with the instance (DECISIONS G1427); where
+  it cannot be made, the instance is not created, and a configured one refuses the Runtime's start.
+  The Runtime takes the lock before it starts a host and
   hands it to the host, so it is held while the host, or anything the module forked, runs. After
   the Runtime ended without completing shutdown, a stored hosted instance whose lock is still held
   reports `realization` `unknown`, and `start_module` and `recover_module` answer
@@ -2273,7 +2275,9 @@ removes the file before its initialization.
 - **Quiescence.** The source must have nothing of a realization left (RUNTIME l.3413, l.3428): its
   realization is `absent`, and nothing it owned is pending. A direct instance of an earlier run
   qualifies once the Runtime holds the store lock, after a clean end or not. For a `hosted_dynamic`
-  source the restart lock is the evidence ("Module Hosts", above): it must exist and be free.
+  source the restart lock is the evidence ("Module Hosts", above): it must exist and be free. An
+  instance that never accepted a start had no host, and a lock file that is missing does not
+  matter then (DECISIONS G1427).
   Processes a module started on its own are outside this evidence, as for a restart.
 - **Interrupted transfers.** A crash before `b` is written leaves nothing: the transfer record is
   removed at the next start, and so is an unfinished staging directory (every `+transfer-…` and
@@ -2300,7 +2304,7 @@ removes the file before its initialization.
 | `state_root/<a's assignment>` is not a directory, or a link to one ("the transfer source has no state directory") | `LOGOS_ERR_INVALID_PARAMS` |
 | `state_root/<b's assignment>` exists ("the replacement's state directory already exists"): nothing is merged | `LOGOS_ERR_INVALID_PARAMS` |
 | `a` still has a realization or its cleanup | `LOGOS_ERR_NOT_READY` |
-| `a` is `hosted_dynamic` and its restart lock file is missing: an edited `work_dir` or a cleaned `hosts/` is no evidence that its host ended | `LOGOS_ERR_NOT_READY`, naming the file |
+| `a` is `hosted_dynamic`, has accepted a start, and its restart lock file is missing: an edited `work_dir` or a cleaned `hosts/` is no evidence that its host ended | `LOGOS_ERR_NOT_READY`, naming the file |
 | A Module Host of an earlier run may still hold `a`'s state: its restart lock is held | `LOGOS_ERR_NOT_READY`, naming the file |
 | Another instance's retained `requested` intent names `a` as its origin (RUNTIME l.3433-3435) | `LOGOS_ERR_NOT_READY` |
 | `copy`: `a`'s directory holds an entry other than a directory or a regular file ("…: sub/link") | `LOGOS_ERR_INVALID_PARAMS` |

@@ -24,6 +24,8 @@ import logos_sdk_common/crypto/blake3
 
 when defined(posix):
   import std/posix
+  import results
+  import ../durable
 
   proc flock(fd: cint, op: cint): cint {.importc, header: "<sys/file.h>".}
 
@@ -120,6 +122,34 @@ proc closeLock*(h: HostLock) =
   elif defined(windows):
     if h != 0'u64:
       discard winCloseHandle(uint(h))
+
+proc makeHostLock*(workDir, instance: string): bool =
+  ## [IMPL-DECISION G1427] Makes `instance`'s restart lock file, held by nobody, when
+  ## it is not there; false: it cannot be made. Its directory entry is on the disk
+  ## when this returns. On POSIX no lock is taken: a process that another thread forks
+  ## meanwhile would hold it until its exec.
+  let path = lockPath(workDir, instance)
+  when defined(posix):
+    let dir = workDir / "hosts"
+    let fresh = not dirExists(dir)
+    try:
+      createDir(dir)
+      setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
+    except OSError, IOError:
+      return false
+    let fd = posix.open(cstring(path), O_RDWR or O_CREAT or O_CLOEXEC, 0o600)
+    if fd < 0:
+      return false
+    discard posix.close(fd)
+    syncDir(dir).isOk and (not fresh or syncDir(workDir).isOk)
+  elif defined(windows):
+    if fileExists(path):
+      return true
+    let (taken, h) = takeHostLockAt(workDir, path)
+    closeLock(h)
+    taken != loFailed
+  else:
+    true
 
 proc lockFree*(workDir, instance: string): bool =
   ## [G275] No process holds `instance`'s restart lock: there is no lock
