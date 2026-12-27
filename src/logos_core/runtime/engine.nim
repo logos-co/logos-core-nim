@@ -19211,7 +19211,12 @@ proc realized(st: State, a: Attempt, reply: LoaderReply) =
       let actualLock = groupLockName(g)
       if actualLock.len > 0 and actualLock notin x.groupLocks:
         x.groupLocks.add(actualLock)
-        discard st.persist()
+        # A write that fails is tried again until one succeeds (I82).
+        let w = st.persist()
+        if w.isErr:
+          st.storeFailure(w.error)
+        else:
+          st.written(nil)
     if a.request.configuration.isSome:
       let c = a.request.configuration.get
       v.live = c.live

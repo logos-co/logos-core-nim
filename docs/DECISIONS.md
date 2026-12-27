@@ -14572,8 +14572,8 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   the instance, so a lock that was free then needs no second look.
 - **Why the retirement itself is not refused:** its realization is gone, which is what l.3428 asks, and an app has to be
   removable while the others of its group run.
-- **The store:** the field is written only where a lock is left. A store without one is unchanged; a core before 0.7.0 refuses a
-  store that has one.
+- **The store:** the field is written only where a lock is left. A store without one is unchanged; a build before this change,
+  0.7.0-rc for example, refuses a store that has one.
 - **Found with its test:** a retired member never gave back its hold on the group's host, which stayed allocated until the
   Runtime ended. On Windows the handles of the ended process and its job stayed open with it. The retirement lets go of it.
 - **Known:** a tombstone that an older core wrote names no lock. The instance's own lock still decides when it is held; a

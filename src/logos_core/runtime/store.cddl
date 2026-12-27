@@ -85,7 +85,7 @@ lcn.rs_origin =
 ; [G1430] host_locks: the `<work_dir>/hosts/` basenames of the restart locks of
 ; its Module Hosts whose end was not confirmed at the retirement. A transfer of
 ; its state asks them. Absent when all ended, as they mostly have, so a store
-; without one is unchanged; a build before 0.7.0 refuses a store that has one.
+; without one is unchanged; a build before this change refuses a store that has one.
 lcn.rs_retired = {
   instance: tstr .size (1..128),
   ? state_assignment: tstr .size (1..128),
