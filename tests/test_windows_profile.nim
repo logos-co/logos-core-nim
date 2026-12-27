@@ -587,6 +587,87 @@ when defined(windows):
         check runCmdOk("icacls " & quoteShell(parent) & " /setowner *S-1-5-32-544")
         check checkEndpointBase(base).isOk
 
+    test "[TRN-0353] [IMPL-DECISION G1466] the root of a second drive as Windows formats it is no obstacle; more rights there are, and so is the folder behind a letter of subst":
+      proc freeLetter(): string =
+        for c in countdown('Z', 'H'):
+          if not dirExists(c & ":\\"):
+            return c & ":"
+        doAssert false, "no free drive letter"
+
+      let mine = "(A;OICI;FA;;;" & selfSid() & ")"
+      # What Windows gives every signed-in user at the root of a drive that it formats:
+      # all but delete-child and the rights to change the security.
+      let modify = "(A;;0x1301bf;;;AU)"
+      block: # A letter of `subst` names a plain folder, which others could rename here.
+        let folder = work / "behind"
+        createDir(folder)
+        createDir(folder / "b")
+        check protectEndpointBase(folder / "b").isOk
+        let letter = freeLetter()
+        check runCmdOk("subst " & letter & " " & quoteShell(folder))
+        defer:
+          check runCmdOk("subst " & letter & " /D")
+        setDacl(folder, "D:P" & mine)
+        check checkEndpointBase(letter & "\\b").isOk
+        setDacl(folder, "D:P" & mine & modify)
+        let r = checkEndpointBase(letter & "\\b")
+        check r.isErr
+        if r.isErr:
+          check letter & "\\ is writable by others" in r.error.msg
+
+      if not runCmdOk("net session"):
+        skip() # only an elevated process can make a drive
+      else:
+        let letter = freeLetter()
+        # The service that formats a drive runs as SYSTEM and opens the drive's file.
+        let place = work / "second"
+        createDir(place)
+        setDacl(place, "D:P" & mine & "(A;OICI;FA;;;SY)")
+        let disk = place / "second.vhdx"
+        proc diskpart(lines: varargs[string]): bool =
+          let script = work / "second.txt"
+          writeFile(script, lines.join("\r\n") & "\r\n")
+          let (said, rc) = execCmdEx("diskpart /s " & quoteShell(script))
+          if rc != 0:
+            echo said
+          rc == 0
+
+        let select = "select vdisk file=\"" & disk & "\""
+        defer:
+          check diskpart(select, "detach vdisk")
+          removeFile(disk)
+        check diskpart(
+          "create vdisk file=\"" & disk & "\" maximum=200 type=expandable",
+          select,
+          "attach vdisk",
+          "create partition primary",
+          "format fs=ntfs quick",
+          "assign letter=" & letter[0],
+        )
+        let root = letter & "\\"
+        createDir(root & "b")
+        check protectEndpointBase(root & "b").isOk
+        check checkEndpointBase(root & "b").isOk # with the rights Windows gave
+        setDacl(root, "D:P" & mine & modify)
+        check checkEndpointBase(root & "b").isOk
+        for more in ["0x40", "WD", "WO", "FA"]:
+          checkpoint("others have " & more & " at the root")
+          setDacl(root, "D:P" & mine & modify & "(A;;" & more & ";;;AU)")
+          let r = checkEndpointBase(root & "b")
+          check r.isErr
+          if r.isErr:
+            check root & " is writable by others" in r.error.msg
+        # A folder below the root is a folder like any other.
+        setDacl(root, "D:P" & mine & modify)
+        createDir(root & "Users")
+        createDir(root & "Users\\b")
+        check protectEndpointBase(root & "Users\\b").isOk
+        setDacl(root & "Users", "D:P" & mine & modify)
+        let r = checkEndpointBase(root & "Users\\b")
+        check r.isErr
+        if r.isErr:
+          check root & "Users is writable by others" in r.error.msg
+
     test "[TRN-0356] IO_REPARSE_TAG_AF_UNIX, 128-bit FileIdInfo, normalized final path, and rejection of leaf substitution":
       let ep = createEndpoint(epBase, Provider).expect("ep")
       check validateEndpoint(ep).isOk

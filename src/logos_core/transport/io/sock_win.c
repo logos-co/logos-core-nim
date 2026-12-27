@@ -2021,6 +2021,15 @@ int lcn_win_create_private_file(const char *path, const void *data, int len, cha
   return 0;
 }
 
+/* [G1466] `h` is the root of a volume, by what Windows says of the open folder. The letter
+   of a path is no answer: one of `subst` names a plain folder. */
+static int is_volume_root(HANDLE h) {
+  WCHAR name[8];
+  DWORD n = GetFinalPathNameByHandleW(h, name, (DWORD)(sizeof name / sizeof name[0]),
+                                      FILE_NAME_NORMALIZED | VOLUME_NAME_NONE);
+  return n == 1 && name[0] == L'\\';
+}
+
 int lcn_win_check_ancestors(const char *path, int check_leaf_write, char *errbuf,
                             int errcap) {
   WCHAR wpath[1024];
@@ -2122,6 +2131,7 @@ int lcn_win_check_ancestors(const char *path, int check_leaf_write, char *errbuf
       rc = -EINVAL;
       break;
     }
+    int is_root = is_volume_root(h);
     PSID owner = NULL;
     PACL dacl = NULL;
     PSECURITY_DESCRIPTOR psd = NULL;
@@ -2164,6 +2174,9 @@ int lcn_win_check_ancestors(const char *path, int check_leaf_write, char *errbuf
        on any ancestor; on the base directory itself, also disallow adding files/subdirs. */
     ACCESS_MASK risky = DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER |
                         GENERIC_ALL | GENERIC_WRITE;
+    /* [G1466] Windows neither renames nor deletes the root of a volume, and formats a new
+       one with this right for every signed-in user. */
+    if (is_root) risky &= ~(ACCESS_MASK)DELETE;
     if (is_leaf && check_leaf_write) {
       risky |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_WRITE_DATA;
     }

@@ -1872,7 +1872,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   token, the endpoint's final path equal to the expected path's own final path (case and 8.3 names
   alias; the runners' `TEMP` is an 8.3 path), and every ancestor from the trusted root down not a
   reparse point and giving delete, delete-child, change-security or ownership rights to no one but
-  SYSTEM, Administrators, TrustedInstaller and the Runtime's user, nor owned by anyone else (G744). Paths
+  SYSTEM, Administrators, TrustedInstaller and the Runtime's user, nor owned by anyone else (G744; the
+  delete right on a volume's own root is not counted, G1466). Paths
   are compared by object, never as strings. (`3feff154` took the token's default owner for the user here;
   undone by G742, 2026-12-02.) logosd and Module Hosts, and `logos_remote` (G745), do not run with SeBackup or
   SeRestore enabled, which bypass every DACL check. **T l.1156 reading (i)** (owner): one OS user is not a security boundary (G58's non-claim);
@@ -20451,6 +20452,26 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   directory and a program; an ancestor LocalService owns).
 - **Status:** built (branch `review-windows`).
 
+### G1466 — The delete right on a volume's own root is no obstacle (amends G332)
+- **Kind:** IMPL · **Specs:** TRANSPORT l.1154 (TRN-0353); G332, G744.
+- **What was wrong:** Windows formats a second drive with the right "Modify" for every signed-in user at its root. That has the
+  right to delete the root itself, though not the entries below it (delete-child), nor to change its security. The check of the
+  folders above counted the right, so it refused every private folder, store, endpoint base and file of rules on such a drive,
+  whatever the folders below the root allowed. People who moved their profile to a second drive are among those it met.
+- **Measured (Windows 11, a new NTFS volume, as an administrator with every right):** a rename of the root by path or by an open
+  handle fails with ERROR_ACCESS_DENIED, a delete with ERROR_DIR_NOT_EMPTY (Windows keeps a folder of its own there), and the
+  root is there after each. The same calls rename and delete a plain folder on that volume.
+- **Decision:** DELETE is not counted on the root of a volume. Delete-child, the rights to change the security or the owner, and
+  every generic right count there as before, and so does the owner. Whether a folder is the root of a volume is asked of the open
+  folder, whose path within its volume is then `\` alone. The letter does not say it: one of `subst` names a plain folder, which
+  can be renamed. Where Windows gives no answer the right counts.
+- **What stays refused:** a folder made on such a drive inherits "Modify", so others can rename it. It has to be closed to them
+  (`icacls <folder> /inheritance:r /grant:r "$(whoami):(OI)(CI)F"` in PowerShell), and so has every folder between it and the root.
+- **Known:** for a path below a letter of `subst`, the folders above the one behind the letter are not looked at. Such a letter
+  belongs to the user's own session.
+- **Status:** built for 0.7.0. **Tests:** `test_windows_profile` (a letter of `subst`; on an elevated run, a volume that the test
+  makes and removes).
+
 ### G745 — A host that cannot drop SeBackup and SeRestore does not start (amends G332)
 - **Kind:** IMPL · **Specs:** TRANSPORT l.1154-1156 through G332.
 - **What was wrong (review 2026-12-02, D5):** G332 says logosd and Module Hosts do not run with those two
@@ -23571,6 +23592,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1426 | lcn-node keeps the operator's own rules and settings in a file of the operator's | Owner | 5 |
 | G1427 | A moved state whose new instance never ran can be moved again | IMPL | 6 |
 | G1428 | A patch from a file, and no value in a message | IMPL | 10 |
+| G1430 | A retired instance's state is moved only when its Module Hosts ended | IMPL | 10 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1451 | `blockchain_module` v4 and its two public interfaces | Owner | 11 |
 | G1452 | What `send_transaction` checks, and what the operator must set | IMPL | 11 |
@@ -23583,6 +23605,8 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1462 | A stop is not a crash of a host group, and what a start of logosd forgets | IMPL | 10 |
 | G1463 | A service stop signals logosd alone | IMPL | 10 |
 | G1464 | On Windows a library loads below any folder name, and a failed load says why | IMPL | 12 |
+| G1465 | A member of a start that had not ended waits for each group's Module Host that still runs | GAP | 10 |
+| G1466 | The delete right on a volume's own root is no obstacle | IMPL | 12 |
 
 ---
 
