@@ -2311,6 +2311,12 @@ removes the file before its initialization.
 | `copy`: more than `max_bytes`, 1,000,000 entries or 64 levels, or too little free space | `LOGOS_ERR_MODULE` |
 | The store cannot be written, a `copy` cannot read or write a file (the staging directory is removed), or the rename fails | `LOGOS_ERR_MODULE` |
 
+A restart lock file that is missing was lost, or an older version never made it. The Runtime cannot tell
+whether a Module Host of `a` still runs, so a person has to: look for `logos-module-host`, or the host
+program that `a` is assigned, and for processes that `a`'s module started, and end them. Then make the
+empty file that the message names, readable and writable by its owner alone, and start again (DECISIONS
+G1427).
+
 A held restart lock stays refused until the process holding it is gone: nothing ends a host of an
 earlier run. Find it with `lsof <file>` or `fuser <file>`, end it, and start again (RUNTIME l.2568,
 l.912). For an intent that names `a`, stop or retire that instance while the Runtime runs, then

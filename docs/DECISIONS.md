@@ -6239,7 +6239,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   ended in between, with a missing library for example, left a name that nothing takes off the list, and every later move was
   refused. The file is made before its name is stored.
 - **Known:** an older core's instance whose start was accepted and ended before its lock, or that was only stopped once, stays
-  refused, as before.
+  refused, as before. `HOST-CONFIG.md` says what a person can do; there is no command, since it would have to know whether a
+  host still runs, which is what the missing file cannot say.
 - **A start does not see a Module Host that is left when its lock file is gone.** Tried on 2026-12-27: the module got ready
   beside what held the lock. So whoever finds the file missing has to look for a host first.
 - **Tests:** `test_transfer`, `test_host_groups` (HG-11, HG-15).

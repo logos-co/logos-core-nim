@@ -708,6 +708,15 @@ suite "run.transfer: a replacement instance filled by move (I96; RUNTIME l.3411-
       check dirExists(stateOf(base, "a-state"))
       check not dirExists(stateOf(base, "b-state"))
       e.finish()
+      # What HOST-CONFIG.md tells a person to do once no Module Host runs.
+      createDir(base / "work" / "hosts")
+      writeFile(lockPath(base / "work", "a"), "")
+      e = openAt(base)
+      check e.boot(
+        @[BootstrapInstance(instance: "b", record: holder("b-state"))], @[mv("a", "b")]
+      ).isOk
+      check readFile(stateOf(base, "b-state") / "data") == "a's state"
+      e.finish()
 
   test "[RUN-0998] [RUN-0927] [IMPL-DECISION G1427] a hosted source that never accepted a start needs no restart lock":
     when not (defined(posix) or defined(windows)):
