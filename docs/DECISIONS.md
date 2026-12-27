@@ -21655,6 +21655,9 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   the handler before it elsewhere. It pins the library, on Linux too, unconditionally: a handler that led into
   unmapped code would be worse, and RUNTIME l.370 forbids the unmapping anyway. If the pin fails, init goes on and
   the earlier handler stays.
+- **On Windows too (2026-12-27),** since the SDK builds modules there, for another reason: a module has a C++ runtime of its own
+  there, so no other library's handler leads into it, but a thread of the host that used the module's thread storage, or a
+  thread of the module, can run on after a host closed the library. RUNTIME l.370 forbids the unmapping there as well.
 - **Tests:** `an_exception_that_meets_terminate_is_not_written`, `entry_init_sets_the_terminate_handler`,
   `tests/probe/host.c` through `tests/run-leg.sh`.
 - **Status:** built 2026-12-02 (logos-sdk-cpp `4e4d3b2`, `8f38e93`); accepted by planning the same day at `111c272`.
