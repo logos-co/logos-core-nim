@@ -6179,8 +6179,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   operator had added was gone then. What a deny rule had refused was allowed again. The first launchers said nothing;
   from `68669b7` of `lcn-node` a start named the rules that went.
 - **Decision:** `config/own-changes` in the data directory holds the operator's own lines, each a command of
-  `logosctl`: `policy add-rule`, or `daemon config module-config` with `--set` or `--patch-json`. With logosd stopped,
-  the launcher makes its configuration and has `logosctl` run the lines on it.
+  `logosctl`: `policy add-rule`, or `daemon config module-config` with `--set`, `--unset` or `--patch-json`. With logosd
+  stopped, the launcher makes its configuration and has `logosctl` run the rules on it. A setting it applies itself, with
+  logosd's own function, so that the value is in no program's arguments, and `logosctl` checks the whole.
 - **Names:** every name that the launcher gave an instance means the present one. That is safe, since the Runtime
   never gives a used name to another instance. The name of a module or an interface means this build's contract. Names
   are read only where an option takes an instance, a module or a contract. The launcher's list of options is held to
@@ -6194,15 +6195,25 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **A deny rule that is in the held configuration and not in the file is written into the file.** The line has to give
   exactly that rule again, else the start stops and shows the rule. Other rules go, and are printed as lines. A line
   that was taken out of the file is not taken over again.
+- **A value that was set on the running node (`config stage`) is written into the file when it would go,** that is when
+  the next configuration gives the module another provided value, or the instance gets a new name. The Runtime takes a
+  provided value as a whole (CONFIGURATION l.144-145).
+  - **What the operator changed** is the difference between the value that the instance holds, read with `logosctl state
+    show` from the stopped node's store, and the one that the configuration gave it before. It becomes one line, which is
+    tried on that earlier value and has to give the held one. Of a key on the node and in the file the later one holds.
+  - **A new line that gives the module what it was given before changes nothing,** since the Runtime takes a provided value
+    only when it is another one: the launcher names its keys and the command that takes the change on the node back.
+  - If the store cannot be read, or a value has no place in this build, the start stops. No value is shown.
+- **Permissions stay with the instance.** `upgrade` stops before it moves a module that has not `host-ambient`, or that has
+  other permissions than the launcher gives. It finds a Runtime's refusal of such a move by a sentence in logosd's log.
 - **The launcher only appends:** it writes a new file and renames it over the old one, and reads again when the file
   has changed meanwhile.
 - **Rights:** the file is 0600, and only its owner can write its directory, since whoever writes it decides who may do
   what. Each start names the lines that give control of the Runtime. The values of settings are never printed.
 - **Grants issued by hand** to an instance that gets a new name are listed by `upgrade`, not carried over.
 - **Tests:** in `lcn-node`, `own_changes_check` ([IMPL-DECISION G1426]: names, versions, faults, from a rule to a line
-  and back, rights) and `launcher_check` 19, 20 and 23 to 29.
-- **Status:** built in `lcn-node` for 0.7.0, for the lines of the file. Not built yet: a setting that was changed on
-  the running node only, and not in the file, is not carried over an upgrade.
+  and back, rights) and `launcher_check` 19, 20 and 23 to 31.
+- **Status:** built in `lcn-node` for 0.7.0.
 
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.
@@ -12811,7 +12822,8 @@ their history.
   `logosctl` command, or a logosd starting or stopping. A holder that has just taken the lock may not have written its
   record yet, so a refusal can name the previous holder. Free, logosctl reads the daemon-config and rotates
   the log under the lock, releases it and starts logosd, whose own lock decides a race with another writer in
-  between: the loser exits 1, which logosctl reports.
+  between: the loser exits 1, which logosctl reports. Every offline command that finds the session's lock held answers
+  with the code `session-locked` too, also one that edits a file in a session's directory.
 - **Decision (detached):** one `posix_spawn` (`cli/daemonspawn.c`, the Module Host spawn's discipline, I147's
   one declaration): `POSIX_SPAWN_SETSID`; the session directory as its working directory (every path logosd
   reads is absolute; a core file lands owner-only; no directory of the shell's is held); the file mask 077;
@@ -14504,6 +14516,71 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
     text (known, left for later). A logosd that is not there is no place, whatever lies in its directory.
   - `not_checked` (G1392) says "none lies beside this logosctl or its logosd".
 - **Tests:** `test_ctl_options` (the shape of the Nix packages), `logosd-smoke` (the real packages).
+
+### G1428 — A patch from a file, and no value in a message
+- **Kind:** IMPL · **Specs:** ours. **Amends** G1392's commands.
+- **Decision:** `--patch-json` of `config stage`, `daemon config module-config` and `schema encode-config` takes JSON, `@FILE`
+  or `@-`, at most 16 MiB, read before anything is asked of the Runtime. No message of these commands repeats a value: they
+  name the key, the index or the number of the word. The file is the operator's to protect and to remove.
+- **Tests:** logosd's `test_ctl_options`, `test_live_admin`.
+- **Status:** built in `logosd-nim`.
+
+### G1461 — Which rules refuse a runtime package pin
+- **Kind:** IMPL · **Specs:** RUNTIME l.1381. **Amends** the pin rules of step 5-8.
+- **Decision:** a rule of `policy.rules` that names a module and no signer refuses the pin, the stored pin at a start, and
+  `grant-provider-access`, for a package that carries the name. That holds in the subject and in each target selector of an
+  `allow`, `issue`, `revoke` or `inspect`, each selector for itself, also with `packages` beside it: a package's name proves no
+  publisher.
+- **Two do not count:** a selector with a non-empty `signers`, which holds for packages of those signers only, and a `deny`,
+  which only takes away and holds for whoever has the name. **Accepted:** a `deny` can shield the module that its targets name,
+  also for a package that takes the name later.
+- **The refusal** names the rule and says what makes the package installable.
+- **A live change** of the rules, the declarations or the facades counts for the next pin and the next grant. A pin that is
+  there stays until the next start.
+- **Tests:** logosd's `test_daemon_config`, `test_logosd_installs`, `test_logosd_pkg_selection`, `test_live_admin`.
+- **Status:** built in `logosd-nim`.
+
+### G1462 — A stop is not a crash of a host group, and what a start of logosd forgets
+- **Kind:** IMPL · **Specs:** RUNTIME l.3941, l.3960, l.3964. **Amends** G1245 (D2-C4) and D2's "until operator intervention" for
+  one member.
+- **A stop.** From the first request of a shutdown on, its preparation included, the group recovery counts nothing and starts
+  nothing; a refused shutdown lifts that. The same from `stop-group` on, and for a member whose intent is no longer `requested`.
+  For a shutdown that nobody announced, a host's end counts only when the member's readiness, asked for after the end was seen,
+  was answered: the Runtime refuses Runtime Control once a shutdown began.
+- **Said once.** A used-up group is said once in the log, in every mode, with the command that clears it.
+- **Two counts** end a group's automatic recovery at `max_group_restarts`, and both outlive logosd:
+  - the crashes of a group that had settled, or of its `bootstrap_member` alone, within `crash_window_ms`;
+  - the starts of the `bootstrap_member` in a row that did not settle, set to 0 by one that lasts past `settle_ms`, whoever
+    started it. It has no window within a run, since a member that takes long to fail would be started for ever. Its times are
+    the member's own: `bootstrap_crashed_at_ms`, a new optional field of `lcn.host_group_episode`, there only while such a row
+    is open. An older logosd refuses a store that has it.
+  - Where the member fails alone, beside a live host, the failure that begins the row is its first and has a time in the window
+    too, since the member may have settled before it: `max_group_restarts` − 1 starts follow it, and `max_group_restarts` where
+    the host ends as well.
+- **A start of logosd is a resumption and no retry.** It drops what is older than the window, each count by its own times and a
+  time in the future too, and `exhausted` when nothing is left.
+- **The `bootstrap_member` of a group that is still used up** is started once in each run, in whatever state it comes back:
+  without it an app has nothing to act with. When that start settles, the group begins anew. When it fails, it counts, the group
+  stays used up, and nothing more is tried in that run.
+- **Known:** a start counts as settled between `settle_ms` and about 10 s later, because a member beside a live host is looked at
+  every 5 s. After a member that failed alone, the next real end of its host is taken for that failure and gets no time in the
+  window: one crash too few, never one too many. That is older than this row.
+- **Tests:** logosd's `test_host_groups`.
+- **Status:** built in `logosd-nim`.
+
+### G1463 — A service stop signals logosd alone
+- **Kind:** IMPL · **Specs:** none. **Amends** G146.
+- **Decision:** `contrib/systemd/logosd.service` sets `KillMode=mixed`.
+- **What was wrong:** with systemd's default, `control-group`, a stop sends SIGTERM to every process of the unit. A Module Host
+  has SIGTERM at its default and ends at once, so none of its modules gets its orderly stop, and a shutdown's preparation finds
+  no host.
+- **With `mixed`** only logosd gets the signal, and it stops the modules in order. What is left when logosd has ended, by a crash
+  too, or at `TimeoutStopSec`, gets SIGKILL. `process` was not taken: it would leave to the hosts alone that they end after a
+  crash.
+- **Tried** on 2026-12-27 with two transient user units: the default loses the module's `destroy`, `mixed` keeps it. Nothing is
+  left of either unit, and both come back after a crash. launchd's agent and Windows were not looked at.
+- **Tests:** a line in logosd's deployment test.
+- **Status:** built in `logosd-nim`.
 
 ## 11. Payload and dependency modules
 
@@ -18453,6 +18530,26 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   built with the stack protector, which puts arrays above such a local, so the fault shows whatever flags a program is
   built with. The core's is G1457's hosted case under refc.
 - **Status:** built with fix round 513c, in common; the core has it from this round's relock on.
+
+### G1464 — On Windows a library loads below any folder name, and a failed load says why
+- **Kind:** IMPL · **Specs:** LOADER §10; RUNTIME l.1862-1866, l.2017. **Report:** runs on Windows with a user's folder that has an accent.
+- **What was wrong:** `mapLibrary` called Nim's `loadLib`, which is `LoadLibraryA`: it reads the path in the program's code page,
+  and our paths are UTF-8. Below such a folder no module that comes from a library started, in both placements (Windows error 126).
+- **Decision (the call):** `LoadLibraryW`, whatever the code page is.
+- **Decision (the code page):** `logos_core/utf8codepage`, imported by a program's main module, links a manifest with
+  `activeCodePage` UTF-8 into it (Windows 10 1903 and later). `logos-module-host.exe` and `logos_remote.exe` import it. It is for
+  the calls that are not ours: those of a module's library and of the C library. The resource is written out in a C file, so no
+  build needs `windres`. A library of ours in another project's program has that program's code page; the wide call holds there.
+- **Decision (the reason):** the platform loader's words stand in the Loader's message, without a host path (LOADER §10): the
+  library by its file name, `...` for any other path. The Runtime writes the reason of `loader-artifact-unavailable` into the
+  host's log, as it does for `loader-artifact-integrity-failed` (G505) and `loader-realization-failed`.
+- **Decision (the record, amends I86):** a module's record, its readiness answer and its state event have that reason beside the
+  code `loader-artifact-unavailable`, so `logosctl module list` shows it. The Runtime gives it only when it holds no slash of
+  either kind: a text with a path in it is left out, whatever Loader wrote it (RUNTIME l.1862-1866). The texts of the Loader's
+  other failures stay in the log alone. A caller whose route or start fails gets the code alone, as before. The reason is not
+  stored: after a restart of the Runtime the record has the code.
+- **Tests:** `test_realizer`, `test_engine`, `test_observe`, `test_windows_profile`, and the cross check
+  `lcn-member-windows-ucrt`.
 
 ### G466 — Fresh threads in tests: the probe, `freshthread`, and the first delivery on a new thread
 - **Kind:** IMPL · **Specs:** planning's rulings 4 and 5 (Fable's (d1), then (d2)).
@@ -23380,6 +23477,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1417 | A route lease tries a refused resubscription again, and ends the subscription when the refusal stays | IMPL | 5 |
 | G1425 | A route carries the contract it selected, and no interface which that contract implements | Reading | 5 |
 | G1426 | lcn-node keeps the operator's own rules and settings in a file of the operator's | Owner | 5 |
+| G1428 | A patch from a file, and no value in a message | IMPL | 10 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1451 | `blockchain_module` v4 and its two public interfaces | Owner | 11 |
 | G1452 | What `send_transaction` checks, and what the operator must set | IMPL | 11 |
@@ -23388,6 +23486,10 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1457 | A route that its own Runtime ends gives its handle the cause, also when the connection closes first | IMPL | 5 |
 | G1458 | Under refc, an entry on a foreign thread records the top of its own frame as the stack's bottom | IMPL | 12 |
 | G1459 | Who tells `intents_module` which intents a built-in app uses | IMPL | 11 |
+| G1461 | Which rules refuse a runtime package pin | IMPL | 10 |
+| G1462 | A stop is not a crash of a host group, and what a start of logosd forgets | IMPL | 10 |
+| G1463 | A service stop signals logosd alone | IMPL | 10 |
+| G1464 | On Windows a library loads below any folder name, and a failed load says why | IMPL | 12 |
 
 ---
 
