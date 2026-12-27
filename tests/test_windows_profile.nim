@@ -587,17 +587,18 @@ when defined(windows):
         check runCmdOk("icacls " & quoteShell(parent) & " /setowner *S-1-5-32-544")
         check checkEndpointBase(base).isOk
 
-    test "[TRN-0353] [IMPL-DECISION G1466] the root of a second drive as Windows formats it is no obstacle; more rights there are, and so are the folder behind a letter of subst and those above it":
-      proc freeLetter(): string =
-        for c in countdown('Z', 'H'):
-          if not dirExists(c & ":\\"):
-            return c & ":"
-        doAssert false, "no free drive letter"
+    proc freeLetter(): string =
+      for c in countdown('Z', 'H'):
+        if not dirExists(c & ":\\"):
+          return c & ":"
+      doAssert false, "no free drive letter"
 
+    # What Windows gives every signed-in user at the root of a drive that it formats: all
+    # but delete-child and the rights to change the security.
+    const modify = "(A;;0x1301bf;;;AU)"
+
+    test "[TRN-0353] [IMPL-DECISION G1466] behind a letter of subst, the real folder and those above it are looked at, and a link there is refused":
       let mine = "(A;OICI;FA;;;" & selfSid() & ")"
-      # What Windows gives every signed-in user at the root of a drive that it formats:
-      # all but delete-child and the rights to change the security.
-      let modify = "(A;;0x1301bf;;;AU)"
       block: # A letter of `subst` names a plain folder, which others could rename here.
         let above = work / "above"
         let folder = above / "behind"
@@ -622,14 +623,44 @@ when defined(windows):
         let hidden = checkEndpointBase(letter & "\\b")
         check hidden.isErr
         if hidden.isErr:
-          check letter & "\\ stands for " in hidden.error.msg
-          check "\\above\\behind: " in hidden.error.msg
           check "\\above is writable by others" in hidden.error.msg
+          check hidden.error.msg.endsWith(
+            "the path's letter stands for " & folder.replace('/', '\\')
+          )
+        setDacl(above, "D:P" & mine)
+        # A letter over a folder of that letter hides as much.
+        let second = freeLetter()
+        createDir(folder / "b" / "c")
+        check protectEndpointBase(folder / "b" / "c").isOk
+        check runCmdOk("subst " & second & " " & letter & "\\b")
+        check checkEndpointBase(second & "\\c").isOk
+        setDacl(above, "D:P" & mine & modify)
+        let twice = checkEndpointBase(second & "\\c")
+        check twice.isErr
+        if twice.isErr:
+          check "\\above is writable by others" in twice.error.msg
+        check runCmdOk("subst " & second & " /D")
+        setDacl(above, "D:P" & mine)
         check runCmdOk("subst " & letter & " /D")
+        # A link in the letter's path can be made to lead elsewhere, like one in a path.
+        check makeJunction(work / "link", above)
+        for (via, rest, named) in [
+          (work / "link", "\\behind\\b", letter & "\\"),
+          (work / "link" / "behind", "\\b", "\\link"),
+        ]:
+          checkpoint(via)
+          check runCmdOk("subst " & letter & " " & quoteShell(via))
+          let linked = checkEndpointBase(letter & rest)
+          check linked.isErr
+          if linked.isErr:
+            check named & " is a reparse point" in linked.error.msg
+          check runCmdOk("subst " & letter & " /D")
         # A letter for a whole drive names its root.
         check runCmdOk("subst " & letter & " " & epBase[0 .. 1] & "\\")
         check checkEndpointBase(letter & epBase[2 .. ^1]).isOk
 
+    test "[TRN-0353] [IMPL-DECISION G1466] the root of a second drive as Windows formats it is no obstacle; more rights there are":
+      let mine = "(A;OICI;FA;;;" & selfSid() & ")"
       if not runCmdOk("net session"):
         skip() # only an elevated process can make a drive
       else:
@@ -669,13 +700,14 @@ when defined(windows):
           createDir(root & "b")
           check protectEndpointBase(root & "b").isOk
           check checkEndpointBase(root & "b").isOk # with the rights Windows gave
-          # What somebody copied there has the drive's list, until its user runs the two
-          # commands of a refusal. After them the folders below only inherit theirs.
+          # What somebody copied there has the drive's list, until its user closes the
+          # folder. Then the folders below only inherit theirs. (No `/T`: it goes through
+          # a junction in the folder and changes the files behind it.)
           let copied = root & "copied"
           createDir(copied)
           createDir(copied / "state")
           check ensurePrivateDir(copied / "state").isErr
-          check runCmdOk("icacls " & quoteShell(copied) & " /reset /T /Q")
+          check runCmdOk("icacls " & quoteShell(copied) & " /reset")
           check runCmdOk(
             "icacls " & quoteShell(copied) & " /inheritance:r /grant:r \"*" & selfSid() &
               ":(OI)(CI)F\""

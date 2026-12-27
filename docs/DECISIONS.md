@@ -20468,15 +20468,19 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Decision:** DELETE is not counted on the root of a volume. Delete-child, the rights to change the security or the owner, and
   every generic right count there as before, and so does the owner. Whether a folder is the root of a volume is asked of the open
   folder, whose path within its volume is then `\` alone. The letter does not say it: one of `subst` names a plain folder, which
-  can be renamed. Where Windows gives no answer the right counts.
+  can be renamed. Where Windows gives no answer the right counts, and a letter for a drive is refused for nothing more.
 - **What stays refused:** a folder made on such a drive inherits "Modify", so others can rename it. It has to be closed to them
   (`icacls <folder> /inheritance:r /grant:r "$(whoami):(OI)(CI)F"` in PowerShell), and so has every folder between it and the root.
 - **What "Modify" gives there beside it:** to add files and folders, and to write attributes. Neither was ever counted for a
   folder above. The attribute that changes what a name means is a folder's case flag: Windows refuses it at the root, to an
   administrator since the root is not empty, and to a user without those rights with ERROR_ACCESS_DENIED (tried on such a drive).
-- **A letter that is no root:** it hid the folders above the one that it stands for. The check now goes on from the real folder up
-  to its volume's root, and the refusal names both. A letter for a share of the network passes as before: the folders above a
-  share are its server's. A place for endpoints or for a file of rules on one was refused before that already.
+- **A letter that is no root:** one of `subst` hid the folders above the one that it stands for. The check now goes on over the path
+  in the letter's own definition, up to its volume's root, also from one such letter to the next. So a junction or a symbolic link in
+  that path is refused, as it is in a path of its own; the path that Windows gives for the open folder would have hidden it. The
+  refusal ends with the folder that the letter stands for. A letter whose meaning is not known is refused.
+- **A letter for a share of the network** passes here as before, since nothing can be asked above a share. The same place by its name
+  (`\\server\share`) is refused. A place for endpoints and a file of rules on a share are refused either way, by the check of the
+  volume; a state directory is not. **Known:** for a share of this same computer the folders above it are here, and are not looked at.
 - **Status:** built for 0.7.0. **Tests:** `test_windows_profile` (letters of `subst`; on an elevated run, a volume that the test
   makes and removes, with a folder that was copied to it).
 

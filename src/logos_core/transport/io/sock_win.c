@@ -188,7 +188,10 @@ static int utf8_to_wide(const char *s, WCHAR *out, int cap) {
 static int wide_to_utf8(const WCHAR *ws, char *out, int cap) {
   if (!ws || !out || cap <= 0) return -EINVAL;
   int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, ws, -1, out, cap, NULL, NULL);
-  if (n <= 0) return win32_neg(GetLastError());
+  if (n <= 0) {
+    out[0] = '\0'; /* what did not fit is left without an end */
+    return win32_neg(GetLastError());
+  }
   return n - 1; /* byte length excluding NUL */
 }
 
@@ -2021,17 +2024,39 @@ int lcn_win_create_private_file(const char *path, const void *data, int len, cha
   return 0;
 }
 
-/* [G1466] `h` is the root of a volume, by what Windows says of the open folder. The letter
-   of a path is no answer: one of `subst` names a plain folder. */
+/* [G1466] Whether `h` is the root of a volume, by what Windows says of the open folder; -1
+   where it says nothing. The letter of a path is no answer: one of `subst` names a plain
+   folder. */
 static int is_volume_root(HANDLE h) {
   WCHAR name[8];
   DWORD n = GetFinalPathNameByHandleW(h, name, (DWORD)(sizeof name / sizeof name[0]),
                                       FILE_NAME_NORMALIZED | VOLUME_NAME_NONE);
+  if (n == 0) return -1;
   return n == 1 && name[0] == L'\\';
 }
 
-/* The folders of `full`, from the top of its letter down to itself. `top_is_root`: that top is
-   the root of a volume. */
+/* [G1466] What the letter of a path stands for, whose top `is_volume_root` did not call one:
+   1 and the folder in `out` for one of `subst`, by the letter's own definition, so that a
+   link in it is seen; 0 for a share of the network, above which nothing can be asked, and
+   for a device that gave no answer; or -EACCES. */
+static int letter_folder(WCHAR letter, int top_is_root, WCHAR *out, int cap) {
+  WCHAR name[4] = {letter, L':', L'\0', L'\0'};
+  WCHAR def[2048];
+  if (QueryDosDeviceW(name, def, (DWORD)(sizeof def / sizeof def[0])) == 0) return -EACCES;
+  if (wcsncmp(def, L"\\??\\", 4) != 0) {
+    name[2] = L'\\';
+    return top_is_root < 0 || GetDriveTypeW(name) == DRIVE_REMOTE ? 0 : -EACCES;
+  }
+  if (wcsncmp(def + 4, L"UNC\\", 4) == 0) return 0;
+  size_t len = wcslen(def + 4);
+  while (len > 3 && def[4 + len - 1] == L'\\') def[4 + --len] = L'\0';
+  if (len < 3 || len >= (size_t)cap || def[5] != L':' || def[6] != L'\\') return -EACCES;
+  wcscpy(out, def + 4);
+  return 1;
+}
+
+/* The folders of `full`, from the top of its letter down to itself. `top_is_root`: what
+   `is_volume_root` says of that top. */
 static int check_folders(const WCHAR *full, int check_leaf_write, int *top_is_root,
                          char *errbuf, int errcap) {
   *top_is_root = 0;
@@ -2153,7 +2178,7 @@ static int check_folders(const WCHAR *full, int check_leaf_write, int *top_is_ro
                         GENERIC_ALL | GENERIC_WRITE;
     /* [G1466] Windows neither renames nor deletes the root of a volume, and formats a new
        one with this right for every signed-in user. */
-    if (is_root) risky &= ~(ACCESS_MASK)DELETE;
+    if (is_root == 1) risky &= ~(ACCESS_MASK)DELETE;
     if (is_leaf && check_leaf_write) {
       risky |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_WRITE_DATA;
     }
@@ -2216,40 +2241,32 @@ int lcn_win_check_ancestors(const char *path, int check_leaf_write, char *errbuf
     return -EINVAL;
   }
 
-  int top_is_root = 0;
-  r = check_folders(full, check_leaf_write, &top_is_root, errbuf, errcap);
-  if (r < 0 || top_is_root) return r;
-
-  /* [G1466] The letter names a folder, as one of `subst` does: on above that folder. */
-  WCHAR top[4] = {full[0], L':', L'\\', L'\0'};
-  WCHAR behind[2048];
-  HANDLE h = open_nofollow_w(top, FILE_READ_ATTRIBUTES);
-  DWORD n = 0;
-  if (h != INVALID_HANDLE_VALUE) {
-    n = GetFinalPathNameByHandleW(h, behind, (DWORD)(sizeof behind / sizeof behind[0]),
-                                  FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    CloseHandle(h);
-  }
-  if (n == 0 || n >= (DWORD)(sizeof behind / sizeof behind[0]) || n < 7 ||
-      wcsncmp(behind, L"\\\\?\\", 4) != 0) {
-    set_err(errbuf, errcap, "%c:\\ is not the root of a drive, and its folder is not known",
-            (char)full[0]);
-    return -EACCES;
-  }
-  /* The folders above a share are its server's, and a letter for one was never asked. */
-  if (wcsncmp(behind + 4, L"UNC\\", 4) == 0) return 0;
+  /* [G1466] A letter of `subst` names a folder: on over that folder, and those above it. */
   char why[512] = "";
-  r = check_folders(behind + 4, 0, &top_is_root, why, (int)sizeof why);
-  if (r == 0 && !top_is_root) {
-    snprintf(why, sizeof why, "it is on no drive");
-    r = -EACCES;
+  int letters = 0;
+  for (;;) {
+    int top_is_root = 0;
+    r = check_folders(full, letters == 0 && check_leaf_write, &top_is_root, why,
+                      (int)sizeof why);
+    if (r < 0 || top_is_root == 1) break;
+    const WCHAR letter = full[0];
+    r = letters == 8 ? -EACCES
+                     : letter_folder(letter, top_is_root, full,
+                                     (int)(sizeof full / sizeof full[0]));
+    if (r < 0) {
+      set_err(why, (int)sizeof why, "it is not known what %c:\\ stands for", (char)letter);
+    }
+    if (r <= 0) break;
+    letters++;
   }
-  if (r < 0) {
+  if (r < 0 && letters > 0) {
     char u8[512] = "";
-    wide_to_utf8(behind + 4, u8, (int)sizeof u8);
-    set_err(errbuf, errcap, "%c:\\ stands for %s: %s", (char)full[0], u8, why);
+    wide_to_utf8(full, u8, (int)sizeof u8);
+    set_err(errbuf, errcap, "%s; the path's letter stands for %s", why, u8);
+  } else if (r < 0) {
+    set_err(errbuf, errcap, "%s", why);
   }
-  return r;
+  return r < 0 ? r : 0;
 }
 
 int lcn_win_delete_file(const char *path) {

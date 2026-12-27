@@ -1452,9 +1452,17 @@ else:
             g.start("p2").isOk
         )
         check g.view("p2").tryGet.state == msReady
+        if gone in names:
+          check g.diagnostics.anyIt("is missing" in it and gone in it)
         g.shutdown()
         discard g.close()
         check noHostLeft()
+        if gone in names:
+          # It stays on the list, and p2 cannot be the source of a transfer (G1427).
+          let after = opened(@[StateTransfer(source: "p2", target: "p3", mode: tmCopy)])
+          check after.isErr
+          if after.isErr:
+            check after.error.code == ecNotReady and gone in after.error.message
 
     when defined(posix):
       # On Windows the Runtime's job ends each process of its hosts with it.
