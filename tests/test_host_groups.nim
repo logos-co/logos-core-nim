@@ -1212,8 +1212,8 @@ else:
         check brC.isOk
         check readFile(cfgC.stateRoot.get / "p3" / "payload.txt") == "hello-group-state"
 
-    test "[RUN-A008] [IMPL-DECISION G1427] HG-15: a member whose first attempt ended before its group had a host is moved":
-      let dir = freshDir("hg15")
+    test "[RUN-A008] [IMPL-DECISION G1427] HG-17: a member whose first attempt ended before its group had a host is moved":
+      let dir = freshDir("hg17")
       let cfg = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
       var broken = probeRec("p1")
       broken.artifact.localPath = dir / "missing"
@@ -1260,6 +1260,19 @@ else:
         check stored().len == 0
         check g.start("p1").tryGet.state == msError
         check stored().len == 1 and stored() != names
+        # A name whose file is gone stays on it, and the next attempt says so.
+        let gone = groupLockPath(cfg.workDir, stored()[0])
+        proc told(): int =
+          g.diagnostics.countIt(
+            "the restart lock file of a host group of p1 is missing: " & gone in it
+          )
+
+        check told() == 0
+        removeFile(gone)
+        check g.start("p1").tryGet.state == msError
+        check told() == 1
+        check stored().len == 2
+        writeFile(gone, "")
         g.shutdown()
         discard g.close()
       var again = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)

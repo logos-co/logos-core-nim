@@ -6245,8 +6245,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   and make the file. There is no command, since it would have to know whether a host still runs, which is what the missing
   file cannot say.
 - **A start does not see a Module Host that is left when its lock file is gone.** Tried on 2026-12-27: the module got ready
-  beside what held the lock. So whoever finds the file missing has to look for a host first.
-- **Tests:** `test_transfer`, `test_host_groups` (HG-11, HG-15).
+  beside what held the lock. So whoever finds the file missing has to look for a host first. The start goes on, since a refusal
+  would stop every hosted instance after `hosts/` was cleaned; a diagnostic names the missing file.
+- **Tests:** `test_transfer`, `test_host_groups` (HG-11, HG-17), `test_hosted`.
 
 ### G267 — Authority with a hosted module
 - **Kind:** FREE (K1, K2; owner decision 7) · **Specs:** RUNTIME §4.2.1 l.950-970; CA l.349-353.

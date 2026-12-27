@@ -2314,16 +2314,18 @@ removes the file before its initialization.
 | The store cannot be written, a `copy` cannot read or write a file (the staging directory is removed), or the rename fails | `LOGOS_ERR_MODULE` |
 
 **A restart lock file that is missing** (DECISIONS G1427). The refusal names the file, `<hash>.lock` or
-`grp-<uuid>.lock` in `<work_dir>/hosts/`. There are two ways to it:
+`grp-<uuid>.lock` in `<work_dir>/hosts/`. There are three ways to it:
 
+- `work_dir` was changed. Then the file is in `hosts/` of the old place. Make no new one: put the old
+  `work_dir` back for this start, so that the Runtime asks the file that a host may still hold.
 - A version before 0.7.0 wrote the store. It made the file only just before a Module Host ran, so there
   is none for an instance whose start ended earlier than that, or that was only stopped. For a host
   group it stored the file's name first, so the store can name a file that was never made.
-- The file was there and was lost: `hosts/` was cleaned, or `work_dir` was changed.
+- The file was there and was lost, for example because somebody cleaned `hosts/`.
 
-The Runtime cannot tell these from a Module Host that still runs without its lock file. If one does and
-the state is given to a new instance, two hosts write one state and can destroy it. So a person makes
-the file, and only after making sure that no Module Host runs:
+The Runtime cannot tell the last two from a Module Host that still runs without its lock file. If one
+does and the state is given to a new instance, two hosts write one state and can destroy it. So a
+person makes the file, and only after making sure that no Module Host runs:
 
 1. Stop the Runtime; with logosd, stop logosd.
 2. Either restart the computer, and do step 3 before logosd starts again (stop it, if it starts by
@@ -2342,14 +2344,18 @@ the file, and only after making sure that no Module Host runs:
 3. Make the file that the message names, empty, as the user that logosd runs as:
 
    - Linux, macOS: `mkdir -p -m 700 "<work_dir>/hosts"`, then `(umask 077; : > "<file>")`
-   - Windows, in the Command Prompt: `type nul > "<file>"`
+   - Windows, in PowerShell: `New-Item -ItemType File "<file>"`
 
    On Windows this gives the file the right access list by itself: a new file takes the list of its
    directory, and the Runtime made `hosts` for its user alone. A file that is moved there from
    elsewhere keeps its old list. If `hosts` is gone too, make it first, with such a list:
    `mkdir "<work_dir>\hosts"`, then
-   `icacls "<work_dir>\hosts" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:(OI)(CI)F"`.
+   `icacls "<work_dir>\hosts" /inheritance:r /grant:r "$(whoami):(OI)(CI)F"`.
 4. Start again. With another file missing the refusal comes again and names that one.
+
+A start of an instance itself is not refused when its file is gone: the file is made again, or a new
+one for a host group, and a diagnostic names the missing one. If a host of an earlier run still runs,
+that start does not see it, so do steps 1 and 2 then as well.
 
 A held restart lock stays refused until the process holding it is gone: nothing ends a host of an
 earlier run. Find it with `lsof <file>` or `fuser <file>`, end it, and start again (RUNTIME l.2568,

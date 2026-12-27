@@ -179,7 +179,7 @@ proc makeByHand(workDir, lock: string) =
   proc ran(command: string) =
     let (output, code) = execCmdEx(
       when defined(windows):
-        "cmd /c " & command
+        quoteShellCommand(["powershell", "-NoProfile", "-Command", command])
       else:
         "umask 022; " & command
     )
@@ -188,11 +188,8 @@ proc makeByHand(workDir, lock: string) =
   when defined(windows):
     if not dirExists(hosts):
       ran("mkdir \"" & hosts & "\"")
-      ran(
-        "icacls \"" & hosts &
-          "\" /inheritance:r /grant:r \"%USERDOMAIN%\\%USERNAME%:(OI)(CI)F\""
-      )
-    ran("type nul > \"" & lock & "\"")
+      ran("icacls \"" & hosts & "\" /inheritance:r /grant:r \"$(whoami):(OI)(CI)F\"")
+    ran("New-Item -ItemType File \"" & lock & "\"")
   else:
     ran("mkdir -p -m 700 \"" & hosts & "\"")
     ran("(umask 077; : > \"" & lock & "\")")

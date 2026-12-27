@@ -419,6 +419,28 @@ when defined(posix) or defined(windows):
       check hosted == direct
       check hostedChanges.byInstance == directChanges.byInstance
 
+    test "[IMPL-DECISION G1427] a start that finds its restart lock file gone goes on, and says what it cannot see":
+      let cfg = hostedConfig()
+      discard cfg.prepare()
+      let e = fixtureEngine(cfg)
+      discard e.create(probe(), "p").tryGet
+      let lock = lockPath(cfg.workDir, "p")
+      proc told(): int =
+        e.diagnostics().countIt("the restart lock file of p is missing: " & lock in it)
+
+      for lost in [false, false, true]:
+        if lost:
+          check waitUntil(
+            proc(): bool =
+              lockFree(cfg.workDir, "p")
+          )
+          removeFile(lock)
+        check e.start("p").tryGet.state == msReady
+        check told() == ord(lost)
+        check fileExists(lock)
+        check e.stop("p").tryGet.state == msUnloaded
+      e.finish()
+
   # S-5 ---------------------------------------------------------------------------------
 
   suite "run.hosted: Runtime Control Events in a host (RUNTIME §9.3; G178, G225)":

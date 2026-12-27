@@ -3756,6 +3756,16 @@ proc unconfirmed(st: State, locks: openArray[string]): seq[string] =
     if not lockExistsAndFree(groupLockPath(st.cfg.workDir, lk)):
       result.add(lk)
 
+proc sayLockMissing(st: State, whose, name: string) =
+  ## [IMPL-DECISION G1427] A start goes on when the lock file of an earlier host is
+  ## gone; whoever cleaned `hosts/` reads here what the start cannot see.
+  let path = groupLockPath(st.cfg.workDir, name)
+  if not fileExists(path):
+    st.diagnose(
+      "the restart lock file " & whose & " is missing: " & path &
+        ". If a Module Host of an earlier run still runs, this start does not see it"
+    )
+
 proc dropCreationDef(st: State, key: uint) =
   ## The definition that the group host `key` was made with goes with the last instance
   ## that holds the host: the address may be another host's later.
@@ -6987,6 +6997,8 @@ proc realizeThroughLoader(st: State, a: Attempt) =
       # An earlier attempt that never had a host left a name: its file is free, and the
       # list would grow with each attempt.
       x.groupLocks = st.unconfirmed(hadLocks)
+      for lk in x.groupLocks:
+        st.sayLockMissing("of a host group of " & x.id, lk)
       if lockName notin x.groupLocks:
         x.groupLocks.add(lockName)
       x.groupHosted = true
@@ -7001,7 +7013,9 @@ proc realizeThroughLoader(st: State, a: Attempt) =
       for i in 0 ..< groupLockLen:
         groupLockBuf[i] = lockName[i]
     else:
-      if not x.soloHosted:
+      if x.soloHosted:
+        st.sayLockMissing("of " & x.id, lockName(x.id))
+      else:
         x.soloHosted = true
         let w = st.persist()
         if w.isErr:
