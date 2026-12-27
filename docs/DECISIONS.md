@@ -20524,6 +20524,8 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   - `durable.checkPrivateFile`, at `loadEvidenceKey` on Windows: G742's questions for a file (a regular file,
     no link; the same four owners; no right for anyone else). Unless the file or its directory is the user's
     with a protected DACL for that user alone, nobody else may replace it through a directory above it.
+  - `winCheckPrivateHandle` asks the same of the file that a handle has open (2026-12-27). A question by the path can be
+    about another file than the one that is read, where a folder above can be turned to another place.
 - **Files looked at and left:** every other file POSIX makes 0600 or 0400 is inside a directory that is made
   private and checked, and inherits its DACL: `durable.writeAtomic`, `createAppend` and the locks; the
   protected realization input (`protinput`, which may hold secrets; G743's state directory); the Package

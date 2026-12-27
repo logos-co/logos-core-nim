@@ -406,6 +406,11 @@ elif defined(windows):
     path: cstring, errbuf: ptr char, errcap: cint
   ): cint {.importc: "lcn_win_check_private_file", header: winHeader.}
 
+  proc winCheckPrivateHandle*(
+    handle: uint, errbuf: ptr char, errcap: cint
+  ): cint {.importc: "lcn_win_check_private_handle", header: winHeader.}
+    ## `winCheckPrivateFile` for the file that `handle` has open.
+
   proc winCreatePrivateFile*(
     path: cstring, data: pointer, len: cint, errbuf: ptr char, errcap: cint
   ): cint {.importc: "lcn_win_create_private_file", header: winHeader.}

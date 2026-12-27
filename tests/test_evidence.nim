@@ -17,8 +17,11 @@ from ../src/logos_core/package/signing import nil
 import logos_sdk_common/testing/specdata, logos_sdk/testing/kitbuild
 when defined(windows):
   import std/osproc
+  from std/winlean import
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GENERIC_READ, INVALID_HANDLE_VALUE,
+    OPEN_EXISTING, closeHandle, createFileW
   from ../src/logos_core/transport/io/sock import
-    WinFileInfo, winFileInfo, winProtectPath
+    WinFileInfo, winCheckPrivateFile, winCheckPrivateHandle, winFileInfo, winProtectPath
   from ../src/logos_core/testing/shortdir import makeShortBase
 
 let
@@ -632,3 +635,52 @@ suite "run.evidence: the key (CA §9.1 l.1309-1331)":
         createSymlink(dir / "target.key", dangling)
         check writeEvidenceKeyFile(dangling, key).isErr
         check not fileExists(dir / "target.key")
+
+    test "[IMPL-DECISION G752] on Windows a handle answers for the file that it has open, wherever the path leads by now":
+      proc ran(command: string): bool =
+        let (output, rc) = execCmdEx("cmd /c " & command)
+        checkpoint output
+        rc == 0
+
+      let base = makeShortBase("lcnhd")
+      defer:
+        removeDir(base)
+      let joined = base / "joined"
+      proc turned(to: string): bool =
+        # `removeDir` would empty the directory behind the junction.
+        (not dirExists(joined) or ran("rmdir " & quoteShell(joined))) and
+          ran("mklink /J " & quoteShell(joined) & " " & quoteShell(base / to))
+
+      var errBuf: array[256, char]
+      for name in ["mine", "theirs"]:
+        createDir(base / name)
+        check winProtectPath(cstring(base / name), 1, addr errBuf[0], cint(errBuf.len)) ==
+          0
+        writeFile(base / name / "k", name)
+      check ran(
+        "icacls " & quoteShell(base / "theirs" / "k") & " /grant *S-1-5-32-545:R"
+      )
+      let path = joined / "k"
+      for (opened, meanwhile) in [("theirs", "mine"), ("mine", "theirs")]:
+        checkpoint opened
+        check turned(opened)
+        let h = createFileW(
+          newWideCString(path),
+          GENERIC_READ,
+          FILE_SHARE_READ,
+          nil,
+          OPEN_EXISTING,
+          FILE_FLAG_OPEN_REPARSE_POINT,
+          0,
+        )
+        check h != INVALID_HANDLE_VALUE
+        check turned(meanwhile)
+        let byPath =
+          winCheckPrivateFile(cstring(path), addr errBuf[0], cint(errBuf.len))
+        check (byPath == 0) == (meanwhile == "mine")
+        let byHandle = winCheckPrivateHandle(uint(h), addr errBuf[0], cint(errBuf.len))
+        check (byHandle == 0) == (opened == "mine")
+        if opened == "theirs":
+          check "accessible to group or other" in $cast[cstring](addr errBuf[0])
+        discard closeHandle(h)
+      check ran("rmdir " & quoteShell(joined))

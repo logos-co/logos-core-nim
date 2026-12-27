@@ -1851,19 +1851,7 @@ static int sid_is_trusted_ancestor_principal(PSID sid, PSID self_sid, PSID sys_s
    Administrators), whose DACL gives nobody else any right. A directory's inherit-only entry
    counts: it would give others the files made in it, which they can open by their full path
    without any right on the directory. */
-static int check_private(const char *path, int want_dir, char *errbuf, int errcap) {
-  WCHAR wpath[1024];
-  int r = utf8_to_wide(path, wpath, (int)(sizeof wpath / sizeof wpath[0]));
-  if (r < 0) {
-    set_err(errbuf, errcap, "is not a valid UTF-8 path");
-    return r;
-  }
-  HANDLE h = open_nofollow_w(wpath, FILE_READ_ATTRIBUTES | READ_CONTROL);
-  if (h == INVALID_HANDLE_VALUE) {
-    DWORD e = GetLastError();
-    set_err(errbuf, errcap, "cannot be inspected (err=%lu)", (unsigned long)e);
-    return win32_neg(e);
-  }
+static int check_private_open(HANDLE h, int want_dir, char *errbuf, int errcap) {
   FILE_ATTRIBUTE_TAG_INFO ati;
   memset(&ati, 0, sizeof ati);
   PSID owner = NULL;
@@ -1876,7 +1864,6 @@ static int check_private(const char *path, int want_dir, char *errbuf, int errca
     e = GetSecurityInfo(h, SE_FILE_OBJECT,
                         OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner,
                         NULL, &dacl, NULL, &psd);
-  CloseHandle(h);
   if (e != ERROR_SUCCESS) {
     set_err(errbuf, errcap, "cannot be inspected (err=%lu)", (unsigned long)e);
     return win32_neg(e);
@@ -1944,6 +1931,24 @@ static int check_private(const char *path, int want_dir, char *errbuf, int errca
   return rc;
 }
 
+static int check_private(const char *path, int want_dir, char *errbuf, int errcap) {
+  WCHAR wpath[1024];
+  int r = utf8_to_wide(path, wpath, (int)(sizeof wpath / sizeof wpath[0]));
+  if (r < 0) {
+    set_err(errbuf, errcap, "is not a valid UTF-8 path");
+    return r;
+  }
+  HANDLE h = open_nofollow_w(wpath, FILE_READ_ATTRIBUTES | READ_CONTROL);
+  if (h == INVALID_HANDLE_VALUE) {
+    DWORD e = GetLastError();
+    set_err(errbuf, errcap, "cannot be inspected (err=%lu)", (unsigned long)e);
+    return win32_neg(e);
+  }
+  r = check_private_open(h, want_dir, errbuf, errcap);
+  CloseHandle(h);
+  return r;
+}
+
 /* `durable.ensurePrivateDir` */
 int lcn_win_check_private_dir(const char *path, char *errbuf, int errcap) {
   return check_private(path, 1, errbuf, errcap);
@@ -1952,6 +1957,14 @@ int lcn_win_check_private_dir(const char *path, char *errbuf, int errcap) {
 /* `durable.checkPrivateFile` */
 int lcn_win_check_private_file(const char *path, char *errbuf, int errcap) {
   return check_private(path, 0, errbuf, errcap);
+}
+
+/* The same for the file that a handle has open, whatever its path leads to by now: with a
+   folder above that others can turn, a question by the path may be about another file than
+   the one that is read. The handle needs FILE_READ_ATTRIBUTES and READ_CONTROL, which
+   GENERIC_READ has, and FILE_FLAG_OPEN_REPARSE_POINT for a link to be seen. */
+int lcn_win_check_private_handle(uintptr_t handle, char *errbuf, int errcap) {
+  return check_private_open((HANDLE)handle, 0, errbuf, errcap);
 }
 
 /* [G752] `durable.createPrivateFile`, the counterpart of POSIX's O_CREAT | O_EXCL with 0600.
