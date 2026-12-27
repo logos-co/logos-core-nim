@@ -700,6 +700,12 @@ let
             check_ucrt_pe "logos_runtime.dll" "$rt_dll" rt-pe.txt
             check_ucrt_pe "logos-module-host.exe" "$host_exe" host-pe.txt
 
+            # [IMPL-DECISION G1464] It runs with UTF-8 as its code page.
+            if ! grep -aq '<activeCodePage .*>UTF-8</activeCodePage>' "$host_exe"; then
+              echo "FAIL: logos-module-host.exe has no manifest with the code page" >&2
+              exit 1
+            fi
+
             # 2a. Exact 8 exported lcn_* symbols + Nim library entrypoints (matching Linux/macOS lcn-member-link)
             extract_exports() {
               awk '

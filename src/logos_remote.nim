@@ -6,6 +6,7 @@
 from std/cmdline import commandLineParams
 import logos_core/coredumps
 import logos_core/remote/[listener, target]
+import logos_core/utf8codepage
 
 let args = commandLineParams()
 guardCoreDumps("logos_remote", args) # [G795] before the snapshot and any key

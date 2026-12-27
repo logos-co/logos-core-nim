@@ -254,7 +254,8 @@ type
     loader*: LoaderErrorCode ## for `fkLoader`
     internal*: bool
       ## [IMPL] `reason` is the realizer's text, which may name host paths:
-      ## kept for diagnostics, never disclosed or stored
+      ## kept for diagnostics, never stored, and disclosed by
+      ## `observe.disclosedReason`'s one exception alone
 
   Origin* = object
     ## The authenticated requester: the host's protected input, or a module

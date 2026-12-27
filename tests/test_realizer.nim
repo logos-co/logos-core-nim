@@ -627,6 +627,51 @@ suite "run.realizer: verified dynamic libraries (RUNTIME §2.1, §3.6; LOADER §
     check x.error.code == lecArtifactUnavailable
     check path notin x.error.message and work notin x.error.message
 
+  dynamicTest "[IMPL-DECISION G1464] below names with accents, in the system's code page and outside every one of them, a library is staged and mapped":
+    for name in ["José Núñez", "Дарья 名前"]:
+      let dir = work / name
+      createDir(dir)
+      let source = dir / "meter" & LibraryExtension
+      copyFile(meterLib, source)
+      let r = newRealizer(dir)
+      let x =
+        r.realize(dynamicRequest("w1", "meter_module", source, digestOfFile(meterLib)))
+      checkpoint(name & ": " & (if x.isErr: x.error.message else: "mapped"))
+      check x.isOk
+      if x.isOk:
+        check r.release(x.get.id, "w1").isOk
+
+  dynamicTest "[IMPL-DECISION G1464] [LDR-0132] a library that the platform refuses says why, without a host path":
+    let dir = work / "no lib's"
+    createDir(dir)
+    let source = dir / "none" & LibraryExtension
+    writeFile(source, "no library at all")
+    let r = newRealizer(dir)
+    let x =
+      r.realize(dynamicRequest("n1", "meter_module", source, digestOfFile(source)))
+    check x.isErr
+    check x.error.code == lecArtifactUnavailable
+    checkpoint(x.error.message)
+    const Refused = "the platform loader refused the library: "
+    check x.error.message.startsWith(Refused)
+    check x.error.message.len > Refused.len + 10
+    check work notin x.error.message and '/' notin x.error.message and
+      '\\' notin x.error.message
+
+  test "[IMPL-DECISION G1464] [LDR-0132] what the platform loader says is given without its paths":
+    const Lib = "/srv/José N/lcn-artifacts-1/7-x.so"
+    for (said, given) in {
+      Lib & ": undefined symbol: f": "7-x.so: undefined symbol: f",
+      "libz.so.1: cannot open shared object file: No such file or directory":
+        "libz.so.1: cannot open shared object file: No such file or directory",
+      "/lib/libc.so.6: version `GLIBC_2.38' not found (required by " & Lib & ")":
+        "... version `GLIBC_2.38' not found (required by 7-x.so)",
+      "dlopen(" & Lib & ", 0x0006): tried: '" & Lib &
+        "' (not a mach-o file), '/a b/c d' (no such file)":
+        "dlopen(7-x.so, 0x0006): tried: '7-x.so' (not a mach-o file), '...' (no such file)",
+    }:
+      check withoutPaths(said, Lib) == given
+
   dynamicTest "[LDR-0144] [PKG-0220] [BCP-0049] [BCP-0050] [BCP-0081] a staging control it cannot establish is realization-failed; an unreadable source stays artifact-unavailable":
     # [SPEC LOADER l.625, l.619; C-08, I88] The private copy is the control that
     # maps the verified bytes without a path-replacement gap (l.214). Code runs

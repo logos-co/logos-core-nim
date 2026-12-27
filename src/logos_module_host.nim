@@ -6,5 +6,6 @@
 ## `hostStart` (G795).
 
 import logos_core/host/main
+import logos_core/utf8codepage
 
 runHost()

@@ -660,6 +660,27 @@ suite "run.engine: readiness and failures (RUNTIME §3.3, §3.4, §3.6, §9.3, �
     discard e.create(missing, "missing").tryGet
     let m = e.start("missing").tryGet
     check m.failureOf == MissingArtifact
+    when not DirectStaticOnly:
+      # [IMPL-DECISION G1464] The host's log has the reason of a library that is not
+      # there, and of one that the platform refuses. An observation has the code alone.
+      const Said = "the realization of missing failed: loader-artifact-unavailable: "
+      check e.diagnostics().anyIt(Said in it and "cannot be read" in it)
+      const NoLibrary = "no library"
+      let source = work / "broken" & LibraryExtension
+      writeFile(source, NoLibrary)
+      var broken = ModuleRecord(module: "gated_consumer", strategy: stDirectDynamic)
+      broken.artifact = ArtifactRecord(
+        id: "b",
+        localPath: source,
+        hash: blake3(NoLibrary.toOpenArrayByte(0, NoLibrary.high)),
+        hashSuite: HashSuiteId,
+      )
+      discard e.create(broken, "broken").tryGet
+      check e.start("broken").tryGet.failureOf == "loader-artifact-unavailable"
+      let said = e.diagnostics().filterIt("the realization of broken failed: " in it)
+      checkpoint($said)
+      check said.len == 1 and "the platform loader refused the library: " in said[0]
+      check work notin said[0]
     check e.view("m").tryGet.state == msReady
     check live.load == 0
     # A failed instance starts again once its cleanup is complete.

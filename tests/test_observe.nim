@@ -13,6 +13,9 @@ import unittest2
 import logos_sdk_common/testing/repopaths
 import ../src/logos_core/runtime/engine
 import ../src/logos_core/runtime/artifact
+from ../src/logos_core/runtime/observe import disclosedReason
+from ../src/logos_core/runtime/plumbing import Failure, FailureKind
+from ../src/logos_core/runtime/realizer import LoaderErrorCode
 import ./support/missingartifact
 import logos_sdk_common/abi/types
 import logos_sdk_common/cbor
@@ -495,7 +498,7 @@ suite "run.rc: list_modules (RUNTIME §9.3 l.3213-3217, l.3230-3271)":
     check rc.routeList(limit = some16(0)).code == ecNotAuthorised
     e.finish()
 
-  test "[RUN-0870] [RUN-0871] [RUN-0872] [RUN-0873] [RUN-0952] [RUN-1052] [RUN-1057] [RUN-1060] a failure carries its classification; a Loader message is never disclosed, other text is cut at 512 bytes":
+  test "[RUN-0870] [RUN-0871] [RUN-0872] [RUN-0873] [RUN-0952] [RUN-1052] [RUN-1057] [RUN-1060] [IMPL-DECISION G1464] a failure carries its classification; a Loader message is disclosed only when it says why a library is not available, other text is cut at 512 bytes":
     let e = fixtureEngine(config())
     discard e.started(meter(), "m")
     let (_, rc) = e.startClient("c")
@@ -509,7 +512,12 @@ suite "run.rc: list_modules (RUNTIME §9.3 l.3213-3217, l.3230-3271)":
     check x.len == 1
     check x[0].state.kind == LogosNSRuntimeControlStateKind.Error
     check x[0].failure == Opt.some(MissingArtifact)
-    check x[0].reason.isNone
+    check x[0].reason == (
+      if MissingArtifact == "loader-artifact-unavailable":
+        someText("the artifact cannot be read")
+      else:
+        Opt.none(string)
+    )
     # A reported failure's own text, cut at a character boundary.
     let text = "é".repeat(300) # 600 bytes
     check e.reportFailure("m", e.view("m").tryGet.attempt, text).isOk
@@ -524,6 +532,23 @@ suite "run.rc: list_modules (RUNTIME §9.3 l.3213-3217, l.3230-3271)":
     let c = rc.modules(instance = someText("c")).listed.modules[0]
     check c.failure.isNone and c.reason.isNone
     e.finish()
+
+  test "[RUN-0870] [RUN-0871] [RUN-0872] [IMPL-DECISION G1464] of a Loader's texts only that of an unavailable library is disclosed, and none with a path":
+    proc shown(code: LoaderErrorCode, reason: string): Opt[string] =
+      disclosedReason(
+        Failure(kind: fkLoader, loader: code, reason: reason, internal: true)
+      )
+
+    check shown(lecArtifactUnavailable, "m.dll: Windows error 126") ==
+      someText("m.dll: Windows error 126")
+    for text in ["", "no /srv/ana/m.so", "no C:\\Users\\ana\\m.dll", "a/b"]:
+      check shown(lecArtifactUnavailable, text).isNone
+    for code in LoaderErrorCode:
+      if code != lecArtifactUnavailable:
+        check shown(code, "m.dll: Windows error 126").isNone
+    # Another internal text, and one that is not internal.
+    check disclosedReason(Failure(kind: fkOther, reason: "realizer", internal: true)).isNone
+    check disclosedReason(Failure(kind: fkOther, reason: "a/b")) == someText("a/b")
 
 # list_routes --------------------------------------------------------------------------
 

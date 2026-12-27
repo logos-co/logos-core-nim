@@ -25,7 +25,9 @@ when defined(windows):
   from chronos import nil
   import ../src/logos_core/transport/io/[api, endpoint, peercred, sock, winhandoff]
   import logos_sdk/testing/kitbuild
-  import ../src/logos_core/testing/[loaderharness, shortdir]
+  import ../src/logos_core/testing/[childbuild, loaderharness, shortdir]
+  from ../src/logos_core/testing/modulehostbuild import moduleHostProgram
+  from ../src/logos_core/testing/remotebuild import remoteProgram
   import ./support/[trnowner, winproc]
 
   const repo = sourceDir(1)
@@ -59,6 +61,33 @@ when defined(windows):
     outExe
 
   let winPeerExe = buildWinPeer()
+
+  proc loadLibraryExW(
+    name: WideCString, file: pointer, flags: uint32
+  ): pointer {.importc: "LoadLibraryExW", header: "<windows.h>", stdcall.}
+
+  proc findResourceW(
+    module, name, kind: pointer
+  ): pointer {.importc: "FindResourceW", header: "<windows.h>", stdcall.}
+
+  proc sizeofResource(
+    module, resource: pointer
+  ): uint32 {.importc: "SizeofResource", header: "<windows.h>", stdcall.}
+
+  proc loadResource(
+    module, resource: pointer
+  ): pointer {.importc: "LoadResource", header: "<windows.h>", stdcall.}
+
+  proc manifestOf(exe: string): string =
+    ## The manifest that Windows finds in a program: resource type 24, name 1.
+    const LoadLibraryAsDatafile = 2'u32
+    let module = loadLibraryExW(newWideCString(exe), nil, LoadLibraryAsDatafile)
+    doAssert module != nil, exe & ": " & osErrorMsg(osLastError())
+    let its = findResourceW(module, cast[pointer](1), cast[pointer](24))
+    if its != nil:
+      result = newString(int(sizeofResource(module, its)))
+      # `LockResource` gives the same address back.
+      copyMem(addr result[0], loadResource(module, its), result.len)
 
   proc digestOfFile(path: string): array[32, byte] =
     var h: Blake3Hasher
@@ -1295,6 +1324,15 @@ when defined(windows):
       polled(300 * Slow)
       check calls >= 1
       discard fdClose(two)
+
+    test "[IMPL-DECISION G1464] a program that imports utf8codepage runs with UTF-8 as its code page, and both programs of this repository do":
+      let probe =
+        buildChild("tests/support/codepageprobe.nim", "codepageprobe", "codepageprobe")
+      check execCmdEx(quoteShell(probe)).output.strip == "65001"
+      for exe in [moduleHostProgram(), remoteProgram()]:
+        let said = manifestOf(exe)
+        checkpoint(exe & ": " & said)
+        check "<activeCodePage" in said and ">UTF-8</activeCodePage>" in said
 else:
   import unittest2
 

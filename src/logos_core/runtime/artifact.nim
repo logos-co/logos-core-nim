@@ -16,7 +16,7 @@
 
 {.push raises: [].}
 
-import std/os
+import std/[os, strutils]
 from ../directstatic import DirectStaticOnly
 when not DirectStaticOnly:
   import std/dynlib
@@ -192,11 +192,46 @@ when defined(posix):
     ## none made global. `logos_sdk_common/testing/bypath` loads with the same, and
     ## `tests/test_bypath_flags.nim` compares the two (N-5d T1).
 
+func withoutPaths*(said, path: string): string =
+  ## [IMPL-DECISION G1464] What the platform loader said of `path`, without a host path
+  ## (LOADER §10): `path` by its file name, and `...` for a quoted text or a word that
+  ## has a slash.
+  let parts = said.replace(path, path.extractFilename).split('\'')
+  for i, part in parts:
+    if i > 0:
+      result.add('\'')
+    if i mod 2 == 1 and i < parts.high and '/' in part: # between two quotes
+      result.add("...")
+      continue
+    for word, isSep in part.tokenize:
+      result.add(if not isSep and '/' in word: "..." else: word)
+
 when not DirectStaticOnly: # G900: no library is mapped
-  proc mapLibrary*(path: string): LibHandle =
-    ## [SPEC RUNTIME §2.1] Maps the staged copy; nil when the platform loader
-    ## refuses it. Runs the library's load-time code.
+  when defined(windows):
+    proc loadLibraryW(
+      name: WideCString
+    ): LibHandle {.importc: "LoadLibraryW", header: "<windows.h>", stdcall.}
+
+  proc mapLibrary*(path: string): Result[LibHandle, string] =
+    ## [SPEC RUNTIME §2.1] Maps the staged copy; the platform loader's words, without
+    ## a host path, when it refuses it. Runs the library's load-time code.
+    ## [IMPL-DECISION G1464] On Windows by the wide call: Nim's `loadLib` takes the path
+    ## in the program's code page, which has no form for each user's name.
     when defined(posix):
-      cast[LibHandle](dlopen(cstring(path), MapFlags))
+      let lib = dlopen(cstring(path), MapFlags)
+      if lib == nil:
+        let said = dlerror()
+        return err(
+          if said == nil:
+            ""
+          else:
+            withoutPaths($said, path)
+        )
+      ok(cast[LibHandle](lib))
     else:
-      loadLib(path)
+      let wide = newWideCString(path) # freed after the error is read
+      let lib = loadLibraryW(wide)
+      if lib == nil:
+        let e = osLastError()
+        return err("Windows error " & $e & ", " & osErrorMsg(e).strip)
+      ok(lib)

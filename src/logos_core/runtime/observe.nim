@@ -20,10 +20,12 @@
 
 {.push raises: [].}
 
+import std/strutils
 import results
 import logos_sdk_common/base/utf8clip
 import ../authority/scopes
 import ./[authscopes, authz, plumbing]
+from ./realizer import LoaderErrorCode
 
 type Subject* = object
   ## The facts kept with an observed record or event, so a later page or
@@ -115,10 +117,16 @@ func reasonText*(s: string): string =
   clipUtf8(s, 512)
 
 func disclosedReason*(f: Failure): Opt[string] =
-  ## [SPEC RUNTIME l.1793-1796; RUN-0870 to RUN-0873; IMPL] The `reason` an
-  ## observation discloses with a failure: none for a realizer error, whose
-  ## message may name host paths; otherwise the Runtime's or the module's
-  ## text, cut at 512 bytes.
-  if f.internal or f.reason.len == 0:
+  ## [SPEC RUNTIME l.1862-1866; RUN-0870 to RUN-0873; IMPL] The `reason` an
+  ## observation discloses with a failure: the Runtime's or the module's text, cut
+  ## at 512 bytes. None for a Module Loader's error, whose message may name host
+  ## paths, with one exception [IMPL-DECISION G1464]: why a library is not available,
+  ## and only a text without a slash of either kind, so that no path is in it.
+  if f.reason.len == 0:
+    return Opt.none(string)
+  if f.internal and (
+    f.kind != fkLoader or f.loader != lecArtifactUnavailable or
+    f.reason.contains({'/', '\\'})
+  ):
     return Opt.none(string)
   Opt.some(reasonText(f.reason))

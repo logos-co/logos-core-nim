@@ -556,9 +556,15 @@ proc mapStaged*(path: string): Result[ModuleCode, LoaderError] {.gcsafe.} =
   when DirectStaticOnly: # G900; `begin` refuses the strategy before this
     fail(lecUnsupportedStrategy, DirectStaticRule)
   else:
-    let lib = mapLibrary(path)
-    if lib == nil:
-      return fail(lecArtifactUnavailable, "the platform loader refused the library")
+    let lib = mapLibrary(path).valueOr:
+      const Refused = "the platform loader refused the library"
+      return fail(
+        lecArtifactUnavailable,
+        if error.len > 0:
+          Refused & ": " & error
+        else:
+          Refused,
+      )
     ok(ModuleCode(kind: codeDynamic, library: lib))
 
 proc probeCode*(
