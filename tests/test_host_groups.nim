@@ -14,7 +14,8 @@ when defined(ios) or defined(android) or DirectStaticOnly:
 else:
   import
     std/[
-      algorithm, locks, monotimes, sequtils, sets, strutils, tables, times, typedthreads
+      algorithm, atomics, locks, monotimes, osproc, sequtils, sets, strtabs, strutils,
+      tables, times, typedthreads,
     ]
   when defined(posix):
     import std/posix except Time
@@ -94,17 +95,38 @@ else:
   let
     repo = repoRoot(1)
     work = scratchBase(repo / "build") / hostFormDir("host_groups") / kitVariant
-  removeDir(work)
-  createDir(work)
+  let runDir = getEnv("LCN_HG_RUN")
+    ## HG-19 runs this program once more, as a Runtime that it can kill. That one takes
+    ## what the first one built.
+  if runDir.len == 0:
+    removeDir(work)
+    createDir(work)
 
   include ./support/routefixture
 
-  let shortBase = makeShortBase("lcnhg", "/e999/12345678/logos_meter_module.sock")
+  proc shared(name: string, make: proc(): string): string =
+    if runDir.len > 0:
+      getEnv(name)
+    else:
+      make()
 
   let
-    hostProg = moduleHostProgram()
-    probeLib = buildKitLibrary("probe_impl.nim", "hgprobe")
-    meterLib = buildKitLibrary("meter_impl.nim", "hgmeter")
+    shortBase = shared(
+      "LCN_HG_BASE",
+      proc(): string =
+        makeShortBase("lcnhg", "/e999/12345678/logos_meter_module.sock"),
+    )
+    hostProg = shared("LCN_HG_HOST", moduleHostProgram)
+    probeLib = shared(
+      "LCN_HG_PROBE",
+      proc(): string =
+        buildKitLibrary("probe_impl.nim", "hgprobe"),
+    )
+    meterLib = shared(
+      "LCN_HG_METER",
+      proc(): string =
+        buildKitLibrary("meter_impl.nim", "hgmeter"),
+    )
 
   proc digestOf(path: string): array[32, byte] =
     var h: Blake3Hasher
@@ -368,6 +390,48 @@ else:
         (cbor("scopes"), cborArray([cborMap(scopeEntries)])),
       ]
     )
+
+  when defined(posix):
+    var p2Came, p1Ready: Atomic[bool]
+
+    proc overlap(instance: cstring) {.nimcall, gcsafe, raises: [].} =
+      ## p1 makes the group's host only once p2's attempt has chosen a name of its own,
+      ## and p2 goes on, into that host, once p1 is ready.
+      if $instance == "p2":
+        p2Came.store(true)
+        while not p1Ready.load:
+          sleep(1)
+      else:
+        while not p2Came.load:
+          sleep(1)
+
+    proc runToBeKilled(dir: string) =
+      ## The Runtime of HG-19. It never ends by itself in the test.
+      seqNum = 900 # an endpoint directory that no test of the first program has
+      let cfg = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+      discard cfg.prepareAt("p1", "fork-holder")
+      discard cfg.prepareAt("p2", "block-init")
+      writeFile(cfg.stateRoot.get / "p2" / "payload.txt", "hello-group-state")
+      setJoinGateForTests(overlap)
+      let e = openEngine(cfg).tryGet
+      for m in ["p1", "p2"]:
+        doAssert e.create(probeRec(m), m).isOk
+      doAssert e.create(client(), "orch").isOk
+      var t: Thread[(Engine, string)]
+      createThread(
+        t,
+        proc(a: (Engine, string)) {.thread.} =
+          discard a[0].start(a[1]),
+        (e, "p2"),
+      )
+      doAssert e.start("p1").tryGet.state == msReady
+      writeFile(dir / "runtime-id", e.runtimeInstanceId)
+      p1Ready.store(true)
+      sleep(600_000)
+
+    if runDir.len > 0:
+      runToBeKilled(runDir)
+      quit(1)
 
   suite "host.groups: shared Module Hosts (Phase 3 C3, D32)":
     test "[LDR-A007] [LDR-A008] [LDR-A012] [LDR-A013] [LDR-A016] [LDR-A019] [LDR-A020] [RUN-A001] [TRN-A001] HG-01: group object, join to running host, shared PID, independent routes, last-member release ends host":
@@ -1295,6 +1359,174 @@ else:
       check fileExists(cfg.stateRoot.get / "p3" / "payload.txt")
       f.shutdown()
       discard f.close()
+
+    test "[RUN-A008] [IMPL-DECISION G1465] HG-18: a member whose start had not ended when the Runtime did waits for a host that its store does not name":
+      let dir = freshDir("hg18")
+      let cfg = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+      let e = openEngine(cfg).tryGet
+      let rtId = e.runtimeInstanceId
+      for m in ["p1", "p2"]:
+        discard cfg.prepareAt(m)
+        check e.create(probeRec(m), m).isOk
+      check e.create(client(), "orch").isOk
+      check e.start("p1").tryGet.state == msReady
+      let theirs = e.groupLockForTests("p1")
+      check e.stop("p1").tryGet.state == msUnloaded
+      e.shutdown()
+      discard e.close()
+      check noHostLeft()
+
+      # As two starts that overlap leave it: p2 joined the host of p1, and its store has
+      # the name that its own attempt chose, which no host took.
+      let unused = "grp-11111111-1111-4111-8111-111111111111.lock"
+      check makeGroupLock(cfg.workDir, unused)
+      proc left(state: ModuleState) =
+        var (st, was) = openStore(cfg.storeDir.get).tryGet
+        var snap = was.get
+        for inst in snap.instances.mitems:
+          if inst.instance == "p2":
+            inst.state = state
+            inst.groupHosted = true
+            inst.soloHosted = false
+            inst.groupLocks = @[unused]
+        check st.write(snap).isOk
+        st.close()
+
+      proc opened(transfers: seq[StateTransfer] = @[]): Result[Engine, EngineError] =
+        var next = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+        next.runtimeInstanceId = rtId
+        let g = openEngine(next).tryGet
+        var all = @[
+          BootstrapInstance(instance: "orch", record: client()),
+          BootstrapInstance(instance: "p1", record: probeRec("p1")),
+        ]
+        if transfers.len == 0:
+          all.add(BootstrapInstance(instance: "p2", record: probeRec("p2")))
+        else:
+          all.add(BootstrapInstance(instance: "p3", record: probeRec("p3")))
+        let r = g.bootstrap(all, "orch", transfers)
+        if r.isErr:
+          g.shutdown()
+          discard g.close()
+          return err(r.error)
+        ok(g)
+
+      let (taken, held) = takeGroupLock(cfg.workDir, theirs)
+      check taken == loTaken
+      left(msLoaded)
+      let moved = opened(@[StateTransfer(source: "p2", target: "p3", mode: tmCopy)])
+      check moved.isErr
+      check moved.error.code == ecNotReady
+      left(msLoaded)
+      let g = opened().tryGet
+      check g.start("p2").error.code == ecNotReady
+      # A member that was ready or stopped has its host's name: nothing is added.
+      check g.start("p1").tryGet.state == msReady
+      closeLock(held)
+      check waitUntil(
+        proc(): bool =
+          g.start("p2").isOk
+      )
+      check g.view("p2").tryGet.state == msReady
+      g.shutdown()
+      discard g.close()
+
+    when defined(posix):
+      # On Windows the Runtime's job ends each process of its hosts with it.
+      test "[RUN-A008] [IMPL-DECISION G1465] HG-19: the Runtime is killed while a member initializes in a host that another member's start made":
+        let dir = freshDir("hg19")
+        let cfg = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+        var env = newStringTable(modeCaseSensitive)
+        for k, v in envPairs():
+          env[k] = v
+        env["LCN_HG_RUN"] = dir
+        env["LCN_HG_BASE"] = shortBase
+        env["LCN_HG_HOST"] = hostProg
+        env["LCN_HG_PROBE"] = probeLib
+        env["LCN_HG_METER"] = meterLib
+        let run = startProcess(getAppFilename(), env = env, options = {poParentStreams})
+        defer:
+          for pid in hostPids(hostProg):
+            discard killProcess(pid)
+        check waitUntil(
+          proc(): bool =
+            fileExists(dir / "runtime-id") and
+              fileExists(cfg.stateRoot.get / "p2" / "inits")
+        )
+        check run.running
+        run.kill()
+        discard run.waitForExit()
+        run.close()
+
+        # The store has p2 in its start, with a name that no host took.
+        var theirs: string
+        block:
+          var (st, was) = openStore(cfg.storeDir.get).tryGet
+          st.close()
+          for inst in was.get.instances:
+            if inst.instance == "p1":
+              check inst.state == msReady and inst.groupLocks.len == 1
+              theirs = groupLockPath(cfg.workDir, inst.groupLocks[0])
+            elif inst.instance == "p2":
+              check inst.state == msLoaded and inst.groupLocks.len == 1
+              let unused = groupLockPath(cfg.workDir, inst.groupLocks[0])
+              check unused != theirs and lockExistsAndFree(unused)
+        check fileExists(theirs) and not lockExistsAndFree(theirs)
+        discard cfg.prepareAt("p1")
+        discard cfg.prepareAt("p2")
+
+        proc opened(transfers: seq[StateTransfer] = @[]): Result[Engine, EngineError] =
+          var next = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+          next.runtimeInstanceId = readFile(dir / "runtime-id")
+          let g = openEngine(next).tryGet
+          let last = if transfers.len > 0: "p3" else: "p2"
+          let r = g.bootstrap(
+            @[
+              BootstrapInstance(instance: "orch", record: client()),
+              BootstrapInstance(instance: "p1", record: probeRec("p1")),
+              BootstrapInstance(instance: last, record: probeRec(last)),
+            ],
+            "orch",
+            transfers,
+          )
+          if r.isErr:
+            g.shutdown()
+            discard g.close()
+            return err(r.error)
+          ok(g)
+
+        let move = @[StateTransfer(source: "p2", target: "p3", mode: tmCopy)]
+        let early = opened(move)
+        check early.isErr
+        if early.isErr:
+          check early.error.code == ecNotReady
+          check theirs in early.error.message
+        block:
+          let g = opened().tryGet
+          for m in ["p1", "p2"]:
+            let r = g.start(m)
+            check r.isErr
+            if r.isErr:
+              check r.error.code == ecNotReady
+            check g.diagnostics.anyIt(
+              it.startsWith(m & " waits until") and theirs in it
+            )
+          for pid in hostPids(hostProg):
+            check killProcess(pid)
+          for member in ["p1", "p2"]:
+            let m = member
+            check waitUntil(
+              proc(): bool =
+                g.start(m).isOk
+            )
+            check g.view(m).tryGet.state == msReady
+            check g.stop(m).tryGet.state == msUnloaded
+          g.shutdown()
+          discard g.close()
+        let g = opened(move).tryGet
+        check readFile(cfg.stateRoot.get / "p3" / "payload.txt") == "hello-group-state"
+        g.shutdown()
+        discard g.close()
 
     test "[RUN-A008] [IMPL-DECISION G1430] HG-16: a member that was retired while its group ran on is not moved before the host ended":
       let dir = freshDir("hg16")

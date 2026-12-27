@@ -1289,6 +1289,14 @@ when defined(posix) or defined(windows):
       ## carrier (or dropped with its host).
       ordersWritten.load == ordersGiven.load
 
+    type JoinGateForTests* = proc(instance: cstring) {.nimcall, gcsafe, raises: [].}
+    var joinGate: Atomic[pointer]
+
+    proc setJoinGateForTests*(gate: JoinGateForTests) =
+      ## [G1465] Runs in each start of a group's member, before it joins or spawns the
+      ## host, on the Loader's thread. A test holds one start there until another came.
+      joinGate.store(cast[pointer](gate))
+
     var hookLock: Lock
     var heldHosts, brokenHosts: array[64, uint] ## [plan §2.3] under `hookLock`
     var holdingAll: bool ## [plan §2.3] under `hookLock`: every host's end is held
@@ -1948,6 +1956,10 @@ when defined(posix) or defined(windows):
       ?s.startThreads()
       h.memberModule = sharedCString(module)
       h.memberInstance = sharedCString(instance)
+      when defined(lcnTestHooks):
+        let gate = joinGate.load
+        if gate != nil:
+          cast[JoinGateForTests](gate)(h.memberInstance)
 
       for retryIdx in 0 ..< 4:
         var g: GroupHost = nil

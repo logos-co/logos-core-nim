@@ -1908,7 +1908,10 @@ ends it for the Module Loader; nothing restarts it (LOADER l.105). The packaged 
   `LOGOS_ERR_NOT_READY` ("a Module Host of the previous run may still be running"); the Runtime
   tries the lock again every second and the instance is restored as any other (`error`,
   `host-terminated`) once it can take it. After a completed shutdown that left it `stopping`
-  (DECISIONS G357) it stays `stopping`, `unknown`, until the lock is free, then completes its stop. Nothing ever connects to a host of an earlier run. The files are not removed;
+  (DECISIONS G357) it stays `stopping`, `unknown`, until the lock is free, then completes its stop. A
+  member of a host group whose start had not ended waits for each `grp-<uuid>.lock` that is held, since
+  the store may not name its host yet (DECISIONS G1465). A diagnostic names every file that an instance
+  waits for. Nothing ever connects to a host of an earlier run. The files are not removed;
   they hold no data.
 - **A hosted provider** (an instance whose record names a contract; DECISIONS G267, G273, G274):
   before its host starts, the Runtime creates its endpoint under `runtime.endpoint_dir` exactly as

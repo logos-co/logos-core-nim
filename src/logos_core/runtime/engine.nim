@@ -21035,7 +21035,17 @@ proc restore(st: State, snap: Snapshot) =
       not lockFree(st.cfg.workDir, x.id)
     var keptGroupLocks: seq[string]
     var groupHeld = false
-    for lk in s.groupLocks:
+    var waitsFor: seq[string]
+    var groupLocks = s.groupLocks
+    if s.groupHosted and s.state in {msLoaded, msStopping, msError}:
+      # [IMPL-DECISION G1465] A start stores a name before its Loader call, and the
+      # call may join a host that another member's start made meanwhile: that host's
+      # name is stored when the start has ended well. So a member of a start that had
+      # not, takes every group's lock that is held. All are of hosts of the earlier run.
+      for lk in heldGroupLocks(st.cfg.workDir):
+        if lk notin groupLocks:
+          groupLocks.add(lk)
+    for lk in groupLocks:
       # [AMEND RUNTIME §9.3; C3-C7] Across an unclean restart, prune a group
       # lock ONLY when the lock file exists AND flock succeeds. A missing or
       # still-held `grp-<uuid>.lock` stays unpruned (fail closed).
@@ -21048,6 +21058,7 @@ proc restore(st: State, snap: Snapshot) =
         discard
       else:
         groupHeld = true
+        waitsFor.add(groupLockPath(st.cfg.workDir, lk))
     x.groupLocks = keptGroupLocks
     let held = soloHeld or groupHeld
     if s.state in {msLoaded, msReady} or
@@ -21068,6 +21079,12 @@ proc restore(st: State, snap: Snapshot) =
       # [G275, amends G193 for hosts; plan R6] Its Module Host may outlive the
       # previous run: nothing is realized for it until the lock can be taken.
       x.prevHost = true
+      if soloHeld:
+        waitsFor.add(lockPath(st.cfg.workDir, x.id))
+      st.diagnose(
+        x.id & " waits until what holds these restart locks has ended (" & PrevHost &
+          "): " & waitsFor.join(", ")
+      )
       st.nextLockTry = getMonoTime() + initDuration(seconds = 1)
     # [G178] Created in an earlier process: its next exposure is a change.
     x.seen = true

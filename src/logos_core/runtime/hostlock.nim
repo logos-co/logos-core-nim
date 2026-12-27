@@ -73,6 +73,19 @@ func groupLockPath*(workDir, lockFileName: string): string =
   ## [AMEND RUNTIME §5.3; C3-C7] Full path of a host-group restart lock file.
   workDir / "hosts" / lockFileName
 
+proc lockExistsAndFree*(path: string): bool
+
+proc heldGroupLocks*(workDir: string): seq[string] =
+  ## [IMPL-DECISION G1465] The basenames of the group restart locks in `<work_dir>/hosts`
+  ## that somebody holds now, whoever's store names them.
+  try:
+    for kind, name in walkDir(workDir / "hosts", relative = true):
+      if name.startsWith("grp-") and name.endsWith(".lock") and
+          not lockExistsAndFree(groupLockPath(workDir, name)):
+        result.add(name)
+  except OSError:
+    discard # no `hosts`, so no host
+
 proc takeHostLockAt*(workDir, path: string): (LockOutcome, HostLock) =
   ## Opens (making `<work_dir>/hosts` if needed) and locks `path` without waiting.
   when defined(posix):

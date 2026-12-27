@@ -14580,6 +14580,29 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   group's is not seen. The purge of a retired instance's state (`stateadmin`) asks no lock: it deletes what nobody uses again.
 - **Tests:** `test_transfer`, `test_host_groups` (HG-16), `test_store`.
 
+### G1465 — A member of a start that had not ended waits for each group's Module Host that still runs
+- **Kind:** GAP · **Specs:** RUNTIME l.2568, l.3413; LOADER §6.1. **Amends** G275, G1303 and G1427.
+- **What was wrong:** a member's start stores the name of a group restart lock before its Loader call. The call may then join a
+  host that another member's start made meanwhile, or make one under another name when it met a host's end. The name of the host
+  is stored only when the start has ended well. If the Runtime ended uncleanly before that, the store had a name that no host
+  ever took. Its file was free, so the next run started the member, or moved its state, beside a host that might still have it.
+  logosd's own starts can overlap in this way: the orchestrator sends up to 16 calls at once, and only `ordering` makes one
+  instance wait for another. So can two starts that somebody asks for.
+- **Decision:** when a Runtime opens its store, a member of a host group that is `loaded`, `stopping` or `error` there takes on
+  its list each `grp-*.lock` in `<work_dir>/hosts/` that somebody holds. It then waits for those hosts as for its own. One that
+  was `ready` or `unloaded` has the right name and takes none. During its initialization a member is `loaded` in the store, and
+  `stopping` once a stop was asked for. One diagnostic for each instance that waits names every lock file it waits for.
+- **The price:** such a member can wait for a host of another group too. All of them are hosts of the run that ended uncleanly.
+  A host watches its Runtime and ends with it (G264), so the wait is long only where that failed or a process that a module made
+  has the lock.
+- **Known:** a member whose initialization failed in a joined host has not that host's name. If it was stopped or retired after
+  that, the next start does not make up for it.
+- **For later:** store the name of the joined host before the member's initialization begins, so that the store is right at each
+  moment. It needs a step from the host's supervisor back to the engine in the middle of the Loader call.
+- **Status:** built for 0.7.0. **Tests:** `test_host_groups`: HG-19 (POSIX) kills a Runtime while one member initializes in the
+  host that another's start made, and keeps the lock held by a process that the module forked. HG-18 writes such a store itself
+  and runs on Windows too, where a Runtime's end takes every process of its hosts with it.
+
 ### G1461 — Which rules refuse a runtime package pin
 - **Kind:** IMPL · **Specs:** RUNTIME l.1381. **Amends** the pin rules of step 5-8.
 - **Decision:** a rule of `policy.rules` that names a module and no signer refuses the pin, the stored pin at a start, and

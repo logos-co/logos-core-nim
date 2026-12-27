@@ -69,7 +69,8 @@
 ## result appended to `inits`), `block-handler` (each handler, a route's Event handler included,
 ## waits until `<state_dir>/go-handler` exists), `block-subend` (each
 ## subscription-end handler, after its line, waits until `<state_dir>/go-subend`
-## exists), `quit-init <n>` (exit from
+## exists), `fork-holder` (POSIX: a process that outlives the host and keeps its
+## restart lock), `quit-init <n>` (exit from
 ## module code), `quit-handler` (exit from the first event handler),
 ## `rc-destroy <method> <hex params>` (a Runtime Control call from
 ## `_MODULE_destroy`, its result in `rc-destroy`), `protected` (what the
@@ -701,6 +702,16 @@ proc probeInit(
       waitGo(p.dir)
     of "block-destroy", "block-handler", "block-subend", "quit-handler":
       discard # set above
+    of "fork-holder":
+      # [DECISIONS G1465] A process that outlives this host and keeps what the host has
+      # open, its restart lock too. It ends when it is killed, or after ten minutes. Only
+      # calls that are safe after a fork of a process with threads.
+      when defined(posix):
+        if posix.fork() == 0:
+          for i in 1 .. 600:
+            var t = posix.Timespec(tv_sec: posix.Time(1), tv_nsec: 0)
+            discard posix.nanosleep(t, t)
+          posix.exitnow(0)
     of "quit-init":
       quit(
         if w.len > 1:
