@@ -227,14 +227,14 @@
             if isLinux then
               {
                 orc-spec = 4;
-                refc = 3;
+                refc = 4;
                 orc-release = 3;
                 asan = 5;
                 tsan = 4;
                 msan = 5;
               }
               .${group} or 2
-            else if group == "orc-spec" then
+            else if group == "orc-spec" || group == "refc" then
               3
             else
               2;

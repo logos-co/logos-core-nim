@@ -10,8 +10,8 @@ name: CI
 # over two hours for every check on Linux x86_64, and 86 of its 90 minutes on macOS (5bd731f,
 # 2026-11-13). Each check is in exactly one group, and the first orc-spec shard also evaluates every
 # flake output. Linux has six groups; macOS has no sanitizer checks, so only orc-spec, refc and
-# orc-release. On Linux orc-spec runs as four shards, refc and orc-release as three, tsan as four
-# and asan and msan as five (flake.nix `ciShards`, balanced by each check's minutes in a saved
+# orc-release. On Linux orc-spec, refc and tsan run as four shards, orc-release as three and
+# asan and msan as five (flake.nix `ciShards`, balanced by each check's minutes in a saved
 # run, nix/ci-weights.json; a suite it lacks weighs its group's mean, so a run after new heavy
 # suites is worth saving). A shard's heaviest check, when it takes 25 minutes or more, is its head:
 # it builds on one build slot from the start and the rest beside it on three, since Nix starts a
@@ -21,9 +21,11 @@ name: CI
 # takes 80 and 73 minutes there. On b823baa (2026-11-25, run 45616293974) the two orc-release shards
 # on x86_64 reached it too: the Package Manager's and the remote suites take 11 to 37 minutes each
 # there.
-# macOS builds orc-spec as three shards and refc and orc-release as two, without heads: on b823baa
+# macOS builds orc-spec and refc as three shards and orc-release as two, without heads: on b823baa
 # refc and orc-release, each whole, reached the 90-minute limit with 87 and 76 suites done, and
-# orc-spec's two shards took 88 and 83 minutes. Its seven jobs and the nimble job's six share the
+# orc-spec's two shards took 88 and 83 minutes. refc has a shard more on each system since a shard
+# of it took 88.6 minutes on x86_64 and 85.7 on macOS (e35ac5bf, 2026-12-26, run 51889949584) and
+# the next run stopped both at 90. Its eight jobs and the nimble job's six share the
 # five macOS runners a public repository has at once, so some wait for one; a job's timeout-minutes
 # count from when it starts.
 # The sanitizer jobs (asan, tsan, msan) have 240 minutes, orc-spec 150 and every other job 90 (the
@@ -56,7 +58,7 @@ concurrency:
 jobs:
   nix:
     if: ${{ !inputs.windows_only && !inputs.nimble_only }}
-    name: nix (${{ matrix.os }}, ${{ matrix.group }}${{ (matrix.os != 'macos-latest' && format(' {0}/{1}', matrix.shard, ((matrix.group == 'asan' || matrix.group == 'msan') && 5) || ((matrix.group == 'refc' || matrix.group == 'orc-release') && 3) || 4)) || format(' {0}/{1}', matrix.shard, (matrix.group == 'orc-spec' && 3) || 2) }})
+    name: nix (${{ matrix.os }}, ${{ matrix.group }}${{ (matrix.os != 'macos-latest' && format(' {0}/{1}', matrix.shard, ((matrix.group == 'asan' || matrix.group == 'msan') && 5) || (matrix.group == 'orc-release' && 3) || 4)) || format(' {0}/{1}', matrix.shard, (matrix.group == 'orc-release' && 2) || 3) }})
     # ATTIC_TOKEN_PUBLIC only exists in the public-cache environment.
     environment: ${{ github.ref == 'refs/heads/master' && 'public-cache' || '' }}
     strategy:
@@ -64,9 +66,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
         group: [orc-spec, refc, orc-release, asan, tsan, msan]
-        # `shardCount` in flake.nix's `legacyPackages`. On Linux: 4 for orc-spec and tsan, 3 for
-        # refc and orc-release and 5 for asan and msan (the shards past 2 in `include`). On
-        # macOS: 3 for orc-spec and 2 for refc and orc-release.
+        # `shardCount` in flake.nix's `legacyPackages`. On Linux: 4 for orc-spec, refc and tsan,
+        # 3 for orc-release and 5 for asan and msan (the shards past 2 in `include`). On macOS: 3
+        # for orc-spec and refc and 2 for orc-release.
         shard: [1, 2]
         # nix/sdk.nix defines the sanitizer variants on Linux only.
         exclude:
@@ -96,6 +98,12 @@ jobs:
             group: refc
             shard: 3
           - os: ubuntu-latest
+            group: refc
+            shard: 4
+          - os: ubuntu-24.04-arm
+            group: refc
+            shard: 4
+          - os: ubuntu-latest
             group: orc-release
             shard: 3
           - os: ubuntu-24.04-arm
@@ -103,6 +111,9 @@ jobs:
             shard: 3
           - os: macos-latest
             group: orc-spec
+            shard: 3
+          - os: macos-latest
+            group: refc
             shard: 3
           - os: ubuntu-latest
             group: asan
@@ -302,8 +313,17 @@ jobs:
           nix develop -c python3 -I tools/ci/lock_check.py
 
       # Nix only supplies nim and nimble here; Nimble resolves and fetches the dependencies.
+      # [IMPL] The hosts of Nim's package list and of the packages answer 503 or 404 at times.
       - name: nimble setup
-        run: nix develop -c nimble --useSystemNim setup -l
+        run: |
+          for pause in 30 60 120 0; do
+            if nix develop -c nimble --useSystemNim setup -l; then exit 0; fi
+            if [ "$pause" != 0 ]; then
+              echo "::warning::this step failed; again in $pause s"
+              sleep "$pause"
+            fi
+          done
+          exit 1
 
       # [DECISIONS G436] Nimble checks none of nimble.lock's checksums (draft #191). Each install
       # nimble.paths names must carry the lock's before anything in this job compiles against
