@@ -3744,6 +3744,17 @@ proc unconfirmed(st: State, locks: openArray[string]): seq[string] =
     if not lockExistsAndFree(groupLockPath(st.cfg.workDir, lk)):
       result.add(lk)
 
+proc dropCreationDef(st: State, key: uint) =
+  ## The definition that the group host `key` was made with goes with the last instance
+  ## that holds the host: the address may be another host's later.
+  for y in st.instances.values:
+    if y.realization != nil and cast[uint](y.realization.groupHost) == key:
+      return
+    for g in y.formerGroupHosts:
+      if cast[uint](g) == key:
+        return
+  st.liveGroupCreationDefs.del(key)
+
 proc pruneGroupHosts(st: State, x: Inst): bool =
   ## [C3-C7] Drops confirmed former GroupHosts and prunes their persisted
   ## `grp-<uuid>.lock` basenames from `x.groupLocks`. Returns true if
@@ -3762,19 +3773,7 @@ proc pruneGroupHosts(st: State, x: Inst): bool =
       kept.add(g)
   x.formerGroupHosts = kept
   for k in droppedKeys:
-    var stillHeld = false
-    for y in st.instances.values:
-      if y.realization != nil and cast[uint](y.realization.groupHost) == k:
-        stillHeld = true
-        break
-      for fg in y.formerGroupHosts:
-        if cast[uint](fg) == k:
-          stillHeld = true
-          break
-      if stillHeld:
-        break
-    if not stillHeld:
-      st.liveGroupCreationDefs.del(k)
+    st.dropCreationDef(k)
   if confirmedLocks.len == 0:
     return false
   var nextLocks: seq[string]
@@ -8466,6 +8465,11 @@ proc retireCommitted(st: State, y: Inst) =
       )
   st.unsettled.excl(y.id)
   st.xfers.del(y.id)
+  # Its group may run on; nothing else gives back what the instance held of the host.
+  for g in y.formerGroupHosts:
+    dropGroup(g)
+    st.dropCreationDef(cast[uint](g))
+  y.formerGroupHosts.setLen(0)
   if st.cfg.stateRoot.isSome and y.record.stateAssignment.isSome:
     # [IMPL-DECISION G400] The state directory stays (DEPLOYMENT §19); a copy
     # of a protected realization input does not.
