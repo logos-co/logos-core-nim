@@ -17,6 +17,8 @@ import ./support/requirelog
 import ../src/logos_core/runtime/engine
 import ../src/logos_core/runtime/[bindings, callside, events, native, realizer]
 from ../src/logos_core/runtime/rcevents import setReportDelayForTests
+from ../src/logos_core/runtime/subend import
+  SubscriptionEndSlot, installed, register, suppress
 import logos_sdk_common/hash/hashinput
 import logos_sdk_common/abi/types
 import logos_sdk_common/cbor
@@ -1543,6 +1545,20 @@ when declared(caParity):
       setReportDelayForTests(0)
       setScript()
       e.finish()
+
+    test "a registration after a release says that, not that one is there already [IMPL]":
+      var ends: Ends
+      var taken, closed: SubscriptionEndSlot
+      check toResult(taken.register(onSubEnd, addr ends)).code == ecOk
+      let second = taken.register(onSubEnd, addr ends)
+      check second.code == CErrorCode(ord(ecInvalidParams))
+      check "already registered" in $second.message
+      closed.suppress()
+      let late = closed.register(onSubEnd, addr ends)
+      check late.code == CErrorCode(ord(ecInvalidParams))
+      check "already registered" notin $late.message
+      check "released" in $late.message
+      check not closed.installed
 
     test "releasing a route handle from its own observe_subscription_end or event handler does not deadlock [IMPL]":
       type SelfRelCtx = object

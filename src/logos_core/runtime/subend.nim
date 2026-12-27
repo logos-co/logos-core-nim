@@ -49,13 +49,19 @@ proc register*(
 ): LogosResult =
   ## [SPEC INTERFACE §2.5 l.1477] One non-null handler per binding or handle,
   ## never invoked on the registering thread: a null handler or a second
-  ## registration is INVALID_PARAMS. A slot per binding cannot run out, so the
-  ## capacity failure (MODULE_ERROR) does not arise. A suppression that comes
-  ## while the handler is being stored stays.
+  ## registration is INVALID_PARAMS, and so is one after a suppression, in words of
+  ## its own. A slot per binding cannot run out, so the capacity failure
+  ## (MODULE_ERROR) does not arise. A suppression that comes while the handler is
+  ## being stored stays.
   if handler.isNil:
     return status(ecInvalidParams, "a null subscription-end handler")
   var none = 0
   if not s.word.compareExchange(none, Installing):
+    if (none and StateBits) == Suppressed:
+      return status(
+        ecInvalidParams,
+        "no subscription end is reported any more: the binding or the route is released",
+      )
     return status(ecInvalidParams, "a subscription-end handler is already registered")
   s.handler = handler
   s.userData = userData
