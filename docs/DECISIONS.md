@@ -14595,14 +14595,17 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   `stopping` once a stop was asked for. One diagnostic for each instance that waits names every lock file it waits for.
 - **The price:** such a member can wait for a host of another group too. All of them are hosts of the run that ended uncleanly.
   A host watches its Runtime and ends with it (G264), so the wait is long only where that failed or a process that a module made
-  has the lock.
-- **Known:** a member whose initialization failed in a joined host has not that host's name. If it was stopped or retired after
-  that, the next start does not make up for it.
+  has the lock. A file that the Runtime's user cannot open counts as held: one that a run under another account left keeps such
+  members waiting until it can be opened or is taken away. The diagnostic says so.
+- **Found with it:** a member that waited for a held file and had a name whose file was missing too waited for the whole run,
+  though such a name holds nobody at the opening (G1427). It no longer counts at the later tries either.
+- **Known:** a member whose start did not end well in a joined host, by its initialization or because the Runtime refused the
+  answer, has not that host's name. If it was stopped or retired after that, the next start does not make up for it.
 - **For later:** store the name of the joined host before the member's initialization begins, so that the store is right at each
   moment. It needs a step from the host's supervisor back to the engine in the middle of the Loader call.
 - **Status:** built for 0.7.0. **Tests:** `test_host_groups`: HG-19 (POSIX) kills a Runtime while one member initializes in the
-  host that another's start made, and keeps the lock held by a process that the module forked. HG-18 writes such a store itself
-  and runs on Windows too, where a Runtime's end takes every process of its hosts with it.
+  host that another's start made, and keeps the lock held by a process that the module forked. HG-18 writes such a store itself,
+  in each of the three states, and runs on Windows too, where a Runtime's end takes every process of its hosts with it.
 
 ### G1461 — Which rules refuse a runtime package pin
 - **Kind:** IMPL · **Specs:** RUNTIME l.1381. **Amends** the pin rules of step 5-8.
@@ -20467,8 +20470,11 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   can be renamed. Where Windows gives no answer the right counts.
 - **What stays refused:** a folder made on such a drive inherits "Modify", so others can rename it. It has to be closed to them
   (`icacls <folder> /inheritance:r /grant:r "$(whoami):(OI)(CI)F"` in PowerShell), and so has every folder between it and the root.
-- **Known:** for a path below a letter of `subst`, the folders above the one behind the letter are not looked at. Such a letter
-  belongs to the user's own session.
+- **What "Modify" gives there beside it:** to add files and folders, and to write attributes. Neither was ever counted for a
+  folder above. The attribute that changes what a name means is a folder's case flag: Windows refuses it at the root, to an
+  administrator since the root is not empty, and to a user without those rights with ERROR_ACCESS_DENIED (tried on such a drive).
+- **Known:** for a path below a letter of `subst`, the folders above the one behind the letter are not looked at, so nothing says
+  whether others may change them. Such a letter belongs to the user's own session.
 - **Status:** built for 0.7.0. **Tests:** `test_windows_profile` (a letter of `subst`; on an elevated run, a volume that the test
   makes and removes).
 

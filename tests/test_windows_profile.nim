@@ -633,10 +633,11 @@ when defined(windows):
           rc == 0
 
         let select = "select vdisk file=\"" & disk & "\""
+        # A run that is killed here leaves the drive, until a restart or `detach vdisk`.
         defer:
-          check diskpart(select, "detach vdisk")
+          discard diskpart(select, "detach vdisk")
           removeFile(disk)
-        check diskpart(
+        let made = diskpart(
           "create vdisk file=\"" & disk & "\" maximum=200 type=expandable",
           select,
           "attach vdisk",
@@ -644,29 +645,33 @@ when defined(windows):
           "format fs=ntfs quick",
           "assign letter=" & letter[0],
         )
-        let root = letter & "\\"
-        createDir(root & "b")
-        check protectEndpointBase(root & "b").isOk
-        check checkEndpointBase(root & "b").isOk # with the rights Windows gave
-        setDacl(root, "D:P" & mine & modify)
-        check checkEndpointBase(root & "b").isOk
-        for more in ["0x40", "WD", "WO", "FA"]:
-          checkpoint("others have " & more & " at the root")
-          setDacl(root, "D:P" & mine & modify & "(A;;" & more & ";;;AU)")
-          let r = checkEndpointBase(root & "b")
+        if not made:
+          echo "no drive could be made here: the rest is skipped"
+          skip()
+        else:
+          let root = letter & "\\"
+          createDir(root & "b")
+          check protectEndpointBase(root & "b").isOk
+          check checkEndpointBase(root & "b").isOk # with the rights Windows gave
+          setDacl(root, "D:P" & mine & modify)
+          check checkEndpointBase(root & "b").isOk
+          for more in ["0x40", "WD", "WO", "FA"]:
+            checkpoint("others have " & more & " at the root")
+            setDacl(root, "D:P" & mine & modify & "(A;;" & more & ";;;AU)")
+            let r = checkEndpointBase(root & "b")
+            check r.isErr
+            if r.isErr:
+              check root & " is writable by others" in r.error.msg
+          # A folder below the root is a folder like any other.
+          setDacl(root, "D:P" & mine & modify)
+          createDir(root & "Users")
+          createDir(root & "Users\\b")
+          check protectEndpointBase(root & "Users\\b").isOk
+          setDacl(root & "Users", "D:P" & mine & modify)
+          let r = checkEndpointBase(root & "Users\\b")
           check r.isErr
           if r.isErr:
-            check root & " is writable by others" in r.error.msg
-        # A folder below the root is a folder like any other.
-        setDacl(root, "D:P" & mine & modify)
-        createDir(root & "Users")
-        createDir(root & "Users\\b")
-        check protectEndpointBase(root & "Users\\b").isOk
-        setDacl(root & "Users", "D:P" & mine & modify)
-        let r = checkEndpointBase(root & "Users\\b")
-        check r.isErr
-        if r.isErr:
-          check root & "Users is writable by others" in r.error.msg
+            check root & "Users is writable by others" in r.error.msg
 
     test "[TRN-0356] IO_REPARSE_TAG_AF_UNIX, 128-bit FileIdInfo, normalized final path, and rejection of leaf substitution":
       let ep = createEndpoint(epBase, Provider).expect("ep")

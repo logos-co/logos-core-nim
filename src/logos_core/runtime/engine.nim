@@ -20820,7 +20820,9 @@ proc retryLocks(st: State, now: MonoTime) =
         if lockExistsAndFree(groupLockPath(st.cfg.workDir, lk)):
           pruned = true
         else:
-          allGroupLocksFree = false
+          # As at the opening, a name whose file is missing stays, and holds nobody.
+          if fileExists(groupLockPath(st.cfg.workDir, lk)):
+            allGroupLocksFree = false
           keptGroupLocks.add(lk)
       if pruned:
         x.groupLocks = keptGroupLocks
@@ -21009,6 +21011,7 @@ proc restore(st: State, snap: Snapshot) =
   ## shutdown its cleanup was ordered and forced (l.3732): the stop completes
   ## now (`unloaded`, l.576), or for a hosted one whose lock is still held,
   ## when it is free (`retryLocks`), `stopping` with `cleanup-timeout` till then.
+  var heldAtOpening = Opt.none(seq[string]) # asked once, by the first that needs it
   for s in snap.instances:
     let x = Inst(
       id: s.instance,
@@ -21042,7 +21045,9 @@ proc restore(st: State, snap: Snapshot) =
       # call may join a host that another member's start made meanwhile: that host's
       # name is stored when the start has ended well. So a member of a start that had
       # not, takes every group's lock that is held. All are of hosts of the earlier run.
-      for lk in heldGroupLocks(st.cfg.workDir):
+      if heldAtOpening.isNone:
+        heldAtOpening = Opt.some(heldGroupLocks(st.cfg.workDir))
+      for lk in heldAtOpening.get:
         if lk notin groupLocks:
           groupLocks.add(lk)
     for lk in groupLocks:
@@ -21082,8 +21087,9 @@ proc restore(st: State, snap: Snapshot) =
       if soloHeld:
         waitsFor.add(lockPath(st.cfg.workDir, x.id))
       st.diagnose(
-        x.id & " waits until what holds these restart locks has ended (" & PrevHost &
-          "): " & waitsFor.join(", ")
+        x.id & " waits until these restart lock files are free: " & waitsFor.join(", ") &
+          ". A Module Host of the previous run, or a process that its module started, " &
+          "may still hold them; a file that this user cannot open counts as held"
       )
       st.nextLockTry = getMonoTime() + initDuration(seconds = 1)
     # [G178] Created in an earlier process: its next exposure is a change.

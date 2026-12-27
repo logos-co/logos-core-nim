@@ -1380,15 +1380,22 @@ else:
       # the name that its own attempt chose, which no host took.
       let unused = "grp-11111111-1111-4111-8111-111111111111.lock"
       check makeGroupLock(cfg.workDir, unused)
-      proc left(state: ModuleState) =
+      proc left(state: ModuleState, names: seq[string]) =
         var (st, was) = openStore(cfg.storeDir.get).tryGet
         var snap = was.get
         for inst in snap.instances.mitems:
           if inst.instance == "p2":
             inst.state = state
+            inst.failure =
+              if state == msError:
+                Opt.some(
+                  Failure(kind: fkInitializationFailed, reason: "as the test says")
+                )
+              else:
+                Opt.none(Failure)
             inst.groupHosted = true
             inst.soloHosted = false
-            inst.groupLocks = @[unused]
+            inst.groupLocks = names
         check st.write(snap).isOk
         st.close()
 
@@ -1411,25 +1418,43 @@ else:
           return err(r.error)
         ok(g)
 
-      let (taken, held) = takeGroupLock(cfg.workDir, theirs)
-      check taken == loTaken
-      left(msLoaded)
-      let moved = opened(@[StateTransfer(source: "p2", target: "p3", mode: tmCopy)])
-      check moved.isErr
-      check moved.error.code == ecNotReady
-      left(msLoaded)
-      let g = opened().tryGet
-      check g.start("p2").error.code == ecNotReady
-      # A member that was ready or stopped has its host's name: nothing is added.
-      check g.start("p1").tryGet.state == msReady
-      closeLock(held)
-      check waitUntil(
-        proc(): bool =
-          g.start("p2").isOk
-      )
-      check g.view("p2").tryGet.state == msReady
-      g.shutdown()
-      discard g.close()
+      # A name whose file is gone holds nobody, at the opening or later.
+      let gone = "grp-22222222-2222-4222-8222-222222222222.lock"
+      let file = groupLockPath(cfg.workDir, theirs)
+      for (state, names) in [
+        (msLoaded, @[unused]),
+        (msStopping, @[unused]),
+        (msError, @[unused]),
+        (msError, @[unused, gone]),
+      ]:
+        checkpoint($state & " " & $names)
+        let (taken, held) = takeGroupLock(cfg.workDir, theirs)
+        check taken == loTaken
+        left(state, names)
+        let moved = opened(@[StateTransfer(source: "p2", target: "p3", mode: tmCopy)])
+        check moved.isErr
+        if moved.isErr:
+          # One file is named at a time, in the order of the list.
+          let named = if gone in names: gone else: theirs
+          check moved.error.code == ecNotReady and named in moved.error.message
+        left(state, names)
+        let g = opened().tryGet
+        let early = g.start("p2")
+        check early.isErr
+        if early.isErr:
+          check early.error.code == ecNotReady
+        check g.diagnostics.anyIt(it.startsWith("p2 waits until") and file in it)
+        # A member that was ready or stopped has its host's name: nothing is added.
+        check g.start("p1").tryGet.state == msReady
+        closeLock(held)
+        check waitUntil(
+          proc(): bool =
+            g.start("p2").isOk
+        )
+        check g.view("p2").tryGet.state == msReady
+        g.shutdown()
+        discard g.close()
+        check noHostLeft()
 
     when defined(posix):
       # On Windows the Runtime's job ends each process of its hosts with it.
