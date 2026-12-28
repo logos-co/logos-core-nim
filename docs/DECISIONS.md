@@ -21778,12 +21778,13 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
     case of `test_package_selection`, which takes half an hour alone, macOS's lock check, and the cases that need macOS's
     sandbox, since a Nix build there runs inside one. As before, a case that finds no sandbox on macOS is skipped.
   - **Steps that one shard runs for all** (the evaluation, the lock check, the live cases, the peer check, the Windows build, the
-    probes) are named in the table. The self-test wants each once on each of its systems.
+    probes) are named in the table. The self-test wants each in its kind of job, once on each of its systems, at its level.
   - **The nightly runs on master's newest commit,** unless a nightly has finished on it. Every job in it counts: there is no
     `continue-on-error` any more. A job that a slow runner stopped is cleared by running it again in the same run.
-  - **A push's `plan` job warns** when the last nightly was red, and when a commit older than a day and a half has had none.
+  - **A push's `plan` job warns** when the last nightly was red, and when a commit pushed more than a day and a half ago has had none.
     `tools/ci/plan.py nightly <owner/repository>` says the same before a push.
-  - **When GitHub does not say which nightly was the last, the nightly runs.** Only a push stops an older run of its kind.
+  - **When GitHub does not say which nightly was the last, the nightly runs.** Only a push, or a pull request's,
+    stops an older run of its kind. A run that is stopped has no result, and a nightly like that is run again.
   - **On demand:** `gh workflow run ci.yml -f level=full`, and `-f kind=` or `-f group=` for a part.
   - **`complete (<level>)` is the job to look for:** it is green only when each kind of job that `plan` listed ended with
     success. A run narrowed to a part says `complete (part)`, a nightly with nothing new `complete (none)`.

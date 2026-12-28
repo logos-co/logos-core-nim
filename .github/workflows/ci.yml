@@ -350,11 +350,12 @@ jobs:
         if: matrix.group == 'test'
         run: ./tools/ci/windows.ps1 test
 
-  # Green only when every kind of job that `plan` listed ended with success.
+  # Green only when every kind of job that `plan` listed ended with success. Not `always()`: a run that a newer push or a
+  # person stops has no result, neither green nor red, and a nightly like that is run again.
   complete:
     name: complete (${{ needs.plan.outputs.level || 'no plan' }})
     needs: [plan, nix, nimble, windows]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

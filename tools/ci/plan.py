@@ -6,9 +6,9 @@ push and pull request, `nightly` at night on master's newest commit, and `full` 
 takes its matrices from here, and its last job, `complete (<level>)`, asks here whether every kind of
 job that was planned ended well: a job that GitHub skipped is no success.
 
-A row's `first` names the steps that only its first shard runs, such as the lock check. ONCE below says on
-which systems each of them runs, and the self-test holds the table to it, so that no such step goes missing
-when the rows are cut anew.
+A row's `first` names the steps that only its first shard runs, such as the lock check. ONCE below says in
+which kind of job, on which systems and at which level each of them runs. The table is held to it, and the
+self-test holds the workflow to it, so that no such step goes missing when the rows are cut anew.
 
     plan.py plan <push|nightly|full|none> [kind|all] [group]
                                `level=<level>` (`part` when a kind or group narrows it) and one line
@@ -23,6 +23,7 @@ import datetime
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -31,13 +32,17 @@ LEVELS = ("push", "nightly")
 FIELDS = {"level", "os", "group", "of", "minutes"}
 LINUX, ARM, MAC = "ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"
 ONCE = {
-    "evaluate": [LINUX, MAC, ARM],  # every flake output
-    "lock": [LINUX, MAC],  # nimble.lock against a fresh resolution
-    "live": [LINUX],  # the sandbox's live cases, which a Nix build cannot run (G999)
-    "peer": [LINUX],  # another user's listener, G129
-    "build": ["windows-2025"],  # the programs, with nimble
-    "probes": ["windows-2025", "windows-2022"],
+    "evaluate": ("nix", {LINUX: "push", MAC: "push", ARM: "nightly"}),  # every flake output
+    "lock": ("nimble", {LINUX: "push", MAC: "nightly"}),  # nimble.lock against a fresh resolution
+    "live": ("nimble", {LINUX: "push"}),  # the sandbox's live cases, which a Nix build cannot run (G999)
+    "peer": ("nimble", {LINUX: "push"}),  # another user's listener, G129
+    "build": ("windows", {"windows-2025": "push"}),  # the programs, with nimble
+    "probes": ("windows", {"windows-2025": "push", "windows-2022": "nightly"}),
 }
+# The groups that the jobs know; the Nix job compares its own with flake.nix.
+GROUPS = {"nimble": ("live", "test", "test_refc"), "windows": ("test", "probes")}
+# GitHub's list of a run's jobs has pages of 100, and `plan` and `complete` stand in it too.
+MOST = 98
 
 
 def load():
@@ -57,15 +62,20 @@ def faults(table):
                 continue
             if row["level"] not in LEVELS:
                 out.append(f"{kind}: no level is called {row['level']}")
+            if row["group"] not in GROUPS.get(kind, (row["group"],)):
+                out.append(f"{kind}: no group is called {row['group']}")
             if row["of"] < 1 or not 0 < row["minutes"] <= 360:
                 out.append(f"{kind}: {row['os']} {row['group']}: {row['of']} shards, {row['minutes']} minutes")
             if (row["os"], row["group"]) in seen:
                 out.append(f"{kind}: {row['os']} {row['group']} stands there twice")
             seen.add((row["os"], row["group"]))
-    steps = sorted((step, row["os"]) for rows in table.values() for row in rows for step in row.get("first", []))
-    want = sorted((step, system) for step, systems in ONCE.items() for system in systems)
+    steps = sorted((step, kind, row.get("os"), row.get("level"))
+                   for kind, rows in table.items() for row in rows for step in row.get("first", []))
+    want = sorted((step, kind, system, level) for step, (kind, on) in ONCE.items() for system, level in on.items())
     if steps != want:
         out.append(f"the steps of first shards are {steps}, not {want}")
+    if sum(row.get("of", 1) for rows in table.values() for row in rows) > MOST:
+        out.append(f"more than {MOST} jobs: last_nightly reads one page of a run's jobs")
     return out
 
 
@@ -120,24 +130,26 @@ def last_nightly(get, repository):
     return None
 
 
-def nightly_faults(get, repository, now):
-    """What is wrong with the nightlies, in words: the last one was red, or a commit has waited too long."""
-    last = last_nightly(get, repository)
+def nightly_faults(get, repository, now, last):
+    """What is wrong with the nightlies, in words: the last one was red, or a commit has waited too long.
+
+    The wait counts from the push, by its run: a commit can be days old when it is pushed."""
     if not last:
         return ["no nightly has finished yet"]
     commit, green, url = last
     out = [] if green else [f"the last nightly was red, on {commit[:8]}: {url}"]
     before = (now - datetime.timedelta(hours=36)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    old = get(f"repos/{repository}/commits?sha=master&until={before}&per_page=1")
-    if old and get(f"repos/{repository}/compare/{commit}...{old[0]['sha']}")["status"] not in ("identical", "behind"):
-        out.append(f"{old[0]['sha'][:8]} is older than a day and a half, and no nightly has finished on it")
+    pushes = f"repos/{repository}/actions/workflows/ci.yml/runs?branch=master&event=push&created=%3C{before}&per_page=1"
+    old = [run["head_sha"] for run in get(pushes)["workflow_runs"]]
+    if old and get(f"repos/{repository}/compare/{commit}...{old[0]}")["status"] not in ("identical", "behind"):
+        out.append(f"{old[0][:8]} was pushed more than a day and a half ago, and no nightly has finished on it")
     return out
 
 
 def ask_github(path):
     done = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
     if done.returncode:
-        raise OSError(done.stderr.strip()[:200])
+        raise OSError(" ".join(done.stderr.split())[:200])
     return json.loads(done.stdout)
 
 
@@ -145,9 +157,9 @@ def choose(env, get, now):
     """The level of the workflow's own run, and what to warn of. When GitHub does not answer, the jobs run."""
     level = env.get("LEVEL") or ("nightly" if env["EVENT"] == "schedule" else "push")
     try:
-        warnings = nightly_faults(get, env["GITHUB_REPOSITORY"], now)
-        last = last_nightly(get, env["GITHUB_REPOSITORY"]) if env["EVENT"] == "schedule" else None
-        if last and last[0] == env["GITHUB_SHA"]:
+        last = last_nightly(get, env["GITHUB_REPOSITORY"])
+        warnings = nightly_faults(get, env["GITHUB_REPOSITORY"], now, last)
+        if env["EVENT"] == "schedule" and last and last[0] == env["GITHUB_SHA"]:
             level = "none"
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
         warnings = [f"the last nightly is not known: {e}"]
@@ -165,18 +177,23 @@ def self_test_nightlies():
     now = datetime.datetime(2026, 1, 10, tzinfo=datetime.timezone.utc)
     def github(runs, status="behind"):
         def get(path):
+            if "event=push" in path:
+                assert "created=%3C2026-01-08T12:00:00Z" in path, path
+                return {"workflow_runs": [{"head_sha": "old"}] if status else []}
             if "/workflows/" in path:
                 return {"workflow_runs": [{"id": i, "event": e, "head_sha": s, "html_url": "url"}
                                           for i, (e, s, _, _) in enumerate(runs)]}
             if "/runs/" in path:
                 _, _, name, conclusion = runs[int(path.split("/runs/")[1].split("/")[0])]
                 return {"jobs": [{"name": name, "conclusion": conclusion}]}
-            return {"status": status} if "/compare/" in path else [{"sha": "old"}]
+            assert path.endswith("/compare/a...old") or path.endswith("/compare/b...old"), path
+            return {"status": status}
         return get
     def unreachable(path):
         raise OSError("no answer")
     push, green = ("push", "b", "complete (push)", "success"), ("schedule", "a", "complete (nightly)", "success")
     red, quiet = ("schedule", "a", "complete (nightly)", "failure"), ("schedule", "a", "complete (none)", "success")
+    stopped = ("schedule", "b", "complete (nightly)", "cancelled")
     full = ("workflow_dispatch", "b", "complete (full)", "success")
     for runs, status, event, sha, level, count in (
         ([push, green], "behind", "push", "b", "push", 0),
@@ -188,6 +205,8 @@ def self_test_nightlies():
         ([green], "ahead", "push", "b", "push", 1),
         ([red], "diverged", "push", "b", "push", 2),
         ([push], "behind", "schedule", "b", "nightly", 1),
+        ([stopped, green], "ahead", "schedule", "b", "nightly", 1),
+        ([green], None, "push", "b", "push", 0),
     ):
         env = {"EVENT": event, "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": sha}
         got = choose(env, github(runs, status), now)
@@ -214,6 +233,16 @@ def self_test():
     for change in ({"level": "later"}, {"of": 0}, {"minutes": 400}):
         assert faults({**table, "nix": [{**row, **change}]}), change
     assert faults({**table, "nix": [{**row, "first": []}, *table["nix"][1:]]})
+    lock = table["nimble"][0]
+    assert faults({**table, "nix": [{**row, "first": ["evaluate", "lock"]}, *table["nix"][1:]],
+                   "nimble": [{**lock, "first": ["live", "peer"]}, *table["nimble"][1:]]}), "a step in another kind of job"
+    assert faults({**table, "nix": [{**row, "level": "nightly"}, *table["nix"][1:]]}), "a step at another level"
+    assert faults({**table, "windows": [{**table["windows"][0], "group": "tests"}, *table["windows"][1:]]})
+    assert faults({**table, "nix": [{**row, "of": MOST}, *table["nix"][1:]]}), "more jobs than a page"
+    text = (pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml").read_text()
+    for step, (kind, _) in ONCE.items():
+        job = re.split(r"\n  [a-z]+:\n", text.split(f"\n  {kind}:\n")[1])[0]
+        assert f"contains(matrix.steps, '{step}')" in job, f"the job {kind} does not run {step}"
     assert faults({**table, "nix": [row, row]}) and faults({**table, "nix": []}) and faults({**table, "mac": [row]})
     good = {"plan": {"result": "success", "outputs": {"nix": "[1]", "nimble": "[1]", "windows": "[]"}},
             "nix": {"result": "success"}, "nimble": {"result": "success"}, "windows": {"result": "skipped"}}
@@ -249,7 +278,7 @@ def main(args):
             sys.exit("\n".join(bad))
         print("everything that was planned ended well")
     elif len(args) == 2 and args[0] == "nightly":
-        bad = nightly_faults(ask_github, args[1], now)
+        bad = nightly_faults(ask_github, args[1], now, last_nightly(ask_github, args[1]))
         if bad:
             sys.exit("\n".join(bad))
         print("the last nightly was green, and no older commit waits for one")
