@@ -21760,6 +21760,28 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Status:** built 2026-12-27 (logos-sdk-common `0fc75f1`, `9783d45`, `04964b4`, `8753cb7`); accepted (planning, 2026-12-27,
   after its second review); published with logos-sdk-common `8753cb7`.
 
+### G1475 — CI runs in levels: every push, nightly, on demand
+- **Kind:** SCOPE (the owner, 2026-12-28: "Can we split them reasonably into tests to run on every push and tests to run
+  nightly/on demand?", and on the sanitizers: "most likely should go into a non per-commit job") · Revises when the jobs of R6
+  and G123 run, not what they cover; replaces the inputs `windows_only` and `nimble_only` (G436) and the repository variable
+  `SANITIZERS_BLOCKING`.
+- **Why:** a push started 81 jobs with about 90 hours of machine time.
+- **Decision:**
+  - **`.github/ci-matrix.json` lists every job once, with one level.** `push`: orc on Linux x86_64 and macOS with the lints and
+    spec gates, Windows, and the Nimble job `live`. `nightly`: everything else. `full` is both.
+  - **`live` keeps what only the Nimble path tests:** the lock and the installs, the sandbox's live cases (G999) and the peer
+    check against another user's listener (G129).
+  - **The nightly runs on master's newest commit,** unless a nightly has finished on it. Every job in it counts: there is no
+    `continue-on-error` any more. The next push's `plan` job shows a warning when the last nightly was red.
+  - **On demand:** `gh workflow run ci.yml -f level=full`, and `-f kind=` or `-f group=` for a part.
+  - **`complete (<level>)` is the job to look for:** it is green only when each kind of job that `plan` listed ended with
+    success. A run narrowed to a part says `complete (part)`, a nightly with nothing new `complete (none)`.
+  - **A release needs `complete (push)` and `complete (nightly)`, or `complete (full)`, on its commit.**
+- **What it costs:** of the last 32 finished runs 20 had a red job, and in 12 of them only jobs that are now nightly were red. Such
+  a fault shows up to a day later; the affected suites still run under the sanitizers before a push, on our own machines.
+- **Tests:** `tools/ci/plan.py --self-test`, which each run's `plan` job starts with; each Nix job compares its shard count with
+  `flake.nix`'s. The 81 jobs of the list before are all in the new one (compared once, 2026-12-28).
+
 ### G793 — The C++ SDK: a lane that cannot start every worker is not created
 - **Kind:** IMPL (review item F6) · **Specs:** none.
 - **What was wrong:** the creation failed, and the workers that had started were destroyed without being joined,
@@ -23659,6 +23681,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1465 | A member of a start that had not ended waits for each group's Module Host that still runs | GAP | 10 |
 | G1466 | The delete right on a volume's own root is no obstacle | IMPL | 12 |
 | G1473 | On Windows, a library that a thread has registered with stays loaded | IMPL | 12 |
+| G1475 | CI runs in levels: every push, nightly, on demand | SCOPE | 12 |
 
 ---
 

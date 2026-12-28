@@ -1,182 +1,109 @@
 name: CI
 
-# `nix flake check` on each leg: every test suite under orc and refc, nph, and the spec checks
-# (mirrors, pins, requirement ledger, coverage gate, oracle selftest) against the pinned specs.
-# A second job runs the Nimble path from the same checkout so it cannot rot (R2), once per OS,
-# memory manager and shard. A third runs it on Windows (A6, G334), where there is no Nix.
-# Legs per R6: Linux x86_64, Linux aarch64 and macOS arm64 in the first two jobs, Windows x86_64
-# in the third; Android and iOS join with M12.
-# Each leg runs as parallel jobs, one per check group (flake.nix `ciGroups`): a single runner took
-# over two hours for every check on Linux x86_64, and 86 of its 90 minutes on macOS (5bd731f,
-# 2026-11-13). Each check is in exactly one group, and the first orc-spec shard also evaluates every
-# flake output. Linux has six groups; macOS has no sanitizer checks, so only orc-spec, refc and
-# orc-release. On Linux orc-spec, refc and tsan run as four shards, orc-release as three and
-# asan and msan as five (flake.nix `ciShards`, balanced by each check's minutes in a saved
-# run, nix/ci-weights.json; a suite it lacks weighs its group's mean, so a run after new heavy
-# suites is worth saving). A shard's heaviest check, when it takes 25 minutes or more, is its head:
-# it builds on one build slot from the start and the rest beside it on three, since Nix starts a
-# build's checks in no order of weight. On 0a459c9 (2026-11-21, run 44888184613) the x86_64 shards
-# holding test_lcn_call under asan and msan, and orc-spec's holding kit-toolchains, passed the
-# 90-minute limit when those checks started late; under asan and msan test_lcn_call alone still
-# takes 80 and 73 minutes there. On b823baa (2026-11-25, run 45616293974) the two orc-release shards
-# on x86_64 reached it too: the Package Manager's and the remote suites take 11 to 37 minutes each
-# there.
-# macOS builds orc-spec and refc as three shards and orc-release as two, without heads: on b823baa
-# refc and orc-release, each whole, reached the 90-minute limit with 87 and 76 suites done, and
-# orc-spec's two shards took 88 and 83 minutes. refc has a shard more on each system since a shard
-# of it took 88.6 minutes on x86_64 and 85.7 on macOS (e35ac5bf, 2026-12-26, run 51889949584) and
-# the next run stopped both at 90. Its eight jobs and the nimble job's six share the
-# five macOS runners a public repository has at once, so some wait for one; a job's timeout-minutes
-# count from when it starts.
-# The sanitizer jobs (asan, tsan, msan) have 240 minutes, orc-spec 150 and every other job 90 (the
-# nix job's `timeout-minutes`): on f1f4a70 (2026-12-24, run 51666210032) the asan shard, of then
-# four, that held test_package_selection was cancelled at 150 minutes on x86_64. That suite alone
-# was cut there after 148 and needs an estimated 153, and 111 under tsan, which more shards do not
-# shorten. They do not fail the run between waves; the repository variable SANITIZERS_BLOCKING
-# makes them block again (the nix job's `continue-on-error`).
+# What runs when (G1475): .github/ci-matrix.json lists every job once, in one of two levels. `push` runs for
+# each push to master and each pull request: every suite in the main mode (orc) on Linux x86_64, macOS and
+# Windows, the lints, the spec gates, the lock check and what only the Nimble path can test. `nightly`
+# runs at night on master's newest commit, unless a nightly has finished on it: refc, the release
+# build, the sanitizers, Linux aarch64 and the Nimble path's suites. `full` is both, on demand:
+#   gh workflow run ci.yml -f level=full        (also -f kind=nix|nimble|windows, -f group=tsan)
+# The job `plan` picks the jobs (tools/ci/plan.py). The job `complete (<level>)` is green only when each
+# kind of job that was planned ended well, so look for it, not for the run's colour: GitHub counts a
+# skipped job as good. A release needs `complete (push)` and `complete (nightly)`, or `complete (full)`,
+# on its commit.
+#
+# The Nix jobs build one group of checks each (flake.nix `ciGroups`; every check is in exactly one),
+# cut into shards by each check's minutes in a saved run (`ciShards`, nix/ci-weights.json; a suite it
+# lacks weighs its group's mean, so a run after new heavy suites is worth saving). The first orc-spec
+# shard also evaluates every flake output. A shard's heaviest check, when it takes 25 minutes or more,
+# is its head: it builds on one build slot from the start and the rest beside it on three, since Nix
+# starts a build's checks in no order of weight. macOS has no sanitizer checks and no heads. A public
+# repository has five macOS runners at once, so at night some jobs wait for one; a job's
+# timeout-minutes count from when it starts.
+# The times behind the counts and limits: test_lcn_call takes 80 and 73 minutes under asan and msan
+# (0a459c9); test_package_selection an estimated 153 under asan and 111 under tsan (f1f4a70), which
+# more shards do not shorten; a refc shard of three took 88.6 minutes on x86_64 (e35ac5bf).
 
 on:
   pull_request:
     branches: [master]
   push:
     branches: [master]
+  schedule:
+    - cron: "17 5 * * *"
   workflow_dispatch:
     inputs:
-      windows_only:
-        description: Run only the windows job (a trial of the Windows leg)
-        type: boolean
-        default: false
-      nimble_only:
-        description: Run only the jobs on the Nimble path, `nimble` and `windows` (a trial, G436)
-        type: boolean
-        default: false
+      level:
+        description: Which jobs
+        type: choice
+        options: [push, nightly, full]
+        default: push
+      kind:
+        description: Only this kind of job
+        type: choice
+        options: [all, nix, nimble, windows]
+        default: all
+      group:
+        description: Only this group (orc-spec, refc, orc-release, asan, tsan, msan, live, test, test_refc, probes)
+        type: string
+        default: ""
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}-${{ inputs.level }}-${{ inputs.kind }}-${{ inputs.group }}
   cancel-in-progress: true
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      level: ${{ steps.plan.outputs.level }}
+      nix: ${{ steps.plan.outputs.nix }}
+      nimble: ${{ steps.plan.outputs.nimble }}
+      windows: ${{ steps.plan.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pick the jobs
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          LEVEL: ${{ inputs.level || (github.event_name == 'schedule' && 'nightly') || 'push' }}
+          KIND: ${{ inputs.kind || 'all' }}
+          GROUP: ${{ inputs.group }}
+        run: |
+          python3 -I tools/ci/plan.py --self-test
+          nightlies="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=schedule&branch=master&status=completed&per_page=20"
+          last=$(gh api "$nightlies" -q '[.workflow_runs[]|select(.conclusion=="success" or .conclusion=="failure")][0]|select(.)|"\(.head_sha) \(.conclusion) \(.html_url)"' || true)
+          echo "the last finished nightly: ${last:-not known}"
+          read -r sha conclusion url <<<"$last" || true
+          if [ "$EVENT" = schedule ] && [ "$sha" = "$GITHUB_SHA" ]; then
+            LEVEL=none
+          elif [ "$conclusion" = failure ]; then
+            echo "::warning::the last nightly was red, on ${sha:0:8}: $url"
+          fi
+          python3 -I tools/ci/plan.py plan "$LEVEL" "$KIND" "$GROUP" | tee -a "$GITHUB_OUTPUT"
+
   nix:
-    if: ${{ !inputs.windows_only && !inputs.nimble_only }}
-    name: nix (${{ matrix.os }}, ${{ matrix.group }}${{ (matrix.os != 'macos-latest' && format(' {0}/{1}', matrix.shard, ((matrix.group == 'asan' || matrix.group == 'msan') && 5) || (matrix.group == 'orc-release' && 3) || 4)) || format(' {0}/{1}', matrix.shard, (matrix.group == 'orc-release' && 2) || 3) }})
+    needs: plan
+    if: ${{ needs.plan.outputs.nix != '[]' }}
+    name: nix (${{ matrix.os }}, ${{ matrix.group }} ${{ matrix.shard }}/${{ matrix.of }})
     # ATTIC_TOKEN_PUBLIC only exists in the public-cache environment.
     environment: ${{ github.ref == 'refs/heads/master' && 'public-cache' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
-        group: [orc-spec, refc, orc-release, asan, tsan, msan]
-        # `shardCount` in flake.nix's `legacyPackages`. On Linux: 4 for orc-spec, refc and tsan,
-        # 3 for orc-release and 5 for asan and msan (the shards past 2 in `include`). On macOS: 3
-        # for orc-spec and refc and 2 for orc-release.
-        shard: [1, 2]
-        # nix/sdk.nix defines the sanitizer variants on Linux only.
-        exclude:
-          - os: macos-latest
-            group: asan
-          - os: macos-latest
-            group: tsan
-          - os: macos-latest
-            group: msan
-        include:
-          - os: ubuntu-latest
-            group: orc-spec
-            shard: 3
-          - os: ubuntu-24.04-arm
-            group: orc-spec
-            shard: 3
-          - os: ubuntu-latest
-            group: orc-spec
-            shard: 4
-          - os: ubuntu-24.04-arm
-            group: orc-spec
-            shard: 4
-          - os: ubuntu-latest
-            group: refc
-            shard: 3
-          - os: ubuntu-24.04-arm
-            group: refc
-            shard: 3
-          - os: ubuntu-latest
-            group: refc
-            shard: 4
-          - os: ubuntu-24.04-arm
-            group: refc
-            shard: 4
-          - os: ubuntu-latest
-            group: orc-release
-            shard: 3
-          - os: ubuntu-24.04-arm
-            group: orc-release
-            shard: 3
-          - os: macos-latest
-            group: orc-spec
-            shard: 3
-          - os: macos-latest
-            group: refc
-            shard: 3
-          - os: ubuntu-latest
-            group: asan
-            shard: 3
-          - os: ubuntu-24.04-arm
-            group: asan
-            shard: 3
-          - os: ubuntu-latest
-            group: asan
-            shard: 4
-          - os: ubuntu-24.04-arm
-            group: asan
-            shard: 4
-          - os: ubuntu-latest
-            group: asan
-            shard: 5
-          - os: ubuntu-24.04-arm
-            group: asan
-            shard: 5
-          - os: ubuntu-latest
-            group: tsan
-            shard: 3
-          - os: ubuntu-24.04-arm
-            group: tsan
-            shard: 3
-          - os: ubuntu-latest
-            group: tsan
-            shard: 4
-          - os: ubuntu-24.04-arm
-            group: tsan
-            shard: 4
-          - os: ubuntu-latest
-            group: msan
-            shard: 3
-          - os: ubuntu-24.04-arm
-            group: msan
-            shard: 3
-          - os: ubuntu-latest
-            group: msan
-            shard: 4
-          - os: ubuntu-24.04-arm
-            group: msan
-            shard: 4
-          - os: ubuntu-latest
-            group: msan
-            shard: 5
-          - os: ubuntu-24.04-arm
-            group: msan
-            shard: 5
+        # `of` is `shardCount` in flake.nix's `legacyPackages`, which each job compares with it.
+        include: ${{ fromJSON(needs.plan.outputs.nix) }}
     runs-on: ${{ matrix.os }}
-    # 240 minutes for the sanitizer groups (the header says why), 150 for orc-spec (which builds
-    # the Windows UCRT cross-toolchain when cold), 90 for the others.
-    timeout-minutes: ${{ (contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && 240) || (matrix.group == 'orc-spec' && 150) || 90 }}
-    # The owner's decision of 2026-11-21: between waves the sanitizer groups do not block. A failed
-    # asan, tsan or msan job still shows as failed, but the run succeeds, and planning triages each
-    # run. For the end-of-tier sanitizer pass, set the repository variable SANITIZERS_BLOCKING to
-    # `true` (Settings, Secrets and variables, Actions, Variables) and they block again; unset or
-    # any other value leaves them non-blocking. orc-spec, refc and orc-release always block, as do
-    # the nimble and windows jobs.
-    continue-on-error: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && vars.SANITIZERS_BLOCKING != 'true' }}
+    timeout-minutes: ${{ matrix.minutes }}
     env:
       GROUP: ${{ matrix.group }}
       SHARD: ${{ matrix.shard }}
+      OF: ${{ matrix.of }}
     steps:
       - uses: actions/checkout@v4
 
@@ -214,6 +141,13 @@ jobs:
       # and the step fails if either does.
       - name: Checks in group ${{ matrix.group }}
         run: |
+          have=$(nix eval --raw .#ciLayout --apply "l:
+            toString (builtins.length (builtins.filter
+              (n: builtins.match \"$GROUP-[0-9]+\" n != null) (builtins.attrNames l)))")
+          if [ "$have" != "$OF" ]; then
+            echo "::error::flake.nix cuts $GROUP into $have shards, .github/ci-matrix.json into $OF"
+            exit 1
+          fi
           label="$GROUP-$SHARD"
           head=$(nix eval --raw ".#ciLayout.$label.head")
           if [ -z "$head" ]; then
@@ -240,34 +174,22 @@ jobs:
   # minutes on one run and 74 on the next. Linux now runs five shards and macOS three, which on
   # those two runs' suite times come to at least 54 (the cut run lacks three suites) and 53 to 59
   # minutes of suites; more shards, not a longer limit, since the suites keep growing.
+  # The Nimble path from the same checkout, so it cannot rot (R2). `live` runs for each push: the lock,
+  # the installs, and the cases that only this path can test, since a Nix build runs in a sandbox of
+  # its own. The groups `test` and `test_refc` are all suites, which the Nix jobs run too.
   nimble:
-    if: ${{ !inputs.windows_only }}
-    name: nimble (${{ matrix.os }}, ${{ matrix.task }}, ${{ matrix.shard }}/${{ matrix.os == 'macos-latest' && 3 || 5 }})
+    needs: plan
+    if: ${{ needs.plan.outputs.nimble != '[]' }}
+    name: nimble (${{ matrix.os }}, ${{ matrix.group }}, ${{ matrix.shard }}/${{ matrix.of }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        task: [test, test_refc]
-        shard: [1, 2, 3]
-        include:
-          - os: ubuntu-latest
-            task: test
-            shard: 4
-          - os: ubuntu-latest
-            task: test_refc
-            shard: 4
-          - os: ubuntu-latest
-            task: test
-            shard: 5
-          - os: ubuntu-latest
-            task: test_refc
-            shard: 5
+        include: ${{ fromJSON(needs.plan.outputs.nimble) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.minutes }}
     env:
-      TASK: ${{ matrix.task }}
-      # The shard count: macOS has `shard` 1 to 3, Linux also the 4 and 5 in `include`.
-      LCN_SHARD: ${{ matrix.shard }}/${{ matrix.os == 'macos-latest' && 3 || 5 }}
+      TASK: ${{ matrix.group }}
+      LCN_SHARD: ${{ matrix.shard }}/${{ matrix.of }}
     steps:
       - uses: actions/checkout@v4
 
@@ -307,7 +229,7 @@ jobs:
       # cache of ~/.nimble: a runner starts empty, so nothing an earlier run fetched or installed
       # decides this run's lock or packages.
       - name: nimble.lock matches logos_core.nimble
-        if: matrix.task == 'test' && matrix.shard == 1
+        if: matrix.group == 'live' || (matrix.group == 'test' && matrix.shard == 1)
         run: |
           nix develop -c python3 -I tools/ci/lock_check.py --self-test
           nix develop -c python3 -I tools/ci/lock_check.py
@@ -346,7 +268,15 @@ jobs:
           cat /sys/kernel/security/lsm 2>/dev/null && echo || echo "lsm list not readable"
           echo "LCN_SANDBOX_LIVE_REQUIRED=1" >> "$GITHUB_ENV"
 
-      - name: nimble ${{ matrix.task }}
+      - name: The sandbox's live cases (G999)
+        if: matrix.group == 'live'
+        run: |
+          for suite in test_sandbox test_loader; do
+            nix develop -c nim c -r --mm:orc --outdir:build/tests/orc "tests/$suite.nim"
+          done
+
+      - name: nimble ${{ matrix.group }}
+        if: matrix.group != 'live'
         run: nix develop -c nimble --useSystemNim "$TASK"
 
       # G129: the caller's peer check against a listener another OS user created (TRANSPORT §8.2,
@@ -354,7 +284,7 @@ jobs:
       # elsewhere the test is skipped. In this job because the nix job's dev shell has no Nim
       # dependencies.
       - name: Peer check against another user's listener (G129)
-        if: runner.os == 'Linux' && matrix.task == 'test' && matrix.shard == 1
+        if: matrix.group == 'live'
         run: |
           sudo useradd --system --no-create-home lcnpeer
           echo "$USER ALL=(lcnpeer) NOPASSWD: ALL" | sudo tee /etc/sudoers.d/lcnpeer
@@ -372,25 +302,20 @@ jobs:
   # compare their facts with the committed ones for that build; they never fail the job. The leg
   # blocks since a run on master was green (44452740346 on 152fd1f; 5-4c, G123 as revised).
   windows:
-    name: windows (${{ matrix.os }}, ${{ matrix.shard == 0 && 'probes' || format('{0}/6', matrix.shard) }})
+    needs: plan
+    if: ${{ needs.plan.outputs.windows != '[]' }}
+    name: windows (${{ matrix.os }}, ${{ matrix.group == 'probes' && 'probes' || format('{0}/{1}', matrix.shard, matrix.of) }})
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025]
-        # The 6 is the number of shards, here, in the name and in LCN_SHARD; 0 is the probes
-        # alone. Expanded from 4 to 6 with M12 (92 suites including hosted, PM, transfer,
-        # stateadmin, local-transport, and remote suites on Windows) to stay comfortably under 90m.
-        shard: [1, 2, 3, 4, 5, 6]
-        include:
-          - os: windows-2022
-            shard: 0
+        include: ${{ fromJSON(needs.plan.outputs.windows) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.minutes }}
     defaults:
       run:
         shell: pwsh
     env:
-      LCN_SHARD: ${{ matrix.shard }}/6
+      LCN_SHARD: ${{ matrix.shard }}/${{ matrix.of }}
     steps:
       - uses: actions/checkout@v4
 
@@ -413,16 +338,16 @@ jobs:
         run: ./tools/ci/windows.ps1 setup
 
       - name: nimble build
-        if: matrix.shard == 1
+        if: matrix.group == 'test' && matrix.shard == 1
         run: ./tools/ci/windows.ps1 build
 
       - name: Windows probes (informational)
-        if: matrix.shard <= 1
+        if: matrix.shard == 1
         continue-on-error: true
         run: ./tools/ci/windows.ps1 probe
 
       - name: Keep the probes' facts
-        if: matrix.shard <= 1 && always()
+        if: matrix.shard == 1 && always()
         uses: actions/upload-artifact@v4
         with:
           name: winprobe-facts-${{ matrix.os }}
@@ -430,5 +355,22 @@ jobs:
           if-no-files-found: warn
 
       - name: nimble test
-        if: matrix.shard != 0
+        if: matrix.group == 'test'
         run: ./tools/ci/windows.ps1 test
+
+  # Green only when every kind of job that `plan` listed ended with success.
+  complete:
+    name: complete (${{ needs.plan.outputs.level || 'no plan' }})
+    needs: [plan, nix, nimble, windows]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Everything that was planned ended well
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          printf '%s' "$NEEDS" > needs.json
+          python3 -I tools/ci/plan.py verdict needs.json
