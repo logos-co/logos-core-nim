@@ -19,6 +19,7 @@ import logos_sdk_common/testing/repopaths
 import ./support/requirelog
 import ../src/logos_core/runtime/[dcache, engine]
 from ../src/logos_core/runtime/authz import monoEnd, monoIn
+from ../src/logos_core/testing/pmfixture import nil
 import logos_sdk_common/abi/types
 import logos_sdk_common/cbor
 import logos_sdk_common/commitment
@@ -1219,6 +1220,16 @@ proc recoverReq(e: Engine, instance: string): seq[byte] =
     )
   ).tryGet
 
+type Withdrawal = object
+  engine: Engine
+  trust: seq[byte]
+  done: Atomic[bool]
+
+proc withdraw(w: ptr Withdrawal) {.thread.} =
+  ## Answered once everything that hangs on the signer was asked about again.
+  if w.engine.invalidatePackageTrust(w.trust).isOk:
+    w.done.store(true)
+
 suite "run.authority: execution over time (CA §5.1, §8 l.854-892; RUNTIME §10.1)":
   test "[CAP-0304] [CAP-0311] [CAP-0321] [CAP-0352] a renewal runs on its own lane with execution_renewal while the ordinary lane is saturated; its allow carries the execution past the old end":
     let (e, orch) = ready()
@@ -1257,6 +1268,49 @@ suite "run.authority: execution over time (CA §5.1, §8 l.854-892; RUNTIME §10
     clk.advance(30_000)
     discard e.list()
     check e.view("m1").tryGet.state == msReady
+    e.finish()
+
+  test "[CAP-0304] [CAP-0321] an execution asked about again because its signer was withdrawn is on the renewal lane, though a route is asked about with it":
+    let (e, orch) = ready()
+    check e.create(client(), "m1").isOk
+    check orch.stoppedVia("meter_module", Opt.some(Meter)).code == ecOk
+    orch.startBy(Meter, "meter_module")
+    var h = orch.handle(orch.routeId("k1"))
+    const Package = "logos.meter"
+    e.setPackageSignerForTests(Meter, Package, newSeq[byte](pmfixture.PublicKeyBytes))
+    forget()
+    hold()
+    setScript(rule(vHang, "rc:get_readiness"))
+    for i in 0 .. 3:
+      park(orch, "get_readiness", observeReq("client_module", "m1"), slot = i)
+    check waitHanging(4)
+    var w = Withdrawal(
+      engine: e,
+      trust: pmfixture.trustBytes(
+        pmfixture.trustOf([pmfixture.anchorOf("other", [Package])])
+      ),
+    )
+    var t: Thread[ptr Withdrawal]
+    createThread(t, withdraw, addr w)
+    check waitUntil(
+      proc(): bool =
+        count("renew-execution") == 1
+    )
+    check hanging.load == 4
+    check not w.done.load
+    release()
+    joinThread(t)
+    check w.done.load
+    for i in 0 .. 3:
+      check parkedCode(i) == ecOk
+    let got = received()
+    check got.countIt(it.what == "renew-route") == 1
+    let asked = got.filterIt(it.what == "renew-execution")[0]
+    check asked.consumer == Orch
+    check asked.thread notin
+      got.filterIt(it.what in ["rc:get_readiness", "renew-route"]).mapIt(it.thread)
+    check e.view(Meter).tryGet.state == msReady
+    h.release()
     e.finish()
 
   test "[CAP-0349] [CAP-0350] [CAP-0351] [CAP-0342] a denied renewal stops the execution; a failed one keeps it only until its end, then authority-expired with no grace":

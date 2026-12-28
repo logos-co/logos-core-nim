@@ -12,9 +12,10 @@
 ##   `_MODULE_init` (its Runtime Control binding, publish callback and
 ##   invocation access; LOADER §6 steps 5-6). The Runtime puts it before it
 ##   sends `realize` and withdraws it when the reply arrives. The Loader writes
-##   back `failedPhase`, `fpInit` when the error it returns came from
+##   back `failedPhase`: `fpInit` when the error it returns came from
 ##   `_MODULE_init` itself (RUNTIME l.1486-1488; G250), and then what that
-##   failure said, for the host's log only (G796). A hosted attempt's
+##   failure said, for the host's log only (G796); `fpGroupMoved` when it began
+##   nothing because the host group has another definition by now (G1477). A hosted attempt's
 ##   entry also names its Module Host (4b-3; `hostsup.Host`, C-10). An
 ##   instance with protected realization input (G400) has its bytes here too.
 ## - **Outbound**, keyed by realization id: what the Runtime needs to call an
@@ -74,6 +75,9 @@ type
     ## [IMPL-DECISION G250] Where an attempt's realization error came from.
     fpNone ## anything before `_MODULE_init` ran (the default)
     fpInit ## `_MODULE_init` failed, rejected its input or broke its contract
+    fpGroupMoved
+      ## [G1477] nothing was begun: the host group's definition is no longer the one that
+      ## the start was accepted under
 
   InboundHandoff* = object
     ## [SPEC LOADER §6 steps 5-6] The instance-bound bindings for one attempt.

@@ -85,7 +85,7 @@ else:
   import logos_sdk_common/contracts/rc_types
   import logos_sdk_common/pins
   import
-    ./support/permfixture,
+    ./support/[fakeca, permfixture],
     ../src/logos_core/testing/[modulehostbuild, shortdir],
     logos_sdk_common/testing/kitruntime,
     logos_sdk/testing/kitbuild
@@ -250,6 +250,9 @@ else:
 
   proc ambientSetting(): PermissionSetting =
     PermissionSetting(permission: HostAmbient, constraints: HostAmbientConstraints)
+
+  proc quotaSetting(n: uint64): PermissionSetting =
+    PermissionSetting(permission: Quota, constraints: quota(n))
 
   proc displaySetting(): PermissionSetting =
     PermissionSetting(permission: Display, constraints: encodeCbor(cborMap()))
@@ -432,6 +435,109 @@ else:
     if runDir.len > 0:
       runToBeKilled(runDir)
       quit(1)
+
+  # HG-20 on: a scripted authority --------------------------------------------------
+
+  let groupClock = newTestClock()
+  useClock(groupClock)
+
+  proc scripted(
+      dir: string,
+      groups: seq[HostGroupDef],
+      box: LoaderFaultBox = nil,
+      profile: ProfileSource = nil,
+  ): tuple[cfg: EngineConfig, e: Engine] =
+    ## An engine whose Capability Authority is `fakeca`. A module that `ctl_p` or `ctl_m`
+    ## started is asked about again with that consumer.
+    resetFake()
+    var initial: seq[InitialSettings]
+    if profile != nil:
+      for m in ["probe_module", "meter_module", "client_module", AuthorityModule]:
+        initial.add(
+          InitialSettings(
+            module: m, permissions: @[quotaSetting(100), ambientSetting()]
+          )
+        )
+    result.cfg = baseCfg(
+      dir,
+      groups = groups,
+      profile = profile,
+      initial = initial,
+      extraStatics = @[fakeCaRegistration()],
+    )
+    result.cfg.authority = Opt.some(
+      AuthorityPolicy(instance: "ca", evaluationDeadline: initDuration(seconds = 120))
+    )
+    result.cfg.clock = groupClock
+    result.cfg.loaderFaults = box
+    let e = openEngine(result.cfg).tryGet
+    doAssert e.create(fakeCaRecord(), "ca").isOk
+    doAssert e.start("ca").isOk
+    doAssert waitUntil(
+      proc(): bool =
+        e.authorityBound()[0]
+    )
+    result.e = e
+
+  proc asked(consumer: string, starts = 1): int =
+    ## How often a present member that `consumer` started was asked about again.
+    received().countIt(it.what == "execute" and it.consumer == consumer) - starts
+
+  proc startedBy(
+      e: Engine, rc: ptr LogosRuntimeControlBinding, instance: string
+  ): bool =
+    ## A client's start is answered once it is accepted.
+    startViaRc(rc, e.view(instance).tryGet.module, instance).isAccepted and
+      waitUntil(
+        proc(): bool =
+          e.view(instance).tryGet.state == msReady
+      )
+
+  type Starting = object
+    engine: Engine
+    instance, module: string
+    control: ptr LogosRuntimeControlBinding
+    code: Atomic[int] ## -1 until the start is answered
+    state: Atomic[int] ## of the answer, when the host itself started the module
+
+  proc startThread(s: ptr Starting) {.thread.} =
+    let r = s.engine.start(s.instance)
+    if r.isOk:
+      s.state.store(ord(r.get.state))
+    s.code.store(
+      if r.isOk:
+        ord(ecOk)
+      else:
+        ord(r.error.code)
+    )
+
+  proc startOriginThread(s: ptr Starting) {.thread.} =
+    let r = startViaRc(s.control, s.module, s.instance)
+    s.code.store(ord(r.code))
+
+  proc startOrigin(
+      e: Engine,
+      instance: string,
+      rc: ptr LogosRuntimeControlBinding,
+      s: var Starting,
+      t: var Thread[ptr Starting],
+  ): bool =
+    s.engine = e
+    s.instance = instance
+    s.module = e.view(instance).tryGet.module
+    s.control = rc
+    s.code.store(-1)
+    createThread(t, startOriginThread, addr s)
+    true
+
+  template inBackground(
+      s: var Starting, t: var Thread[ptr Starting], e: Engine, i: string
+  ) =
+    s.engine = e
+    s.instance = i
+    s.state.store(-1)
+    s.code.store(-1)
+    createThread(t, startThread, addr s)
 
   suite "host.groups: shared Module Hosts (Phase 3 C3, D32)":
     test "[LDR-A007] [LDR-A008] [LDR-A012] [LDR-A013] [LDR-A016] [LDR-A019] [LDR-A020] [RUN-A001] [TRN-A001] HG-01: group object, join to running host, shared PID, independent routes, last-member release ends host":
@@ -805,7 +911,7 @@ else:
       check e.view("p1").get.state == msReady
       check e.groupPidForTests("p1") == pid
 
-    test "[RUN-A002] [RUN-A006] [RUN-A007] HG-06: changed-definition rule — added member cannot join pre-change host; joins once host restarts":
+    test "[RUN-A002] [RUN-A007] [RUN-A014] [IMPL-DECISION G1477] HG-06: changed-definition rule: a module that a change adds joins the running host":
       let dir = freshDir("hg06")
       let cfg = baseCfg(dir, groups = @[groupDef("ui", members = @[probeMember()])])
       let e = openEngine(cfg).tryGet
@@ -818,29 +924,645 @@ else:
       check e.create(probeRec("p1"), "p1").isOk
       check e.create(meterRec("m1"), "m1").isOk
       check e.start("p1").isOk
-      let oldPid = e.groupPidForTests("p1")
-      check oldPid.len > 0
+      let pid = e.groupPidForTests("p1")
+      check pid.len > 0
 
-      # Update group "ui" to add meter_module while p1's pre-change host is running
+      # The change alone moves nothing: the members stand on the first definition.
       check e.updateHostGroup(groupDef("ui", members = @[probeMember(), meterMember()])).isOk
-
       check e.view("p1").get.state == msReady
-      check e.groupPidForTests("p1") == oldPid
+      let before = e.hostGroupStatus("ui").tryGet
+      check before.definitionRevision > before.standingRevision
+      check not before.needsNewHost
 
-      # m1 (added by the change) MUST NOT join p1's pre-change host!
-      let mStart = e.start("m1")
-      check mStart.isErr
-      check mStart.error.code == ecNotReady
-
-      # Once p1 stops and pre-change host exits, both m1 and p1 start in a new host
-      check e.stop("p1").isOk
-      check noHostLeft()
       check e.start("m1").isOk
-      check e.start("p1").isOk
-      let newPid = e.groupPidForTests("m1")
-      check newPid.len > 0
-      check newPid != oldPid
-      check e.groupPidForTests("p1") == newPid
+      check e.groupPidForTests("m1") == pid
+      check e.groupPidForTests("p1") == pid
+      check e.view("p1").get.state == msReady
+      let after = e.hostGroupStatus("ui").tryGet
+      check after.hostGeneration == before.hostGeneration
+      check after.standingRevision == after.definitionRevision
+      check not after.needsNewHost
+
+    test "[RUN-A014] [RUN-A007] [IMPL-DECISION G1477] HG-20: every present member is asked about again; a no stops that member, no answer refuses the newcomer only":
+      let (cfg, e) =
+        scripted(freshDir("hg20"), @[groupDef("ui", members = @[probeMember()])])
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      let (_, rcP) = startClient(e, "ctl_p")
+      let (_, rcQ) = startClient(e, "ctl_q")
+      for p in ["p1", "p2"]:
+        discard cfg.prepareAt(p)
+        check e.create(probeRec(p), p).isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      check e.startedBy(rcP, "p1")
+      check e.startedBy(rcQ, "p2")
+      let pid = e.groupPidForTests("p1")
+      check pid.len > 0 and pid == e.groupPidForTests("p2")
+      let created = e.hostGroupStatus("ui").tryGet.standingRevision
+      check e.updateHostGroup(groupDef("ui")).isOk
+      check asked("ctl_p") == 0
+
+      # No decision for one of them: nobody stops, and nothing moved.
+      setScript(rule(vError, "execute", "ctl_q"))
+      let unsure = e.start("m1")
+      check unsure.isErr and unsure.error.code == ecNotReady
+      check "could not be asked for again" in unsure.error.message
+      check asked("ctl_p") == 1 and asked("ctl_q") == 1
+      check e.view("p1").get.state == msReady and e.view("p2").get.state == msReady
+      check e.hostGroupStatus("ui").tryGet.standingRevision == created
+
+      # A no for one of them: it stops, the other goes on, and the newcomer waits until
+      # the stopped one is gone.
+      setScript(rule(vDeny, "execute", "ctl_q"))
+      let blocked = e.start("m1")
+      check blocked.isErr and blocked.error.code == ecNotReady
+      check "is stopping" in blocked.error.message
+      # The answer of the round before counts for nothing: `p1` was asked again.
+      check asked("ctl_p") == 2 and asked("ctl_q") == 2
+      check waitUntil(
+        proc(): bool =
+          e.view("p2").get.state == msUnloaded
+      )
+      check e.view("p2").get.failure.get.kind == fkAuthorityRevoked
+      check e.view("p2").get.execution.intent == inRequested
+      check e.view("p1").get.state == msReady
+      check e.hostGroupStatus("ui").tryGet.standingRevision == created
+
+      check waitUntil(
+        proc(): bool =
+          e.start("m1").isOk
+      )
+      check e.groupPidForTests("m1") == pid and e.groupPidForTests("p1") == pid
+      let moved = e.hostGroupStatus("ui").tryGet
+      check moved.standingRevision == moved.definitionRevision
+
+      # A module that every member's definition admits asks nobody again.
+      setScript()
+      let before = asked("ctl_p")
+      check e.startedBy(rcQ, "p2")
+      check e.groupPidForTests("p2") == pid
+      check asked("ctl_p") == before
+
+    test "[IMPL-DECISION G1477] HG-21: other controls or another program need a new host, and nobody is asked":
+      let first = groupDef("ui", controls = @[ambientSetting()])
+      let (cfg, e) =
+        scripted(freshDir("hg21"), @[first], profile = ProfileSource(testProfile))
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      let (_, rcP) = startClient(e, "ctl_p")
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      check e.startedBy(rcP, "p1")
+      let pid = e.groupPidForTests("p1")
+      check e.updateHostGroup(
+        groupDef("ui", controls = @[quotaSetting(50), ambientSetting()])
+      ).isOk
+      check e.hostGroupStatus("ui").tryGet.needsNewHost
+      let r = e.start("m1")
+      check r.isErr and r.error.code == ecNotReady
+      check "predates the group's current definition" in r.error.message
+      check asked("ctl_p") == 0
+      check e.view("p1").get.state == msReady and e.groupPidForTests("p1") == pid
+      # Back to what the host was made with: the module joins it.
+      check e.updateHostGroup(first).isOk
+      check not e.hostGroupStatus("ui").tryGet.needsNewHost
+      check e.start("m1").isOk
+      check e.groupPidForTests("m1") == pid
+
+    test "[RUN-A007] [RUN-A014] [IMPL-DECISION G1477] HG-22: a second change while the members are asked: nothing of the first round is used":
+      let (cfg, e) =
+        scripted(freshDir("hg22"), @[groupDef("ui", members = @[probeMember()])])
+      defer:
+        release()
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      let (_, rcP) = startClient(e, "ctl_p")
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      check e.startedBy(rcP, "p1")
+      let pid = e.groupPidForTests("p1")
+      check e.updateHostGroup(groupDef("ui")).isOk
+      hanging.store(0)
+      hold()
+      setScript(rule(vHang, "execute", "ctl_p"))
+      var s: Starting
+      var t: Thread[ptr Starting]
+      s.inBackground(t, e, "m1")
+      check waitUntil(
+        proc(): bool =
+          hanging.load == 1
+      )
+      check e.updateHostGroup(groupDef("ui", allowSoloFallback = true)).isOk
+      check s.code.load == -1
+      release()
+      joinThread(t)
+      check s.code.load == ord(ecOk)
+      check asked("ctl_p") == 2
+      check e.groupPidForTests("m1") == pid
+      let st = e.hostGroupStatus("ui").tryGet
+      check st.standingRevision == st.definitionRevision
+
+    test "[RUN-A014] [IMPL-DECISION G1477] HG-23: two newcomers at once":
+      let (cfg, e) =
+        scripted(freshDir("hg23"), @[groupDef("ui", members = @[probeMember()])])
+      defer:
+        release()
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      let (_, rcP) = startClient(e, "ctl_p")
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      for m in ["m1", "m2"]:
+        check e.create(meterRec(m), m).isOk
+      check e.startedBy(rcP, "p1")
+      let pid = e.groupPidForTests("p1")
+      check e.updateHostGroup(groupDef("ui")).isOk
+      hanging.store(0)
+      hold()
+      setScript(rule(vHang, "execute", "ctl_p"))
+      var s: array[2, Starting]
+      var t: array[2, Thread[ptr Starting]]
+      s[0].inBackground(t[0], e, "m1")
+      s[1].inBackground(t[1], e, "m2")
+      check waitUntil(
+        proc(): bool =
+          hanging.load == 2
+      )
+      release()
+      for i in 0 .. 1:
+        joinThread(t[i])
+        check s[i].code.load == ord(ecOk)
+      for i in ["p1", "m1", "m2"]:
+        check e.view(i).get.state == msReady
+        check e.groupPidForTests(i) == pid
+
+    test "[RUN-A002] [RUN-A014] [IMPL-DECISION G1477] HG-24: a member that was accepted but is not placed yet is a present member":
+      let box = newLoaderFaultBox()
+      let (cfg, e) =
+        scripted(freshDir("hg24"), @[groupDef("ui", members = @[probeMember()])], box)
+      defer:
+        release()
+        box.clearFaults()
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+        freeLoaderFaultBox(box)
+      let (_, rcP) = startClient(e, "ctl_p")
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(meterRec("m1"), "m1").isOk
+
+      # `p1` was accepted under the first definition, and the Loader has not seen it.
+      box.setFaults(LoaderFaults(hold: {lmRealize}))
+      var s: Starting
+      var t: Thread[ptr Starting]
+      check e.startOrigin("p1", rcP, s, t)
+      check waitUntil(
+        proc(): bool =
+          box.stalledCalls == 1
+      )
+      check e.groupPidForTests("p1").len == 0
+      check e.updateHostGroup(groupDef("ui")).isOk
+      check e.start("m1").isOk
+      check asked("ctl_p") == 1
+      let pid = e.groupPidForTests("m1")
+      check pid.len > 0
+      # The Loader refuses the older revision; the start is decided again and joins.
+      # A supervisor that looks in between sees no crash.
+      let decided = received().countIt(it.what == "execute" and it.consumer == "ctl_p")
+      hanging.store(0)
+      hold()
+      setScript(rule(vHang, "execute", "ctl_p"))
+      box.releaseStall()
+      check waitUntil(
+        proc(): bool =
+          hanging.load == 1
+      )
+      check e.view("p1").get.state == msError
+      check e.view("p1").get.failure.get.kind == fkAuthorityRevoked
+      release()
+      joinThread(t)
+      check s.code.load == ord(ecOk)
+      check waitUntil(
+        proc(): bool =
+          e.view("p1").get.state == msReady
+      )
+      check received().countIt(it.what == "execute" and it.consumer == "ctl_p") ==
+        decided + 1
+      check e.view("p1").get.failure.isNone
+      check e.groupPidForTests("p1") == pid
+
+      # The embedding host's own start waits for the module, so it gets the answer of the
+      # start that was decided again, and never the error in between.
+      check e.stop("m1").isOk
+      check e.stop("p1").isOk
+      check e.updateHostGroup(groupDef("ui", members = @[probeMember()])).isOk
+      box.setFaults(LoaderFaults(hold: {lmRealize}))
+      s.inBackground(t, e, "p1")
+      check waitUntil(
+        proc(): bool =
+          box.stalledCalls == 1
+      )
+      check e.updateHostGroup(groupDef("ui")).isOk
+      check s.code.load == -1
+      box.releaseStall()
+      joinThread(t)
+      check s.code.load == ord(ecOk)
+      check s.state.load == ord(msReady)
+      check e.view("p1").get.state == msReady
+
+      # The same with a no: it is not placed any more, and the newcomer goes on alone.
+      check e.stop("p1").isOk
+      check e.updateHostGroup(groupDef("ui", members = @[probeMember()])).isOk
+      box.setFaults(LoaderFaults(hold: {lmRealize}))
+      check e.startOrigin("p1", rcP, s, t)
+      check waitUntil(
+        proc(): bool =
+          box.stalledCalls == 1
+      )
+      check e.updateHostGroup(groupDef("ui")).isOk
+      setScript(rule(vDeny, "execute", "ctl_p"))
+      let r = e.start("m1")
+      check r.isErr and r.error.code == ecNotReady
+      box.releaseStall()
+      joinThread(t)
+      check waitUntil(
+        proc(): bool =
+          e.view("p1").get.state == msUnloaded
+      )
+      check e.view("p1").get.failure.get.kind == fkAuthorityRevoked
+      check e.start("m1").isOk
+
+    test "[RUN-A007] [IMPL-DECISION G1477] HG-27: a module that fails by itself while the definition changes has failed":
+      let box = newLoaderFaultBox()
+      let (cfg, e) =
+        scripted(freshDir("hg27"), @[groupDef("ui", members = @[probeMember()])], box)
+      defer:
+        box.clearFaults()
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+        freeLoaderFaultBox(box)
+      let (_, rcP) = startClient(e, "ctl_p")
+      discard cfg.prepareAt("p1", "fail-init")
+      check e.create(probeRec("p1"), "p1").isOk
+      # The Loader has its answer already when the definition changes.
+      box.setFaults(LoaderFaults(stall: {lmRealize}))
+      var s: Starting
+      var t: Thread[ptr Starting]
+      check e.startOrigin("p1", rcP, s, t)
+      check waitUntil(
+        proc(): bool =
+          box.stalledCalls == 1
+      )
+      check e.updateHostGroup(groupDef("ui")).isOk
+      let decided = received().countIt(it.what == "execute" and it.consumer == "ctl_p")
+      box.releaseStall()
+      joinThread(t)
+      check waitUntil(
+        proc(): bool =
+          e.view("p1").get.state == msError
+      )
+      check e.view("p1").get.failure.get.kind == fkInitializationFailed
+      check received().countIt(it.what == "execute" and it.consumer == "ctl_p") ==
+        decided
+
+    test "[RUN-A014] [IMPL-DECISION G1477] HG-28: a member that ends while the members are asked no longer counts":
+      let (cfg, e) =
+        scripted(freshDir("hg28"), @[groupDef("ui", members = @[probeMember()])])
+      defer:
+        release()
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      let (_, rcP) = startClient(e, "ctl_p")
+      for p in ["p1", "p2"]:
+        discard cfg.prepareAt(p)
+        check e.create(probeRec(p), p).isOk
+      check e.create(meterRec("m1"), "m1").isOk
+
+      proc joinsWhile(ends: seq[string], asks: int) =
+        ## `m1` starts, and the members of `ends` stop while `asks` questions are out.
+        check e.updateHostGroup(groupDef("ui")).isOk
+        hanging.store(0)
+        hold()
+        setScript(rule(vHang, "execute", "ctl_p"))
+        var s: Starting
+        var t: Thread[ptr Starting]
+        s.inBackground(t, e, "m1")
+        check waitUntil(
+          proc(): bool =
+            hanging.load == asks
+        )
+        for p in ends:
+          check e.stop(p).tryGet.state == msUnloaded
+        check s.code.load == -1
+        release()
+        joinThread(t)
+        check s.code.load == ord(ecOk)
+        check e.view("m1").get.state == msReady
+        for p in ends:
+          check e.view(p).get.state == msUnloaded
+          check e.view(p).get.failure.isNone
+
+      # One of two: the other one's host takes the newcomer.
+      check e.startedBy(rcP, "p1")
+      check e.startedBy(rcP, "p2")
+      let pid = e.groupPidForTests("p1")
+      joinsWhile(@["p2"], 2)
+      check e.groupPidForTests("p1") == pid and e.groupPidForTests("m1") == pid
+
+      # The last one: its host ends, and the newcomer has one of its own.
+      check e.stop("m1").isOk
+      check e.stop("p1").isOk
+      check e.updateHostGroup(groupDef("ui", members = @[probeMember()])).isOk
+      setScript()
+      check e.startedBy(rcP, "p1")
+      let last = e.groupPidForTests("p1")
+      joinsWhile(@["p1"], 1)
+      check e.groupPidForTests("m1").len > 0 and e.groupPidForTests("m1") != last
+
+    test "[RUN-A014] [IMPL-DECISION G1477] HG-29: a second newcomer's answers come after the first one moved the group: a no still stops the member, no answer refuses nobody":
+      let (cfg, e) =
+        scripted(freshDir("hg29"), @[groupDef("ui", members = @[probeMember()])])
+      defer:
+        release()
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      let (_, rcP) = startClient(e, "ctl_p")
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      for m in ["m1", "m2"]:
+        check e.create(meterRec(m), m).isOk
+
+      for late in [vHangError, vHangDeny]:
+        setScript()
+        check e.updateHostGroup(groupDef("ui", members = @[probeMember()])).isOk
+        check e.startedBy(rcP, "p1")
+        let pid = e.groupPidForTests("p1")
+        check e.updateHostGroup(groupDef("ui")).isOk
+        hanging.store(0)
+        hold()
+        # The question that `m2` asks waits, and the one that `m1` asks is answered.
+        setScript(rule(late, "execute", "ctl_p"))
+        var s: Starting
+        var t: Thread[ptr Starting]
+        s.inBackground(t, e, "m2")
+        check waitUntil(
+          proc(): bool =
+            hanging.load == 1
+        )
+        setScript()
+        check e.start("m1").tryGet.state == msReady
+        check e.groupPidForTests("m1") == pid
+        check s.code.load == -1
+        release()
+        joinThread(t)
+        check s.code.load == ord(ecOk)
+        check s.state.load == ord(msReady)
+        check e.groupPidForTests("m2") == pid
+        if late == vHangError:
+          check e.view("p1").get.state == msReady
+        else:
+          check waitUntil(
+            proc(): bool =
+              e.view("p1").get.state == msUnloaded
+          )
+          check e.view("p1").get.failure.get.kind == fkAuthorityRevoked
+        check e.view("m1").get.state == msReady
+        for i in ["p1", "m1", "m2"]:
+          check e.stop(i).isOk
+
+    test "[RUN-A014] [CAP-0260] [CAP-0342] [IMPL-DECISION G1477] HG-30: a member's yes that expires while another member's answer is out is no answer":
+      let (cfg, e) =
+        scripted(freshDir("hg30"), @[groupDef("ui", members = @[probeMember()])])
+      defer:
+        release()
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      let (_, rcP) = startClient(e, "ctl_p")
+      let (_, rcQ) = startClient(e, "ctl_q")
+      for p in ["p1", "p2"]:
+        discard cfg.prepareAt(p)
+        check e.create(probeRec(p), p).isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      check e.startedBy(rcP, "p1")
+      check e.startedBy(rcQ, "p2")
+      check e.updateHostGroup(groupDef("ui")).isOk
+      hanging.store(0)
+      hold()
+      setScript(
+        Rule(what: "execute", consumer: "ctl_p", verdict: vAllow, validMs: 60_000),
+        rule(vHang, "execute", "ctl_q"),
+      )
+      var s: Starting
+      var t: Thread[ptr Starting]
+      s.inBackground(t, e, "m1")
+      check waitUntil(
+        proc(): bool =
+          hanging.load == 1 and
+            e.answers().anyIt(it.request.present and it.outcome == azAllow)
+      )
+      groupClock.advance(61_000)
+      release()
+      joinThread(t)
+      check s.code.load == ord(ecNotReady)
+      for p in ["p1", "p2"]:
+        check e.view(p).get.state == msReady
+      let st = e.hostGroupStatus("ui").tryGet
+      check st.standingRevision < st.definitionRevision
+      setScript()
+      check e.start("m1").isOk
+
+    test "[RUN-A014] [IMPL-DECISION G1477] HG-31: a member that runs no more and cannot leave its host: the group needs a new one":
+      let (cfg, e) =
+        scripted(freshDir("hg31"), @[groupDef("ui", members = @[probeMember()])])
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      let (_, rcP) = startClient(e, "ctl_p")
+      for p in ["p1", "p2"]:
+        discard cfg.prepareAt(p)
+        check e.create(probeRec(p), p).isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      check e.startedBy(rcP, "p1")
+      check e.startedBy(rcP, "p2")
+      let pid = e.groupPidForTests("p1")
+      # Its forced release waits for `p1`.
+      check e.forceReleaseForTests("p2").isOk
+      check waitUntil(
+        proc(): bool =
+          e.hostGroupStatus("ui").tryGet.members.anyIt(
+            it.instance == "p2" and it.pendingForce
+          )
+      )
+      check not e.hostGroupStatus("ui").tryGet.needsNewHost
+      check e.updateHostGroup(groupDef("ui")).isOk
+      check e.hostGroupStatus("ui").tryGet.needsNewHost
+      let refused = e.start("m1")
+      check refused.isErr and refused.error.code == ecNotReady
+      check "running Module Host for host group ui predates the group's current definition" in
+        refused.error.message
+      check "p2 cannot leave it" in refused.error.message
+      check asked("ctl_p", 2) == 0
+      check e.view("p1").get.state == msReady and e.groupPidForTests("p1") == pid
+
+      # With the last one that runs, the host ends.
+      check e.stop("p1").isOk
+      check waitUntil(
+        proc(): bool =
+          not e.hostGroupStatus("ui").tryGet.hostAlive
+      )
+      check not e.hostGroupStatus("ui").tryGet.needsNewHost
+      check e.start("m1").isOk
+      check e.groupPidForTests("m1").len > 0 and e.groupPidForTests("m1") != pid
+
+    test "[RUN-A014] [IMPL-DECISION G1477] HG-32: a member that joined after the change stands on a fresh authorization and is not asked about":
+      let (cfg, e) =
+        scripted(freshDir("hg32"), @[groupDef("ui", members = @[probeMember()])])
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      let (_, rcP) = startClient(e, "ctl_p")
+      let (_, rcQ) = startClient(e, "ctl_q")
+      for p in ["p1", "p2"]:
+        discard cfg.prepareAt(p)
+        check e.create(probeRec(p), p).isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      check e.startedBy(rcP, "p1")
+      let pid = e.groupPidForTests("p1")
+      check e.updateHostGroup(groupDef("ui")).isOk
+      # The definition that `p1` was started under admits `p2` too: nobody is asked.
+      check e.startedBy(rcQ, "p2")
+      check asked("ctl_p") == 0
+      check e.start("m1").isOk
+      check asked("ctl_p") == 1 and asked("ctl_q") == 0
+      for i in ["p1", "p2", "m1"]:
+        check e.groupPidForTests(i) == pid
+
+    test "[RUN-A007] [CAP-0343] [IMPL-DECISION G1477] HG-26: the policy changes when one answer has come and another has not: none of them is used":
+      let (cfg, e) =
+        scripted(freshDir("hg26"), @[groupDef("ui", members = @[probeMember()])])
+      defer:
+        release()
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      let (_, rcP) = startClient(e, "ctl_p")
+      let (_, rcM) = startClient(e, "ctl_m")
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      check e.startedBy(rcP, "p1")
+      let pid = e.groupPidForTests("p1")
+      check e.updateHostGroup(groupDef("ui")).isOk
+      hanging.store(0)
+      hold()
+      forget()
+      setScript(rule(vHang, "execute", "ctl_p"))
+      var s: Starting
+      var t: Thread[ptr Starting]
+      check e.startOrigin("m1", rcM, s, t)
+      check waitUntil(
+        proc(): bool =
+          hanging.load == 1 and
+            e.answers().anyIt(
+              it.request.consumer == "ctl_m" and it.request.action == aaExecute
+            )
+      )
+      # `m1` has its yes. The new policy says no to it and leaves the running ones alone.
+      setScript(rule(vDeny, "execute", "ctl_m"))
+      check publish(
+        PolicyChangedName, policyChanged(0, 1, Opt.some(newSeq[(string, string)]()))
+      )
+      release()
+      joinThread(t)
+      check s.code.load == ord(ecNotAuthorised)
+      check received().countIt(it.what == "execute" and it.consumer == "ctl_m") == 2
+      check e.view("m1").get.state == msUnloaded
+      check e.view("p1").get.state == msReady and e.groupPidForTests("p1") == pid
+      let st = e.hostGroupStatus("ui").tryGet
+      check st.standingRevision < st.definitionRevision
+
+    test "[RUN-A014] [IMPL-DECISION G1477] HG-25: the built-in Capability Authority is asked about each member's own origin":
+      var cfg = baseCfg(
+        freshDir("hg25"),
+        groups = @[groupDef("ui", members = @[probeMember()])],
+        extraStatics = @[caProvider.caStaticRegistration()],
+      )
+      let caDir = cfg.stateRoot.get / "ca_s"
+      createDir(caDir)
+      setFilePermissions(caDir, {fpUserRead, fpUserWrite, fpUserExec})
+      cfg.authority = Opt.some(AuthorityPolicy(instance: "ca"))
+      let caFacts = newSharedFacts(cfg.runtimeInstanceId)
+      cfg.facts = caFacts
+      var rules: seq[CborValue]
+      for (ctl, module) in [("ctl_p", "probe_module"), ("ctl_m", "meter_module")]:
+        rules.add(allowAllRcRule(ctl))
+        rules.add(
+          execRule(
+            "allow", ctl, module, @["start", "stop"], hostGroups = Opt.some(@["ui"])
+          )
+        )
+      check caProvider.wireAuthority(
+        caDir,
+        caProvider.AuthorityWiring(
+          runtimeId: cfg.runtimeInstanceId, policy: policyBytes(rules), facts: caFacts
+        ),
+      ).isOk
+      defer:
+        caProvider.unwireAuthority(caDir)
+        freeSharedFacts(caFacts)
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      check e.create(
+        ModuleRecord(
+          module: AuthorityModule,
+          strategy: stDirectStatic,
+          binding: AuthorityModule,
+          primaryContract: Opt.some(toDigest(caRoots().contract).get),
+          stateAssignment: Opt.some("ca_s"),
+        ),
+        "ca",
+      ).isOk
+      check e.start("ca").isOk
+      check waitUntil(
+        proc(): bool =
+          e.authorityBound()[0]
+      )
+      let (_, rcP) = startClient(e, "ctl_p")
+      let (_, rcM) = startClient(e, "ctl_m")
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      check e.startedBy(rcP, "p1")
+      let pid = e.groupPidForTests("p1")
+      check e.updateHostGroup(groupDef("ui")).isOk
+      check e.startedBy(rcM, "m1")
+      check pid.len > 0 and e.groupPidForTests("m1") == pid
+      let renewed = e.answers().filterIt(it.request.present)
+      check renewed.len == 1
+      check renewed[0].request.consumer == "ctl_p" and
+        renewed[0].request.instance == "p1"
+      check renewed[0].outcome == azAllow and renewed[0].request.hostGroup == "ui"
+      let st = e.hostGroupStatus("ui").tryGet
+      check renewed[0].request.groupDefRev == st.definitionRevision
+      check st.standingRevision == st.definitionRevision
 
     test "[LDR-A017] [LDR-A018] [RUN-A013] HG-07: pending-force rule (C3-C5 Runtime retry loop + live direct retained failed record)":
       # Part A (C3-C5 end-to-end Runtime retry loop):
@@ -986,7 +1708,7 @@ else:
         )
         check e.view("p1").get.failure.isNone
 
-    test "[RUN-A006] [RUN-A011] HG-08: member stopped with authority-revoked when its group no longer admits it; peer keeps running":
+    test "[RUN-A015] [RUN-A011] HG-08: member stopped with authority-revoked when its group no longer admits it; peer keeps running":
       let dir = freshDir("hg08")
       let cfg = baseCfg(dir, groups = @[groupDef("ui")])
       let e = openEngine(cfg).tryGet

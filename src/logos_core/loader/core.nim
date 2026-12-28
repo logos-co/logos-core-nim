@@ -362,13 +362,18 @@ proc beginRealize(c: var Core, q: Request) =
   if q.realize.hostGroup.isSome:
     let gName = q.realize.hostGroup.get
     var okGroup = false
+    var moved = false
     if c.groupRegistry != nil:
       let snap = c.groupRegistry.snapshot()
       let found = snap.findGroup(gName)
       if found.isSome and
           (q.realize.groupDefRev == 0 or found.get.revision == q.realize.groupDefRev):
         okGroup = true
+      moved = found.isSome and not okGroup
     if not okGroup:
+      if moved:
+        # [G1477] The Runtime decides such a start again: nothing was begun here.
+        c.side.setFailedPhase(q.instance, fpGroupMoved)
       dropInput(q.realize)
       q.slot.answer(
         Reply(

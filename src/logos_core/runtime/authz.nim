@@ -114,6 +114,10 @@ type
     renewal*: bool
       ## [SPEC CA §5.1 l.569-570] an execution decision asked again for an
       ## execution that is already running (`execution_renewal`)
+    present*: bool
+      ## [G1477] an execution decision asked again for a running member of a host group,
+      ## because a start wants to join it: an ordinary evaluation for the authority too.
+      ## [SPEC CA §5.1] What a start asks for has no part in the renewals' reserve
     decideBy*: Opt[MonoTime]
       ## [IMPL; G1368] when the asker needs the answer, if that is before the
       ## evaluation deadline

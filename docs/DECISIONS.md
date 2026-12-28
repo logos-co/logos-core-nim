@@ -619,7 +619,9 @@ deferred past the re-pin.
   accepted"; after the plan's reviews, "Lift the hold and start phase 1".
 - **Scope:** only sentences the amendment's quoted text mandates. They are cited `[AMEND X §n]` and get
   requirement ids of their own, each with an owner and a test. Any other gap found while building,
-  including one in the amendment's own text, still stops its work item under D9.
+  including one in the amendment's own text, still stops its work item under D9. Since 2026-12-28 also the
+  sentences of the amendment's Appendix E, admission into a live host group (G1477), by the owner's word ("Yes,
+  build it").
 - **How:** the specs stay pinned at `6cac8335`, and `l.N` always means that revision. The amendment is a
   patch file in logos-sdk-common (`spec/overlay/shared-module-host.patch`) that the spec checks apply to
   the fetched specs; `SpecRevision` stays `6cac8335`, plus the overlay's name and digest. The
@@ -4903,7 +4905,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 ### G1248 — In-process host-group supervision and external recovery helpers
 - **Kind:** IMPL · **Specs:** RUNTIME §5.3, §9.3.17, §10.1, §10.2; LOADER §9. **Plan:** `tier5-plans/d2-logosd-groups-plan.md` §2 (`D2-C2`, `D2-C4`).
 - **Decision:** Four zero-CDDL, zero-C-ABI in-process helpers in `logos-core-nim` supporting daemon host-group orchestration (`logosd-groups`):
-  1. `runtimeHostGroupStatus(rt, name)` (`runtime/host.nim`) returns live group state (`definitionRevision`, `hostAlive`, `hostGeneration`, `hostCreationRevision`, `hostPid`, `members`, and exact per-instance `managedInstances` backed by `Inst.lastHostGroup` so `allow_solo_fallback` solo instances and distinct signers are disambiguated, `D2-C4`).
+  1. `runtimeHostGroupStatus(rt, name)` (`runtime/host.nim`) returns live group state (`definitionRevision`, `hostAlive`, `hostGeneration`, `standingRevision` (`hostCreationRevision` until G1477), `hostPid`, `members`, and exact per-instance `managedInstances` backed by `Inst.lastHostGroup` so `allow_solo_fallback` solo instances and distinct signers are disambiguated, `D2-C4`).
   2. `runtimeForceStopHostGroup(rt, name)` (`runtime/host.nim`) routes through `rqForceStopHostGroup` and `terminateGroup(..., byRuntime = true, operatorGroupStop = true)` (`D2-C2`): marks all live/starting members `inStopped` (`keepIntent = false`), sets `m.byRuntime = true` and `m.endedBecauseOfPeer = false` so operator-stopped members complete cleanly in `msUnloaded` (not `msError`), and awaits confirmed OS process reap before returning.
   3. `runtimeSetHostGroupHook(rt, hook, userData)` (`runtime/host.nim`) delivers non-blocking `hgeHostEnded` / `hgeMemberFailed` notices when a group Module Host ends or a group member enters `msError`.
   4. `orchestration.setExternalRecoveryPredicate(runtimeId, pred)` (`P8`, `orchestration.nim` & `orchestration/worker.nim`) intercepts `stepRecover` across all three branches (`4f` `firstPass`, `4g` `not live`, `4h` `live`) while leaving `stepStart` (`intentUninitialized`) untouched (`D2-C4`).
@@ -21801,6 +21803,77 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Tests:** `tools/ci/plan.py --self-test`, which each run's `plan` job starts with; each Nix job compares its shard count with
   `flake.nix`'s. The 81 jobs of the list before are all in the new one (compared once, 2026-12-28).
 
+### G1477 — A live host group takes a module that a change of its definition adds
+- **Kind:** the owner, 2026-12-28 ("Yes, build it") · **Specs:** RUNTIME §5.3 as amended (RUN-A007, RUN-A014, RUN-A015; the
+  amendment's Appendix E, D32); §10.2; LOADER §6.1. **Amends** G1300 to G1306 where they keep such a module out of the running host.
+- **What was wrong:** a module that a change added could start only when the group's Module Host had ended and every member with it.
+  An application that shows its modules in one process had to close its window for each module that somebody installed.
+- **Decision:** the group has the definition that its present members stand on: the one the host was made with, or that of a start on
+  its way before there is a host. A module that this one admits joins as before. A module that only the current definition admits
+  joins after every present member was asked about again, together with it, and has an allow. From then on the group stands on the
+  current definition. In one sentence: every member of a live host has an authorization that was evaluated at the revision of the
+  definition its group stands on, or later.
+- **A present member** is one that is ready, one whose start was accepted, and one that is not gone yet. The question for it is an
+  ordinary one, for its own retained origin and without `execution_renewal`: CA §5.1 keeps the renewals' reserve free of what a
+  module asks for, and a module can ask for the start that asks these questions. So they wait on the ordinary evaluation lane.
+- **The answers:** a deny, or an allow that no longer covers the member, stops that member (`authority-revoked`, intent and origin
+  kept), whatever the others' answers are, and also if the start that asked was given up meanwhile. No decision is not a deny: the
+  member goes on under the authorization it has, and the newcomer's start is NOT_READY. That is within RUN-A014, which speaks of what
+  must be before the newcomer is placed: it is not placed. An allow that expires while another answer is out is no decision either; a
+  deny has no end (CA §5, CAP-0109). The start is NOT_READY too while a member stops. The answers of a round in which nobody joined
+  are not kept.
+- **A change of the definition or of the authority while they are asked:** none of that round's answers is used, and all are asked
+  again (RUN-A007). One start is decided at most eight times in all. One answer is judged when it comes (CAP-0343), but these wait
+  for each other, so a yes could be older than the policy that the start would run under.
+- **Other controls,** or `[IMPL]` another `program`, still need a new host. Nobody is asked, and the start is NOT_READY with the text
+  that it has had: "running Module Host for host group … predates the group's current definition".
+- **Closed with it:** a start that was accepted, and that the Loader then refused because the definition had moved, ended in `error`.
+  It is decided again, within the same eight times, and its callers get the answer of the last one. In between the member is in
+  `error` with `authority-revoked`, since its authorization went with the change: a supervisor counts no crash. And a start that was
+  decided while the group had members but no host yet was not compared with their definition.
+- **A member that runs no more and cannot leave** (its cleanup failed, nobody can say what became of it, or its forced release waits
+  for the others) cannot be asked about, and stays for as long as the host lives. So a module that only the current definition admits
+  needs a new host then, and the start says so: the text above, and which member it is.
+- **For the embedding host:** `HostGroupLiveStatus.needsNewHost` says that a module that only the current definition admits cannot
+  join the live host, now or later: the controls or the program are others, or a member cannot leave. `standingRevision` is the
+  revision that the group stands on; it moves when a module joins as above.
+- **The limit:** a member learns nothing of a newcomer. What it was allowed is what it had; that it shares its process with one more
+  module is decided by the definition's owner and by the authority.
+- **Known:** a deny stops the one member that it is for, and the host goes on with the others, also when that member is the one that
+  shows them all, such as a group's `bootstrap_member` in logosd. An embedding host that recovers nothing after `authority-revoked`
+  then keeps the others running without it, until they are stopped or it ends. That was so for every revocation before this row.
+  Fable's word (2026-12-28): in a group where the embedding host starts only that member again, it should stop the others when that
+  member ended for a reason that is no crash. It is the embedding host's to do, and needs a row of its own.
+- **Known too:** a start that the change overtook, and that is refused when it is decided again, keeps no `authority-revoked`: the
+  refusal's `other` takes its place on a member in `error`, which a supervisor may count as a crash (logosd does, in the modes
+  that recover members other than the `bootstrap_member`). It needs other controls or another `program` just then, or eight
+  changes in a row: from its acceptance on, the definition that the group stands on admits the newcomer, so a stopping member or
+  a missing answer does not refuse it. In logosd controls never differ (G1240), and another `program` takes a group that is
+  deleted and made again. The same `other` replaces the cause of a member that failed by itself and whose recovery is refused
+  with "predates"; that is older than this row. The cure for both would be to record nothing on a member in `error`.
+- **Status:** built for 0.7.0, on a text that the spec owner has not accepted (D32). It is one commit in each repository, so that it
+  can be taken out alone. **Tests:** `test_host_groups`, HG-06 and HG-20 to HG-32; `test_runtime_authority`, a withdrawn signer's
+  questions on the renewal lane.
+
+### G1478 — logosd: an admitted module joins the running host, and `restart_required` says when it cannot
+- **Kind:** the owner, 2026-12-28, with G1477 · **Specs:** RUNTIME §5.3 as amended (RUN-A007, RUN-A014; D32). **Amends** G1243.
+- **What was wrong:** `restart_required` in the answers of `admit-group-member` and `group-set-controls` said only that the
+  group's Module Host was running. After G1477 that would ask for a restart that nobody needs. For `group-set-controls` it was
+  wrong before: the one value that logosd allows (G1240) is also what a group without `controls` has. `group-create` always
+  said `false`.
+- **Decision:** in all three it is core's `HostGroupLiveStatus.needsNewHost`, read after the change: the running host takes no newly admitted
+  module until it has ended. In logosd that is a member that runs no more and cannot leave, or a group that was deleted and made
+  again with another `program` while its host was still ending. logosd restarts nothing because of it. A start that core refuses
+  for that reason keeps core's words.
+- **For a client:** `true` asks for what it has asked for so far, `logosctl group stop` and a new start. A logosd before this row
+  says it whenever a host runs, so a client keeps that path. It speaks of the group and not of the one module: with a member that
+  cannot leave, a module that the definition of the host's members already has could still join: one that is admitted again
+  (`already_admitted`), or that was removed and admitted anew while the host runs. In the first case the client starts it and
+  goes by that answer. In the second it asks for a restart that would do without; only the host's end takes such a member away.
+- **Unchanged:** the control protocol's types and contract roots; who may admit, and what is checked before.
+- **Status:** built for 0.7.0 on G1477, one commit in logosd, to be taken out before core's. **Tests:** logosd `test_host_groups`,
+  GRP-04.
+
 ### G793 — The C++ SDK: a lane that cannot start every worker is not created
 - **Kind:** IMPL (review item F6) · **Specs:** none.
 - **What was wrong:** the creation failed, and the workers that had started were destroyed without being joined,
@@ -23701,6 +23774,8 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1466 | The delete right on a volume's own root is no obstacle | IMPL | 12 |
 | G1473 | On Windows, a library that a thread has registered with stays loaded | IMPL | 12 |
 | G1475 | CI runs in levels: every push, nightly, on demand | SCOPE | 12 |
+| G1477 | A live host group takes a module that a change of its definition adds | Owner | 10 |
+| G1478 | logosd: an admitted module joins the running host, and `restart_required` says when it cannot | Owner | 10 |
 
 ---
 

@@ -60,6 +60,8 @@ type
     vPermission ## an allowed `permission` scope
     vBadCbor
     vNoValidity ## an allow without `valid_until`
+    vHangDeny ## as `vHang`, then denies
+    vHangError ## as `vHang`, then the `error` arm
 
   RcNarrow* = object
     ## [I86] One allowed Runtime Control scope: the requested one with these
@@ -762,7 +764,7 @@ proc fakeDispatch(
     var r = matching(rules, what, consumer, port)
     if r.verdict == vHang and hangGate.load and hangPasses.fetchSub(1) > 0:
       r.verdict = vAllow
-    if r.verdict == vHang:
+    if r.verdict in {vHang, vHangDeny, vHangError}:
       hanging += 1
       var seen = false
       while hangGate.load:
@@ -771,7 +773,11 @@ proc fakeDispatch(
           sawCancel += 1
         sleep(1)
       hanging -= 1
-      r.verdict = vAllow
+      r.verdict =
+        case r.verdict
+        of vHangDeny: vDeny
+        of vHangError: vError
+        else: vAllow
     case r.verdict
     of vStatus:
       return LogosResult(

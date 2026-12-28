@@ -2,7 +2,7 @@
 
 > **Audience:** Engineers onboarding onto `logos-core-nim`, module authors integrating with the Runtime, and host or daemon developers embedding `liblogos_runtime`.
 >
-> **Specification Baseline:** Built and verified against `logos-lips` `draft/logos-core-module-specs` at revision `513c8faa` plus the rebased `D32` `shared-module-host` provisional overlay (`D33`, `I226`). That revision has 13 Logos Core specifications; 12 are implemented and claimed across the four Nim packages, and the optional Credential Store (Layer 3) is not claimed. Core conformance: **2,838/2,838** core claimed units (`TRN` 376, `IFC` 162, `RUN` 1003, `CFG` 117, `LDR` 174, `PKG` 492, `CAP` 490, `SEC` 0, `BCP` 24); see [CONFORMANCE.md](CONFORMANCE.md) and [SPEC-STATUS.md](SPEC-STATUS.md).
+> **Specification Baseline:** Built and verified against `logos-lips` `draft/logos-core-module-specs` at revision `513c8faa` plus the rebased `D32` `shared-module-host` provisional overlay (`D33`, `I226`). That revision has 13 Logos Core specifications; 12 are implemented and claimed across the four Nim packages, and the optional Credential Store (Layer 3) is not claimed. Core conformance: **2,839/2,839** core claimed units (`TRN` 376, `IFC` 162, `RUN` 1004, `CFG` 117, `LDR` 174, `PKG` 492, `CAP` 490, `SEC` 0, `BCP` 24); see [CONFORMANCE.md](CONFORMANCE.md) and [SPEC-STATUS.md](SPEC-STATUS.md).
 >
 > **Revision:** Checked against local `master` `7c292fe5`. Statements marked *(local)* hold only for the commits after `origin/master` `8139841f` (the Track A, Track B and view-host confinement merges), which are not pushed yet.
 

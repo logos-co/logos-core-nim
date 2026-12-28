@@ -251,6 +251,9 @@ type
       ## creates a new GroupHost
     groupControls: seq[PermissionSetting]
       ## [AMEND RUNTIME §9.3.10] fixed creation-time controls of the group
+    decidedAgain: int
+      ## [G1477] how often this start was decided again because its group's definition
+      ## changed before the Loader looked at it
     groupLockName: string
       ## [AMEND RUNTIME §9.3; C3-C7] `grp-<uuid>.lock` basename persisted before
       ## spawn/join
@@ -598,6 +601,14 @@ type
     cacheable: bool
     retries: int
 
+  MemberAnswer = object
+    ## [AMEND RUNTIME §5.3; G1477] What the authority said of a present member of a host
+    ## group when a module asked to join that only the changed definition admits.
+    inst: Inst
+    token: string ## the member's attempt or realization that was asked about
+    allowed: bool ## a fresh allow that covers the group; else no answer came
+    answer: AuthzAnswer
+
   PendingExec = ref object
     ## [SPEC RUNTIME §3.6 step 3; plan §2.9] An accepted start or recovery
     ## waiting for its Package Manager handoff or execution decision; the
@@ -624,6 +635,11 @@ type
     reqBytes: seq[byte]
       ## [C3-C3] encoded `evaluate_request` bytes of the group-hosted `aaExecute`
       ## for exact `fitsSoloExecution` verification on narrowed `Allow`
+    present: seq[MemberAnswer]
+      ## [G1477] the group's present members, asked together with this start
+    askedAt: tuple[gen, invalidations: uint64]
+      ## [G1477] the authority when they were asked
+    decidedAgain: int ## [G1477] `Attempt.decidedAgain`, and rounds that went stale
 
   HandoffVerified = proc(verdict: HandoffVerdict) {.closure, gcsafe, raises: [].}
 
@@ -960,8 +976,10 @@ type
       ## [AMEND LOADER §6.1, RUNTIME §5.3; D32] shared versioned host-group
       ## definitions visible to both Runtime and Module Loader
     liveGroupCreationDefs: Table[uint, HostGroupDef]
-      ## [AMEND RUNTIME §5.3] keyed by `cast[uint](GroupHost)`: the exact
-      ## `HostGroupDef` active when each live GroupHost was created (Rule 6)
+      ## [AMEND RUNTIME §5.3; G1477] keyed by `cast[uint](GroupHost)`: the definition
+      ## that each live GroupHost was created with, or the one under which it last took a
+      ## module that the former one did not admit. Every member of the host has an
+      ## authorization evaluated at this definition's revision or later.
     hostGroupEventHook: HostGroupEventHook
       ## [IMPL-DECISION G1248] non-blocking in-process host-group lifecycle hook
     hostGroupEventData: pointer
@@ -1186,6 +1204,8 @@ proc workerLoop(s: ptr Shared) =
         lose = j.meth in f.loseReply
         garble = j.meth in f.garble
         stall = j.meth in f.stall
+        if j.meth in f.hold:
+          s.faults.stallHere()
       const injected =
         InvocationFailure(code: ecModule, message: Opt.some("an injected failure"))
       var res =
@@ -3736,21 +3756,68 @@ proc liveGroupFor(st: State, groupName: string): GroupHost =
         return g
   nil
 
-proc groupCreationAllows(st: State, g: GroupHost, cur: HostGroupDef, x: Inst): bool =
-  ## [AMEND RUNTIME §5.3; Rule 6] Checks whether an already-running GroupHost `g`
-  ## was created under a definition compatible with `cur` and admitting `x`.
-  if g == nil:
-    return true
-  let key = cast[uint](g)
-  if key notin st.liveGroupCreationDefs:
-    return true
-  let created = st.liveGroupCreationDefs.getOrDefault(key)
-  if created.program != cur.program or not sameControls(created.controls, cur.controls):
-    return false
-  let packageBacked = x.packagePin.isSome
-  created.admitsMember(
-    x.record.module, packageBacked, signerKeyOf(x), @(x.record.artifact.hash)
+func sameHost(a, b: HostGroupDef): bool =
+  ## [AMEND RUNTIME §5.3; G1477] Both definitions make the same Module Host. A change of
+  ## the controls, or [IMPL] of the program, applies only to hosts created after it.
+  a.program == b.program and sameControls(a.controls, b.controls)
+
+proc admits(def: HostGroupDef, x: Inst): bool =
+  def.admitsMember(
+    x.record.module, x.packagePin.isSome, signerKeyOf(x), @(x.record.artifact.hash)
   )
+
+proc presentMembers(st: State, name: string, besides: Inst): seq[Inst] =
+  ## [AMEND RUNTIME §5.3; G1477] Every member of host group `name` but `besides`: the
+  ## ready ones, those whose start was accepted, and those that are not gone yet.
+  for y in st.instances.values:
+    if y != besides and (
+      (y.activeHostGroup.isSome and y.activeHostGroup.get == name) or (
+        y.realization != nil and y.realization.hostGroup.isSome and
+        y.realization.hostGroup.get == name
+      )
+    ) and (
+      y.state in {msLoaded, msReady, msStopping} or y.attempt != nil or y.teardown != 0 or
+      y.realization != nil
+    ):
+      result.add(y)
+
+proc standingDef(st: State, name: string, besides: Inst): Opt[HostGroupDef] =
+  ## [G1477] The oldest definition that the present members of `name` stand on: the live
+  ## host's recorded one, or that of a start on its way. None when there is no member.
+  let g = st.liveGroupFor(name)
+  if g != nil and cast[uint](g) in st.liveGroupCreationDefs:
+    result = Opt.some(st.liveGroupCreationDefs.getOrDefault(cast[uint](g)))
+  for y in st.presentMembers(name, besides):
+    if y.attempt != nil and y.attempt.hostGroup.isSome and
+        y.attempt.hostGroup.get == name and
+        (result.isNone or y.attempt.groupDefSnapshot.revision < result.get.revision):
+      result = Opt.some(y.attempt.groupDefSnapshot)
+
+func stuck(y: Inst): bool =
+  ## [G1477] `y` runs no more and stays in its Module Host for as long as that lives: its
+  ## cleanup failed, nobody can say what became of it, or its forced release waits for
+  ## the other members.
+  y.realization != nil and y.teardown == 0 and
+    (y.realization.unresolved or y.realization.pendingForceRelease)
+
+proc groupRefusal(st: State, x: Inst, cur: HostGroupDef): Opt[string] =
+  ## [AMEND RUNTIME §5.3; G1477] Why `x` cannot join the host group `cur` as its members
+  ## are now, before anybody is asked.
+  let standing = st.standingDef(cur.name, x)
+  if standing.isNone:
+    return Opt.none(string)
+  let predates =
+    "running Module Host for host group " & cur.name &
+    " predates the group's current definition"
+  if not standing.get.sameHost(cur):
+    return Opt.some(predates)
+  if not standing.get.admits(x):
+    # A member that is still in the process and that nobody can be asked about.
+    for y in st.presentMembers(cur.name, x):
+      if y.stuck:
+        return Opt.some(predates & ", and its member " & y.id & " cannot leave it")
+      if y.state notin {msLoaded, msReady} or y.exec.isNone:
+        result = Opt.some("a member of host group " & cur.name & " is stopping")
 
 proc unconfirmed(st: State, locks: openArray[string]): seq[string] =
   ## The locks of `locks`, basenames, that are held, or whose file is missing: neither
@@ -4657,7 +4724,9 @@ proc startEval(
     return
   # Not one asked for an event's publisher, which waits for it and has others to
   # deliver to: each publishing thread asks for one at a time.
-  let open = not q.renewal and not q.delivery and q.consumer.isAdmissionConsumer
+  # Nor a member of a host group, whose answer another start waits for [G1477].
+  let open =
+    not q.renewal and not q.present and not q.delivery and q.consumer.isAdmissionConsumer
   if open and st.openEvalBusy >= st.limits.openEvalWorkers:
     # [SPEC TRANSPORT §8.6; IMPL] They keep some of the lane's workers busy, not
     # all: what waits, waits apart, and takes no one else's place.
@@ -6062,6 +6131,63 @@ proc selectConfig(st: State, x: Inst, pe: PendingExec): Opt[Opt[ValueRecord]] =
 
 proc decideExec(st: State, x: Inst, pe: PendingExec) {.gcsafe.}
 
+proc membersAnswered(st: State, pe: PendingExec, answers: openArray[AuthzAnswer]) =
+  ## [AMEND RUNTIME §5.3, §10.2; G1477] The fresh authorizations of the present members,
+  ## in the order of `pe.present`. A member that the authority no longer lets into the
+  ## group stops, whatever the others' answers are and whatever becomes of the start that
+  ## made us ask. No answer is not a no: that member goes on under the authorization it
+  ## has, and the start is refused.
+  for i in 0 ..< pe.present.len:
+    let y = pe.present[i].inst
+    if y.current != pe.present[i].token or y.state notin {msLoaded, msReady}:
+      continue
+    let a = answers[i]
+    if a.outcome in {azEvaluationFailed, azRefused}:
+      continue
+    if a.allows and (
+      y.installed.isNone or a.keepsInstalled(y.installed.get, st.profile)
+    ):
+      pe.present[i].allowed = true
+      pe.present[i].answer = a
+    else:
+      st.stopForAuthority(y, fkAuthorityRevoked)
+
+proc askAgain(st: State, x: Inst, pe: PendingExec) =
+  ## [AMEND RUNTIME §5.3; CAP-0343; G1477] One of the answers came before a change of the
+  ## authority or of the definition, and another after it: none of them is used.
+  if pe.cancelled or x.pendingExec != pe:
+    return
+  inc pe.decidedAgain
+  if pe.decidedAgain >= MaxPasses:
+    const why = "the decisions on the members of its host group kept going stale"
+    x.pendingExec = nil
+    st.blockedBy(x, fkOther, why)
+    pe.answerExec(ecNotReady, why)
+    return
+  pe.soloFallbackTried = false
+  st.decideExec(x, pe)
+
+proc moveGroup(st: State, x: Inst, pe: PendingExec, cur: HostGroupDef) =
+  ## [AMEND RUNTIME §5.3; G1477] `x`, which only `cur` admits, joins: the group stands on
+  ## `cur` from now on, and every member on its fresh authorization.
+  let g = st.liveGroupFor(cur.name)
+  if g != nil:
+    st.liveGroupCreationDefs[cast[uint](g)] = cur
+  let (wall, mono) = (st.wallNow, st.monoNow)
+  for y in st.presentMembers(cur.name, x):
+    y.activeGroupDefRev = cur.revision
+    if y.attempt != nil:
+      y.attempt.groupDefRev = cur.revision
+      y.attempt.groupDefSnapshot = cur
+    for m in pe.present:
+      if m.inst == y and m.token == y.current and m.allowed:
+        discard y.exec.get.renewed(m.answer, st.gen, wall, mono)
+        # A renewal that was asked before the change no longer counts.
+        inc y.execSerial
+    # What a later renewal asks for. Each has one: `groupRefusal` let nobody join beside a
+    # present member without an authorization, and nothing waited since.
+    y.exec.get.request.groupDefRev = cur.revision
+
 proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
   ## [SPEC RUNTIME §3.6, §9.3; C17; AMEND RUNTIME §5.3; C3-C2, C3-C3] The
   ## execution decision for an accepted start or recovery.
@@ -6076,6 +6202,7 @@ proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
     return
   var effectiveAnswer = a
   var useGroup = pe.hostGroup.len > 0
+  var newcomer = false ## only the current definition admits `x`, not the members'
   if useGroup and not effectiveAnswer.allows:
     # [AMEND CA §3, RUNTIME §5.3; C3-C3] Solo fallback when allowed by the
     # group's definition:
@@ -6144,19 +6271,31 @@ proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
       pe.soloFallbackTried = false
       st.decideExec(x, pe)
       return
-    let liveG = st.liveGroupFor(cur.name)
-    if not st.groupCreationAllows(liveG, cur, x):
-      st.blockedBy(
-        x,
-        fkOther,
-        "running Module Host for host group " & cur.name &
-          " predates the group's current definition",
-      )
-      pe.answerExec(
-        ecNotReady,
-        "running Module Host for host group " & cur.name &
-          " predates the group's current definition",
-      )
+    var refused = st.groupRefusal(x, cur)
+    let standing = st.standingDef(cur.name, x)
+    newcomer = standing.isSome and not standing.get.admits(x)
+    if newcomer and refused.isNone:
+      # [AMEND RUNTIME §5.3; G1477] Every present member needs an authorization
+      # evaluated at the current definition.
+      for y in st.presentMembers(cur.name, x):
+        if y.activeGroupDefRev == cur.revision:
+          continue
+        var asked = false
+        for m in pe.present:
+          if m.inst == y and m.token == y.current:
+            asked = true
+            if not m.allowed:
+              refused = Opt.some(
+                "the authorization of a member of host group " & cur.name &
+                  " could not be asked for again"
+              )
+        if not asked:
+          x.pendingExec = pe
+          st.askAgain(x, pe)
+          return
+    if refused.isSome:
+      st.blockedBy(x, fkOther, refused.get)
+      pe.answerExec(ecNotReady, refused.get)
       return
     if st.profiled:
       if not controlsCovered(st.profile, x.settings.permissions, cur.controls) or
@@ -6208,6 +6347,7 @@ proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
     deadline: getMonoTime() + st.cfg.startupDeadline,
     waiters: waiters,
     selected: selected,
+    decidedAgain: pe.decidedAgain,
   )
   if useGroup:
     at.hostGroup = Opt.some(pe.hostGroup)
@@ -6225,6 +6365,8 @@ proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
       w.reply.answerError(refused.get.code, refused.get.message)
     return
   if useGroup:
+    if newcomer:
+      st.moveGroup(x, pe, pe.groupDefSnapshot)
     x.activeHostGroup = Opt.some(pe.hostGroup)
     x.lastHostGroup = Opt.some(pe.hostGroup)
     x.activeGroupDefRev = pe.groupDefRev
@@ -6533,27 +6675,17 @@ proc decideExec(st: State, x: Inst, pe: PendingExec) =
   pe.groupDefRev = 0
   pe.allowSoloFallback = false
   pe.reqBytes.setLen(0)
+  pe.present.setLen(0)
   if not pe.soloFallbackTried:
     let grpOpt = st.resolveTargetGroup(x)
     if grpOpt.isSome:
       let gdef = grpOpt.get
-      # [AMEND RUNTIME §5.3; Rule 6] An instance added by a definition change
-      # MUST NOT join a Module Host created before the change.
-      let liveG = st.liveGroupFor(gdef.name)
-      if not st.groupCreationAllows(liveG, gdef, x):
+      let refusal = st.groupRefusal(x, gdef)
+      if refusal.isSome:
         if x.pendingExec == pe:
           x.pendingExec = nil
-        st.blockedBy(
-          x,
-          fkOther,
-          "running Module Host for host group " & gdef.name &
-            " predates the group's current definition",
-        )
-        pe.answerExec(
-          ecNotReady,
-          "running Module Host for host group " & gdef.name &
-            " predates the group's current definition",
-        )
+        st.blockedBy(x, fkOther, refusal.get)
+        pe.answerExec(ecNotReady, refusal.get)
         return
       if st.profiled and
           not controlsCovered(st.profile, x.settings.permissions, gdef.controls):
@@ -6576,6 +6708,14 @@ proc decideExec(st: State, x: Inst, pe: PendingExec) =
       pe.groupDefRev = gdef.revision
       pe.groupDefSnapshot = gdef
       pe.allowSoloFallback = gdef.allowSoloFallback
+      let standing = st.standingDef(gdef.name, x)
+      if standing.isSome and not standing.get.admits(x):
+        # [AMEND RUNTIME §5.3; G1477] Only the changed definition admits `x`: every
+        # present member is asked about again, together with it, but for one that was
+        # let in under this definition already.
+        for y in st.presentMembers(gdef.name, x):
+          if y.activeGroupDefRev != gdef.revision:
+            pe.present.add(MemberAnswer(inst: y, token: y.current))
   x.pendingExec = pe
   var q = AuthzRequest(
     action: aaExecute,
@@ -6605,10 +6745,33 @@ proc decideExec(st: State, x: Inst, pe: PendingExec) =
     let enc = encodeRequest(q, st.runtimeId)
     if enc.isOk:
       pe.reqBytes = enc.get
+  var reqs = @[q]
+  for m in pe.present:
+    var mq = m.inst.exec.get.request
+    mq.present = true
+    mq.groupDefRev = pe.groupDefRev
+    reqs.add(mq)
+  pe.askedAt = (st.gen, st.invalidations)
   st.decideDetached(
-    @[q],
+    reqs,
     proc(got: seq[AuthzAnswer]) =
-      st.executeDecided(x, pe, got[0]),
+      if pe.present.len == 0:
+        st.executeDecided(x, pe, got[0])
+        return
+      # A single answer is judged as it comes (`isStale`, `takeEval`); these wait for each
+      # other.
+      if pe.askedAt != (st.gen, st.invalidations):
+        st.askAgain(x, pe)
+        return
+      var answers = got
+      for a in answers.mitems:
+        if a.outcome == azAllow and a.validUntil.isSome and
+            st.wallNow >= a.validUntil.get:
+          # [CAP-0260, CAP-0342] expired before it could be used: no answer
+          a.outcome = azEvaluationFailed
+          a.reason = "the decision expired before it was used"
+      st.membersAnswered(pe, answers.toOpenArray(1, answers.high))
+      st.executeDecided(x, pe, answers[0]),
     proc() =
       st.cancelExec(x, pe),
   )
@@ -18458,8 +18621,13 @@ proc handle(st: State, q: Request) {.gcsafe.} =
         status.hostPid = int(groupPid(liveG))
         let gKey = cast[uint](liveG)
         if gKey in st.liveGroupCreationDefs:
-          status.hostCreationRevision =
-            st.liveGroupCreationDefs.getOrDefault(gKey).revision
+          let standing = st.liveGroupCreationDefs.getOrDefault(gKey)
+          status.standingRevision = standing.revision
+          if defOpt.isSome and defOpt.get.revision != standing.revision:
+            status.needsNewHost = not standing.sameHost(defOpt.get)
+            for y in st.presentMembers(q.hostGroupName, nil):
+              if y.stuck:
+                status.needsNewHost = true
       var memberList: seq[HostGroupMemberStatus]
       var managedSet = initHashSet[string]()
       for x in st.instances.values:
@@ -19146,6 +19314,34 @@ proc hostEnded(st: State, h: Host, e: HostEndNote) =
   if x.realization != nil:
     st.hostFailed(x, f)
 
+proc overtaken(a: Attempt, phase: Opt[FailedPhase]): bool =
+  ## [AMEND RUNTIME §5.3; G1477] The Loader refused `a` because its group's definition
+  ## changed after the start was accepted. Only the Loader knows: a module may also fail by
+  ## itself while the definition changes.
+  phase == Opt.some(fpGroupMoved) and a.hostGroup.isSome and not a.cancelled and
+    not a.expired and not a.failed and a.inst.state == msLoaded and
+    a.decidedAgain + 1 < MaxPasses
+
+proc startAgain(st: State, a: Attempt, waiters: sink seq[Waiter]) =
+  ## [G1477] The ended attempt `a` is followed by another one, decided from the top, for
+  ## its `waiters`: they get the answer of that one. [SPEC RUNTIME §3.4] `x` is in
+  ## `error` in between, as after any attempt that failed, and nothing is left to clean.
+  let x = a.inst
+  let pe = PendingExec(waiters: waiters, decidedAgain: a.decidedAgain + 1)
+  st.finishAttempt(a)
+  if x.state != msError or x.attempt != nil or x.pendingExec != nil or
+      x.intent != inRequested:
+    pe.answerExec(ecNotReady, "the module instance can no longer start")
+    return
+  st.diagnose(
+    "host group " & a.hostGroup.get & " changed while " & x.id &
+      " was starting: its start is decided again"
+  )
+  if x.packagePin.isSome:
+    st.startWithHandoff(x, pe)
+  else:
+    st.decideExec(x, pe)
+
 proc realized(st: State, a: Attempt, reply: LoaderReply) =
   ## [SPEC LOADER §6, §7; RUNTIME §3.4; plan §2.6-§2.8] `realize` returned:
   ## the inbound entry is withdrawn with the phase the Loader wrote in it; an
@@ -19206,7 +19402,11 @@ proc realized(st: State, a: Attempt, reply: LoaderReply) =
         retainGroup(g)
         x.formerGroupHosts.add(g)
       let gKey = cast[uint](g)
-      if gKey notin st.liveGroupCreationDefs:
+      if gKey notin st.liveGroupCreationDefs or
+          a.groupDefSnapshot.revision <
+          st.liveGroupCreationDefs.getOrDefault(gKey).revision:
+        # [G1477] The oldest that a member stands on: two starts that one host serves
+        # may answer in the other order.
         st.liveGroupCreationDefs[gKey] = a.groupDefSnapshot
       let actualLock = groupLockName(g)
       if actualLock.len > 0 and actualLock notin x.groupLocks:
@@ -19223,8 +19423,23 @@ proc realized(st: State, a: Attempt, reply: LoaderReply) =
       v.initCommitment = Opt.some(c.commitment)
     st.adoptRealization(a, v)
   of lrError:
-    st.failAttempt(a, classify(reply.error, phase), said)
-    st.finishAttempt(a)
+    if a.overtaken(phase):
+      # [G1477] Taken out first: `failAttempt` answers those that it finds.
+      let waiters = move(a.waiters)
+      a.waiters = @[]
+      # What it was started under is void since the change (RUN-A007): no fault of the
+      # module, which a supervisor would count.
+      st.failAttempt(
+        a,
+        Failure(
+          kind: fkAuthorityRevoked,
+          reason: "its host group's definition changed before it was placed",
+        ),
+      )
+      st.startAgain(a, waiters)
+    else:
+      st.failAttempt(a, classify(reply.error, phase), said)
+      st.finishAttempt(a)
   of lrFailedRecord:
     # [plan §2.5] Defensive: the engine never sends `realize` for an instance
     # whose realization it holds. The record is kept `current` and released.

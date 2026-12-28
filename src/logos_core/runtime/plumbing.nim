@@ -127,6 +127,8 @@ when defined(lcnTestHooks):
         ## the Loader's work done, its reply lost: MODULE_ERROR instead
       stall*: set[LoaderMethod]
         ## the Loader's work done, its reply held until `releaseStall`
+      hold*: set[LoaderMethod]
+        ## [G1477] held until `releaseStall` before the Loader gets the call
 
     LoaderFaultBoxObj = object
       lock: Lock
@@ -155,6 +157,7 @@ when defined(lcnTestHooks):
       b.faults.failInvocation = b.faults.failInvocation + f.failInvocation
       b.faults.loseReply = b.faults.loseReply + f.loseReply
       b.faults.stall = b.faults.stall + f.stall
+      b.faults.hold = b.faults.hold + f.hold
 
   proc takeFaults*(b: LoaderFaultBox, m: LoaderMethod): LoaderFaults =
     ## The faults for one call of `m`, each taken; `reportFailure` unused.
@@ -164,6 +167,7 @@ when defined(lcnTestHooks):
         (addr b.faults.failInvocation, addr result.failInvocation),
         (addr b.faults.loseReply, addr result.loseReply),
         (addr b.faults.stall, addr result.stall),
+        (addr b.faults.hold, addr result.hold),
       ]:
         if m in have[]:
           take[].incl(m)
@@ -568,7 +572,13 @@ type
     definitionRevision*: uint64
     hostAlive*: bool
     hostGeneration*: uint64
-    hostCreationRevision*: uint64
+    standingRevision*: uint64
+      ## of the definition that the live host's members stand on: the one it was created
+      ## with, or the last one under which it took a new member [G1477]
+    needsNewHost*: bool
+      ## [G1477] a start that only a change of the definition admits cannot join the live
+      ## host, now or later: the current definition has other controls or another program, or
+      ## a member that runs no more cannot leave the host
     hostPid*: int
     members*: seq[HostGroupMemberStatus]
     managedInstances*: seq[string]
