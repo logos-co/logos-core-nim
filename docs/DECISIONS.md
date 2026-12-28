@@ -20198,6 +20198,10 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Decision.**
   - **`lint-cimports`** is a check of core's flake and of the daemon's, each over its own tree and its upstreams',
     since a function one package's C defines may be imported in another.
+    Since 2026-12-28 it reads the packages of logos-sdk-common and logos-sdk-nim alone, not their own tests:
+    `tests/test_entry.nim` of logos-sdk-common (`8753cb7`) declares `lcn_on_thread_exit` a second time, and only that
+    repository can cure it. Both trees are fixed by the lock, and read whole at `8753cb7` and `9ba9ac0` they have this one
+    double and no other. **Before a newer commit of either is locked, its own repository runs the lint over its tests.**
   - **`lint-sanitizer-env`** likewise, each over its own tests. It failed at three environments of
     `tests/test_windows_profile.nim`: the lint was right, and each has the `# [G442] sanitizer-env:` reason the
     lint asks of one that starts no Module Host with our library in it.

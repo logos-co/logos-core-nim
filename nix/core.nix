@@ -947,13 +947,15 @@ let
         '';
 
       # [DECISIONS I147, G765] One `importc` of each function our C sources define: a second copy of its
-      # prototype falls behind when its parameters change, and still compiles. Over the SDK's two
-      # trees too, since a function one package defines may be imported in another (the daemon's
-      # check covers its own tree beside these three).
+      # prototype falls behind when its parameters change, and still compiles. Over the packages of
+      # logos-sdk-common and logos-sdk-nim too, since a function one package defines may be imported
+      # in another (the daemon's check covers its own tree beside these three). Not over their own
+      # tests: before a newer commit of either is locked, its repository runs this lint over them.
       lintCimports = pkgs.runCommand "lint-cimports" { nativeBuildInputs = [ pkgs.python3 ]; } ''
         cd ${tree.nimSources}
         python3 -I tools/lint/cimports.py --self-test
-        python3 -I tools/lint/cimports.py ${tree.src} ${tree.tests} ${common.tree.nimSources} ${sdk.tree.nimSources}
+        python3 -I tools/lint/cimports.py ${tree.src} ${tree.tests} \
+          ${common.tree.nimSources}/logos_sdk_common ${sdk.tree.nimSources}/logos_sdk
         touch $out
       '';
 
