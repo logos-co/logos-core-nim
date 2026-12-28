@@ -827,8 +827,12 @@ suite "run.transfer: a replacement instance filled by move (I96; RUNTIME l.3411-
       let base = freshBase()
       writeHosted(base, inStopped, soloHosted = true)
       let lock = lockPath(base / "work", "a")
-      createDir(base / "work" / "hosts")
-      writeFile(lock, "")
+      # What a start leaves: the lock, held by nobody, in a folder of this user alone,
+      # also where the folders above it are open to others.
+      let (made, started) = takeHostLock(base / "work", "a")
+      check made == loTaken
+      closeLock(started)
+      check fileExists(lock)
       var e = openAt(base)
       check e.boot(@[]).isOk
       let (_, rc) = e.startClient("c")
