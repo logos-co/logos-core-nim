@@ -49,7 +49,7 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}-${{ github.event_name }}-${{ inputs.level }}-${{ inputs.kind }}-${{ inputs.group }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 jobs:
   plan:
@@ -71,21 +71,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
-          LEVEL: ${{ inputs.level || (github.event_name == 'schedule' && 'nightly') || 'push' }}
-          KIND: ${{ inputs.kind || 'all' }}
+          LEVEL: ${{ inputs.level }}
+          KIND: ${{ inputs.kind }}
           GROUP: ${{ inputs.group }}
         run: |
           python3 -I tools/ci/plan.py --self-test
-          nightlies="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=schedule&branch=master&status=completed&per_page=20"
-          last=$(gh api "$nightlies" -q '[.workflow_runs[]|select(.conclusion=="success" or .conclusion=="failure")][0]|select(.)|"\(.head_sha) \(.conclusion) \(.html_url)"' || true)
-          echo "the last finished nightly: ${last:-not known}"
-          read -r sha conclusion url <<<"$last" || true
-          if [ "$EVENT" = schedule ] && [ "$sha" = "$GITHUB_SHA" ]; then
-            LEVEL=none
-          elif [ "$conclusion" = failure ]; then
-            echo "::warning::the last nightly was red, on ${sha:0:8}: $url"
-          fi
-          python3 -I tools/ci/plan.py plan "$LEVEL" "$KIND" "$GROUP" | tee -a "$GITHUB_OUTPUT"
+          python3 -I tools/ci/plan.py choose
 
   nix:
     needs: plan
@@ -132,7 +123,7 @@ jobs:
           fi
 
       - name: Evaluate every flake output
-        if: matrix.group == 'orc-spec' && matrix.shard == 1
+        if: contains(matrix.steps, 'evaluate')
         run: nix flake check --no-build
 
       # A shard with a head (flake.nix `ciLayout.<label>.head`, "" for none) builds it with one
@@ -229,7 +220,7 @@ jobs:
       # cache of ~/.nimble: a runner starts empty, so nothing an earlier run fetched or installed
       # decides this run's lock or packages.
       - name: nimble.lock matches logos_core.nimble
-        if: matrix.group == 'live' || (matrix.group == 'test' && matrix.shard == 1)
+        if: contains(matrix.steps, 'lock')
         run: |
           nix develop -c python3 -I tools/ci/lock_check.py --self-test
           nix develop -c python3 -I tools/ci/lock_check.py
@@ -268,10 +259,11 @@ jobs:
           cat /sys/kernel/security/lsm 2>/dev/null && echo || echo "lsm list not readable"
           echo "LCN_SANDBOX_LIVE_REQUIRED=1" >> "$GITHUB_ENV"
 
+      # The live case of test_package_selection waits for the night: that suite alone takes half an hour.
       - name: The sandbox's live cases (G999)
-        if: matrix.group == 'live'
+        if: contains(matrix.steps, 'live')
         run: |
-          for suite in test_sandbox test_loader; do
+          for suite in test_sandbox test_loader test_host_channels; do
             nix develop -c nim c -r --mm:orc --outdir:build/tests/orc "tests/$suite.nim"
           done
 
@@ -284,7 +276,7 @@ jobs:
       # elsewhere the test is skipped. In this job because the nix job's dev shell has no Nim
       # dependencies.
       - name: Peer check against another user's listener (G129)
-        if: matrix.group == 'live'
+        if: contains(matrix.steps, 'peer')
         run: |
           sudo useradd --system --no-create-home lcnpeer
           echo "$USER ALL=(lcnpeer) NOPASSWD: ALL" | sudo tee /etc/sudoers.d/lcnpeer
@@ -338,16 +330,16 @@ jobs:
         run: ./tools/ci/windows.ps1 setup
 
       - name: nimble build
-        if: matrix.group == 'test' && matrix.shard == 1
+        if: contains(matrix.steps, 'build')
         run: ./tools/ci/windows.ps1 build
 
       - name: Windows probes (informational)
-        if: matrix.shard == 1
+        if: contains(matrix.steps, 'probes')
         continue-on-error: true
         run: ./tools/ci/windows.ps1 probe
 
       - name: Keep the probes' facts
-        if: matrix.shard == 1 && always()
+        if: contains(matrix.steps, 'probes') && always()
         uses: actions/upload-artifact@v4
         with:
           name: winprobe-facts-${{ matrix.os }}

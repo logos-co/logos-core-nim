@@ -21769,14 +21769,22 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Decision:**
   - **`.github/ci-matrix.json` lists every job once, with one level.** `push`: orc on Linux x86_64 and macOS with the lints and
     spec gates, Windows, and the Nimble job `live`. `nightly`: everything else. `full` is both.
-  - **`live` keeps what only the Nimble path tests:** the lock and the installs, the sandbox's live cases (G999) and the peer
-    check against another user's listener (G129).
+  - **`live` keeps what only the Nimble path tests:** the lock and the installs, the sandbox's live cases (G999) in `test_sandbox`,
+    `test_loader` and `test_host_channels`, and the peer check against another user's listener (G129). At night only: the live
+    case of `test_package_selection`, which takes half an hour alone, macOS's lock check, and the cases that need macOS's
+    sandbox, since a Nix build there runs inside one. As before, a case that finds no sandbox on macOS is skipped.
+  - **Steps that one shard runs for all** (the evaluation, the lock check, the live cases, the peer check, the Windows build, the
+    probes) are named in the table. The self-test wants each once on each of its systems.
   - **The nightly runs on master's newest commit,** unless a nightly has finished on it. Every job in it counts: there is no
-    `continue-on-error` any more. The next push's `plan` job shows a warning when the last nightly was red.
+    `continue-on-error` any more. A job that a slow runner stopped is cleared by running it again in the same run.
+  - **A push's `plan` job warns** when the last nightly was red, and when a commit older than a day and a half has had none.
+    `tools/ci/plan.py nightly <owner/repository>` says the same before a push.
+  - **When GitHub does not say which nightly was the last, the nightly runs.** Only a push stops an older run of its kind.
   - **On demand:** `gh workflow run ci.yml -f level=full`, and `-f kind=` or `-f group=` for a part.
   - **`complete (<level>)` is the job to look for:** it is green only when each kind of job that `plan` listed ended with
     success. A run narrowed to a part says `complete (part)`, a nightly with nothing new `complete (none)`.
-  - **A release needs `complete (push)` and `complete (nightly)`, or `complete (full)`, on its commit.**
+  - **A release needs `complete (push)` and `complete (nightly)`, or `complete (full)`, on its commit,** from a run of a push, the
+    schedule or on demand (a pull request's run tests the merge). The same holds for each commit of our own packages that it locks.
 - **What it costs:** of the last 32 finished runs 20 had a red job, and in 12 of them only jobs that are now nightly were red. Such
   a fault shows up to a day later; the affected suites still run under the sanitizers before a push, on our own machines.
 - **Tests:** `tools/ci/plan.py --self-test`, which each run's `plan` job starts with; each Nix job compares its shard count with
