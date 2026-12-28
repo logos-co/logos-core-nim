@@ -41,8 +41,6 @@ ONCE = {
 }
 # The groups that the jobs know; the Nix job compares its own with flake.nix.
 GROUPS = {"nimble": ("live", "test", "test_refc"), "windows": ("test", "probes")}
-# GitHub's list of a run's jobs has pages of 100, and `plan` and `complete` stand in it too.
-MOST = 98
 
 
 def load():
@@ -74,8 +72,6 @@ def faults(table):
     want = sorted((step, kind, system, level) for step, (kind, on) in ONCE.items() for system, level in on.items())
     if steps != want:
         out.append(f"the steps of first shards are {steps}, not {want}")
-    if sum(row.get("of", 1) for rows in table.values() for row in rows) > MOST:
-        out.append(f"more than {MOST} jobs: last_nightly reads one page of a run's jobs")
     return out
 
 
@@ -114,17 +110,28 @@ def verdict(needs):
     return bad
 
 
+def jobs_of(get, repository, run):
+    """A run's jobs, in small pages: for a run of 78 jobs GitHub answers one page of 100 with HTTP 502."""
+    page, seen = 1, 0
+    while True:
+        answer = get(f"repos/{repository}/actions/runs/{run}/jobs?per_page=20&page={page}")
+        yield from answer["jobs"]
+        page, seen = page + 1, seen + len(answer["jobs"])
+        if not answer["jobs"] or seen >= answer["total_count"]:
+            return
+
+
 def last_nightly(get, repository):
     """The newest finished nightly on master as (commit, green, url), or None. `get` asks GitHub's API.
 
     Finished is a run whose job `complete (nightly)` or `complete (full)` ran. The run's own result does not
     do: a night with nothing new ends green too, as `complete (none)`. A red job that is run again counts
     with its new result."""
-    runs = get(f"repos/{repository}/actions/workflows/ci.yml/runs?branch=master&status=completed&per_page=100")
-    for run in runs["workflow_runs"]:
-        if run["event"] not in ("schedule", "workflow_dispatch"):
-            continue
-        for job in get(f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]:
+    runs = [run for event in ("schedule", "workflow_dispatch") for run in get(
+        f"repos/{repository}/actions/workflows/ci.yml/runs?branch=master&status=completed&event={event}&per_page=30"
+    )["workflow_runs"]]
+    for run in sorted(runs, key=lambda run: -run["id"]):
+        for job in jobs_of(get, repository, run["id"]):
             if job["name"] in ("complete (nightly)", "complete (full)") and job["conclusion"] in ("success", "failure"):
                 return run["head_sha"], job["conclusion"] == "success", run["html_url"]
     return None
@@ -147,10 +154,11 @@ def nightly_faults(get, repository, now, last):
 
 
 def ask_github(path):
-    done = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
-    if done.returncode:
-        raise OSError(" ".join(done.stderr.split())[:200])
-    return json.loads(done.stdout)
+    for _ in range(3):  # its server errors pass
+        done = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
+        if not done.returncode:
+            return json.loads(done.stdout)
+    raise OSError(" ".join(done.stderr.split())[:200])
 
 
 def choose(env, get, now):
@@ -181,11 +189,13 @@ def self_test_nightlies():
                 assert "created=%3C2026-01-08T12:00:00Z" in path, path
                 return {"workflow_runs": [{"head_sha": "old"}] if status else []}
             if "/workflows/" in path:
-                return {"workflow_runs": [{"id": i, "event": e, "head_sha": s, "html_url": "url"}
-                                          for i, (e, s, _, _) in enumerate(runs)]}
+                return {"workflow_runs": [{"id": len(runs) - i, "head_sha": s, "html_url": "url"}
+                                          for i, (e, s, _, _) in enumerate(runs) if f"event={e}&" in path]}
             if "/runs/" in path:
-                _, _, name, conclusion = runs[int(path.split("/runs/")[1].split("/")[0])]
-                return {"jobs": [{"name": name, "conclusion": conclusion}]}
+                _, _, name, conclusion = runs[len(runs) - int(path.split("/runs/")[1].split("/")[0])]
+                jobs = [{"name": f"job {i}", "conclusion": "success"} for i in range(69)]
+                jobs, page = [*jobs, {"name": name, "conclusion": conclusion}], int(path.split("&page=")[1])
+                return {"total_count": 70, "jobs": jobs[20 * page - 20:20 * page]}
             assert path.endswith("/compare/a...old") or path.endswith("/compare/b...old"), path
             return {"status": status}
         return get
@@ -238,7 +248,6 @@ def self_test():
                    "nimble": [{**lock, "first": ["live", "peer"]}, *table["nimble"][1:]]}), "a step in another kind of job"
     assert faults({**table, "nix": [{**row, "level": "nightly"}, *table["nix"][1:]]}), "a step at another level"
     assert faults({**table, "windows": [{**table["windows"][0], "group": "tests"}, *table["windows"][1:]]})
-    assert faults({**table, "nix": [{**row, "of": MOST}, *table["nix"][1:]]}), "more jobs than a page"
     text = (pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml").read_text()
     for step, (kind, _) in ONCE.items():
         job = re.split(r"\n  [a-z]+:\n", text.split(f"\n  {kind}:\n")[1])[0]
