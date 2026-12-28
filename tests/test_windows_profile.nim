@@ -655,6 +655,23 @@ when defined(windows):
           if linked.isErr:
             check named & " is a reparse point" in linked.error.msg
           check runCmdOk("subst " & letter & " /D")
+        # Letters whose folder is gone, the second by way of the first: refused at once.
+        let gone = work / "gone"
+        createDir(gone)
+        createDir(gone / "b")
+        check runCmdOk("subst " & letter & " " & quoteShell(gone))
+        check runCmdOk("subst " & second & " " & letter & "\\b")
+        removeDir(gone)
+        for lost in [letter, second]:
+          checkpoint(lost)
+          check checkEndpointBase(lost & "\\c").isErr
+          var why: array[512, char]
+          let r =
+            winCheckAncestors(cstring(lost & "\\c"), 1, addr why[0], cint(why.len))
+          check r < 0
+          check lost & "\\: cannot open ancestor" in $cast[cstring](addr why[0])
+        check runCmdOk("subst " & second & " /D")
+        check runCmdOk("subst " & letter & " /D")
         # A letter for a whole drive names its root.
         check runCmdOk("subst " & letter & " " & epBase[0 .. 1] & "\\")
         check checkEndpointBase(letter & epBase[2 .. ^1]).isOk
