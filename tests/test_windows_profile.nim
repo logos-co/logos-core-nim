@@ -698,9 +698,31 @@ when defined(windows):
         let select = "select vdisk file=\"" & disk & "\""
         # A run that is killed here leaves the drive, until a restart or `detach vdisk`.
         defer:
-          discard diskpart(select, "detach vdisk")
+          # Once, on a GitHub machine, the disk service called the disk "already detached"
+          # while its letter was there and its file in use. Why is not known. So the service
+          # looks for disks first, and if the letter stays, the system is asked without it.
+          let limit = getMonoTime() + initDuration(seconds = 30)
+          while true:
+            discard diskpart("rescan", select, "detach vdisk")
+            if dirExists(letter & "\\"):
+              echo "the disk service left the drive there"
+              discard execCmdEx(
+                quoteShellCommand(
+                  [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Dismount-DiskImage -ImagePath '" & disk & "'",
+                  ]
+                )
+              )
+            # No exception here: it would hide what the test itself found.
+            if (not dirExists(letter & "\\") and tryRemoveFile(disk)) or
+                getMonoTime() > limit:
+              break
+            sleep(500)
           check not dirExists(letter & "\\")
-          removeFile(disk)
+          check not fileExists(disk)
         let made = diskpart(
           "create vdisk file=\"" & disk & "\" maximum=200 type=expandable",
           select,
