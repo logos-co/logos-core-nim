@@ -21721,6 +21721,45 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   `tests/probe/host.c` through `tests/run-leg.sh`.
 - **Status:** built 2026-12-02 (logos-sdk-cpp `4e4d3b2`, `8f38e93`); accepted by planning the same day at `111c272`.
 
+### G1473 — On Windows, a library that a thread has registered with stays loaded, and a thread's end runs from mcfgthread's list too
+- **Kind:** IMPL (from the review of the thread-end fix, 2026-12-27) · **Specs:** RUNTIME l.370 (a direct
+  binding's code is never unmapped while its process runs) · On G612; as G792 does for C++ modules.
+- **What was wrong, twice, both in common's `base/thread_exit.c`:**
+  - **A `std::thread` that used the library ended the process.** The release of a thread's tables hung on a fiber-local slot,
+    whose callback Windows runs when it tells the libraries that the thread ends. With GCC 16 (mcfgthread 2.5.1) the
+    thread-local storage of a `std::thread` is gone before that, at the end of the thread's own function: the callback read
+    freed storage. GCC 14 (mcfgthread 2.1.1) takes it down later and does not show it. MinGW with winpthreads does not either.
+  - **A host that frees the library while a thread that used it lives** ended the process at that thread's end: the slot holds
+    the address of a function of the library.
+- **Decision:**
+  - **The function is on mcfgthread's own list as well** (`__MCF_cxa_thread_atexit`), which runs before the storage goes. The
+    slot holds the function until it has run, so whichever comes first runs it, once. The slot's callback stays: on a thread
+    that Windows started it comes first, and without the loader's lock.
+  - **The library is pinned at a thread's first registration.** If the pin fails, the registration fails, as it does when there
+    is no slot. The pin comes before the slot's one-time initialization and not in it: it may take the loader's lock, which a
+    thread that ends holds while it waits for that initialization.
+  - **A thread that enters again after its release** (from the destructor of a C++ `thread_local`) counts as new, and gives its
+    tables and its allocator region back a second time.
+    - **One order is left:** on Linux and macOS, on a thread that this library's Nim started, a destructor made after the thread's
+      first use runs between Nim's own handler and ours. What it loads stays until the process ends. No case is known.
+- **Read and run, for the list:** the unload of another library takes only that library's own entries off the list
+  (`__MCF_cxa_finalize`, mcfgthread 2.1.1 and 2.5.1), so it does not run the function early.
+- **Extent:** the first fault is that of programs built with a GCC whose thread runtime is mcfgthread 2.5.1, as our Windows
+  programs are. The pin is in every Windows build, with any compiler. The second release is in the builds for the other
+  systems too, but for the one order above. Core itself never unloads a library.
+- **What the pin costs a host that does:** the library's file stays held until the process ends. Windows refuses to delete it, to
+  open it for writing and to put another file in its place; it can be renamed, and then its old name is free (run on Windows 11).
+  Nothing of ours is such a host: core maps a private copy of a module and never the installed file, and neither core, the Qt
+  host nor the desktop app frees a library that uses the common package before its process ends.
+- **Tests:** common's `tests/windows/thread_end.cpp`, nine rows with GCC 16 and GCC 14 on Windows 11, and its own workflow, which
+  builds them on Linux and runs them on a Windows runner; `test_entry` for the second release on the other systems, where a thread
+  can have several exit functions. Without the list the third row ends with an access violation (GCC 16), without the pin the last
+  two do (both compilers).
+  By hand: the process's first registration under the loader's lock passes with both. The workflow ran on GitHub for the first time
+  on 2026-12-27 (run 52097688402): nine of nine rows on `windows-2025`; common's own run on that commit (52097688360) is green too.
+- **Status:** built 2026-12-27 (logos-sdk-common `0fc75f1`, `9783d45`, `04964b4`, `8753cb7`); accepted (planning, 2026-12-27,
+  after its second review); published with logos-sdk-common `8753cb7`.
+
 ### G793 — The C++ SDK: a lane that cannot start every worker is not created
 - **Kind:** IMPL (review item F6) · **Specs:** none.
 - **What was wrong:** the creation failed, and the workers that had started were destroyed without being joined,
@@ -23619,6 +23658,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1464 | On Windows a library loads below any folder name, and a failed load says why | IMPL | 12 |
 | G1465 | A member of a start that had not ended waits for each group's Module Host that still runs | GAP | 10 |
 | G1466 | The delete right on a volume's own root is no obstacle | IMPL | 12 |
+| G1473 | On Windows, a library that a thread has registered with stays loaded | IMPL | 12 |
 
 ---
 
