@@ -21,6 +21,8 @@ import logos_sdk_common/base/[parentwatch, testhooks]
 import ../transport/io/peercred
 import ../transport/tls/[engine, params, signing, trust]
 import ./[carrier, leg, listener_core]
+when defined(lcnTestHooks):
+  from ../transport/tls/stream import setRefusedPauseForTests
 
 const TestKey = defined(logosTestSigning) and defined(lcnTestHooks)
 
@@ -49,6 +51,9 @@ const
     ## [G1433; lcnTestHooks builds only] what an orderly end leaves in the control
     ## channel: `half`, the beginning of a message; `held`, another process that has the
     ## channel's end; `written`, one that also goes on writing there (POSIX)
+  RefusedVar* = "LCN_REMOTE_TEST_REFUSED_MS"
+    ## [G1433; lcnTestHooks builds only] how long the listener waits after each moment from
+    ## which a peer can know that it was refused (`setRefusedPauseForTests`)
 
 type
   Phase = enum
@@ -204,6 +209,7 @@ proc listen(r: Remote, m: LcnRchListen) =
     let verdictMs = millisIn(VerdictVar)
     if verdictMs > 0:
       r.core.verdictWaitMs = verdictMs
+    setRefusedPauseForTests(tlsServer, millisIn(RefusedVar))
     let ms = millisIn(WedgeVar)
     if ms > 0:
       discard setTimer(

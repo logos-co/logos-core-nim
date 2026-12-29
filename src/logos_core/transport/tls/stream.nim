@@ -89,7 +89,7 @@ type
     closing: bool
     closed: bool
     registry: StreamRegistry
-    failedAs: HandshakeFailure ## [G571] why `establish` failed
+    onFailure: FailureHook ## [G571] told once why the handshake failed (`fails`)
     expiryTimer: TimerCallback ## [SPEC TRANSPORT §8.4] continuous `notAfter` timer
     expiresMono: Moment
       ## the same deadline on the monotonic clock, fixed once at establishment
@@ -299,6 +299,30 @@ proc flush(s: TlsStream, wait = false) {.async: (raises: [CancelledError, TlsErr
     except AsyncLockError:
       discard
 
+proc fails(s: TlsStream, f: HandshakeFailure) =
+  ## [G571] The handshake failed: said once, with the first cause. [IMPL-DECISION G1433]
+  ## This comes before the alert goes out and before the connection is closed. So whoever
+  ## stops a listener after a peer learned of its refusal finds the failure counted.
+  let tell = s.onFailure
+  s.onFailure = nil
+  if tell != nil:
+    tell(f)
+
+when defined(lcnTestHooks):
+  var refusedPauseMsForTests: array[TlsRole, Atomic[int]]
+
+  proc setRefusedPauseForTests*(role: TlsRole, ms: int) =
+    ## Test hook [G1433]: a stream of `role` waits so long after the alert, and again after
+    ## its connection's close, as when the machine takes the processor away there. From
+    ## these two moments on the peer can know that its handshake failed. What was not
+    ## counted before them is lost to a stop.
+    refusedPauseMsForTests[role].store(ms)
+
+  proc peerKnows(s: TlsStream) {.async: (raises: []).} =
+    let ms = refusedPauseMsForTests[s.engine.role].load
+    if ms > 0:
+      await noCancel sleepAsync(milliseconds(ms))
+
 proc handshake(s: TlsStream) {.async: (raises: [CancelledError, TlsError]).} =
   while true:
     if s.closed or s.closing:
@@ -320,10 +344,13 @@ proc handshake(s: TlsStream) {.async: (raises: [CancelledError, TlsError]).} =
       s.engine.answerSignature(answer)
     of prFailed:
       let why = s.engine.failure
+      s.fails(s.engine.failureCause())
       try:
         await s.flush() # the alert, if there is one
       except TlsError:
         discard
+      when defined(lcnTestHooks):
+        await s.peerKnows()
       raise newException(TlsError, why)
 
 proc wipePlaintext(s: TlsStream) =
@@ -349,6 +376,7 @@ proc release(s: TlsStream) {.async: (raises: []).} =
   if s.closed:
     return
   s.closed = true
+  s.onFailure = nil
   if s.expiryTimer != nil:
     clearTimer(s.expiryTimer)
     s.expiryTimer = nil
@@ -362,6 +390,8 @@ proc release(s: TlsStream) {.async: (raises: []).} =
       await s.tr.closeWait()
   else:
     await s.tr.closeWait()
+  when defined(lcnTestHooks):
+    await s.peerKnows()
   if s.reader != nil and not s.reader.finished:
     try:
       discard await s.reader.withTimeout(milliseconds(s.cfg.closeWaitMs))
@@ -457,28 +487,28 @@ proc certHasExpired(s: TlsStream): bool =
 proc establish(
     s: TlsStream
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-  ## The handshake within the deadline; on failure the stream is released,
-  ## and `failedAs` says why (G571).
+  ## The handshake within the deadline; on failure the cause is said (`fails`) and the
+  ## stream is released.
   s.startDriver()
   var failure = ""
   try:
     await s.handshake().wait(milliseconds(s.cfg.handshakeTimeoutMs))
     if not s.armCertExpiry():
       failure = "certificate expired at handshake completion"
-      s.failedAs = HandshakeFailure(cause: fcAuthentication, step: Opt.some(6))
+      s.fails(HandshakeFailure(cause: fcAuthentication, step: Opt.some(6)))
     else:
       let b = s.engine.channelBinding()
       if b.isErr:
         failure = b.error
-        s.failedAs = HandshakeFailure(cause: fcLocal)
+        s.fails(HandshakeFailure(cause: fcLocal))
       else:
         s.binding = b.get
   except AsyncTimeoutError:
     failure = "handshake: no answer within " & $s.cfg.handshakeTimeoutMs & " ms"
-    s.failedAs = HandshakeFailure(cause: fcTimeout)
+    s.fails(HandshakeFailure(cause: fcTimeout))
   except TlsError as x:
     failure = x.msg
-    s.failedAs = s.engine.failureCause()
+    s.fails(s.engine.failureCause())
   except CancelledError as x:
     await s.release()
     raise x
@@ -492,12 +522,13 @@ proc enter(s: TlsStream, r: StreamRegistry): Result[void, string] =
   ## after judging its peer once more: trust may have changed since the check
   ## in the handshake, and a trust update sweeps registered streams only. There
   ## is no wait between the two, so an update finds the stream registered or
-  ## is what it is judged against. On a refusal the stream is to be released;
-  ## `failedAs` says why (G571).
+  ## is what it is judged against. On a refusal the cause is said (`fails`) and the
+  ## stream is to be released.
   let judged = s.engine.recheckPeer()
   if judged.isErr:
-    s.failedAs = s.engine.failureCause()
+    s.fails(s.engine.failureCause())
     return judged
+  s.onFailure = nil
   s.registry = r
   r.add(s)
   ok()
@@ -939,16 +970,13 @@ proc connect*(
       onFailure(HandshakeFailure(cause: if timedOut: fcTimeout else: fcTls))
     return err(trr.error)
   let s = newStream(e, trr.get, config, signer)
+  s.onFailure = onFailure
   let est = await s.establish()
   if est.isErr:
-    if onFailure != nil:
-      onFailure(s.failedAs)
     return err(est.error)
   let entered = s.enter(registry)
   if entered.isErr:
     await s.release()
-    if onFailure != nil:
-      onFailure(s.failedAs)
     return err(entered.error)
   ok(s)
 
@@ -992,13 +1020,14 @@ proc serveOne(l: TlsListener, tr: StreamTransport) {.async: (raises: []).} =
     return
   let s = newStream(er.get, tr, l.cfg, l.signer)
   s.shared = l.shared
+  s.onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
+    l.report(f)
   l.handshaking.add(s)
   var done = Result[void, string].err("cancelled")
-  var cancelled = false
   try:
     done = await s.establish()
   except CancelledError:
-    cancelled = true
+    discard
   l.removeHandshaking(s)
   if done.isOk:
     if l.closing:
@@ -1010,8 +1039,6 @@ proc serveOne(l: TlsListener, tr: StreamTransport) {.async: (raises: []).} =
   if done.isErr:
     inc l.failedHandshakes
     l.lastFailure = done.error
-    if not cancelled:
-      l.report(s.failedAs)
     return
   await l.onStream(s)
   await s.close()
@@ -1122,13 +1149,14 @@ elif defined(windows):
       return
     let s = newStreamWin(er.get, tr, l.cfg, l.signer)
     s.shared = l.shared
+    s.onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
+      l.report(f)
     l.handshaking.add(s)
     var done = Result[void, string].err("cancelled")
-    var cancelled = false
     try:
       done = await s.establish()
     except CancelledError:
-      cancelled = true
+      discard
     l.removeHandshaking(s)
     if done.isOk:
       if l.closing:
@@ -1140,8 +1168,6 @@ elif defined(windows):
     if done.isErr:
       inc l.failedHandshakes
       l.lastFailure = done.error
-      if not cancelled:
-        l.report(s.failedAs)
       return
     await l.onStream(s)
     await s.close()

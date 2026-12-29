@@ -2011,7 +2011,7 @@ Hooks under `src/` follow one rule (D27, revised 2026-11-13; DECISIONS I89):
 
 The hooks so far (markers `host`, `engine`, `plumbing`, `sidetable`, `loader`, `orchestration`,
 `hostsup`, `wipeaudit`, `ctlmodule`, `evstore`, `tls_engine`, `tls_stream`, `tls_keysigner`,
-`pm_store`, `pm_jobs`, `pm_admission`, `keyholder` and `remotesrc`):
+`pm_store`, `pm_jobs`, `pm_admission`, `keyholder`, `remotesrc` and `remotesup`):
 
 - `host.setPolicyForTests`: the authority policy the next `start` installs.
 - `engine.loaderJournalForTests`: the Module Loader's request journal, kept in the engine's side table.
@@ -2057,6 +2057,12 @@ The hooks so far (markers `host`, `engine`, `plumbing`, `sidetable`, `loader`, `
 - `logos_remote` (marker `remote_listener`): `LCN_REMOTE_TEST_LEG_PEER` (G740) makes the process expect
   another identity than its Runtime's at a provider session's local leg. `remotesup` passes the variable
   on in a test-hook build only.
+- What a remote process sends right before it ends (DECISIONS G1433): `LCN_REMOTE_TEST_LEAVE` and
+  `LCN_REMOTE_TEST_REFUSED_MS` have the listener's process leave something in its channel, and wait right
+  after a peer can know of its refusal, which `stream.setRefusedPauseForTests` does for a side in the
+  test's own process. `remotesup.setReapPauseForTests` puts a pause between the supervision thread's reads
+  and its look for ended processes, and `holdSupervisionForTests` has it stand still.
+  `test_remote_tls`, `test_remote_routes` and `test_remote_source` call them.
 
 - `remotesrc` (DECISIONS G573): `closesOpenForTests` counts `closeAtTarget`'s calls still
   without an outcome. The refresh cap and the open's bound, test hooks until G1200, are the host

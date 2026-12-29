@@ -52,7 +52,7 @@
 
 import std/[atomics, locks, monotimes, strutils, tables, times, typedthreads]
 import results
-import logos_sdk_common/base/parentwatch
+import logos_sdk_common/base/[parentwatch, testhooks]
 import logos_sdk_common/base/utf8clip
 import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/crypto/blake3
@@ -82,6 +82,8 @@ elif defined(windows):
   import ../transport/io/[endpoint, sock, winhandoff]
   import ../durable
 
+testHooksMarker("remotesup")
+
 when defined(lcnTestHooks):
   from std/os import sleep
 
@@ -92,6 +94,13 @@ when defined(lcnTestHooks):
     ## `ms` between its reads and its look for processes that ended, as when the machine
     ## takes the processor away from it there.
     reapPauseMs.store(ms)
+
+  var supervisionHeld: Atomic[bool]
+
+  proc holdSupervisionForTests*(held: bool) =
+    ## Test hook [G1433]: the supervision thread stands still between two of its turns
+    ## until this is called with false. It reads no process's channel meanwhile.
+    supervisionHeld.store(held)
 
 const
   RemoteProgramName* = "logos_remote"
@@ -613,6 +622,7 @@ when defined(posix) or defined(windows):
       for name in [
         "LCN_REMOTE_TEST_WEDGE_MS", "LCN_REMOTE_TEST_LEG_PEER",
         "LCN_REMOTE_TEST_VERDICT_MS", "LCN_REMOTE_TEST_LEAVE",
+        "LCN_REMOTE_TEST_REFUSED_MS",
       ]:
         let v = getEnv(name)
         if v.len > 0:
@@ -1580,6 +1590,8 @@ when defined(posix) or defined(windows):
             s.readTargetRest(t)
             s.killTargetGroup(t, "its channel failed")
       when defined(lcnTestHooks):
+        while supervisionHeld.load:
+          sleep(5)
         let pauseMs = reapPauseMs.load
         if pauseMs > 0:
           var isStopping = false

@@ -1458,9 +1458,9 @@ when defined(posix) or defined(windows):
         f.failedCount(cause, step) >= n
     )
 
-  proc refusedDial(f: Fx, ctx: TlsContext, signer: Signer) =
-    ## A handshake the listener refuses. A TLS 1.3 client may finish its side
-    ## first and learn of the refusal from the alert, so a stream is closed.
+  proc refusedDial(f: Fx, ctx: TlsContext, signer: Signer): string {.discardable.} =
+    ## A handshake the listener refuses, and what the peer is told. A TLS 1.3 client may
+    ## finish its side first and learn of the refusal from the alert, so a stream is closed.
     let r = waitFor connect(
       TlsTcpAddress(host: "127.0.0.1", port: f.port),
       ctx,
@@ -1468,9 +1468,13 @@ when defined(posix) or defined(windows):
       signer,
       tls_fixtures.fastConfig(),
     )
-    if r.isOk:
-      discard r.get.readWithin(EndMs)
-      waitFor r.get.close()
+    if r.isErr:
+      return r.error
+    let f = r.get.readFrame()
+    if waitFor f.withTimeout(milliseconds(EndMs)):
+      if f.read().isErr:
+        result = f.read().error
+    waitFor r.get.close()
 
   proc tcpTo(f: Fx): StreamTransport =
     ## A plain TCP connection to the first listener.
@@ -1666,6 +1670,64 @@ when defined(posix) or defined(windows):
         check f.seen(droppedText(name)) == (left != "held")
         check not f.seen(overdueText(name))
         f.finish()
+
+    test "[RUN-0587] [IMPL-DECISION G1433] whoever was refused before the stop is in the record, also when the listener's process is held up right after it told the peer":
+      putEnv("LCN_REMOTE_TEST_REFUSED_MS", "300")
+      let f = newFx(exports = @[], snap = failSnapshot)
+      delEnv("LCN_REMOTE_TEST_REFUSED_MS")
+      f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
+      f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
+      f.sup.stopListener(addressKey(tlsAt(f.port)))
+      check f.reaches(fcEnrollment, EnrollmentStep, 2)
+      check f.failedCount(fcEnrollment, EnrollmentStep) == 2
+      f.finish()
+
+    test "[RUN-0587] [IMPL-DECISION G1433] a peer is refused at once and is sent the same while nobody reads the listener's full channel; the failures are recorded once somebody does":
+      const Large = 1024 * 1024
+      let f = newFx(exports = @[])
+      proc sent(): seq[byte] =
+        ## All that a peer with a broken ClientHello is sent until its connection ends. Such
+        ## a refusal needs no signature, which the Runtime would give over that channel.
+        let t = f.tcpTo()
+        discard waitFor t.write("\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00")
+        var buf: array[64, byte]
+        while true:
+          let r = t.readOnce(addr buf[0], buf.len)
+          if not waitFor r.withTimeout(milliseconds(EndMs)):
+            result.add(0xFF) # no end
+            break
+          let n =
+            try:
+              r.read()
+            except CatchableError:
+              0
+          if n == 0:
+            break
+          result.add(buf.toOpenArray(0, n - 1))
+        waitFor t.closeWait()
+
+      let usual = sent()
+      check usual.len > 0 and usual[0] == 21 # an alert record
+      check f.reaches(fcTls, -1, 1)
+      var rc = f.rcOpen()
+      holdSupervisionForTests(true)
+      defer:
+        holdSupervisionForTests(false)
+      # Its longest wait is 50 ms; and the first failure's window of a second ends, so that
+      # the next one is told at once and not held.
+      sleep(1_500)
+      # Each frame goes on to the channel. When the last is written, the process has taken
+      # all but what the systems keep for a connection, far more than they keep for a channel.
+      for _ in 1 .. 24:
+        check (waitFor rc.s.writeFrame(newSeq[byte](Large))).isOk
+      for _ in 1 .. 2:
+        check sent() == usual
+      check f.failedCount(fcTls) == 1
+      holdSupervisionForTests(false)
+      check f.reaches(fcTls, -1, 3)
+      check f.failedCount(fcTls) == 3
+      rc.close()
+      f.finish()
 
     test "[RUN-0587] [DECISIONS G571] a stopping listener sends the failures it held; a handshake its stop ended is not recorded":
       let f = newFx(exports = @[], snap = failSnapshot)

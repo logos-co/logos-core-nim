@@ -14610,7 +14610,7 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 ### G1433 — What a remote process sends right before it ends is recorded
 - **Kind:** IMPL, cures G571's stop · **Specs** (`513c8faa`): RUNTIME l.3381-3385.
 - **What was wrong:** at a stop the listener process sends the failed handshakes it holds (G571), and they could be lost in
-  two ways.
+  three ways.
   - **Not read.** The supervision thread reads, then asks which processes have ended, and closed the channel of an ended
     one at once. What the process had sent between the two steps stayed unread. With each run held to one processor, 16
     of 150 stops lost the failure (refc; 5 of 60 under orc), and none with the cure. With a pause of 20 ms put between the
@@ -14619,32 +14619,44 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
     the grace after which the process is killed. On an idle machine what it held came through by a few milliseconds, in
     each of 20 stops. A process that is a little later, or a closing that may last longer (`closeWaitMs`), loses it: the
     test does so with 20 s.
+  - **Not counted.** A failed handshake was counted only after the alert had gone out, the connection was closed and its
+    reader had ended. A stop that came between lost it, though the peer already knew that it was refused. A test met it
+    on a loaded Linux machine; with a pause of 300 ms there every stop loses it. This is older than the other two cures.
 - **Decision:**
   - The channel of an ended process is read once more before it is closed (`ended`, `endedTarget`, and where writing to the
     channel failed). This holds for a process that ended by itself too: what it said last is handled as if it had been read
     in time.
   - That read waits for nobody. It ends where the data ends, also while another process holds the channel's other end, and
     no read takes more than `ReadMax` (4 MiB) at once. A message cut off at the end is dropped, and a line says so.
+  - A handshake that fails is counted at that moment, before the alert goes out (`fails` in `transport/tls/stream.nim`),
+    once and with its first cause. One that succeeds is never counted, however its connection ends. The peer is sent the
+    same as before. Nothing waits on the count or on its message, also when the channel is full: strangers can cause it.
   - A process that stops sends what it holds first, then closes its connections. Nothing is left for the end: from the stop
     on neither core counts a failure, since what the stop itself ends is none (G571).
   - Nothing else moves by this. The failed handshakes are the only messages of a stopping process that are recorded. The ends
     of its routes, sessions and admissions are recorded by the engine at the change that stopped it, or when the process is
     gone.
-- **The processes that dial** had the same two faults, and have the same cure. They stop after two idle seconds, while a
+- **The processes that dial** had the same faults, and have the same cures. They stop after two idle seconds, while a
   failure can be held for up to 60 s: more often than a listener, they hold one when they stop.
-- **What is guaranteed:** each failure that a process counted before it took its stop is recorded, also when a peer then
-  keeps it from ending and it is killed.
+- **What is guaranteed:** whoever was refused before the stop is in the record. The stop is the moment in which the
+  process takes it, and each failure up to then is recorded, also when a peer keeps the process from ending and it is
+  killed.
 - **What is not:**
   - A process that does not take its stop within the 2 s is killed with what it holds. A line in the same record says that
     failures may be missing (`overdueText`). The same line comes when a peer only delayed the end; nothing is missing then,
     which the Runtime cannot know.
   - A process that crashes, or that somebody else kills, loses what it holds. Its end is in the log.
   - At the end of the Runtime the channels are closed at once, with no grace (plan §3.1).
-- **Tests:** `test_remote_tls`, the suite of this row: each core sends what it holds before it closes a connection.
+- **Tests:** `test_remote_tls`, the suite of this row: each core sends what it holds before it closes a connection. Each
+  is stopped in the moment in which its peer learns of the refusal and has counted it, while a pause stands where the
+  peer can know (`setRefusedPauseForTests`), so that nobody turns the order round again. Failed handshakes of several
+  kinds are each counted once, and those that succeeded not at all.
   `test_remote_routes` ([IMPL-DECISION G1433]): a stop while the supervision thread pauses between the two steps
-  (`setReapPauseForTests`), with a peer that reads nothing, and of a process that stands still; and what an ended process
-  leaves in the channel (`LCN_REMOTE_TEST_LEAVE`): half a message, another holder that is silent, one that writes on. No
-  test is red without `ReadMax`: one writer does not keep up with the reader, which then finds the channel empty.
+  (`setReapPauseForTests`), with a peer that reads nothing, and of a process that stands still, or is held up right
+  after it told a peer (`LCN_REMOTE_TEST_REFUSED_MS`); a peer that is refused while nobody reads the full channel
+  (`holdSupervisionForTests`); and what an ended process leaves in the channel (`LCN_REMOTE_TEST_LEAVE`): half a
+  message, another holder that is silent, one that writes on. No test is red without `ReadMax`: one writer does not keep
+  up with the reader, which then finds the channel empty.
   `test_remote_source`: the idle end of a process that dials.
 - **Status:** built.
 

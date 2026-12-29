@@ -2754,7 +2754,8 @@ when defined(posix):
     failures: seq[uint64] ## the count of each `handshake_failed`
     said: seq[string]
 
-  proc newDialler(open: bool, cfg: TlsConfig): Dialler =
+  proc newDialler(open: bool, cfg: TlsConfig, target = b): Dialler =
+    ## It dials `target`, and trusts it alone.
     let d = Dialler()
     let emit: TargetEmitFn = proc(m: LcnRchMessage) {.gcsafe, raises: [].} =
       type K = LcnRchMessageKind
@@ -2769,12 +2770,12 @@ when defined(posix):
         discard
     let say: TargetSayFn = proc(msg: string) {.gcsafe, raises: [].} =
       d.said.add(msg)
-    var peer = activeRecord(b)
+    var peer = activeRecord(target)
     if open:
       peer.profile = TlsOpenTcpProfile
     d.core = newTargetCore(
-      snapshotOf([b], [peer]),
-      b.id,
+      snapshotOf([target], [peer]),
+      target.id,
       cfg,
       clientContext(a),
       keySigner(a.key, tlsClient),
@@ -2820,6 +2821,124 @@ when defined(posix):
       result += n
 
   suite "tls.failures held at a stop":
+    const RefusedPauseMs = 300 ## `setRefusedPauseForTests`
+
+    proc told(r: Result[TlsStream, string]): string =
+      ## What a refused peer learns, and that it learned it. A TLS 1.3 client finishes its
+      ## side first and learns it from the alert.
+      if r.isErr:
+        return r.error
+      let f = waitFor r.get.readFrame()
+      if f.isErr:
+        result = f.error
+      waitFor r.get.abortForTests()
+
+    test "[RUN-0587] [IMPL-DECISION G1433] whoever was refused before the stop is in the record: a listener that is stopped in the moment in which a peer learns of its refusal, by an alert or by the connection's end, has counted that failure":
+      setRefusedPauseForTests(tlsServer, RefusedPauseMs)
+      defer:
+        setRefusedPauseForTests(tlsServer, 0)
+      for how in ["not enrolled", "no TLS", "silent"]:
+        checkpoint(how)
+        let l = newBench(
+          false,
+          [a, b],
+          fastConfig(
+            if how == "silent":
+              300
+            else:
+              10_000 * Slow
+          ),
+        )
+        if how == "not enrolled":
+          check "alert" in told(dialAs(l.port, c, b)).toLowerAscii
+        else:
+          let t = l.core.listener.tcpTo()
+          if how == "no TLS":
+            discard waitFor t.write("GET / HTTP/1.0\r\n\r\n")
+          var buf: array[64, byte]
+          try:
+            # An alert, or the end.
+            discard waitFor t.readOnce(addr buf[0], buf.len)
+          except TransportError:
+            discard
+          waitFor t.closeWait()
+        let stopping = l.core.stop()
+        check l.failures == @[1'u64]
+        waitFor stopping
+        check l.failures == @[1'u64]
+        l.stop()
+
+    test "[RUN-0587] [IMPL-DECISION G1433] a process that dials and is stopped in the moment in which the other Runtime learns of the refusal has counted that failure":
+      setRefusedPauseForTests(tlsClient, RefusedPauseMs)
+      defer:
+        setRefusedPauseForTests(tlsClient, 0)
+      let l = newBench(false, [a, b], fastConfig(10_000 * Slow))
+      let d = newDialler(false, fastConfig(10_000 * Slow), target = c) # `b` answers
+      d.core.spawnOpenRc(l.openRc)
+      let learned = proc(): bool =
+        l.failures.len == 1
+      require waitUntil(learned, 5_000)
+      let stopping = d.core.stop()
+      check d.failures == @[1'u64]
+      waitFor stopping
+      check d.failures == @[1'u64]
+      check l.failures == @[1'u64]
+      l.stop()
+
+    test "[RUN-0587] [IMPL-DECISION G1433] a failed handshake is counted once, whatever its connection does after it, and one that succeeded is not counted, whoever ends its connection and how":
+      # Time for the peer's reset to arrive between the alert and the close.
+      setRefusedPauseForTests(tlsServer, 30)
+      defer:
+        setRefusedPauseForTests(tlsServer, 0)
+      let l = newBench(false, [a, b], fastConfig(10_000 * Slow), admits = true)
+      var refused = 0
+      for round in 1 .. 3:
+        # Refused; the peer waits for the end, or resets its connection at once.
+        discard told(dialAs(l.port, c, b))
+        let r = dialAs(l.port, c, b)
+        if r.isOk:
+          waitFor r.get.abortForTests()
+        # No TLS, a handshake cut off, and a connection that says nothing and ends.
+        for bytes in ["GET / HTTP/1.0\r\n\r\n", "\x16\x03\x01\x02\x00", ""]:
+          let t = l.core.listener.tcpTo()
+          if bytes.len > 0:
+            discard waitFor t.write(bytes)
+          waitFor t.closeWait()
+        inc refused, 5
+      let seen = proc(): bool =
+        l.core.listener.failedHandshakes == refused and l.held == 0
+      check waitUntil(seen, 10_000)
+      # Those that succeed: ended by the peer, cut off, and ended by the stop.
+      waitFor l.admitted().close()
+      waitFor l.admitted().abortForTests()
+      let last = l.admitted()
+      let one = proc(): bool =
+        l.held == 1
+      check waitUntil(one, 5_000)
+      waitFor l.core.stop()
+      check l.failures.total == uint64(refused)
+      waitFor last.close()
+      l.stop()
+
+    test "[RUN-0587] [IMPL-DECISION G1433] a process that dials counts a refused handshake once, and one that succeeded not at all":
+      let l = newBench(false, [a, b], fastConfig(10_000 * Slow))
+      let wrong = newDialler(false, fastConfig(10_000 * Slow), target = c)
+      for i in 1 .. 3:
+        var x = l.openRc
+        x.id = uint64(i)
+        wrong.core.spawnOpenRc(x)
+        let answered = proc(): bool =
+          wrong.failed.len == i
+        require waitUntil(answered, 5_000)
+      waitFor wrong.core.stop()
+      check wrong.failures.total == 3
+      let right = newDialler(false, fastConfig(10_000 * Slow))
+      right.core.spawnOpenRc(l.openRc)
+      require l.judgedAre(1)
+      waitFor right.core.stop()
+      check right.failures.len == 0
+      l.stop()
+
     test "[RUN-0587] [IMPL-DECISION G1433] a listener that stops sends the failures it holds before it closes its connections, which a peer that reads nothing can make last":
       var cfg = fastConfig(10_000 * Slow)
       cfg.closeWaitMs = 500
