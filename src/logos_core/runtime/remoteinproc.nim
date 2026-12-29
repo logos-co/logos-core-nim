@@ -977,6 +977,7 @@ proc runInProcLoop(s: InProcSupervisor) =
       poll()
     except CatchableError:
       discard
+  st.drainCmds() # [G799] one sent just before the close is refused, not left waiting
   if st.stopTimer != nil:
     clearTimer(st.stopTimer)
     st.stopTimer = nil
@@ -1188,10 +1189,11 @@ proc drainClose[T](ch: var Channel[T]) =
       break
   ch.close()
 
-proc closeInProcSupervisor*(s: InProcSupervisor) =
+proc stopInProcSupervisor*(s: InProcSupervisor) =
   ## [A-C6, A-C7] Shuts down every listener, target, TLS stream, and `socketpair`
-  ## leg, joins `signThread` and `inprocThread`, tears down the chronos
-  ## dispatcher cleanly, drains all channels, and frees shared state.
+  ## leg, joins `signThread` and `inprocThread`, and tears down the chronos
+  ## dispatcher cleanly. [IMPL-DECISION G799] `s` stays and refuses (`sendCmd`), until
+  ## `freeInProcSupervisor`.
   if s == nil:
     return
   if not s.closing.exchange(true, moAcquireRelease):
@@ -1212,6 +1214,12 @@ proc closeInProcSupervisor*(s: InProcSupervisor) =
   s.exitLoop.store(true, moRelease)
   joinThread(s.inprocThread)
   s.closeAllSessionFds()
+
+proc freeInProcSupervisor*(s: InProcSupervisor) =
+  ## [IMPL-DECISION G799] After `stopInProcSupervisor`, once nobody holds `s` any more:
+  ## drains the channels and frees the shared state.
+  if s == nil:
+    return
   s.cmds.drainClose()
   s.signJobs.drainClose()
   s.signed.drainClose()

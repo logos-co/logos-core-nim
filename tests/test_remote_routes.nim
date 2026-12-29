@@ -368,9 +368,9 @@ when defined(posix) or defined(windows):
     ## As the embedding host ends: the engine's shutdown, the remote
     ## processes ended and reaped, the inbound side joined, the engine closed.
     f.e.shutdown()
-    closeRemoteSupervisor(f.sup)
-    closeRemoteRc(f.rrc)
+    stopRemote(f.sup, f.rrc)
     check f.e.close(initDuration(seconds = 10 * Slow))
+    freeRemote(f.sup, f.rrc)
     if live == f:
       live = nil
 
@@ -1720,6 +1720,66 @@ when defined(posix) or defined(windows):
         check f.linesOf(fcTimeout).len == 0
       waitFor pending.closeWait()
       f.finish()
+
+  suite "run.remote-routes: the supervisor's end [IMPL-DECISION G799]":
+    test "[IMPL-DECISION G799] whoever asks the supervisor while it stops, or after, is answered: nobody waits for ever":
+      createDir(work / "g799")
+      let sup = newRemoteSupervisor(
+        rExe, work / "g799", snapshot, hooks, endpointDir = shortBase / "g799"
+      )
+      doAssert sup != nil
+      type Asker = object
+        sup: RemoteSupervisor
+        key: byte
+        asked, done: Atomic[bool]
+
+      proc askMain(a: ptr Asker) {.thread.} =
+        ## Asks for a listener at an address that is not this machine's, over and
+        ## over, until the supervisor closes.
+        while true:
+          let r = a.sup.startListener(@[a.key], "192.0.2.1", 1)
+          a.asked.store(true)
+          if r.isErr and r.error.code == ecNotReady:
+            break
+        a.done.store(true)
+
+      var
+        askers: array[4, Asker]
+        threads: array[4, Thread[ptr Asker]]
+      for i in 0 ..< askers.len:
+        askers[i].sup = sup
+        askers[i].key = byte(i)
+        createThread(threads[i], askMain, addr askers[i])
+      let all = addr askers # a closure cannot capture the array itself
+
+      proc each(done: bool): bool =
+        for i in 0 ..< all[].len:
+          let seen =
+            if done:
+              addr all[i].done
+            else:
+              addr all[i].asked
+          if not seen[].load:
+            return false
+        true
+
+      check waitUntil(
+        proc(): bool =
+          each(done = false)
+      )
+      stopRemoteSupervisor(sup)
+      let answered = waitUntil(
+        proc(): bool =
+          each(done = true)
+      )
+      check answered
+      if answered: # else they still use it
+        joinThreads(threads)
+        check sup.startListener(@[9'u8], "192.0.2.1", 1).error.code == ecNotReady
+        check sup.acquireTarget(a.id).error.code == ecNotReady
+        check sup.startFacadeProc("p", a.id).error.code == ecNotReady
+        sup.post(1, [toMessage(LcnRchCloseConn(id: 1))])
+        freeRemoteSupervisor(sup)
 
   when defined(linux):
     suite "run.remote-routes: the core dump switch (G795)":

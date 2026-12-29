@@ -310,6 +310,9 @@ type
     thread: Thread[ptr RemoteSupervisorObj]
     signThread: Thread[ptr RemoteSupervisorObj]
     closing: Atomic[bool]
+    stopped: bool
+      ## [G799] under `lock`: the supervision thread has ended, and nobody would
+      ## answer a job any more (`ask`)
     when defined(posix):
       wakeR, wakeW: cint
     elif defined(windows):
@@ -1721,7 +1724,7 @@ when defined(posix) or defined(windows):
         targets.del(rt)
       withLock s.lock:
         broadcast(s.cond)
-      if shutting and procs.len == 0 and targets.len == 0:
+      if shutting and procs.len == 0 and targets.len == 0 and deferredTargets.len == 0:
         return
 
 # The handle ------------------------------------------------------------------------------
@@ -1870,6 +1873,8 @@ proc post*(s: RemoteSupervisor, run: uint64, msgs: openArray[LcnRchMessage]) =
     if s.inproc != nil:
       s.inproc.post(run, msgs)
       return
+  if s.closing.load: # every process is ending, its channel closed
+    return
   var frames: seq[seq[byte]]
   for m in msgs:
     let f = frameOf(m)
@@ -1878,6 +1883,24 @@ proc post*(s: RemoteSupervisor, run: uint64, msgs: openArray[LcnRchMessage]) =
   if frames.len > 0:
     s.posts.send(Post(run: run, frames: frames))
     s.wake()
+
+proc ask(s: RemoteSupervisor, r: ptr StartReply, j: sink Job): bool =
+  ## [G799] Queues `j` and waits until the supervision thread has answered it in `r`.
+  ## False, with `r` freed, once that thread has ended.
+  acquire(s.lock)
+  if s.stopped:
+    release(s.lock)
+    freeShared(r)
+    return false
+  s.jobs.send(j) # under the lock: `stopRemoteSupervisor` finds each one sent before
+  s.wake()
+  while not r.done.load(moAcquire):
+    wait(s.cond, s.lock)
+  release(s.lock)
+  true
+
+func isClosing(): EngineError =
+  engineError(ecNotReady, "the Runtime is closing")
 
 proc startListener*(
     s: RemoteSupervisor, key: seq[byte], host: string, port: uint16
@@ -1891,12 +1914,8 @@ proc startListener*(
     if s.inproc != nil:
       return s.inproc.startListener(key, host, port)
   let r = createShared(StartReply)
-  s.jobs.send(Job(kind: jkStart, key: key, host: host, port: port, reply: r))
-  s.wake()
-  acquire(s.lock)
-  while not r.done.load(moAcquire):
-    wait(s.cond, s.lock)
-  release(s.lock)
+  if not s.ask(r, Job(kind: jkStart, key: key, host: host, port: port, reply: r)):
+    return err(isClosing())
   let code = r.code
   var message = newString(r.messageLen)
   if r.messageLen > 0:
@@ -1943,12 +1962,10 @@ proc acquireTarget*(
     if s.inproc != nil:
       return s.inproc.acquireTarget(runtime, key)
   let r = createShared(StartReply)
-  s.jobs.send(Job(kind: jkTargetAcquire, targetKey: key, runtime: runtime, reply: r))
-  s.wake()
-  acquire(s.lock)
-  while not r.done.load(moAcquire):
-    wait(s.cond, s.lock)
-  release(s.lock)
+  if not s.ask(
+    r, Job(kind: jkTargetAcquire, targetKey: key, runtime: runtime, reply: r)
+  ):
+    return err(isClosing())
   let code = r.code
   let run = r.run
   var legPath = newString(r.pathLen)
@@ -1985,20 +2002,17 @@ proc startFacadeProc*(
     if s.inproc != nil:
       return s.inproc.startFacade(provider, targetRuntime, facadeTargetKey(provider))
   let r = createShared(StartReply)
-  s.jobs.send(
+  if not s.ask(
+    r,
     Job(
       kind: jkFacadeStart,
       targetKey: facadeTargetKey(provider),
       facadeProvider: provider,
       runtime: targetRuntime,
       reply: r,
-    )
-  )
-  s.wake()
-  acquire(s.lock)
-  while not r.done.load(moAcquire):
-    wait(s.cond, s.lock)
-  release(s.lock)
+    ),
+  ):
+    return err(isClosing())
   let code = r.code
   let run = r.run
   var message = newString(r.messageLen)
@@ -2133,23 +2147,46 @@ proc drainClose[T](ch: var Channel[T]) =
       break
   ch.close()
 
-proc closeRemoteSupervisor*(s: RemoteSupervisor) =
+proc stopRemoteSupervisor*(s: RemoteSupervisor) =
   ## [plan §3.1 item 5] Every process ended and reaped, then the threads
-  ## joined. Idempotent on nil.
+  ## joined. [IMPL-DECISION G799] `s` stays: whoever still holds it is refused or
+  ## not heard, and never waits. Once; nil: nothing.
   if s == nil:
     return
   when InProcessRemote:
     if s.inproc != nil:
-      closeInProcSupervisor(s.inproc)
-      s.inproc = nil
-      `=destroy`(s[])
-      freeShared(s)
+      stopInProcSupervisor(s.inproc)
       return
   s.closing.store(true)
   s.wake()
   joinThread(s.thread)
   s.signJobs.send(SignJob(stop: true))
   joinThread(s.signThread)
+  when defined(posix) or defined(windows):
+    withLock s.lock:
+      s.stopped = true
+      # What came after the thread's last look, with somebody waiting for it.
+      while true:
+        let (got, j) = s.jobs.tryRecv()
+        if not got:
+          break
+        if j.reply != nil:
+          j.reply.answer(ecNotReady, "the Runtime is closing")
+      broadcast(s.cond)
+
+proc freeRemoteSupervisor*(s: RemoteSupervisor) =
+  ## [IMPL-DECISION G799] After `stopRemoteSupervisor`, once nobody holds `s` any more:
+  ## the inbound side's threads are joined, and the engine, which has it as its driver,
+  ## is freed. Nil: nothing.
+  if s == nil:
+    return
+  when InProcessRemote:
+    if s.inproc != nil:
+      freeInProcSupervisor(s.inproc)
+      s.inproc = nil
+      `=destroy`(s[])
+      freeShared(s)
+      return
   when defined(posix):
     discard posix.close(s.wakeR)
     discard posix.close(s.wakeW)
@@ -2180,5 +2217,10 @@ proc closeRemoteSupervisor*(s: RemoteSupervisor) =
   deinitLock(s.lock)
   `=destroy`(s[])
   freeShared(s)
+
+proc closeRemoteSupervisor*(s: RemoteSupervisor) =
+  ## `stopRemoteSupervisor` and `freeRemoteSupervisor`, where nobody else holds `s`.
+  stopRemoteSupervisor(s)
+  freeRemoteSupervisor(s)
 
 {.pop.}

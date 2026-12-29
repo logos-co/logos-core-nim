@@ -18895,6 +18895,21 @@ proc handle(st: State, q: Request) {.gcsafe.} =
     st.setOpenAdmissionEnabled(q)
   of rqOpenAdmissionEnabled:
     q.reply.answer(Reply(ready: not st.openAdmissionDisabled))
+  of rqAttachRemoteSrc:
+    # [IMPL-DECISION G799] On this thread, which reads both, also when a shutdown
+    # is requested while `start` is still at work. A stop before this has nobody to
+    # tell: the source side knows only the attempts that used it, nothing can use it
+    # before this, and besides the Module Loader no instance has had an attempt.
+    when defined(lcnTestHooks):
+      for x in st.instances.values:
+        doAssert x.tokens.len == 0 or st.isLoader(x),
+          "[G799] " & x.id & " had an execution attempt before the source side came"
+    if st.shuttingDown:
+      shuttingDownReply(q)
+    else:
+      st.shared.remoteSrcHooks = q.remoteSrcHooks[]
+      st.shared.remoteSrc = q.remoteSrc
+      q.reply.answer(Reply())
   of rqUpdateRemoteEnrolled:
     st.updateRemoteEnrolled(q)
   of rqAuthorizeRemoteTrust:
@@ -22822,6 +22837,18 @@ proc replaceProtectedInput*(
     err(r.error.get)
   else:
     ok()
+
+proc attachRemoteSrc*(
+    e: Engine, src: pointer, hooks: RemoteSrcHooks
+): Result[void, EngineError] =
+  ## [IMPL-DECISION G799] The source side of the remote routes, before bootstrap.
+  ## NOT_READY once a shutdown has begun: the engine never uses `src` then.
+  var h = hooks
+  let r =
+    e.call(Request(kind: rqAttachRemoteSrc, remoteSrc: src, remoteSrcHooks: addr h))
+  if r.error.isSome:
+    return err(r.error.get)
+  ok()
 
 proc activateConfiguredFacade*(
     e: Engine, provider: string, run: uint64

@@ -990,13 +990,14 @@ when defined(posix) or defined(windows):
       return
     p.src.shutdown()
     stopRemoteSrc(p.srcRsrc)
-    closeRemoteSupervisor(p.srcSup)
+    stopRemote(p.srcSup, nil)
     discard p.src.close(initDuration(seconds = 10 * Slow))
     freeRemoteSrc(p.srcRsrc)
+    freeRemote(p.srcSup, nil)
     p.dst.shutdown()
-    closeRemoteSupervisor(p.dstSup)
-    closeRemoteRc(p.dstRrc)
+    stopRemote(p.dstSup, p.dstRrc)
     discard p.dst.close(initDuration(seconds = 10 * Slow))
+    freeRemote(p.dstSup, p.dstRrc)
     unwireAuthority(p.srcCaDir)
     unwireAuthority(p.dstCaDir)
     if p.srcFacts != nil:

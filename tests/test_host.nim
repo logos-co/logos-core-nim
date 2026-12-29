@@ -59,6 +59,7 @@ when not DirectStaticOnly and defined(posix):
     TlsRole, SignResult, signed, refused, unavailable, checkSignInput
   from ../src/logos_core/transport/tls/mldsa65 import MlDsa65Key, signMlDsa65
   from std/posix import SockAddr, Sockaddr_in, SockLen, SocketHandle, TSa_Family
+  import ./support/closingrt
 
 let work = scratchBase(repoRoot(1) / "build") / "host" / kitVariant
 removeDir(work)
@@ -2232,8 +2233,10 @@ when not DirectStaticOnly and defined(posix):
       )
     )
 
-  proc remoteStarted(parties: RemoteParties, c: LcnAppConfig): ptr LogosRuntimeHandle =
-    ## `c` registered, given the remote hooks, and started.
+  proc remoteRegistered(
+      parties: RemoteParties, c: LcnAppConfig
+  ): ptr LogosRuntimeHandle =
+    ## `c` registered and given the remote hooks.
     result = registered(c)
     check runtimeSetRemoteHooks(
       result,
@@ -2243,6 +2246,10 @@ when not DirectStaticOnly and defined(posix):
         signData: cast[pointer](parties.self.key),
       ),
     ).ec == ecOk
+
+  proc remoteStarted(parties: RemoteParties, c: LcnAppConfig): ptr LogosRuntimeHandle =
+    ## `remoteRegistered`, and started.
+    result = parties.remoteRegistered(c)
     let r = runtimeStart(result)
     checkpoint "runtimeStart: " & r.text # a refusal says why
     check r.ec == ecOk
@@ -2261,6 +2268,28 @@ when not DirectStaticOnly and defined(posix):
     var ln = SockLen(sizeof(sa))
     doAssert posix.getsockname(fd, cast[ptr SockAddr](addr sa), addr ln) == 0
     (fd, posix.ntohs(sa.sin_port))
+
+  proc listeningDeployment(
+      parties: RemoteParties
+  ): tuple[cfg: LcnAppConfig, port: uint16] =
+    ## `remoteDeployment` with one enabled listener, for Runtime Control too.
+    let free = silentPort() # nobody else has it now
+    discard posix.close(free.fd)
+    result = (parties.remoteDeployment(remoteProgram()), free.port)
+    result.cfg.remote.get.listeners = Opt.some(
+      @[
+        LcnRcRemoteListenerRecord(
+          address: LcnRtRemoteListenerAddress(
+            kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+            arm_lcn_Rt_tls_tcp_runtime_address: LcnRtTlsTcpRuntimeAddress(
+              host: "127.0.0.1", port: free.port, profile: RemoteTlsTcp
+            ),
+          ),
+          enabled: true,
+          runtime_control_enabled: true,
+        )
+      ]
+    )
 
   proc connectPeer(
       parties: RemoteParties, port: uint16
@@ -3437,6 +3466,45 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
       check r.code == ecTransport
       check "did not become ready" in r.msg
       check r.ms < 10_000
+
+  test "[IMPL-DECISION G799] a Runtime with a remote_program that closes while eight peers' Hellos wait: they cost it no time, two waits at once return once its remote side has stopped, and what still asks that side is refused":
+    when DirectStaticOnly:
+      skipWithout "logos_remote, which the host's nim builds (a direct-static build refuses remote_program, G900)"
+    elif not defined(posix):
+      skipWithout "a POSIX host for the remote hooks' parties"
+    else:
+      let parties = newRemoteParties() # for both: the TLS contexts are kept by id
+      defer:
+        parties.free()
+      for waits in [2, 0]:
+        let (cfg, port) = parties.listeningDeployment()
+        let rt = parties.remoteStarted(cfg)
+        let c = rt.closeBusy(port, parties.peer, parties.self, waits)
+        checkpoint($c)
+        check c.waiting >= 8
+        check c.codes == newSeqWith(waits + 2, ecOk)
+        check c.early == 0
+        check c.unanswered == 0
+        check c.tookMs < BacklogMs div 2
+        for l in c.late:
+          check l.endsWith(": the Runtime is closing")
+
+  test "[IMPL-DECISION G799] with a remote_program, a shutdown that overtakes start, before or after the engine has the source side: start is CANCELLED, and nothing of the remote side still runs when the engine goes":
+    when DirectStaticOnly:
+      skipWithout "logos_remote, which the host's nim builds (a direct-static build refuses remote_program, G900)"
+    elif not defined(posix):
+      skipWithout "a POSIX host for the remote hooks' parties"
+    else:
+      let parties = newRemoteParties()
+      defer:
+        parties.free()
+      for at in StartGap:
+        for whole in [true, false]:
+          let rt = parties.remoteRegistered(parties.listeningDeployment().cfg)
+          let o = rt.startOvertaken(at, whole)
+          checkpoint($at & " " & $whole & " " & $o)
+          check [o.start, o.wait, o.destroy] == [ecCancelled, ecOk, ecOk]
+          check o.left == 0
 
   test "[5-8] host_config validates package-backed modules, declarations, default_package_permissions, and runtimeSetOnRetire":
     when DirectStaticOnly:

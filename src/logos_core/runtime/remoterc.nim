@@ -39,12 +39,14 @@
 ##   engine and may block: an admission, an invocation, an end. Answers go
 ##   to the one process run they are for (`RemoteSupervisor.post`).
 ##
-## Closing (`closeRemoteRc`) comes after the supervisor's close, so nothing
-## more arrives, and before the engine's: a worker may still be in a call.
+## Closing (`stopRemote`, `freeRemote`) [IMPL-DECISION G799]: what has not begun is dropped
+## first, then the supervisor stops, so nothing more arrives, then these threads are
+## joined: a worker may still be in a call that waits for the supervisor. The memory of
+## both sides goes last, after the engine's, which keeps the supervisor as its driver.
 
 {.push raises: [], gcsafe.}
 
-import std/[deques, sequtils, tables, typedthreads]
+import std/[atomics, deques, sequtils, tables, typedthreads]
 import results
 import logos_sdk_common/base/[perthread, wipe]
 import logos_sdk_common/cbor
@@ -179,6 +181,7 @@ type
     sup: RemoteSupervisor
     inbox: Channel[Inbox]
     jobs: Channel[Job]
+    closing: Atomic[bool] ## [G799] what waits in `inbox` and `jobs` is dropped
     thread: Thread[ptr RemoteRcObj]
     workers: array[MaxWorkers, Thread[ptr RemoteRcObj]]
     spawned: int ## session thread only
@@ -261,7 +264,6 @@ proc helloResponse(limits: TransportLimits): Result[seq[byte], EnvelopeError] =
 # Workers ---------------------------------------------------------------------------------
 
 when defined(lcnTestHooks):
-  import std/atomics
   from std/os import sleep
 
   var
@@ -270,6 +272,22 @@ when defined(lcnTestHooks):
     heldAdmitted: Atomic[int]
     mostHeld: Atomic[int]
     openWaiting: Atomic[int]
+    holdSession: Atomic[bool]
+    sessionDelayMs: Atomic[int]
+    framesIn: Atomic[int]
+
+  proc holdSessionForTests*(on: bool) =
+    ## [G799] The session thread handles no message while this is on.
+    holdSession.store(on)
+
+  proc setSessionDelayForTests*(ms: int) =
+    ## [G799] Each message waits `ms` on the session thread before it is handled, as
+    ## on a loaded Runtime; 0 turns it off.
+    sessionDelayMs.store(ms)
+
+  proc framesInForTests*(): int =
+    ## [G799] How many messages the remote side has sent the inbound Runtime Control.
+    framesIn.load
 
   proc setCloseRouteDelayForTests*(ms: int) =
     ## [IMPL; G573] Each `close_route` a forwarded consumer sends here waits
@@ -355,6 +373,10 @@ proc workerMain(r: RemoteRc) {.thread.} =
       j = r.jobs.recv()
     except Exception:
       return # [IMPL] the channel's hooks: not expected
+    if j.kind != jbStop and r.closing.load:
+      wipe(j.params)
+      wipe(j.channel)
+      continue
     case j.kind
     of jbStop:
       return
@@ -927,6 +949,16 @@ proc sessionMain(r: RemoteRc) {.thread.} =
       m = r.inbox.recv()
     except Exception:
       m = Inbox(kind: ikStop) # [IMPL] the channel's hooks: not expected
+    when defined(lcnTestHooks):
+      if m.kind != ikStop:
+        while holdSession.load:
+          sleep(1)
+        if not r.closing.load:
+          sleep(sessionDelayMs.load)
+    if m.kind != ikStop and r.closing.load:
+      wipe(m.body)
+      wipe(m.response)
+      continue
     case m.kind
     of ikStop:
       for _ in 0 ..< r.spawned:
@@ -1203,6 +1235,8 @@ proc inFrame(
     data: pointer, key: seq[byte], run: uint64, body: seq[byte]
 ) {.nimcall, gcsafe, raises: [].} =
   cast[RemoteRc](data).inbox.send(Inbox(kind: ikFrame, key: key, run: run, body: body))
+  when defined(lcnTestHooks):
+    framesIn += 1
 
 proc inEnded(
     data: pointer, key: seq[byte], run: uint64
@@ -1281,19 +1315,32 @@ proc updateTrust*(r: RemoteRc, snapshot: seq[byte]) =
   if r != nil:
     r.inbox.send(Inbox(kind: ikUpdateTrust, body: snapshot))
 
-proc closeRemoteRc*(r: RemoteRc) =
-  ## Every worker joined; after the supervisor's close, before the engine's.
-  ## Idempotent on nil.
-  if r == nil:
-    return
-  r.inbox.send(Inbox(kind: ikStop))
-  joinThread(r.thread)
-  # [IMPL; G798] A worker that ends a forwarded call after the session thread
-  # read `ikStop` leaves its answer in the inbox.
-  r.inbox.drainClose()
-  r.jobs.drainClose()
-  {.cast(gcsafe).}:
-    `=destroy`(r[]) # its channels are closed; nothing else shares it
-  freeShared(r)
+proc stopRemote*(sup: RemoteSupervisor, rrc: RemoteRc) =
+  ## [IMPL-DECISION G799] After the engine's shutdown and the source side's stop: ends the
+  ## remote processes and joins every thread of both sides. Once; either may be nil.
+  ##
+  ## `sup` and `rrc` stay until `freeRemote`: the engine has `sup` as its driver, whose
+  ## calls lead to `rrc`.
+  if rrc != nil:
+    # First, so that a backlog costs no time and nothing new begins while the
+    # processes end.
+    rrc.closing.store(true)
+  # Before the workers are joined: one may wait for its answer.
+  stopRemoteSupervisor(sup)
+  if rrc != nil:
+    rrc.inbox.send(Inbox(kind: ikStop))
+    joinThread(rrc.thread)
+
+proc freeRemote*(sup: RemoteSupervisor, rrc: RemoteRc) =
+  ## [IMPL-DECISION G799] After `stopRemote`, once the engine is freed.
+  if rrc != nil:
+    # [IMPL; G798] A worker that ends a forwarded call after the session thread
+    # read `ikStop` leaves its answer in the inbox.
+    rrc.inbox.drainClose()
+    rrc.jobs.drainClose()
+    {.cast(gcsafe).}:
+      `=destroy`(rrc[]) # its channels are closed; nothing else shares it
+    freeShared(rrc)
+  freeRemoteSupervisor(sup)
 
 {.pop.}

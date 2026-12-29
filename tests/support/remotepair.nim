@@ -914,16 +914,17 @@ when defined(posix) or defined(windows):
       return
     p.src.shutdown()
     stopRemoteSrc(p.srcRsrc)
-    closeRemoteSupervisor(p.srcSup)
+    stopRemote(p.srcSup, nil)
     discard p.src.close(initDuration(seconds = 10 * Slow))
     freeRemoteSrc(p.srcRsrc)
+    freeRemote(p.srcSup, nil)
     if p.srcCaDir.len > 0:
       unwireAuthority(p.srcCaDir)
     if p.srcFacts != nil:
       freeSharedFacts(p.srcFacts)
     p.dst.shutdown()
-    closeRemoteSupervisor(p.dstSup)
-    closeRemoteRc(p.dstRrc)
+    stopRemote(p.dstSup, p.dstRrc)
     discard p.dst.close(initDuration(seconds = 10 * Slow))
+    freeRemote(p.dstSup, p.dstRrc)
     unwireAuthority(p.dstCaDir)
     freeSharedFacts(p.dstFacts)

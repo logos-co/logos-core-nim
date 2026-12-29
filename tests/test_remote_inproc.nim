@@ -33,7 +33,7 @@ when defined(posix):
   import ../src/logos_core/testing/kit/vault_impl
   import ../src/logos_core/testing/generated/[vault_module_calls, vault_module_types]
   from ../src/logos_core/transport/tls/mldsa65 import toPkcs8
-  import ./support/[requirelog, roomytransport, tcptimes]
+  import ./support/[closingrt, requirelog, roomytransport, tcptimes]
   from logos_sdk_common/testing/hosttools import deviceTarget, skipWithout
   when not deviceTarget:
     # [G1200] the refresh cap's case only: the scripted target is built for the
@@ -2458,6 +2458,55 @@ when defined(posix):
       check dA.code == ecOk
       destroyedA = dA.code == ecOk
       check engineFreedBeforeRemoteForTests() == freedBefore
+
+    test "[IMPL-DECISION G799] a Runtime that closes while eight peers' Hellos wait: they cost it no time, two waits at once return once its remote side has stopped, and what still asks that side is refused":
+      for waits in [2, 0]:
+        resetClients()
+        let dir = caseDir("busy-" & $waits)
+        let portB = freePort()
+        let (rtB, _) = startInProcRuntime(
+          makeRuntimeConfig(
+            dir / "b",
+            partyB,
+            buildSnapshot([partyA]),
+            writeKeyFile(dir / "b", partyB),
+            buildPolicy(@[partyA.id], @[meterRoot]),
+            listeners = @[cfgListener(portB)],
+          )
+        )
+        let c = rtB.closeBusy(portB, partyA, partyB, waits)
+        checkpoint($c)
+        check c.waiting >= 8
+        check c.codes == newSeqWith(waits + 2, ecOk)
+        check c.early == 0
+        check c.unanswered == 0
+        check c.tookMs < BacklogMs div 2
+        for l in c.late:
+          check l.endsWith(": the Runtime is closing")
+
+    test "[IMPL-DECISION G799] a shutdown that overtakes start, before or after the engine has the source side: start is CANCELLED, and nothing of the remote side still runs when the engine goes":
+      for at in StartGap:
+        for whole in [true, false]:
+          resetClients()
+          let dir = caseDir("overtaken-" & $at & $whole)
+          var rt: ptr LogosRuntimeHandle
+          let made = createRaw(
+            makeRuntimeConfig(
+              dir / "b",
+              partyB,
+              buildSnapshot([partyA]),
+              writeKeyFile(dir / "b", partyB),
+              buildPolicy(@[partyA.id], @[meterRoot]),
+              listeners = @[cfgListener(freePort())],
+            ),
+            rt,
+          )
+          check made.code == ecOk
+          check registerBinding(rt, "client", clientStaticSymbols()) == ecOk
+          let o = rt.startOvertaken(at, whole)
+          checkpoint($at & " " & $whole & " " & $o)
+          check [o.start, o.wait, o.destroy] == [ecCancelled, ecOk, ecOk]
+          check o.left == 0
 
   suite "run.remote_inproc.phase3b: v2 fail-closed stores and live trust revocation":
     test "[SPEC TRANSPORT §8.4] [Owner A3] pre-513c8faa v1 remote-trust-mark and remote-exposure stores are rejected fail-closed":

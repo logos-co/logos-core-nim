@@ -1259,6 +1259,9 @@ type
       ## blocks new admissions and withdraws existing ones (`authority-revoked`)
     rqOpenAdmissionEnabled
       ## [SPEC RUNTIME §9.3.9] Reads current Runtime-wide Open Admission switch
+    rqAttachRemoteSrc
+      ## [G799] `start`'s: `remoteSrc` and `remoteSrcHooks` are the source side from now
+      ## on; refused once a shutdown has begun
     rqUpdateRemoteEnrolled
       ## [SPEC RUNTIME §9.3.7; RDC-F4] Updates engine view after remote trust
       ## enrollment changes: evicts forwarded-consumer cache & revokes inbound
@@ -1731,6 +1734,9 @@ type
     controlConnId*: uint64
       ## [SPEC TRANSPORT §8.4.3.4] rqOpenAdmissionHello: Control listener conn id
     accessBytes*: seq[byte] ## [G416] rqMaterializeRemote: encoded route_access
+    remoteSrc*: pointer ## [G799] rqAttachRemoteSrc
+    remoteSrcHooks*: ptr RemoteSrcHooks
+      ## [G799] rqAttachRemoteSrc: the caller's, who waits for the reply
     expiresAt*: Opt[uint64]
       ## [G416] rqEnterSrcRoute, rqMaterializeRemote: remote route expiry
     routeRev*: uint64
@@ -2141,7 +2147,9 @@ type
       ## `EngineConfig.limits` with the defaults filled in, for the remote side's
       ## threads; written before any thread starts
     remoteSrc*: pointer
-      ## [G416, G572] `remotesrc.RemoteSrc`, set by `host.nim` before bootstrap
+      ## [G416, G572] `remotesrc.RemoteSrc`, given by `host.nim` before bootstrap; written
+      ## by the Runtime thread (`rqAttachRemoteSrc`), and read elsewhere only by what
+      ## began later
     remoteSrcHooks*: RemoteSrcHooks
       ## [G416, G572, G573, G575] callbacks into `remotesrc`
     when defined(lcnTestHooks):

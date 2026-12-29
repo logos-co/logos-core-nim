@@ -21028,20 +21028,54 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Status:** built 2026-12-04 on `v051-msan`; in v0.5.1, the `remoterc` and the `remotesup` drains both, on the
   owner's yes (2026-12-04, "Yes, include both").
 
-### G799 — The inbound Runtime Control can post through the supervisor after its free (open)
-- **Kind:** IMPL, open · **Specs:** RUNTIME §10.2 (graceful shutdown). With G714 and G798.
-- **Found by** Fable's review of 9905c6f0, by reading; no run has shown it.
-- **The order:** the host stops the source side, then `closeRemoteSupervisor` frees the supervisor, then
-  `closeRemoteRc` stops the inbound Runtime Control (`runtime/host.nim`, G714). `remoterc`'s header gives the reason,
-  "so nothing more arrives", which covers its inbound side only: it keeps `r.sup` and posts through it until its
-  session thread reads `ikStop`.
-- **The gap:** if the session thread still holds a message queued before a run's `ikEnded` when the supervisor is
-  freed, and that message leads to `r.send` (the answer to a Hello in flight, for one), it sends into a closed
-  channel in freed memory. ASan would report a use after free; none has. The window is narrow: each run's `ikEnded`
-  is queued before the free, and the connections the engine closed are `ending`.
-- **Next release:** the supervisor's close split into a stop and a free, with `closeRemoteRc` between them, as G714
-  split the source side's.
-- **Status:** open, not in v0.5.1.
+### G799 — The remote side stops first and is freed after the engine
+- **Kind:** IMPL · **Specs:** RUNTIME §10.2 (graceful shutdown). **Amends** G413 and G714; with G798 and G1001.
+- **What was wrong:** the host freed the supervisor, then told the inbound Runtime Control to stop. That side works
+  through what is queued before the stop, and answers through the supervisor. With a message still waiting it used freed
+  memory. With processes the whole program ended; in-process the closing never ended. Found by reading on 2026-12-04 and
+  taken for a narrow window; a test whose peer had some 500 requests waiting ran into it on 2026-12-29.
+- **Decision:**
+  - The remote side's close has two halves. `stopRemote` ends every remote process and joins every thread of both sides;
+    `freeRemote` frees their memory once the engine is freed, as G714 does it for the source side. Both forms of the
+    supervisor have the two halves, processes and in-process.
+  - `stopRemote` keeps the order of G413: first the supervisor, then the inbound side's threads.
+  - What the inbound side has not begun when the stop comes is dropped and not answered: a backlog costs the shutdown no
+    time. A request in hand runs to its end. Its answer goes nowhere, since the peers' connections end here.
+- **Why it cannot crash:** the memory is freed when nobody is left who has it. Its own threads are joined, the source side
+  is stopped, and the engine, which keeps the supervisor as its driver, is freed. Until then what is sent goes into an open
+  channel that nobody reads.
+- **Why it cannot hang:** four waits are left.
+  - For the supervisor's threads. At the stop it closes the channels, and kills a process that has not ended after
+    `StopGrace`. In-process, each connection's close has its own bound (`closeWaitMs`).
+  - For a worker of the inbound side. It is in one call of the engine, whose shutdown has completed, or waits for an answer
+    of the supervisor, which is why the supervisor stops first.
+  - For an answer of the supervisor (a listener, a dialing process, a facade's). Before, whoever asked when its thread had
+    ended waited for ever. Now what was asked in time is answered by the thread or by `stopRemoteSupervisor`, and who comes
+    later is refused at once: NOT_READY, "the Runtime is closing".
+  - For another thread that closes the same Runtime. `wait_for_shutdown` on two threads returned on the second while the
+    first was still ending the processes. It returns on both when they have ended.
+- **Where it is used:** `wait_for_shutdown` and `destroy` after a shutdown go through `closeRemote`; its second call in
+  `destroy` finds nothing left. The two places where a start fails before the engine exists stop and free at once: no
+  inbound side was made, and an engine that did not open has joined its thread.
+- **A shutdown that overtakes `start`:** a shutdown may be requested and end while `start` is between the engine and the
+  two other sides. `start` then went on with a freed supervisor. Now it finds that the supervisor has stopped, ends the
+  sides it has made and answers CANCELLED. That is also its answer when a listener or facade fails after the request, as
+  it is for a request before the engine exists (RUNTIME l.3455 has it for one through Runtime Control).
+  `start` also wrote the source side into the engine while the Runtime thread was already running, which reads it when a
+  shutdown stops an instance. Now that thread takes it over by a request (`rqAttachRemoteSrc`), and refuses it once a
+  shutdown has begun. A stop before that tells the source side nothing, and has nothing to tell: it knows only the
+  attempts that used it, nothing can use it before, and besides the Module Loader no instance has had an attempt. Every
+  test build checks the last at each `start`. The published `1460bb0b` has both faults; no crash was seen.
+- **Tests** ([IMPL-DECISION G799]): `test_host` (processes) and `test_remote_inproc`, through the Host Embedding API. A
+  Runtime closes while the Hellos of eight peers wait, each of which takes 2 s to handle, and four threads ask its remote
+  side: with two waits at once, and with `destroy` alone. In both files also a shutdown that overtakes `start`, before and
+  after the engine has the source side, whole or only requested. `test_remote_routes`: the four threads and the supervisor
+  alone.
+- **Red without it:** the order before, with a crash and a hang as above. Without the dropping, the closing takes 18 s
+  instead of 2. Without the refusal, the late callers wait for ever. Without the wait for the first closer, the second
+  `wait_for_shutdown` returns early. When an overtaken `start` leaves its sides running, both tests hang. With the
+  source side written by `start` itself, ThreadSanitizer reports a race.
+- **Status:** built.
 
 ### G950 — The daemon requires every third-party package exactly, as core does
 - **Kind:** Choice (the owner's, 2026-12-04: "Pin first") · **Specs:** none. An exception to the daemon's ranges
@@ -21377,7 +21411,7 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Kind:** IMPL · **Specs:** RUNTIME §10.1; G413, G416.
 - **Decision (review A9, 2026-12-02):** the source side stops first, while the supervisor and the engine still run: every
   call, dial and binding of it is answered NOT_READY, and it waits until no thread is inside one of its operations. Then the
-  supervisor and the inbound Runtime Control close, then the engine, and the stopped source side is freed last. A
+  supervisor and the inbound Runtime Control stop, then the engine closes, and the three stopped sides are freed last (G799). A
   module callback that does not return is waited for 2 s; its thread and the source side's memory then stay.
 - **Tests:** `tests/test_remote_source.nim` (`[IMPL-DECISION G714]`).
 
@@ -23539,7 +23573,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G796 | what a failed `_MODULE_init` said is in the host's log | IMPL | 12 |
 | G797 | each call of a facade's refresh waits 5 s at most; the remote suites raise that in a test build | IMPL | 12 |
 | G798 | the inbound Runtime Control's and the supervisor's channels are drained before they close | IMPL | 12 |
-| G799 | the inbound Runtime Control can post through the supervisor after its free (open) | IMPL | 12 |
+| G799 | the remote side stops first and is freed after the engine | IMPL | 12 |
 | G950 | the daemon requires every third-party package exactly, as core does | Choice | 12 |
 | G951 | the daemon's v0.5.1 tag on 32a5d44, over its run's two test races and nine cut-off jobs | Choice | 12 |
 | G740 | the remote leg verifies its endpoint's peer before the Hello (amends G414) | IMPL | 12 |

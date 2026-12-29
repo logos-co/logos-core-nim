@@ -84,6 +84,7 @@ const
   MaxConfigurationBytes* = 64 * 1024 * 1024
     ## [IMPL] the largest configuration `create` reads
   MaxSymbols* = 65_536 ## [IMPL] the most entries one binding table may have
+  CancelledStart = "shutdown was requested before bootstrap completed"
 
 when defined(lcnTestHooks):
   type PolicyHook* = proc(): AuthzPolicy {.nimcall, gcsafe, raises: [].}
@@ -95,6 +96,15 @@ when defined(lcnTestHooks):
     ## [G1002] A test hook: runs in `start` after the remote state's first
     ## plan and before the engine takes the store lock, as another writer of
     ## the store could.
+
+  type StartGap* = enum
+    ## [G799] Where in `start` a `StartGapHook` runs.
+    sgOpen ## the engine is open, the inbound and source sides are not made yet
+    sgAttached ## the engine has the source side; no listener, no module yet
+
+  type StartGapHook* =
+    proc(rt: ptr LogosRuntimeHandle, at: StartGap) {.nimcall, gcsafe, raises: [].}
+    ## [G799] A test hook: runs in `start` at each `StartGap`, as another thread could.
 
 type
   SymbolCopy = object
@@ -147,6 +157,7 @@ type
     when defined(lcnTestHooks):
       policyHook: PolicyHook
       beforeStoreLock: BeforeStoreLockHook
+      startGap: StartGapHook
       refuseEnrolled: Atomic[bool]
     facts: SharedFacts
       ## [I85] under `capability-authority`, the attribute source the engine
@@ -179,7 +190,13 @@ type
       ## section and the hooks; closed once shutdown completed
     remoteRc: RemoteRc
       ## [G413] the inbound Runtime Control of `remote`'s listeners, made once
-      ## the engine exists; closed after `remote`, before the engine
+      ## the engine exists; closed with `remote`, before the engine
+    stoppedRemote: RemoteSupervisor
+      ## [G799] `remote` and `remoteRc` once they are stopped: the engine still has them
+      ## as its driver, so their memory goes after it
+    stoppedRemoteRc: RemoteRc
+    stoppingRemote: bool
+      ## [G799] under `lock`: a thread is in `closeRemote`; another waits on `cond`
     remoteSrc: RemoteSrc
       ## [G416, G572, G575] the source-side remote routes & target supervision
       ## state, made once the engine exists; closed after `remote`, before engine
@@ -386,6 +403,11 @@ when defined(lcnTestHooks):
     if rt != nil:
       hostOf(rt).beforeStoreLock = hook
 
+  proc setStartGapForTests*(rt: ptr LogosRuntimeHandle, hook: StartGapHook) =
+    ## [G799] A test hook: `StartGapHook` for the next `start`.
+    if rt != nil:
+      hostOf(rt).startGap = hook
+
   proc refuseEnrolledForTests*(rt: ptr LogosRuntimeHandle, refuse: bool) =
     ## A test hook: whether the authority's part of a remote trust update
     ## (`runtimeUpdateRemoteTrust`) fails.
@@ -496,22 +518,35 @@ proc runtimeSetRemoteHooks*(
   answer(ecOk)
 
 proc closeRemote(h: ptr HostRuntime) =
-  ## [plan §3.1 item 5; G714] The source side stopped, which uses the
-  ## supervisor (G416), then every remote process ended and reaped, then the
-  ## inbound Runtime Control's workers joined (G413). The stopped source side
-  ## goes with the engine, which still names it.
-  var sup: RemoteSupervisor
-  var rrc: RemoteRc
-  var rsrc: RemoteSrc
-  withLock h.lock:
-    sup = h.remote
-    h.remote = nil
-    rrc = h.remoteRc
-    h.remoteRc = nil
-    rsrc = h.remoteSrc
+  ## [plan §3.1 item 5; G714, G799] The source side stopped, which uses the
+  ## supervisor (G416), then every remote process ended and reaped and the
+  ## inbound Runtime Control's workers joined (G413; `stopRemote`). All three
+  ## stopped sides go after the engine, which still names them. Whoever comes
+  ## while another thread does this waits for its end: they are stopped when it
+  ## returns.
+  acquire(h.lock)
+  while h.stoppingRemote:
+    wait(h.cond, h.lock)
+  let sup = h.remote
+  let rrc = h.remoteRc
+  if sup == nil and rrc == nil: # none, or stopped before
+    release(h.lock)
+    return
+  let rsrc = h.remoteSrc # made with `rrc`
+  # A `start` that a shutdown overtook can make `rrc` after `sup` has stopped.
+  if sup != nil:
+    h.stoppedRemote = sup
+  if rrc != nil:
+    h.stoppedRemoteRc = rrc
+  h.remote = nil
+  h.remoteRc = nil
+  h.stoppingRemote = true
+  release(h.lock)
   stopRemoteSrc(rsrc)
-  closeRemoteSupervisor(sup)
-  closeRemoteRc(rrc)
+  stopRemote(sup, rrc)
+  withLock h.lock:
+    h.stoppingRemote = false
+    broadcast(h.cond)
 
 when defined(lcnTestHooks):
   var engineFreedBeforeRemote: Atomic[int]
@@ -529,6 +564,12 @@ when defined(lcnTestHooks):
     let h = hostOf(rt)
     withLock h.lock:
       result = h.remote
+
+  proc remoteStoppingForTests*(rt: ptr LogosRuntimeHandle): bool =
+    ## [G799] Test hook: whether a thread is still ending the remote side.
+    let h = hostOf(rt)
+    withLock h.lock:
+      result = h.stoppingRemote
 
 proc engineOf*(rt: ptr LogosRuntimeHandle): Engine =
   ## In-process hosts and tests: the engine, for observation; nil before
@@ -689,6 +730,15 @@ proc sameExportRecords(
         addressKey(a[i].listener) != addressKey(b[i].listener):
       return false
   true
+
+proc failedStart(h: ptr HostRuntime, code: ErrorCode, message: string): LogosResult =
+  ## What `start` answers when a part of the remote side failed: CANCELLED if a
+  ## shutdown was requested, which is then why (as RUNTIME l.3455 has it for one through
+  ## Runtime Control).
+  withLock h.lock:
+    if h.shutdownRequested:
+      return answer(ecCancelled, CancelledStart)
+  answer(code, message)
 
 proc launch(h: ptr HostRuntime): LogosResult =
   ## `start` after its call-order checks.
@@ -956,7 +1006,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
         broadcast(h.cond) # a waiter parked before the engine existed
   if earlyCancelled:
     closeRemoteSupervisor(sup)
-    return answer(ecCancelled, "shutdown was requested before bootstrap completed")
+    return answer(ecCancelled, CancelledStart)
   if failed.isSome:
     closeRemoteSupervisor(sup) # nothing of it reached the engine
     return answer(failed.get.code, failed.get.message)
@@ -992,6 +1042,9 @@ proc launch(h: ptr HostRuntime): LogosResult =
   let runtimeId = e.runtimeInstanceId()
   h.producer = copyText(runtimeId)
   if sup != nil:
+    when defined(lcnTestHooks):
+      if h.startGap != nil:
+        h.startGap(cast[ptr LogosRuntimeHandle](h), sgOpen)
     # [G413] Inbound Runtime Control, before any listener can relay a Hello.
     let rrc = newRemoteRc(e, sup, effectiveSnapshot)
     if rrc == nil:
@@ -1006,11 +1059,22 @@ proc launch(h: ptr HostRuntime): LogosResult =
       refreshCapMs = int(c.remote.get.facadeRefreshTimeoutMs),
       openTimeoutMs = int(c.remote.get.openTimeoutMs),
     )
-    e.remoteSrc = rsrc
-    e.remoteSrcHooks = makeRemoteSrcHooks()
+    var overtaken = false
     withLock h.lock:
       h.remoteRc = rrc
       h.remoteSrc = rsrc
+      overtaken = h.remote == nil
+    if overtaken:
+      # [G799] A whole shutdown has run since the engine opened, and did not find
+      # these two.
+      h.closeRemote()
+      return answer(ecCancelled, CancelledStart)
+    if e.attachRemoteSrc(rsrc, makeRemoteSrcHooks()).isErr:
+      # [G799] A shutdown has begun; its end stops them.
+      return answer(ecCancelled, CancelledStart)
+    when defined(lcnTestHooks):
+      if h.startGap != nil:
+        h.startGap(cast[ptr LogosRuntimeHandle](h), sgAttached)
     # [SPEC RUNTIME l.3291-3292, l.3319-3321] The configuration's enabled
     # listeners activated before anything runs, as Runtime Control would;
     # one that cannot listen fails the start (TRANSPORT_ERROR).
@@ -1018,7 +1082,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
       if l.enabled and not l.address.isQuic:
         let t = l.address.tlsTcp
         sup.startListener(addressKey(l.address), t.host, uint16(t.port)).isOkOr:
-          return answer(
+          return h.failedStart(
             error.code,
             "remote listener " & addressText(l.address) & ": " & error.message,
           )
@@ -1027,11 +1091,13 @@ proc launch(h: ptr HostRuntime): LogosResult =
     for f in c.remote.get.facades:
       if f.started:
         let run = sup.startFacadeProc(f.provider, f.target.runtimeInstanceId).valueOr:
-          return
-            answer(error.code, "remote facade " & f.provider & ": " & error.message)
+          return h.failedStart(
+            error.code, "remote facade " & f.provider & ": " & error.message
+          )
         e.activateConfiguredFacade(f.provider, run).isOkOr:
-          return
-            answer(error.code, "remote facade " & f.provider & ": " & error.message)
+          return h.failedStart(
+            error.code, "remote facade " & f.provider & ": " & error.message
+          )
   if c.authority.isSome:
     # [C9] Wired before bootstrap initializes the authority, at the directory
     # the realizer gives its state assignment, with the identity the engine
@@ -1182,6 +1248,9 @@ proc runtimeDestroy*(rt: ptr LogosRuntimeHandle): LogosResult =
   h.closeRemote()
   freeRemoteSrc(h.remoteSrc)
   h.remoteSrc = nil
+  freeRemote(h.stoppedRemote, h.stoppedRemoteRc)
+  h.stoppedRemote = nil
+  h.stoppedRemoteRc = nil
   # [C9] Every instance is destroyed: no thread reads the wiring or the facts.
   if h.wired != nil:
     unwireAuthority($h.wired)
