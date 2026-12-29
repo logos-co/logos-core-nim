@@ -14862,6 +14862,11 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   | `over_bound` | not a handshake: a connection closed unread over `maxHandshakes` or `maxConnections` (l.1336). Its own wording, not RUN-0587 | — |
 
   A handshake that the listener's own stop ended is not reported: the stop is recorded already.
+- **A limit of the cause:** a peer can close right after it sent its certificate, for instance because it
+  sees itself that the certificate has expired. If the listener learns of the close before it has read
+  the certificate, it has nothing to check and records `tls` instead of `authentication`, step 6. The
+  failure is counted all the same. Measured with such a peer: 4 of 80 dials on Windows, none of 40 on
+  macOS.
 - **No identity:** no failed handshake authenticates its peer. The check of a certificate runs
   before the CertificateVerify is verified, so even a certificate that passed proves nothing, and an
   address is no identity (l.1254). A report names the listener, never the peer: no Runtime id, key,

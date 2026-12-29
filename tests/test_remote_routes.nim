@@ -72,6 +72,7 @@ when defined(posix) or defined(windows):
   from ../src/logos_core/transport/io/sock import
     fdClose, setNonblock, sockRecv, sockSend, wouldBlock
   import ../src/logos_core/transport/session as tsession
+  from ../src/logos_core/transport/tls/stream import setTlsWallOffsetMsForTests
   import
     ../src/logos_core/testing/kit/vault_impl,
     ../src/logos_core/testing/generated/vault_module_calls
@@ -1549,8 +1550,12 @@ when defined(posix) or defined(windows):
       f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
       check f.reaches(fcEnrollment, EnrollmentStep, 1)
       f.refusedDial(clientContext(revoked), keySigner(revoked.key, tlsClient))
-      # authentication, step 6: an enrolled certificate past its notAfter
+      # authentication, step 6: an enrolled certificate past its notAfter. The peer's own
+      # clock stands before that date, so it is the listener that ends the handshake. The
+      # peer that sees the date itself has the next test.
+      setTlsWallOffsetMsForTests(-2 * 86_400_000'i64 + 3_600_000)
       f.refusedDial(clientContext(expired), keySigner(expired.key, tlsClient))
+      setTlsWallOffsetMsForTests(0)
       check f.reaches(fcAuthentication, 6, 1)
       # authentication, step 5: an enrolled key under a certificate that is not
       # the enrollment's anchor
@@ -1593,6 +1598,31 @@ when defined(posix) or defined(windows):
       # No other effect: an enrolled peer still opens Runtime Control.
       var rc = f.rcOpen()
       rc.close()
+      f.finish()
+
+    test "[DECISIONS G571] a peer that closes right after it sent its certificate is counted once: by what is wrong with the certificate, or as tls if the listener learned of the close first":
+      let f = newFx(exports = @[], snap = failSnapshot)
+      const Peers = 5
+      for _ in 1 .. Peers:
+        # It sees itself that its certificate has expired, and closes.
+        let told =
+          f.refusedDial(clientContext(expired), keySigner(expired.key, tlsClient))
+        check "certificate expired" in told
+      proc counted(): uint64 =
+        f.failedCount(fcAuthentication, 6) + f.failedCount(fcTls)
+
+      check waitUntil(
+        proc(): bool =
+          counted() >= Peers,
+        AnswerMs,
+      )
+      check counted() == Peers
+      echo "    of ",
+        Peers,
+        " peers that closed at once, by the certificate: ",
+        f.failedCount(fcAuthentication, 6),
+        ", as tls: ",
+        f.failedCount(fcTls)
       f.finish()
 
     test "[DECISIONS G571] a connection over the handshake bound is closed unread and recorded as over_bound; a burst of one key's failures is folded into at most two lines that count them all":

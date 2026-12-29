@@ -356,6 +356,11 @@ or detail (TRANSPORT l.993-997). The engine answers the listener process with th
 A record never names the peer: no failed handshake authenticated it, and an address is no identity
 (TRANSPORT l.1254). A handshake that the listener's stop ended is not recorded.
 
+**A cause can be less exact** when the peer closes the connection right after it sent its certificate, for
+instance because it sees itself that the certificate has expired. The listener may learn of the close
+before it has read the certificate, as seen on Windows. The failure is then recorded as `tls`. It is
+counted all the same.
+
 The line reads `remote listener <host:port>: <n> TLS handshake(s) failed (<cause>[, step <s>])`, or for
 the bound `remote listener <host:port>: <n> connection(s) closed unread over the handshake or connection
 bound`. It is a diagnostic, not a warning: a refused peer is the Runtime working.
