@@ -221,16 +221,27 @@ when defined(lcnTestHooks):
     proc leaveHolder(writes: bool) =
       ## A process of its own group with this end of the channel and nothing else. It ends
       ## when logosd closes its end, or after a minute. Between `fork` and its end it calls
-      ## the system only.
+      ## the system only. One that writes has begun a message when this returns, and each
+      ## of its writes ends within one: wherever logosd stops reading, one is cut off.
       let f = frameOf(toMessage(LcnRchRcIn(id: 1, frame: newSeq[byte](64 * 1024)))).valueOr:
         return
+      let two = f & f
+      var begun: array[2, cint]
+      if posix.pipe(begun) != 0:
+        return
       if posix.fork() != 0:
+        discard posix.close(begun[1])
+        var b: byte
+        while posix.read(begun[0], addr b, 1) < 0 and posix.errno == posix.EINTR:
+          discard
+        discard posix.close(begun[0])
         return
       discard posix.setsid()
       for fd in 0 ..< 256:
-        if cint(fd) != ControlFd:
+        if cint(fd) != ControlFd and (cint(fd) != begun[1] or not writes):
           discard posix.close(cint(fd))
       var at = 0
+      var size = f.len div 2
       for _ in 0 ..< 60_000:
         var p = posix.TPollfd(
           fd: ControlFd, events: (if writes: posix.POLLOUT else: cshort(0))
@@ -239,10 +250,13 @@ when defined(lcnTestHooks):
         if (p.revents and (posix.POLLHUP or posix.POLLERR)) != 0:
           break
         while writes:
-          let n = posix.write(ControlFd, unsafeAddr f[at], f.len - at)
+          let n = posix.write(ControlFd, unsafeAddr two[at], size)
           if n <= 0:
             break
           at = (at + n) mod f.len
+          if size != f.len:
+            size = f.len
+            discard posix.close(begun[1])
       posix.exitnow(0)
 
   proc leaveForTests(r: Remote) =
