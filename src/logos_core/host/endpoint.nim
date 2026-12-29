@@ -46,7 +46,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[atomics, locks, os]
+import std/[atomics, locks, os, strutils]
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/abi/[checks, cstatus, types]
@@ -181,12 +181,17 @@ type
   EndpointState = object ## [G1110] One member's endpoint.
     sv: ptr Served
       ## Set on the lifecycle thread; the threads `serveEndpoint` starts read it.
+    lock: Lock ## of `stopAsked`, and of every change of `serving`
     serving: Atomic[ptr Served]
-      ## [IMPL] `sv` once its loop runs, for the main thread (`order`), which
-      ## was running before it was set. That thread learns of it only through
-      ## the Runtime (a lane-2 order comes after `initialized`), and nothing in
-      ## this process orders that, so the store releases and `order`'s load
-      ## acquires.
+      ## [IMPL] `sv` from the moment its queue takes orders, for the main thread
+      ## (`order`), which was running before it was set. Nothing else in this
+      ## process orders the two, so the store releases and `order`'s load
+      ## acquires. Nil before that, and again after a serve that failed. It stays
+      ## set when a member that served has stopped: what still comes for it is
+      ## queued, and nobody reads it.
+    stopAsked: bool
+      ## [IMPL-DECISION G1432] The Runtime ended the endpoint before the module
+      ## served it: `serveEndpoint` puts that order first in the queue.
 
 template ep(): ptr EndpointState =
   part(EndpointState, mpEndpoint)
@@ -1115,10 +1120,31 @@ proc submitMain(m: Member) {.thread.} =
   submitLoop()
   releasePerThread()
 
+proc orderNotServing(f: seq[byte]): bool =
+  ## Main thread: `f` came while nothing was served. False when serving began in
+  ## the meantime: the queue takes `f` then.
+  ##
+  ## [IMPL-DECISION G1432] The Runtime made the endpoint before the module was
+  ## loaded (RUN-0200), so it may end it at any time: the module is stopped while
+  ## it starts, or its start failed. That is no error. It is noted under the lock
+  ## under which `serveEndpoint` opens the queue, so no stop is lost between the
+  ## two: a noted one is the queue's first, and each is applied as soon as the loop
+  ## listens. Any other order needs a session, which only an endpoint that serves
+  ## has: it ends this member, and no other member of a shared host.
+  withLock ep.lock:
+    if serving.load(moRelaxed) != nil:
+      return false
+    let m = carrier.decodeMessage(f)
+    if m.isOk and m.get.kind == LcnCarrierMessageKind.lcn_Carrier_io_stop_serving:
+      ep.stopAsked = true
+      return true
+  memberCarrierLost("a lane-2 order for a module that serves nothing")
+  true
+
 proc order*(f: seq[byte]) =
   ## Main thread: one lane-2 order or verdict.
-  if serving.load(moAcquire) == nil:
-    carrierLost("a lane-2 order for a host that serves nothing")
+  if serving.load(moAcquire) == nil and orderNotServing(f):
+    return
   try:
     sv.orders.send(f)
   except Exception:
@@ -1169,7 +1195,9 @@ proc loopEvent(ev: sink IoEvent, ctx: pointer) {.nimcall, gcsafe, raises: [].} =
 proc initEndpoint*() =
   ## Main thread, at startup: the current member's endpoint, serving nothing
   ## yet [G1110].
-  currentMember().parts[mpEndpoint] = createShared(EndpointState)
+  let e = createShared(EndpointState)
+  initLock(e.lock)
+  currentMember().parts[mpEndpoint] = e
 
 proc stopEndpointPools*() =
   ## [G1112] The kit's return mode, after `stopServing`: every dispatch worker
@@ -1206,6 +1234,30 @@ proc publishConn*(conn: uint64, name: string, data: seq[byte]): SubmitResult =
 
 # Serving ---------------------------------------------------------------------------------------
 
+when defined(lcnTestHooks):
+  proc serveSeamForTests(at: string): bool =
+    ## [IMPL] A test seam, `LCN_TEST_SERVE=<at>,<file>` (unset: none): when
+    ## `serveEndpoint` comes to `at`, it creates `<file>` and waits until
+    ## `<file>.go` exists, so that a case can bring an order at that moment (G1432;
+    ## `test_module_host` H-29, H-30). At `fail`, where the outcome of the serve is
+    ## known, true has it fail.
+    let seam = getEnv("LCN_TEST_SERVE")
+    if not seam.startsWith(at & ","):
+      return false
+    let marker = seam[at.len + 1 .. ^1]
+    try:
+      writeFile(marker, "")
+    except IOError:
+      discard
+    while not fileExists(marker & ".go"):
+      sleep(5)
+    at == "fail"
+
+proc notServing() =
+  ## Lifecycle thread: the serve failed, and the queue has no reader.
+  withLock ep.lock:
+    serving.store(nil, moRelease)
+
 proc serveEndpoint*(
     b: ref NativeBinding,
     context: ptr LogosModuleContext,
@@ -1222,6 +1274,11 @@ proc serveEndpoint*(
   ## [G492; TRN-0330, TRN-0333] `system`: the marked Package Manager's
   ## system-service listener too, from the primary contract alone; the loop
   ## reports its Hellos as `HostSystemEndpoint`'s.
+  ##
+  ## [SPEC LOADER l.394-397; IMPL-DECISION G1432] An endpoint that the Runtime has
+  ## ended already is served all the same, since a realization is active only once
+  ## its host serves the listener. That order then ends it at once: from there on
+  ## nothing listens, and the module's release follows.
   proc isListener(fd: cint): bool =
     var typ, domain, listening: cint
     sockInfo(fd, addr typ, addr domain, addr listening) == 0 and typ == SockStream and
@@ -1257,8 +1314,21 @@ proc serveEndpoint*(
   sv.serve = ssWaiting
   sv.wanted = (if system.isSome: 2 else: 1)
   sv.system = system.isSome
-  sv.loop = ?startTransport(config, loopEvent, cast[pointer](currentMember()))
-  serving.store(sv, moRelease)
+  when defined(lcnTestHooks):
+    discard serveSeamForTests("before")
+  let stopServing = ?encode(toMessage(LcnCarrierIoStopServing()))
+  withLock ep.lock:
+    if ep.stopAsked:
+      try:
+        sv.orders.send(stopServing)
+      except Exception:
+        return err("the order queue failed")
+    serving.store(sv, moRelease)
+  when defined(lcnTestHooks):
+    discard serveSeamForTests("begun")
+  sv.loop = startTransport(config, loopEvent, cast[pointer](currentMember())).valueOr:
+    notServing()
+    return err(error)
   var cmd = IoCommand(
     kind: IoCommandKind.cmdServe,
     endpoint: HostEndpoint,
@@ -1289,8 +1359,11 @@ proc serveEndpoint*(
       failed = newString(sv.serveErrorLen)
       for i in 0 ..< sv.serveErrorLen:
         failed[i] = sv.serveError[i]
+  when defined(lcnTestHooks):
+    if serveSeamForTests("fail"):
+      failed = "a test asked for it"
   if failed.len > 0 or sv.serve != ssListening:
-    serving.store(nil, moRelease)
+    notServing()
     closeLoop()
     return err("the listener cannot be served: " & failed)
   try:

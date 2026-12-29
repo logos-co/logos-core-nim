@@ -1452,6 +1452,84 @@ else:
       for i in ["p1", "p2", "m1"]:
         check e.groupPidForTests(i) == pid
 
+    test "[LDR-A015] [RUN-0200] [IMPL-DECISION G1432] HG-35: a module that offers a service is stopped at any moment of its start: its group host goes on, and it can start there again":
+      let cfg = baseCfg(freshDir("hg35"), groups = @[groupDef("ui")])
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      check e.start("p1").isOk
+      let pid = e.groupPidForTests("p1")
+      proc startM1(e: Engine) {.thread.} =
+        discard e.start("m1")
+
+      # The stop comes ever later: before the host has the module, while the module is
+      # loaded and initialized, as it begins to serve, and after that.
+      for round in 0 ..< 30:
+        checkpoint "round " & $round
+        var t: Thread[Engine]
+        createThread(t, startM1, e)
+        sleep(round div 2)
+        check e.stop("m1").isOk
+        joinThread(t)
+        # The start may have come after the stop.
+        check e.stop("m1").isOk
+        let m = e.view("m1").get
+        check m.state == msUnloaded and m.failure.isNone
+        check e.view("p1").get.state == msReady
+        check e.groupPidForTests("p1") == pid
+      check e.start("m1").tryGet.state == msReady
+      check e.groupPidForTests("m1") == pid
+
+    test "[LDR-A015] [IMPL-DECISION G1432] HG-36: the start of a module that offers a service fails: its group host goes on":
+      let other =
+        HostGroupMember(module: "other_module", bootstrapDigest: Opt.some(@meterDigest))
+      let cfg = baseCfg(
+        freshDir("hg36"), groups = @[groupDef("ui", members = @[probeMember(), other])]
+      )
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      var rec = meterRec("o1")
+      rec.module = "other_module" # the library says `meter_module`: it is refused
+      check e.create(rec, "o1").isOk
+      check e.start("p1").isOk
+      let pid = e.groupPidForTests("p1")
+      for round in 1 .. 10:
+        checkpoint "round " & $round
+        discard e.start("o1")
+        check e.view("o1").get.state == msError
+        check e.view("p1").get.state == msReady
+        check e.groupPidForTests("p1") == pid
+
+    test "[RUN-A011] [IMPL-DECISION G1432] HG-37: an order that a member cannot have ends that member, and its group host goes on":
+      let cfg = baseCfg(freshDir("hg37"), groups = @[groupDef("ui")])
+      let e = openEngine(cfg).tryGet
+      defer:
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      for p in ["p1", "p2"]:
+        discard cfg.prepareAt(p)
+        check e.create(probeRec(p), p).isOk
+        check e.start(p).isOk
+      let pid = e.groupPidForTests("p1")
+      check e.strayOrderForTests("p2").isOk
+      check waitUntil(
+        proc(): bool =
+          e.view("p2").get.state == msUnloaded and e.view("p2").get.failure.isSome
+      )
+      check e.view("p1").get.state == msReady
+      check e.groupPidForTests("p1") == pid
+
     test "[RUN-A007] [CAP-0343] [IMPL-DECISION G1477] HG-26: the policy changes when one answer has come and another has not: none of them is used":
       let (cfg, e) =
         scripted(freshDir("hg26"), @[groupDef("ui", members = @[probeMember()])])

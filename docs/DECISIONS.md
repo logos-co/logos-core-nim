@@ -14586,6 +14586,27 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   group's is not seen. The purge of a retired instance's state (`stateadmin`) asks no lock: it deletes what nobody uses again.
 - **Tests:** `test_transfer`, `test_host_groups` (HG-16), `test_store`.
 
+### G1432 — A module that is stopped while it starts does not end its group's Module Host
+- **Kind:** IMPL · **Specs:** LOADER l.394-397; RUNTIME l.998, l.1756; LDR-A015, RUN-A011. **Amends** G273.
+- **What was wrong:** the Runtime makes the endpoint of a hosted provider before the Module Host has the module, and ends it when
+  the module is stopped. If that order came before the module served, the host took it for a broken carrier and ended with 70.
+  The rule is from the time when a host had one module. In a host group it took every other member with it, however well they
+  ran: with a small module stopped within 20 ms of its start, a neighbour that was `ready` was lost in 30 of 40 tries.
+- **Decision:** the order is no error at any time. A host notes it when the module does not serve yet. The module is initialized
+  as ever and its listener served, as LOADER l.394-397 asks before a realization is active, and the noted order ends that at once:
+  nothing listens from there on, and the module's release follows. The note, and the step that opens the queue of orders, are under
+  one lock, so no order is lost between the two. The system-service endpoint ends with the same order. A connection that is made in
+  the moment between is refused by the Runtime, which has no such endpoint any more.
+- **After a serve that failed** nothing is served again, and the order is noted without effect. After a module has stopped serving,
+  what still comes is queued and nobody reads it.
+- **Any other order** for a module that serves nothing is an error still: it needs a session. It ends that member (`other`,
+  RUN-A011) and no longer the process, unless the module is the only one there.
+- **What changes for a host with one module:** it used to be gone at once. Now its initialization ends first, within the startup and
+  stop deadlines, and the module is destroyed and released as after any other start.
+- **Not done here:** other errors of one member still end the process, as when no thread can be started for it.
+- **Tests:** `test_module_host` H-29 (the order at every moment of the start, with one endpoint and with two), H-30 (after a start
+  or a serve that failed, and beside the release), H-31; `test_host_groups` HG-35, HG-36, HG-37.
+
 ### G1465 — A member of a start that had not ended waits for each group's Module Host that still runs
 - **Kind:** GAP · **Specs:** RUNTIME l.2568, l.3413; LOADER §6.1. **Amends** G275, G1303 and G1427.
 - **What was wrong:** a member's start stores the name of a group restart lock before its Loader call. The call may then join a
@@ -23796,6 +23817,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1427 | A moved state whose new instance never ran can be moved again | IMPL | 6 |
 | G1428 | A patch from a file, and no value in a message | IMPL | 10 |
 | G1430 | A retired instance's state is moved only when its Module Hosts ended | IMPL | 10 |
+| G1432 | A module that is stopped while it starts does not end its group's Module Host | IMPL | 10 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1451 | `blockchain_module` v4 and its two public interfaces | Owner | 11 |
 | G1452 | What `send_transaction` checks, and what the operator must set | IMPL | 11 |

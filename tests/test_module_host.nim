@@ -30,11 +30,13 @@ when defined(posix) or defined(windows):
   import ../src/logos_core/transport/io/endpoint
   when defined(posix):
     from ../src/logos_core/transport/io/sock import
-      fdClose, socketPair, sockAccept, sockBind, sockListen, unixSocket
+      connectResult, fdClose, socketPair, sockAccept, sockBind, sockConnect, sockListen,
+      unixSocket, wouldBlock
   elif defined(windows):
     from ../src/logos_core/transport/io/sock import
-      fdClose, winCloseHandle, winCreateEvent, winDeleteFile, winMkdirProtected,
-      winSetInherit, winWaitProcess, wouldBlock
+      EINPROGRESS, connectResult, fdClose, sockConnect, unixSocket, winCloseHandle,
+      winCreateEvent, winDeleteFile, winMkdirProtected, winSetInherit, winWaitProcess,
+      wouldBlock
     import ../src/logos_core/runtime/hostlock
     from ../src/logos_core/transport/io/winhandoff import createCarrierPair
   from ../src/logos_core/host/state import
@@ -382,6 +384,25 @@ when defined(posix) or defined(windows):
     else:
       removeFile(path)
 
+  proc takesConnections(path: string): bool =
+    ## Somebody listens at `path`: a connection is made, or waits to be taken.
+    let fd = unixSocket()
+    doAssert fd >= 0
+    defer:
+      discard fdClose(fd)
+    let r = sockConnect(fd, cstring(path))
+    if r == 0 or wouldBlock(r):
+      return true
+    if -r == EINPROGRESS:
+      sleep(50)
+      return connectResult(fd) == 0
+    false
+
+  proc nextKind(r: var HostRun): string =
+    ## The kind of the host's next message (`kindOf` reads its argument twice).
+    let m = r.next()
+    m.kindOf
+
   proc kinds(r: var HostRun, until: LcnCarrierMessageKind): seq[LcnCarrierMessageKind] =
     ## The host's messages up to and including the first `until`.
     while true:
@@ -532,6 +553,126 @@ when defined(posix) or defined(windows):
       discard fdClose(ep.listener)
       removeDir(ep.dir.base)
 
+    test "[RUN-0200] [TRN-0186] [IMPL-DECISION G1432] H-29 the Runtime ends the endpoint while the module starts, at any moment: the module is initialized as ever, then nothing takes a connection any more, on neither endpoint, and its release is answered":
+      type K = LcnCarrierMessageKind
+      let stopServing = toMessage(LcnCarrierIoStopServing())
+      # `first`: the order is there before `init`. `before`, `begun`: the host is held just
+      # before and just after the step in which it begins to serve. A number: so many
+      # milliseconds after `init`, with nothing held.
+      var cases = @["first", "before", "begun"]
+      for ms in 0 .. 9:
+        cases.add($ms)
+      for withSystem in [false, true]:
+        for i, at in cases:
+          checkpoint "case " & at & ", system " & $withSystem
+          let held = at in ["before", "begun"]
+          if held and hostFormC():
+            continue # the seam is the plain host's, built with test hooks
+          var eps = @[newEndpoint()]
+          if withSystem:
+            eps.add(newEndpoint())
+          defer:
+            for ep in eps:
+              removeDir(ep.dir.base)
+          let marker = work / ("serve-" & $withSystem & "-" & at)
+          var r = startHost(
+            (if held: moduleHostProgramWithHooks() else: host),
+            listener = eps[0].listener,
+            system = (if withSystem: eps[1].listener else: cint(-1)),
+            env = (if held: @["LCN_TEST_SERVE=" & at & "," & marker] else: @[]),
+          )
+          defer:
+            r.stop()
+          for ep in eps:
+            discard fdClose(ep.listener) # the host's copies are the only ones
+          let init = providerInit(
+            eps[0].path,
+            system = (if withSystem: Opt.some(eps[1].path)
+            else: Opt.none(string)),
+          )
+          if at == "first":
+            check r.send(stopServing)
+          check r.send(init)
+          if held:
+            let until =
+              getMonoTime() + initDuration(milliseconds = DefaultWaitMs * Slow)
+            while not fileExists(marker) and getMonoTime() < until:
+              sleep(2)
+            check fileExists(marker)
+            check r.send(stopServing)
+            sleep(50) # the main thread has read it
+            writeFile(marker & ".go", "")
+          elif at != "first":
+            sleep(parseInt(at))
+            check r.send(stopServing)
+          check r.nextKind() == $K.lcn_Carrier_initialized
+          # Nothing takes a connection as soon as the loop has applied the order.
+          let until = getMonoTime() + initDuration(milliseconds = DefaultWaitMs * Slow)
+          for ep in eps:
+            var refused = false
+            while not refused and getMonoTime() < until:
+              refused = not takesConnections(ep.path)
+              if not refused:
+                sleep(2)
+            check refused
+          check r.send(toMessage(LcnCarrierRelease(id: 9)))
+          check K.lcn_Carrier_released in r.kinds(K.lcn_Carrier_released)
+          check r.waitExit() and r.exitedWith == 0
+
+    test "[IMPL-DECISION G1432] H-30 the Runtime ends the endpoint of a module that serves no more: after its start failed, after its serve failed, and right after its release was asked for; each host ends as ever":
+      type K = LcnCarrierMessageKind
+      let stopServing = toMessage(LcnCarrierIoStopServing())
+      for why in ["no listener", "no such module", "serve"]:
+        checkpoint why
+        if why == "serve" and hostFormC():
+          continue # the seam is the plain host's, built with test hooks
+        let ep = newEndpoint()
+        defer:
+          removeDir(ep.dir.base)
+        let marker = work / "serve-fails"
+        writeFile(marker & ".go", "")
+        var r = startHost(
+          (if why == "serve": moduleHostProgramWithHooks() else: host),
+          listener = (if why == "no listener": cint(-1)
+          else: ep.listener),
+          env = (if why == "serve": @["LCN_TEST_SERVE=fail," & marker]
+          else: @[]),
+        )
+        defer:
+          r.stop()
+        discard fdClose(ep.listener)
+        discard r.initFailure(
+          providerInit(
+            ep.path,
+            module = (if why == "no such module": "other_module" else: "meter_module"),
+          )
+        )
+        check r.send(stopServing)
+        check not r.waitExit(200) # it waits for the Runtime, which ends it
+        r.closeCarrier()
+        check r.waitExit() and r.exitedWith == 0
+      for round in 1 .. 10:
+        let ep = newEndpoint()
+        defer:
+          removeDir(ep.dir.base)
+        var r = startHost(host, listener = ep.listener)
+        defer:
+          r.stop()
+        discard fdClose(ep.listener)
+        check r.send(providerInit(ep.path))
+        check r.nextKind() == $K.lcn_Carrier_initialized
+        check r.send(toMessage(LcnCarrierRelease(id: 9)))
+        discard r.send(stopServing) # the host may have ended by now
+        check K.lcn_Carrier_released in r.kinds(K.lcn_Carrier_released)
+        check r.waitExit() and r.exitedWith == 0
+
+    test "[RUN-0812] [IMPL-DECISION G1432] H-31 any other order while nothing is served ends the host with 70":
+      var r = startHost(host)
+      defer:
+        r.stop()
+      check r.send(toMessage(LcnCarrierIoClose(conn: AcceptedConnBase)))
+      check r.waitExit() and r.exitedWith == ExitCarrierLost
+
   suite "host.module: a host program's members and hooks (docs/HOST-PROGRAM.md §5, §6)":
     type K = LcnCarrierMessageKind
     var records = 0
@@ -544,11 +685,6 @@ when defined(posix) or defined(windows):
       ## What the C test host's hooks and members noted (`--record`), without
       ## its start line.
       lines(path.parentDir, path.extractFilename).filterIt(not it.startsWith("start "))
-
-    proc nextKind(r: var HostRun): string =
-      ## The kind of the host's next message (`kindOf` reads its argument twice).
-      let m = r.next()
-      m.kindOf
 
     proc hostArgs(extra: varargs[string]): Opt[seq[string]] =
       Opt.some(@["--parent=" & $getCurrentProcessId()] & @extra)

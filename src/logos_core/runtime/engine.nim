@@ -145,6 +145,8 @@ from ../transport/io/api import
   IoEvent, IoEventKind, IoSink, IoCommand, IoCommandKind, TransportConfig,
   defaultTransportConfig, ContractInput, EndpointId, ConnId, CallOutcome,
   ConnectFailure, PeerIdentity, SubmitResult, PublishFailure, wipe
+when defined(lcnTestHooks):
+  from ../transport/io/api import AcceptedConnBase
 from ../transport/envelope import MessageKind
 from ../transport/session import PublishErrorKind
 from ../transport/ticket import
@@ -18333,6 +18335,16 @@ proc handle(st: State, q: Request) {.gcsafe.} =
         else:
           breakMemberCarrierForTests(x.hostOf)
           q.reply.answer(Reply())
+      elif q.reason == "stray-order":
+        let x = st.instances.getOrDefault(q.instance)
+        if x.isNil or x.hostOf.isNil:
+          q.reply.answerError(ecNotReady, "no active Module Host")
+        else:
+          let conn = hostedConn(x.hostOf.index, AcceptedConnBase)
+          discard st.shared.tport.submitOwner(
+            IoCommand(conn: conn.get, kind: IoCommandKind.cmdClose)
+          )
+          q.reply.answer(Reply())
       elif q.reason == "group-pid":
         let x = st.instances.getOrDefault(q.instance)
         let g = (if x != nil and x.hostOf != nil: x.hostOf.hostGroup else: nil)
@@ -22046,6 +22058,14 @@ when defined(lcnTestHooks):
     let r = e.call(
       Request(kind: rqTransportHook, reason: "break-member-carrier", instance: instance)
     )
+    if r.error.isSome:
+      return err(r.error.get)
+    ok()
+
+  proc strayOrderForTests*(e: Engine, instance: string): Result[void, EngineError] =
+    ## Test hook (G1432): an order for a session that `instance`'s host never had.
+    let r =
+      e.call(Request(kind: rqTransportHook, reason: "stray-order", instance: instance))
     if r.error.isSome:
       return err(r.error.get)
     ok()
