@@ -21769,6 +21769,44 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Status:** built 2026-12-27 (logos-sdk-common `0fc75f1`, `9783d45`, `04964b4`, `8753cb7`); accepted (planning, 2026-12-27,
   after its second review); published with logos-sdk-common `8753cb7`.
 
+### G1474 — A stop of a host group can start its `bootstrap_member` again
+- **Kind:** IMPL (planning, 2026-12-28) · **Specs:** none names host groups' operator commands. On D2, G1244 (the coordinated
+  stop), G1245 and G1246 (the group's recovery), G1462 (an end of `logosd` that is asked for).
+- **Why:** a member of a group cannot restart its own host. It ends with it, and on Windows so does every program that it
+  started (core keeps a host's children in one job and ends them with it). An application's window can be such a member: it
+  had to restart after a person let an app into it, and on Windows it did not come back.
+- **Decision:** `stop-group` takes `start_again` (`logosctl group stop <group> --start-again`). It goes with both stops, the
+  usual one and the one with `force`.
+  - **The start** is that of `start_module` for the group's `bootstrap_member`, as `logosctl module start` makes it. The other
+    members stay stopped. It is made once the host has ended, and also when the caller is gone. It is not made where this
+    member still counts as one of the group's: it is still being stopped, or its cleanup failed. Another member in that state
+    does not matter, as it does not matter to `start_module`. No test reaches this: the probe modules do not stay after a stop
+    by force.
+  - **Rights: those of both steps.** Refused before anything is stopped: a group without a `bootstrap_member`, and a caller
+    that may not ask for the start. The last is asked by a `start_module` of the member where it is loaded or ready: the
+    Runtime starts nothing then, and the Authority decides on the request. A member that is still starting is not asked about.
+  - **Recovery:** the start is made inside the stop's hold of the group's recovery. So the old host's end is no crash and no
+    quick end, and nobody else starts the member between. The hold ends when the Runtime has answered the start, which it does
+    once the member is ready or has failed (G173), and after 60 seconds at the latest. With a member that failed the recovery
+    goes on as after any other start of it.
+  - **An end of `logosd`** that is asked for meanwhile wins: nothing is started.
+  - **The answer** has the two steps apart: `host_ended` as before, and with the option `started_again` (the member is ready)
+    or `not_ready` with the reason: no start was made, or it failed. A member that is not ready there can still come up by the
+    recovery. `logosd`'s log has the same, for a caller that is gone. `logosctl` ends with 4 then, with the whole answer: a
+    `result` in it says that the group was stopped, and a refusal has none.
+- **The limit:** any refusal of the start itself shows at the start alone, since core has no question "may it run?" without a
+  start. A rule against the member's execution (`module-execution`) is the likely one. Then the host has ended, and the answer
+  says `started_again: false` with the reason.
+- **An older `logosd`** refuses the option as a field that it does not know, before it stops anything.
+- **Tests:** `test_host_groups` with a real Runtime: the start with the caller killed, a group without a `bootstrap_member`, a
+  rule against the request (nothing stopped), a rule against the execution (stopped, not started, said), a start that fails,
+  which is said, and the recovery after it, the stop by force, a group that is stopped already, and an end of `logosd` in
+  between; `test_ctl_module` for the wire form.
+- **Runs:** the first commit on Linux (orc, refc and tsan), macOS and Windows 11. The second on Linux in the same way, and on
+  macOS. The third on macOS, on Linux (orc, refc and tsan) and, in logosd at `408b49e`, on Windows 11: `test_host_groups` 21
+  of 21 (2026-12-28, core `4143bb9`, common `8753cb7`, Nim SDK `9ba9ac0`).
+- **Status:** built 2026-12-28 (logosd-nim `df24d9a`, `49cd6cf`, `ee712cd`, `3812850`); published with logosd-nim `408b49e`.
+
 ### G1475 — CI runs in levels: every push, nightly, on demand
 - **Kind:** SCOPE (the owner, 2026-12-28: "Can we split them reasonably into tests to run on every push and tests to run
   nightly/on demand?", and on the sanitizers: "most likely should go into a non per-commit job") · Revises when the jobs of R6
@@ -23773,6 +23811,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1465 | A member of a start that had not ended waits for each group's Module Host that still runs | GAP | 10 |
 | G1466 | The delete right on a volume's own root is no obstacle | IMPL | 12 |
 | G1473 | On Windows, a library that a thread has registered with stays loaded | IMPL | 12 |
+| G1474 | A stop of a host group can start its `bootstrap_member` again | IMPL | 10 |
 | G1475 | CI runs in levels: every push, nightly, on demand | SCOPE | 12 |
 | G1477 | A live host group takes a module that a change of its definition adds | Owner | 10 |
 | G1478 | logosd: an admitted module joins the running host, and `restart_required` says when it cannot | Owner | 10 |
