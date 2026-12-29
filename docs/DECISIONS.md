@@ -21790,6 +21790,9 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
     success. A run narrowed to a part says `complete (part)`, a nightly with nothing new `complete (none)`.
   - **A release needs `complete (push)` and `complete (nightly)`, or `complete (full)`, on its commit,** from a run of a push, the
     schedule or on demand (a pull request's run tests the merge). The same holds for each commit of our own packages that it locks.
+  - **msan runs three builds side by side, the others four** (`ci.yml`). In the first nightly (run 52363727852) twelve of the 49
+    msan suites on x86_64 ran two to six times slower than before, and four failed; how far load caused those is not proven.
+    Each build starts one C compiler per processor whatever `cores` says; when Nim follows `cores`, this exception can go.
 - **What it costs:** of the last 32 finished runs 20 had a red job, and in 12 of them only jobs that are now nightly were red. Such
   a fault shows up to a day later; the affected suites still run under the sanitizers before a push, on our own machines.
 - **Tests:** `tools/ci/plan.py --self-test`, which each run's `plan` job starts with; each Nix job compares its shard count with

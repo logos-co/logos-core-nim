@@ -127,9 +127,9 @@ jobs:
         run: nix flake check --no-build
 
       # A shard with a head (flake.nix `ciLayout.<label>.head`, "" for none) builds it with one
-      # build slot while its tail builds with the runner's other three, so the shard's longest
-      # check starts with the job; a shard without one builds whole. Both builds run to the end,
-      # and the step fails if either does.
+      # build slot while its tail builds with the runner's other three (msan: two), so the shard's
+      # longest check starts with the job; a shard without one builds whole. Both builds run to the
+      # end, and the step fails if either does.
       - name: Checks in group ${{ matrix.group }}
         run: |
           have=$(nix eval --raw .#ciLayout --apply "l:
@@ -141,15 +141,24 @@ jobs:
           fi
           label="$GROUP-$SHARD"
           head=$(nix eval --raw ".#ciLayout.$label.head")
+          # Nim starts one C compiler per processor in every build, so four builds side by side leave
+          # a running test little of the machine. In the first nightly (run 52363727852) twelve of the 49
+          # msan suites ran two to six times slower than before, and four failed. One build less in msan.
+          tails=3
+          whole=()
+          if [ "$GROUP" = msan ]; then
+            tails=2
+            whole=(--max-jobs 3)
+          fi
           if [ -z "$head" ]; then
-            nix build -L --keep-going --no-link ".#ciShards.$label"
+            nix build -L --keep-going --no-link "${whole[@]}" ".#ciShards.$label"
             exit
           fi
           echo "head of $label: $head"
           nix build -L --keep-going --no-link --max-jobs 1 ".#ciShardHeads.$label" &
           headPid=$!
           tailRc=0
-          nix build -L --keep-going --no-link --max-jobs 3 ".#ciShardTails.$label" || tailRc=$?
+          nix build -L --keep-going --no-link --max-jobs "$tails" ".#ciShardTails.$label" || tailRc=$?
           headRc=0
           wait "$headPid" || headRc=$?
           echo "head of $label: exit $headRc; tail: exit $tailRc"
