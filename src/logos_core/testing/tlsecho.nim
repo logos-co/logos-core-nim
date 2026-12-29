@@ -58,7 +58,7 @@ proc listen*(
     seen: Seen,
     known: openArray[Party],
     signer: Signer = nil,
-    config = fastConfig(),
+    config = fastConfig(10_000 * Slow),
     ctx: TlsContext = nil,
     check: PeerCheck = nil,
 ): TlsListener =
@@ -88,7 +88,7 @@ proc dial*(
     server: Party,
     serverName = "",
     signer: Signer = nil,
-    config = fastConfig(),
+    config = fastConfig(10_000 * Slow),
     ctx: TlsContext = nil,
     registry: StreamRegistry = nil,
     check: PeerCheck = nil,

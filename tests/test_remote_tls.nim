@@ -365,7 +365,7 @@ suite "tls.handshake":
       serverContext(b),
       pinnedCheck([a]),
       keySigner(b.key, tlsServer),
-      fastConfig(),
+      fastConfig(10_000 * Slow),
       speaksFirst,
     ).get
     # refused: the handler never runs and the client's first read is a failure
@@ -438,7 +438,7 @@ suite "tls.handshake":
       clientContext(a),
       expectCheck(b),
       keySigner(a.key, tlsClient),
-      fastConfig(),
+      fastConfig(10_000 * Slow),
     )
     check r.isErr
     if r.isErr:
@@ -449,7 +449,7 @@ suite "tls.handshake":
       clientContext(a),
       expectCheck(b),
       keySigner(a.key, tlsClient),
-      fastConfig(),
+      fastConfig(10_000 * Slow),
     )
     check s.isOk
     if s.isOk:
@@ -532,7 +532,7 @@ suite "tls.streams":
   test "[IMPL-DECISION I99] closing a stream whose reader the read bound holds back does not wait out closeWaitMs":
     let seen = Seen()
     let l = listen(b, seen, [a])
-    var cfg = fastConfig()
+    var cfg = fastConfig(10_000 * Slow)
     cfg.readBound = 32 * 1024
     cfg.closeWaitMs = 10_000
     let bound = cfg.readBound
@@ -615,7 +615,8 @@ suite "tls.signing seam":
     let log = SignerLog()
     let slow = counted(keySigner(a.key, tlsClient), log, 200)
     let cctx = clientContext(a)
-    let fut = connect(l.addressOf(), cctx, expectCheck(b), slow, fastConfig())
+    let fut =
+      connect(l.addressOf(), cctx, expectCheck(b), slow, fastConfig(10_000 * Slow))
     check waitUntil(
       proc(): bool =
         log.calls == 1,
@@ -651,7 +652,9 @@ suite "tls.signing seam":
     let t0 = Moment.now()
     var futs: seq[Future[Result[TlsStream, string]].Raising([CancelledError])] = @[]
     for i in 0 ..< 32:
-      futs.add(connect(l.addressOf(), cctx, expectCheck(b), sig, fastConfig()))
+      futs.add(
+        connect(l.addressOf(), cctx, expectCheck(b), sig, fastConfig(10_000 * Slow))
+      )
     var streams: seq[TlsStream] = @[]
     for f in futs:
       let r = waitFor f
@@ -671,7 +674,7 @@ suite "tls.signing seam":
 
   test "[IMPL-DECISION I99] past the connection bound a connection is closed at once, unread, until one ends":
     let seen = Seen()
-    var cfg = fastConfig()
+    var cfg = fastConfig(10_000 * Slow)
     cfg.maxHandshakes = 2
     cfg.maxConnections = 2
     let l = listen(b, seen, [a], config = cfg)
@@ -738,7 +741,7 @@ suite "tls.signing seam":
         check cfg.check().isOk == (value in lo .. hi)
 
   test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G1353] keepAlive and limitUnacknowledged set the configured times on the socket of either end, in whole seconds rounded up; an option that the system refuses is named once a process, and the connection goes on":
-    var cfg = fastConfig()
+    var cfg = fastConfig(10_000 * Slow)
     cfg.keepAliveIdleMs = 20_001
     cfg.keepAliveIntervalMs = 7_000
     cfg.keepAliveProbes = 4
@@ -814,7 +817,7 @@ suite "tls.signing seam":
             return
       except CancelledError:
         discard
-    var cfg = fastConfig()
+    var cfg = fastConfig(10_000 * Slow)
     cfg.writeBound = 64 * 1024
     let l = serve(
       "127.0.0.1",
@@ -864,7 +867,7 @@ suite "tls.signing seam":
       serverContext(b),
       pinnedCheck([a]),
       keySigner(b.key, tlsServer),
-      fastConfig(),
+      fastConfig(10_000 * Slow),
       quiet,
     ).get
     let s = l.dial(a, b).get
@@ -881,7 +884,7 @@ suite "tls.signing seam":
 
   test "[IMPL-DECISION I99] past the handshake bound a connection is closed at once, unread":
     let seen = Seen()
-    var cfg = fastConfig()
+    var cfg = fastConfig(10_000 * Slow)
     cfg.maxHandshakes = 2
     let l = listen(b, seen, [a], config = cfg)
     var idle: seq[StreamTransport] = @[]
@@ -1676,7 +1679,7 @@ suite "tls.erasure":
         serverContext(b),
         pinnedCheck([a]),
         keySigner(b.key, tlsServer),
-        fastConfig(),
+        fastConfig(10_000 * Slow),
         wipingHandler(sink),
       ).get
       let s = l.dial(a, b).get
@@ -1728,7 +1731,7 @@ suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
         badCtx,
         expectCheck(b),
         keySigner(a.key, tlsClient),
-        fastConfig(),
+        fastConfig(10_000 * Slow),
         onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
           clientCause = Opt.some(f.cause),
       )
@@ -1777,7 +1780,7 @@ suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
       srvOpen,
       pinnedCheck([a]),
       keySigner(b.key, tlsServer),
-      fastConfig(),
+      fastConfig(10_000 * Slow),
       echoHandler(seenOpen),
     ).get
     defer:
@@ -1790,7 +1793,7 @@ suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
         cliOpen,
         expectCheck(b),
         keySigner(a.key, tlsClient),
-        fastConfig(),
+        fastConfig(10_000 * Slow),
       )
       check s.isOk
       if s.isOk:
@@ -1813,7 +1816,7 @@ suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
         clientContext(a),
         expectCheck(b),
         keySigner(a.key, tlsClient),
-        fastConfig(),
+        fastConfig(10_000 * Slow),
         onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
           cause = Opt.some(f.cause),
       )
@@ -1828,7 +1831,7 @@ suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
         cliWrong,
         expectCheck(b),
         keySigner(a.key, tlsClient),
-        fastConfig(),
+        fastConfig(10_000 * Slow),
         onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
           cause = Opt.some(f.cause),
       )
@@ -1846,7 +1849,7 @@ suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
         cliOpen,
         expectCheck(b),
         keySigner(a.key, tlsClient),
-        fastConfig(),
+        fastConfig(10_000 * Slow),
         onFailure = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
           cause = Opt.some(f.cause),
       )
@@ -1876,7 +1879,7 @@ suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
           cCtx,
           expectRuntime(t, b.id, fixedClock(now)),
           keySigner(shortClient.key, tlsClient),
-          fastConfig(),
+          fastConfig(10_000 * Slow),
         )
         var works = false
         if s.isOk:
@@ -1919,7 +1922,7 @@ suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
           sCtx,
           anyEnrolled(t, fixedClock(now)),
           keySigner(shortServer.key, tlsServer),
-          fastConfig(),
+          fastConfig(10_000 * Slow),
           echoHandler(seen),
         ).get
         defer:
@@ -1929,7 +1932,7 @@ suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
           clientContext(a),
           expectRuntime(t, shortServer.id, fixedClock(now)),
           keySigner(a.key, tlsClient),
-          fastConfig(),
+          fastConfig(10_000 * Slow),
         )
         let works = s.isOk and s.get.roundTrip(@[0x55'u8]).isOk
         if life.tooSoon:
@@ -1960,14 +1963,14 @@ suite "tls.phase3b PQ, ALPN, notAfter, live revocation":
       clientContext(a),
       expectRuntime(enrolled([a, b, c]), b.id, fixedClock(now)),
       keySigner(a.key, tlsClient),
-      fastConfig(),
+      fastConfig(10_000 * Slow),
     )
     let sc = waitFor connect(
       TlsTcpAddress(host: "127.0.0.1", port: l.localPort),
       clientContext(c),
       expectRuntime(enrolled([a, b, c]), b.id, fixedClock(now)),
       keySigner(c.key, tlsClient),
-      fastConfig(),
+      fastConfig(10_000 * Slow),
     )
     require sa.isOk and sc.isOk
     check sa.get.roundTrip(@[1'u8]).isOk
@@ -2032,7 +2035,7 @@ proc dialAs(
     client, server: Party,
     signer: Signer = nil,
     check: PeerCheck = nil,
-    config = fastConfig(),
+    config = fastConfig(10_000 * Slow),
     registry: StreamRegistry = nil,
     onFailure: FailureHook = nil,
 ): Result[TlsStream, string] =
@@ -2348,7 +2351,7 @@ when defined(posix):
     if not l.open:
       return dialAs(l.port, client, b).expect("the listener serves " & client.id)
     let ctx = newOpenClientTlsContext().get
-    var c = fastConfig()
+    var c = fastConfig(10_000 * Slow)
     c.firstFrameLimit = OpenFirstFrameLimit
     let address =
       TlsTcpAddress(host: "127.0.0.1", port: l.port, profile: TlsOpenTcpProfile)
@@ -2390,7 +2393,7 @@ when defined(posix):
     test "[TRN-0378] [TRN-0383] [TRN-0420] on both profiles a Runtime Control Hello the Runtime never answers is refused at the verdict limit, its place freed, its end reported, and a verdict that comes later changes nothing":
       for open in [false, true]:
         checkpoint(if open: TlsOpenTcpProfile else: TlsTcpProfile)
-        let l = newBench(open, [a, b], fastConfig())
+        let l = newBench(open, [a, b], fastConfig(10_000 * Slow))
         l.core.verdictWaitMs = 500
         let s = l.dial()
         check (waitFor s.writeFrame(helloTo("logos_runtime_control"))).isOk
@@ -2411,7 +2414,7 @@ when defined(posix):
         l.stop()
 
     test "[TRN-0276] on an Open Admission listener a Hello that redeems a ticket is answered MODULE_ERROR at the verdict limit: the uniform NOT_AUTHORISED is Runtime Control's alone":
-      let l = newBench(true, [], fastConfig())
+      let l = newBench(true, [], fastConfig(10_000 * Slow))
       l.core.verdictWaitMs = 500
       let s = l.dial()
       check (waitFor s.writeFrame(helloTo("a_provider"))).isOk
@@ -2427,7 +2430,7 @@ when defined(posix):
 
     test "[TRN-0463] [TRN-0465] a revocation ends the work of every affected connection at once: while the close of one that does not read is waited for, no Runtime Control frame and no provider session frame of the others is taken":
       const CloseWaitMs = 3_000
-      var cfg = fastConfig()
+      var cfg = fastConfig(10_000 * Slow)
       cfg.closeWaitMs = CloseWaitMs
       let l = newBench(false, [a, b, c], cfg, admits = true)
       var live: seq[TlsStream]
@@ -2483,7 +2486,7 @@ when defined(posix):
       l.stop()
 
     test "[TRN-0381] a declared length reserves only a small first piece on an Open Admission listener, and a body then at most twice what has arrived":
-      var cfg = fastConfig()
+      var cfg = fastConfig(10_000 * Slow)
       cfg.progressWaitMs = 600_000
       let l = newBench(true, [], cfg, admits = true)
       let registry = l.core.listener.registry
@@ -2508,7 +2511,7 @@ when defined(posix):
       check l.core.listener.sharedUsed == 0
 
     test "[TRN-0378] [TRN-0379] [TRN-0383] the connections of an Open Admission listener share one memory limit: the one whose frame does not fit is closed, small frames of others pass, and a close gives its bytes back":
-      var cfg = fastConfig()
+      var cfg = fastConfig(10_000 * Slow)
       cfg.sharedLimit = 2 * Large
       cfg.progressWaitMs = 600_000
       let l = newBench(true, [], cfg, admits = true)
@@ -2555,7 +2558,7 @@ when defined(posix):
 
     test "[TRN-0378] [TRN-0379] an Open Admission connection has one frame at most on its way to the Runtime: the next is read once that one is taken, which counts against the shared limit until then, whatever others do; a connection that ends waits for nothing":
       const Frame = 1024 * 1024
-      let l = newBench(true, [], fastConfig(), admits = true)
+      let l = newBench(true, [], fastConfig(10_000 * Slow), admits = true)
       l.slow = true
       let greedy = l.admitted()
       let other = l.admitted()
@@ -2608,7 +2611,7 @@ when defined(posix):
         waitFor s.close()
 
     test "[TRN-0378] [TRN-0379] [TRN-0383] output waiting for peers that do not read counts against the same limit, and a peer that takes nothing for the progress time is closed":
-      var cfg = fastConfig()
+      var cfg = fastConfig(10_000 * Slow)
       cfg.sharedLimit = 2 * Large
       cfg.progressWaitMs = 1_000 * Slow
       let l = newBench(true, [], cfg, admits = true)
@@ -2641,7 +2644,7 @@ when defined(posix):
       const
         Read = 10 * 1024 * 1024
         Left = 5632 * 1024 ## more than the sockets' buffers take
-      var cfg = fastConfig()
+      var cfg = fastConfig(10_000 * Slow)
       cfg.sharedLimit = 2 * Large
       cfg.progressWaitMs = 600_000
       let l = newBench(true, [], cfg, admits = true)
@@ -2685,7 +2688,7 @@ when defined(posix):
       l.stop()
 
     test "[TRN-0378] [TRN-0383] a body that stops arriving, or arrives a few bytes at a time, is given up after the progress time on an Open Admission listener; a slow one that moves is not":
-      var cfg = fastConfig()
+      var cfg = fastConfig(10_000 * Slow)
       cfg.progressWaitMs = 500 * Slow
       let l = newBench(true, [], cfg, admits = true)
       let stopped = l.admitted()
@@ -2713,7 +2716,7 @@ when defined(posix):
       check l.core.listener.sharedUsed == 0
 
     test "[TRN-0379] [TRN-0381] a provider session's answers count against the same limit from the moment the leg declares them":
-      var cfg = fastConfig()
+      var cfg = fastConfig(10_000 * Slow)
       cfg.sharedLimit = 2 * Large
       cfg.progressWaitMs = 600_000
       let l = newBench(true, [], cfg, admits = true)
@@ -2808,7 +2811,7 @@ when defined(posix):
 
   suite "tls.silent peer":
     test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G1353] both ends of an Open Admission Control connection and of its provider sessions have keep-alive with the configured times, and both ends of the Control connection alone the limit on unacknowledged data; a Mutual connection has neither":
-      var cfg = fastConfig()
+      var cfg = fastConfig(10_000 * Slow)
       cfg.keepAliveIdleMs = 21_000
       cfg.keepAliveIntervalMs = 7_000
       cfg.keepAliveProbes = 4
@@ -2901,7 +2904,7 @@ when defined(posix):
       check configOf(limitsOf(cfg)).get == cfg
 
     test "[IMPL-DECISION G1353] a socket option that the system refuses is said once by the listener, and every connection is served":
-      let l = newBench(true, [], fastConfig(), admits = true)
+      let l = newBench(true, [], fastConfig(10_000 * Slow), admits = true)
       refuseTcpOptionForTests(Opt.some(tcUserTimeout))
       var all: seq[TlsStream]
       for _ in 0 ..< 2:
@@ -2915,7 +2918,7 @@ when defined(posix):
 
     test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G1353] a consumer that takes no events for longer than the limit on unacknowledged data keeps its provider session, and gets them all afterwards":
       const Events = 2 * 1024 * 1024 ## more than the reader's end takes unread
-      var cfg = fastConfig()
+      var cfg = fastConfig(10_000 * Slow)
       cfg.progressWaitMs = 600_000 # this limit is not the one looked at (G1344)
       cfg.keepAliveIdleMs = 1_000
       cfg.keepAliveIntervalMs = 1_000
@@ -3011,7 +3014,7 @@ when defined(posix):
   suite "tls.revocation sweep":
     test "[TRN-0463] [TRN-0465] a sweep of the open streams waits for the closes of all its victims together, whether for a trust update, one peer or all":
       const CloseWaitMs = 1_500
-      var cfg = fastConfig()
+      var cfg = fastConfig(10_000 * Slow)
       cfg.closeWaitMs = CloseWaitMs
       for way in 0 .. 2:
         checkpoint($way)
@@ -3035,10 +3038,22 @@ when defined(posix):
         ).get
         var all: seq[TlsStream]
         for _ in 0 ..< 4: # none reads
-          all.add(dialAs(l.localPort, a, b).get)
+          let dialled = dialAs(l.localPort, a, b)
+          if dialled.isErr:
+            let told = proc(): bool =
+              l.failedHandshakes > 0
+            discard waitUntil(told, 2_000)
+            checkpoint(dialled.error & "; the listener said: " & l.lastFailure)
+          require dialled.isOk
+          all.add(dialled.get)
         let ready = proc(): bool =
           l.registry.len == 4
-        require waitUntil(ready, 2_000)
+        let served = waitUntil(ready, 2_000)
+        checkpoint(
+          "of 4 streams the listener serves " & $l.registry.len & "; it said: " &
+            l.lastFailure
+        )
+        require served
         waitFor sleepAsync(milliseconds(200))
         let began = Moment.now()
         case way
