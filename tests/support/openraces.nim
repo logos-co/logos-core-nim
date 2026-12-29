@@ -395,18 +395,14 @@ when defined(posix) or defined(windows):
       result.add("the Runtime did not hear of the policy")
 
   proc forgetSettled(w: OpenWorld): seq[string] =
-    ## Forgets the questions so far, once no other can come of what was before:
-    ## one that a change overtakes is asked again, also when what needed it is
-    ## gone by then, as the binding of the case before; and a change asks again
+    ## Forgets the questions so far, once no other can come of what was before
+    ## (`settled`), as of the binding of the case before; and a change asks again
     ## for each route that an earlier case left, though its Runtime's enrolment
-    ## has ended. No clock tells: a worker that starts late asks late.
-    let (rsrc, src) = (w.p.srcRsrc, w.p.src)
+    ## has ended.
+    let (src, rsrc) = (w.p.src, w.p.srcRsrc)
     if not until(
       proc(): bool =
-        # The source part's once more: the end of one in the engine may have made
-        # it ask between the two.
-        rsrc.reevaluatedForTests and src.evaluationsForTests == 0 and
-          rsrc.reevaluatedForTests
+        settled(src, rsrc)
     ):
       result.add("an evaluation asked for before is still under way")
     forget()

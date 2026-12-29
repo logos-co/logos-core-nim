@@ -4145,6 +4145,8 @@ when defined(posix) or defined(windows):
           continue
         var session = d.held("c1")
         session.route = recorded
+        session.settled = proc(): bool =
+          settled(p.src, p.srcRsrc)
         session.revision = revision
         session.decisions = 2
         check heldCase(session, how) == newSeq[string]()
@@ -4242,6 +4244,8 @@ when defined(posix) or defined(windows):
           continue
         var session = h.held(n, "hp")
         session.route = recorded
+        session.settled = proc(): bool =
+          settled(p.src, p.srcRsrc)
         session.revision = revision
         session.decisions = 2
         check heldCase(session, how) == newSeq[string]()

@@ -41,6 +41,7 @@ when defined(posix) or defined(windows):
       ended*: proc(): Opt[ErrorCode] ## what its observer got
       unsubscribe*: proc(): Opt[ErrorCode]
       route*: proc(): string ## the Runtime's record of its route, for `heldCase`
+      settled*: proc(): bool ## `remotepair.settled` of its Runtime, for `heldCase`
       revision*: uint64 ## the policy's
       decisions*: int
         ## how many it depends on: one for its route, and under Open Admission
@@ -290,6 +291,13 @@ when defined(posix) or defined(windows):
     ## The evaluations of its remote use since `forget`.
     received().countIt(it.what == RemoteUse and it.consumer == consumer)
 
+  proc askedAt(consumer: string, start: MonoTime): string =
+    ## When each of them came, in ms after `start`.
+    received()
+      .filterIt(it.what == RemoteUse and it.consumer == consumer)
+      .mapIt($((it.ticks - start.ticks) div 1_000_000))
+      .join(", ")
+
   proc decideShortly*(consumer: string) =
     ## Each decision on its remote use is valid for `decisionMs` from now on.
     setScript(allow(RemoteUse, consumer, validMs = decisionMs))
@@ -329,7 +337,9 @@ when defined(posix) or defined(windows):
       s: var HeldSession
   ): tuple[code: Opt[ErrorCode], first, last: MonoTime] =
     ## New decisions under the current script, made between `first` and `last`:
-    ## the call waits for the route's. None is still asked for when this returns.
+    ## the call waits for the route's. None is still asked for when this returns:
+    ## the question for the admission's own connection can come seconds after the
+    ## change on a loaded machine, and must not get the answer of the next script.
     let consumer = s.consumer
     forget()
     result.first = getMonoTime()
@@ -337,7 +347,7 @@ when defined(posix) or defined(windows):
     result.code = s.call(1)
     result.last = getMonoTime()
     var n = 0
-    while n < s.decisions or msSince(result.last) < decisionMs div 10:
+    while n < s.decisions or msSince(result.last) < decisionMs div 10 or not s.settled():
       if asked(consumer) > n:
         n = asked(consumer)
         result.last = getMonoTime()
@@ -366,14 +376,18 @@ when defined(posix) or defined(windows):
     ):
       result.add($(events() - before) & " events of " & $calls)
     if asked(s.consumer) < decisions:
-      result.add("only " & $asked(s.consumer) & " decisions were asked for")
+      result.add(
+        "only " & $asked(s.consumer) & " decisions were asked for, at " &
+          askedAt(s.consumer, start) & " ms of " & $msSince(start) & ", with " & $calls &
+          " calls"
+      )
 
   proc outlives(s: var HeldSession, how: Verdict, validMs: int): seq[string] =
     ## One evaluation ahead of the end of a decision valid for `validMs`, which
     ## leaves time for another on a loaded machine, ends by `how`, and the next
     ## succeeds.
     setScript(allow(RemoteUse, s.consumer, validMs = validMs))
-    let code = s.decideAnew().code
+    let (code, first, _) = s.decideAnew()
     if code != Opt.some(ecOk):
       return @["the session does not carry a call: " & $code]
     forget()
@@ -385,8 +399,12 @@ when defined(posix) or defined(windows):
       validMs,
     ):
       return @["no decision was asked for ahead of the end"]
+    let failed = askedAt(consumer, first)
     decideShortly(consumer)
-    s.livesOn(2).mapIt("after an evaluation with " & $how & ": " & it)
+    s.livesOn(2).mapIt(
+      "after an evaluation with " & $how & " (asked for " & failed &
+        " ms after the change): " & it
+    )
 
   proc endsWith(s: var HeldSession, how: HeldEnd): seq[string] =
     ## Brings `how` about; what of the session's end is not as it must be.

@@ -22,7 +22,7 @@
 
 {.push raises: [].}
 
-import std/[atomics, locks, os, strutils, tables]
+import std/[atomics, locks, monotimes, os, strutils, tables]
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/abi/types
@@ -103,6 +103,7 @@ type
     order*: int
     request*: seq[byte]
     port*: uint16 ## of the address, for `remote-use`; otherwise 0
+    ticks*: int64 ## when it came, as `getMonoTime().ticks`
 
 const
   CaModuleName* = AuthorityModule
@@ -370,6 +371,7 @@ proc received*(): seq[Received] =
           callerRuntimeLen: parseInt(f[6]),
           callerModuleLen: parseInt(f[7]),
           port: uint16(parseInt(f[8])),
+          ticks: parseBiggestInt(f[9]),
         )
       )
     except ValueError:
@@ -751,6 +753,7 @@ proc fakeDispatch(
           $rtLen,
           $modLen,
           $port,
+          $getMonoTime().ticks,
         ].join("\x1F") & "\x1E"
       )
       for part in text.split('\x1E'):

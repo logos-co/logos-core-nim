@@ -3469,6 +3469,8 @@ when defined(posix) or defined(windows):
           continue
         var session = h.held(n, "hp8")
         session.route = recorded
+        session.settled = proc(): bool =
+          settled(p.src, p.srcRsrc)
         session.revision = revision
         check heldCase(session, how) == newSeq[string]()
         revision = session.revision

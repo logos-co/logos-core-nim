@@ -898,6 +898,17 @@ when defined(posix) or defined(windows):
       vaultSchema: vaultSchema,
     )
 
+  proc settled*(src: plumbing.Engine, rsrc: RemoteSrc): bool =
+    ## Whether the source `src` has acted on every change of its policy, and no
+    ## evaluation of it runs or waits. One that a change overtakes is asked again,
+    ## also when what needed it is gone by then. No clock tells: a worker that
+    ## starts late asks late.
+    #
+    # The source part's once more: the end of one in the engine may have made it
+    # ask between the two.
+    rsrc.reevaluatedForTests and src.evaluationsForTests == 0 and
+      rsrc.reevaluatedForTests
+
   proc finish*(p: RemotePair) =
     if p == nil:
       return
