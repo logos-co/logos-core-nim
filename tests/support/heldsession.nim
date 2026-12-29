@@ -365,7 +365,10 @@ when defined(posix) or defined(windows):
     while msSince(start) < decisions * decisionMs:
       let code = s.call(15)
       if code != Opt.some(ecOk):
-        return @["a call gave " & $code & " after " & $msSince(start) & " ms"]
+        return @[
+          "a call gave " & $code & " after " & $msSince(start) &
+            " ms, with decisions asked for at " & askedAt(s.consumer, start) & " ms"
+        ]
       inc calls
       sleep(decisionMs div 10)
     if s.ended().isSome:
