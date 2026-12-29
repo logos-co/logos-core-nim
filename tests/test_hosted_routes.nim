@@ -3020,16 +3020,17 @@ when defined(posix) or defined(windows):
       var validUntil: uint64 = 0
       var ep = endpointBytes(pB.id, st.port)
       var root = ContractRoot(p.rcRoot)
-      check ErrorCode(
-        p.c1Rc.vtable.connectRemote(
-          p.c1Rc,
-          cast[ptr UncheckedArray[uint8]](addr ep[0]),
-          csize_t(ep.len),
-          addr root,
-          addr rb,
-          addr validUntil,
-        ).code
-      ) == ecOk
+      let opened = p.c1Rc.vtable.connectRemote(
+        p.c1Rc,
+        cast[ptr UncheckedArray[uint8]](addr ep[0]),
+        csize_t(ep.len),
+        addr root,
+        addr rb,
+        addr validUntil,
+      )
+      if opened.message != nil:
+        checkpoint("connect_remote said: " & $opened.message)
+      require ErrorCode(opened.code) == ecOk
       var held: Held
       held.hold.store(true)
       var sub: LogosSubscriptionId

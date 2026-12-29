@@ -349,14 +349,15 @@ when defined(posix) or defined(windows):
         p.finish()
 
       var rb: LogosRuntimeControlBinding
-      check connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
       let est = establishOn(addr rb, "k-once", p.meterRoot, p.meterP)
       check est.code == ecOk
       let routeId = est.routes[0].route
 
       # First materialize spends the one-time ticket and opens the shared session.
       var h1: LogosRouteHandle
-      check materializeOn(addr rb, routeId, p.meterRoot, p.meterSchema, h1).code == ecOk
+      require materializeOn(addr rb, routeId, p.meterRoot, p.meterSchema, h1).code ==
+        ecOk
       # [SPEC RUNTIME §4.1] Second materialize while h1 is live shares the live
       # remote provider session without spending another ticket.
       var h2: LogosRouteHandle
@@ -401,7 +402,7 @@ when defined(posix) or defined(windows):
 
       # Materializing the locally-renewed remote route through LOCAL binding succeeds!
       var h3: LogosRouteHandle
-      check materializeOn(p.c1Rc, routeId, p.meterRoot, p.meterSchema, h3).code == ecOk
+      require materializeOn(p.c1Rc, routeId, p.meterRoot, p.meterSchema, h3).code == ecOk
       let r3 = callRoute(addr h3, "read", readReq)
       check r3.code == ecOk
 
@@ -411,6 +412,7 @@ when defined(posix) or defined(windows):
         "close_route",
         encode(LogosNSRuntimeControlCloseRouteRequest(route: routeId)).tryGet,
       )
+      checkpoint("close_route said: " & clsOk.msg)
       check clsOk.code == ecOk
 
       # Subsequent call on h3 fails NOT_READY
@@ -653,7 +655,7 @@ when defined(posix) or defined(windows):
         p.finish()
 
       var rb: LogosRuntimeControlBinding
-      check connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
       check rcCall(addr rb, "list_routes", @[0xA0'u8]).code == ecOk
 
       # Kill the target process
@@ -669,7 +671,7 @@ when defined(posix) or defined(windows):
 
       # Fresh connect_remote spawns a new target process and works
       var rbNew: LogosRuntimeControlBinding
-      check connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rbNew).code == ecOk
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rbNew).code == ecOk
       check rcCall(addr rbNew, "list_routes", @[0xA0'u8]).code == ecOk
       rbNew.vtable.release(addr rbNew)
 
@@ -679,7 +681,7 @@ when defined(posix) or defined(windows):
       defer:
         p.finish()
       var rb: LogosRuntimeControlBinding
-      check connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
       check rcCall(addr rb, "list_routes", @[0xA0'u8]).code == ecOk
       let pids = hostPids(remoteProgram())
       check pids.len >= 2
@@ -737,7 +739,7 @@ when defined(posix) or defined(windows):
         p.finish()
 
       var rb: LogosRuntimeControlBinding
-      check connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
       let denied = establishOn(addr rb, "k-deny", p.meterRoot, p.meterP)
       check denied.code == ecNotAuthorised
       check denied.routes.len == 0
@@ -756,7 +758,7 @@ when defined(posix) or defined(windows):
       defer:
         p2.finish()
       var rb2: LogosRuntimeControlBinding
-      check connectRem(p2.c1Rc, partyB.id, p2.dstPort, p2.rcRoot, rb2).code == ecOk
+      require connectRem(p2.c1Rc, partyB.id, p2.dstPort, p2.rcRoot, rb2).code == ecOk
       let allowed = establishOn(addr rb2, "k-allow", p2.meterRoot, p2.meterP)
       check allowed.code == ecOk
       check allowed.routes.len == 1
@@ -786,11 +788,11 @@ when defined(posix) or defined(windows):
         p.finish()
 
       var rb: LogosRuntimeControlBinding
-      check connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
       let est = establishOn(addr rb, "k-g574", p.meterRoot, p.meterP)
       check est.code == ecOk
       var h: LogosRouteHandle
-      check materializeOn(addr rb, est.routes[0].route, p.meterRoot, p.meterSchema, h).code ==
+      require materializeOn(addr rb, est.routes[0].route, p.meterRoot, p.meterSchema, h).code ==
         ecOk
       let readReq = encode(MeterReadRequest(channel: 3)).tryGet
       let res = callRoute(addr h, "read", readReq)
@@ -827,7 +829,7 @@ when defined(posix) or defined(windows):
       defer:
         p.finish()
       var rb: LogosRuntimeControlBinding
-      check connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
+      require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rb).code == ecOk
       doAssert p.src.stop("c1").tryGet.state == msUnloaded
       check rcCall(addr rb, "list_routes", @[0xA0'u8]).code == ecNotReady
       rb.vtable.release(addr rb)
@@ -3354,7 +3356,7 @@ when defined(posix) or defined(windows):
 
       # Sequential 3rd materialize also shares the single session (still 1 offer!).
       var h3: LogosRouteHandle
-      check materializeOn(addr rb, "r-p3c-shared", p.meterRoot, p.meterSchema, h3).code ==
+      require materializeOn(addr rb, "r-p3c-shared", p.meterRoot, p.meterSchema, h3).code ==
         ecOk
       check st.ticketOffers.load == 1
 

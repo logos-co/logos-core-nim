@@ -2398,7 +2398,7 @@ when defined(posix) or defined(windows):
         require crA.code == ecOk
         check vu1 > 0'u64
         # Identical (target, export, address) shares the single live Control association!
-        check p.c1Rc.connectOpen(ep1, p.rcRoot, rb2, vu2).code == ecOk
+        require p.c1Rc.connectOpen(ep1, p.rcRoot, rb2, vu2).code == ecOk
         check vu2 == vu1
         # Conflicting Control address for same (target, export) -> immediate NOT_READY
         # with ZERO network accepts on `conflictSrv` (Planted Negative Control #5)!
@@ -2433,7 +2433,7 @@ when defined(posix) or defined(windows):
           ].route
         var rh: LogosRouteHandle
         var mRoot = ContractRoot(p.meterRoot)
-        check ErrorCode(
+        require ErrorCode(
           rb1.vtable.materializeRoute(
             addr rb1,
             cstring(routeId),
@@ -3354,7 +3354,7 @@ when defined(posix) or defined(windows):
       let conns = srv.accepts.load
       var rb: LogosRuntimeControlBinding
       var vu = 0'u64
-      check p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
+      require p.c1Rc.connectOpen(ep, p.rcRoot, rb, vu).code == ecOk
       check srv.accepts.load == conns + 1
       rb.vtable.release(addr rb)
 
