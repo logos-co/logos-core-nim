@@ -711,6 +711,36 @@ when defined(posix) or defined(windows):
         f.seen(text)
     )
 
+  var
+    standstillMs: Atomic[int]
+    standstillOver: Atomic[bool]
+    standstillThread: Thread[MonoTime]
+
+  proc standstillMain(began: MonoTime) {.thread.} =
+    # It may itself begin after the standstill, or after all is over.
+    var last = began
+    while true:
+      let over = standstillOver.load
+      sleep(10)
+      let now = getMonoTime()
+      standstillMs.store(max(standstillMs.load, int((now - last).inMilliseconds)))
+      last = now
+      if over:
+        break
+
+  template longestStandstill(body: untyped): int =
+    ## How long this process stood still at most while `body` ran, in ms. A machine may
+    ## stop everything for seconds; what the Runtime allows 2 s for is then over. The
+    ## thread that measures has this process's processors and priority, and so has the
+    ## listener's process, which this one starts.
+    standstillMs.store(0)
+    standstillOver.store(false)
+    createThread(standstillThread, standstillMain, getMonoTime())
+    body
+    standstillOver.store(true)
+    joinThread(standstillThread)
+    standstillMs.load
+
   proc acceptedFd(listener: cint): cint =
     ## The next connection to `listener`, not blocking.
     var fd: cint = -1
@@ -1651,25 +1681,47 @@ when defined(posix) or defined(windows):
           if left != "half":
             continue
         checkpoint(left)
-        putEnv("LCN_REMOTE_TEST_LEAVE", left)
-        let f = newFx(exports = @[], snap = failSnapshot)
-        delEnv("LCN_REMOTE_TEST_LEAVE")
-        f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
-        f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
-        let t0 = getMonoTime()
-        f.sup.stopListener(addressKey(tlsAt(f.port)))
-        check f.reaches(fcEnrollment, EnrollmentStep, 2)
-        check f.failedCount(fcEnrollment, EnrollmentStep) == 2
-        # The process that was left there would stay for a minute.
-        check waitUntil(
-          proc(): bool =
-            f.sup.startListener(addressKey(tlsAt(f.port)), "127.0.0.1", f.port).isOk
-        )
-        check (getMonoTime() - t0).inSeconds < 30
-        let name = "remote listener 127.0.0.1:" & $f.port
-        check f.seen(droppedText(name)) == (left != "held")
-        check not f.seen(overdueText(name))
-        f.finish()
+        # When everything stands still for longer than the 2 s that the process has, it
+        # is killed as soon as all goes on. Such a round shows nothing and is repeated.
+        var judged = false
+        for _ in 1 .. 5:
+          putEnv("LCN_REMOTE_TEST_LEAVE", left)
+          let f = newFx(exports = @[], snap = failSnapshot)
+          delEnv("LCN_REMOTE_TEST_LEAVE")
+          f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
+          f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
+          let t0 = getMonoTime()
+          var recorded, again = false
+          let stood = longestStandstill:
+            f.sup.stopListener(addressKey(tlsAt(f.port)))
+            recorded = f.reaches(fcEnrollment, EnrollmentStep, 2)
+            # The process that was left there would stay for a minute.
+            again = waitUntil(
+              proc(): bool =
+                f.sup.startListener(addressKey(tlsAt(f.port)), "127.0.0.1", f.port).isOk
+            )
+          let name = "remote listener 127.0.0.1:" & $f.port
+          if stood > 1_000:
+            let killed = f.seen(overdueText(name))
+            echo "    ",
+              left,
+              ": everything stood still for ",
+              stood,
+              " ms",
+              (if killed: ", the process was killed: repeated" else: "")
+            if killed:
+              f.finish()
+              continue
+          judged = true
+          check recorded
+          check f.failedCount(fcEnrollment, EnrollmentStep) == 2
+          check again
+          check (getMonoTime() - t0).inSeconds < 30
+          check f.seen(droppedText(name)) == (left != "held")
+          check not f.seen(overdueText(name))
+          f.finish()
+          break
+        check judged
 
     test "[RUN-0587] [IMPL-DECISION G1433] whoever was refused before the stop is in the record, also when the listener's process is held up right after it told the peer":
       putEnv("LCN_REMOTE_TEST_REFUSED_MS", "300")
