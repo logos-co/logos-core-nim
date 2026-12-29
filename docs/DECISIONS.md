@@ -5162,6 +5162,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     no binding. At the limit the call is `TIMEOUT`, and the target is asked to cancel it. One that is no
     `close_route_request` is refused `INVALID_PARAMS` and never sent. The calls the Runtime sends itself after a
     consumer's stop keep `LastCallMs` (2 s, G573).
+    A test build can wait longer (`setCloseCallMsForTests`, under `lcnTestHooks`): under MemorySanitizer with 5 to 7 % of a
+    processor an answer took up to 5.2 s, so the cases that expect one wait 5 s x `Slow`. The product has no such switch.
   - **What counts:** the limit, a cancellation, the release of the binding, and the loss of a Mutual connection. A
     refusal is an answer and changes nothing. A `close_route` that was never sent (the dial failed, or no decision
     came) leaves the route.

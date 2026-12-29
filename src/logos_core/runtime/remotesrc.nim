@@ -90,6 +90,7 @@ when defined(lcnTestHooks):
     lateCloseMsForTests: Atomic[int]
     lateRoutesMsForTests: Atomic[int]
     lateTrustMsForTests: Atomic[int]
+    closeCallMsForTests: Atomic[int]
 
   proc setLateCloseMsForTests*(ms: int) =
     ## The engine hears this much later that a route ended here.
@@ -103,6 +104,12 @@ when defined(lcnTestHooks):
     ## This part comes this much later to a change of trust, and to each route the
     ## engine ended.
     lateTrustMsForTests.store(ms, moRelease)
+
+  proc setCloseCallMsForTests*(ms: int) =
+    ## [G1352] A `close_route` sent from now on waits this long for its answer
+    ## instead of `CloseCallMs`; 0: `CloseCallMs`. A sanitizer on a loaded machine
+    ## needs longer for one that is answered.
+    closeCallMsForTests.store(ms, moRelease)
 
   proc pauseOpenForTests*(at: OpenStage) =
     ## The openings that reach `at` from now on stay there until this is called
@@ -1341,7 +1348,12 @@ proc closedRoute(bare: string, params: seq[byte]): string =
 proc closeDeadline(caller: Opt[MonoTime]): Opt[MonoTime] =
   ## [SPEC INTERFACE l.2036; IMPL; G1352] When a `close_route` sent now ends
   ## TIMEOUT: at the caller's limit, or at this Runtime's own if that is sooner.
-  let own = getMonoTime() + initDuration(milliseconds = CloseCallMs)
+  var ms = CloseCallMs
+  when defined(lcnTestHooks):
+    let asked = closeCallMsForTests.load(moAcquire)
+    if asked > 0:
+      ms = asked
+  let own = getMonoTime() + initDuration(milliseconds = ms)
   Opt.some(
     if caller.isSome:
       min(caller.get, own)

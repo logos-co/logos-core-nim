@@ -336,6 +336,9 @@ when defined(posix) or defined(windows):
       h.vtable.release(addr h)
 
     test "[TRN-0239] [TRN-0422] [TRN-0437] [RUN-1125] [TXT-0163] single-use ticket local refusal, local renew_route/close_route forwarding via G572 once-only connection, and consumer isolation":
+      setCloseCallMsForTests(5_000 * Slow) # its `close_route` is answered [G1352]
+      defer:
+        setCloseCallMsForTests(0)
       let (w, s) = nextCaseDir()
       let p = newRemotePair(
         w,
@@ -2011,6 +2014,9 @@ when defined(posix) or defined(windows):
         check st.rcRequests.load == 2
 
     test "[RUN-1167] [IMPL-DECISION G713] a route identifier held at one Runtime is refused from another, and stays where it was":
+      setCloseCallMsForTests(5_000 * Slow) # its `close_route` is answered [G1352]
+      defer:
+        setCloseCallMsForTests(0)
       let (w, s) = nextCaseDir()
       let p = newRemotePair(
         w, s, partyA, partyB, partyC, PairOpts(srcEnrolled: @[partyB, partyC])
@@ -2485,6 +2491,9 @@ when defined(posix) or defined(windows):
         release()
 
     test "[IMPL-DECISION G574] an answered close_route completes while an evaluation of connect_remote still waits for its decision":
+      setCloseCallMsForTests(5_000 * Slow) # its `close_route` is answered [G1352]
+      defer:
+        setCloseCallMsForTests(0)
       resetFake()
       defer:
         resetFake()
@@ -3124,6 +3133,9 @@ when defined(posix) or defined(windows):
       check ErrorCode(h1.vtable.unsubscribe(addr h1, subId).code) == ecNotAuthorised
 
     test "[RUN-1273] [RUN-1274] [RUN-1275] [RUN-1276] [SPEC CA §3.7] [SPEC RUNTIME §9.3.8] [SPEC TRANSPORT §8.4.1] [CORE3B-F3] forwarded renew_route and close_route preserve address.server_name and exact remote_binding_input":
+      setCloseCallMsForTests(5_000 * Slow) # its `close_route` is answered [G1352]
+      defer:
+        setCloseCallMsForTests(0)
       let (w, s) = nextCaseDir()
       const SniName = "peer.example"
       let st = startScriptedTarget(
@@ -4399,6 +4411,9 @@ when defined(posix) or defined(windows):
       check st.ticketOffers.load == 2
 
     test "[SPEC CA l.922, l.927; RUNTIME §9.3.8] an opening whose decision the authority's change overtook contacts nobody before the new one: it goes on with an allow, ends with its route, its consumer or the Runtime, and one refused for want of a decision leaves the route and its ticket":
+      setCloseCallMsForTests(5_000 * Slow) # its `close_route` is answered [G1352]
+      defer:
+        setCloseCallMsForTests(0)
       for ending in [
         "allow", "failure", "deadline", "route", "consumer", "shutdown",
         "shutdown before",
@@ -5129,6 +5144,9 @@ when defined(posix) or defined(windows):
       d.letGo()
 
     test "[SPEC CA §5] [IMPL-DECISION G1368] once the wall clock has passed the valid_until of a remote-use decision, a session opened under it gets no handle, and the evaluation under way is the route's last, though the monotonic clock stood still":
+      setCloseCallMsForTests(5_000 * Slow) # its `close_route` is answered [G1352]
+      defer:
+        setCloseCallMsForTests(0)
       resetFake()
       const ValidMs = 120_000
       var frozen = newTestClock(getTime().toUnix * 1000)
