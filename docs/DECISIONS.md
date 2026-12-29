@@ -8418,12 +8418,13 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
 - **Status:** built by `track-b-fixes`; unit case `[Fable's findings 3, 8]` in `tests/test_sandbox.nim`; shown on
   Windows. logosd's DEPLOYMENT.md rows 8a and 8b are `basecamp-fixes`' to correct.
 
-### G999 — The live cases must run on Linux CI
+### G999 — The live cases must run on Linux and macOS CI
 - **Kind:** FREE (Fable's fix 10) · **Specs:** none; evidence for G996 to G998.
 - **Decision:** `LCN_SANDBOX_LIVE_REQUIRED=1` turns each live case's skip in `tests/test_sandbox.nim` into a failure,
-  and makes `tests/test_loader.nim` require `sandbox` in the advertisement. CI's Linux `nimble` jobs set it and print
-  the kernel and its LSM list; macOS runners and the Nix checks still skip where the probe says no. Test hooks (test
-  builds only): `setSandboxUnsupportedForTests`, `setDropSandboxPolicyForTests`, `setSkipGrantCheckForTests`.
+  and makes `tests/test_loader.nim` require `sandbox` in the advertisement. CI's `nimble` jobs on Linux and macOS set it and
+  print the kernel, on Linux with its LSM list; the Nix checks still skip where the probe says no. macOS came later: run
+  52363727852 showed that the probe says yes on its runners. Test hooks (test builds only):
+  `setSandboxUnsupportedForTests`, `setDropSandboxPolicyForTests`, `setSkipGrantCheckForTests`.
 - **Status:** built by `track-b-fixes`.
 
 **View-host confinement (G1060–G1069).** Core's half of confining Basecamp's out-of-process QML view host: the plan
@@ -23503,7 +23504,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G996 | what the operating-system sandbox confines and leaves open; the Linux floor; the one probe and the start check | FREE (owner, 2026-12-09: the floor) | 7 |
 | G997 | a granted path must be canonical | FREE | 7 |
 | G998 | Windows does not advertise `sandbox` | FREE | 7 |
-| G999 | the live cases must run on Linux CI | FREE | 7 |
+| G999 | the live cases must run on Linux and macOS CI | FREE | 7 |
 | G1000 | an outbound leg's descriptor has one owner on every reply | IMPL | 10 |
 | G1001 | destroy closes the remote parts before it frees the engine | IMPL | 10 |
 | G1002 | a missing trust mark in the in-process form: a first start only in a new store | Choice (owner, 2026-12-09) | 10 |

@@ -87,9 +87,9 @@ as on Windows). Kernels 5.13 to 6.1 lose the `sandbox` placement, for example De
 Ubuntu 22.04's GA kernel 5.15; Ubuntu 22.04 with the HWE kernel (6.8) keeps it.
 
 "Enforced" below is what the backend sets; "tested" is what a live case of `tests/test_sandbox.nim`
-shows on that system. CI's Linux `nimble` jobs (x86_64) set `LCN_SANDBOX_LIVE_REQUIRED=1`, so
-those cases fail there when they would be skipped (G999); on macOS they run in the `nimble` jobs
-without that setting, and are skipped inside Nix builds, which already run in a Seatbelt sandbox.
+shows on that system. CI's `nimble` jobs on Linux (x86_64) and macOS set `LCN_SANDBOX_LIVE_REQUIRED=1`,
+so those cases fail there when they would be skipped (G999). Inside Nix builds on macOS, which
+already run in a Seatbelt sandbox, they are skipped.
 
 | Platform | Mechanism | Enforced | Fails closed (unenforceable) |
 |---|---|---|---|

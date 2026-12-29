@@ -269,7 +269,7 @@ suite "ldr.module: capabilities (LOADER §4)":
     # Windows, G998). `container` stays unadvertised. Phase 3 (`C3`) added
     # `force_release: true` for hosted realizations and `host_groups: true` on
     # POSIX (Windows `host_groups` deferred to Phase 6).
-    # With `LCN_SANDBOX_LIVE_REQUIRED` set (CI's Linux nimble jobs, G999) the
+    # With `LCN_SANDBOX_LIVE_REQUIRED` set (CI's nimble jobs, G999) the
     # probe must succeed, so `sandbox` must be advertised.
     h = open(hosted = true)
     let c = h.at.typed(

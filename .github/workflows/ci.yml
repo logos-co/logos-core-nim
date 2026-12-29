@@ -254,18 +254,18 @@ jobs:
         run: nix develop -c nim r --hints:off tools/check_installs.nim
 
       # [DECISIONS G999] The OS sandbox's live cases (test_sandbox; test_loader's advertisement) fail
-      # instead of skipping on Linux, so a probe that wrongly says "unsupported" cannot leave the run
-      # green (Fable's Track B review, finding 10). The kernel is printed for the record; each live
-      # case's output names the backend and the Landlock ABI. A runner below Landlock ABI 3 (G996's
+      # instead of skipping, so a probe that wrongly says "unsupported" cannot leave the run green
+      # (Fable's Track B review, finding 10). The kernel is printed for the record; each live case's
+      # output names the backend and the Landlock ABI. A Linux runner below Landlock ABI 3 (G996's
       # floor) or without Landlock turns this job red: that is the intended result, then a decision.
-      # macOS is not set yet. A Seatbelt sandbox cannot be nested, but that holds for the Nix job,
-      # whose builds already run inside one, not for this job: once a run shows the probe says yes
-      # on a macOS runner, set the variable there too (Fable's Track B fixes review).
-      - name: Require the OS sandbox's live cases on Linux (G999)
-        if: runner.os == 'Linux'
+      # On macOS too, since run 52363727852 showed that the probe says yes on its runners. A Seatbelt
+      # sandbox cannot be nested, so the Nix job, whose builds already run inside one, still skips.
+      - name: Require the OS sandbox's live cases (G999)
         run: |
           echo "kernel: $(uname -srm)"
-          cat /sys/kernel/security/lsm 2>/dev/null && echo || echo "lsm list not readable"
+          if [ "$RUNNER_OS" = Linux ]; then
+            cat /sys/kernel/security/lsm 2>/dev/null && echo || echo "lsm list not readable"
+          fi
           echo "LCN_SANDBOX_LIVE_REQUIRED=1" >> "$GITHUB_ENV"
 
       # The live case of test_package_selection waits for the night: that suite alone takes half an hour.

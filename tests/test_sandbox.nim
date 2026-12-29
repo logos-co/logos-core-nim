@@ -31,8 +31,8 @@
 ##     pair reaches a path-named socket outside, nor a sequenced-packet pair
 ##     given its path (G1070; Fable's Track B finding 12 and the addendum).
 ## - `LCN_SANDBOX_LIVE_REQUIRED=1` turns a live case's skip into a failure:
-##   CI's Linux `nimble` jobs set it (G999), so a probe that wrongly says
-##   "unsupported" cannot leave the run green (finding 10).
+##   CI's `nimble` jobs on Linux and macOS set it (G999), so a probe that
+##   wrongly says "unsupported" cannot leave the run green (finding 10).
 
 when defined(posix) or defined(windows):
   import std/[atomics, monotimes, os, sequtils, strutils, tables, times]
