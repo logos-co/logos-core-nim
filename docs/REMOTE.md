@@ -365,7 +365,10 @@ it reports them to logosd. A key's first failure goes at once, with a count of 1
 counted and sent when the key's window ends. The window is 1 s; it doubles while the key keeps
 failing, up to 60 s, and is 1 s again after a window with none. There are 15 keys, so one listener
 records at most 15 lines a second, and 15 a minute under a steady flood. Nothing is dropped: a burst
-becomes a count. At a stop the process sends what it holds.
+becomes a count. At a stop the process sends what it holds, before it closes a connection (G1433). One
+that does not end within 2 s is killed, and the line `remote listener <host:port>: the process did not
+end within 2000 ms of its stop and is killed; failed handshakes that it counted may be missing here`
+says so. A process that crashes loses what it holds.
 
 ## Source side: connecting to another Runtime (G416, G572 to G575)
 

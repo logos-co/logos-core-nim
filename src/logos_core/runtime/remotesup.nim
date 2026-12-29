@@ -82,6 +82,17 @@ elif defined(windows):
   import ../transport/io/[endpoint, sock, winhandoff]
   import ../durable
 
+when defined(lcnTestHooks):
+  from std/os import sleep
+
+  var reapPauseMs: Atomic[int]
+
+  proc setReapPauseForTests*(ms: int) =
+    ## Test hook [G1433]: while a process stops, the supervision thread does nothing for
+    ## `ms` between its reads and its look for processes that ended, as when the machine
+    ## takes the processor away from it there.
+    reapPauseMs.store(ms)
+
 const
   RemoteProgramName* = "logos_remote"
   TargetModuleName* = "logos_remote"
@@ -90,6 +101,10 @@ const
   TickMs = 50 ## [IMPL] the supervision loop's longest wait
   StopGrace = times.initDuration(seconds = 2)
     ## [IMPL; plan §3.1 item 5] from `stop` or the channel's close to SIGKILL
+  ReadMax = 4 * 1024 * 1024
+    ## [IMPL; G1433] the most that is read from one process's channel at once. More than a
+    ## system keeps unread in one, so a read after the process ended leaves nothing of it;
+    ## and an end, should something go on writing there
   TargetIdleGrace* = times.initDuration(seconds = 2)
     ## [IMPL; DECISIONS G572] idle grace after the last binding, session, and
     ## once-only connection to a remote Runtime ends before stopping its target
@@ -251,6 +266,7 @@ type
     waiter: ptr StartReply ## the start waiting for `listening`; nil: none
     deadline: MonoTime ## psStarting: `listening` by then
     killAt: MonoTime ## psStopping: SIGKILL the group then
+    overdue: bool ## [G1433] it was said that the process is killed for its late end
     backoffMs: int
     restartAt: MonoTime
 
@@ -280,6 +296,7 @@ type
     idleAt: MonoTime
     deadline: MonoTime
     killAt: MonoTime
+    overdue: bool ## as `RemoteProc.overdue`
 
   SharedBytes = object
     ## [refc] Plain C-heap buffer for strings/bytes held on `createShared`
@@ -429,6 +446,22 @@ proc note(s: RemoteSupervisor, text: string) =
   if s.hooks.note != nil:
     s.hooks.note(s.hooks.noteData, "remote: " & text)
 
+proc record(s: RemoteSupervisor, text: string) =
+  ## [IMPL-DECISION G1433] A line beside those of the failed handshakes.
+  if s.engine != nil:
+    s.engine.diagnose(text)
+  else:
+    s.note(text)
+
+func droppedText*(who: string): string =
+  ## [IMPL-DECISION G1433] `who`: `remote listener <address>` or `remote target`.
+  who & ": its control channel ended within a message, which is dropped"
+
+func overdueText*(who: string): string =
+  ## [IMPL-DECISION G1433] As `droppedText`.
+  who & ": the process did not end within " & $StopGrace.inMilliseconds &
+    " ms of its stop and is killed; failed handshakes that it counted may be missing here"
+
 when defined(posix):
   proc killGroup(s: RemoteSupervisor, p: RemoteProc, why: string) =
     ## [I147] SIGKILL to the process group `p`'s spawn made. A pid of 1 or
@@ -576,7 +609,7 @@ when defined(posix) or defined(windows):
     when defined(lcnTestHooks):
       for name in [
         "LCN_REMOTE_TEST_WEDGE_MS", "LCN_REMOTE_TEST_LEG_PEER",
-        "LCN_REMOTE_TEST_VERDICT_MS",
+        "LCN_REMOTE_TEST_VERDICT_MS", "LCN_REMOTE_TEST_LEAVE",
       ]:
         let v = getEnv(name)
         if v.len > 0:
@@ -804,11 +837,13 @@ when defined(posix) or defined(windows):
     true
 
   proc readFrom(s: RemoteSupervisor, p: RemoteProc): bool =
-    ## Reads what the process sent; false at EOF or a fault.
+    ## Reads what the process sent, up to `ReadMax`, and never waits; false at EOF or a
+    ## fault.
     var buf: array[16 * 1024, byte]
-    while p.ctl >= 0:
+    var left = ReadMax
+    while p.ctl >= 0 and left > 0:
       when defined(posix):
-        let n = posix.read(p.ctl, addr buf[0], buf.len)
+        let n = posix.read(p.ctl, addr buf[0], min(buf.len, left))
         if n < 0:
           if errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR:
             return true
@@ -816,13 +851,14 @@ when defined(posix) or defined(windows):
         if n == 0:
           return false
       elif defined(windows):
-        let n = sockRecv(p.ctl, addr buf[0], csize_t(buf.len))
+        let n = sockRecv(p.ctl, addr buf[0], csize_t(min(buf.len, left)))
         if n < 0:
           if wouldBlock(n):
             return true
           return false
         if n == 0:
           return false
+      left -= int(n)
       let frames = p.reader.feed(buf.toOpenArray(0, int(n) - 1)).valueOr:
         return false
       for body in frames:
@@ -830,9 +866,27 @@ when defined(posix) or defined(windows):
           return false
     true
 
+  proc endCtl(s: RemoteSupervisor, p: RemoteProc) =
+    ## Closes the channel, whose last read was made.
+    if p.ctl >= 0 and p.reader.finish().isErr:
+      s.record(droppedText("remote listener " & p.name))
+    p.closeCtl()
+
+  proc readRest(s: RemoteSupervisor, p: RemoteProc) =
+    ## [IMPL-DECISION G1433] What an ended process sent last may have come after this
+    ## pass's read: that is read before its channel is closed.
+    discard s.readFrom(p)
+    s.endCtl(p)
+
+  proc sayOverdue(s: RemoteSupervisor, p: RemoteProc) =
+    ## [IMPL-DECISION G1433] The process was told to end, and is killed now.
+    if p.ctl >= 0 and not p.overdue:
+      p.overdue = true
+      s.record(overdueText("remote listener " & p.name))
+
   proc ended(s: RemoteSupervisor, p: RemoteProc, status: cint) =
     ## The process was reaped.
-    p.closeCtl()
+    s.readRest(p)
     p.pid = -1
     if s.inbound.ended != nil:
       s.inbound.ended(s.inbound.data, p.key, p.id)
@@ -1142,10 +1196,12 @@ when defined(posix) or defined(windows):
     true
 
   proc readFromTarget(s: RemoteSupervisor, p: TargetProc): bool =
+    ## As `readFrom`.
     var buf: array[16 * 1024, byte]
-    while p.ctl >= 0:
+    var left = ReadMax
+    while p.ctl >= 0 and left > 0:
       when defined(posix):
-        let n = posix.read(p.ctl, addr buf[0], buf.len)
+        let n = posix.read(p.ctl, addr buf[0], min(buf.len, left))
         if n < 0:
           if errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR:
             return true
@@ -1153,13 +1209,14 @@ when defined(posix) or defined(windows):
         if n == 0:
           return false
       elif defined(windows):
-        let n = sockRecv(p.ctl, addr buf[0], csize_t(buf.len))
+        let n = sockRecv(p.ctl, addr buf[0], csize_t(min(buf.len, left)))
         if n < 0:
           if wouldBlock(n):
             return true
           return false
         if n == 0:
           return false
+      left -= int(n)
       let frames = p.reader.feed(buf.toOpenArray(0, int(n) - 1)).valueOr:
         return false
       for body in frames:
@@ -1167,8 +1224,25 @@ when defined(posix) or defined(windows):
           return false
     true
 
-  proc endedTarget(s: RemoteSupervisor, p: TargetProc, status: cint) =
+  proc endTargetCtl(s: RemoteSupervisor, p: TargetProc) =
+    ## As `endCtl`.
+    if p.ctl >= 0 and p.reader.finish().isErr:
+      s.record(droppedText("remote target"))
     p.closeTargetCtl()
+
+  proc readTargetRest(s: RemoteSupervisor, p: TargetProc) =
+    ## [G1433] As `readRest`.
+    discard s.readFromTarget(p)
+    s.endTargetCtl(p)
+
+  proc sayTargetOverdue(s: RemoteSupervisor, p: TargetProc) =
+    ## [G1433] As `sayOverdue`.
+    if p.ctl >= 0 and not p.overdue:
+      p.overdue = true
+      s.record(overdueText("remote target"))
+
+  proc endedTarget(s: RemoteSupervisor, p: TargetProc, status: cint) =
+    s.readTargetRest(p)
     p.pid = -1
     p.cleanupTargetEp()
     if s.outbound.ended != nil:
@@ -1416,11 +1490,14 @@ when defined(posix) or defined(windows):
           var ok = true
           if (ev and (POLLIN or POLLHUP or POLLERR)) != 0:
             ok = s.readFrom(p)
+            if not ok:
+              s.endCtl(p)
           if ok and (ev and POLLOUT) != 0:
             ok = p.flush()
+            if not ok:
+              s.readRest(p)
           if not ok:
             # A fault or the channel's end: the process is ended.
-            p.closeCtl()
             s.killGroup(p, "its channel failed")
         let tbase = 1 + order.len
         for i, t in torder:
@@ -1430,22 +1507,25 @@ when defined(posix) or defined(windows):
           var ok = true
           if (ev and (POLLIN or POLLHUP or POLLERR)) != 0:
             ok = s.readFromTarget(t)
+            if not ok:
+              s.endTargetCtl(t)
           if ok and (ev and POLLOUT) != 0:
             ok = t.flushTarget()
+            if not ok:
+              s.readTargetRest(t)
           if not ok:
-            t.closeTargetCtl()
             s.killTargetGroup(t, "its channel failed")
       elif defined(windows):
         # Flush any newly queued outbound frames before sleeping on readability.
         for p in procs.values:
           if p.outq.len > 0 and p.ctl >= 0:
             if not p.flush():
-              p.closeCtl()
+              s.readRest(p)
               s.killGroup(p, "its channel failed")
         for t in targets.values:
           if t.outq.len > 0 and t.ctl >= 0:
             if not t.flushTarget():
-              t.closeTargetCtl()
+              s.readTargetRest(t)
               s.killTargetGroup(t, "its channel failed")
         var sockFds: seq[cint]
         var anyOut = false
@@ -1477,25 +1557,35 @@ when defined(posix) or defined(windows):
           if ready[i] == 0:
             continue
           if not s.readFrom(p):
-            p.closeCtl()
+            s.endCtl(p)
             s.killGroup(p, "its channel failed")
         let tbase = order.len
         for i, t in torder:
           if ready[tbase + i] == 0:
             continue
           if not s.readFromTarget(t):
-            t.closeTargetCtl()
+            s.endTargetCtl(t)
             s.killTargetGroup(t, "its channel failed")
       for p in procs.values:
         if p.outq.len > 0 and p.ctl >= 0:
           if not p.flush():
-            p.closeCtl()
+            s.readRest(p)
             s.killGroup(p, "its channel failed")
       for t in targets.values:
         if t.outq.len > 0 and t.ctl >= 0:
           if not t.flushTarget():
-            t.closeTargetCtl()
+            s.readTargetRest(t)
             s.killTargetGroup(t, "its channel failed")
+      when defined(lcnTestHooks):
+        let pauseMs = reapPauseMs.load
+        if pauseMs > 0:
+          var isStopping = false
+          for p in procs.values:
+            isStopping = isStopping or (p.state == psStopping and p.pid > 0)
+          for t in targets.values:
+            isStopping = isStopping or (t.state == psStopping and t.pid > 0)
+          if isStopping:
+            sleep(pauseMs)
       # Reaping, deadlines and restarts.
       let now = getMonoTime()
       var gone: seq[seq[byte]]
@@ -1521,6 +1611,7 @@ when defined(posix) or defined(windows):
               p.state = psStopping
               p.killAt = now
             elif p.state == psStopping and now >= p.killAt:
+              s.sayOverdue(p)
               s.killGroup(p, "it is stopping")
           elif defined(windows):
             var code: uint32 = 0
@@ -1547,6 +1638,7 @@ when defined(posix) or defined(windows):
               p.state = psStopping
               p.killAt = now
             elif p.state == psStopping and now >= p.killAt:
+              s.sayOverdue(p)
               s.killGroup(p, "it is stopping")
         if p.pid <= 0:
           if p.state == psStopping:
@@ -1591,6 +1683,7 @@ when defined(posix) or defined(windows):
               # [G572] 2 s idle grace elapsed after last binding/session/once-only.
               t.beginTargetStop(closeNow = false)
             elif t.state == psStopping and now >= t.killAt:
+              s.sayTargetOverdue(t)
               s.killTargetGroup(t, "it is stopping")
           elif defined(windows):
             var code: uint32 = 0
@@ -1619,6 +1712,7 @@ when defined(posix) or defined(windows):
                 now >= t.idleAt:
               t.beginTargetStop(closeNow = false)
             elif t.state == psStopping and now >= t.killAt:
+              s.sayTargetOverdue(t)
               s.killTargetGroup(t, "it is stopping")
         if t.pid <= 0 and t.state == psStopping:
           t.cleanupTargetEp()

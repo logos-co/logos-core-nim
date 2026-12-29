@@ -778,9 +778,14 @@ proc applyTrust*(r: TargetCore, snap: TrustSnapshot) {.async: (raises: []).} =
   discard await r.updateTrust(snap)
 
 proc stop*(r: TargetCore) {.async: (raises: []).} =
+  ## As `ListenerCore.stop`: what the fold holds is sent first [IMPL-DECISION G1433].
   if r == nil or r.closing:
     return
   r.closing = true
+  if r.foldTimer != nil:
+    clearTimer(r.foldTimer)
+    r.foldTimer = nil
+  r.sendReports(r.fold.flush())
   var pendingKeys: seq[Digest]
   for k in r.pending.keys:
     pendingKeys.add(k)
@@ -820,9 +825,5 @@ proc stop*(r: TargetCore) {.async: (raises: []).} =
   if r.openCtx != nil:
     r.openCtx.free()
     r.openCtx = nil
-  if r.foldTimer != nil:
-    clearTimer(r.foldTimer)
-    r.foldTimer = nil
-  r.sendReports(r.fold.flush())
 
 {.pop.}

@@ -2270,6 +2270,7 @@ when defined(posix):
     rcIn: seq[(uint64, byte)] ## each `rc_in`: its connection and first byte
     said: seq[string]
     slow: bool ## the Runtime is slow: no frame is taken until the test says so
+    failures: seq[uint64] ## the count of each `handshake_failed`
 
   const Large = 16 * 1024 * 1024 ## the largest frame body
 
@@ -2309,6 +2310,8 @@ when defined(posix):
         l.rcIn.add((x.id, (if x.frame.len > 0: x.frame[0] else: 0'u8)))
         if l.open and not l.slow:
           l.core.takenRc(x.id)
+      of K.lcn_Rch_handshake_failed:
+        l.failures.add(m.arm_lcn_Rch_handshake_failed.count)
       else:
         discard
     let openLeg: ListenerOpenLegFn = proc(
@@ -2748,6 +2751,7 @@ when defined(posix):
     core: TargetCore
     opened: seq[uint64]
     failed: seq[ErrorCode]
+    failures: seq[uint64] ## the count of each `handshake_failed`
     said: seq[string]
 
   proc newDialler(open: bool, cfg: TlsConfig): Dialler =
@@ -2759,6 +2763,8 @@ when defined(posix):
         d.opened.add(m.arm_lcn_Rch_rc_opened.id)
       of K.lcn_Rch_open_failed:
         d.failed.add(ErrorCode(m.arm_lcn_Rch_open_failed.code))
+      of K.lcn_Rch_handshake_failed:
+        d.failures.add(m.arm_lcn_Rch_handshake_failed.count)
       else:
         discard
     let say: TargetSayFn = proc(msg: string) {.gcsafe, raises: [].} =
@@ -2808,6 +2814,65 @@ when defined(posix):
     let there = proc(): bool =
       l.judged.len == n
     waitUntil(there, 5_000)
+
+  func total(counts: seq[uint64]): uint64 =
+    for n in counts:
+      result += n
+
+  suite "tls.failures held at a stop":
+    test "[RUN-0587] [IMPL-DECISION G1433] a listener that stops sends the failures it holds before it closes its connections, which a peer that reads nothing can make last":
+      var cfg = fastConfig(10_000 * Slow)
+      cfg.closeWaitMs = 500
+      let l = newBench(false, [a, b], cfg, admits = true)
+      let s = l.admitted()
+      # The peer reads no more, and this does not fit into what the systems take.
+      l.core.sendRcOut(LcnRchRcOut(id: l.judged[0], frame: newSeq[byte](Large)))
+      var refused = 0
+      while refused < 12 and l.failures.total == uint64(refused):
+        # Until one is held: a key's first is sent at once, and its window may end
+        # between two of them on a slow machine.
+        let r = dialAs(l.port, c, b)
+        if r.isOk:
+          waitFor r.get.close()
+        inc refused
+        let seen = proc(): bool =
+          l.core.listener.failedHandshakes == refused
+        require waitUntil(seen, 5_000)
+      check l.failures.total == uint64(refused - 1)
+      let stopping = l.core.stop()
+      check l.failures.total == uint64(refused)
+      check not stopping.finished
+      waitFor stopping
+      check l.failures.total == uint64(refused)
+      waitFor s.close()
+      l.stop()
+
+    test "[RUN-0587] [IMPL-DECISION G1433] a target process's core that stops sends the failures it holds before it closes its connections":
+      let cfg = fastConfig(10_000 * Slow)
+      let gone = newBench(false, [a, b], cfg)
+      let nobody = gone.port
+      gone.stop()
+      let l = newBench(false, [a, b], cfg)
+      let d = newDialler(false, cfg)
+      d.core.spawnOpenRc(l.openRc)
+      require l.judgedAre(1)
+      var dials = 0
+      while dials < 12 and d.failures.total == uint64(dials):
+        inc dials
+        var x = l.openRc
+        x.id = uint64(1 + dials)
+        x.port = nobody
+        d.core.spawnOpenRc(x)
+        let seen = proc(): bool =
+          d.failed.len == dials
+        require waitUntil(seen, 5_000)
+      check d.failures.total == uint64(dials - 1)
+      let stopping = d.core.stop()
+      check d.failures.total == uint64(dials)
+      check not stopping.finished
+      waitFor stopping
+      check d.failures.total == uint64(dials)
+      l.stop()
 
   suite "tls.silent peer":
     test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G1353] both ends of an Open Admission Control connection and of its provider sessions have keep-alive with the configured times, and both ends of the Control connection alone the limit on unacknowledged data; a Mutual connection has neither":

@@ -14607,6 +14607,47 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Tests:** `test_module_host` H-29 (the order at every moment of the start, with one endpoint and with two), H-30 (after a start
   or a serve that failed, and beside the release), H-31; `test_host_groups` HG-35, HG-36, HG-37.
 
+### G1433 — What a remote process sends right before it ends is recorded
+- **Kind:** IMPL, cures G571's stop · **Specs** (`513c8faa`): RUNTIME l.3381-3385.
+- **What was wrong:** at a stop the listener process sends the failed handshakes it holds (G571), and they could be lost in
+  two ways.
+  - **Not read.** The supervision thread reads, then asks which processes have ended, and closed the channel of an ended
+    one at once. What the process had sent between the two steps stayed unread. With each run held to one processor, 16
+    of 150 stops lost the failure (refc; 5 of 60 under orc), and none with the cure. With a pause of 20 ms put between the
+    two steps, every stop lost it.
+  - **Never sent.** The process closed its connections first. A peer that reads nothing makes that last 2 s, which is also
+    the grace after which the process is killed. On an idle machine what it held came through by a few milliseconds, in
+    each of 20 stops. A process that is a little later, or a closing that may last longer (`closeWaitMs`), loses it: the
+    test does so with 20 s.
+- **Decision:**
+  - The channel of an ended process is read once more before it is closed (`ended`, `endedTarget`, and where writing to the
+    channel failed). This holds for a process that ended by itself too: what it said last is handled as if it had been read
+    in time.
+  - That read waits for nobody. It ends where the data ends, also while another process holds the channel's other end, and
+    no read takes more than `ReadMax` (4 MiB) at once. A message cut off at the end is dropped, and a line says so.
+  - A process that stops sends what it holds first, then closes its connections. Nothing is left for the end: from the stop
+    on neither core counts a failure, since what the stop itself ends is none (G571).
+  - Nothing else moves by this. The failed handshakes are the only messages of a stopping process that are recorded. The ends
+    of its routes, sessions and admissions are recorded by the engine at the change that stopped it, or when the process is
+    gone.
+- **The processes that dial** had the same two faults, and have the same cure. They stop after two idle seconds, while a
+  failure can be held for up to 60 s: more often than a listener, they hold one when they stop.
+- **What is guaranteed:** each failure that a process counted before it took its stop is recorded, also when a peer then
+  keeps it from ending and it is killed.
+- **What is not:**
+  - A process that does not take its stop within the 2 s is killed with what it holds. A line in the same record says that
+    failures may be missing (`overdueText`). The same line comes when a peer only delayed the end; nothing is missing then,
+    which the Runtime cannot know.
+  - A process that crashes, or that somebody else kills, loses what it holds. Its end is in the log.
+  - At the end of the Runtime the channels are closed at once, with no grace (plan §3.1).
+- **Tests:** `test_remote_tls`, the suite of this row: each core sends what it holds before it closes a connection.
+  `test_remote_routes` ([IMPL-DECISION G1433]): a stop while the supervision thread pauses between the two steps
+  (`setReapPauseForTests`), with a peer that reads nothing, and of a process that stands still; and what an ended process
+  leaves in the channel (`LCN_REMOTE_TEST_LEAVE`): half a message, another holder that is silent, one that writes on. No
+  test is red without `ReadMax`: one writer does not keep up with the reader, which then finds the channel empty.
+  `test_remote_source`: the idle end of a process that dials.
+- **Status:** built.
+
 ### G1465 — A member of a start that had not ended waits for each group's Module Host that still runs
 - **Kind:** GAP · **Specs:** RUNTIME l.2568, l.3413; LOADER §6.1. **Amends** G275, G1303 and G1427.
 - **What was wrong:** a member's start stores the name of a group restart lock before its Loader call. The call may then join a
@@ -23818,6 +23859,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1428 | A patch from a file, and no value in a message | IMPL | 10 |
 | G1430 | A retired instance's state is moved only when its Module Hosts ended | IMPL | 10 |
 | G1432 | A module that is stopped while it starts does not end its group's Module Host | IMPL | 10 |
+| G1433 | What a remote process sends right before it ends is recorded | IMPL | 10 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1451 | `blockchain_module` v4 and its two public interfaces | Owner | 11 |
 | G1452 | What `send_transaction` checks, and what the operator must set | IMPL | 11 |

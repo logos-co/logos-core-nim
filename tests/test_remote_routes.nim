@@ -37,7 +37,7 @@ when defined(posix) or defined(windows):
   elif defined(windows):
     import ../src/logos_core/transport/io/sock except OsError
     from ../src/logos_core/transport/io/winasync import closeWait
-  from std/times import initDuration
+  from std/times import initDuration, inMilliseconds, inSeconds
   import unittest2
   import logos_sdk_common/testing/repopaths
   import ./support/requirelog
@@ -286,6 +286,7 @@ when defined(posix) or defined(windows):
       persist = false,
       rcSnap: seq[byte] = @[],
       clock = baseclock.systemClock(),
+      tls = defaultTlsConfig(),
   ): Fx =
     ## A started Runtime: the listener serving, the authority, the meter
     ## (`hosted`: in a Module Host) and the vault ready, nothing exported yet
@@ -294,7 +295,8 @@ when defined(posix) or defined(windows):
     ## `persist`: an exposure store (`persistHook`). `rcSnap`, when given: the
     ## snapshot the Hello is judged against, apart from the one the listener's
     ## process verifies handshakes with (a test-only split: logosd gives both
-    ## the same). `clock`: the engine's and the authority's.
+    ## the same). `clock`: the engine's and the authority's. `tls`: the
+    ## listeners' limits.
     inc cases
     resetFake()
     persistFails.store(false)
@@ -324,7 +326,7 @@ when defined(posix) or defined(windows):
     var h = hooks
     if persist:
       h.persist = persistHook
-    let sup = newRemoteSupervisor(rExe, cfg.workDir, snap, h)
+    let sup = newRemoteSupervisor(rExe, cfg.workDir, snap, h, tls = tls)
     doAssert sup != nil
     var ls = @[
       LogosNSRuntimeControlRemoteListenerRecord(
@@ -604,13 +606,14 @@ when defined(posix) or defined(windows):
       persist = false,
       rcSnap: seq[byte] = @[],
       clock = baseclock.systemClock(),
+      tls = defaultTlsConfig(),
   ): Fx =
     ## `startFx`, with the instances `exports` exported through the first
     ## listener. A provider id is made at `create`, from a prefix random per
     ## engine start, so no export of it can be in the configuration the
     ## engine starts with: they are set through Runtime Control as the
     ## forwarded consumer, which the fake authority allows.
-    result = startFx(hosted, other, snap, persist, rcSnap, clock)
+    result = startFx(hosted, other, snap, persist, rcSnap, clock, tls)
     if exports.len > 0:
       var rc = result.rcOpen()
       for p in exports:
@@ -1572,6 +1575,97 @@ when defined(posix) or defined(windows):
       check tls[0] == 1
       check f.failedCount(fcTls) == uint64(bound)
       f.finish()
+
+    test "[RUN-0587] [IMPL-DECISION G1433] what a stopping listener sent right before it ended is recorded, although the supervision thread looks for its end before it reads again":
+      let f = newFx(exports = @[], snap = failSnapshot)
+      defer:
+        setReapPauseForTests(0)
+      # The second is held for the end of its window, a second at least.
+      f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
+      f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
+      setReapPauseForTests(200)
+      var rc = f.rcOpen()
+      discard rc.setListener(f.port, false)
+      rc.close()
+      check f.reaches(fcEnrollment, EnrollmentStep, 2)
+      check f.failedCount(fcEnrollment, EnrollmentStep) == 2
+      f.finish()
+
+    test "[RUN-0587] [IMPL-DECISION G1433] a stopping listener's failures are recorded although a peer that reads nothing keeps it from ending in time; it is killed then, and that is said":
+      # The default lets the closing last as long as the grace: chance decides then.
+      var tls = defaultTlsConfig()
+      tls.closeWaitMs = 20_000
+      let f = newFx(exports = @[], snap = failSnapshot, other = true, tls = tls)
+      var idle = f.rcOpen("m2")
+      # The peer reads one answer and no more. It is sent more than the systems hold for
+      # a connection, all of it before the stop: what it asks last needs a decision.
+      proc ask(name: string) =
+        let (_, bytes) = idle.c.request(name, cborMap()).tryGet
+        check (waitFor idle.s.writeFrame(bytes)).isOk
+
+      const UnderWay = 12 * 1024 * 1024
+      ask("schema")
+      let one = idle.s.readWithin(AnswerMs).tryGet.get.len
+      for _ in 0 ..< UnderWay div one:
+        ask("schema")
+      let decided = f.e.answers().len
+      ask("list_remote_listeners")
+      check waitUntil(
+        proc(): bool =
+          f.e.answers().len > decided
+      )
+      f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
+      f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
+      f.sup.stopListener(addressKey(tlsAt(f.port)))
+      check f.reaches(fcEnrollment, EnrollmentStep, 2)
+      check f.failedCount(fcEnrollment, EnrollmentStep) == 2
+      check f.logged(overdueText("remote listener 127.0.0.1:" & $f.port))
+      idle.close()
+      f.finish()
+
+    test "[IMPL-DECISION G1433] a listener's process that does not take its stop is killed after the grace, and the record says that failures may be missing from it":
+      putEnv("LCN_REMOTE_TEST_WEDGE_MS", "60000")
+      let f = newFx(exports = @[])
+      delEnv("LCN_REMOTE_TEST_WEDGE_MS")
+      sleep(500) # it stands still from 200 ms after it listened
+      let text = overdueText("remote listener 127.0.0.1:" & $f.port)
+      let t0 = getMonoTime()
+      f.sup.stopListener(addressKey(tlsAt(f.port)))
+      check f.logged(text)
+      check (getMonoTime() - t0).inMilliseconds >= 2_000
+      # It is gone: the next one serves, and nothing is said twice.
+      check waitUntil(
+        proc(): bool =
+          f.sup.startListener(addressKey(tlsAt(f.port)), "127.0.0.1", f.port).isOk
+      )
+      check f.e.diagnostics().countIt(text in it) == 1
+      f.finish()
+
+    test "[IMPL-DECISION G1433] the last read of an ended listener's channel waits for nobody: not for another process that holds the channel, silent or writing; and a message cut off there is dropped, which is said":
+      for left in ["half", "held", "written"]:
+        when not defined(posix):
+          if left != "half":
+            continue
+        checkpoint(left)
+        putEnv("LCN_REMOTE_TEST_LEAVE", left)
+        let f = newFx(exports = @[], snap = failSnapshot)
+        delEnv("LCN_REMOTE_TEST_LEAVE")
+        f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
+        f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
+        let t0 = getMonoTime()
+        f.sup.stopListener(addressKey(tlsAt(f.port)))
+        check f.reaches(fcEnrollment, EnrollmentStep, 2)
+        check f.failedCount(fcEnrollment, EnrollmentStep) == 2
+        # The process that was left there would stay for a minute.
+        check waitUntil(
+          proc(): bool =
+            f.sup.startListener(addressKey(tlsAt(f.port)), "127.0.0.1", f.port).isOk
+        )
+        check (getMonoTime() - t0).inSeconds < 30
+        let name = "remote listener 127.0.0.1:" & $f.port
+        check f.seen(droppedText(name)) == (left != "held")
+        check not f.seen(overdueText(name))
+        f.finish()
 
     test "[RUN-0587] [DECISIONS G571] a stopping listener sends the failures it held; a handshake its stop ended is not recorded":
       let f = newFx(exports = @[], snap = failSnapshot)

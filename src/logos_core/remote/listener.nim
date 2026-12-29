@@ -45,6 +45,10 @@ const
   VerdictVar* = "LCN_REMOTE_TEST_VERDICT_MS"
     ## [G1343; lcnTestHooks builds only] the verdict wait in place of
     ## `VerdictWaitMs`, for the test of a verdict that comes too late
+  LeaveVar* = "LCN_REMOTE_TEST_LEAVE"
+    ## [G1433; lcnTestHooks builds only] what an orderly end leaves in the control
+    ## channel: `half`, the beginning of a message; `held`, another process that has the
+    ## channel's end; `written`, one that also goes on writing there (POSIX)
 
 type
   Phase = enum
@@ -209,12 +213,56 @@ proc listen(r: Remote, m: LcnRchListen) =
       )
   r.phase = phServing
 
+when defined(lcnTestHooks):
+  proc writeRaw(r: Remote, bytes: seq[byte]) =
+    r.lastWrite = r.ctl.write(bytes)
+
+  when defined(posix):
+    proc leaveHolder(writes: bool) =
+      ## A process of its own group with this end of the channel and nothing else. It ends
+      ## when logosd closes its end, or after a minute. Between `fork` and its end it calls
+      ## the system only.
+      let f = frameOf(toMessage(LcnRchRcIn(id: 1, frame: newSeq[byte](64 * 1024)))).valueOr:
+        return
+      if posix.fork() != 0:
+        return
+      discard posix.setsid()
+      for fd in 0 ..< 256:
+        if cint(fd) != ControlFd:
+          discard posix.close(cint(fd))
+      var at = 0
+      for _ in 0 ..< 60_000:
+        var p = posix.TPollfd(
+          fd: ControlFd, events: (if writes: posix.POLLOUT else: cshort(0))
+        )
+        discard posix.poll(addr p, 1, 1)
+        if (p.revents and (posix.POLLHUP or posix.POLLERR)) != 0:
+          break
+        while writes:
+          let n = posix.write(ControlFd, unsafeAddr f[at], f.len - at)
+          if n <= 0:
+            break
+          at = (at + n) mod f.len
+      posix.exitnow(0)
+
+  proc leaveForTests(r: Remote) =
+    case getEnv(LeaveVar)
+    of "half":
+      r.writeRaw(@[0'u8, 0, 1, 0, 0xA1])
+    of "held", "written":
+      when defined(posix):
+        leaveHolder(getEnv(LeaveVar) == "written")
+    else:
+      discard
+
 proc stop(r: Remote) {.async: (raises: []).} =
-  ## [plan §3.1 item 5] An orderly end: no new connection, those open closed;
-  ## then [G571] what the fold holds is sent, and the last write waited for
-  ## (within `closeWaitMs`), so the process exits with it delivered.
+  ## [plan §3.1 item 5] An orderly end: what the fold holds is sent [G571, G1433]; no new
+  ## connection, those open closed; the last write waited for (within `closeWaitMs`), so
+  ## the process exits with it delivered.
   if r.core != nil:
     await r.core.stop()
+  when defined(lcnTestHooks):
+    r.leaveForTests()
   if r.lastWrite != nil and not r.lastWrite.finished:
     try:
       discard await r.lastWrite.withTimeout(milliseconds(r.closeWaitMs))

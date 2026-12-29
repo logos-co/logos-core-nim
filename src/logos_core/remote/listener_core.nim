@@ -438,10 +438,17 @@ proc applyTrust*(core: ListenerCore, snap: TrustSnapshot) {.async: (raises: []).
 
 proc stop*(core: ListenerCore) {.async: (raises: []).} =
   ## [plan §3.1 item 5; G571; A-C7] An orderly end: no new connection, all open
-  ## TLS streams and local legs closed, fold flushed.
+  ## TLS streams and local legs closed. What the fold holds is sent first: a peer that
+  ## reads nothing can make the closing last longer than logosd waits, and no handshake
+  ## that ends from here on is recorded (`report` in
+  ## `transport/tls/stream.nim`) [IMPL-DECISION G1433].
   if core == nil or core.closing:
     return
   core.closing = true
+  if core.foldTimer != nil:
+    clearTimer(core.foldTimer)
+    core.foldTimer = nil
+  core.sendReports(core.fold.flush())
   var conns: seq[ListenerConn]
   for c in core.conns.values:
     conns.add(c)
@@ -456,9 +463,5 @@ proc stop*(core: ListenerCore) {.async: (raises: []).} =
       asyncSpawn lc.closeWait()
   if core.listener != nil:
     await core.listener.close()
-  if core.foldTimer != nil:
-    clearTimer(core.foldTimer)
-    core.foldTimer = nil
-  core.sendReports(core.fold.flush())
 
 {.pop.}

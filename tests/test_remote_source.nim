@@ -934,6 +934,41 @@ when defined(posix) or defined(windows):
       check p.targetLines ==
         @[wrongPeer, failedTargetText(HandshakeFailure(cause: fcTls), 1)]
 
+    test "[RUN-0587] [IMPL-DECISION G1433] what a target process sent right before it ended, idle, is recorded: every failed handshake of a dial is counted":
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC)
+      defer:
+        p.finish()
+      let wrong =
+        startScriptedTarget(ScriptConfig(server: partyC, client: partyA, mode: smOkRc))
+      defer:
+        stopScriptedTarget(wrong)
+      setReapPauseForTests(200)
+      defer:
+        setReapPauseForTests(0)
+      proc counted(): int =
+        for line in p.targetLines:
+          var n = 0
+          for ch in line["remote target: ".len .. ^1]:
+            if ch notin {'0' .. '9'}:
+              break
+            n = 10 * n + ord(ch) - ord('0')
+          result += n
+
+      # The windows of one cause last 1, 2 and 4 seconds, while the process ends after two
+      # idle ones: the last failure is held when it ends.
+      const Pauses = [0, 1_300, 900, 1_000] ## before the second dial and each after it
+      var dials = 1
+      var rb: LogosRuntimeControlBinding
+      check connectRem(p.c1Rc, partyB.id, wrong.port, p.rcRoot, rb).code ==
+        ecNotAuthorised
+      for ms in Pauses:
+        sleep(ms)
+        check connectRem(p.c1Rc, partyB.id, wrong.port, p.rcRoot, rb).code ==
+          ecNotAuthorised
+        inc dials
+      check until(counted() == dials)
+
     proc refusedLines(p: RemotePair): seq[string] =
       ## [RUN-0587] [RUN-0589] The source's records of the `connect_remote`s it refused.
       for line in p.src.diagnostics():
