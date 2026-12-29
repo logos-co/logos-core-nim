@@ -291,6 +291,7 @@ when defined(lcnTestHooks):
   var
     flushDelayMs: Atomic[int]
     refusedWrites: Atomic[bool]
+    refusedAfter: Atomic[int] ## of `writesBegun`
     writesBegun: Atomic[int]
 
   proc setFlushDelayForTests*(ms: int) =
@@ -298,8 +299,10 @@ when defined(lcnTestHooks):
     ## longer. 0 turns it off.
     flushDelayMs.store(ms)
 
-  proc refuseWritesForTests*(on: bool) =
-    ## While `on`, `writeAtomic` fails and leaves the file as it is.
+  proc refuseWritesForTests*(on: bool, after = 0) =
+    ## While `on`, `writeAtomic` fails and leaves the file as it is, once `after` more
+    ## writes have begun.
+    refusedAfter.store(writesBegun.load + after)
     refusedWrites.store(on)
 
   proc writesForTests*(): int =
@@ -319,7 +322,7 @@ proc writeAtomic*(dir, name: string, data: openArray[byte]): Result[void, string
   when defined(lcnTestHooks):
     writesBegun += 1
     delayFlushes()
-    if refusedWrites.load:
+    if refusedWrites.load and writesBegun.load > refusedAfter.load:
       return err("a test refuses the write of " & path)
   when defined(posix):
     let fd =

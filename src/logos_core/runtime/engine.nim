@@ -112,6 +112,12 @@
 ## to observers, and an answer that would carry one waits as well. Then each is
 ## exposed on its own, in the order of the commits.
 ##
+## [IMPL-DECISION G1431] So do they outside a shutdown, and there the changes that
+## permit something share that write too: a start, the decision about it and the
+## Loader's answer that makes an instance `ready` are put aside (`putAside`) and
+## handled together at the end of the pass (`passEnd`). Until then the instance is as if
+## the message had not come. What such a change permits begins after the write.
+##
 ## Not yet built: the other Runtime Control methods, Runtime Control
 ## subscriptions (G178), remote Runtimes, and persistence of routes.
 
@@ -226,6 +232,9 @@ type
       ## (`adoptRealization`); until then the ends of its binding's
       ## subscriptions wait in `ends`
     ends: seq[(uint64, ErrorCode)]
+    firstSolo: bool
+      ## [G1431] the first one in a Module Host of its own: `soloHosted` was written
+      ## with its acceptance
     selected: Opt[ValueRecord]
       ## [I87] the configuration record selected before the attempt was
       ## accepted, borrowed from the instance's state until `beginAttempt`
@@ -288,9 +297,32 @@ type
     reply: ReplyChannel
     given: Reply
 
+  Accepted = proc(refused: Opt[EngineError]) {.closure, gcsafe, raises: [].}
+    ## [G1431] What an accepting change permits, or what its refusal asks for.
+
+  Aside = proc() {.closure, gcsafe, raises: [].}
+    ## [G1431] A message put aside until the end of the pass.
+
+  OutcomeTurn = enum
+    ## [IMPL-DECISION G1431] The order in which what follows from accepting changes
+    ## happens, whichever write held them: the attempts begin first, then what is `ready`
+    ## now takes its place, and the starts, which look at the other instances when they
+    ## ask for their decisions, are last. So nothing is judged while an instance's
+    ## accepted change is written but has not begun.
+    otAttempt
+    otReady
+    otOther
+
   WaitingChange = object ## [G1397] A change that waits for a shared state write.
     inst: Inst
     view: InstanceView ## as that change left the instance
+    stored: Opt[StoredInstance]
+      ## [G1431] the same for the store, outside a shutdown: what a write takes that
+      ## comes before the next change of the instance
+    accepts: Accepted
+      ## [G1431] nil for a change that only follows (`commit`); otherwise a failed write
+      ## takes the instance back to `saved`
+    saved: Saved
 
   Inst = ref object
     id: string
@@ -339,6 +371,13 @@ type
     awaitsWrite: bool
       ## [G1397] its changes wait for a shared write (`State.waiting`), which has
       ## not failed: they are `pending` only until that write
+    accepting: bool
+      ## [G1431] one of them is an accepting change: what comes next for the instance
+      ## waits for its outcome
+    toBegin: bool
+      ## [G1431] such a change is written, or refused, and its outcome comes next
+      ## (`State.outcomes`)
+    turns: int ## [G1431] the lifecycle requests for it that are put aside
     owedAnswers: seq[OwedAnswer] ## [G1397] given after that write, or refused
     pendingExec: PendingExec
       ## [I85] an accepted start or recovery waiting for its execution decision
@@ -457,6 +496,7 @@ type
     current: string
     provider: bool
     pending: bool
+    soloHosted: bool
 
   InvKind = LogosNSRuntimeControlInventoryCollectionKind
 
@@ -860,8 +900,20 @@ type
       ## [G1397] those with a change held back, in the order of each one's last
     waiting: seq[WaitingChange]
       ## [G1397] the changes that the next shared write covers, as committed
+    storedAs: Opt[StoredInstance]
+      ## [G1431] what the write that runs takes for this instance (`writeEarlier`)
     writeOwed: bool ## [G1397] a shared write is due: for `waiting`, or pruned locks
-    writeOwedSince: MonoTime
+    writeOwedSince: MonoTime ## or since when the oldest message is put aside
+    inPass: bool ## [G1431] the Runtime thread handles its messages (`runtimeLoop`)
+    aside: seq[Aside] ## [G1431] the messages put aside in this pass, as they came
+    together: bool ## [G1431] accepting changes are being gathered for one write
+    outcomes: array[
+      OutcomeTurn, seq[tuple[inst: Inst, accepts: Accepted, refused: Opt[EngineError]]]
+    ] ## [G1431] of the accepting changes written or refused, not yet acted on
+    asideGroups: HashSet[string]
+      ## [G1431] the host groups that one of the gathered starts joins
+    when defined(lcnTestHooks):
+      stored: Table[string, StoredInstance] ## [G1431] as the last write left them
     shutdownWrites: int ## [G1397] state writes since the shutdown began
     shutdownWriteTime: Duration ## how long they took together
     nextStoreTry: MonoTime
@@ -2802,6 +2854,31 @@ proc releaseCallers(st: State, x: Inst) =
 
 # Commits --------------------------------------------------------------------------
 
+func storedForm(x: Inst): StoredInstance =
+  ## `x` as the store keeps it.
+  result = StoredInstance(
+    instance: x.id,
+    providerId: x.providerId,
+    created: x.created,
+    record: x.record,
+    state: x.state,
+    failure: x.failure,
+    revision: x.revision,
+    intent: x.intent,
+    packagePin: x.packagePin,
+    packageSelection: x.packageSelection,
+    groupLocks: x.groupLocks,
+    groupHosted: x.groupHosted,
+    soloHosted: x.soloHosted,
+  )
+  if x.intent == inRequested:
+    result.intentRevision = x.intentRevision
+    result.origin = x.intentOrigin
+    result.startReceipt = x.startReceipt
+  if x.state == msStopping:
+    # [G357] so a stop completed at the next open keeps it (l.3613)
+    result.enforced = x.enforced
+
 proc snapshot(st: State): Snapshot =
   ## The persistent state as it is now (store.cddl).
   result = Snapshot(
@@ -2810,29 +2887,10 @@ proc snapshot(st: State): Snapshot =
     completedShutdown: st.completedShutdown,
   )
   for x in st.instances.values:
-    var s = StoredInstance(
-      instance: x.id,
-      providerId: x.providerId,
-      created: x.created,
-      record: x.record,
-      state: x.state,
-      failure: x.failure,
-      revision: x.revision,
-      intent: x.intent,
-      packagePin: x.packagePin,
-      packageSelection: x.packageSelection,
-      groupLocks: x.groupLocks,
-      groupHosted: x.groupHosted,
-      soloHosted: x.soloHosted,
-    )
-    if x.intent == inRequested:
-      s.intentRevision = x.intentRevision
-      s.origin = x.intentOrigin
-      s.startReceipt = x.startReceipt
-    if x.state == msStopping:
-      # [G357] so a stop completed at the next open keeps it (l.3613)
-      s.enforced = x.enforced
-    result.instances.add(s)
+    if st.storedAs.isSome and st.storedAs.get.instance == x.id:
+      result.instances.add(st.storedAs.get)
+    else:
+      result.instances.add(x.storedForm)
   for id, assignment in st.tombstones:
     result.retired.add(
       RetiredId(
@@ -2843,15 +2901,56 @@ proc snapshot(st: State): Snapshot =
     )
   result.createKeys = st.createKeys
 
+when defined(lcnTestHooks):
+  proc checkStoredForTests(st: State, snap: Snapshot, isWritten: bool) =
+    ## [G1431] In every test: outside a shutdown each execution revision is on the disk
+    ## by itself, so a write takes an instance on by one revision at most, and none away
+    ## whose change still waits. Not so after a write that failed: the next one covers what
+    ## was held back (I82).
+    if isWritten and not st.shuttingDown and not st.storeFailed:
+      for c in st.waiting:
+        doAssert st.instances.getOrDefault(c.inst.id) == c.inst,
+          "one write takes " & c.inst.id & " away and its last change with it"
+      for s in snap.instances:
+        let before = st.stored.getOrDefault(s.instance, s).revision
+        doAssert s.revision <= before + 1,
+          "one write takes " & s.instance & " from revision " & $before & " to " &
+            $s.revision
+    if isWritten:
+      st.stored.clear()
+      for s in snap.instances:
+        st.stored[s.instance] = s
+
+  proc checkOwnedForTests(st: State, x: Inst, a: Attempt) =
+    ## [SPEC RUNTIME l.3945] In every test: the store names what must be cleaned up after
+    ## the attempt `a`, before its realization is requested.
+    if not st.store.isPersistent:
+      return
+    let s = st.stored.getOrDefault(x.id)
+    var owned = s.instance == x.id and s.state == msLoaded and s.revision == x.revision
+    if x.record.strategy == stHostedDynamic and st.shared.hosts != nil:
+      owned =
+        owned and
+        (if a.hostGroup.isSome: a.groupLockName in s.groupLocks
+        else: s.soloHosted)
+    doAssert owned, "the realization of " & x.id & " is requested before it is stored"
+    st.shared.ownedSeenForTests += 1
+
 proc persist(st: State): Result[void, string] =
   if not st.store.isPersistent:
     return ok()
   let began = getMonoTime()
-  result = st.store.write(st.snapshot())
+  let snap = st.snapshot()
+  result = st.store.write(snap)
+  when defined(lcnTestHooks):
+    st.checkStoredForTests(snap, result.isOk)
   inc st.shutdownWrites
   st.shutdownWriteTime += getMonoTime() - began
 
 proc settleWaiting(st: State, isWritten: bool) {.gcsafe.}
+proc beforeAccepted(st: State, x: Inst) {.gcsafe.}
+proc afterAccepted(st: State, x: Inst) {.gcsafe.}
+proc restore(x: Inst, s: Saved) {.gcsafe.}
 
 proc storeFailure(st: State, error: string) =
   ## [IMPL] Changes are held back until a write succeeds (I82).
@@ -2861,8 +2960,28 @@ proc storeFailure(st: State, error: string) =
   st.nextStoreTry = getMonoTime() + StoreRetry
   st.settleWaiting(isWritten = false)
 
+when defined(lcnTestHooks):
+  var exposedTo: File
+
+  proc logExposedForTests*(path: string) =
+    ## [G1431] From now on each change is a line of `path` at the moment when it is
+    ## exposed, for a test that ends the process at any point. Before the first engine.
+    doAssert exposedTo.open(path, fmAppend)
+
+  proc noteExposedForTests(v: InstanceView) =
+    if exposedTo != nil:
+      try:
+        exposedTo.write(
+          v.instance & " " & $v.execution.revision & " " & $ord(v.state) & "\n"
+        )
+        exposedTo.flushFile()
+      except IOError:
+        discard
+
 proc expose(st: State, x: Inst, v: InstanceView) =
   ## The change that left `x` as `v` joins the ordered log (§9.1 l.1748).
+  when defined(lcnTestHooks):
+    noteExposedForTests(v)
   # [G1397] A later change of `x` may still wait for its own turn.
   x.pending = v.execution.revision != x.revision
   if st.store.isPersistent:
@@ -2887,19 +3006,45 @@ proc settleWaiting(st: State, isWritten: bool) =
   ## one: whichever write it was, as each holds the whole state. Written, they are
   ## exposed one by one, in the order of their commits, and the answers put aside
   ## are given. Otherwise they are held back as after any failed write, and those
-  ## answers are MODULE_ERROR (I82).
+  ## answers are MODULE_ERROR (I82). [G1431] A change that accepts is undone then, not
+  ## held back. What it permits, or its refusal, follows in `actOnOutcomes`.
   st.writeOwed = false
   let waiting = move st.waiting
   when defined(lcnTestHooks):
     if isWritten and waiting.len > st.shared.mostSharedForTests.load:
       st.shared.mostSharedForTests.store(waiting.len)
+  if not isWritten:
+    # [G1431] The latest first, so that each is as it was before all of them.
+    for i in countdown(waiting.high, 0):
+      if waiting[i].accepts != nil:
+        waiting[i].inst.restore(waiting[i].saved)
   for c in waiting:
     c.inst.awaitsWrite = false
-    if not isWritten:
+    c.inst.accepting = false
+    if not isWritten and c.accepts == nil:
       st.holdBack(c.inst)
   if isWritten:
     for c in waiting:
-      st.expose(c.inst, c.view)
+      if c.accepts == nil:
+        st.expose(c.inst, c.view)
+      else:
+        st.beforeAccepted(c.inst)
+        st.expose(c.inst, c.view)
+        st.afterAccepted(c.inst)
+  let refused =
+    if isWritten:
+      Opt.none(EngineError)
+    else:
+      Opt.some(engineError(ecModule, NotPersisted))
+  for c in waiting:
+    if c.accepts != nil:
+      c.inst.toBegin = true
+      let turn =
+        case c.view.state
+        of msLoaded: otAttempt
+        of msReady: otReady
+        of msUnloaded, msStopping, msError: otOther
+      st.outcomes[turn].add((c.inst, c.accepts, refused))
   for c in waiting:
     let owed = move c.inst.owedAnswers
     for a in owed:
@@ -2926,17 +3071,68 @@ proc written(st: State, x: Inst) =
     st.expose(x, x.view)
 
 func sharesWrites(st: State): bool =
-  ## [IMPL-DECISION G1397] Whether the changes committed in one pass of the
-  ## Runtime thread share one state write: while a shutdown runs, never else.
-  st.shuttingDown and not st.shutdownDone and st.store.isPersistent
+  ## [IMPL-DECISION G1397, G1431] Whether the changes committed in one pass of the
+  ## Runtime thread share one state write: always, but for what happens before the first
+  ## pass and after a completed shutdown.
+  st.inPass and not st.shutdownDone and st.store.isPersistent
+
+func putsAside(st: State): bool =
+  ## [IMPL-DECISION G1431] Whether a message that permits something waits for the end of
+  ## the pass. Never in a shutdown, which starts nothing.
+  st.sharesWrites and not st.shuttingDown and not st.together
+
+proc owedFromNow(st: State) =
+  ## The bound (`SharedWriteBound`) runs from the oldest change or message that waits.
+  if st.writeOwed or st.aside.len > 0:
+    return
+  st.writeOwedSince = getMonoTime()
+  when defined(lcnTestHooks):
+    if st.boundOffForTests:
+      st.writeOwedSince = st.writeOwedSince + HoldLimitForTests
 
 proc oweWrite(st: State) =
-  if not st.writeOwed:
-    st.writeOwed = true
-    st.writeOwedSince = getMonoTime()
-    when defined(lcnTestHooks):
-      if st.boundOffForTests:
-        st.writeOwedSince = st.writeOwedSince + HoldLimitForTests
+  st.owedFromNow()
+  st.writeOwed = true
+
+proc putAside(st: State, message: Aside) =
+  ## [IMPL-DECISION G1431] `message` is handled at the end of the pass, with the others
+  ## put aside and in the order they came. It must judge everything again then: other
+  ## messages are handled first.
+  st.owedFromNow()
+  st.aside.add(message)
+
+func isTaking(x: Inst): bool =
+  ## [G1431] `ready` is written and exposed, and its own turn, in which it takes the
+  ## attempt's services, comes next.
+  x.state == msReady and x.services.isNil and x.attempt != nil
+
+func isAccepting(x: Inst): bool =
+  ## [G1431] An accepting change of `x` waits for its write, or for what follows from it.
+  x.accepting or x.toBegin
+
+func awaitsTurn(st: State, x: Inst): bool =
+  ## [IMPL-DECISION G1431] Whether a lifecycle request for `x` cannot be handled yet: an
+  ## earlier one is put aside, or what it did is not written. So the requests for one
+  ## instance keep their order: a stop never overtakes the start before it.
+  x.isAccepting or (x.turns > 0 and st.putsAside)
+
+proc takeTurn(st: State, x: Inst, handler: Aside) =
+  ## [IMPL-DECISION G1431] A lifecycle request for `x` is put aside: `handler` handles it
+  ## from the top, with the decisions that the operation has. If the authority or its
+  ## answers changed meanwhile, they are obtained again (CAP-0343).
+  let op = st.op
+  let at = (st.gen, st.invalidations)
+  inc x.turns
+  st.putAside(
+    proc() =
+      dec x.turns
+      if op != nil and at != (st.gen, st.invalidations):
+        op.decided.clear()
+      let other = st.op
+      st.op = op
+      handler()
+      st.op = other
+  )
 
 proc writeShared(st: State) =
   ## [G1397] The state write of a pass, if one is due.
@@ -2949,6 +3145,20 @@ proc writeShared(st: State) =
     st.storeFailure(w.error)
   else:
     st.writeOwed = false # only pruned locks, as `locksPruned` alone
+
+proc writeEarlier(st: State, x: Inst): bool =
+  ## [IMPL-DECISION G1431; SPEC RUNTIME l.3668] `x` changes again while its change before
+  ## waits for a write. Outside a shutdown that one is written first, with `x` as it left
+  ## it, so that each revision is on the disk with its own state. True when that was done.
+  if not x.awaitsWrite or st.shuttingDown:
+    return false
+  for i in countdown(st.waiting.high, 0):
+    if st.waiting[i].inst == x:
+      st.storedAs = st.waiting[i].stored
+      break
+  st.writeShared()
+  st.storedAs.reset()
+  not st.storeFailed
 
 proc locksPruned(st: State) =
   ## Group locks left the record of an instance: written, now or with what else
@@ -3037,8 +3247,8 @@ proc commit(st: State, x: Inst) =
   ## routes that depend on the instance follow it and its callers are
   ## released, at once (withdrawal never waits for a write, l.3371); then the
   ## store is written, then the change is exposed. When the write fails the
-  ## change is held back (I82). [G1397] During a shutdown the write is the one
-  ## that all changes of the pass share (`writeShared`).
+  ## change is held back (I82). [G1397, G1431] The write is the one that all changes of
+  ## the pass share (`writeShared`).
   inc x.revision
   st.stepCommitted.incl(x.id)
   when defined(lcnTestHooks):
@@ -3051,7 +3261,20 @@ proc commit(st: State, x: Inst) =
     st.releaseCallers(x)
     st.endRcSubs(x)
   if st.sharesWrites:
-    st.waiting.add(WaitingChange(inst: x, view: x.view))
+    when defined(lcnTestHooks):
+      doAssert not x.accepting, "a change of " & x.id & " follows one not yet accepted"
+    discard st.writeEarlier(x)
+    st.waiting.add(
+      WaitingChange(
+        inst: x,
+        view: x.view,
+        stored:
+          if st.shuttingDown:
+            Opt.none(StoredInstance)
+          else:
+            Opt.some(x.storedForm),
+      )
+    )
     x.awaitsWrite = true
     st.oweWrite()
     return
@@ -3075,6 +3298,7 @@ func save(x: Inst): Saved =
     current: x.current,
     provider: x.provider,
     pending: x.pending,
+    soloHosted: x.soloHosted,
   )
 
 proc restore(x: Inst, s: Saved) =
@@ -3089,6 +3313,7 @@ proc restore(x: Inst, s: Saved) =
   x.current = s.current
   x.provider = s.provider
   x.pending = s.pending
+  x.soloHosted = s.soloHosted
 
 const Exhausted = "the execution revision is exhausted"
 
@@ -3096,6 +3321,22 @@ func exhausted(st: State, revision: uint64): bool =
   ## [SPEC RUNTIME l.3371; IMPL] This start's accepting commits for the
   ## instance reached the budget (I82).
   (revision and RevisionMask) >= st.budget
+
+proc beforeAccepted(st: State, x: Inst) =
+  ## An accepting change is written and about to be exposed.
+  st.stepCommitted.incl(x.id)
+  when defined(lcnTestHooks):
+    st.tableCheck(x)
+  if x.state != msStopping:
+    x.stopDeadline = Opt.none(MonoTime)
+  if x.state notin {msLoaded, msReady}:
+    st.endRcSubs(x) # [G178] before the change is exposed
+
+proc afterAccepted(st: State, x: Inst) =
+  ## It is exposed.
+  st.routesFollow(x)
+  if x.state notin {msLoaded, msReady}:
+    st.releaseCallers(x)
 
 proc accept(st: State, x: Inst, saved: Saved, exempt = false): Opt[EngineError] =
   ## [SPEC RUNTIME §9.3 l.3369, l.3371; IMPL] Records a change that accepts an
@@ -3107,23 +3348,72 @@ proc accept(st: State, x: Inst, saved: Saved, exempt = false): Opt[EngineError] 
     return Opt.some(engineError(ecModule, Exhausted))
   inc x.revision
   x.pending = true
+  var saved = saved
+  if st.writeEarlier(x):
+    saved.pending = false
   let w = st.persist()
   if w.isErr:
     x.restore(saved)
     st.storeFailure(w.error)
     return Opt.some(engineError(ecModule, NotPersisted))
-  st.stepCommitted.incl(x.id)
-  when defined(lcnTestHooks):
-    st.tableCheck(x)
-  if x.state != msStopping:
-    x.stopDeadline = Opt.none(MonoTime)
-  if x.state notin {msLoaded, msReady}:
-    st.endRcSubs(x) # [G178] before the change is exposed
+  st.beforeAccepted(x)
   st.written(x)
-  st.routesFollow(x)
-  if x.state notin {msLoaded, msReady}:
-    st.releaseCallers(x)
+  st.afterAccepted(x)
   Opt.none(EngineError)
+
+proc acceptThen(st: State, x: Inst, saved: Saved, exempt: bool, accepts: Accepted) =
+  ## [IMPL-DECISION G1431; SPEC RUNTIME l.3668, l.3670] `accept`, and then `accepts` with
+  ## its refusal, if any. While changes are gathered (`together`) both come after the
+  ## write that they share: nothing that this change permits happens before, and the
+  ## caller does nothing more.
+  if not st.together:
+    accepts(st.accept(x, saved, exempt))
+    return
+  if not exempt and st.exhausted(saved.revision):
+    x.restore(saved)
+    accepts(Opt.some(engineError(ecModule, Exhausted)))
+    return
+  inc x.revision
+  x.pending = true
+  var saved = saved
+  if st.writeEarlier(x):
+    saved.pending = false
+  x.awaitsWrite = true
+  x.accepting = true
+  st.waiting.add(WaitingChange(inst: x, view: x.view, accepts: accepts, saved: saved))
+  st.oweWrite()
+
+func hasOutcomes(st: State): bool =
+  for turn in OutcomeTurn:
+    if st.outcomes[turn].len > 0:
+      return true
+
+proc actOnOutcomes(st: State) =
+  ## [G1431] After a shared write: what each accepting change permits begins, or its
+  ## refusal is answered, in the order of `OutcomeTurn`. One of them may call this again,
+  ## for those after it.
+  while true:
+    var turn = otAttempt
+    while st.outcomes[turn].len == 0:
+      if turn == high(OutcomeTurn):
+        return
+      inc turn
+    let (x, accepts, refused) = st.outcomes[turn][0]
+    st.outcomes[turn].delete(0)
+    x.toBegin = false
+    when defined(lcnTestHooks):
+      if turn == otOther:
+        for y in st.instances.values:
+          doAssert not (y.toBegin and y.state in {msLoaded, msReady}),
+            "[G1431] " & x.id & " is judged before " & y.id & " has begun"
+    accepts(refused)
+
+proc writeGathered(st: State) =
+  ## [G1431] The write that the gathered changes share, and what follows from it.
+  st.together = false
+  st.asideGroups.clear()
+  st.writeShared()
+  st.actOnOutcomes()
 
 # Module configuration (step 9; DECISIONS I87) --------------------------------------
 
@@ -3158,6 +3448,8 @@ proc persistConfig(st: State, x: Inst, next: ConfigState): Opt[EngineError] =
   ## [SPEC CONFIG §3 l.94; I87] A revision change of `x`'s configuration:
   ## written to its `cfg` side record before it is exposed, then taken and
   ## published. On a failed write nothing changes: MODULE_ERROR.
+  if x.awaitsWrite:
+    st.writeShared() # [G1431] a change of the instance before it is exposed before it
   let bytes = configBytes(next).valueOr:
     return Opt.some(engineError(ecModule, "the configuration state cannot be encoded"))
   st.store.putSide(ConfigSide, x.id, bytes).isOkOr:
@@ -3195,6 +3487,8 @@ proc persistSettings(st: State, x: Inst, next: SettingsState): Opt[EngineError] 
   ## [SPEC RUNTIME l.2514; I93] A settings change of `x`: written to its `prm`
   ## side record before it is exposed (RUN-0477), then taken and published.
   ## On a failed write nothing changes: MODULE_ERROR.
+  if x.awaitsWrite:
+    st.writeShared() # [G1431] as in `persistConfig`
   let bytes = prmBytes(next).valueOr:
     return Opt.some(engineError(ecModule, "the permission settings cannot be encoded"))
   st.store.putSide(PrmSide, x.id, bytes).isOkOr:
@@ -4421,19 +4715,25 @@ proc promote(st: State, a: Attempt) {.gcsafe.} =
   let saved = x.save
   x.provider = a.provides
   x.state = msReady
-  if st.accept(x, saved, exempt = true).isSome:
-    a.phase = apReadyPending
-    return
-  x.services = a.services
-  a.services = nil
-  # [G1129-G1131; C2-C2] Both endpoints must be post-`initialized` (`Ready`)
-  # before any `lcn.carrier_channel_open` frame is sent.
-  st.openHostChannelsForReady(x)
-  # [SPEC RUNTIME l.1595-1596] A Capability Authority is bound before its
-  # start is answered.
-  st.checkBinding()
-  st.checkSystemBinding()
-  st.finishAttempt(a)
+  st.acceptThen(
+    x,
+    saved,
+    exempt = true,
+    proc(refused: Opt[EngineError]) =
+      if refused.isSome:
+        a.phase = apReadyPending
+        return
+      x.services = a.services
+      a.services = nil
+      # [G1129-G1131; C2-C2] Both endpoints must be post-`initialized` (`Ready`)
+      # before any `lcn.carrier_channel_open` frame is sent.
+      st.openHostChannelsForReady(x)
+      # [SPEC RUNTIME l.1595-1596] A Capability Authority is bound before its
+      # start is answered.
+      st.checkBinding()
+      st.checkSystemBinding()
+      st.finishAttempt(a),
+  )
 
 proc abandon(st: State, a: Attempt) =
   ## [IMPL] An attempt whose `ready` was never written can no longer make the
@@ -4480,7 +4780,11 @@ proc prerequisites(st: State, x: Inst): Prerequisites =
   for (pre, dep) in st.cfg.ordering:
     if dep == x.id:
       let p = st.instances.getOrDefault(pre)
-      if p.isNil or (p.state != msReady and (p.state != msLoaded or p.attempt.isNil)):
+      if p.isNil or (
+        p.state != msReady and
+        # [G1431] While its acceptance is being written, its attempt is to come.
+        (p.state != msLoaded or (p.attempt.isNil and not p.isAccepting))
+      ):
         return prBlocked
       if p.state != msReady:
         result = prWaiting
@@ -5634,7 +5938,7 @@ proc checkBinding(st: State) {.gcsafe.} =
         x.enforced.isNone,
     )
   if st.caInst.isNil and not st.shuttingDown and x != nil and x.state == msReady and
-      not x.pending:
+      not x.pending and not x.isTaking:
     let refused = st.bindingRefusal(x)
     if refused.len == 0:
       inc st.gen # [CAP-0344] fresh for each establishment
@@ -6154,6 +6458,10 @@ proc membersAnswered(st: State, pe: PendingExec, answers: openArray[AuthzAnswer]
     else:
       st.stopForAuthority(y, fkAuthorityRevoked)
 
+func ranOut(a: AuthzAnswer, wall: uint64): bool =
+  ## [CAP-0260, CAP-0342] The decision's validity has ended.
+  a.validUntil.isSome and wall >= a.validUntil.get
+
 proc askAgain(st: State, x: Inst, pe: PendingExec) =
   ## [AMEND RUNTIME §5.3; CAP-0343; G1477] One of the answers came before a change of the
   ## authority or of the definition, and another after it: none of them is used.
@@ -6161,7 +6469,11 @@ proc askAgain(st: State, x: Inst, pe: PendingExec) =
     return
   inc pe.decidedAgain
   if pe.decidedAgain >= MaxPasses:
-    const why = "the decisions on the members of its host group kept going stale"
+    let why =
+      if pe.present.len > 0:
+        "the decisions on the members of its host group kept going stale"
+      else:
+        "the execution decision kept going stale"
     x.pendingExec = nil
     st.blockedBy(x, fkOther, why)
     pe.answerExec(ecNotReady, why)
@@ -6190,10 +6502,36 @@ proc moveGroup(st: State, x: Inst, pe: PendingExec, cur: HostGroupDef) =
     # present member without an authorization, and nothing waited since.
     y.exec.get.request.groupDefRev = cur.revision
 
-proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
+proc beginAccepted(
+  st: State,
+  x: Inst,
+  pe: PendingExec,
+  at: Attempt,
+  effectiveAnswer: AuthzAnswer,
+  useGroup, newcomer: bool,
+) {.gcsafe.}
+
+proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) {.gcsafe.} =
   ## [SPEC RUNTIME §3.6, §9.3; C17; AMEND RUNTIME §5.3; C3-C2, C3-C3] The
   ## execution decision for an accepted start or recovery.
   if pe.cancelled or x.pendingExec != pe:
+    return
+  if x.isAccepting or (st.putsAside and a.allows) or
+      (st.together and pe.hostGroup in st.asideGroups):
+    # [IMPL-DECISION G1431] Its turn is at the end of the pass. The answers, those about
+    # the group's present members too, are used only if they would still be given then
+    # (CAP-0260, CAP-0342, CAP-0343).
+    let at = (st.gen, st.invalidations)
+    st.putAside(
+      proc() =
+        if st.shuttingDown:
+          st.cancelExec(x, pe)
+        elif at != (st.gen, st.invalidations) or a.ranOut(st.wallNow) or
+            pe.present.anyIt(it.allowed and it.answer.ranOut(st.wallNow)):
+          st.askAgain(x, pe)
+        else:
+          st.executeDecided(x, pe, a)
+    )
     return
   x.pendingExec = nil
   if st.profiled and x.settings.revision != pe.settingsRevision:
@@ -6356,16 +6694,41 @@ proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) =
     at.groupDefRev = pe.groupDefRev
     at.groupDefSnapshot = pe.groupDefSnapshot
     at.groupControls = pe.groupDefSnapshot.controls
+    if st.together:
+      # [G1431] The next one that joins it is judged by what this one makes of it.
+      st.asideGroups.incl(pe.hostGroup)
+  elif x.record.strategy == stHostedDynamic and st.shared.hosts != nil and
+      not x.soloHosted:
+    # [IMPL-DECISION G1431] Written with the acceptance, so before its host starts.
+    x.soloHosted = true
+    at.firstSolo = true
   x.current = at.token
   x.state = msLoaded
   x.failure = Opt.none(Failure)
   x.enforced = Opt.none(Failure)
   x.provider = false
-  let refused = st.accept(x, saved)
-  if refused.isSome:
-    for w in waiters:
-      w.reply.answerError(refused.get.code, refused.get.message)
-    return
+  let answer = effectiveAnswer
+  st.acceptThen(
+    x,
+    saved,
+    exempt = false,
+    proc(refused: Opt[EngineError]) =
+      if refused.isSome:
+        for w in waiters:
+          w.reply.answerError(refused.get.code, refused.get.message)
+        return
+      st.beginAccepted(x, pe, at, answer, useGroup, newcomer),
+  )
+
+proc beginAccepted(
+    st: State,
+    x: Inst,
+    pe: PendingExec,
+    at: Attempt,
+    effectiveAnswer: AuthzAnswer,
+    useGroup, newcomer: bool,
+) =
+  ## The accepted attempt `at` begins: its acceptance is written.
   if useGroup:
     if newcomer:
       st.moveGroup(x, pe, pe.groupDefSnapshot)
@@ -6895,7 +7258,7 @@ template requireReady(st: State, q: Request) =
     q.reply.answerError(notReady.get.code, notReady.get.message)
     return
 
-proc start(st: State, q: Request) =
+proc start(st: State, q: Request) {.gcsafe.} =
   ## [SPEC RUNTIME §9.1, §9.3 start_module; §3.6] Replies once the attempt
   ## is ready or failed, or once its deadline passed. [SPEC RUNTIME
   ## l.1826-1833] The target and the revision (`lookup`, steps 4 and 5), the
@@ -6903,6 +7266,13 @@ proc start(st: State, q: Request) =
   ## success passes, a view or a join included.
   let x = st.lookup(q, "start_module").valueOr:
     q.answerFailure(error)
+    return
+  if st.awaitsTurn(x):
+    st.takeTurn(
+      x,
+      proc() =
+        st.start(q),
+    )
     return
   case x.state
   of msLoaded, msReady:
@@ -6936,6 +7306,13 @@ proc start(st: State, q: Request) =
     q.reply.answerError(ecModule, Exhausted)
     return
   st.requireReady(q)
+  if st.putsAside:
+    st.takeTurn(
+      x,
+      proc() =
+        st.start(q),
+    )
+    return
   # [SPEC RUNTIME §9.3 l.3512-3515] Acceptance establishes `requested` intent
   # with this origin, before execution authorization or startup.
   let saved = x.save
@@ -6947,11 +7324,20 @@ proc start(st: State, q: Request) =
       Opt.some(StartReceipt(consumer: q.origin.instance, key: q.requestKey.get))
   else:
     x.startReceipt = Opt.none(StartReceipt)
-  let refused = st.accept(x, saved)
-  if refused.isSome:
-    q.reply.answerError(refused.get.code, refused.get.message)
-    return
-  st.execute(x, q.reply, q.origin.instance)
+  let op = st.op
+  st.acceptThen(
+    x,
+    saved,
+    exempt = false,
+    proc(refused: Opt[EngineError]) =
+      if refused.isSome:
+        q.reply.answerError(refused.get.code, refused.get.message)
+        return
+      let other = st.op
+      st.op = op
+      st.execute(x, q.reply, q.origin.instance)
+      st.op = other,
+  )
 
 proc transferredMissing(st: State, x: Inst): Opt[string] {.gcsafe.}
 
@@ -7185,7 +7571,9 @@ proc realizeThroughLoader(st: State, a: Attempt) =
       for i in 0 ..< groupLockLen:
         groupLockBuf[i] = lockName[i]
     else:
-      if x.soloHosted:
+      if a.firstSolo:
+        discard # written with the acceptance [G1431]
+      elif x.soloHosted:
         st.sayLockMissing("of " & x.id, lockName(x.id))
       else:
         x.soloHosted = true
@@ -7337,6 +7725,8 @@ proc realizeThroughLoader(st: State, a: Attempt) =
   ).isOkOr:
     st.diagnose("the private handoff of " & x.id & " cannot be placed: " & error)
     fail("the private handoff cannot be placed")
+  when defined(lcnTestHooks):
+    st.checkOwnedForTests(x, a)
   a.phase = apRealize
   a.ticket = newTicket()
   let held = cast[Host](host)
@@ -7448,6 +7838,10 @@ proc stopInstance(
   ## it get the view after the stop, or NOT_READY at shutdown. An
   ## `enforcement` stop (`stopForAuthority`) keeps intent, as a shutdown stop
   ## does, and has the stop deadline of an explicit one.
+  if x.accepting or st.hasOutcomes:
+    # [G1431] A stop ends what has begun: accepted changes are written, and begin, first.
+    st.writeShared()
+    st.actOnOutcomes()
   if x.state != msStopping:
     # Read before the authorization ends; a later stop of a `stopping` one
     # keeps what its first stop recorded.
@@ -7554,11 +7948,18 @@ proc stopInstance(
   if reply != nil:
     x.stopWaiters.add(StopWaiter(reply: reply, origin: origin))
 
-proc stop(st: State, q: Request) =
+proc stop(st: State, q: Request) {.gcsafe.} =
   ## [SPEC RUNTIME §9.1, §9.3 stop_module; l.1826-1833] The target and the
   ## revision, the Loader's row, then readiness.
   let x = st.lookup(q, "stop_module").valueOr:
     q.answerFailure(error)
+    return
+  if st.awaitsTurn(x):
+    st.takeTurn(
+      x,
+      proc() =
+        st.stop(q),
+    )
     return
   if st.isLoader(x) and st.loaderOwns():
     # [plan §2.10 (K5, decision 5); RUNTIME l.3428-3434 by analogy] Not while
@@ -7578,7 +7979,7 @@ proc stop(st: State, q: Request) =
     return
   st.stopInstance(x, q.reply, keepIntent = false, q.origin.instance)
 
-proc recover(st: State, q: Request) =
+proc recover(st: State, q: Request) {.gcsafe.} =
   ## [SPEC RUNTIME §9.3 recover_module, l.3402-3409; §10.1] A new attempt for
   ## retained `requested` intent, its origin and its record unchanged, once
   ## the earlier realization is cleaned. Execution is authorized for the
@@ -7591,6 +7992,13 @@ proc recover(st: State, q: Request) =
     return
   let x = st.lookup(q, "recover_module").valueOr:
     q.answerFailure(error)
+    return
+  if st.awaitsTurn(x):
+    st.takeTurn(
+      x,
+      proc() =
+        st.recover(q),
+    )
     return
   if x.intent != inRequested:
     # [SPEC RUNTIME l.3403, l.1809] after an explicit stop (l.3652) or before
@@ -7689,7 +8097,9 @@ proc retireMutation(st: State, y: Inst): RetireUndo =
   ## state assignment) is kept as a tombstone with the state assignment it
   ## reserves, and its `create_module` keys are dropped (RUN-1028). Nothing is
   ## transferred: a state transfer (I96) migrates the preserved storage
-  ## afterwards, under its own entry.
+  ## afterwards, under its own entry. [G1431] A change of the instance that waits for its
+  ## write is written first, as before any other change of it.
+  discard st.writeEarlier(y)
   # [Nim drafts 70, 80] `var` copies: a `let` copy of a seq aliases the
   # original under refc, and the rollback would restore nothing.
   var instances = st.instances
@@ -7908,23 +8318,33 @@ proc createInst(
     # retirement, in the write that creates its replacement. Its intent goes
     # with its record, so no intent revision is owed (l.3368).
     undo = Opt.some(st.retireMutation(retiring))
-  let refused = st.accept(x, x.save)
-  if refused.isSome:
-    if undo.isSome:
-      st.undoRetire(undo.get)
-    st.instances.del(id)
-    st.dropFacts(x)
-    if key.isSome:
-      st.createKeys.setLen(st.createKeys.len - 1)
-    if x.configurable:
-      discard st.store.deleteSide(ConfigSide, id)
-      x.config.release()
-    if st.profiled:
-      discard st.store.deleteSide(PrmSide, id)
-    return err(refused.get)
-  if x.configurable and x.config.revision > 0:
-    # [SPEC CONFIG l.335-336] The source's staging, after the creation.
-    st.publishConfig(x)
+  var failed = Opt.none(EngineError)
+  let hasKey = key.isSome
+  st.acceptThen(
+    x,
+    x.save,
+    exempt = false,
+    proc(refused: Opt[EngineError]) =
+      if refused.isSome:
+        failed = refused
+        if undo.isSome:
+          st.undoRetire(undo.get)
+        st.instances.del(id)
+        st.dropFacts(x)
+        if hasKey:
+          st.createKeys.setLen(st.createKeys.len - 1)
+        if x.configurable:
+          discard st.store.deleteSide(ConfigSide, id)
+          x.config.release()
+        if st.profiled:
+          discard st.store.deleteSide(PrmSide, id)
+      elif x.configurable and x.config.revision > 0:
+        # [SPEC CONFIG l.335-336] The source's staging, after the creation.
+        st.publishConfig(x),
+  )
+  # [G1431] While changes are gathered (`bootstrap`) the outcome is not known yet.
+  if failed.isSome:
+    return err(failed.get)
   ok(x)
 
 proc create(st: State, q: Request) =
@@ -8714,7 +9134,7 @@ proc ownsNothing(st: State, y: Inst): bool =
       return false
   true
 
-proc retire(st: State, q: Request, x: Inst) =
+proc retire(st: State, q: Request, x: Inst) {.gcsafe.} =
   ## [SPEC RUNTIME §9.3 retire_module, l.3421-3460] Removes a stopped
   ## instance's record for good. [SPEC RUNTIME l.1826-1833] The target's
   ## Runtime and this method's own authority (l.3422; step 4), the revision
@@ -8746,6 +9166,13 @@ proc retire(st: State, q: Request, x: Inst) =
   )
   if y.isNil:
     q.reply.answerError(ecNotAuthorised, "not authorised")
+    return
+  if st.awaitsTurn(y):
+    st.takeTurn(
+      y,
+      proc() =
+        st.retire(q, x),
+    )
     return
   if req.expected_execution_revision != y.revision:
     # [SPEC RUNTIME l.3424-3425] no mutation
@@ -14065,6 +14492,8 @@ proc checkBootstrap(st: State) =
   if st.bootstrapReply == nil:
     return
   let x = st.orchestrator
+  if x.awaitsWrite and not st.shuttingDown:
+    return # [G1431] its outcome is not written yet; the next pass is at once
   if st.bootOpen and st.bootAnswer.isNone:
     let (got, r) = st.bootChan.tryRecv()
     if got:
@@ -14780,6 +15209,22 @@ proc applyTransfers(
       )
   Opt.none(EngineError)
 
+proc takeConfigured(st: State, x: Inst, saved: Saved, said: string, refresh = false) =
+  ## The bootstrap changed the retained record of `x` to what the host configures. What is
+  ## `said` about it is said once it is written; a refused write leaves the record as it was.
+  st.acceptThen(
+    x,
+    saved,
+    exempt = true,
+    proc(refused: Opt[EngineError]) =
+      if refused.isNone:
+        if refresh:
+          st.putFacts(x, refresh = true)
+        if said.len > 0:
+          st.diagnose(said)
+    ,
+  )
+
 proc bootstrap(st: State, q: Request) =
   ## [SPEC RUNTIME l.178-183, l.1553, §13.2] Bootstrap policy is in place (the
   ## authorizer exists before this request). Completes the state transfers an
@@ -14840,6 +15285,26 @@ proc bootstrap(st: State, q: Request) =
     if failed.isSome:
       q.reply.answerError(failed.get.code, failed.get.message)
       return
+  # [IMPL-DECISION G1431] The instances made and updated here share one write. If it
+  # fails none of them is, and the bootstrap is refused. If one of them is refused, those
+  # before it are written and stay, as each did with a write of its own.
+  st.together = st.putsAside
+  var
+    taken: seq[Inst]
+    role: Inst
+  proc writeTaken(): bool =
+    ## They are the host's once they are written.
+    let gathered = st.waiting.len > 0
+    st.writeGathered()
+    if gathered and st.storeFailed:
+      return false
+    for x in taken:
+      x.configured = true
+    if role != nil:
+      role.orchestration = true
+      st.orchestrator = role
+    true
+
   for b in q.bootstrap:
     var x = st.instances.getOrDefault(b.instance)
     if x.isNil:
@@ -14851,6 +15316,7 @@ proc bootstrap(st: State, q: Request) =
         packagePin = b.record.pendingPackage,
         pendingProvisioned = b.pendingProvisioned,
       ).valueOr:
+        discard writeTaken()
         q.reply.answerError(error.code, error.message)
         return
     elif b.record.pendingPackage.isSome:
@@ -14868,14 +15334,12 @@ proc bootstrap(st: State, q: Request) =
         let was = x.record.placement
         let saved = x.save
         x.record.placement = b.record.placement
-        let failed = st.accept(x, saved, exempt = true)
-        if failed.isSome:
-          q.reply.answerError(failed.get.code, failed.get.message)
-          return
-        st.putFacts(x, refresh = true)
-        st.diagnose(
+        st.takeConfigured(
+          x,
+          saved,
           "instance " & b.instance & " takes its configured placement " &
-            b.record.placement & " in place of the retained " & was
+            b.record.placement & " in place of the retained " & was,
+          refresh = true,
         )
     elif not x.mismatched and recordBytes(x.record) != recordBytes(b.record):
       # [IMPL-DECISION G160] Equal facts: the retained record takes the
@@ -14887,31 +15351,34 @@ proc bootstrap(st: State, q: Request) =
       let was = x.record.artifact.hash
       let saved = x.save
       x.record = b.record
-      let failed = st.accept(x, saved, exempt = true)
-      if failed.isSome:
-        q.reply.answerError(failed.get.code, failed.get.message)
-        return
-      if was != b.record.artifact.hash:
-        st.diagnose(
+      st.takeConfigured(
+        x,
+        saved,
+        if was != b.record.artifact.hash:
           "instance " & b.instance & " adopted artifact " & b.record.artifact.id &
             " with digest " & digestText(b.record.artifact.hash) & " in place of " &
             digestText(was)
-        )
-    x.configured = true
+        else:
+          "",
+      )
+    taken.add(x)
     if b.instance == q.instance:
       if not st.groupRegistry.isNil:
         let snap = st.groupRegistry.snapshot()
         for g in snap.groups:
           for gm in g.members:
             if gm.module == x.record.module:
+              discard writeTaken()
               q.reply.answerError(
                 ecInvalidParams,
                 "host_groups " & g.name & ": orchestration module " & x.record.module &
                   " cannot be a group member",
               )
               return
-      x.orchestration = true
-      st.orchestrator = x
+      role = x
+  if not writeTaken():
+    q.reply.answerError(ecModule, NotPersisted)
+    return
   for y in st.instances.values:
     if y.mismatched and y.state == msUnloaded and y.intent == inRequested:
       # [SPEC RUNTIME l.1322] It remains `unloaded` with the classification.
@@ -18079,6 +18546,14 @@ when defined(lcnTestHooks):
     of "occupy":
       sleep(int(q.generation))
       q.reply.answer(Reply())
+    of "bound-again":
+      st.boundOffForTests = false # after `inOnePassForTests`
+    of "at-turns":
+      let then = cast[proc() {.nimcall, gcsafe, raises: [].}](uint(q.generation))
+      st.putAside(
+        proc() =
+          then()
+      )
     of "until-posted":
       holdForTests(st.shared.onePassForTests.load)
       # The write that this pass will owe comes at its end alone, also when the
@@ -18814,6 +19289,7 @@ proc handle(st: State, q: Request) {.gcsafe.} =
       q.reply.answerError(ecInvalidParams, "not an authority classification")
     else:
       st.stopForAuthority(x, q.ending)
+      st.writeShared() # [G1431] the answer shows what it did
       q.reply.answer(Reply(view: x.exposed))
   of rqList:
     var r = Reply()
@@ -20300,7 +20776,7 @@ proc checkSystemBinding(st: State) =
       else:
         "the instance is " & $x.state,
     )
-  if st.shuttingDown or x.isNil or x.state != msReady or
+  if st.shuttingDown or x.isNil or x.state != msReady or x.isTaking or
       (st.sysb != nil and st.sysb.attempt == x.current):
     return
   let refused = st.systemRefusal(x)
@@ -20875,8 +21351,26 @@ proc ioEvent(st: State, ev: sink IoEvent) =
   else:
     discard
 
-proc handle(st: State, m: sink Msg) =
+proc makesReady(st: State, m: Msg): bool =
+  ## [G1431] The Module Loader's answer that an instance is realized, for an attempt that
+  ## is still wanted: what remains is `ready`. Any other answer is a failure or starts a
+  ## cleanup, which waits for nothing.
+  if m.kind != mkLoaderReply or m.loaderReply.kind != lrActive or st.ldr.lost or
+      m.job notin st.ldr.calls:
+    return false
+  let call = st.ldr.calls.getOrDefault(m.job)
+  call.kind == lcRealize and not call.attempt.isNil and
+    not (call.attempt.cancelled or call.attempt.expired or call.attempt.failed)
+
+proc handle(st: State, m: sink Msg) {.gcsafe.} =
   var m = m
+  if st.putsAside and st.makesReady(m):
+    let later = move m
+    st.putAside(
+      proc() =
+        st.handle(later)
+    )
+    return
   case m.kind
   of mkRequest:
     if m.request.kind == rqLinkCall:
@@ -21609,10 +22103,37 @@ proc startTransportFor(s: ptr Shared, cfg: EngineConfig): Opt[EngineError] =
     return Opt.some(engineError(ecModule, "the transport cannot start: " & error))
   Opt.none(EngineError)
 
+proc passEnd(st: State): bool =
+  ## [IMPL-DECISION G1431] The messages put aside in this pass, in the order they came;
+  ## one state write for what they and the changes before them did; then what each accepted
+  ## change permits. True when there was anything to do: something may wait again then.
+  if st.aside.len == 0 and not st.writeOwed:
+    return false
+  let aside = move st.aside
+  st.together = st.putsAside
+  for message in aside:
+    message()
+  st.writeGathered()
+  if aside.len > 0:
+    st.followPrerequisites()
+    st.followRealizations()
+  true
+
+func asksForState(m: Msg): bool =
+  ## [G1431] A request, or an answer that lets one go on: whoever asks sees what has
+  ## happened, so the changes before it are written first.
+  m.kind notin {
+    mkLoaderReply, mkBound, mkInitialized, mkDestroyed, mkJobDone, mkApplied,
+    mkHostEnded, mkCallDone, mkDiagnostic, mkCallJobDone, mkCompleted, mkDeferredIdle,
+    mkRcHandled, mkSubEndDone, mkFacadeProcEnded,
+  }
+
 proc runtimeLoop(s: ptr Shared) =
   var first: Msg
   try:
     first = s.inbox.recv()
+    when defined(lcnTestHooks):
+      s.inboxLenForTests -= 1
   except Exception:
     return
   doAssert first.kind == mkRequest and first.request.kind == rqConfigure
@@ -21726,6 +22247,7 @@ proc runtimeLoop(s: ptr Shared) =
   st.ldr.configure = first.request.reply
   st.establishLoader()
   st.checkLoader()
+  st.inPass = true
   while not st.done:
     while true:
       var got: tuple[dataAvailable: bool, msg: Msg]
@@ -21735,15 +22257,29 @@ proc runtimeLoop(s: ptr Shared) =
         break
       if not got.dataAvailable:
         break
+      when defined(lcnTestHooks):
+        s.inboxLenForTests -= 1
+      if st.writeOwed and not st.shuttingDown and got.msg.asksForState:
+        discard st.passEnd()
+      when defined(lcnTestHooks):
+        doAssert not st.hasOutcomes,
+          "[G1431] a pass ended before an accepted change began"
+        let o = st.orchestrator
+        doAssert o.isNil or st.instances.getOrDefault(o.id) == o,
+          "[G1431] the orchestration instance was never made"
       st.handle(move got.msg)
       st.followPrerequisites()
       st.followRealizations()
       if st.done:
         break
-      if st.writeOwed and getMonoTime() - st.writeOwedSince >= SharedWriteBound:
-        st.writeShared() # [G1397] a steady stream of messages does not put it off
+      if (st.writeOwed or st.aside.len > 0) and
+          getMonoTime() - st.writeOwedSince >= SharedWriteBound:
+        # [G1397, G1431] a steady stream of messages does not put it off
+        discard st.passEnd()
     if st.done:
       break
+    # [G1431] Before the deadlines: no attempt fails because its turn was put off.
+    var again = st.aside.len > 0 and st.passEnd()
     st.checkDeadlines()
     st.followPrerequisites()
     st.followRealizations()
@@ -21751,14 +22287,19 @@ proc runtimeLoop(s: ptr Shared) =
     st.checkSystemBinding()
     st.checkLoader()
     st.checkBootstrap()
-    st.writeShared()
+    if st.passEnd():
+      again = true
     # [G1370] After what may change the answer to a hint that waits: nothing
     # wakes this thread again for a change made in this pass.
     st.checkHeldHints()
     if st.done:
       break
     st.compactRoutes()
-    s.bell.wait(st.nextDeadline())
+    if not again:
+      # [G1431] What the write let begin may already ask for the next one.
+      s.bell.wait(st.nextDeadline())
+  if st.aside.len > 0:
+    discard st.passEnd() # those that still wait for an answer are refused
   # Idle workers leave; one still inside module code keeps its thread.
   for i in 0 ..< s.spawned:
     try:
@@ -22041,6 +22582,47 @@ when defined(lcnTestHooks):
     ## [G1397] The most changes that one state write covered so far, of those that
     ## waited for a shared one.
     e.mostSharedForTests.load
+
+  proc holdPassForTests*(e: Engine) =
+    ## Test hook [G1431]: what is posted until `endPassForTests` is handled in one pass of
+    ## the Runtime thread, in the order it is posted, however slow the machine is.
+    e.onePassForTests.store(false)
+    e.post(
+      Msg(
+        kind: mkRequest, request: Request(kind: rqTransportHook, reason: "until-posted")
+      )
+    )
+
+  proc atTurnsForTests*(e: Engine, then: proc() {.nimcall, gcsafe, raises: [].}) =
+    ## Test hook [G1431]: `then` runs on the Runtime thread where the messages put aside in
+    ## this pass have their turns, before those of the messages posted later.
+    e.post(
+      Msg(
+        kind: mkRequest,
+        request: Request(
+          kind: rqTransportHook,
+          reason: "at-turns",
+          generation: uint64(cast[uint](then)),
+        ),
+      )
+    )
+
+  proc ownedForTests*(e: Engine): int =
+    ## [SPEC RUNTIME l.3945] The realizations requested so far whose ownership the store
+    ## had by then. One that it did not have ends the process (`checkOwnedForTests`).
+    e.ownedSeenForTests.load
+
+  proc postedForTests*(e: Engine): int =
+    ## The messages that wait for the Runtime thread.
+    e.inboxLenForTests.load
+
+  proc endPassForTests*(e: Engine) =
+    e.post(
+      Msg(
+        kind: mkRequest, request: Request(kind: rqTransportHook, reason: "bound-again")
+      )
+    )
+    e.onePassForTests.store(true)
 
   proc shutdownInOnePassForTests*(e: Engine, ends: int) =
     ## Test hook: requests the shutdown and returns at once. The pass of the

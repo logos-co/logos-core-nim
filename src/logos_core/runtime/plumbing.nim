@@ -2169,7 +2169,12 @@ type
       mostSharedForTests*: Atomic[int]
         ## [G1397] the most changes one state write covered, of those that waited
       onePassForTests*: Atomic[bool]
-        ## the messages of `shutdownInOnePassForTests` are all posted
+        ## the messages of `shutdownInOnePassForTests` or `holdPassForTests` are all
+        ## posted
+      ownedSeenForTests*: Atomic[int]
+        ## [G1431] the realizations requested whose ownership was found in the store
+      inboxLenForTests*: Atomic[int]
+        ## [G1431] the messages in `inbox`; another thread must not read its own count
 
   Engine* = ptr Shared
 
@@ -2438,6 +2443,8 @@ func isTyped*(e: EngineError): bool =
 proc post*(s: ptr Shared, m: sink Msg) =
   try:
     s.inbox.send(m)
+    when defined(lcnTestHooks):
+      s.inboxLenForTests += 1
   except Exception:
     discard # [IMPL] cannot happen for these value-only messages
   s.bell.ring()

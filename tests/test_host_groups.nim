@@ -14,8 +14,8 @@ when defined(ios) or defined(android) or DirectStaticOnly:
 else:
   import
     std/[
-      algorithm, atomics, locks, monotimes, osproc, sequtils, sets, strtabs, strutils,
-      tables, times, typedthreads,
+      algorithm, atomics, locks, monotimes, osproc, random, sequtils, sets, strtabs,
+      strutils, tables, times, typedthreads,
     ]
   when defined(posix):
     import std/posix except Time
@@ -65,6 +65,7 @@ else:
 
   import logos_sdk_common/testing/repopaths
   import ../src/logos_core/testing/sanitizerenv
+  from ../src/logos_core/durable import setFlushDelayForTests, writesForTests
   import
     ../src/logos_core/runtime/[
       authscopes, authz, carrier, carrierid, engine, host_config, hostgroups, hostlock,
@@ -446,6 +447,7 @@ else:
       groups: seq[HostGroupDef],
       box: LoaderFaultBox = nil,
       profile: ProfileSource = nil,
+      withStore = false,
   ): tuple[cfg: EngineConfig, e: Engine] =
     ## An engine whose Capability Authority is `fakeca`. A module that `ctl_p` or `ctl_m`
     ## started is asked about again with that consumer.
@@ -461,6 +463,7 @@ else:
     result.cfg = baseCfg(
       dir,
       groups = groups,
+      withStore = withStore,
       profile = profile,
       initial = initial,
       extraStatics = @[fakeCaRegistration()],
@@ -2436,6 +2439,152 @@ else:
         f.shutdown()
         discard f.close()
         closeLock(fd)
+
+    proc startedInOnePass(e: Engine, ids: openArray[string]) =
+      ## One pass of the Runtime thread takes all the starts.
+      var s = newSeq[Starting](ids.len)
+      var t = newSeq[Thread[ptr Starting]](ids.len)
+      e.holdPassForTests()
+      for i, id in ids:
+        s[i].inBackground(t[i], e, id)
+      let n = ids.len
+      check waitUntil(
+        proc(): bool =
+          e.postedForTests >= n
+      )
+      e.endPassForTests()
+      for i in 0 .. ids.high:
+        joinThread(t[i])
+        check s[i].code.load == ord(ecOk)
+
+    test "[RUN-1196] [IMPL-DECISION G1431] HG-34: modules in Module Hosts of their own that start in one pass: the store names each host's owner before its realization is requested":
+      let dir = freshDir("hg34")
+      let cfg = baseCfg(dir, withStore = true)
+      let e = openEngine(cfg).tryGet
+      defer:
+        setFlushDelayForTests(0)
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      let ids = ["p1", "p2", "m1"]
+      for id in ids:
+        discard cfg.prepareAt(id)
+        check e.create((if id == "m1": meterRec(id) else: probeRec(id)), id).isOk
+      setFlushDelayForTests(5)
+      let (owned, writes) = (e.ownedForTests, writesForTests())
+      e.startedInOnePass(ids)
+      check e.ownedForTests == owned + ids.len
+      # Before, each start made four: the intent, the attempt, the host's lock, `ready`.
+      check writesForTests() - writes < 3 * ids.len
+      let text = readFile(cfg.storeDir.get / SnapshotName)
+      let snap = decodeSnapshot(text.toOpenArrayByte(0, text.high)).tryGet
+      for id in ids:
+        check snap.instances.countIt(
+          it.instance == id and it.state == msReady and it.soloHosted
+        ) == 1
+
+    test "[RUN-A014] [CAP-0260] [CAP-0342] [IMPL-DECISION G1431] HG-35: a member's yes that expires while the start waits for the end of the pass is not used: all are asked again":
+      let (cfg, e) = scripted(
+        freshDir("hg35"),
+        @[groupDef("ui", members = @[probeMember()])],
+        withStore = true,
+      )
+      defer:
+        release()
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      let (_, rcP) = startClient(e, "ctl_p")
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      check e.create(meterRec("m1"), "m1").isOk
+      check e.startedBy(rcP, "p1")
+      let pid = e.groupPidForTests("p1")
+      check e.updateHostGroup(groupDef("ui")).isOk
+      hanging.store(0)
+      hold()
+      setScript(
+        Rule(what: "execute", consumer: "ctl_p", verdict: vHang, validMs: 60_000)
+      )
+      proc asked(): int =
+        e.answers().countIt(it.request.present and it.outcome == azAllow)
+
+      let before = asked()
+      var s: Starting
+      var t: Thread[ptr Starting]
+      s.inBackground(t, e, "m1")
+      check waitUntil(
+        proc(): bool =
+          hanging.load == 1
+      )
+      e.holdPassForTests()
+      check waitUntil(
+        proc(): bool =
+          e.postedForTests == 0
+      )
+      # After the answer was judged as it came, and before the start's turn.
+      e.atTurnsForTests(
+        proc() =
+          {.cast(gcsafe).}:
+            groupClock.advance(61_000)
+      )
+      release()
+      check waitUntil(
+        proc(): bool =
+          e.postedForTests >= 2
+      )
+      e.endPassForTests()
+      joinThread(t)
+      check s.code.load == ord(ecOk)
+      check asked() == before + 2
+      for id in ["p1", "m1"]:
+        check e.view(id).get.state == msReady
+        check e.groupPidForTests(id) == pid
+
+    test "[RUN-A007] [RUN-1196] [IMPL-DECISION G1431] HG-33: members of one group that start and stop while state writes are slow: each start is judged by the members before it":
+      let (cfg, e) = scripted(freshDir("hg33"), @[groupDef("ui")], withStore = true)
+      defer:
+        setFlushDelayForTests(0)
+        release()
+        e.shutdown()
+        discard e.close()
+        check noHostLeft()
+      discard cfg.prepareAt("p1")
+      check e.create(probeRec("p1"), "p1").isOk
+      for m in ["m1", "m2"]:
+        check e.create(meterRec(m), m).isOk
+      let ids = ["p1", "m1", "m2"]
+      setFlushDelayForTests(5)
+      let owned = e.ownedForTests
+      e.startedInOnePass(ids)
+      check e.ownedForTests == owned + ids.len
+      let pid = e.groupPidForTests("p1")
+      check pid.len > 0
+      for id in ids:
+        check e.view(id).get.state == msReady
+        check e.groupPidForTests(id) == pid
+      # At random: what is stopped and started again meets changes that are being written.
+      type Player = tuple[e: Engine, seed: int]
+      var players: array[4, Thread[Player]]
+      proc play(p: Player) {.thread.} =
+        var rng = initRand(p.seed)
+        for _ in 1 .. 12:
+          let id = ["p1", "m1", "m2"][rng.rand(2)]
+          if rng.rand(1) == 0:
+            discard p.e.start(id)
+          else:
+            discard p.e.stop(id)
+
+      for i, t in players.mpairs:
+        createThread(t, play, (e, 1431 + i))
+      joinThreads(players)
+      setFlushDelayForTests(0)
+      for id in ids:
+        check e.stop(id).get.state == msUnloaded
+      for id in ids:
+        check e.start(id).get.state == msReady
+      check e.groupPidForTests("m1") == e.groupPidForTests("p1")
+      check e.groupPidForTests("m2") == e.groupPidForTests("p1")
 
     test "[LDR-A020] HG-12: join racing the last member's release / host end succeeds cleanly":
       let dir = freshDir("hg12")

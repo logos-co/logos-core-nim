@@ -373,19 +373,22 @@ proc sites(
 ): seq[(string, string)] =
   ## Each (path relative to `dir`, with `/`, routine) of `files`, which are
   ## under `dir`, with a line `hit` accepts, comments skipped; a line outside
-  ## any routine has the routine "".
+  ## any routine has the routine "", and one after a routine inside another has
+  ## the outer one.
   const routines = ["proc ", "func ", "template ", "iterator ", "method ", "converter "]
   for path in files:
     if not path.endsWith(".nim"):
       continue
-    var routine = ""
+    var routine, outer = ""
     for raw in readFile(path).splitLines:
       let line = raw.strip
       if line.len == 0 or line.startsWith("#"):
         continue
       let indent = raw.len - raw.strip(trailing = false).len
       if indent == 0:
-        routine = ""
+        outer = ""
+      if indent == 0 or (indent == 2 and line[0] != ')'):
+        routine = outer
       if indent <= 2:
         for kw in routines:
           if line.startsWith(kw):
@@ -394,6 +397,8 @@ proc sites(
             if cut >= 0:
               n = n[0 ..< cut]
             routine = n
+            if indent == 0:
+              outer = n
       let site = (path.relativePath(dir).replace('\\', '/'), routine)
       if hit(line) and site notin result:
         result.add(site)

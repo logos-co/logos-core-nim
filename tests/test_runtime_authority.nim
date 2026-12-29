@@ -17,6 +17,7 @@ import std/[atomics, monotimes, os, sequtils, strutils, times, typedthreads]
 import unittest2
 import logos_sdk_common/testing/repopaths
 import ./support/requirelog
+from ../src/logos_core/durable import writesForTests
 import ../src/logos_core/runtime/[dcache, engine]
 from ../src/logos_core/runtime/authz import monoEnd, monoIn
 from ../src/logos_core/testing/pmfixture import nil
@@ -179,6 +180,32 @@ proc startReq(instance: string): seq[byte] =
       module: "client_module", instance: Opt.some(instance)
     )
   ).tryGet
+
+proc retireReq(runtime, instance: string, expected: uint64): seq[byte] =
+  encode(
+    LogosNSRuntimeControlRetireModuleRequest(
+      target: LogosNSRuntimeModuleInstanceAddress(
+        runtime_instance_id: runtime, module_instance_id: instance
+      ),
+      expected_execution_revision: expected,
+    )
+  ).tryGet
+
+var askCodes: array[2, Atomic[int]] ## what `startOrStop` got: a start's, a stop's
+
+proc startOrStop(arg: (Engine, bool)) {.thread.} =
+  ## The host's own start or stop of `m1`.
+  let r =
+    if arg[1]:
+      arg[0].start("m1")
+    else:
+      arg[0].stop("m1")
+  askCodes[ord(not arg[1])].store(
+    if r.isOk:
+      ord(ecOk)
+    else:
+      ord(r.error.code)
+  )
 
 proc stopReq(instance: string, module = "client_module"): seq[byte] =
   encode(
@@ -639,6 +666,104 @@ suite "run.authority: notices (CA §8 l.910-928)":
     check bgCode.load == 0
     check count("call") == 2
     h.release()
+    e.finish()
+
+  test "[CAP-0343] [IMPL-DECISION G1431] an execution decision that waits for the end of the pass is not used when a notice comes meanwhile: it is asked for again":
+    fresh()
+    let storeDir = work / "aside-store"
+    removeDir(storeDir)
+    var cfg = caConfig()
+    cfg.storeDir = Opt.some(storeDir)
+    cfg.runtimeInstanceId = ""
+    let e = openEngine(cfg).tryGet
+    let orch = e.boot()
+    e.startCa(orch)
+    for noticed in [false, true]:
+      let m = if noticed: "m2" else: "m1"
+      check e.create(client(), m).isOk
+      forget()
+      hold()
+      setScript(rule(vHang, "execute"))
+      let inits = clientInits.load
+      park(orch, "start_module", startReq(m))
+      check waitHanging()
+      # One pass handles the answer, and the notice after it.
+      e.holdPassForTests()
+      check waitUntil(
+        proc(): bool =
+          e.postedForTests == 0
+      )
+      release()
+      check waitUntil(
+        proc(): bool =
+          e.postedForTests >= 1
+      )
+      var notice: Thread[void]
+      if noticed:
+        let before = e.postedForTests
+        createThread(
+          notice,
+          proc() {.thread.} =
+            discard publish(PolicyChangedName, policyChanged(0, 5)),
+        )
+        check waitUntil(
+          proc(): bool =
+            e.postedForTests > before
+        )
+      check clientInits.load == inits
+      e.endPassForTests()
+      check parkedCode() == ecOk
+      if noticed:
+        joinThread(notice)
+      check e.view(m).tryGet.state == msReady
+      check clientInits.load == inits + 1
+      check count("execute") == (if noticed: 2 else: 1)
+    e.finish()
+
+  test "[RUN-1009] [IMPL-DECISION G1431] a retirement in the pass of the stop before it: the stop is on the disk before it is exposed":
+    fresh()
+    let storeDir = work / "retire-store"
+    removeDir(storeDir)
+    var cfg = caConfig()
+    cfg.storeDir = Opt.some(storeDir)
+    cfg.runtimeInstanceId = ""
+    let e = openEngine(cfg).tryGet
+    let orch = e.boot()
+    e.startCa(orch)
+    let rev = e.create(client(), "m1").tryGet.execution.revision
+    hold()
+    setScript(rule(vHang, "rc:retire_module"))
+    # At the revision that the start and the stop below will leave.
+    park(orch, "retire_module", retireReq(e.runtimeInstanceId, "m1", rev + 2))
+    check waitHanging()
+    proc posted(n: int): bool =
+      waitUntil(
+        proc(): bool =
+          e.postedForTests >= n
+      )
+
+    e.holdPassForTests()
+    check waitUntil(
+      proc(): bool =
+        e.postedForTests == 0
+    )
+    # The start waits for the end of the pass; the stop, and the retirement whose decision
+    # comes now, wait for their turns after it.
+    var t: array[2, Thread[(Engine, bool)]]
+    for i, starts in [true, false]:
+      askCodes[i].store(-1)
+      createThread(t[i], startOrStop, (e, starts))
+      check posted(i + 1)
+    release()
+    check posted(3)
+    let writes = writesForTests()
+    e.endPassForTests()
+    joinThreads(t)
+    check parkedCode() == ecOk
+    check askCodes[1].load == ord(ecOk)
+    check e.view("m1").isErr
+    # The start's acceptance, the stop, the retirement.
+    check writesForTests() - writes == 3
     e.finish()
 
   test "[RUN-0856] [RUN-0857] [CAP-0356] [CAP-0357] an ordinary subscription to the authority's notices is refused even with an unconstrained scope":

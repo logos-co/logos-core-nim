@@ -7438,7 +7438,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     last change stands (`State.held`), because the view of that change is what is shown. An instance that the write
     retires is not exposed.
   - **Unchanged:** a change that accepts an operation (`accept`) has its own write, before what it permits. So has every
-    change outside a shutdown (`sharesWrites` is the one condition).
+    change outside a shutdown. (No longer since G1431: there both kinds share a write.)
 - **If the process ends in the middle,** the store may lack the changes of one pass instead of one change. At the next
   start the instance is `error` with `host-terminated`, as after any unclean end (l.3943).
 - **What an observer may notice:** a subscription ends with its subscriber's own stop, at once. Changes of the same pass
@@ -7455,6 +7455,91 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   instance after one write; the answers; a stale revision; a write that fails, for good and for a while; the order after
   it, in a shutdown and outside one; the bound. `test_rcevents` ([IMPL-DECISION G1397]): a subscriber that still runs.
   `test_permissions` ([IMPL-DECISION G1397]): what the store holds when a setting that settled is published.
+- **Status:** built.
+
+### G1431 — The changes of one pass share one state write, those that permit something too
+- **Kind:** IMPL, extends G1397 to the time outside a shutdown and to accepting changes, amends I82 · **Specs**
+  (`513c8faa`): RUNTIME §9.3 l.3668, l.3670, l.3672. **Owner:** "Start Option B" (2026-12-29).
+- **What was wrong:** the Runtime thread writes the whole state, with two flushes, for each change, and answers nobody
+  meanwhile. A start needs three writes: the intent, the attempt, `ready`. A desktop session with 14 modules made
+  29 state writes at a normal start and 55 at the first one after an update. On a disk whose flushes take 45 ms the
+  Runtime was silent for about 1 s and 2.6 s, and calls between modules that were already `ready` waited as long.
+- **Decision:** outside a shutdown too, all changes of one pass of the Runtime thread share one write at its end. There
+  are two kinds.
+  - **A change that records what has happened** (`commit`) takes effect at once and waits for the write to be exposed,
+    as in G1397. Nothing is withdrawn later than before (l.3670).
+  - **A message that permits something is put aside** and handled at the end of the pass with the others, in the order
+    they came: a `start_module`, a decision that allows an execution, and the Module Loader's answer that makes an
+    instance `ready`. Until then the instance is as if the message had not come. Their changes share the write. After it
+    each is exposed, and only then what each permits begins. So l.3668 holds as before: "persist the revision with the
+    corresponding state before exposing the change or performing a newly accepted execution attempt".
+- **No two changes of one instance share a write** outside a shutdown. When an instance changes again while its change
+  before still waits, that one is written first, with the instance as it left it (`writeEarlier`). So each execution
+  revision is on the disk by itself with its own state, and this row does not rest on G1397's reading, which stays for a
+  shutdown. A retirement counts as a change too: a stop that still waits is written before the write that takes the
+  instance away. Only a write that failed is made up for by a later one that covers more (I82), as before.
+- **The order after the write:** the accepted attempts begin first, then what became `ready` takes its place, and the
+  starts are last, because asking for a decision looks at the other instances. That is the order also when a write in
+  the middle of the pass took the changes apart. So nothing is judged while the accepted change of another instance is
+  written but has not begun. A stop that meets such changes writes them and lets them begin first. An instance may be
+  `ready` without its services only until the end of the same pass: no other message is handled before, and the two
+  look-ups of that pass, for the Capability Authority and the Package Manager, leave such an instance out.
+- **What keeps its order:** the lifecycle requests for one instance. While one is put aside, a start, stop, recovery or
+  retirement of the same instance waits behind it (`awaitsTurn`), so a stop never overtakes the start before it.
+- **What is judged again:** everything, since other messages are handled first. A put-aside request runs from the top.
+  An execution decision is used only if it still holds then: the same authority, no invalidation since, not expired
+  (CAP-0260, CAP-0342, CAP-0343). The same goes for each answer about a present member of its host group (G1477).
+  Otherwise all are asked for again.
+- **Who asks sees what has happened:** before a request, or an answer that lets one go on, the changes so far are
+  written (`asksForState`).
+- **The bound** is G1397's: 100 ms after the oldest change or message that waits, also while messages still arrive. The
+  end of the pass comes before the deadlines, so no attempt fails because its turn was put off.
+- **A failed write:** the accepting changes are undone, the latest first, and refused with MODULE_ERROR; nothing of what
+  they permit began. An instance that was to become `ready` stays `loaded` and is tried again. The others are held back
+  (I82). One write that fails refuses all requests that share it, where before the next one had a write of its own.
+- **`bootstrap`** makes and updates all configured instances with one write. If it fails, none is made and the bootstrap
+  is refused. Before, those made until then stayed. If one of the instances is refused, those before it are written and
+  stay, as before. They count as configured, and one as the orchestration instance, only once they are written.
+- **The lock of an instance's own Module Host** is noted with the attempt that starts it, no longer in a write of its
+  own. So who cleans up after a realization is on the disk before the realization is requested (l.3945), as before.
+- **Members of one host group** are accepted one per write, since each is judged by the members before it.
+- **If the process ends in the middle,** the store lacks all changes of the pass or none, instead of holding the first
+  of them. An accepted one had not begun and nobody had been told. One that records what has happened may be missing:
+  the next start then finds the instance `error` with `host-terminated`, as after any unclean end (l.3943). A caller of
+  a stop has no answer yet.
+- **Unchanged:** a shutdown (G1397), what happens before the first pass, a Runtime without a store, and the side records
+  (configuration, permission settings), which have their own writes. A change waiting for the shared write is written
+  before a side record of its instance.
+- **Measured** on Linux with the same 14 modules and 45 ms for each flush, the median of three runs, before and after.
+  The silent time is the longest row of writes with less than 5 ms between them:
+
+  | Start | State writes | Longest silent time | Until the session is up |
+  |---|---|---|---|
+  | the first of all | 57, now 33 | 3.6 s, now 2.4 s | 9.1 s, now 7.0 s |
+  | a normal one | 29, now 21 | 1.0 s, now 0.4 s | 3.4 s, now 3.1 s |
+  | the first after an update | 55, now 37 | 2.6 s, now 2.1 s | 8.6 s, now 6.9 s |
+
+  Where a flush takes no time nothing changes. What is left of the silence after an update is the bootstrap: 18 side
+  records (configuration, permission settings, transfers) with a write each, 1.6 s, and five state writes. Letting two
+  changes of one instance share a write would save no more: 32, 21 and 35 writes, and the same silent times.
+- **Limits:** a flush still runs on the Runtime thread. How much is shared depends on what waits: messages that arrive
+  one by one still cause a write each on a fast disk, and the slower the disk, the more of them share one. While
+  messages never cease, each of the three steps of a start may be put off by up to 100 ms.
+- **Tests:** in every test build each state write checks that it takes no instance on by more than one revision and none
+  away whose change still waits, each start that it is judged after what else was accepted has begun, each message that
+  nothing accepted is left over from the pass before and that the orchestration instance exists, and each request to
+  realize something that the store names its cleanup (l.3945).
+  - `test_persist`, the suite of this row: starts of one pass, with their order and what the store holds when an attempt
+    runs; a write that fails at each of the three steps; two starts of one instance; the order of start and stop; a
+    question after a change; writes in the middle of a pass; a shutdown in the same pass; copies of the store taken in
+    the middle, opened again; a bootstrap whose write fails, or that has an instance refused; requests at random from
+    several threads.
+  - Also there ([RUN-0631], [RUN-0632]): a Runtime in a process of its own that is killed at eight moments, under starts
+    and stops at random. All that it showed or answered is on the disk, and the next Runtime goes on from there.
+  - `test_runtime_authority`: a decision that a notice makes stale while it is put aside; a start, a stop and a retirement
+    of one instance in one pass. `test_host_groups`: HG-33, members of one group, together and at random; HG-34
+    ([RUN-1196]), modules in Module Hosts of their own that start in one pass; HG-35, a member's answer that expires while
+    the start waits for its turn.
 - **Status:** built.
 
 ## 7. Capability Authority
@@ -23909,6 +23994,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1427 | A moved state whose new instance never ran can be moved again | IMPL | 6 |
 | G1428 | A patch from a file, and no value in a message | IMPL | 10 |
 | G1430 | A retired instance's state is moved only when its Module Hosts ended | IMPL | 10 |
+| G1431 | The changes of one pass share one state write, those that permit something too | IMPL | 6 |
 | G1432 | A module that is stopped while it starts does not end its group's Module Host | IMPL | 10 |
 | G1433 | What a remote process sends right before it ends is recorded | IMPL | 10 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |

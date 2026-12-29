@@ -7,7 +7,11 @@
 ## plus `keeper_module`, which records the state directory it is given and
 ## what the store shows when it starts.
 
-import std/[algorithm, atomics, monotimes, os, sequtils, strutils, times, typedthreads]
+import
+  std/[
+    algorithm, atomics, monotimes, os, osproc, random, sequtils, strtabs, strutils,
+    times, typedthreads,
+  ]
 when defined(posix):
   import std/posix
 import unittest2
@@ -34,8 +38,11 @@ import logos_sdk/testing/generated/meter_module_calls
 let
   repo = repoRoot(1)
   work = scratchBase(repo / "build") / "persist" / kitVariant
-removeDir(work)
-createDir(work)
+  killedBase = getEnv("LCN_PERSIST_RUN")
+    ## This program run once more, as a Runtime in this directory that a test kills
+if killedBase.len == 0:
+  removeDir(work)
+  createDir(work)
 
 include ./support/routefixture
 
@@ -242,6 +249,64 @@ const
   NotPersisted = "the execution state could not be persisted"
 
 # Tests ----------------------------------------------------------------------------------
+
+# A Runtime that a test kills ------------------------------------------------------------
+
+const
+  KilledInstances = 6
+  KilledThreads = 4
+
+proc shownFile(base: string, by: int): string =
+  ## What was seen of the Runtime: by 0 its exposed changes, by the others the answers
+  ## that one thread got. A line is an instance, a revision and a state.
+  base / ("shown-" & $by)
+
+type Restless = object
+  e: Engine
+  base: string
+  by: int
+  seed: int
+
+proc restless(p: Restless) {.thread.} =
+  ## Starts and stops until the process ends; notes each answer once it has it.
+  {.cast(gcsafe).}:
+    var rng = initRand(p.seed)
+    try:
+      let f = open(shownFile(p.base, p.by), fmAppend)
+      while true:
+        let id = "k" & $rng.rand(1 .. KilledInstances)
+        let r =
+          if rng.rand(1) == 0:
+            p.e.start(id)
+          else:
+            p.e.stop(id)
+        if r.isOk:
+          let v = r.get
+          f.write(v.instance & " " & $v.execution.revision & " " & $ord(v.state) & "\n")
+          f.flushFile()
+    except IOError:
+      discard
+
+proc runToBeKilled(base: string) =
+  logExposedForTests(shownFile(base, 0))
+  let e = openAt(base)
+  for i in 1 .. KilledInstances:
+    if e.view("k" & $i).isErr:
+      discard e.create(keeper(), "k" & $i).tryGet
+  setFlushDelayForTests(2)
+  writeFile(base / "running", "")
+  var threads: array[KilledThreads, Thread[Restless]]
+  for i, t in threads.mpairs:
+    createThread(
+      t,
+      restless,
+      Restless(e: e, base: base, by: i + 1, seed: getCurrentProcessId() + i),
+    )
+  joinThreads(threads)
+
+if killedBase.len > 0:
+  runToBeKilled(killedBase)
+  quit(1)
 
 suite "run.persist: execution state across a restart (RUNTIME §9.3 l.3364-3371)":
   test "[RUN-0631] [RUN-1183] [RUN-1196] a change is in the store before it is exposed or its attempt runs":
@@ -1560,4 +1625,545 @@ suite "run.persist: the changes of one pass share a state write during a shutdow
     check exposed
     keeperHold.store(false)
     check e.awaitShutdown().isOk
+    e.finish()
+
+suite "run.persist: what permits something shares a state write as well (RUNTIME l.3668, l.3670) [IMPL-DECISION G1431]":
+  setup:
+    keeperHold.store(false)
+    keeperInits.store(0)
+    keeperDestroys.store(0)
+    probeLen.store(0)
+
+  teardown:
+    setFlushDelayForTests(0)
+    refuseWritesForTests(false)
+    keeperHold.store(false)
+    probeLen.store(0)
+
+  type
+    Ask = enum
+      askStart
+      askStop
+      askRecover
+
+    Asked = object ## A request from a thread of its own.
+      e: Engine
+      ask: Ask
+      instance: string
+      at: int ## where its answer goes
+
+  const Waits = -2
+  var answers: array[64, Atomic[int]]
+    ## by request: the state of the answer, `-10 - code` of an error, `Waits`
+
+  proc asking(a: Asked) {.thread.} =
+    let r =
+      case a.ask
+      of askStart:
+        a.e.start(a.instance)
+      of askStop:
+        a.e.stop(a.instance)
+      of askRecover:
+        a.e.recover(a.instance, 0)
+    answers[a.at].store(
+      if r.isOk:
+        ord(r.get.state)
+      else:
+        -10 - ord(r.error.code)
+    )
+
+  type Asking = ref object ## Requests that one pass of the Runtime thread handles.
+    e: Engine
+    threads: seq[ref Thread[Asked]]
+
+  proc hold(e: Engine): Asking =
+    ## The pass begins and handles nothing until `release`.
+    e.holdPassForTests()
+    check waitUntil(
+      proc(): bool =
+        e.postedForTests == 0
+    )
+    Asking(e: e)
+
+  proc ask(a: Asking, ask: Ask, instance: string) =
+    ## The next request of the pass, after the one before.
+    let at = a.threads.len
+    answers[at].store(Waits)
+    var t: ref Thread[Asked]
+    new(t)
+    a.threads.add(t)
+    createThread(t[], asking, Asked(e: a.e, ask: ask, instance: instance, at: at))
+    let e = a.e
+    check waitUntil(
+      proc(): bool =
+        e.postedForTests == at + 1
+    )
+
+  proc release(a: Asking): seq[int] =
+    ## The answers, in the order of the requests.
+    a.e.endPassForTests()
+    for i, t in a.threads:
+      joinThread(t[])
+      result.add(answers[i].load)
+
+  proc createdAll(e: Engine, n: int): seq[string] =
+    for i in 1 .. n:
+      result.add(e.create(keeper(), "k" & $i).tryGet.instance)
+
+  proc readWhileReplaced(path: string): string =
+    ## On Windows a file cannot be opened at the moment when another replaces it.
+    for _ in 1 .. 200:
+      try:
+        return readFile(path)
+      except IOError:
+        sleep(1)
+    readFile(path)
+
+  proc changesOf(e: Engine, instance: string, after: int): seq[InstanceView] =
+    for c in e.changes[after ..^ 1]:
+      if c.view.instance == instance:
+        result.add(c.view)
+
+  test "[RUN-0631] starts of one pass are accepted by one write, their attempts by the next, and no attempt runs before that":
+    const n = 8
+    let base = freshBase()
+    var e = openAt(base)
+    let ids = e.createdAll(n)
+    let before = e.changes.len
+    probeStore(storeOf(base) / SnapshotName)
+    let writes = writesForTests()
+    let a = e.hold
+    for id in ids:
+      a.ask(askStart, id)
+    check a.release == ord(msReady).repeat(n)
+    # Three for each before. How many of them become `ready` in one pass, the machine
+    # decides.
+    let made = writesForTests() - writes
+    checkpoint $made & " writes"
+    check made in 3 .. n + 2
+    check e.changesInOneWriteForTests >= n
+    # The one that ran last still saw itself `loaded` in the store.
+    check probeLoaded.load >= 1
+    check keeperInits.load == n
+    for id in ids:
+      let v = e.changesOf(id, before)
+      check v.mapIt(it.state) == @[msUnloaded, msLoaded, msReady]
+      check v.allIt(it.execution.intent == inRequested)
+      for i in 1 .. 2:
+        check v[i].execution.revision == v[i - 1].execution.revision + 1
+      check storedOf(base, id).revision == v[2].execution.revision
+    # Each change on its own, and in the order the requests came.
+    let all = e.changes[before ..^ 1]
+    for i in 1 ..< all.len:
+      check all[i].serial == all[i - 1].serial + 1
+    check all[0 ..< n].mapIt(it.view.instance) == ids
+    check all[n ..< 2 * n].mapIt(it.view.instance) == ids
+    check all[n ..< 2 * n].allIt(it.view.state == msLoaded)
+    e.finish()
+
+  test "[RUN-0633] when the write that starts share fails, each is refused, none begins and nothing is changed":
+    const n = 4
+    let base = freshBase()
+    var e = openAt(base)
+    let ids = e.createdAll(n)
+    let before = e.changes.len
+    let kept = stored(base)
+    let a = e.hold
+    for id in ids:
+      a.ask(askStart, id)
+    refuseWritesForTests(true)
+    check a.release == (-10 - ord(ecModule)).repeat(n)
+    check keeperInits.load == 0
+    check e.changes.len == before
+    for id in ids:
+      let v = e.view(id).tryGet
+      check v.state == msUnloaded and v.execution.intent == inUninitialized
+    refuseWritesForTests(false)
+    for id in ids:
+      check storedOf(base, id).revision == e.view(id).tryGet.execution.revision
+      check storedOf(base, id).intent == inUninitialized
+    check stored(base).instances.len == kept.instances.len
+    # Each can be started at once.
+    for id in ids:
+      check e.start(id).tryGet.state == msReady
+    e.finish()
+
+  test "[RUN-0633] when the write of the attempts fails, the intents that the write before it holds stay, and no attempt begins":
+    const n = 4
+    let base = freshBase()
+    var e = openAt(base)
+    let ids = e.createdAll(n)
+    let a = e.hold
+    for id in ids:
+      a.ask(askStart, id)
+    refuseWritesForTests(true, after = 1)
+    check a.release == (-10 - ord(ecModule)).repeat(n)
+    check keeperInits.load == 0
+    refuseWritesForTests(false)
+    for id in ids:
+      let v = e.view(id).tryGet
+      check v.state == msUnloaded and v.execution.intent == inRequested
+      check storedOf(base, id).intent == inRequested
+      check storedOf(base, id).state == msUnloaded
+      check e.recover(id, v.execution.revision).tryGet.state == msReady
+    check keeperInits.load == n
+    e.finish()
+
+  test "[RUN-0633] when the write of `ready` fails, each stays `loaded` and becomes `ready` once a write succeeds":
+    const n = 3
+    let base = freshBase()
+    var e = openAt(base)
+    let ids = e.createdAll(n)
+    let a = e.hold
+    for id in ids:
+      a.ask(askStart, id)
+    refuseWritesForTests(true, after = 2)
+    e.endPassForTests()
+    check waitUntil(
+      proc(): bool =
+        e.diagnosed(NotPersisted) and keeperInits.load == n
+    )
+    for i, id in ids:
+      check e.view(id).tryGet.state == msLoaded
+      check answers[i].load == Waits
+    refuseWritesForTests(false)
+    for i, t in a.threads:
+      joinThread(t[])
+      check answers[i].load == ord(msReady)
+    check keeperInits.load == n
+    e.finish()
+
+  test "a shutdown accepted in the pass where starts wait for its end refuses them, and nothing begins":
+    let base = freshBase()
+    var e = openAt(base)
+    let ids = e.createdAll(3)
+    let before = e.changes.len
+    let a = e.hold
+    for id in ids:
+      a.ask(askStart, id)
+    var ends: Thread[Engine]
+    createThread(
+      ends,
+      proc(e: Engine) {.thread.} =
+        e.requestShutdown(),
+      e,
+    )
+    check waitUntil(
+      proc(): bool =
+        e.postedForTests == ids.len + 1
+    )
+    check a.release == (-10 - ord(ecNotReady)).repeat(3)
+    joinThread(ends)
+    check e.awaitShutdown().isOk
+    check keeperInits.load == 0
+    check e.changes[before ..^ 1].withoutLoader.len == 0
+    for id in ids:
+      check storedOf(base, id).intent == inUninitialized
+    e.finish()
+
+  test "two starts of one instance in one pass make one attempt, and both get its answer":
+    var e = openAt(freshBase())
+    discard e.createdAll(2)
+    let a = e.hold
+    a.ask(askStart, "k1")
+    a.ask(askStart, "k1")
+    a.ask(askStart, "k2")
+    a.ask(askStart, "k1")
+    check a.release == ord(msReady).repeat(4)
+    check keeperInits.load == 2
+    e.finish()
+
+  test "the requests for one instance keep their order in a pass: a stop after a start is the last word, and a start after a stop":
+    var e = openAt(freshBase())
+    discard e.createdAll(3)
+    var a = e.hold
+    a.ask(askStart, "k1")
+    a.ask(askStop, "k1")
+    a.ask(askStart, "k2")
+    var got = a.release
+    check got[1] == ord(msUnloaded)
+    # The stop ended it before it was `ready`: it gets the state after that.
+    check got[0] in [ord(msStopping), ord(msUnloaded)]
+    check got[2] == ord(msReady)
+    var v = e.view("k1").tryGet
+    check v.state == msUnloaded and v.execution.intent == inStopped
+    a = e.hold
+    a.ask(askStop, "k2")
+    a.ask(askStart, "k3")
+    a.ask(askStop, "k3")
+    a.ask(askStart, "k3")
+    got = a.release
+    check got[0] == ord(msUnloaded)
+    v = e.view("k3").tryGet
+    check v.execution.intent == inRequested
+    check got[1] in [ord(msStopping), ord(msUnloaded)]
+    check got[2] == ord(msUnloaded)
+    e.finish()
+
+  test "a start is judged only when what the pass accepted for the other instances has begun, although writes in the middle of the pass took them apart":
+    let base = freshBase()
+    var e = openAt(base)
+    discard e.createdAll(3)
+    # The last start of each of the first two follows its stop, so a write of its own
+    # comes before it, while the start before waits for its judgement. `k3` is accepted
+    # after both. Every test build checks the order (`actOnOutcomes`).
+    let a = e.hold
+    for id in ["k1", "k2"]:
+      for what in [askStart, askStop, askStart]:
+        a.ask(what, id)
+    a.ask(askStart, "k3")
+    let r = a.release
+    check r[2] == ord(msReady) and r[5] == ord(msReady) and r[6] == ord(msReady)
+    check r[1] == ord(msUnloaded) and r[4] == ord(msUnloaded)
+    check keeperInits.load == 3
+    e.finish()
+
+  test "a request after a change sees it: what a pass has changed is written before the next request is handled":
+    let base = freshBase()
+    var cfg = pconfig(base)
+    cfg.ordering = @[("k1", "k2")]
+    var e = openEngine(cfg).tryGet
+    discard e.createdAll(2)
+    # The start of `k2` is refused: `k1` does not run. The change that says so is one that
+    # only follows, and the next question is in the same pass.
+    for _ in 1 .. 20:
+      check e.start("k2").isErr
+      let v = e.view("k2").tryGet
+      check v.failure.isSome and v.failure.get.kind == fkPrerequisiteUnavailable
+      check storedOf(base, "k2").failure.isSome
+    e.finish()
+
+  test "messages that never cease do not put a start or a stop off":
+    var e = openAt(freshBase())
+    discard e.createdAll(1)
+    # As in the suite before: the message of one thread waits while the other's is handled.
+    streaming.store(true)
+    var streams: array[2, Thread[Engine]]
+    for t in streams.mitems:
+      createThread(
+        t,
+        proc(e: Engine) {.thread.} =
+          while streaming.load:
+            e.occupyForTests(20),
+        e,
+      )
+    sleep(50 * Slow)
+    let began = getMonoTime()
+    let started = e.start("k1")
+    let stopped = e.stop("k1")
+    let took = getMonoTime() - began
+    streaming.store(false)
+    joinThreads(streams)
+    check started.tryGet.state == msReady
+    check stopped.tryGet.state == msUnloaded
+    checkpoint $took
+    check took < initDuration(seconds = 3 * Slow)
+    e.finish()
+
+  test "[RUN-0631] whenever the power goes, the store holds at least what was exposed, and what it holds can be opened again":
+    # Copies of the store in the middle of starts and stops, on a slow disk.
+    const n = 6
+    let base = freshBase()
+    var e = openAt(base)
+    let ids = e.createdAll(n)
+    setFlushDelayForTests(5)
+    var copies: seq[(string, seq[(string, uint64)])]
+    for round in 1 .. 3:
+      let a = e.hold
+      for i, id in ids:
+        a.ask((if round == 2: askStop else: askStart), id)
+      e.endPassForTests()
+      while true:
+        # First what is exposed, then the disk.
+        var exposed: seq[(string, uint64)]
+        for id in ids:
+          exposed.add((id, e.view(id).tryGet.execution.revision))
+        let text = readWhileReplaced(storeOf(base) / SnapshotName)
+        let snap = decodeSnapshot(text.toOpenArrayByte(0, text.high)).tryGet
+        for (id, revision) in exposed:
+          for s in snap.instances:
+            if s.instance == id:
+              check s.revision >= revision
+        if copies.len < 40:
+          let to = freshBase()
+          var (made, _) = openStore(storeOf(to)).tryGet # with a store's own rights
+          made.close()
+          writeFile(storeOf(to) / SnapshotName, text)
+          copies.add((to, exposed))
+        var waiting = 0
+        for i in 0 ..< n:
+          if answers[i].load == Waits:
+            inc waiting
+        if waiting == 0:
+          break
+      for t in a.threads:
+        joinThread(t[])
+    setFlushDelayForTests(0)
+    e.finish()
+    check copies.len >= 4
+    for i, (at, exposed) in copies:
+      if i mod 4 != 0:
+        continue
+      var again = openAt(at)
+      for (id, revision) in exposed:
+        let v = again.view(id).tryGet
+        check v.execution.revision > revision
+        check v.state in {msUnloaded, msError}
+        if v.state == msError:
+          check v.failure.get.kind == fkHostTerminated
+      again.finish()
+
+  when not (defined(ios) or defined(android)):
+    test "[RUN-0631] [RUN-0632] a Runtime killed at any moment has on the disk all that it showed or answered, and the next one goes on from there":
+      # On a slow disk, so that nearly every kill falls between two changes that share
+      # a write. The same store lives through all the kills.
+      let base = freshBase()
+      createDir(base)
+      var env = newStringTable(modeCaseSensitive)
+      for k, v in envPairs():
+        env[k] = v
+      env["LCN_PERSIST_RUN"] = base
+      var
+        rng = initRand(1431)
+        seen = 0
+      for round in 1 .. 8:
+        for by in 0 .. KilledThreads:
+          removeFile(shownFile(base, by))
+        removeFile(base / "running")
+        let run = startProcess(getAppFilename(), env = env, options = {poParentStreams})
+        check waitUntil(
+          proc(): bool =
+            fileExists(base / "running")
+        )
+        let enough = readFile(shownFile(base, 0)).countLines + rng.rand(12 .. 30)
+        check waitUntil(
+          proc(): bool =
+            readFile(shownFile(base, 0)).countLines >= enough
+        )
+        sleep(rng.rand(20))
+        check run.running
+        run.kill()
+        discard run.waitForExit()
+        run.close()
+
+        let snap = stored(base)
+        var ahead: seq[string] ## of the disk
+        for by in 0 .. KilledThreads:
+          if not fileExists(shownFile(base, by)):
+            continue
+          for line in readFile(shownFile(base, by)).splitLines:
+            let part = line.split(' ')
+            # The kill may have cut the last line.
+            if part.len != 3 or part[2].len == 0:
+              continue
+            inc seen
+            let
+              revision = parseBiggestUInt(part[1])
+              had = snap.instances.filterIt(it.instance == part[0])
+            if had.len != 1 or had[0].revision < revision or
+                (had[0].revision == revision and ord(had[0].state) != parseInt(part[2])):
+              ahead.add("by " & $by & ": " & line)
+        check ahead.len == 0
+
+        # What the disk holds is a state that a start understands.
+        var e = openAt(base)
+        for i in 1 .. KilledInstances:
+          let
+            id = "k" & $i
+            was = snap.instances.filterIt(it.instance == id)[0]
+            v = e.view(id).tryGet
+          check v.execution.revision > was.revision
+          check v.execution.intent == was.intent
+          check v.state in {msUnloaded, msError}
+          if v.state == msError:
+            check v.failure.get.kind == fkHostTerminated
+          check e.start(id).tryGet.state == msReady
+        e.finish()
+      check seen > 100
+
+  test "[RUN-0633] the instances that a bootstrap makes share one write; if it fails none is made and the bootstrap is refused":
+    proc boot(e: Engine, n: int): Result[InstanceView, EngineError] =
+      var more: seq[BootstrapInstance]
+      for i in 1 .. n:
+        more.add(BootstrapInstance(instance: "k" & $i, record: keeper()))
+      e.bootWith(more)
+
+    var made: seq[int]
+    for n in [1, 9]:
+      let base = freshBase()
+      var e = openAt(base)
+      let writes = writesForTests()
+      check e.boot(n).tryGet.state == msReady
+      made.add(writesForTests() - writes)
+      check stored(base).instances.withoutLoader.len == n + 1
+      e.finish()
+    check made[0] == made[1]
+    let base = freshBase()
+    var e = openAt(base)
+    let before = e.changes.len
+    refuseWritesForTests(true)
+    let r = e.boot(4)
+    check r.isErr and r.error.code == ecModule and NotPersisted in r.error.message
+    check e.changes.len == before
+    refuseWritesForTests(false)
+    check e.view("k1").isErr and e.view("orch").isErr
+    e.finish()
+    # One is refused: those before it stay if their write succeeds, and none otherwise.
+    let bad = BootstrapInstance(instance: 'i'.repeat(200), record: keeper())
+    for written in [false, true]:
+      e = openAt(base)
+      refuseWritesForTests(not written)
+      let r = e.bootWith(@[BootstrapInstance(instance: "k1", record: keeper()), bad])
+      check r.isErr and r.error.code == ecInvalidParams
+      refuseWritesForTests(false)
+      check e.view("k1").isOk == written and e.view("orch").isOk == written
+      e.finish()
+    e = openAt(base)
+    check e.boot(4).tryGet.state == msReady
+    check e.view("k4").tryGet.state == msUnloaded
+    e.finish()
+
+  test "starts, stops and recoveries at random from several threads: every instance ends as its last change says, each change follows the one before":
+    const
+      threads = 6
+      instances = 3
+    let base = freshBase()
+    var e = openAt(base)
+    let ids = e.createdAll(instances)
+    let before = e.changes.len
+    setFlushDelayForTests(1)
+    type Player = tuple[e: Engine, seed: int]
+    proc play(p: Player) {.thread.} =
+      var rng = initRand(p.seed)
+      for _ in 1 .. 60:
+        let id = "k" & $(1 + rng.rand(instances - 1))
+        case rng.rand(4)
+        of 0, 1:
+          discard p.e.start(id)
+        of 2, 3:
+          discard p.e.stop(id)
+        else:
+          let v = p.e.view(id)
+          if v.isOk:
+            discard p.e.recover(id, v.get.execution.revision)
+
+    var players: array[threads, Thread[Player]]
+    for i, t in players.mpairs:
+      createThread(t, play, (e, 1431 + i))
+    joinThreads(players)
+    setFlushDelayForTests(0)
+    var last: seq[InstanceView]
+    for id in ids:
+      let v = e.changesOf(id, before)
+      # At most `MaxRetainedChanges` are kept, all from the end.
+      for i in 1 ..< v.len:
+        check v[i].execution.revision == v[i - 1].execution.revision + 1
+      last.add(e.view(id).tryGet)
+      if v.len > 0:
+        check v[^1].execution == last[^1].execution and v[^1].state == last[^1].state
+      check last[^1].state in {msUnloaded, msReady}
+      check (last[^1].state == msReady) <= (last[^1].execution.intent == inRequested)
+      check storedOf(base, id).revision == last[^1].execution.revision
+      check storedOf(base, id).state == last[^1].state
+    check keeperInits.load - keeperDestroys.load == last.countIt(it.state == msReady)
     e.finish()
