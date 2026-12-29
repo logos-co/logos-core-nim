@@ -691,6 +691,13 @@ when defined(posix) or defined(windows):
       waited += 20
     cond()
 
+  proc waitedFor(what: string, cond: proc(): bool {.closure.}): bool =
+    ## `waitUntil` for what needs megabytes to go through first, which takes seconds. It
+    ## says how long that took: the limit is wide, so a slower Runtime shows only there.
+    let t0 = getMonoTime()
+    result = waitUntil(cond, AnswerMs)
+    echo "    ", what, " after ", (getMonoTime() - t0).inMilliseconds, " ms"
+
   proc failureOf(e: plumbing.Engine, route: string): string =
     let r = e.routeOf(route)
     if r.isSome and r.get.failure.isSome: r.get.failure.get.code else: ""
@@ -1644,9 +1651,10 @@ when defined(posix) or defined(windows):
         ask("schema")
       let decided = f.e.answers().len
       ask("list_remote_listeners")
-      check waitUntil(
+      check waitedFor(
+        "the decision behind 12 MiB of answers",
         proc(): bool =
-          f.e.answers().len > decided
+          f.e.answers().len > decided,
       )
       f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
       f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
@@ -1776,7 +1784,11 @@ when defined(posix) or defined(windows):
         check sent() == usual
       check f.failedCount(fcTls) == 1
       holdSupervisionForTests(false)
-      check f.reaches(fcTls, -1, 3)
+      check waitedFor(
+        "the failures behind 24 MiB of frames",
+        proc(): bool =
+          f.failedCount(fcTls) >= 3,
+      )
       check f.failedCount(fcTls) == 3
       rc.close()
       f.finish()
