@@ -1259,6 +1259,46 @@ suite "run.authority: parked operations (CA §8; I75)":
             check got[^1] == asked[^1].decisionId
     e.finish()
 
+  test "[CAP-0342] [CAP-0343] [IMPL-DECISION G1434] a route among two candidates is not made on the allow for one that ended while the other one was decided":
+    let (e, orch) = ready()
+    check e.create(meter(), "meter2").isOk
+    check e.start("meter2").tryGet.state == msReady
+    var policy = 0'u64
+    for (noticed, all) in [(false, true), (true, true), (true, false)]:
+      checkpoint (if noticed: "a notice" else: "ran out") &
+        (if all: ", every provider" else: ", one provider")
+      let routes = e.routes().len
+      forget()
+      hold(1) # the first one that comes is allowed at once, the other one waits
+      var either = rule(vHang, "establish-route")
+      either.validMs = 1000
+      setScript(either)
+      park(orch, "establish_route", establishReq("two" & $noticed & $all, all = all))
+      check waitHanging()
+      check waitUntil(
+        proc(): bool =
+          e.evaluationsForTests == 1
+      )
+      check count("establish-route") == 2
+      setScript(rule(vDeny, "establish-route"))
+      if noticed:
+        inc policy
+        check publish(PolicyChangedName, policyChanged(policy - 1, policy))
+      else:
+        clk.advance(1500)
+      release()
+      if noticed:
+        # Both are denied by now, and nothing is left behind.
+        check parkedCode() == ecNotAuthorised
+        check count("establish-route") == 4
+        check e.routes().len == routes
+      else:
+        # The one that waited is denied by now. The other one's allow is new.
+        check parkedCode() == ecOk
+        check count("establish-route") == 3
+        check e.routes().len == routes + 1
+    e.finish()
+
   test "[CAP-0342] [CAP-0260] [IMPL-DECISION G1434] two decisions of one operation that never hold together end it as NOT_AUTHORISED, after eight rounds":
     let (e, orch) = ready()
     check e.create(client(), "m1").isOk

@@ -7489,7 +7489,10 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - **The exception:** a request whose decision does not hold any more at its turn asks again, and gives its turn up
     meanwhile. What came after it is handled first. So a stop can answer that the instance is `unloaded`, and the start
     before it goes on when it is allowed again, and makes the instance `ready`. The same is so, and was before this
-    row, for a request that has to ask the authority when it comes.
+    row, for a request that has to ask the authority when it comes. The specs allow it: the two requests overlap, a
+    start that waits for its authorization has applied nothing yet (RUNTIME §9.1 l.1739), and only "when one invocation
+    completes before another begins" is the order of the two given (l.1743). So the order here is the stop, then the
+    start, and each answer is true in it.
 - **What is judged again:** everything, since other messages are handled first. A put-aside request runs from the top.
   A decision is used only if it still holds then: the same authority, no invalidation since, not expired (CAP-0260,
   CAP-0342, CAP-0343; `holds`, G1434). This goes for the decisions that a `start_module`, `stop_module`,
@@ -8676,6 +8679,9 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   it. Shown with:
   - `stop_module`, which asks for two decisions together: a module was stopped although the authority denied it by then;
   - `establish_route`, which asks for them one after the other: the route was made;
+  - `establish_route` with two providers, whose decisions it asks for together: a route was made on the allow for one
+    that had ended. That one stays. The notice had looked at the routes before this one was there, so it could be used
+    until the next change of the policy or its own end, though each call over it is still decided by itself;
   - an `inventory_changed` event, which needs the event's decision and the list method's: it was given to an observer
     that had no right to it any more.
 - **Decision:** one rule, `holds`: neither the authority nor its answers changed since the engine took the answer, and
@@ -8695,18 +8701,23 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   rounds at most (`MaxPasses`), and those asked together no longer than the evaluation deadline of the first round. Then
   each that does not hold is an evaluation failure, and the operation is refused with NOT_AUTHORISED.
   Each new question of an operation is one of its eight passes, as before. So one that is overtaken by notices again and
-  again is refused, and its caller may ask once more.
+  again is refused, and its caller may ask once more. Two askers have no caller that would, and for them it is the end,
+  as it is today when one answer keeps going stale:
+  - an observer whose event's own decision fails so loses its subscription with NOT_AUTHORISED (G225);
+  - after a change of a package's trust, a module is stopped, and a route ended, as revoked (`invalidatePackageTrust`).
 - **The record of the call** (l.1308) names the decision that was applied, not one that was dropped, and there is none
   if the new decision asks for none.
 - **Cost:** a look at the held answers for each operation that waited: two numbers and a time are compared, and an id is
   looked up in a set. No lock and no write.
-- **Not covered:** a decision that ran out while the clock was set back, when nobody looked at it in between. Such a one
-  goes by the clock as it is. The cache ends its own by the monotonic clock too.
+- **Not covered:** a decision that ran out before the clock was set back, when nobody looked at it in between. It goes
+  by the clock as it is, where the cache ends its own by the monotonic clock too. And the cache can only tell of what it
+  was offered. The decisions of a stop, of an execution and of a route's renewal bypass it (`bypassesCache`), so after
+  the clock was set back these go by the wall clock alone, as before.
 - **Tests:** `test_runtime_authority` ([IMPL-DECISION G1434]): a stop and a route, whose first decision runs out or is
   withdrawn by a notice while the second is made, then denied, allowed, or allowed without a record; two decisions that
-  never hold together, for both; a stop whose second decision never comes, where nothing is asked for again after the
-  deadline; and one whose first decision the Runtime saw run out before the clock was set back. `test_rcevents_ca`: the
-  event, then denied or allowed.
+  never hold together, for both; a route among two providers; a stop whose second decision never comes, where nothing is
+  asked for again after the deadline; and one whose first decision the Runtime saw run out before the clock was set
+  back. `test_rcevents_ca`: the event, then denied or allowed.
 - **Status:** built.
 
 ---
