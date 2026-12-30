@@ -920,6 +920,55 @@ when defined(posix) or defined(windows):
       writeFile(dir / "go", "") # for a host that this case failed to end
       e.finish()
 
+    test "[RUN-0358] [LDR-0086] [IMPL-DECISION G1437] P-5k a stop that comes before the Module Host is started: none is started":
+      for over in [false, true]:
+        let late = over
+        checkpoint "the time after the stop is over: " & $late
+        var cfg = hosted()
+        cfg.stopDeadline = initDuration(seconds = 20 * Slow)
+        cfg.cancelledStart =
+          if late:
+            initDuration(milliseconds = 100)
+          else:
+            initDuration(seconds = 10 * Slow)
+        let dir = cfg.stateOf("p")
+        let e = fixtureEngine(cfg)
+        discard e.create(hostedProbe(), "h").tryGet
+        let ends = hostEnds().len
+        setJoinGateForTests(holdStart)
+        atGate.store(false)
+        goOn.store(false)
+        var t, stopper: Thread[(Engine, string)]
+        createThread(t, startOn, (e, "h"))
+        check waitUntil(
+          proc(): bool =
+            atGate.load,
+          Answer,
+        )
+        createThread(stopper, stopOn, (e, "h"))
+        check waitUntil(
+          proc(): bool =
+            if late:
+              e.diagnostics().anyIt("the start of h was stopped before" in it)
+            else:
+              e.view("h").tryGet.state == msStopping,
+          Answer,
+        )
+        goOn.store(true)
+        joinThread(t)
+        joinThread(stopper)
+        setJoinGateForTests(nil)
+        let v = e.view("h").tryGet
+        check v.state == msUnloaded and v.failure.isNone
+        let diag = e.diagnostics().filterIt(" h " in it)
+        checkpoint diag.join(" | ")
+        check diag.countIt("the realize call for h failed with CANCELLED" in it) == 1
+        check diag.len == 1 + ord(late)
+        check hostEnds().len == ends
+        check not fileExists(dir / "inits")
+        check e.start("h").tryGet.state == msReady
+        e.finish()
+
     test "[IMPL-DECISION G272] R10 a direct routing rule meeting a hosted end: establish_route is NOT_READY with the reason":
       var cfg = hosted()
       cfg.routing = @[RoutingRule(callee: MeterModule, mode: rmDirect)]

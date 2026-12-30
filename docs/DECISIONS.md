@@ -14919,21 +14919,30 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 ### G1437 — What is said about a start that a stop has cut, and room for its host's end
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME l.574-577, l.628-633, l.3915; LDR-0086, LDR-A015, RUN-0358,
   RUN-0705. **Follows** G1436. Neither the time of 2 s nor who is ended changes, and no contract and no message.
-- **The setting leaves room for the end:** `cancelled_start_ms` counts up to four fifths of the stop's deadline. Set as
-  long as that deadline, both passed at the same moment, and the stop recorded `cleanup-timeout` for a host that was
-  ended just then. The default of a fifth never came near.
+- **The setting leaves room for the end:** `cancelled_start_ms` counts up to four fifths of the stop's deadline, at a
+  shutdown of its grace. Set as long as that deadline, both passed at the same moment, and the stop recorded
+  `cleanup-timeout` for a host that was ended just then. The default of a fifth never came near.
 - **A start whose module was not loaded yet has a sentence of its own:** when the time is over and `init` was not
   written, the diagnostics say that the start was stopped before its module was loaded. They spoke of an initialization
   that did not return, and there was none.
+- **No host is started or joined for a start that is cancelled before:** the Module Loader looks at the cancellation
+  there too. From that look up to `init` it answers CANCELLED for a cancelled start, also when the Runtime ended the
+  host in between; only a host that refused the carrier protocol is still named as that. Before, some of these places
+  answered with a failed realization. The stop ends the same way; the diagnostics now have the line that every
+  cancelled `realize` has. No case pins the answer between the host's start and `init`: P-5i can get it by two paths.
+- **A member that did not join yet has nothing that could be ended:** its start gives itself up at one of the Loader's
+  looks. In the join it is a member of the shared host already, so beside a neighbour that runs it is left alone too.
+  If that host does not answer then, only the stop's deadline bounds the start, as before G1436.
 - **Several that hang in one shared host are each named:** all of them had their time, and the host is ended for all.
   Before, one was named, and of the others the diagnostics said that their Module Host ended unexpectedly (signal 9).
   Nothing changes for a neighbour whose time was not over.
 - **`released` on Windows:** the read of G1436 at a refusal is done after `released` too. An order that the Runtime
   gave meanwhile could lie unread in the socket when the member closed it, and Windows then drops what the Runtime has
-  not read yet. The stop itself was not at risk: the member's end completed it. Only the diagnostics would have said
-  that its carrier ended alone. This was found by reading; no run has shown it.
+  not read yet. The stop itself was not at risk: the member's end completed it. Only the diagnostics said that its
+  carrier ended alone. On Windows, with an order forced into that moment, 6 of 6 runs said so without the read, and
+  0 of 6 with it.
 - **Test builds only:** the count of written orders took those of a host that never got `init` twice.
-- **Tests:** `test_hosted_routes` P-5i, P-5j; `test_host_groups` HG-42, HG-43, and HG-35 looks at the diagnostics;
+- **Tests:** `test_hosted_routes` P-5i to P-5k; `test_host_groups` HG-42, HG-43, and HG-35 looks at the diagnostics;
   `test_engine` pins that nothing of G1436 applies to a `direct` module. P-5i, P-5j and HG-42 fail on the core before.
 
 ### G1433 — What a remote process sends right before it ends is recorded

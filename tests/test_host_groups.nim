@@ -1645,7 +1645,7 @@ else:
           check not diag.anyIt("the Module Host of " & p & " ended" in it)
           writeFile(cfg.stateRoot.get / p / "go", "") # for a host that was not ended
 
-    test "[RUN-0358] [LDR-0086] [LDR-A015] [IMPL-DECISION G1436] HG-43: the time after a stop is over while the member still waits to join its group's host: nothing of it is loaded, the stop completes without a failure, and it can start again":
+    test "[RUN-0358] [LDR-0086] [LDR-A015] [IMPL-DECISION G1436] HG-43: a member is stopped before it joins its group's host, and the time after that stop is over: it joins none and none is started for it, the stop completes without a failure, and it can start again":
       proc startM1(e: Engine) {.thread.} =
         discard e.start("m1")
 
@@ -1669,6 +1669,7 @@ else:
         if beside:
           check e.start("p1").isOk
         let pid = e.groupPidForTests("p1")
+        let ends = hostEnds().len
         atHello.store(false)
         goOn.store(false)
         setJoinGateForTests(beforeHello)
@@ -1688,15 +1689,13 @@ else:
         joinThread(starting)
         joinThread(stopping)
         setJoinGateForTests(nil)
-        let diag = e.diagnostics()
+        let diag = e.diagnostics().filterIt("m1" in it)
         checkpoint diag.join(" | ")
         let m = e.view("m1").get
         check m.state == msUnloaded and m.failure.isNone
-        check not diag.anyIt("the initialization of m1" in it)
-        # Beside a neighbour nothing is ended for it: its start gives itself up.
-        check diag.countIt("the start of m1 was stopped before" in it) == ord(
-          not beside
-        )
+        # Nothing is ended for it: its start gives itself up.
+        check diag == @["the realize call for m1 failed with CANCELLED"]
+        check hostEnds().len == ends
         check not fileExists(cfg.stateRoot.get / "m1" / "inits")
         if beside:
           check e.view("p1").get.state == msReady

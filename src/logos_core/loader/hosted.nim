@@ -79,14 +79,20 @@ func refusal(r: LcnCarrierHelloRefused, ours: string): LoaderError =
   )
 
 proc refusedOr(
-    h: Host, why, fallback, ours: string, grp: GroupHost = nil
+    h: Host, why, fallback, ours: string, grp: GroupHost = nil, cancelled = false
 ): HostedOutcome =
   ## [G1128] A write to the host failed: the host is ended and reaped, then lane 0 is
   ## read to its end, since what the host wrote last is read before its end is final
   ## (`hostsup.confirm`, R3). A `hello_refused` there is the reason; else `fallback`.
   ## [IMPL-DECISION G1436] A member of a shared host leaves its group after that, since
   ## leaving ends lane 0. Its process goes on, so the read has a limit (`LastWords`).
-  result = failedWith(realizationFailed(fallback))
+  ## [IMPL-DECISION G1437] `cancelled`: before `init`, a write that failed because the
+  ## Runtime ended the host of a cancelled start is that cancellation.
+  result =
+    if cancelled:
+      cancelledStart()
+    else:
+      failedWith(realizationFailed(fallback))
   if grp == nil:
     h.endHost(why)
   while true:
@@ -140,6 +146,12 @@ proc startHosted*(
   template wasCancelled(): bool =
     cancelled != nil and cancelled(cancelledArg)
 
+  when defined(lcnTestHooks):
+    joinGateForTests(spec.moduleInstance)
+  if wasCancelled():
+    # [LDR-0086; IMPL-DECISION G1437] No host is started or joined for it.
+    return cancelledStart()
+
   var grp: GroupHost = nil
   if spec.hostGroup.isSome:
     var actualLock = ""
@@ -172,7 +184,10 @@ proc startHosted*(
   h.sendMsg(toMessage(LcnCarrierHello(protocol: ours))).isOkOr:
     return h.refusedOr(
       "the hello message was not sent",
-      "the Module Host ended before it was initialized", ours, grp,
+      "the Module Host ended before it was initialized",
+      ours,
+      grp,
+      wasCancelled(),
     )
   if h.isSandboxed():
     # [Track B; B-C2] Send OS sandbox policy BEFORE `init`, while the host is
@@ -183,10 +198,14 @@ proc startHosted*(
     h.sendMsg(toMessage(sbMsg)).isOkOr:
       return h.refusedOr(
         "the sandbox message was not sent",
-        "the Module Host ended before sandbox lockdown", ours,
+        "the Module Host ended before sandbox lockdown",
+        ours,
+        cancelled = wasCancelled(),
       )
     let ack = h.awaitLane0().valueOr:
       discard h.awaitEnd()
+      if wasCancelled():
+        return cancelledStart()
       return
         failedWith(realizationFailed("the Module Host ended before sandbox lockdown"))
     case ack.kind

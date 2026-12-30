@@ -1296,9 +1296,15 @@ when defined(posix) or defined(windows):
     var joinGate: Atomic[pointer]
 
     proc setJoinGateForTests*(gate: JoinGateForTests) =
-      ## [G1465] Runs in each start of a group's member, before it joins or spawns the
-      ## host, on the Loader's thread. A test holds one start there until another came.
+      ## [G1465] Runs in each hosted start, before it joins or spawns the host, on the
+      ## Loader's thread. A test holds one start there until another came, or was stopped
+      ## [G1437].
       joinGate.store(cast[pointer](gate))
+
+    proc joinGateForTests*(instance: string) =
+      let gate = joinGate.load
+      if gate != nil:
+        cast[JoinGateForTests](gate)(cstring(instance))
 
     var helloGate: Atomic[pointer]
 
@@ -1988,11 +1994,6 @@ when defined(posix) or defined(windows):
       ?s.startThreads()
       h.memberModule = sharedCString(module)
       h.memberInstance = sharedCString(instance)
-      when defined(lcnTestHooks):
-        let gate = joinGate.load
-        if gate != nil:
-          cast[JoinGateForTests](gate)(h.memberInstance)
-
       for retryIdx in 0 ..< 4:
         var g: GroupHost = nil
         var needSpawn = false
@@ -5116,6 +5117,9 @@ else:
 
     proc helloProtocolForTests*(): string =
       ""
+
+    proc joinGateForTests*(instance: string) =
+      discard
 
     proc helloGateForTests*(instance: string) =
       discard

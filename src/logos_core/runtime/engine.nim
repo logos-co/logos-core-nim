@@ -7959,16 +7959,19 @@ proc endHungInit(st: State, x: Inst, now: MonoTime) =
   ## A shared host is ended only when nobody else is in it: a neighbour that runs, or
   ## that is released right now, is not taken along. Until then, and while the Loader has
   ## no host for `x` yet, it is looked at again (`nextDeadline`).
-  ## Every member whose time is over ends with it, and is named.
+  ## Every member whose time is over ends with it, and is named. One that did not join
+  ## yet has nothing to end: the Loader looks at the cancellation before it joins [G1437].
   if not x.initOver(now) or x.hostOf.isNil:
     return
   let g = x.hostOf.hostGroup
+  if x.attempt.hostGroup.isSome and g.isNil:
+    return
   var over = @[x]
   if x.attempt.hostGroup.isSome:
     for y in st.presentMembers(x.attempt.hostGroup.get, x):
       if not y.initOver(now):
         return
-      if g != nil and y.hostOf != nil and y.hostOf.hostGroup == g:
+      if y.hostOf != nil and y.hostOf.hostGroup == g:
         over.add(y)
   for y in over:
     let a = y.attempt
