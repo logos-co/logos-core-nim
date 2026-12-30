@@ -24,15 +24,27 @@
 
 {.push raises: [], gcsafe.}
 
+import std/times
 import results
 import logos_sdk_common/abi/checks
 import logos_sdk_common/iface/outcome
 import ../runtime/[carrierid, hostsup, realizer, sidetable]
 import ./core
 
+const LastWords = initDuration(seconds = 2)
+  ## [IMPL] How long the Loader reads what a member wrote before its carrier failed. The
+  ## carrier's end follows at once; the limit is for one that never comes.
+
+type Cancelled* = proc(arg: pointer): bool {.nimcall, gcsafe, raises: [].}
+  ## Whether the `realize` that a start belongs to was cancelled. No closure: several
+  ## starts run at once, and one that holds the Loader's module would count its
+  ## references from several threads.
+
 type HostedOutcome* = object
   outcome*: Result[HostedInit, LoaderError]
   phase*: FailedPhase ## `fpInit`: the failure came from `_MODULE_init`
+  cancelled*: bool
+    ## [G1436] the `realize` was cancelled before `init` was sent: nothing was created
 
 func failedWith(e: LoaderError, phase = fpNone): HostedOutcome =
   HostedOutcome(outcome: Result[HostedInit, LoaderError].err(e), phase: phase)
@@ -66,13 +78,19 @@ proc refusedOr(
   ## [G1128] A write to the host failed: the host is ended and reaped, then lane 0 is
   ## read to its end, since what the host wrote last is read before its end is final
   ## (`hostsup.confirm`, R3). A `hello_refused` there is the reason; else `fallback`.
-  h.endHost(why, grp)
+  ## [IMPL-DECISION G1436] A member of a shared host leaves its group after that, since
+  ## leaving ends lane 0. Its process goes on, so the read has a limit (`LastWords`).
+  result = failedWith(realizationFailed(fallback))
+  if grp == nil:
+    h.endHost(why)
   while true:
-    let m = h.awaitLane0().valueOr:
+    let m = (if grp == nil: h.awaitLane0() else: h.awaitLane0(LastWords)).valueOr:
       break
     if m.kind == LcnCarrierMessageKind.lcn_Carrier_hello_refused:
-      return failedWith(refusal(m.arm_lcn_Carrier_hello_refused, ours))
-  failedWith(realizationFailed(fallback))
+      result = failedWith(refusal(m.arm_lcn_Carrier_hello_refused, ours))
+      break
+  if grp != nil:
+    h.endHost(why, grp)
 
 func codeOf(c: LcnCarrierInitFailedCodeChoice): LoaderErrorCode =
   type K = LcnCarrierInitFailedCodeChoiceKind
@@ -87,6 +105,8 @@ proc startHosted*(
     maxPayloadDepth: int,
     groupProgramIdx = -1,
     groupLockName = "",
+    cancelled: Cancelled = nil,
+    cancelledArg: pointer = nil,
 ): HostedOutcome =
   ## [plan §2.5 steps 3-9; AMEND LOADER §6.1] Steps 3, 6 and 7 here; the state
   ## directory (step 4) was established by the Loader's thread.
@@ -133,6 +153,7 @@ proc startHosted*(
     let forced = helloProtocolForTests()
     if forced.len > 0:
       ours = forced
+    helloGateForTests(spec.moduleInstance)
   h.sendMsg(toMessage(LcnCarrierHello(protocol: ours))).isOkOr:
     return h.refusedOr(
       "the hello message was not sent",
@@ -214,11 +235,23 @@ proc startHosted*(
     for i in 0 ..< b.len:
       b[i] = call.configuration[i]
     init.configuration = Opt.some(b)
+  if cancelled != nil and cancelled(cancelledArg):
+    # [LDR-0086; IMPL-DECISION G1436] The last moment at which nothing of the module was
+    # loaded: a `realize` that is cancelled before `_MODULE_init` creates nothing. A host
+    # of its own is ended; a member leaves its group, whose host goes on.
+    h.endHost("its start was cancelled before `_MODULE_init`", grp)
+    result =
+      failedWith(realizationFailed("the realize was cancelled before `_MODULE_init`"))
+    result.cancelled = true
+    return
+  when defined(lcnTestHooks):
+    initGateForTests(spec.moduleInstance)
   h.sendMsg(toMessage(init)).isOkOr:
     return h.refusedOr(
       "the init message was not sent",
       "the Module Host ended before it was initialized", ours, grp,
     )
+  h.openOrders()
   let m = h.awaitLane0().valueOr:
     if grp != nil:
       let wasLast = h.leaveGroup()

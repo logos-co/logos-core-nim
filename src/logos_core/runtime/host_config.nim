@@ -79,6 +79,7 @@ type
     stopDeadline*: Duration
     stopDeadlines*: StopDeadlines ## [IMPL-DECISION G561] `stop_deadlines`, checked
     shutdownGrace*: Duration
+    cancelledStart*: Duration ## [IMPL-DECISION G1436] zero: not given
     applyDeadline*: Duration ## [G61, fourth deadline; I87] `apply_configuration`
     maxPayloadDepth*: int
       ## [SPEC INTERFACE §4.5.1 l.3104; IF-02, I88] `max_payload_depth`: 128 to
@@ -1815,6 +1816,8 @@ proc decodeHostConfig*(
     ?deadline("stop_deadline_ms", cfg.runtime.stop_deadline_ms, DefaultStopDeadline)
   c.shutdownGrace =
     ?deadline("shutdown_grace_ms", cfg.runtime.shutdown_grace_ms, DefaultShutdownGrace)
+  c.cancelledStart =
+    ?deadline("cancelled_start_ms", cfg.runtime.cancelled_start_ms, DurationZero)
   c.applyDeadline =
     ?deadline("apply_deadline_ms", cfg.runtime.apply_deadline_ms, DefaultApplyDeadline)
   # [SPEC INTERFACE §4.5.1 l.3104; IF-02, I88] The one payload depth setting.

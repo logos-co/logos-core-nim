@@ -239,6 +239,43 @@ when defined(posix) or defined(windows):
     )
     releasePerThread()
 
+  var atGate, goOn: Atomic[bool]
+
+  proc holdStart(instance: cstring) {.nimcall, gcsafe, raises: [].} =
+    ## P-5g, P-5h: a start waits here on the Loader's thread.
+    atGate.store(true)
+    while not goOn.load:
+      sleep(1)
+
+  proc stopAtGate(e: Engine, t, stopper: var Thread[(Engine, string)]) =
+    ## Starts "h", stops it while its start waits in `holdStart`, and lets the start go
+    ## on. Both have ended when this returns.
+    atGate.store(false)
+    goOn.store(false)
+    createThread(t, startOn, (e, "h"))
+    check waitUntil(
+      proc(): bool =
+        atGate.load,
+      Answer,
+    )
+    createThread(stopper, stopOn, (e, "h"))
+    check waitUntil(
+      proc(): bool =
+        e.view("h").tryGet.state == msStopping,
+      Answer,
+    )
+    # The order is given. Where nothing holds it back, it is written now.
+    discard waitUntil(
+      proc(): bool =
+        hostOrdersWrittenForTests(),
+      1,
+    )
+    goOn.store(true)
+    joinThread(t)
+    joinThread(stopper)
+    let v = e.view("h").tryGet
+    check v.state == msUnloaded and v.failure.isNone
+
   proc stalledStart(
       e: Engine, instance: string, t: var Thread[(Engine, string)]
   ): bool =
@@ -482,6 +519,27 @@ when defined(posix) or defined(windows):
 
   # P-1 to P-5 -------------------------------------------------------------------------
 
+  # `listener_impl` is a consumer written with lcn-gen's typed helpers (G339):
+  # the beacon kit's provider, which opens its route to the meter with
+  # `kit/routes` at initialization (`tests/kit/listener_impl.nim`).
+  let beaconRoot =
+    acceptContractSet(readFile(fixtureDir / "beacon_module.cddl")).tryGet.primary.root
+
+  proc listenerRecord(hosted = true, state = "l"): ModuleRecord =
+    ModuleRecord(
+      module: "beacon_module",
+      strategy: (if hosted: stHostedDynamic else: stDirectDynamic),
+      placement: (if hosted: "process" else: ""),
+      artifact: ArtifactRecord(
+        id: "listener",
+        localPath: listenerLib,
+        hash: listenerDigest,
+        hashSuite: HashSuiteId,
+      ),
+      primaryContract: Opt.some(beaconRoot),
+      stateAssignment: Opt.some(state),
+    )
+
   suite "run.hosted: a hosted provider's endpoint (LOADER §5.3; RUNTIME §3.4; TRANSPORT §8.2)":
     teardown:
       leftover()
@@ -621,6 +679,192 @@ when defined(posix) or defined(windows):
         check e.view("hm").tryGet.state != msReady
         check noHostLeft()
       e.finish()
+
+    proc startHeld(
+        e: Engine, dir: string, offers: bool, t: var Thread[(Engine, string)]
+    ): bool =
+      ## Starts the module "h", whose `_MODULE_init` waits for the file `go` in `dir`;
+      ## true once it is in there. `offers`: it offers a service, so it has an endpoint.
+      writeFile(
+        dir / (if offers: "listen.cmd" else: "probe.cmd"),
+        (if offers: "\n\nhold\n" else: "block-init\n"),
+      )
+      discard e.create((if offers: listenerRecord() else: hostedProbe()), "h").tryGet
+      startReply.store(-2)
+      createThread(t, startOn, (e, "h"))
+      result = waitUntil(
+        proc(): bool =
+          fileExists(dir / (if offers: "held" else: "inits")),
+        Answer,
+      )
+      check result
+
+    test "[RUN-0705] [RUN-1074] [IMPL-DECISION G1436] P-5c a shutdown while a hosted module's `_MODULE_init` does not return does not wait out its grace: it is a clean one, and nothing is left":
+      for offers in [true, false]:
+        checkpoint "offers a service: " & $offers
+        let cfg = hosted()
+        let dir = cfg.stateOf(if offers: "l" else: "p")
+        let e = fixtureEngine(cfg)
+        var t: Thread[(Engine, string)]
+        let held = e.startHeld(dir, offers, t)
+        let began = getMonoTime()
+        e.requestShutdown()
+        let down = e.awaitShutdown()
+        let took = getMonoTime() - began
+        joinThread(t)
+        checkpoint "the shutdown took " & $took
+        if down.isErr:
+          checkpoint "shutdown: " & down.error.message
+        check held and down.isOk
+        check took < cfg.shutdownGrace div 2
+        check startReply.load != ord(msReady)
+        check noHostLeft()
+        writeFile(dir / "go", "") # for a host that this case failed to end
+        e.finish()
+
+    test "[RUN-0358] [IMPL-DECISION G1436] P-5d a hosted module is stopped while its `_MODULE_init` does not return: the stop does not wait out its deadline, and leaves no failure":
+      for offers in [true, false]:
+        checkpoint "offers a service: " & $offers
+        var cfg = hosted()
+        cfg.stopDeadline = initDuration(seconds = 10 * Slow)
+        let dir = cfg.stateOf(if offers: "l" else: "p")
+        let e = fixtureEngine(cfg)
+        var t: Thread[(Engine, string)]
+        check e.startHeld(dir, offers, t)
+        let began = getMonoTime()
+        let v = e.stop("h").tryGet
+        let took = getMonoTime() - began
+        joinThread(t)
+        checkpoint "the stop took " & $took
+        check v.state == msUnloaded and v.failure.isNone
+        check took < cfg.stopDeadline div 2
+        # An end that the Runtime chose, and no deadline that passed.
+        check e.diagnostics().countIt("the initialization of h did not return" in it) ==
+          1
+        check not e.diagnostics().anyIt("the stop deadline of" in it)
+        check noHostLeft()
+        # It can start again.
+        writeFile(dir / "go", "")
+        if not offers:
+          check e.start("h").tryGet.state == msReady
+        e.finish()
+
+    test "[RUN-0358] [RUN-1074] [IMPL-DECISION G1436] P-5e a `_MODULE_init` that returns soon after the stop gets its `_MODULE_destroy`":
+      for whole in [true, false]:
+        checkpoint "a shutdown: " & $whole
+        var cfg = hosted()
+        # Long enough for the slowest machine between the stop and `go`.
+        cfg.cancelledStart = initDuration(seconds = 20 * Slow)
+        cfg.shutdownGrace = cfg.cancelledStart * 5
+        cfg.stopDeadline = cfg.cancelledStart * 5
+        let dir = cfg.stateOf("p")
+        let e = fixtureEngine(cfg)
+        var t, stopper: Thread[(Engine, string)]
+        check e.startHeld(dir, false, t)
+        if whole:
+          e.requestShutdown()
+        else:
+          createThread(stopper, stopOn, (e, "h"))
+        check waitUntil(
+          proc(): bool =
+            e.view("h").tryGet.state == msStopping,
+          Answer,
+        )
+        check not fileExists(dir / "destroyed")
+        writeFile(dir / "go", "")
+        joinThread(t)
+        if whole:
+          check e.awaitShutdown().isOk
+        else:
+          joinThread(stopper)
+        let v = e.view("h").tryGet
+        check v.state == msUnloaded and v.failure.isNone
+        check readFile(dir / "destroyed").splitLines.countIt(it.len > 0) == 1
+        check noHostLeft()
+        e.finish()
+
+    test "[RUN-0705] [RUN-1074] [IMPL-DECISION G1436] P-5f several modules whose `_MODULE_init` does not return share that time at a shutdown":
+      var cfg = hosted()
+      cfg.cancelledStart = initDuration(seconds = 3 * Slow)
+      cfg.shutdownGrace = cfg.cancelledStart * 5
+      let e = fixtureEngine(cfg)
+      const Names = ["h1", "h2", "h3"]
+      var ts: array[3, Thread[(Engine, string)]]
+      for i, name in Names:
+        let dir = cfg.stateOf(name)
+        writeFile(dir / "probe.cmd", "block-init\n")
+        var r = hostedProbe()
+        r.stateAssignment = Opt.some(name)
+        discard e.create(r, name).tryGet
+        createThread(ts[i], startOn, (e, name))
+      for name in Names:
+        let dir = cfg.stateRoot.get / name
+        check waitUntil(
+          proc(): bool =
+            fileExists(dir / "inits"),
+          Answer,
+        )
+      let began = getMonoTime()
+      e.requestShutdown()
+      let down = e.awaitShutdown()
+      let took = getMonoTime() - began
+      for t in ts.mitems:
+        joinThread(t)
+      checkpoint "the shutdown took " & $took
+      if down.isErr:
+        checkpoint "shutdown: " & down.error.message
+      check down.isOk
+      check took >= cfg.cancelledStart and took < cfg.cancelledStart * 2
+      for name in Names:
+        check e.diagnostics().countIt(
+          "the initialization of " & name & " did not return" in it
+        ) == 1
+        writeFile(cfg.stateRoot.get / name / "go", "")
+      check noHostLeft()
+      e.finish()
+
+    test "[RUN-0358] [LDR-0086] [IMPL-DECISION G1436] P-5g a stop that comes before the host was sent anything: `_MODULE_init` is never called, and the host did not take an order for its first message":
+      for offers in [true, false]:
+        checkpoint "offers a service: " & $offers
+        let cfg = hosted()
+        let dir = cfg.stateOf(if offers: "m" else: "p")
+        let e = fixtureEngine(cfg)
+        discard e.create((if offers: hostedMeter() else: hostedProbe()), "h").tryGet
+        setHelloGateForTests(holdStart)
+        var t, stopper: Thread[(Engine, string)]
+        e.stopAtGate(t, stopper)
+        setHelloGateForTests(nil)
+        let last = hostEnds()[^1]
+        checkpoint "the host's end: " & $last
+        check not (last.exited and last.status == 3) # `hello_refused`
+        if not offers:
+          check not fileExists(dir / "inits")
+        check e.start("h").tryGet.state == msReady
+        e.finish()
+
+    test "[RUN-0358] [RUN-0200] [IMPL-DECISION G1436] P-5h a stop that comes just before `init` is sent: the orders go after it, and the module is initialized and destroyed":
+      for offers in [true, false]:
+        checkpoint "offers a service: " & $offers
+        var cfg = hosted()
+        # Long enough for the slowest machine: the host's program, the module and its end.
+        cfg.cancelledStart = initDuration(seconds = 20 * Slow)
+        cfg.shutdownGrace = cfg.cancelledStart * 5
+        cfg.stopDeadline = cfg.cancelledStart * 5
+        let dir = cfg.stateOf(if offers: "m" else: "p")
+        let e = fixtureEngine(cfg)
+        discard e.create((if offers: hostedMeter() else: hostedProbe()), "h").tryGet
+        setInitGateForTests(holdStart)
+        var t, stopper: Thread[(Engine, string)]
+        e.stopAtGate(t, stopper)
+        setInitGateForTests(nil)
+        let last = hostEnds()[^1]
+        checkpoint "the host's end: " & $last
+        check last.exited and last.status == 0
+        if not offers:
+          for name in ["inits", "destroyed"]:
+            check readFile(dir / name).splitLines.countIt(it.len > 0) == 1
+        check e.start("h").tryGet.state == msReady
+        e.finish()
 
     test "[IMPL-DECISION G272] R10 a direct routing rule meeting a hosted end: establish_route is NOT_READY with the reason":
       var cfg = hosted()
@@ -1277,27 +1521,6 @@ when defined(posix) or defined(windows):
       artifact: ArtifactRecord(
         id: "probe", localPath: probeLib, hash: probeDigest, hashSuite: HashSuiteId
       ),
-      stateAssignment: Opt.some(state),
-    )
-
-  # `listener_impl` is a consumer written with lcn-gen's typed helpers (G339):
-  # the beacon kit's provider, which opens its route to the meter with
-  # `kit/routes` at initialization (`tests/kit/listener_impl.nim`).
-  let beaconRoot =
-    acceptContractSet(readFile(fixtureDir / "beacon_module.cddl")).tryGet.primary.root
-
-  proc listenerRecord(hosted = true, state = "l"): ModuleRecord =
-    ModuleRecord(
-      module: "beacon_module",
-      strategy: (if hosted: stHostedDynamic else: stDirectDynamic),
-      placement: (if hosted: "process" else: ""),
-      artifact: ArtifactRecord(
-        id: "listener",
-        localPath: listenerLib,
-        hash: listenerDigest,
-        hashSuite: HashSuiteId,
-      ),
-      primaryContract: Opt.some(beaconRoot),
       stateAssignment: Opt.some(state),
     )
 

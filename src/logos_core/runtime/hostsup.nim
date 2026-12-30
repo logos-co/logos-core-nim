@@ -52,7 +52,8 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[atomics, locks, os, strutils, sysrand, tables]
+import std/[atomics, locks, monotimes, os, strutils, sysrand, tables]
+from std/times import Duration
 import results
 import logos_sdk_common/abi/[checks, cstatus, types]
 import logos_sdk_common/base/[parentwatch, perthread, testhooks]
@@ -354,6 +355,8 @@ type
     outQ: Channel[seq[byte]] ## lane-2 frames for the sender; empty: stop
     sender: Thread[Host]
     senderRunning: bool ## under `lock`
+    ordersOpen: bool
+      ## [IMPL-DECISION G1436] under `lock`: `init` is out, so the queued orders may go
     group: GroupHost ## [AMEND LOADER §6.1] non-nil for a member of a shared host group
     memberSeq: uint64 ## monotonic member sequence number within `group`
     memberModule, memberInstance: cstring ## shared copies for `group_add_member` (C3-C6)
@@ -1296,6 +1299,30 @@ when defined(posix) or defined(windows):
       ## [G1465] Runs in each start of a group's member, before it joins or spawns the
       ## host, on the Loader's thread. A test holds one start there until another came.
       joinGate.store(cast[pointer](gate))
+
+    var helloGate: Atomic[pointer]
+
+    proc setHelloGateForTests*(gate: JoinGateForTests) =
+      ## [G1436] Runs in each hosted start on the Loader's thread, when the host is there
+      ## and nothing was sent to it. A test brings an order at that moment.
+      helloGate.store(cast[pointer](gate))
+
+    proc helloGateForTests*(instance: string) =
+      let gate = helloGate.load
+      if gate != nil:
+        cast[JoinGateForTests](gate)(cstring(instance))
+
+    var initGate: Atomic[pointer]
+
+    proc setInitGateForTests*(gate: JoinGateForTests) =
+      ## [G1436] Runs in each hosted start on the Loader's thread, after its last look at
+      ## the cancellation and before `init` is written.
+      initGate.store(cast[pointer](gate))
+
+    proc initGateForTests*(instance: string) =
+      let gate = initGate.load
+      if gate != nil:
+        cast[JoinGateForTests](gate)(cstring(instance))
 
     var hookLock: Lock
     var heldHosts, brokenHosts: array[64, uint] ## [plan §2.3] under `hookLock`
@@ -2424,13 +2451,8 @@ when defined(posix) or defined(windows):
         return Opt.some(h.endOf())
     Opt.none(HostEnd)
 
-  proc awaitLane0*(h: Host): Opt[LcnCarrierMessage] =
-    ## The next lane-0 message from the host; none once it has ended.
-    var f: seq[byte]
-    try:
-      f = h.lane0.recv()
-    except Exception:
-      return Opt.none(LcnCarrierMessage)
+  proc lane0Message(h: Host, f: sink seq[byte]): Opt[LcnCarrierMessage] =
+    ## What was read from lane 0; none for the marker of the host's end.
     if f.len == 0:
       try:
         h.lane0.send(f) # the marker stays for any later wait
@@ -2440,6 +2462,32 @@ when defined(posix) or defined(windows):
     let m = decodeMessage(f).valueOr:
       return Opt.none(LcnCarrierMessage)
     Opt.some(m)
+
+  proc awaitLane0*(h: Host): Opt[LcnCarrierMessage] =
+    ## The next lane-0 message from the host; none once it has ended.
+    var f: seq[byte]
+    try:
+      f = h.lane0.recv()
+    except Exception:
+      return Opt.none(LcnCarrierMessage)
+    h.lane0Message(f)
+
+  proc awaitLane0*(h: Host, limit: Duration): Opt[LcnCarrierMessage] =
+    ## [IMPL-DECISION G1436] As above, but none after `limit` too: for a member of a
+    ## shared host, whose process may go on without ever ending this member's carrier.
+    ## With `tryRecv` and not `peek`, whose look at the capacity is a data race with a
+    ## `send` that grows the queue ([IMPL], upstream draft 8).
+    let until = getMonoTime() + limit
+    while true:
+      try:
+        let (got, f) = h.lane0.tryRecv()
+        if got:
+          return h.lane0Message(f)
+      except Exception:
+        return Opt.none(LcnCarrierMessage)
+      if getMonoTime() >= until:
+        return Opt.none(LcnCarrierMessage)
+      sleep(1)
 
   # Hosted endpoints [G273] ------------------------------------------------------------------
 
@@ -2460,21 +2508,28 @@ when defined(posix) or defined(windows):
         ordersWritten += 1
     releasePerThread()
 
+  proc senderRuns(h: Host): bool =
+    ## Under `h.lock`: the sender's thread runs, or was started now.
+    if not h.senderRunning:
+      try:
+        createThread(h.sender, senderMain, h)
+      except Exception:
+        return false
+      h.senderRunning = true
+    true
+
   proc queueOut(h: Host, f: sink seq[byte]): SubmitResult =
     ## [G273 interim (K38)] One lane-2 order for the sender. None carries a
     ## payload or a success (`hostio.toMessage`), so none is charged against
     ## an output budget: the host's loop charges what it commits itself.
+    ## [IMPL-DECISION G1436] Before `openOrders` it stays in the queue.
     when defined(lcnTestHooks):
       trace(f)
     withLock h.lock:
       if h.confirmed or h.carrierDown:
         return sbStopped
-      if not h.senderRunning:
-        try:
-          createThread(h.sender, senderMain, h)
-        except Exception:
-          return sbStopped
-        h.senderRunning = true
+      if h.ordersOpen and not h.senderRuns():
+        return sbStopped
       try:
         h.outQ.send(f)
       except Exception:
@@ -2482,6 +2537,20 @@ when defined(posix) or defined(windows):
       when defined(lcnTestHooks):
         ordersGiven += 1
     sbOk
+
+  proc openOrders*(h: Host) =
+    ## [IMPL-DECISION G1436] The Loader's thread, once `init` is written. The Runtime
+    ## can have an order for a host from the moment that it is listed, before the Loader
+    ## has sent it anything: the end of its endpoint, when the module is stopped at once.
+    ## But a host's first messages are `hello`, `sandbox` where it applies, and `init`
+    ## (docs/HOST-PROGRAM.md §4), and it ends on any other. So the orders wait for them,
+    ## and then go in the order in which they were given.
+    withLock h.lock:
+      h.ordersOpen = true
+      if h.confirmed or h.carrierDown or h.outQ.peek <= 0:
+        return
+      # Without a thread for it the next order tries again; its host ends with its start.
+      discard h.senderRuns()
 
   proc notify*(h: Host, m: LcnCarrierMessage) =
     ## [plan §2.8; part 4b-3.3] A notice from the Runtime thread
@@ -2535,6 +2604,10 @@ when defined(posix) or defined(windows):
         joinThread(h.sender)
       except Exception:
         discard
+    else:
+      when defined(lcnTestHooks):
+        # Orders that waited for `openOrders` are dropped with their host.
+        ordersWritten += max(h.outQ.peek, 0)
 
   proc findIndex(s: HostSupervisor, index: uint64): Host =
     ## The live host numbered `index`, retained; nil when there is none.
@@ -3862,9 +3935,8 @@ when defined(posix) or defined(windows):
     of roFailed:
       h.carrierLost("the carrier to the Module Host failed: " & why)
 
-  proc confirm(s: HostSupervisor, h: Host, r: var FrameReader) =
-    ## [R3] The host is reaped and its group is gone: what it wrote last is
-    ## read, then the end is final.
+  proc readRest(s: HostSupervisor, h: Host, r: var FrameReader) =
+    ## What the host wrote last: what its carrier holds now.
     for _ in 0 ..< 64:
       var down: bool
       withLock h.lock:
@@ -3881,6 +3953,11 @@ when defined(posix) or defined(windows):
         if winPollSockets(0, addr fd, 1, 0, 0, addr ready, nil) <= 0 or ready == 0:
           break
       s.readHost(h, r)
+
+  proc confirm(s: HostSupervisor, h: Host, r: var FrameReader) =
+    ## [R3] The host is reaped and its group is gone: what it wrote last is
+    ## read, then the end is final.
+    s.readRest(h, r)
     var e: HostEnd
     withLock h.lock:
       h.carrierDown = true
@@ -3988,7 +4065,12 @@ when defined(posix) or defined(windows):
       false
 
   when defined(posix) or defined(windows):
-    proc readGroup(s: HostSupervisor, g: GroupHost, r: var FrameReader) =
+    proc readGroup(
+        s: HostSupervisor,
+        g: GroupHost,
+        r: var FrameReader,
+        readers: var Table[uint, FrameReader],
+    ) =
       var frames: seq[seq[byte]]
       let (o, why) = readFrames(g.daemonCtlFd, r, frames)
       for f in frames:
@@ -4052,6 +4134,10 @@ when defined(posix) or defined(windows):
               withLock g.lock:
                 gEnd = g.ending or g.terminating or g.confirmed
               if not gEnd:
+                # [IMPL-DECISION G1436] This notice can be read before the member's own
+                # carrier: what it wrote last, such as `hello_refused`, comes first.
+                readers.withValue(cast[uint](found), own):
+                  s.readRest(found, own[])
                 s.confirmMemberAlone(
                   found, "member carrier lost; Module Host continued"
                 )
@@ -4642,7 +4728,7 @@ when defined(posix) or defined(windows):
         for j, g in watchedGroups:
           if fds[1 + watched.len + j].revents != 0:
             try:
-              s.readGroup(g, groupReaders[cast[uint](g)])
+              s.readGroup(g, groupReaders[cast[uint](g)], readers)
             except KeyError:
               discard
         for i, h in watched:
@@ -4675,7 +4761,7 @@ when defined(posix) or defined(windows):
         for j, g in watchedGroups:
           if ready[watched.len + j] != 0'u8:
             try:
-              s.readGroup(g, groupReaders[cast[uint](g)])
+              s.readGroup(g, groupReaders[cast[uint](g)], readers)
             except KeyError:
               discard
         for i, h in watched:
@@ -4924,6 +5010,9 @@ else:
   proc awaitLane0*(h: Host): Opt[LcnCarrierMessage] =
     Opt.none(LcnCarrierMessage)
 
+  proc awaitLane0*(h: Host, limit: Duration): Opt[LcnCarrierMessage] =
+    Opt.none(LcnCarrierMessage)
+
   proc busy*(s: HostSupervisor): bool =
     false
 
@@ -5001,6 +5090,9 @@ else:
   proc endDispatch*(d: HostDispatch) =
     discard
 
+  proc openOrders*(h: Host) =
+    discard
+
   when defined(lcnTestHooks):
     # [DECISIONS I92] No Module Host here, so none to arm.
     proc setWipeAudit*(patterns: openArray[seq[byte]]) =
@@ -5014,6 +5106,12 @@ else:
 
     proc helloProtocolForTests*(): string =
       ""
+
+    proc helloGateForTests*(instance: string) =
+      discard
+
+    proc initGateForTests*(instance: string) =
+      discard
 
   proc retainGroup*(g: GroupHost) =
     discard

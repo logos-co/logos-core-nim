@@ -220,6 +220,9 @@ type
     request: RealizeRequest
     handoff: InitHandoff
     cancelled: bool ## an explicit stop or shutdown was ordered after it
+    initUntil: Opt[MonoTime]
+      ## [G1436] stopped while its Module Host realizes it: when that host is ended;
+      ## none before the stop, and once it was ended
     expired: bool ## the startup deadline passed
     failed: bool ## the attempt failed or a failure was reported
     provides: bool ## its realization exposes a provider view once `ready`
@@ -7918,6 +7921,58 @@ proc beginAttempt(st: State, a: Attempt) {.gcsafe.} =
     st.failAttempt(a, Failure(kind: fkOther, reason: "the Module Loader is not hosted"))
     st.finishAttempt(a)
 
+proc limitInit(st: State, x: Inst) =
+  ## [SPEC RUNTIME l.628-633 of 513c8faa; IMPL-DECISION G1436] `x` is stopped while its
+  ## Module Host still realizes it: that shortens the startup deadline of the attempt. Its
+  ## `_MODULE_init` gets a short time to return, so that a module that is nearly done ends
+  ## with its `_MODULE_destroy`. It counts from the order of the stop. At a shutdown that
+  ## is one moment for every module, so they do not queue behind each other.
+  let a = x.attempt
+  if a.isNil or a.phase != apRealize or a.initUntil.isSome or not x.hosted:
+    return
+  let now = getMonoTime()
+  let (began, limit) =
+    if st.shuttingDown:
+      (st.shutdownDeadline - st.cfg.shutdownGrace, st.cfg.shutdownGrace)
+    elif x.stopDeadline.isSome:
+      (now, x.stopDeadline.get - now)
+    else:
+      (now, st.cfg.stopDeadline)
+  let time =
+    if st.cfg.cancelledStart > DurationZero:
+      min(st.cfg.cancelledStart, limit)
+    else:
+      min(DefaultCancelledStart, limit div 5)
+  a.initUntil = Opt.some(began + time)
+
+proc initOver(x: Inst, now: MonoTime): bool =
+  ## [G1436] The time of `limitInit` is over for `x`, and its host still realizes it.
+  let a = x.attempt
+  a != nil and a.phase == apRealize and a.initUntil.isSome and now >= a.initUntil.get
+
+proc endHungInit(st: State, x: Inst, now: MonoTime) =
+  ## [SPEC RUNTIME l.633 of 6cac8335; G269; IMPL-DECISION G1436] Ends the Module Host of
+  ## an initialization that did not return in time: no context is live, so no
+  ## `_MODULE_destroy` is owed. The Loader's `realize` then fails and the stop completes.
+  ## A shared host is ended only when nobody else is in it: a neighbour that runs, or
+  ## that is released right now, is not taken along. Until then, and while the Loader has
+  ## no host for `x` yet, it is looked at again (`nextDeadline`).
+  if not x.initOver(now) or x.hostOf.isNil:
+    return
+  let a = x.attempt
+  if a.hostGroup.isSome:
+    for y in st.presentMembers(a.hostGroup.get, x):
+      if not y.initOver(now):
+        return
+  a.initUntil = Opt.none(MonoTime)
+  let ran = now - (a.deadline - st.cfg.startupDeadline)
+  st.diagnose(
+    "the initialization of " & x.id &
+      " did not return after its stop; its Module Host is ended " & $ran.inMilliseconds &
+      " ms after its start began"
+  )
+  x.endHost("its initialization did not return after its stop")
+
 proc stopInstance(
     st: State,
     x: Inst,
@@ -8023,6 +8078,7 @@ proc stopInstance(
     # when the instance enters `stopping`; shutdown has its own grace. Its
     # figure is the instance's own (IMPL-DECISION G561).
     x.stopDeadline = Opt.some(st.newStopDeadline(x))
+  st.limitInit(x)
   if st.shared.remoteSrc != nil and st.shared.remoteSrcHooks.onBeginStop != nil:
     # [DECISIONS G575] Close admission on this consumer's remote Runtime
     # Control bindings at once, cancel in-flight calls, and bound them by
@@ -8505,6 +8561,7 @@ proc shutdownOrder(st: State): seq[Inst] =
 proc shutdownStep(st: State) =
   ## [SPEC RUNTIME §10.2 step 3] Releases dependents before prerequisites, in
   ## reverse creation order otherwise; execution intent is preserved.
+  let now = getMonoTime()
   var progress = true
   while progress:
     progress = false
@@ -8515,7 +8572,10 @@ proc shutdownStep(st: State) =
       for (pre, dep) in st.cfg.ordering:
         if pre == x.id:
           let d = st.instances.getOrDefault(dep)
-          if not d.isNil and d.state notin {msUnloaded, msError}:
+          # [G1436] A start that only waits for the end of its host needs nothing any more:
+          # it has no context, so no `_MODULE_destroy` that might use `x`. And a shared
+          # host that `x` is in is ended for it only once `x` is released.
+          if not d.isNil and d.state notin {msUnloaded, msError} and not d.initOver(now):
             dependentLive = true
       if not dependentLive:
         st.stopInstance(x, nil, keepIntent = true)
@@ -19862,6 +19922,10 @@ proc hostEnded(st: State, h: Host, e: HostEndNote) =
         else: "member carrier lost while shared Module Host continued"
       ),
     )
+    if e.orderly and a != nil and a.phase == apRealize:
+      # [IMPL-DECISION G1436; R7 (c)] It said why before it ended, as with
+      # `hello_refused`: the Loader's `realize` fails with that, as for a host of its own.
+      return
     st.diagnose("the member carrier of " & x.id & " ended alone: " & fAlone.reason)
     if a != nil and a.phase == apRealize:
       st.failAttempt(a, fAlone)
@@ -21693,6 +21757,8 @@ proc checkDeadlines(st: State) =
   if st.ldr.configure != nil and st.ldr.checking and st.ldr.cannotStart.isNone and
       now >= st.ldr.deadline:
     st.loaderCheckExpired()
+  var hungLeft = false
+    ## [G1436] an initialization is over its time, its host still there
   for x in st.instances.values:
     let a = x.attempt
     if a != nil and a.phase in {apBind, apInit, apRealize} and not a.expired and
@@ -21709,6 +21775,8 @@ proc checkDeadlines(st: State) =
         # [SPEC RUNTIME l.633; G269] A Module Host still initializing is ended
         # at once; the Loader's `realize` then fails and nothing remains.
         x.endHost("the startup deadline passed")
+    st.endHungInit(x, now)
+    hungLeft = hungLeft or x.initOver(now)
     if a != nil and a.phase == apReadyPending:
       if now >= a.deadline:
         st.failAttempt(
@@ -21731,6 +21799,8 @@ proc checkDeadlines(st: State) =
       # Loader's `release` succeeds and the stop completes `unloaded`.
       st.diagnose(st.overrunNote(x))
       st.recordOverrun(x, "the stop deadline passed")
+  if hungLeft and st.shuttingDown and not st.shutdownDone:
+    st.shutdownStep() # [G1436] what waited for such a start is released
   if st.shuttingDown and not st.shutdownDone and now >= st.shutdownDeadline:
     # [SPEC RUNTIME l.3702, l.3732; P5a M11] Release is initiated for every
     # realization not yet released, the ordering and the authority's hold
@@ -21764,6 +21834,15 @@ proc nextDeadline(st: State): Opt[MonoTime] =
     if a != nil and a.phase in {apBind, apInit, apRealize} and not a.expired and
         not a.cancelled and not a.failed:
       consider(a.deadline)
+    if a != nil and a.phase == apRealize and a.initUntil.isSome:
+      # [G1436] Once it is over: what `endHungInit` waits for may wake nobody.
+      let now = getMonoTime()
+      consider(
+        if x.initOver(now):
+          now + InitLook
+        else:
+          a.initUntil.get
+      )
     if a != nil and a.phase == apReadyPending:
       consider(a.deadline)
       consider(

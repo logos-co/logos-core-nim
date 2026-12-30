@@ -14736,6 +14736,7 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 
 ### G1432 — A module that is stopped while it starts does not end its group's Module Host
 - **Kind:** IMPL · **Specs** (`513c8faa`): LOADER l.394-397; RUNTIME l.998, l.1756; LDR-A015, RUN-A011. **Amends** G273.
+  **Amended by** G1436 (how long the initialization may take then).
 - **What was wrong:** the Runtime makes the endpoint of a hosted provider before the Module Host has the module, and ends it when
   the module is stopped. If that order came before the module served, the host took it for a broken carrier and ended with 70.
   The rule is from the time when a host had one module. In a host group it took every other member with it, however well they
@@ -14754,6 +14755,62 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Not done here:** other errors of one member still end the process, as when no thread can be started for it.
 - **Tests:** `test_module_host` H-29 (the order at every moment of the start, with one endpoint and with two), H-30 (after a start
   or a serve that failed, and beside the release), H-31; `test_host_groups` HG-35, HG-36, HG-37.
+
+### G1436 — A stopped start has 2 s to end, and a host gets no order before its first messages
+- **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME l.574-577, l.628-633, l.1756, l.3915, l.4030-4036; LOADER
+  l.394-397; LDR-0086, LDR-A015, RUN-0358, RUN-0705, RUN-1074. **Amends** G1432, G273, G1114.
+- **What was wrong, 1:** since G1432 a module that is stopped while it starts ends its initialization first. One that
+  hangs there used up the whole deadline of the stop. At a shutdown that is the only deadline (`shutdown_grace_ms`, 10
+  s), so the shutdown took 10 s and ended with an error: the module, the Module Loader and the authority had
+  unresolved cleanup. Before G1432 the host of a module that offers a service was gone at once, by accident. One that
+  only consumes always waited.
+- **What was wrong, 2:** a host is known to the Runtime from the moment it is there or joined, and the Module Loader
+  sends `hello` after that, on another thread. The order that ends an endpoint could be written between the two,
+  against docs/HOST-PROGRAM.md §4. The host took it for a Runtime of another version and ended with 3, in a host group
+  with every neighbour. It is as old as host groups (`v0.7.0-rc`). It was seen twice in tests, once on Linux and once
+  on Windows.
+- **Decision, the time of an initialization that nobody wants any more:** the order of a stop, or of a shutdown,
+  shortens the startup deadline of the attempt that it cancels (l.628). Its `_MODULE_init` has 2 s from that order,
+  and at most a fifth of the deadline of the stop; `cancelled_start_ms` sets another figure, up to that deadline. This
+  time is part of the stop's deadline and not added to it. At a shutdown it is one moment for every module, so several
+  that hang do not queue.
+  - One that returns in time gets its `_MODULE_destroy` as after any other start.
+  - After that the Runtime ends the Module Host, as at the startup deadline (l.633, G269). No context is live, so no
+    `_MODULE_destroy` is owed. The stop completes when the end of the host is confirmed: `unloaded`, no failure, and
+    at a shutdown nothing unresolved. The Runtime's diagnostics name the module and say how long its start had run.
+  - It is no expired drain deadline, so `cleanup-timeout` is not recorded. Nor is it `host-terminated`: the Runtime
+    ordered the end (l.3915).
+  - A `direct` module shares the Runtime's process and cannot be ended (l.633). Nothing changes for it.
+- **A shared host** is ended for such a member only when nobody else is in it. So a stop of one member never takes a
+  neighbour along before the stop's own deadline, as before. At a shutdown the neighbours are released and the host is
+  ended then, also when the member that hangs depends on one of them: once its time is over it no longer holds back
+  the release of what it depends on, since it has no context that could use it.
+- **Decision, the order of the first messages:**
+  - The Runtime keeps the orders for a host in its queue until `init` is written, and then sends them as they were
+    given. Not only until `hello`: a sandboxed host expects its policy in between.
+  - The Module Loader looks once more, right before it writes `init`, whether the start was cancelled. If so nothing
+    of the module is ever loaded: a host of its own is ended, a member leaves its group, and `realize` fails CANCELLED
+    as it does before the host is there (LDR-0086).
+  - A member whose first message is wrong gets the same `hello_refused` with both identifiers, and ends alone wherever
+    the process is shared (`LCN_MEMBER_SHARED`). A host with one member ends with 3 as before.
+  - The Runtime's record of a member names that answer, as G1128 has it for a host of its own. The Module Loader reads
+    what the member wrote last, for at most 2 s, and leaves the group after that. The supervisor does the same before
+    it takes the group's notice that a member has ended. And a member that said why before it ended is no lost
+    carrier: `realize` fails with what it said.
+  - On Windows such a member reads on until the Runtime closes its end, for at most 2 s, before it closes its own.
+    Windows drops what was written into a socket and not read yet, when its writer closes it with unread bytes, here
+    `init`. A process that ends does not lose it that way: a host of its own is as before.
+- **For module authors:** a start that is healthy but slow is cut 2 s after the stop too, at any point of its
+  initialization, as by a power cut. What takes long, such as moving data to a new form, belongs behind the
+  initialization. For a module that offers no service this is new: it had the whole deadline of the stop.
+- **The protocol's identifier changes:** the comment on `hello` in `runtime/carrier.cddl` says the same, and that
+  file's bytes, comments included, are part of the identifier (G1114). So a host program and a Runtime come from one
+  core revision, as ever. No release is affected: the identifier of `v0.7.0-rc` was already another one.
+- **Limit:** `stop_module` for one member of a shared host, whose initialization hangs beside a neighbour that runs,
+  still waits for the stop's whole deadline, and then ends the shared host with the neighbour (LDR-A015, G1432). A
+  process holds no part that could be ended alone.
+- **Tests:** `test_hosted_routes` P-5c to P-5h; `test_host_groups` HG-39, HG-40 (with and without a dependency),
+  HG-41; `test_module_host` H-32; `test_host` (the setting). P-5c, P-5d, HG-39 and HG-40 fail on the core before.
 
 ### G1433 — What a remote process sends right before it ends is recorded
 - **Kind:** IMPL, cures G571's stop · **Specs** (`513c8faa`): RUNTIME l.3381-3385.
@@ -24061,6 +24118,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1432 | A module that is stopped while it starts does not end its group's Module Host | IMPL | 10 |
 | G1433 | What a remote process sends right before it ends is recorded | IMPL | 10 |
 | G1434 | A decision that waited for another one is used only if it still holds | IMPL | 7 |
+| G1436 | A stopped start has 2 s to end, and a host gets no order before its first messages | IMPL | 10 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1451 | `blockchain_module` v4 and its two public interfaces | Owner | 11 |
 | G1452 | What `send_transaction` checks, and what the operator must set | IMPL | 11 |

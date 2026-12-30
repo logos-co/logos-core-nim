@@ -56,6 +56,9 @@ when defined(lcnWipeAudit):
   import logos_sdk_common/base/wipeaudit
 import ../transport/io/sock
 import ./[consumer, endpoint, entrysandbox, rcbinding, selected, state, steptrace]
+when defined(windows):
+  import std/monotimes
+  from std/times import inMilliseconds, initDuration
 
 export SandboxExtra
 
@@ -996,6 +999,31 @@ proc nextInitialFrame(
   result = move pending[0]
   pending.delete(0)
 
+when defined(windows):
+  const RefusalRead = initDuration(seconds = 2)
+    ## [IMPL] How long a member that refused reads on, where the Runtime never closes
+
+  proc readToEnd() =
+    ## [IMPL-DECISION G1436] A member of a shared host, after its refusal. Windows drops
+    ## what this end wrote and the Runtime has not read yet, when a process that goes on
+    ## closes the socket with bytes of the Runtime's in it. Here that is `init`, which
+    ## follows `hello` at once. So the writes are ended, and what still comes is read and
+    ## dropped until the Runtime closes its end, as it does on a refusal.
+    discard shutdownWrite(hs.fd)
+    let until = getMonoTime() + RefusalRead
+    var buf: array[16384, byte]
+    while true:
+      let left = (until - getMonoTime()).inMilliseconds
+      if left <= 0:
+        return
+      var fd = hs.fd
+      var ready: uint8
+      if winPollSockets(0, addr fd, 1, 0, cint(left), addr ready, nil) <= 0:
+        return
+      let n = sockRecv(fd, addr buf[0], csize_t(buf.len))
+      if n == 0 or (n < 0 and not wouldBlock(n)):
+        return
+
 proc checkHello(
     reader: var FrameReader,
     pending: var seq[seq[byte]],
@@ -1006,6 +1034,8 @@ proc checkHello(
   ## thread starts: the first frame must be `hello` naming this build's carrier
   ## protocol. Otherwise the host answers `hello_refused` with both identifiers, says
   ## so on stderr and ends with 3; nothing else has been read or done.
+  ## [IMPL-DECISION G1436] Where the process is shared, only this member ends, with the
+  ## same answer: the others have their own carriers, whose protocol was compared.
   let f = nextInitialFrame(
     reader, pending, receivedFds, ctruncCount, "the carrier closed before hello"
   )
@@ -1024,11 +1054,17 @@ proc checkHello(
     theirs = "(none: a frame that does not decode)"
   hs.stopping.store(true) # a Runtime that already left: the answer is best effort
   send(toMessage(LcnCarrierHelloRefused(host: ours, runtime: theirs)))
+  when defined(windows):
+    if hs.shared:
+      readToEnd()
+  let why =
+    "the Runtime speaks carrier protocol " & theirs & "; this host program speaks " &
+    ours & ": build both from one core revision"
+  if hs.shared:
+    memberCarrierLost(why)
+    return
   try:
-    stderr.writeLine(
-      "logos-module-host: the Runtime speaks carrier protocol " & theirs &
-        "; this host program speaks " & ours & ": build both from one core revision"
-    )
+    stderr.writeLine("logos-module-host: " & why)
   except IOError:
     discard
   exitnow(ExitProtocolRefused)

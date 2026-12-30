@@ -100,7 +100,8 @@ the carrier itself. The kit does.
   (`carrier.cddl` l.161), and a fixed text describing the program's arguments and fds 3 to 6 (§2). It is computed
   from what the build embeds, never typed by hand. [G1114]
 - **A different identifier is refused.** The kit compares it with its own. On a difference it sends
-  `hello_refused` with both identifiers, prints them, and ends the process with status 3; the Runtime fails the
+  `hello_refused` with both identifiers, prints them, and ends the process with status 3. A member that shares its
+  process (`LCN_MEMBER_SHARED`, or a host group's) ends alone, and the process goes on [G1436]. The Runtime fails the
   realization with `realization-failed`: "the Module Host speaks carrier protocol <its>; this Runtime
   speaks <ours>: build both from one core revision". A first frame that is not `hello` (a Runtime older than this
   rule) is refused the same way. The shapes of `hello` and `hello_refused` never change, so every version can read
@@ -448,7 +449,8 @@ process has one thread: before it starts a toolkit, a thread pool or anything el
   arguments it gets; `run_on_main` running the three entries on the C host's main thread and nothing else there.
 - **The protocol:** a host program from another protocol is refused with both identifiers, and a first frame
   other than `hello` is refused; the refusal reaches the record even when the Runtime's next write fails (a 1 MiB
-  configuration).
+  configuration). In a shared process both end that member only: the other keeps running and is released in order
+  (H-32), and a group host goes on (HG-41) [G1436].
 - **The C form runs with `LCN_MEMBER_RETURN`;** the plain host keeps ending the process at release, so both endings
   are tested.
 - **Start and sandbox:** wrong kinds on fds 4 to 6 end with 2; `--sandbox` is reported; `lcn_member_run` ends with

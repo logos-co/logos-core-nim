@@ -119,7 +119,8 @@ lcn.carrier_failure = {
 ; BLAKE3-256 of this file's bytes, the transport limits' field names in
 ; `init.transport`'s order and the fixed text on the program's arguments and
 ; descriptors (runtime/carrierid.nim). A host speaking another protocol, or
-; given another first frame, answers `hello_refused` and exits 3. FROZEN: the
+; given another first frame, answers `hello_refused` and exits 3; a member that
+; shares its process ends alone, and the process goes on (G1436). FROZEN: the
 ; shapes of `hello` and `hello_refused` never change, so every revision reads
 ; them; test_carrier decodes fixed bytes of each.
 lcn.carrier_hello = {

@@ -44,6 +44,12 @@ const
     ## [IMPL] the longest, as for the host configuration's deadlines
   DefaultStopDeadline* = initDuration(seconds = 10)
   DefaultShutdownGrace* = initDuration(seconds = 10)
+  DefaultCancelledStart* = initDuration(seconds = 2)
+    ## [IMPL-DECISION G1436] how long the initialization of a hosted module may still
+    ## run once the module is stopped; at most a fifth of the deadline of that stop
+  InitLook* = initDuration(milliseconds = 200)
+    ## [IMPL-DECISION G1436] how often it is looked at again when that time is over and
+    ## its Module Host cannot be ended yet
   DefaultApplyDeadline* = initDuration(seconds = 120)
     ## [IMPL-DECISION G61, fourth deadline; I87] how long a live
     ## configuration application may take: expiry is destructive
@@ -1029,6 +1035,9 @@ type
       ## [IMPL-DECISION G561] per-instance and per-module figures for explicit
       ## and enforcement stops; `stopDeadline` where neither names the instance
     shutdownGrace*: Duration
+    cancelledStart*: Duration
+      ## [IMPL-DECISION G1436] how long a stopped module's initialization may still run,
+      ## and at most the deadline of that stop; zero is `DefaultCancelledStart`
     applyDeadline*: Duration
       ## [G61, fourth deadline; I87] `apply_configuration`, from acceptance
       ## to the hook's result; zero is `DefaultApplyDeadline`

@@ -568,6 +568,10 @@ proc runInit(
       t.destroy(t.context)
   ok(realizeResponse(reply.outcome))
 
+proc realizeCancelled(services: pointer): bool {.nimcall, gcsafe, raises: [].} =
+  ## [G1436] For `startHosted`, on the thread of its `realize`.
+  cast[ptr ModuleServices](services)[].isCancelled()
+
 proc `realize`(
     m: LoaderModule, request: LogosNSModuleLoaderRealizeRequest
 ): Result[LogosNSModuleLoaderRealizeResponse, InvocationFailure] =
@@ -648,9 +652,18 @@ proc `realize`(
         return ok(realizeResponse(RecordResult.err(error)))
       # [plan §2.5; AMEND LOADER §6.1] The Module Host runs `_MODULE_init`; this thread waits.
       var r = startHosted(
-        host, step.hosted, m.maxPayloadDepth, groupProgramIdx, groupLockName
+        host,
+        step.hosted,
+        m.maxPayloadDepth,
+        groupProgramIdx,
+        groupLockName,
+        realizeCancelled,
+        addr m.services,
       )
       clearProtectedInput(dir)
+      if r.cancelled:
+        m.core.abandon(instance)
+        return err(failure(ecCancelled, "the realize was cancelled"))
       step = m.core.hostedDone(instance, move r.outcome, r.phase, host)
 
 proc `get_status`(

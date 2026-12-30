@@ -819,6 +819,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
     stopDeadline: c.stopDeadline,
     stopDeadlines: c.stopDeadlines,
     shutdownGrace: c.shutdownGrace,
+    cancelledStart: c.cancelledStart,
     applyDeadline: c.applyDeadline,
     maxPayloadDepth: c.maxPayloadDepth,
     endedRoutes: DefaultEndedRoutes,

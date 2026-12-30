@@ -108,6 +108,7 @@ lcn.app_runtime = {
   ? startup_deadline_ms: uint32,
   ? stop_deadline_ms: uint32,
   ? shutdown_grace_ms: uint32,
+  ? cancelled_start_ms: uint32,
   ? apply_deadline_ms: uint32,
   ? max_payload_depth: uint16,
   ? endpoint_dir: lcn.app_path,

@@ -86,7 +86,7 @@ else:
   import logos_sdk_common/contracts/rc_types
   import logos_sdk_common/pins
   import
-    ./support/[fakeca, permfixture],
+    ./support/[coretuner, fakeca, permfixture],
     ../src/logos_core/testing/[modulehostbuild, shortdir],
     logos_sdk_common/testing/kitruntime,
     logos_sdk/testing/kitbuild
@@ -436,6 +436,15 @@ else:
     if runDir.len > 0:
       runToBeKilled(runDir)
       quit(1)
+
+  var atHello, goOn: Atomic[bool]
+
+  proc beforeHello(instance: cstring) {.nimcall, gcsafe, raises: [].} =
+    ## HG-39: the start of `m1` waits here, joined and not greeted.
+    if $instance == "m1":
+      atHello.store(true)
+      while not goOn.load:
+        sleep(1)
 
   # HG-20 on: a scripted authority --------------------------------------------------
 
@@ -1483,10 +1492,152 @@ else:
         check e.stop("m1").isOk
         let m = e.view("m1").get
         check m.state == msUnloaded and m.failure.isNone
-        check e.view("p1").get.state == msReady
+        let p = e.view("p1").get
+        if p.failure.isSome:
+          checkpoint "p1: " & p.failure.get.classification & ": " & p.failure.get.reason
+        check p.state == msReady
         check e.groupPidForTests("p1") == pid
       check e.start("m1").tryGet.state == msReady
       check e.groupPidForTests("m1") == pid
+
+    test "[LDR-A015] [LDR-0086] [IMPL-DECISION G1436] HG-39: a module is stopped after it joined its group's host and before anything was sent to it: its `_MODULE_init` is never called, and the host goes on for its neighbour":
+      proc startM1(e: Engine) {.thread.} =
+        discard e.start("m1")
+
+      proc stopM1(e: Engine) {.thread.} =
+        discard e.stop("m1")
+
+      # The meter offers a service, so its stop is also an order to its host.
+      for provides in [true, false]:
+        checkpoint "offers a service: " & $provides
+        let cfg = baseCfg(freshDir("hg39-" & $provides), groups = @[groupDef("ui")])
+        let e = openEngine(cfg).tryGet
+        defer:
+          setHelloGateForTests(nil)
+          e.shutdown()
+          discard e.close()
+          check noHostLeft()
+        discard cfg.prepareAt("p1")
+        let dir = cfg.prepareAt("m1")
+        check e.create(probeRec("p1"), "p1").isOk
+        check e.create((if provides: meterRec("m1") else: probeRec("m1")), "m1").isOk
+        check e.start("p1").isOk
+        let pid = e.groupPidForTests("p1")
+        atHello.store(false)
+        goOn.store(false)
+        setHelloGateForTests(beforeHello)
+        var starting, stopping: Thread[Engine]
+        createThread(starting, startM1, e)
+        check waitUntil(
+          proc(): bool =
+            atHello.load
+        )
+        createThread(stopping, stopM1, e)
+        check waitUntil(
+          proc(): bool =
+            e.view("m1").get.state == msStopping
+        )
+        # The order is given. Where nothing holds it back, it is written now.
+        discard waitUntil(
+          proc(): bool =
+            hostOrdersWrittenForTests(),
+          1,
+        )
+        goOn.store(true)
+        joinThread(starting)
+        joinThread(stopping)
+        setHelloGateForTests(nil)
+        let p = e.view("p1").get
+        checkpoint "p1: " &
+          (if p.failure.isSome: p.failure.get.reason else: "no failure")
+        check p.state == msReady
+        check e.groupPidForTests("p1") == pid
+        let m = e.view("m1").get
+        check m.state == msUnloaded and m.failure.isNone
+        if not provides:
+          check readLinesSafe(dir / "inits").len == 0
+        check e.start("m1").tryGet.state == msReady
+        check e.groupPidForTests("m1") == pid
+
+    test "[RUN-0705] [LDR-A015] [IMPL-DECISION G1436] HG-40: a shutdown while a member's `_MODULE_init` does not return: its neighbours are released, also one that it depends on, then the shared host is ended, and the shutdown is a clean one":
+      proc startP2(e: Engine) {.thread.} =
+        discard e.start("p2")
+
+      for tied in [false, true]:
+        checkpoint "p2 depends on p1: " & $tied
+        var cfg = baseCfg(freshDir("hg40-" & $tied), groups = @[groupDef("ui")])
+        if tied:
+          cfg.ordering = @[("p1", "p2")]
+        let e = openEngine(cfg).tryGet
+        defer:
+          discard e.close()
+          check noHostLeft()
+        let before = cfg.prepareAt("p1")
+        let dir = cfg.prepareAt("p2", "block-init")
+        for p in ["p1", "p2"]:
+          check e.create(probeRec(p), p).isOk
+        check e.start("p1").isOk
+        var starting: Thread[Engine]
+        createThread(starting, startP2, e)
+        check waitUntil(
+          proc(): bool =
+            fileExists(dir / "inits")
+        )
+        let began = getMonoTime()
+        e.requestShutdown()
+        let down = e.awaitShutdown()
+        let took = getMonoTime() - began
+        joinThread(starting)
+        checkpoint "the shutdown took " & $took
+        if down.isErr:
+          checkpoint "shutdown: " & down.error.message
+        check down.isOk
+        check took < cfg.shutdownGrace div 2
+        check readLinesSafe(before / "destroyed").len == 1 # its `_MODULE_destroy` ran
+        check readLinesSafe(dir / "destroyed").len == 0 # none is owed
+        writeFile(dir / "go", "") # for a host that this case failed to end
+
+    test "[LDR-A015] [IMPL-DECISION G1114] [IMPL-DECISION G1436] HG-41: a member whose first message is not this build's hello is refused with both identifiers, which its failure names, and its group host goes on":
+      let other = "lcn.carrier/" & repeat('e', 64)
+      let said =
+        "the realization of p2 failed: loader-realization-failed: \"the Module Host speaks " &
+        "carrier protocol " & carrierProtocol() & "; this Runtime speaks " & other
+      # With 1 MiB of configuration `init` does not fit the socket, so its write fails.
+      for pad in [0, 1 shl 20]:
+        checkpoint "configuration pad " & $pad
+        let cfg = baseCfg(freshDir("hg41-" & $pad), groups = @[groupDef("ui")])
+        let e = openEngine(cfg).tryGet
+        defer:
+          setHelloProtocolForTests("")
+          e.shutdown()
+          discard e.close()
+          check noHostLeft()
+        var r2 = probeRec("p2")
+        var accepted = Opt.none(AcceptedConfiguration)
+        if pad > 0:
+          let a = tunerAccepted(default = Opt.some(tunerValue(pad = pad)))
+          r2.configuration = Opt.some(a.digest)
+          accepted = Opt.some(a)
+        for p in ["p1", "p2"]:
+          discard cfg.prepareAt(p)
+        check e.create(probeRec("p1"), "p1").isOk
+        check e.create(r2, "p2", configuration = accepted).isOk
+        check e.start("p1").isOk
+        let pid = e.groupPidForTests("p1")
+        for i in 1 .. 8:
+          setHelloProtocolForTests(other)
+          let v = e.start("p2").tryGet
+          setHelloProtocolForTests("")
+          check v.state == msError
+          check v.failure.isSome and
+            v.failure.get.classification == "loader-realization-failed"
+          let diag = e.diagnostics().filterIt("p2" in it)
+          checkpoint "round " & $i & ": " & $diag
+          check diag.countIt(said in it) == i
+          check e.view("p1").get.state == msReady
+        check e.start("p2").tryGet.state == msReady
+        for p in ["p1", "p2"]:
+          check e.groupPidForTests(p) == pid
 
     test "[LDR-A015] [IMPL-DECISION G1432] HG-36: the start of a module that offers a service fails: its group host goes on":
       let other =

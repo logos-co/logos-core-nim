@@ -898,6 +898,63 @@ when defined(posix) or defined(windows):
           check hookLines(rec).filterIt(it.startsWith("status ")).sorted ==
             @["status 0 0", "status 1 0"]
 
+    test "[IMPL-DECISION G1114] [IMPL-DECISION G1436] H-32 two members that share a host program, and the first message of one is not this build's hello: it is refused with both identifiers and ends alone":
+      if not hostFormC():
+        skip()
+      else:
+        when defined(posix):
+          let other = "lcn.carrier/" & repeat('0', 64)
+          for (first, theirs) in [
+            (toMessage(LcnCarrierHello(protocol: other)), other),
+            (toMessage(LcnCarrierIoStopServing()), "(none: io_stop_serving)"),
+          ]:
+            checkpoint "its first message: " & theirs
+            let rec = recordPath()
+            let base = shortBase / ("sh" & $records)
+            doAssert posix.mkdir(cstring(base), 0o700) == 0
+            defer:
+              removeDir(base)
+            let carrierPath = base / "c.sock"
+            let lsock = unixSocket()
+            doAssert lsock >= 0
+            defer:
+              discard fdClose(lsock)
+            doAssert sockBind(lsock, cstring(carrierPath)) == 0
+            doAssert sockListen(lsock, 4) == 0
+            let dir = stateDir()
+            var good = startHost(
+              host,
+              args = hostArgs(
+                "--record=" & rec, "--shared", "--two-members=" & carrierPath & ","
+              ),
+            )
+            defer:
+              good.stop()
+            var p = TPollfd(fd: lsock, events: POLLIN)
+            check posix.poll(addr p, 1, cint(DefaultWaitMs * Slow)) == 1
+            let c2 = sockAccept(lsock)
+            check c2 >= 0
+            var bad = attachCarrier(c2, hello = false)
+            defer:
+              bad.stop()
+            check good.send(initMsg(dir))
+            check good.nextKind() == $K.lcn_Carrier_initialized
+            check bad.send(first)
+            let m = bad.next()
+            check m.kindOf == $K.lcn_Carrier_hello_refused
+            if m.isSome and m.get.kind == K.lcn_Carrier_hello_refused:
+              check m.get.arm_lcn_Carrier_hello_refused.host == carrierProtocol()
+              check m.get.arm_lcn_Carrier_hello_refused.runtime == theirs
+            check bad.next().isNone # its carrier closed
+            check not good.waitExit(300)
+            check good.send(toMessage(LcnCarrierRelease(id: 9)))
+            check good.nextKind() == $K.lcn_Carrier_released
+            # The program's own rule: it ends with the status of a member that failed.
+            check good.waitExit() and good.exitedWith == ExitCarrierLost
+            check lines(dir, "destroyed") == @["destroyed"]
+            check hookLines(rec).filterIt(it.startsWith("status ")).sorted ==
+              @["status 0 0", "status 1 " & $ExitCarrierLost]
+
     test "[IMPL-DECISION G1110] H-27 host code on a thread with no member ends the process with 70 (a test seam)":
       if hostFormC():
         skip() # the seam is the plain host's, built with test hooks

@@ -11,7 +11,8 @@
 ##
 ## Every input is what the build embeds; nothing is typed by hand. Any edit to the
 ## file, the field list or the text changes the identifier, and a host refuses a
-## Runtime whose identifier is not its own (`hello_refused`, exit 3).
+## Runtime whose identifier is not its own (`hello_refused`; exit 3, or the member alone
+## where it shares its process [G1436]).
 
 {.push raises: [], gcsafe.}
 

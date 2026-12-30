@@ -22,6 +22,7 @@
  *                          local socket <carrier>, its listener bound at
  *                          <listener> (empty: none)
  *   --second-first         makes the second member before the sandbox entry
+ *   --shared               its members say that they share the process
  *
  * The sandbox entry's extras (G1117-G1119; test support only: a real host
  * program never takes its read-only paths from its arguments, HOST-PROGRAM.md
@@ -803,6 +804,7 @@ int main(int argc, char **argv) {
   int main_loop_wanted = 0;
   int skip_sandbox = 0;
   int second_first = 0;
+  int shared = 0;
   int on_channel_wanted = 0;
   const char *second = NULL;
   const char *sb_read[8], *sb_probe[8];
@@ -830,6 +832,7 @@ int main(int argc, char **argv) {
       channel_barrier = a + 18;
     } else if (strncmp(a, "--two-members=", 14) == 0) second = a + 14;
     else if (strcmp(a, "--second-first") == 0) second_first = 1;
+    else if (strcmp(a, "--shared") == 0) shared = 1;
     else if (strncmp(a, "--sandbox-read=", 15) == 0 && n_read < 8) sb_read[n_read++] = a + 15;
     else if (strncmp(a, "--sandbox-probe=", 16) == 0 && n_probe < 8) sb_probe[n_probe++] = a + 16;
     else if (strncmp(a, "--sandbox-write-probe=", 22) == 0) sb_write_probe = a + 22;
@@ -886,7 +889,7 @@ int main(int argc, char **argv) {
   lcn_member_hooks_t hooks;
   memset(&hooks, 0, sizeof hooks);
   hooks.size = sizeof hooks;
-  hooks.flags = LCN_MEMBER_RETURN;
+  hooks.flags = LCN_MEMBER_RETURN | (shared ? LCN_MEMBER_SHARED : 0);
   hooks.before_load = before_load;
   if (main_loop_wanted) hooks.run_on_main = run_on_main;
   if (on_channel_wanted) hooks.on_channel = on_channel;

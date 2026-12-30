@@ -9,7 +9,8 @@
 ## the meter, subscribes to `meter.changed_event` with the generated typed
 ## `subscribe` and reads channel 21 with the typed `invoke`, which makes the
 ## meter publish 210. With the word `fail` it then closes the set as after a
-## failed initialization and fails MODULE_ERROR. `destroyModule` closes the set.
+## failed initialization and fails MODULE_ERROR. With the word `hold` it first makes
+## the file `held` and waits for the file `go`. `destroyModule` closes the set.
 ##
 ## What it observes goes to files in the state directory, a line at a time:
 ##
@@ -82,6 +83,13 @@ proc initModule(
       return err(failure(ecInvalidParams, "listen.cmd: " & e.msg))
   if words.len < 2 or dir.len > 1024:
     return err(failure(ecInvalidParams, "listen.cmd: a root and a schema"))
+  if "hold" in words[2 .. ^1]:
+    try:
+      writeFile(dir / "held", "")
+    except IOError as e:
+      return err(failure(ecInvalidParams, "held: " & e.msg))
+    while not fileExists(dir / "go"):
+      sleep(5)
   let rootBytes = unhex(words[0]).valueOr:
     return err(failure(ecInvalidParams, "the root: " & error))
   let schema = unhex(words[1]).valueOr:
