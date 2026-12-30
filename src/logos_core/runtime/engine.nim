@@ -2922,8 +2922,8 @@ when defined(lcnTestHooks):
         st.stored[s.instance] = s
 
   proc checkOwnedForTests(st: State, x: Inst, a: Attempt) =
-    ## [SPEC RUNTIME l.3945] In every test: the store names what must be cleaned up after
-    ## the attempt `a`, before its realization is requested.
+    ## [SPEC RUNTIME l.3945 at 513c8faa] In every test: the store names what must be cleaned
+    ## up after the attempt `a`, before its realization is requested.
     if not st.store.isPersistent:
       return
     let s = st.stored.getOrDefault(x.id)
@@ -3147,9 +3147,10 @@ proc writeShared(st: State) =
     st.writeOwed = false # only pruned locks, as `locksPruned` alone
 
 proc writeEarlier(st: State, x: Inst): bool =
-  ## [IMPL-DECISION G1431; SPEC RUNTIME l.3668] `x` changes again while its change before
-  ## waits for a write. Outside a shutdown that one is written first, with `x` as it left
-  ## it, so that each revision is on the disk with its own state. True when that was done.
+  ## [IMPL-DECISION G1431; SPEC RUNTIME l.3668 at 513c8faa] `x` changes again while its
+  ## change before waits for a write. Outside a shutdown that one is written first, with `x`
+  ## as it left it, so that each revision is on the disk with its own state. True when that
+  ## was done.
   if not x.awaitsWrite or st.shuttingDown:
     return false
   for i in countdown(st.waiting.high, 0):
@@ -3362,8 +3363,8 @@ proc accept(st: State, x: Inst, saved: Saved, exempt = false): Opt[EngineError] 
   Opt.none(EngineError)
 
 proc acceptThen(st: State, x: Inst, saved: Saved, exempt: bool, accepts: Accepted) =
-  ## [IMPL-DECISION G1431; SPEC RUNTIME l.3668, l.3670] `accept`, and then `accepts` with
-  ## its refusal, if any. While changes are gathered (`together`) both come after the
+  ## [IMPL-DECISION G1431; SPEC RUNTIME l.3668, l.3670 at 513c8faa] `accept`, and then
+  ## `accepts` with its refusal, if any. While changes are gathered (`together`) both come after the
   ## write that they share: nothing that this change permits happens before, and the
   ## caller does nothing more.
   if not st.together:
@@ -22608,8 +22609,8 @@ when defined(lcnTestHooks):
     )
 
   proc ownedForTests*(e: Engine): int =
-    ## [SPEC RUNTIME l.3945] The realizations requested so far whose ownership the store
-    ## had by then. One that it did not have ends the process (`checkOwnedForTests`).
+    ## [SPEC RUNTIME l.3945 at 513c8faa] The realizations requested so far whose ownership
+    ## the store had by then. One that it did not have ends the process (`checkOwnedForTests`).
     e.ownedSeenForTests.load
 
   proc postedForTests*(e: Engine): int =

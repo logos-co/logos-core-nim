@@ -2074,6 +2074,12 @@ The hooks so far (markers `host`, `host_endpoint`, `engine`, `plumbing`, `sideta
   and source sides are made and once when the engine has the source side, and
   `host.remoteStoppingForTests` tells whether a thread is still ending the remote side. `test_host` and
   `test_remote_inproc` call them (`tests/support/closingrt.nim`).
+- The shared state write (DECISIONS G1431): between `engine.holdPassForTests` and `endPassForTests` all
+  messages are handled in one pass, `atTurnsForTests` runs a procedure where those put aside have their
+  turns, and `postedForTests` counts the ones that wait. `logExposedForTests` writes down each change when
+  it is exposed, and `ownedForTests` counts the realizations whose ownership was stored first.
+  `durable.refuseWritesForTests` makes writes fail, from a given one on. `test_persist`,
+  `test_runtime_authority` and `test_host_groups` call them.
 
 - `remotesrc` (DECISIONS G573): `closesOpenForTests` counts `closeAtTarget`'s calls still
   without an outcome. The refresh cap and the open's bound, test hooks until G1200, are the host
