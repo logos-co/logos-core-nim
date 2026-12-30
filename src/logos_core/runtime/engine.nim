@@ -1640,6 +1640,11 @@ proc keepCapture(reply: pointer, c: CallCapture) =
     onThreadRelease(dropRcCaptures)
   rcCaptures[reply] = c
 
+proc forgetCapture(reply: pointer) =
+  ## [G1431] The decision that `captureRc` noted for this call is not the one applied.
+  if rcCaptures.len > 0:
+    rcCaptures.del(reply)
+
 proc answer(r: ReplyChannel, reply: sink Reply) =
   if r != nil:
     var reply = reply
@@ -3116,18 +3121,40 @@ func awaitsTurn(st: State, x: Inst): bool =
   ## instance keep their order: a stop never overtakes the start before it.
   x.isAccepting or (x.turns > 0 and st.putsAside)
 
+func ranOut(a: AuthzAnswer, wall: uint64): bool =
+  ## [CAP-0260, CAP-0342] The decision's validity has ended.
+  a.validUntil.isSome and wall >= a.validUntil.get
+
+proc wallNow(st: State): uint64 {.gcsafe.}
+
+proc dropStale(st: State, op: OpCtx, at: (uint64, uint64)) =
+  ## [IMPL-DECISION G1431; SPEC CA l.642, l.1308 at 513c8faa] Of the decisions that a
+  ## request took along to its turn, those that would not be given any more are dropped,
+  ## and are asked for again when it is handled: all, if the authority or its answers
+  ## changed since `at` (CAP-0343), and each whose validity has ended (CAP-0342). The
+  ## call's record names none of them.
+  var stale: seq[string]
+  let wall = st.wallNow
+  for key, a in op.decided:
+    if at != (st.gen, st.invalidations) or a.ranOut(wall):
+      stale.add(key)
+  if stale.len == 0:
+    return
+  for key in stale:
+    op.decided.del(key)
+  forgetCapture(cast[pointer](op.q.reply))
+
 proc takeTurn(st: State, x: Inst, handler: Aside) =
   ## [IMPL-DECISION G1431] A lifecycle request for `x` is put aside: `handler` handles it
-  ## from the top, with the decisions that the operation has. If the authority or its
-  ## answers changed meanwhile, they are obtained again (CAP-0343).
+  ## from the top, with the decisions that the operation has and that still hold then.
   let op = st.op
   let at = (st.gen, st.invalidations)
   inc x.turns
   st.putAside(
     proc() =
       dec x.turns
-      if op != nil and at != (st.gen, st.invalidations):
-        op.decided.clear()
+      if op != nil:
+        st.dropStale(op, at)
       let other = st.op
       st.op = op
       handler()
@@ -6458,10 +6485,6 @@ proc membersAnswered(st: State, pe: PendingExec, answers: openArray[AuthzAnswer]
       pe.present[i].answer = a
     else:
       st.stopForAuthority(y, fkAuthorityRevoked)
-
-func ranOut(a: AuthzAnswer, wall: uint64): bool =
-  ## [CAP-0260, CAP-0342] The decision's validity has ended.
-  a.validUntil.isSome and wall >= a.validUntil.get
 
 proc askAgain(st: State, x: Inst, pe: PendingExec) =
   ## [AMEND RUNTIME §5.3; CAP-0343; G1477] One of the answers came before a change of the

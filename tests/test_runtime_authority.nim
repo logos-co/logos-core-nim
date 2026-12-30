@@ -111,6 +111,27 @@ proc ready(meter = true): (Engine, ptr LogosRuntimeControlBinding) =
   forget()
   (e, orch)
 
+proc readyWithStore(name: string): (Engine, ptr LogosRuntimeControlBinding) =
+  ## As `ready` without the meter, with a store: a message that permits something waits
+  ## for the end of its pass (G1431).
+  fresh()
+  let storeDir = work / name
+  removeDir(storeDir)
+  var cfg = caConfig()
+  cfg.storeDir = Opt.some(storeDir)
+  cfg.runtimeInstanceId = ""
+  let e = openEngine(cfg).tryGet
+  let orch = e.boot()
+  e.startCa(orch)
+  forget()
+  (e, orch)
+
+proc posted(e: Engine, n: int): bool =
+  waitUntil(
+    proc(): bool =
+      e.postedForTests >= n
+  )
+
 proc whats(): seq[string] =
   received().mapIt(it.what)
 
@@ -193,19 +214,33 @@ proc retireReq(runtime, instance: string, expected: uint64): seq[byte] =
 
 var askCodes: array[2, Atomic[int]] ## what `startOrStop` got: a start's, a stop's
 
-proc startOrStop(arg: (Engine, bool)) {.thread.} =
-  ## The host's own start or stop of `m1`.
+proc startOrStop(arg: (Engine, bool, int)) {.thread.} =
+  ## The host's own start or stop of `m1`, or of the client with another number.
   let r =
     if arg[1]:
-      arg[0].start("m1")
+      arg[0].start("m" & $arg[2])
     else:
-      arg[0].stop("m1")
+      arg[0].stop("m" & $arg[2])
   askCodes[ord(not arg[1])].store(
     if r.isOk:
       ord(ecOk)
     else:
       ord(r.error.code)
   )
+
+proc recoverReq(instance: string, expected: uint64): seq[byte] =
+  encode(
+    LogosNSRuntimeControlRecoverModuleRequest(
+      module: "client_module", instance: instance, expected_execution_revision: expected
+    )
+  ).tryGet
+
+proc callRecords(e: Engine): seq[string] =
+  ## The decisions that the retained records of successful calls name.
+  for r in e.audit.records:
+    let v = AuditRecord.decode(r.bytes).tryGet
+    if v.kind == AuditKind.Call_success:
+      result.add(v.arm_Call_success.decision_id)
 
 proc stopReq(instance: string, module = "client_module"): seq[byte] =
   encode(
@@ -720,6 +755,170 @@ suite "run.authority: notices (CA §8 l.910-928)":
       check count("execute") == (if noticed: 2 else: 1)
     e.finish()
 
+  test "[CAP-0260] [CAP-0342] [IMPL-DECISION G1431] a lifecycle decision that runs out while its request waits for its turn is not used: it is asked for again, and the new one counts":
+    let (e, orch) = readyWithStore("turn-store")
+    var n = 0
+    for name in ["start_module", "stop_module", "recover_module", "retire_module"]:
+      for allowed in [true, false]:
+        checkpoint name & (if allowed: ", then allowed" else: ", then denied")
+        inc n
+        let m = "m" & $n
+        var rev = e.create(client(), m).tryGet.execution.revision
+        if name == "recover_module":
+          # The start's decision is cached: the same request below needs no evaluation.
+          setScript(allow("rc:start_module", validMs = 1000))
+          check orch.lifecycle("start_module", "client_module", Opt.some(m)).code == ecOk
+          check e.reportFailure(m, e.view(m).tryGet.attempt).isOk
+          check waitUntil(
+            proc(): bool =
+              not e.cleanupPending(m) and e.view(m).tryGet.state == msError
+          )
+          rev = e.view(m).tryGet.execution.revision
+        forget()
+        hold()
+        var first = rule(vHang, "rc:" & name)
+        first.validMs = 1000
+        # A stop needs a second decision. That one still holds at the turn, and is kept.
+        setScript(first, rule(vHang, "stop"))
+        let asked = if name == "stop_module": 2 else: 1
+        let params =
+          case name
+          of "start_module":
+            startReq(m)
+          of "stop_module":
+            stopReq(m)
+          of "recover_module":
+            recoverReq(m, rev)
+          else:
+            # At the revision that the start and the stop below will leave.
+            retireReq(e.runtimeInstanceId, m, rev + 2)
+        park(orch, name, params)
+        check waitUntil(
+          proc(): bool =
+            hanging.load == asked
+        )
+        e.holdPassForTests()
+        check waitUntil(
+          proc(): bool =
+            e.postedForTests == 0
+        )
+        # The decision holds when it comes, and is over when its request has its turn.
+        e.atTurnsForTests(
+          proc() =
+            {.cast(gcsafe).}:
+              clk.advance(1500)
+        )
+        check e.posted(1)
+        # What the request waits behind. A start waits by itself.
+        var before = 0
+        var t: array[2, Thread[(Engine, bool, int)]]
+        case name
+        of "stop_module", "retire_module":
+          for starts in [true, false]:
+            if starts or name == "retire_module":
+              createThread(t[before], startOrStop, (e, starts, n))
+              inc before
+              check e.posted(1 + before)
+        of "recover_module":
+          park(orch, "start_module", startReq(m), slot = 1)
+          check e.posted(2)
+        else:
+          discard
+        let waiting = e.postedForTests
+        release()
+        check e.posted(waiting + asked)
+        var then: seq[Rule]
+        if not allowed:
+          then.add(rule(vDeny, "rc:" & name))
+        if name == "recover_module":
+          then.add(rule(vDeny, "rc:start_module"))
+        setScript(then)
+        e.endPassForTests()
+        check parkedCode() == (if allowed: ecOk else: ecNotAuthorised)
+        for i in 0 ..< before:
+          joinThread(t[i])
+        if name == "recover_module":
+          check parkedCode(1) == ecNotAuthorised
+        check count("rc:" & name) == 2
+        check count("stop") == asked - 1
+        let v = e.view(m)
+        case name
+        of "start_module":
+          check v.tryGet.state == (if allowed: msReady else: msUnloaded)
+          check allowed or v.tryGet.execution.revision == rev
+        of "stop_module":
+          if allowed:
+            check waitUntil(
+              proc(): bool =
+                e.view(m).tryGet.state == msUnloaded
+            )
+          else:
+            check v.tryGet.state == msReady
+        of "recover_module":
+          check v.tryGet.state == (if allowed: msReady else: msError)
+          check allowed or v.tryGet.execution.revision == rev
+        else:
+          check v.isErr == allowed
+    e.finish()
+
+  test "[CAP-0209] [CAP-0389] [IMPL-DECISION G1431] a call whose decision was asked for again at its turn is recorded as the new one says, and names it":
+    let (e, orch) = readyWithStore("record-store")
+    var n = 0
+    for noticed in [false, true]:
+      for retained in [false, true]:
+        checkpoint (if noticed: "a notice" else: "ran out") &
+          (if retained: ", then retained" else: ", then not retained")
+        inc n
+        let m = "m" & $n
+        check e.create(client(), m).isOk
+        forget()
+        hold()
+        var first = rule(vHang, "rc:start_module")
+        first.validMs = 1000
+        first.retainRequest = true
+        first.retainResponse = true
+        setScript(first)
+        let records = e.callRecords.len
+        park(orch, "start_module", startReq(m))
+        check waitHanging()
+        e.holdPassForTests()
+        check waitUntil(
+          proc(): bool =
+            e.postedForTests == 0
+        )
+        if not noticed:
+          e.atTurnsForTests(
+            proc() =
+              {.cast(gcsafe).}:
+                clk.advance(1500)
+          )
+          check e.posted(1)
+        release()
+        check e.posted(1 + ord(not noticed))
+        var notice: Thread[void]
+        if noticed:
+          createThread(
+            notice,
+            proc() {.thread.} =
+              discard publish(PolicyChangedName, policyChanged(0, 5)),
+          )
+          check e.posted(2)
+        var again = allow("rc:start_module")
+        again.retainRequest = retained
+        again.retainResponse = retained
+        setScript(again)
+        e.endPassForTests()
+        check parkedCode() == ecOk
+        if noticed:
+          joinThread(notice)
+        check count("rc:start_module") == 2
+        let got = e.callRecords
+        check got.len == records + ord(retained)
+        if retained and got.len > 0:
+          let asked = e.answers().filterIt(it.request.operation == "start_module")
+          check got[^1] == asked[^1].decisionId
+    e.finish()
+
   test "[RUN-1009] [IMPL-DECISION G1431] a retirement in the pass of the stop before it: the stop is on the disk before it is exposed":
     fresh()
     let storeDir = work / "retire-store"
@@ -749,10 +948,10 @@ suite "run.authority: notices (CA §8 l.910-928)":
     )
     # The start waits for the end of the pass; the stop, and the retirement whose decision
     # comes now, wait for their turns after it.
-    var t: array[2, Thread[(Engine, bool)]]
+    var t: array[2, Thread[(Engine, bool, int)]]
     for i, starts in [true, false]:
       askCodes[i].store(-1)
-      createThread(t[i], startOrStop, (e, starts))
+      createThread(t[i], startOrStop, (e, starts, 1))
       check posted(i + 1)
     release()
     check posted(3)

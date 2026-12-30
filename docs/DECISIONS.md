@@ -7487,9 +7487,13 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **What keeps its order:** the lifecycle requests for one instance. While one is put aside, a start, stop, recovery or
   retirement of the same instance waits behind it (`awaitsTurn`), so a stop never overtakes the start before it.
 - **What is judged again:** everything, since other messages are handled first. A put-aside request runs from the top.
-  An execution decision is used only if it still holds then: the same authority, no invalidation since, not expired
-  (CAP-0260, CAP-0342, CAP-0343). The same goes for each answer about a present member of its host group (G1477).
-  Otherwise all are asked for again.
+  A decision is used only if it still holds then: the same authority, no invalidation since, not expired (CAP-0260,
+  CAP-0342, CAP-0343). This goes for the decisions that a `start_module`, `stop_module`, `recover_module` or
+  `retire_module` was allowed by, for an execution decision, and for each answer about a present member of its host
+  group (G1477).
+  - Of an execution's answers, all are asked for again if one does not hold.
+  - A lifecycle request keeps its answers that hold and asks for the others again (`dropStale`). The record of the call
+    names the decision that was applied at its turn, not one that was dropped (CA l.1308).
 - **Who asks sees what has happened:** before a request, or an answer that lets one go on, the changes so far are
   written (`asksForState`).
 - **The bound** is G1397's: 100 ms after the oldest change or message that waits, also while messages still arrive. The
@@ -7536,10 +7540,11 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     several threads.
   - Also there ([RUN-0631], [RUN-0632]): a Runtime in a process of its own that is killed at eight moments, under starts
     and stops at random. All that it showed or answered is on the disk, and the next Runtime goes on from there.
-  - `test_runtime_authority`: a decision that a notice makes stale while it is put aside; a start, a stop and a retirement
-    of one instance in one pass. `test_host_groups`: HG-33, members of one group, together and at random; HG-34
-    ([RUN-1196]), modules in Module Hosts of their own that start in one pass; HG-35, a member's answer that expires while
-    the start waits for its turn.
+  - `test_runtime_authority`: a decision that a notice makes stale while it is put aside; the decision of a start, a
+    stop, a recovery and a retirement that runs out before its turn, then allowed or denied; the record of a call whose
+    decision was asked for again; a start, a stop and a retirement of one instance in one pass.
+  - `test_host_groups`: HG-33, members of one group, together and at random; HG-34 ([RUN-1196]), modules in Module Hosts
+    of their own that start in one pass; HG-35, a member's answer that expires while the start waits for its turn.
 - **Status:** built.
 
 ## 7. Capability Authority
