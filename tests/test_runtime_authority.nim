@@ -862,14 +862,14 @@ suite "run.authority: notices (CA §8 l.910-928)":
     e.finish()
 
   test "[CAP-0209] [CAP-0389] [IMPL-DECISION G1431] a call whose decision was asked for again at its turn is recorded as the new one says, and names it":
-    let (e, orch) = readyWithStore("record-store")
-    var n = 0
     for noticed in [false, true]:
       for retained in [false, true]:
         checkpoint (if noticed: "a notice" else: "ran out") &
           (if retained: ", then retained" else: ", then not retained")
-        inc n
-        let m = "m" & $n
+        # An engine of its own: the notice ends the modules that run. The Loader's answer
+        # that one has ended would come in the pass below, where messages are counted.
+        let (e, orch) = readyWithStore("record-store")
+        let m = "m1"
         check e.create(client(), m).isOk
         forget()
         hold()
@@ -917,7 +917,7 @@ suite "run.authority: notices (CA §8 l.910-928)":
         if retained and got.len > 0:
           let asked = e.answers().filterIt(it.request.operation == "start_module")
           check got[^1] == asked[^1].decisionId
-    e.finish()
+        e.finish()
 
   test "[RUN-1009] [IMPL-DECISION G1431] a retirement in the pass of the stop before it: the stop is on the disk before it is exposed":
     fresh()
