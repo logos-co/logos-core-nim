@@ -5782,7 +5782,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   over Open Admission, with and without an enrollment; what it leaves alone; an unknown signer; the allow side and the
   report; the walk over all kinds); `test_remote_source` and `test_remote_open_admission`, two Runtimes over TLS with the
   real authority: the deny refuses `connect_remote`, and ends what is open when it arrives, also after the module
-  released its binding; `test_host` (the report of a configuration).
+  released its binding; `test_host` (the report of a configuration); `test_remote_inproc` (a deny that arrives live ends
+  a bridge's route through a facade, and a second bridge that it leaves out goes on through the same facade).
 - **Status:** built with fix round 513c.
 
 ### G1399 — An Open Admission and its routes end by one reading of the clocks
@@ -6105,6 +6106,109 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   it again. The opening races of `test_remote_source` and `test_hosted_routes`: the end of the enrollment during each
   wait, with the source part late. After each, no note is left.
 - **Status:** built with fix round 513c.
+
+### G1420 — One file says what an app's bridge module needs
+- **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME Appendix A.1, l.4283 (an application's code runs as an admitted
+  module instance). **In:** logos-sdk-common, `lcn-common bridge`.
+- **What was wrong:** an app that contains the Runtime calls other modules through a consumer-only module of its own.
+  Its code names the methods and events of each route it asks for, and the authority policy names them again. Written by
+  hand twice they drift apart, and a Runtime refuses a route that asks for one method more than the rules allow.
+- **Decision:** `lcn-common bridge` writes `<module>.bridge` from the providers' `.lcnbd` files, and both sides are made
+  from it: the code by the SDK's generator, the rules by core (G1422). For each contract: an alias, the commitment, the
+  reach (`local`, `facade` or `open-admission`), and the declaration roots of the methods and events. A binding takes
+  all of its contract unless it is narrowed by name.
+- **Format:** `logos-host-bridge`, version 1 (`codegen/bridge.cddl`), one deterministic-CBOR value, checked when written
+  and when read. A reader refuses another version. `lcn_NS_bridge.lcnbd` describes it for other languages, and the
+  committed `app_bridge.bridge` is the example every reader's tests read.
+- `establish_route`, `renew_route` and `close_route` belong to every bridge and are never listed; another Runtime
+  Control method is named with `--runtime-control`.
+- **A binding is one contract, and takes nothing of the interfaces that contract implements** (G1425; RUNTIME l.411-420,
+  l.878-886 at `513c8faa`). An interface that the app uses is a binding of its own, by the interface's description, with
+  the same provider. Naming an interface's method or event in the module's binding is refused, and the refusal gives the
+  interface's root.
+- **Limit of version 1:** two bindings never name one contract, so an app that uses one interface at two modules can
+  bind it for one of them only.
+- **An alias** has an identifier's form in every SDK's language and may be a keyword of one. Each generator escapes it
+  as it does a method's name.
+- **Tests:** `test_bridge` (common).
+
+### G1421 — A bridge's binding to another Runtime leaves out the methods with a marked payload
+- **Kind:** IMPL · **Specs:** INTERFACE §1.2.1; TRANSPORT §8.4 (no marked payload on a route to another Runtime).
+- **Decision:** a binding whose reach is `facade` or `open-admission` leaves out each method whose request or response
+  is marked, and `lcn-common bridge` names it. Asking for one by name is an error. Without this, the bridge's request
+  for the whole contract is refused with `INVALID_PARAMS`, and none of its methods can be used.
+- A `local` binding has them all.
+- **Tests:** `test_bridge` (common); `test_remote_inproc` (core), that the route opens and the unmarked method answers.
+
+### G1422 — The rules an app's bridge needs are made, not written
+- **Kind:** IMPL · **Specs:** RUNTIME §9.3 (a route's access); CA §3.3, §5. **Page:** `docs/APP-BRIDGE.md`.
+- **What was wrong:** each way to get these rules wrong gives an answer that does not name the cause. One scope for the
+  route, its calls and its events: the route opens and every call is refused. No rule for the provider's own
+  `publish-event`: everything answers OK and no event arrives. No `discover`: a provider that does not exist yet looks
+  forbidden. The guide and the proof of concept each had one of them.
+- **Decision:** `bridgeNeeds` (`orchestration/bridgeneeds.nim`) makes them from the `.bridge` file and what only the app
+  knows, the instance ids. `lcn-app-config bridge` writes the same for an app that is not written in Nim. For contract
+  C, methods M, events E and provider P, to the bridge: its Runtime Control methods; `establish-route` and `renew-route`
+  of C on P with the lists M, E, E, which an empty list closes and a missing one would open; `call` with M;
+  `subscribe-event` with E; `discover` of C without a provider. To P: `publish-event` of C with E.
+- **The bridge is denied every Runtime Control event** (`methods: []`), in the app's Runtime and in the provider's. An
+  allow of Runtime Control methods covers the events too, about every module, and an event list beside the methods would
+  allow no method (G701, G1381). So only a deny can say "these methods and no event". In the provider's Runtime it is
+  that Runtime's operator whom it protects, since the app's own deny does not reach there (G574), so the text for the
+  operator says what it is for. An app whose own code in the bridge is to observe such events gives the rule an `events`
+  list of the others.
+- **C is the route's contract** in P's rule, also where P's own is a later one that extends it.
+- **The orchestrator's part is a scope, not a rule.** The authority covers a start and the permissions it needs from one
+  rule (G207), so a rule of its own beside the app's would not combine with it. The app adds the scope to its rule. It
+  allows a start in the mode `direct` alone.
+- **Not in the output:** `logos-core-nim.host-ambient`, which a bridge needs when the app selects a permission profile.
+- `open-admission` is refused by name: its rules name an admission, which exists only after the app connects.
+- **Tests:** `test_bridge_needs` (the rules as text, each refusal, the program) and `test_bridge_rules` (in a Runtime
+  with the built-in authority). Every policy in them is the function's output, and a case that shows what goes wrong
+  changes one thing in it.
+
+### G1423 — A configuration may name the version its rules were made for, and another version refuses it
+- **Kind:** IMPL · **Specs:** RUNTIME §13.3 (the implementation's own configuration format), RUN-0741.
+- **What was wrong:** an app's rules are made at build time, by a tool, and may be kept. Rules made for one version of
+  the library can load in another and allow nothing there, and the app only sees refused calls.
+- **Decision:** `lcn.app_config` has an optional `core_version`. `logos_runtime_create` compares it with the library's
+  own, the `version` in `logos_core.nimble` read when it was compiled, and refuses another one with `INVALID_PARAMS`,
+  before the schema and every other check, naming both versions. Absent, nothing is compared: a hand-written
+  configuration does not need it. `lcn-app-config bridge` prints the value beside the rules. The message quotes the text
+  it was given.
+- **Limit:** two commits of one version have the same value. The tool prints its source revision too, for people.
+- **Tests:** `test_host`, `test_bridge_rules`.
+
+### G1424 — A provider behind a facade: its addresses come from its own side
+- **Kind:** IMPL · **Specs:** CA §3.7 (`remote_use_scope` binds the exact address); RUNTIME §9.3.8.
+- **What was wrong:** the app's Runtime asks its authority for `remote-use` of two addresses, that of the provider's
+  Runtime Control and that of the listener the route names. A rule must have each byte for byte, `profile` and
+  `server_name` included. With the second one missing the route opens and its handle is refused.
+- **Decision:** `lcn-app-config provider` writes a provider file from the configuration of the provider's own Runtime:
+  the Runtime's id, the instance and both addresses. `bridgeNeeds` takes them from there. With several enabled listeners
+  the operator names one as `HOST:PORT`. A configuration cannot say which one an instance is exported through, since a
+  provider id exists only once the Runtime runs. An instance that the configuration does not have gets a note, not a
+  refusal, since it may be started later.
+- **The facade's target** is in the output too (`facades`), since its address must equal the rule's. It has the module's
+  name on the other Runtime, which the provider file carries when that configuration has the instance. Without it
+  `bridge` prints a note, and the name is added by hand. Two bindings whose facades have one module name need one
+  provider file; two files are refused, since one entry has one target.
+- **In the app's rules** the provider is named by the facade's module, the one name the app's Runtime has for it. So an
+  instance of the same module in the app's own Runtime is covered too. The name is the app's choice; one that no module
+  of the app has avoids it.
+- **For the provider's Runtime** the output has the rules its operator must add: the same scopes for the subject app's
+  Runtime and bridge instance, on the real instance, and the provider's `publish-event`.
+- **Two more rules for that operator are optional,** for the requests the app's Runtime makes by itself, each a rule of
+  its own. `describe_provider` names the bridge's providers. `list_modules` cannot: a list names no target (G402), so it
+  shows every module of that Runtime. No call needs either, and neither does a normal restart of the provider's Runtime,
+  since a provider keeps its id. Without `list_modules` a provider that has a new id (the Runtime's stored state is
+  lost, or the instance is made again) stays `NOT_READY` for the app until the app's Runtime starts again, because the
+  facade forgets an id only when a list no longer shows it (G697).
+- **Two bridges that use one provider** ask its operator for the same `publish-event` rule. It is added once, since a
+  policy is a set.
+- **Limits:** a listener added or changed later needs a new file. A provider that the other Runtime only passes on needs
+  rules for the third one too, which are not made.
+- **Tests:** `test_bridge_needs`, `test_remote_inproc` (two Runtimes, each with the rules made for it).
 
 ### G1425 — A route carries the contract it selected, and no interface which that contract implements
 - **Kind:** Reading (owner, 2026-12-25), replaces G394 r12 · **Specs:** RUNTIME l.411-420, l.878-886; TRANSPORT l.728,
@@ -24109,6 +24213,11 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1415 | What the close of a route set and of a lease waits for | IMPL | 5 |
 | G1416 | A generated client is for one contract, and an interface's comes from the interface's description | IMPL | 5 |
 | G1417 | A route lease tries a refused resubscription again, and ends the subscription when the refusal stays | IMPL | 5 |
+| G1420 | One file says what an app's bridge module needs | IMPL | 7 |
+| G1421 | A bridge's binding to another Runtime leaves out the methods with a marked payload | IMPL | 7 |
+| G1422 | The rules an app's bridge needs are made, not written | IMPL | 5 |
+| G1423 | A configuration may name the version its rules were made for, and another version refuses it | IMPL | 6 |
+| G1424 | A provider behind a facade: its addresses come from its own side | IMPL | 5, 6 |
 | G1425 | A route carries the contract it selected, and no interface which that contract implements | Reading | 5 |
 | G1426 | lcn-node keeps the operator's own rules and settings in a file of the operator's | Owner | 5 |
 | G1427 | A moved state whose new instance never ran can be moved again | IMPL | 6 |
