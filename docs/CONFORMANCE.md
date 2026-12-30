@@ -2009,8 +2009,8 @@ Hooks under `src/` follow one rule (D27, revised 2026-11-13; DECISIONS I89):
 4. A hook does nothing until the Runtime's host selects it. In an in-process suite, that is a call by the
    test.
 
-The hooks so far (markers `host`, `engine`, `plumbing`, `sidetable`, `loader`, `orchestration`,
-`hostsup`, `wipeaudit`, `ctlmodule`, `evstore`, `tls_engine`, `tls_stream`, `tls_keysigner`,
+The hooks so far (markers `host`, `host_endpoint`, `engine`, `plumbing`, `sidetable`, `loader`,
+`orchestration`, `hostsup`, `wipeaudit`, `ctlmodule`, `evstore`, `tls_engine`, `tls_stream`, `tls_keysigner`,
 `pm_store`, `pm_jobs`, `pm_admission`, `keyholder`, `remotesrc` and `remotesup`):
 
 - `host.setPolicyForTests`: the authority policy the next `start` installs.

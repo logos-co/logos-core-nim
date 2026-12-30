@@ -1235,6 +1235,9 @@ proc publishConn*(conn: uint64, name: string, data: seq[byte]): SubmitResult =
 # Serving ---------------------------------------------------------------------------------------
 
 when defined(lcnTestHooks):
+  import logos_sdk_common/base/testhooks
+  testHooksMarker("host_endpoint")
+
   proc serveSeamForTests(at: string): bool =
     ## [IMPL] A test seam, `LCN_TEST_SERVE=<at>,<file>` (unset: none): when
     ## `serveEndpoint` comes to `at`, it creates `<file>` and waits until
