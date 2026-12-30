@@ -2483,9 +2483,9 @@ else:
           it.instance == id and it.state == msReady and it.soloHosted
         ) == 1
 
-    test "[RUN-A014] [CAP-0260] [CAP-0342] [IMPL-DECISION G1431] HG-35: a member's yes that expires while the start waits for the end of the pass is not used: all are asked again":
+    test "[RUN-A014] [CAP-0260] [CAP-0342] [IMPL-DECISION G1431] HG-38: a member's yes that expires while the start waits for the end of the pass is not used: all are asked again":
       let (cfg, e) = scripted(
-        freshDir("hg35"),
+        freshDir("hg38"),
         @[groupDef("ui", members = @[probeMember()])],
         withStore = true,
       )

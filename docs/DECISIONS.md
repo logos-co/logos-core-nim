@@ -7544,7 +7544,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     stop, a recovery and a retirement that runs out before its turn, then allowed or denied; the record of a call whose
     decision was asked for again; a start, a stop and a retirement of one instance in one pass.
   - `test_host_groups`: HG-33, members of one group, together and at random; HG-34 ([RUN-1196]), modules in Module Hosts
-    of their own that start in one pass; HG-35, a member's answer that expires while the start waits for its turn.
+    of their own that start in one pass; HG-38, a member's answer that expires while the start waits for its turn.
 - **Status:** built.
 
 ## 7. Capability Authority
