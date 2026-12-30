@@ -614,6 +614,10 @@ type
     answers: seq[AuthzAnswer]
     filled: seq[bool]
     remaining: int
+    rounds: int ## [G1434] how often some answers were asked for again
+    whole: bool
+      ## [G1477] a start's: if one answer does not hold, its asker asks for all of them
+      ## again, by the definition of the host group as it is then (`askAgain`)
     deadline: MonoTime ## [IMPL] the evaluation deadline
     then: Then
     abort: Abort ## shutdown: the operation is answered NOT_READY
@@ -3127,16 +3131,26 @@ func ranOut(a: AuthzAnswer, wall: uint64): bool =
 
 proc wallNow(st: State): uint64 {.gcsafe.}
 
-proc dropStale(st: State, op: OpCtx, at: (uint64, uint64)) =
-  ## [IMPL-DECISION G1431; SPEC CA l.642, l.1308 at 513c8faa] Of the decisions that a
-  ## request took along to its turn, those that would not be given any more are dropped,
-  ## and are asked for again when it is handled: all, if the authority or its answers
-  ## changed since `at` (CAP-0343), and each whose validity has ended (CAP-0342). The
-  ## call's record names none of them.
+func taken(st: State, a: AuthzAnswer): AuthzAnswer =
+  ## [G1434] `a` as the engine takes it now (`holds`).
+  result = a
+  result.takenAt = (st.gen, st.invalidations)
+
+proc holds(st: State, a: AuthzAnswer): bool =
+  ## [IMPL-DECISION G1434; SPEC CA l.642, l.643, l.927 at 513c8faa] Whether an answer that
+  ## waited since it was `taken` may still be used: neither the authority nor its answers
+  ## changed meanwhile (CAP-0343), and its validity has not ended (CAP-0342), also not
+  ## before the clock was set back.
+  a.takenAt == (st.gen, st.invalidations) and not a.ranOut(st.wallNow) and
+    not st.cache.isRetired(a.decisionId)
+
+proc dropStale(st: State, op: OpCtx) =
+  ## [IMPL-DECISION G1431, G1434; SPEC CA l.1308 at 513c8faa] An operation is about to run
+  ## again. Of the decisions it has, those that do not hold any more are dropped, and are
+  ## asked for again when it needs them. The call's record names none of them.
   var stale: seq[string]
-  let wall = st.wallNow
   for key, a in op.decided:
-    if at != (st.gen, st.invalidations) or a.ranOut(wall):
+    if not st.holds(a):
       stale.add(key)
   if stale.len == 0:
     return
@@ -3148,13 +3162,12 @@ proc takeTurn(st: State, x: Inst, handler: Aside) =
   ## [IMPL-DECISION G1431] A lifecycle request for `x` is put aside: `handler` handles it
   ## from the top, with the decisions that the operation has and that still hold then.
   let op = st.op
-  let at = (st.gen, st.invalidations)
   inc x.turns
   st.putAside(
     proc() =
       dec x.turns
       if op != nil:
-        st.dropStale(op, at)
+        st.dropStale(op)
       let other = st.op
       st.op = op
       handler()
@@ -4994,13 +5007,77 @@ func bypassesCache(q: AuthzRequest): bool =
   q.fresh or q.action in {aaExecute, aaStop} or
     (q.action == aaRoute and q.operation == "renew_route")
 
+proc known(st: State, q: AuthzRequest, bytes: var seq[byte]): Opt[AuthzAnswer] =
+  ## The answer to `q` that needs no evaluation, from the cache too, if there is one;
+  ## else `bytes` is the request to evaluate.
+  result = st.immediate(q)
+  if result.isSome:
+    return
+  bytes = encodeRequest(q, st.runtimeId).valueOr:
+    return Opt.some(st.failure(q, "the request cannot be expressed: " & error))
+  if not q.bypassesCache:
+    result = st.cache.get(cacheKey(st.gen, bytes), st.wallNow, st.monoNow)
+
+proc startEval(
+  st: State, p: Pending, i: int, bytes: seq[byte], cacheable: bool, retries = 0
+) {.gcsafe.}
+
+func renewalOnly(p: Pending): bool =
+  ## Every request of `p` is an execution renewal.
+  result = true
+  for q in p.reqs:
+    if not q.renewal:
+      return false
+
+proc fill(st: State, p: Pending, i: int, answer: AuthzAnswer) {.gcsafe.}
+
+proc askStale(st: State, p: Pending, last: int): bool =
+  ## [IMPL-DECISION G1434; SPEC CA l.927 at 513c8faa] Every answer is in. The others waited
+  ## for the `last` one, which was judged as it came (G1450): those that do not hold any
+  ## more are asked for again, and this is true. It ends: after `MaxPasses` rounds, or at
+  ## the evaluation deadline, which stays that of the first round, each of them is an
+  ## evaluation failure instead.
+  if p.whole:
+    return false
+  var stale: seq[int]
+  for i, a in p.answers:
+    if i != last and not st.holds(a):
+      stale.add(i)
+  if stale.len == 0:
+    return false
+  inc p.rounds
+  let refused =
+    if st.shuttingDown and not p.renewalOnly:
+      "the Runtime is shutting down"
+    elif getMonoTime() >= p.deadline:
+      "the evaluation deadline passed"
+    elif p.rounds >= MaxPasses:
+      "the decisions kept going stale"
+    else:
+      ""
+  if refused.len > 0:
+    for i in stale:
+      p.answers[i] = st.taken(st.failure(p.reqs[i], refused))
+    return false
+  for i in stale:
+    p.filled[i] = false
+  p.remaining = stale.len
+  for i in stale:
+    var bytes: seq[byte]
+    let answer = st.known(p.reqs[i], bytes)
+    if answer.isSome:
+      st.fill(p, i, answer.get)
+    else:
+      st.startEval(p, i, bytes, not p.reqs[i].bypassesCache)
+  true
+
 proc fill(st: State, p: Pending, i: int, answer: AuthzAnswer) =
   if p.done or p.filled[i]:
     return
-  p.answers[i] = answer
+  p.answers[i] = st.taken(answer)
   p.filled[i] = true
   dec p.remaining
-  if p.remaining == 0:
+  if p.remaining == 0 and not st.askStale(p, i):
     p.done = true
     st.pendings.del(p.id)
     p.then(p.answers)
@@ -5118,11 +5195,12 @@ proc startEval(
   )
 
 proc decideDetached(
-    st: State, reqs: seq[AuthzRequest], then: Then, abort: Abort = nil
+    st: State, reqs: seq[AuthzRequest], then: Then, abort: Abort = nil, whole = false
 ) =
   ## [IMPL; C21] Decides `reqs` together, evaluating the ones that need it in
   ## parallel. `then` gets every answer, in order, on the Runtime thread: at
-  ## once when none needs an evaluation. After shutdown is accepted no
+  ## once when none needs an evaluation, and all of them hold then (`askStale`),
+  ## but for those of a `whole`. After shutdown is accepted no
   ## evaluation begins and `abort` runs instead (I85), except an execution
   ## renewal while the binding holds ([SPEC RUNTIME l.3731 (RUN-1199,
   ## TXT-0314)]; I85 amended).
@@ -5131,27 +5209,20 @@ proc decideDetached(
     answers: newSeq[AuthzAnswer](reqs.len),
     filled: newSeq[bool](reqs.len),
     remaining: reqs.len,
+    whole: whole,
     then: then,
     abort: abort,
   )
   var toEval: seq[(int, seq[byte], bool)]
   for i, q in reqs:
-    var answer = st.immediate(q)
-    if answer.isNone:
-      let bytes = encodeRequest(q, st.runtimeId)
-      if bytes.isErr:
-        answer =
-          Opt.some(st.failure(q, "the request cannot be expressed: " & bytes.error))
-      else:
-        let cacheable = not q.bypassesCache
-        if cacheable:
-          answer = st.cache.get(cacheKey(st.gen, bytes.get), st.wallNow, st.monoNow)
-        if answer.isNone:
-          toEval.add((i, bytes.get, cacheable))
+    var bytes: seq[byte]
+    let answer = st.known(q, bytes)
     if answer.isSome:
-      p.answers[i] = answer.get
+      p.answers[i] = st.taken(answer.get)
       p.filled[i] = true
       dec p.remaining
+    else:
+      toEval.add((i, bytes, not q.bypassesCache))
   if p.remaining == 0:
     p.done = true
     then(p.answers)
@@ -5582,9 +5653,13 @@ proc checkHeldHints(st: State) =
   if next.isSome and (st.heldDue.isNone or next.get < st.heldDue.get):
     st.heldDue = next
 
-proc rerun(st: State, op: OpCtx) =
-  ## The parked operation's handler again, with the decisions it has.
+proc rerun(st: State, op: OpCtx, come: seq[(string, AuthzAnswer)] = @[]) =
+  ## The parked operation's handler again, with the answers that have just `come`, by the
+  ## keys they were asked by, and of those it had the ones that still hold [G1434].
   inc op.passes
+  st.dropStale(op)
+  for (key, a) in come:
+    op.decided[key] = a
   let saved = st.op
   st.op = op
   st.handle(op.q)
@@ -5654,7 +5729,8 @@ proc decide(st: State, reqs: openArray[AuthzRequest]): Opt[seq[AuthzAnswer]] =
   if todo.len > 0:
     if op.passes >= MaxPasses:
       for q in todo:
-        op.decided[q.key] = st.failure(q, "the operation took too many passes")
+        op.decided[q.key] =
+          st.taken(st.failure(q, "the operation took too many passes"))
     else:
       let ctx = DecideCtx(sync: true)
       let operation = op
@@ -5662,12 +5738,15 @@ proc decide(st: State, reqs: openArray[AuthzRequest]): Opt[seq[AuthzAnswer]] =
       st.decideDetached(
         asked,
         proc(got: seq[AuthzAnswer]) =
+          var come: seq[(string, AuthzAnswer)]
           for j, a in got:
-            operation.decided[asked[j].key] = a
+            come.add((asked[j].key, a))
           ctx.completed = true
           if not ctx.sync:
-            st.rerun(operation)
-        ,
+            st.rerun(operation, come)
+            return
+          for (key, a) in come:
+            operation.decided[key] = a,
         proc() =
           ctx.aborted = true
           if not ctx.sync:
@@ -5879,13 +5958,6 @@ proc bindingRefusal(st: State, x: Inst): string =
       sel.get.eventRoot(PolicyChangedName) != toDigest(roots.policyChanged):
     return "its notifications do not resolve"
   ""
-
-func renewalOnly(p: Pending): bool =
-  ## Every request of `p` is an execution renewal.
-  result = true
-  for q in p.reqs:
-    if not q.renewal:
-      return false
 
 proc failOutstanding(st: State, reason: string, shutdown = false) =
   ## Every outstanding evaluation is abandoned: its invocation is marked
@@ -6545,13 +6617,11 @@ proc executeDecided(st: State, x: Inst, pe: PendingExec, a: AuthzAnswer) {.gcsaf
     # [IMPL-DECISION G1431] Its turn is at the end of the pass. The answers, those about
     # the group's present members too, are used only if they would still be given then
     # (CAP-0260, CAP-0342, CAP-0343).
-    let at = (st.gen, st.invalidations)
     st.putAside(
       proc() =
         if st.shuttingDown:
           st.cancelExec(x, pe)
-        elif at != (st.gen, st.invalidations) or a.ranOut(st.wallNow) or
-            pe.present.anyIt(it.allowed and it.answer.ranOut(st.wallNow)):
+        elif not st.holds(a) or pe.present.anyIt(it.allowed and not st.holds(it.answer)):
           st.askAgain(x, pe)
         else:
           st.executeDecided(x, pe, a)
@@ -7163,6 +7233,7 @@ proc decideExec(st: State, x: Inst, pe: PendingExec) =
       st.executeDecided(x, pe, answers[0]),
     proc() =
       st.cancelExec(x, pe),
+    whole = true,
   )
 
 func joinable(st: State, x: Inst): bool =

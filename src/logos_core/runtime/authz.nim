@@ -186,6 +186,9 @@ type
     denialCode*: string ## retained only (TL-04)
     errorCode*: string ## retained only (TL-04)
     reason*: string ## why an evaluation failed, for diagnostics only
+    takenAt*: tuple[gen, invalidations: uint64]
+      ## [G1434] the authority when the engine took this answer: its binding
+      ## generation and the invalidations processed by then
 
   EvalVerdict* = enum
     evFailed ## no valid decision (`error` arm, dispatch failure, malformed)

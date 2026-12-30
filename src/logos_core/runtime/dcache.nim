@@ -59,6 +59,11 @@ proc retire(c: var DecisionCache, id: string) {.inline.} =
     c.retiredIds.incl(id)
     c.retiredOrder.addLast(id)
 
+func isRetired*(c: DecisionCache, id: string): bool =
+  ## [SPEC CA l.643 at 513c8faa; G1434] The decision was seen at or past its end once, so it
+  ## is over for good, whatever the clock says now.
+  id in c.retiredIds
+
 proc dropExpired(c: var DecisionCache, wallMark: uint64) {.inline.} =
   ## [SPEC CA §5] Permanently evict any cached decisions expired at `wallMark`
   ## and retire their decision ids.

@@ -1182,6 +1182,168 @@ suite "run.authority: parked operations (CA §8; I75)":
     check e.awaitShutdown().isOk or true
     check e.close()
 
+  test "[CAP-0342] [CAP-0343] [CAP-0209] [IMPL-DECISION G1434] a decision that ends while its operation waits for another one is asked for again; the new one counts, and the call's record names it":
+    let (e, orch) = ready()
+    var
+      n = 0
+      policy = 0'u64
+    proc newPolicy() =
+      inc policy
+      check publish(PolicyChangedName, policyChanged(policy - 1, policy))
+
+    for (name, other) in {"stop_module": "stop", "establish_route": "establish-route"}:
+      for noticed in [false, true]:
+        for again in [vDeny, vAllow, vNoValidity]:
+          # `vNoValidity`: allowed, and no record of the call is asked for.
+          checkpoint name & (if noticed: ", a notice" else: ", ran out") & ", then " &
+            $again
+          inc n
+          let m = "m" & $n
+          if name == "stop_module":
+            check e.create(client(), m).isOk
+            check e.start(m).tryGet.state == msReady
+          let routes = e.routes().len
+          let records = e.callRecords.len
+          newPolicy() # nothing is cached
+          forget()
+          hold()
+          var first = allow("rc:" & name, validMs = 1000)
+          first.retainRequest = true
+          first.retainResponse = true
+          setScript(first, rule(vHang, other))
+          park(
+            orch,
+            name,
+            if name == "stop_module":
+              stopReq(m)
+            else:
+              establishReq("k" & $n),
+          )
+          check waitHanging()
+          # The first answer has come, only the other one is outstanding.
+          check waitUntil(
+            proc(): bool =
+              e.evaluationsForTests == 1
+          )
+          var second = rule(again, "rc:" & name)
+          second.retainRequest = again == vAllow
+          second.retainResponse = again == vAllow
+          setScript(second)
+          if noticed:
+            newPolicy()
+          else:
+            clk.advance(1500)
+          release()
+          check parkedCode() == (if again == vDeny: ecNotAuthorised else: ecOk)
+          check count("rc:" & name) == 2
+          # The other one came after the end of the first, and holds; but one that was
+          # made before a notice does not.
+          check count(other) == (if noticed: 2 else: 1)
+          if name == "stop_module":
+            if again == vDeny:
+              check e.view(m).tryGet.state == msReady
+            else:
+              check waitUntil(
+                proc(): bool =
+                  e.view(m).tryGet.state == msUnloaded
+              )
+          else:
+            check e.routes().len == routes + ord(again != vDeny)
+          let got = e.callRecords
+          check got.len == records + ord(again == vAllow)
+          if got.len > records:
+            let asked = e.answers().filterIt(
+                it.request.operation == name and
+                  it.request.action in {aaLifecycle, aaRuntimeControl}
+              )
+            check got[^1] == asked[^1].decisionId
+    e.finish()
+
+  test "[CAP-0342] [CAP-0260] [IMPL-DECISION G1434] two decisions of one operation that never hold together end it as NOT_AUTHORISED, after eight rounds":
+    let (e, orch) = ready()
+    check e.create(client(), "m1").isOk
+    check e.start("m1").tryGet.state == msReady
+    for (name, other) in {"stop_module": "stop", "establish_route": "establish-route"}:
+      checkpoint name
+      forget()
+      hold()
+      # Each holds for a second, and each takes the authority longer than that.
+      var a = allow("rc:" & name, validMs = 1000)
+      a.takesMs = 1500
+      var b = rule(vHang, other)
+      b.validMs = 1000
+      b.takesMs = 1500
+      setScript(a, b)
+      park(
+        orch,
+        name,
+        if name == "stop_module":
+          stopReq("m1")
+        else:
+          establishReq("k"),
+      )
+      check waitHanging()
+      check waitUntil(
+        proc(): bool =
+          e.evaluationsForTests == 1
+      )
+      release()
+      check parkedCode() == ecNotAuthorised
+      # A stop asks for both in its first round.
+      check count("rc:" & name) + count(other) == (if name == "stop_module": 9 else: 8)
+      check e.view("m1").tryGet.state == msReady
+      check e.routes().len == 0
+    e.finish()
+
+  test "[CAP-0342] [IMPL-DECISION G1434] a decision that the Runtime saw run out is not used by an operation that still holds it, also when the clock was set back":
+    let (e, orch) = ready()
+    check e.create(client(), "m1").isOk
+    check e.start("m1").tryGet.state == msReady
+    forget()
+    hold()
+    setScript(allow("rc:stop_module", validMs = 1000), rule(vHang, "stop"))
+    park(orch, "stop_module", stopReq("m1"))
+    check waitHanging()
+    check waitUntil(
+      proc(): bool =
+        e.evaluationsForTests == 1
+    )
+    let wall = clk.wallMs
+    clk.setWall(wall + 1500)
+    # Another call makes the Runtime look at its decisions.
+    check orch.rcCall("get_readiness", observeReq("meter_module", Meter)).code == ecOk
+    clk.setWall(wall)
+    setScript(rule(vDeny, "rc:stop_module"))
+    release()
+    check parkedCode() == ecNotAuthorised
+    check count("rc:stop_module") == 2
+    check e.view("m1").tryGet.state == msReady
+    e.finish()
+
+  test "[CAP-0342] [CAP-0260] [IMPL-DECISION G1434] nothing is asked for again once the evaluation deadline of the first round has passed":
+    fresh()
+    let e = newEngine(caConfig(deadlineMs = 1_000 * Slow))
+    let orch = e.boot()
+    e.startCa(orch)
+    check e.start(Meter).isOk
+    check e.create(client(), "m1").isOk
+    check e.start("m1").tryGet.state == msReady
+    forget()
+    hold()
+    setScript(allow("rc:stop_module", validMs = 1000), rule(vHang, "stop"))
+    park(orch, "stop_module", stopReq("m1"))
+    check waitHanging()
+    check waitUntil(
+      proc(): bool =
+        e.evaluationsForTests == 1
+    )
+    clk.advance(1500) # the first one ends, and the other never comes
+    check parkedCode() == ecNotAuthorised
+    check count("rc:stop_module") == 1
+    check e.view("m1").tryGet.state == msReady
+    release()
+    e.finish()
+
   test "[CAP-0343] parked operations mutate nothing until their decisions are in":
     let (e, orch) = ready()
     hold()

@@ -6026,7 +6026,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   passed is now; one further away than about 146 years (half of what an int64 counts in nanoseconds) ends then. The wall
   clock keeps the end as the authority named it, and so does the route's `expires_at`.
   - An allow that ends right after it was judged serves what asked for it, and its entry in the cache is over at the
-    next look.
+    next look. One that waits for another decision of the same operation is looked at again (G1434).
   - Three places had the second reading without harm, because the decision's whole length limited the result and the
     wall clock ended it: an admission, its renewal, and the remote-use validity of a route. They use the function too.
   - What is left of a session comes to the engine as a length. `authz.monoIn`, which `monoEnd` uses, gives it the same
@@ -7459,7 +7459,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 
 ### G1431 — The changes of one pass share one state write, those that permit something too
 - **Kind:** IMPL, extends G1397 to the time outside a shutdown and to accepting changes, amends I82 · **Specs**
-  (`513c8faa`): RUNTIME §9.3 l.3668, l.3670, l.3672. **Owner:** "Start Option B" (2026-12-29).
+  (`513c8faa`): RUNTIME §9.3 l.3668, l.3670, l.3672; CA §5 l.642, §9 l.1308. **Owner:** "Start Option B" (2026-12-29).
 - **What was wrong:** the Runtime thread writes the whole state, with two flushes, for each change, and answers nobody
   meanwhile. A start needs three writes: the intent, the attempt, `ready`. A desktop session with 14 modules made
   29 state writes at a normal start and 55 at the first one after an update. On a disk whose flushes take 45 ms the
@@ -7485,12 +7485,16 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   `ready` without its services only until the end of the same pass: no other message is handled before, and the two
   look-ups of that pass, for the Capability Authority and the Package Manager, leave such an instance out.
 - **What keeps its order:** the lifecycle requests for one instance. While one is put aside, a start, stop, recovery or
-  retirement of the same instance waits behind it (`awaitsTurn`), so a stop never overtakes the start before it.
+  retirement of the same instance waits behind it (`awaitsTurn`), so a stop does not overtake the start before it.
+  - **The exception:** a request whose decision does not hold any more at its turn asks again, and gives its turn up
+    meanwhile. What came after it is handled first. So a stop can answer that the instance is `unloaded`, and the start
+    before it goes on when it is allowed again, and makes the instance `ready`. The same is so, and was before this
+    row, for a request that has to ask the authority when it comes.
 - **What is judged again:** everything, since other messages are handled first. A put-aside request runs from the top.
   A decision is used only if it still holds then: the same authority, no invalidation since, not expired (CAP-0260,
-  CAP-0342, CAP-0343). This goes for the decisions that a `start_module`, `stop_module`, `recover_module` or
-  `retire_module` was allowed by, for an execution decision, and for each answer about a present member of its host
-  group (G1477).
+  CAP-0342, CAP-0343; `holds`, G1434). This goes for the decisions that a `start_module`, `stop_module`,
+  `recover_module` or `retire_module` was allowed by, for an execution decision, and for each answer about a present
+  member of its host group (G1477).
   - Of an execution's answers, all are asked for again if one does not hold.
   - A lifecycle request keeps its answers that hold and asks for the others again (`dropStale`). The record of the call
     names the decision that was applied at its turn, not one that was dropped (CA l.1308).
@@ -8661,6 +8665,49 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   holds neither the host's own directory nor a `read_only` path, which catches `/` or a home passed by mistake (Fable's
   view-host review, C2).
 - **Status:** built; the list measured with the real host (plan §2.8, G1061).
+
+### G1434 — A decision that waited for another one is used only if it still holds
+- **Kind:** IMPL, a cure · **Specs** (`513c8faa`): CA §8 l.927, §5 l.642, l.643, §9 l.1308 (CAP-0342, CAP-0343,
+  CAP-0260, CAP-0209). Beside G1450, G1477 and G1431.
+- **What was wrong:** an operation may need more than one decision of the Capability Authority. Each answer was judged
+  when it came, and nobody looked at it again when the last one came. So the first one was used also when the authority
+  had withdrawn it meanwhile, or when it had run out. l.927 forbids that: Runtime "MUST NOT use an allow decision
+  invalidated by an already processed notification to authorize an operation". It is older than G1431: `1460bb0b` has
+  it. Shown with:
+  - `stop_module`, which asks for two decisions together: a module was stopped although the authority denied it by then;
+  - `establish_route`, which asks for them one after the other: the route was made;
+  - an `inventory_changed` event, which needs the event's decision and the list method's: it was given to an observer
+    that had no right to it any more.
+- **Decision:** one rule, `holds`: neither the authority nor its answers changed since the engine took the answer, and
+  its validity has not ended. An answer that the Runtime saw run out is over for good, also when the clock was set back
+  (l.643): the decision cache keeps the ids of those (`isRetired`). What waited is looked at by this rule, and what does
+  not hold is asked for again. The places:
+  - **when the last answer of those asked together comes** (`askStale`), for whatever they were asked;
+  - **when an operation runs again** (`rerun`), for the answers it had before. It may have waited for something else
+    than a decision of its own: a start that it joined, or a route that is decided again after a notice;
+  - **when a request gets its turn** at the end of the pass (G1431).
+- **The answer that comes last** is judged once, as it comes: it did not wait (G1450).
+- **An answer that still holds is kept.** After any change of the authority or its answers, all that waited are asked
+  for again, also those that the change did not touch. The cache may still have some of these.
+- **A start** has looked at its answers itself since G1477: if one does not hold, it asks for all of them again, because
+  the definition of its host group may be another one. It uses the same rule.
+- **It ends.** Decisions that never hold together, because each runs out while another is made, are asked for in eight
+  rounds at most (`MaxPasses`), and those asked together no longer than the evaluation deadline of the first round. Then
+  each that does not hold is an evaluation failure, and the operation is refused with NOT_AUTHORISED.
+  Each new question of an operation is one of its eight passes, as before. So one that is overtaken by notices again and
+  again is refused, and its caller may ask once more.
+- **The record of the call** (l.1308) names the decision that was applied, not one that was dropped, and there is none
+  if the new decision asks for none.
+- **Cost:** a look at the held answers for each operation that waited: two numbers and a time are compared, and an id is
+  looked up in a set. No lock and no write.
+- **Not covered:** a decision that ran out while the clock was set back, when nobody looked at it in between. Such a one
+  goes by the clock as it is. The cache ends its own by the monotonic clock too.
+- **Tests:** `test_runtime_authority` ([IMPL-DECISION G1434]): a stop and a route, whose first decision runs out or is
+  withdrawn by a notice while the second is made, then denied, allowed, or allowed without a record; two decisions that
+  never hold together, for both; a stop whose second decision never comes, where nothing is asked for again after the
+  deadline; and one whose first decision the Runtime saw run out before the clock was set back. `test_rcevents_ca`: the
+  event, then denied or allowed.
+- **Status:** built.
 
 ---
 
@@ -24002,6 +24049,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1431 | The changes of one pass share one state write, those that permit something too | IMPL | 6 |
 | G1432 | A module that is stopped while it starts does not end its group's Module Host | IMPL | 10 |
 | G1433 | What a remote process sends right before it ends is recorded | IMPL | 10 |
+| G1434 | A decision that waited for another one is used only if it still holds | IMPL | 7 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1451 | `blockchain_module` v4 and its two public interfaces | Owner | 11 |
 | G1452 | What `send_transaction` checks, and what the operator must set | IMPL | 11 |

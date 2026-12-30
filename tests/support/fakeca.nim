@@ -94,6 +94,7 @@ type
       ## [I93] allow: the allowed permission scope of this name gets
       ## `permConstraints` (or is dropped when they are empty)
     permConstraints*: seq[byte]
+    takesMs*: int64 ## [G1434] so much time passes on the clock while it is decided
 
   Received* = object
     what*: string
@@ -267,6 +268,7 @@ proc encodeRule(r: Rule): string =
     r.permName,
     hexOf(r.permConstraints),
     $r.port,
+    $r.takesMs,
   ].join("\x1F")
 
 proc decodeRule(s: string): Rule =
@@ -283,6 +285,7 @@ proc decodeRule(s: string): Rule =
       retainResponse: 's' in f[8],
       code: parseInt(f[9]),
       port: uint16(parseInt(f[13])),
+      takesMs: parseBiggestInt(f[14]),
     )
   except ValueError:
     return Rule(verdict: vStatus)
@@ -778,6 +781,8 @@ proc fakeDispatch(
         of vHangDeny: vDeny
         of vHangError: vError
         else: vAllow
+    if r.takesMs > 0:
+      fakeClock.advance(int(r.takesMs))
     case r.verdict
     of vStatus:
       return LogosResult(

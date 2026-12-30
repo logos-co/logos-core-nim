@@ -365,6 +365,12 @@ when declared(caParity):
     ## A new script takes effect: the cached decisions go.
     check publish(PolicyChangedName, policyChanged(revision - 1, revision))
 
+  proc evaluated(what: string): int =
+    ## The evaluations of `what` that the authority got since `forget`.
+    for r in received():
+      if r.what == what:
+        inc result
+
   proc refusals(e: Engine, subscriber: string, event: string): int =
     ## The retained decisions on `event` for `subscriber` that refused it.
     ## [G161] Only an allow is cached, so each entry judged while the policy
@@ -1060,6 +1066,46 @@ when declared(caParity):
       check rc.unsubscribe(id) == ecInvalidParams
       check not e.diagnostics().anyIt("G225" in it)
       e.finish()
+
+    test "[CAP-0343] [RUN-0979] [IMPL-DECISION G1434] a hint is not given on an event decision that a notice ended while the list method's decision was awaited: it is asked for again":
+      for denied in [false, true]:
+        checkpoint (if denied: "then denied" else: "then allowed")
+        clearAll()
+        let e = fixtureEngine(rcConfig())
+        let (_, rc) = e.startClient("c")
+        check rc.observeSubEnd(addr ends[0]) == ecOk
+        var id: LogosSubscriptionId
+        check rc.subscribe(Inventory, addr watches[0], id) == ecOk
+        changePolicy(1) # nothing is cached
+        forget()
+        hold()
+        setScript(rule(vHang, "rc:list_modules"))
+        discard e.create(slow(), "s").tryGet
+        check waitUntil(
+          proc(): bool =
+            hanging.load == 1 and e.evaluationsForTests == 1
+        )
+        check evaluated("rcev:inventory_changed") == 1
+        if denied:
+          setScript(rule(vDeny, "rcev:inventory_changed", code = 1))
+        else:
+          setScript()
+        changePolicy(2)
+        release()
+        if denied:
+          check waitUntil(
+            proc(): bool =
+              ends[0].count.load == 1
+          )
+          check ends[0].reason.load == ord(ecNotAuthorised)
+          sleep(100 * Slow)
+          check watches[0].count.load == 0
+        else:
+          check watches[0].reached(1)
+          check watches[0].hintEv(0) == Modules
+          check ends[0].count.load == 0
+        check evaluated("rcev:inventory_changed") == 2
+        e.finish()
 
     test "[TXT-0086] [IMPL-DECISION G225] an event decision that denies at fan-out ends the subscription with NOT_AUTHORISED; a filtered allow only filters":
       let e = fixtureEngine(rcConfig())
