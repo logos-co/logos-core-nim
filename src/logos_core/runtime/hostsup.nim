@@ -1787,6 +1787,11 @@ when defined(posix) or defined(windows):
     if g != nil and g.refs.fetchSub(1) == 1:
       freeGroup(g)
 
+  proc initSent*(h: Host): bool =
+    ## [G1436] The Loader has written `init`: the module's initialization may run.
+    withLock h.lock:
+      result = h.ordersOpen
+
   proc hostGroup*(h: Host): GroupHost =
     if h == nil:
       return nil
@@ -2606,8 +2611,13 @@ when defined(posix) or defined(windows):
         discard
     else:
       when defined(lcnTestHooks):
-        # Orders that waited for `openOrders` are dropped with their host.
-        ordersWritten += max(h.outQ.peek, 0)
+        # Orders that waited for `openOrders` are dropped with their host, and counted
+        # once: a member's sender can be stopped twice.
+        try:
+          while h.outQ.tryRecv().dataAvailable:
+            ordersWritten += 1
+        except Exception:
+          discard
 
   proc findIndex(s: HostSupervisor, index: uint64): Host =
     ## The live host numbered `index`, retained; nil when there is none.
@@ -5118,6 +5128,9 @@ else:
 
   proc dropGroup*(g: GroupHost) =
     discard
+
+  proc initSent*(h: Host): bool =
+    false
 
   proc hostGroup*(h: Host): GroupHost =
     nil

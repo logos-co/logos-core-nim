@@ -866,6 +866,60 @@ when defined(posix) or defined(windows):
         check e.start("h").tryGet.state == msReady
         e.finish()
 
+    test "[RUN-0358] [LDR-0086] [IMPL-DECISION G1436] P-5i the time after a stop is over before the module is loaded: the diagnostics speak of its start, not of an initialization":
+      var cfg = hosted()
+      cfg.cancelledStart = initDuration(milliseconds = 100)
+      let dir = cfg.stateOf("p")
+      let e = fixtureEngine(cfg)
+      discard e.create(hostedProbe(), "h").tryGet
+      setHelloGateForTests(holdStart)
+      atGate.store(false)
+      goOn.store(false)
+      var t, stopper: Thread[(Engine, string)]
+      createThread(t, startOn, (e, "h"))
+      check waitUntil(
+        proc(): bool =
+          atGate.load,
+        Answer,
+      )
+      createThread(stopper, stopOn, (e, "h"))
+      check waitUntil(
+        proc(): bool =
+          e.diagnostics().anyIt("the start of h was stopped before" in it),
+        Answer,
+      )
+      goOn.store(true)
+      joinThread(t)
+      joinThread(stopper)
+      setHelloGateForTests(nil)
+      let v = e.view("h").tryGet
+      check v.state == msUnloaded and v.failure.isNone
+      let diag = e.diagnostics()
+      checkpoint diag.join(" | ")
+      check diag.countIt("the start of h was stopped before" in it) == 1
+      check not diag.anyIt("the initialization of h" in it)
+      check not fileExists(dir / "inits")
+      check noHostLeft()
+      check e.start("h").tryGet.state == msReady
+      e.finish()
+
+    test "[RUN-0358] [IMPL-DECISION G1436] P-5j a stopped start may take as long as its stop, by the settings: its host is ended before the stop's deadline all the same":
+      var cfg = hosted()
+      cfg.stopDeadline = initDuration(seconds = 10 * Slow)
+      cfg.cancelledStart = cfg.stopDeadline
+      let dir = cfg.stateOf("p")
+      let e = fixtureEngine(cfg)
+      var t: Thread[(Engine, string)]
+      check e.startHeld(dir, false, t)
+      let v = e.stop("h").tryGet
+      joinThread(t)
+      check v.state == msUnloaded and v.failure.isNone
+      check e.diagnostics().countIt("the initialization of h did not return" in it) == 1
+      check not e.diagnostics().anyIt("the stop deadline of" in it)
+      check noHostLeft()
+      writeFile(dir / "go", "") # for a host that this case failed to end
+      e.finish()
+
     test "[IMPL-DECISION G272] R10 a direct routing rule meeting a hosted end: establish_route is NOT_READY with the reason":
       var cfg = hosted()
       cfg.routing = @[RoutingRule(callee: MeterModule, mode: rmDirect)]

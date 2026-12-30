@@ -440,7 +440,7 @@ else:
   var atHello, goOn: Atomic[bool]
 
   proc beforeHello(instance: cstring) {.nimcall, gcsafe, raises: [].} =
-    ## HG-39: the start of `m1` waits here, joined and not greeted.
+    ## HG-39: the start of `m1` waits here, joined and not greeted. HG-43: not joined.
     if $instance == "m1":
       atHello.store(true)
       while not goOn.load:
@@ -1492,6 +1492,8 @@ else:
         check e.stop("m1").isOk
         let m = e.view("m1").get
         check m.state == msUnloaded and m.failure.isNone
+        # Its last word came: no carrier ended without one.
+        check not e.diagnostics().anyIt("the member carrier of m1 ended alone" in it)
         let p = e.view("p1").get
         if p.failure.isSome:
           checkpoint "p1: " & p.failure.get.classification & ": " & p.failure.get.reason
@@ -1596,6 +1598,112 @@ else:
         check readLinesSafe(before / "destroyed").len == 1 # its `_MODULE_destroy` ran
         check readLinesSafe(dir / "destroyed").len == 0 # none is owed
         writeFile(dir / "go", "") # for a host that this case failed to end
+
+    test "[RUN-0358] [RUN-0705] [LDR-A015] [IMPL-DECISION G1436] HG-42: two members whose `_MODULE_init` does not return, in one shared host: each is named once as the cause of its end, and none as one that ended because of the other":
+      proc startIt(a: (Engine, string)) {.thread.} =
+        discard a[0].start(a[1])
+
+      proc stopIt(a: (Engine, string)) {.thread.} =
+        discard a[0].stop(a[1])
+
+      const Hung = ["p1", "p2"]
+      for whole in [true, false]:
+        checkpoint "a shutdown: " & $whole
+        let cfg = baseCfg(freshDir("hg42-" & $whole), groups = @[groupDef("ui")])
+        let e = openEngine(cfg).tryGet
+        var closed = false
+        defer:
+          if not closed:
+            e.shutdown()
+          discard e.close()
+          check noHostLeft()
+        var starting, stopping: array[2, Thread[(Engine, string)]]
+        for i, p in Hung:
+          let dir = cfg.prepareAt(p, "block-init")
+          check e.create(probeRec(p), p).isOk
+          createThread(starting[i], startIt, (e, p))
+          check waitUntil(
+            proc(): bool =
+              fileExists(dir / "inits")
+          )
+        check e.groupPidForTests("p1") == e.groupPidForTests("p2")
+        if whole:
+          e.requestShutdown()
+          check e.awaitShutdown().isOk
+          closed = true
+        else:
+          for i, p in Hung:
+            createThread(stopping[i], stopIt, (e, p))
+          joinThreads(stopping)
+        joinThreads(starting)
+        let diag = e.diagnostics()
+        checkpoint diag.join(" | ")
+        for p in Hung:
+          let v = e.view(p).get
+          check v.state == msUnloaded and v.failure.isNone
+          check diag.countIt("the initialization of " & p & " did not return" in it) == 1
+          check not diag.anyIt("the Module Host of " & p & " ended" in it)
+          writeFile(cfg.stateRoot.get / p / "go", "") # for a host that was not ended
+
+    test "[RUN-0358] [LDR-0086] [LDR-A015] [IMPL-DECISION G1436] HG-43: the time after a stop is over while the member still waits to join its group's host: nothing of it is loaded, the stop completes without a failure, and it can start again":
+      proc startM1(e: Engine) {.thread.} =
+        discard e.start("m1")
+
+      proc stopM1(e: Engine) {.thread.} =
+        discard e.stop("m1")
+
+      for beside in [false, true]:
+        checkpoint "a neighbour runs: " & $beside
+        var cfg = baseCfg(freshDir("hg43-" & $beside), groups = @[groupDef("ui")])
+        cfg.cancelledStart = initDuration(milliseconds = 100)
+        cfg.stopDeadline = initDuration(seconds = 20 * Slow)
+        let e = openEngine(cfg).tryGet
+        defer:
+          setJoinGateForTests(nil)
+          e.shutdown()
+          discard e.close()
+          check noHostLeft()
+        for p in ["p1", "m1"]:
+          discard cfg.prepareAt(p)
+          check e.create(probeRec(p), p).isOk
+        if beside:
+          check e.start("p1").isOk
+        let pid = e.groupPidForTests("p1")
+        atHello.store(false)
+        goOn.store(false)
+        setJoinGateForTests(beforeHello)
+        var starting, stopping: Thread[Engine]
+        createThread(starting, startM1, e)
+        check waitUntil(
+          proc(): bool =
+            atHello.load
+        )
+        createThread(stopping, stopM1, e)
+        check waitUntil(
+          proc(): bool =
+            e.view("m1").get.state == msStopping
+        )
+        sleep(400) # four times that limit
+        goOn.store(true)
+        joinThread(starting)
+        joinThread(stopping)
+        setJoinGateForTests(nil)
+        let diag = e.diagnostics()
+        checkpoint diag.join(" | ")
+        let m = e.view("m1").get
+        check m.state == msUnloaded and m.failure.isNone
+        check not diag.anyIt("the initialization of m1" in it)
+        # Beside a neighbour nothing is ended for it: its start gives itself up.
+        check diag.countIt("the start of m1 was stopped before" in it) == ord(
+          not beside
+        )
+        check not fileExists(cfg.stateRoot.get / "m1" / "inits")
+        if beside:
+          check e.view("p1").get.state == msReady
+          check e.groupPidForTests("p1") == pid
+        check e.start("m1").tryGet.state == msReady
+        if beside:
+          check e.groupPidForTests("m1") == pid
 
     test "[LDR-A015] [IMPL-DECISION G1114] [IMPL-DECISION G1436] HG-41: a member whose first message is not this build's hello is refused with both identifiers, which its failure names, and its group host goes on":
       let other = "lcn.carrier/" & repeat('e', 64)

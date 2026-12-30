@@ -14916,6 +14916,26 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Tests:** `test_hosted_routes` P-5c to P-5h; `test_host_groups` HG-39, HG-40 (with and without a dependency),
   HG-41; `test_module_host` H-32; `test_host` (the setting). P-5c, P-5d, HG-39 and HG-40 fail on the core before.
 
+### G1437 — What is said about a start that a stop has cut, and room for its host's end
+- **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME l.574-577, l.628-633, l.3915; LDR-0086, LDR-A015, RUN-0358,
+  RUN-0705. **Follows** G1436. Neither the time of 2 s nor who is ended changes, and no contract and no message.
+- **The setting leaves room for the end:** `cancelled_start_ms` counts up to four fifths of the stop's deadline. Set as
+  long as that deadline, both passed at the same moment, and the stop recorded `cleanup-timeout` for a host that was
+  ended just then. The default of a fifth never came near.
+- **A start whose module was not loaded yet has a sentence of its own:** when the time is over and `init` was not
+  written, the diagnostics say that the start was stopped before its module was loaded. They spoke of an initialization
+  that did not return, and there was none.
+- **Several that hang in one shared host are each named:** all of them had their time, and the host is ended for all.
+  Before, one was named, and of the others the diagnostics said that their Module Host ended unexpectedly (signal 9).
+  Nothing changes for a neighbour whose time was not over.
+- **`released` on Windows:** the read of G1436 at a refusal is done after `released` too. An order that the Runtime
+  gave meanwhile could lie unread in the socket when the member closed it, and Windows then drops what the Runtime has
+  not read yet. The stop itself was not at risk: the member's end completed it. Only the diagnostics would have said
+  that its carrier ended alone. This was found by reading; no run has shown it.
+- **Test builds only:** the count of written orders took those of a host that never got `init` twice.
+- **Tests:** `test_hosted_routes` P-5i, P-5j; `test_host_groups` HG-42, HG-43, and HG-35 looks at the diagnostics;
+  `test_engine` pins that nothing of G1436 applies to a `direct` module. P-5i, P-5j and HG-42 fail on the core before.
+
 ### G1433 — What a remote process sends right before it ends is recorded
 - **Kind:** IMPL, cures G571's stop · **Specs** (`513c8faa`): RUNTIME l.3381-3385.
 - **What was wrong:** at a stop the listener process sends the failed handshakes it holds (G571), and they could be lost in
@@ -24228,6 +24248,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1433 | What a remote process sends right before it ends is recorded | IMPL | 10 |
 | G1434 | A decision that waited for another one is used only if it still holds | IMPL | 7 |
 | G1436 | A stopped start has 2 s to end, and a host gets no order before its first messages | IMPL | 10 |
+| G1437 | What is said about a start that a stop has cut, and room for its host's end | IMPL | 10 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1451 | `blockchain_module` v4 and its two public interfaces | Owner | 11 |
 | G1452 | What `send_transaction` checks, and what the operator must set | IMPL | 11 |

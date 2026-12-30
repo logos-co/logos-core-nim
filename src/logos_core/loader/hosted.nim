@@ -52,6 +52,12 @@ func failedWith(e: LoaderError, phase = fpNone): HostedOutcome =
 func realizationFailed(why: string): LoaderError =
   loaderError(lecRealizationFailed, why)
 
+func cancelledStart(): HostedOutcome =
+  ## [LDR-0086; IMPL-DECISION G1436]
+  result =
+    failedWith(realizationFailed("the realize was cancelled before `_MODULE_init`"))
+  result.cancelled = true
+
 proc endHost(h: Host, why: string, grp: GroupHost = nil) =
   ## [SPEC LOADER l.418-421; AMEND LOADER §6.1] Solo: ended and reaped before
   ## the error returns. Group member: leaves the group without killing peer
@@ -131,6 +137,9 @@ proc startHosted*(
     return failedWith(realizationFailed("host groups cannot use sandbox placement"))
   let path = stageArtifact(spec.artifact, spec.dir, spec.name).valueOr:
     return failedWith(error)
+  template wasCancelled(): bool =
+    cancelled != nil and cancelled(cancelledArg)
+
   var grp: GroupHost = nil
   if spec.hostGroup.isSome:
     var actualLock = ""
@@ -138,11 +147,17 @@ proc startHosted*(
       spec.hostGroup.get, groupProgramIdx, spec.workDir, groupLockName, h, spec.module,
       spec.moduleInstance, actualLock,
     ).valueOr:
+      # [LDR-0086; IMPL-DECISION G1436] The Runtime tells a host that has not started of
+      # its end once the time after the stop is over: that is no failure.
+      if wasCancelled():
+        return cancelledStart()
       return failedWith(realizationFailed(error))
   else:
     if h.isSandboxed():
       h.setSandboxPaths(path, spec.stateDir.get(""))
     h.spawn().isOkOr:
+      if wasCancelled():
+        return cancelledStart()
       # [SPEC LOADER l.622] Module Host creation failed.
       return failedWith(realizationFailed("the Module Host was not created: " & error))
   type K = LcnCarrierMessageKind
@@ -235,15 +250,12 @@ proc startHosted*(
     for i in 0 ..< b.len:
       b[i] = call.configuration[i]
     init.configuration = Opt.some(b)
-  if cancelled != nil and cancelled(cancelledArg):
+  if wasCancelled():
     # [LDR-0086; IMPL-DECISION G1436] The last moment at which nothing of the module was
     # loaded: a `realize` that is cancelled before `_MODULE_init` creates nothing. A host
     # of its own is ended; a member leaves its group, whose host goes on.
     h.endHost("its start was cancelled before `_MODULE_init`", grp)
-    result =
-      failedWith(realizationFailed("the realize was cancelled before `_MODULE_init`"))
-    result.cancelled = true
-    return
+    return cancelledStart()
   when defined(lcnTestHooks):
     initGateForTests(spec.moduleInstance)
   h.sendMsg(toMessage(init)).isOkOr:

@@ -775,6 +775,33 @@ proc route(f: var seq[byte], receivedFds: var seq[cint], ctruncCount: var int): 
     return false
   not hs.carrierLost.load
 
+when defined(windows):
+  const LastRead = initDuration(seconds = 2)
+    ## [IMPL] How long a member reads on after its last message, where the Runtime never
+    ## closes
+
+  proc readToEnd() =
+    ## [IMPL-DECISION G1436] A member of a shared host, after its last message. Windows
+    ## drops what this end wrote and the Runtime has not read yet, when a process that
+    ## goes on closes the socket with bytes of the Runtime's in it. After a refusal that
+    ## is `init`, which follows `hello` at once; after `released` it is an order given
+    ## meanwhile. So the writes are ended, and what still comes is read and dropped until
+    ## the Runtime closes its end, as it does on both messages.
+    discard shutdownWrite(hs.fd)
+    let until = getMonoTime() + LastRead
+    var buf: array[16384, byte]
+    while true:
+      let left = (until - getMonoTime()).inMilliseconds
+      if left <= 0:
+        return
+      var fd = hs.fd
+      var ready: uint8
+      if winPollSockets(0, addr fd, 1, 0, cint(left), addr ready, nil) <= 0:
+        return
+      let n = sockRecv(fd, addr buf[0], csize_t(buf.len))
+      if n == 0 or (n < 0 and not wouldBlock(n)):
+        return
+
 proc carrierLoop(
     reader: var FrameReader,
     initialFrames: var seq[seq[byte]],
@@ -812,6 +839,8 @@ proc carrierLoop(
       let ev = if returning: lifeState.wakeEv else: 0'u
       discard winPollSockets(ev, addr fd, 1, 0, -1, addr ready, addr woke)
       if returning and woke != 0:
+        if hs.shared and not hs.carrierLost.load:
+          readToEnd()
         return
       let (outcome, why) = readFrames(hs.fd, reader, frames)
     for f in frames.mitems:
@@ -998,31 +1027,6 @@ proc nextInitialFrame(
       carrierLost(if why.len > 0: why else: closedWhy)
   result = move pending[0]
   pending.delete(0)
-
-when defined(windows):
-  const RefusalRead = initDuration(seconds = 2)
-    ## [IMPL] How long a member that refused reads on, where the Runtime never closes
-
-  proc readToEnd() =
-    ## [IMPL-DECISION G1436] A member of a shared host, after its refusal. Windows drops
-    ## what this end wrote and the Runtime has not read yet, when a process that goes on
-    ## closes the socket with bytes of the Runtime's in it. Here that is `init`, which
-    ## follows `hello` at once. So the writes are ended, and what still comes is read and
-    ## dropped until the Runtime closes its end, as it does on a refusal.
-    discard shutdownWrite(hs.fd)
-    let until = getMonoTime() + RefusalRead
-    var buf: array[16384, byte]
-    while true:
-      let left = (until - getMonoTime()).inMilliseconds
-      if left <= 0:
-        return
-      var fd = hs.fd
-      var ready: uint8
-      if winPollSockets(0, addr fd, 1, 0, cint(left), addr ready, nil) <= 0:
-        return
-      let n = sockRecv(fd, addr buf[0], csize_t(buf.len))
-      if n == 0 or (n < 0 and not wouldBlock(n)):
-        return
 
 proc checkHello(
     reader: var FrameReader,

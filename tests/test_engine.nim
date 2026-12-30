@@ -377,6 +377,41 @@ suite "run.engine: start and stop (RUNTIME §3.4, §9.1, §9.3)":
     check e.view("g").tryGet.failure.isNone
     e.finish()
 
+  test "[RUN-0358] [IMPL-DECISION G1436] the time that a stopped start has does not apply to a `direct` module: its `_MODULE_init` is waited for, and its `_MODULE_destroy` runs":
+    var cfg = config()
+    cfg.cancelledStart = initDuration(milliseconds = 50)
+    cfg.stopDeadline = initDuration(seconds = 30 * Slow) # the stop never waits this long
+    let e = newEngine(cfg)
+    discard e.create(gated(), "g").tryGet
+    initGate.store(true)
+    var t, stopper: Thread[(Engine, string)]
+    started.store(-2)
+    stopped.store(-2)
+    createThread(t, startOn, (e, "g"))
+    check waitUntil(
+      proc(): bool =
+        inits.load == 1
+    )
+    createThread(stopper, stopOn, (e, "g"))
+    check waitUntil(
+      proc(): bool =
+        e.view("g").tryGet.state == msStopping
+    )
+    sleep(500) # ten times that limit
+    let v = e.view("g").tryGet
+    check v.state == msStopping and v.failure.isNone
+    check stopped.load == -2 and destroys.load == 0
+    check not e.diagnostics().anyIt(
+      "after its stop" in it or "was stopped before" in it
+    )
+    initGate.store(false)
+    joinThread(t)
+    joinThread(stopper)
+    check stopped.load == ord(msUnloaded)
+    check destroys.load == 1 and live.load == 0
+    check e.view("g").tryGet.failure.isNone
+    e.finish()
+
   test "[RUN-0359] a start ordered while the instance is stopping fails":
     var cfg = config()
     cfg.stopDeadline = initDuration(seconds = 30) # the stop never waits this long

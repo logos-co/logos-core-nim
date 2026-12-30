@@ -223,6 +223,7 @@ type
     initUntil: Opt[MonoTime]
       ## [G1436] stopped while its Module Host realizes it: when that host is ended;
       ## none before the stop, and once it was ended
+    initEnded: bool ## [G1436] that time was over, and its host was ended for it
     expired: bool ## the startup deadline passed
     failed: bool ## the attempt failed or a failure was reported
     provides: bool ## its realization exposes a provider view once `ready`
@@ -7940,7 +7941,8 @@ proc limitInit(st: State, x: Inst) =
       (now, st.cfg.stopDeadline)
   let time =
     if st.cfg.cancelledStart > DurationZero:
-      min(st.cfg.cancelledStart, limit)
+      # The rest is for the end of the host, which completes the stop.
+      min(st.cfg.cancelledStart, limit * 4 div 5)
     else:
       min(DefaultCancelledStart, limit div 5)
   a.initUntil = Opt.some(began + time)
@@ -7957,20 +7959,33 @@ proc endHungInit(st: State, x: Inst, now: MonoTime) =
   ## A shared host is ended only when nobody else is in it: a neighbour that runs, or
   ## that is released right now, is not taken along. Until then, and while the Loader has
   ## no host for `x` yet, it is looked at again (`nextDeadline`).
+  ## Every member whose time is over ends with it, and is named.
   if not x.initOver(now) or x.hostOf.isNil:
     return
-  let a = x.attempt
-  if a.hostGroup.isSome:
-    for y in st.presentMembers(a.hostGroup.get, x):
+  let g = x.hostOf.hostGroup
+  var over = @[x]
+  if x.attempt.hostGroup.isSome:
+    for y in st.presentMembers(x.attempt.hostGroup.get, x):
       if not y.initOver(now):
         return
-  a.initUntil = Opt.none(MonoTime)
-  let ran = now - (a.deadline - st.cfg.startupDeadline)
-  st.diagnose(
-    "the initialization of " & x.id &
-      " did not return after its stop; its Module Host is ended " & $ran.inMilliseconds &
+      if g != nil and y.hostOf != nil and y.hostOf.hostGroup == g:
+        over.add(y)
+  for y in over:
+    let a = y.attempt
+    a.initUntil = Opt.none(MonoTime)
+    a.initEnded = true
+    let ran =
+      $(now - (a.deadline - st.cfg.startupDeadline)).inMilliseconds &
       " ms after its start began"
-  )
+    st.diagnose(
+      if y.hostOf.initSent:
+        "the initialization of " & y.id &
+          " did not return after its stop; its Module Host is ended " & ran
+      else:
+        # The Loader prepares its host still, and gives that up once it is told.
+        "the start of " & y.id & " was stopped before its module was loaded; it ends " &
+          ran
+    )
   x.endHost("its initialization did not return after its stop")
 
 proc stopInstance(
@@ -19938,8 +19953,10 @@ proc hostEnded(st: State, h: Host, e: HostEndNote) =
       x.enforced = Opt.some(fAlone)
       st.stopInstance(x, nil, keepIntent = true, enforcement = true)
     return
-  let peerEnded = e.endedBecauseOfPeer or x.forcedForPeer
-  let unexpected = peerEnded or (not e.orderly and not e.byRuntime)
+  let hung = e.endedBecauseOfPeer and a != nil and a.phase == apRealize and a.initEnded
+    ## [G1436] Its own time was over too, as `endHungInit` has said.
+  let peerEnded = not hung and (e.endedBecauseOfPeer or x.forcedForPeer)
+  let unexpected = not hung and (peerEnded or (not e.orderly and not e.byRuntime))
   let f = Failure(
     kind: fkHostTerminated,
     reason: (
@@ -19948,7 +19965,7 @@ proc hostEnded(st: State, h: Host, e: HostEndNote) =
       else: "the Module Host ended unexpectedly"
     ),
   )
-  if e.lost.len > 0:
+  if e.lost.len > 0 and not hung:
     st.diagnose("the Module Host of " & x.id & " ended: " & e.lost & " (" & e.how & ")")
   elif unexpected:
     st.diagnose("the Module Host of " & x.id & " ended unexpectedly (" & e.how & ")")
