@@ -2034,9 +2034,9 @@ The hooks so far (markers `host`, `engine`, `plumbing`, `sidetable`, `loader`, `
   Runtime sends and receives and those holding any of up to eight given byte strings
   (`test_hosted_routes` P-13, `test_wipe_routes` W-7). The engine's `moduleHostForTests` hands a test an instance's host, `realizationForTests`
   reads an instance's `realization` when no client is left to ask, and `hostedEndpointForTests`
-  reads the path of an instance's hosted endpoint. The `logos-module-host` program itself has no
-  hooks: its suites drive it through its carrier
-  (`tests/support/hostowner.nim`) and a probe module.
+  reads the path of an instance's hosted endpoint. The `logos-module-host` program's
+  suites drive it through its carrier (`tests/support/hostowner.nim`) and a probe module. No test can call
+  into that process, so its own hooks are variables, which the suite that starts it sets.
 
 - Erasure (DECISIONS I92): `engine.setErasureMissingForTests` names route modes that
   `establish_route` treats as path kinds without erasure, so a contract that marks a payload is
@@ -2063,6 +2063,17 @@ The hooks so far (markers `host`, `engine`, `plumbing`, `sidetable`, `loader`, `
   test's own process. `remotesup.setReapPauseForTests` puts a pause between the supervision thread's reads
   and its look for ended processes, and `holdSupervisionForTests` has it stand still.
   `test_remote_tls`, `test_remote_routes` and `test_remote_source` call them.
+- A module that is stopped while it starts (DECISIONS G1432): `LCN_TEST_SERVE=<at>,<file>` has the
+  `logos-module-host` program make `<file>` and wait for `<file>.go` right before a module's queue of
+  orders opens (`before`), right after it (`begun`), or where the outcome of the serve is known (`fail`),
+  and there the serve then fails. `test_module_host` sets it. `engine.strayOrderForTests` sends a host an
+  order for a session that it never had; `test_host_groups` calls it.
+- The remote side's close (DECISIONS G799): `remoterc.holdSessionForTests` stops the session thread of the
+  inbound Runtime Control, `setSessionDelayForTests` slows it, and `framesInForTests` counts the messages
+  it was sent. `host.setStartGapForTests` runs a procedure in the next `start`, once before the inbound
+  and source sides are made and once when the engine has the source side, and
+  `host.remoteStoppingForTests` tells whether a thread is still ending the remote side. `test_host` and
+  `test_remote_inproc` call them (`tests/support/closingrt.nim`).
 
 - `remotesrc` (DECISIONS G573): `closesOpenForTests` counts `closeAtTarget`'s calls still
   without an outcome. The refresh cap and the open's bound, test hooks until G1200, are the host
@@ -2109,7 +2120,7 @@ The hooks so far (markers `host`, `engine`, `plumbing`, `sidetable`, `loader`, `
   test's process.
 - The extraction pace (5-5-4): a test-hook build of `pm/store.nim` reads `LCN_TEST_EXTRACT_PACE_MS`
   once, when the module library is loaded, and pauses the extraction sink that many milliseconds
-  for each MiB written. It is the one hook a variable selects, because it lives in the Module Host's
+  for each MiB written. A variable selects it, because it lives in the Module Host's
   process, which a test cannot call. The Runtime's host passes the variable only when its
   configuration's `module_host_env` names it, so the Runtime's host still selects it (rule 4). Only
   `test_pm_module` does, to stop an instance inside a long extraction. A packaged build of the module

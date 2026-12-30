@@ -733,7 +733,7 @@ proc sameExportRecords(
 
 proc failedStart(h: ptr HostRuntime, code: ErrorCode, message: string): LogosResult =
   ## What `start` answers when a part of the remote side failed: CANCELLED if a
-  ## shutdown was requested, which is then why (as RUNTIME l.3455 has it for one through
+  ## shutdown was requested, which is then why (as RUNTIME l.3938 has it for one through
   ## Runtime Control).
   withLock h.lock:
     if h.shutdownRequested:

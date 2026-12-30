@@ -1275,8 +1275,8 @@ proc serveEndpoint*(
   ## system-service listener too, from the primary contract alone; the loop
   ## reports its Hellos as `HostSystemEndpoint`'s.
   ##
-  ## [SPEC LOADER l.394-397; IMPL-DECISION G1432] An endpoint that the Runtime has
-  ## ended already is served all the same, since a realization is active only once
+  ## [SPEC LOADER l.394-397 at 513c8faa; IMPL-DECISION G1432] An endpoint that the Runtime
+  ## has ended already is served all the same, since a realization is active only once
   ## its host serves the listener. That order then ends it at once: from there on
   ## nothing listens, and the module's release follows.
   proc isListener(fd: cint): bool =

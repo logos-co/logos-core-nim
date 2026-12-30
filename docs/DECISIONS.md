@@ -14672,7 +14672,7 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Tests:** `test_transfer`, `test_host_groups` (HG-16), `test_store`.
 
 ### G1432 — A module that is stopped while it starts does not end its group's Module Host
-- **Kind:** IMPL · **Specs:** LOADER l.394-397; RUNTIME l.998, l.1756; LDR-A015, RUN-A011. **Amends** G273.
+- **Kind:** IMPL · **Specs** (`513c8faa`): LOADER l.394-397; RUNTIME l.998, l.1756; LDR-A015, RUN-A011. **Amends** G273.
 - **What was wrong:** the Runtime makes the endpoint of a hosted provider before the Module Host has the module, and ends it when
   the module is stopped. If that order came before the module served, the host took it for a broken carrier and ended with 70.
   The rule is from the time when a host had one module. In a host group it took every other member with it, however well they
@@ -21162,7 +21162,7 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **A shutdown that overtakes `start`:** a shutdown may be requested and end while `start` is between the engine and the
   two other sides. `start` then went on with a freed supervisor. Now it finds that the supervisor has stopped, ends the
   sides it has made and answers CANCELLED. That is also its answer when a listener or facade fails after the request, as
-  it is for a request before the engine exists (RUNTIME l.3455 has it for one through Runtime Control).
+  it is for a request before the engine exists (RUNTIME l.3938 has it for one through Runtime Control).
   `start` also wrote the source side into the engine while the Runtime thread was already running, which reads it when a
   shutdown stops an instance. Now that thread takes it over by a request (`rqAttachRemoteSrc`), and refuses it once a
   shutdown has begun. A stop before that tells the source side nothing, and has nothing to tell: it knows only the
