@@ -4559,8 +4559,8 @@ when defined(posix) or defined(windows):
       check ends() == 0
       moveDir(audit, audit & ".aside")
       writeFile(audit, "") # no folder: nothing can be written into it
-      # Calls without a pause until after its end, each with the moment before it and
-      # on a channel of its own, so that the provider can say which of them ran.
+      # Calls 20 ms apart until after its end, each with the moment before it and on a
+      # channel of its own, so that the provider can say which of them ran.
       const FirstChannel = 1_000
       var calls: seq[tuple[at: uint64, code: ErrorCode]]
       proc callNow(): ErrorCode =
@@ -4597,8 +4597,9 @@ when defined(posix) or defined(windows):
       # decision after the break still counts if no write had failed before it. When
       # each was made is in the records, which could be stored again. The last of them
       # must be the one that counted. A rare red has no fault in it: an answer that is
-      # on its way for more than a tenth of the validity is recorded, but the Runtime
-      # no longer takes it, and the admission ends with the decision before.
+      # on its way for longer than its question has, a tenth of the validity for the
+      # first, is recorded, but the Runtime no longer takes it, and the admission ends
+      # with the decision before.
       let ended = decisions().mapIt(it + uint64(ValidMs))
       require ended.len > 0
       let until = ended[^1]
@@ -4608,7 +4609,7 @@ when defined(posix) or defined(windows):
       check seen < until + 5_000 * Slow
       # What counts is the end of the last decision, however late anybody hears of
       # it: no call begun after it ran. Until its own Runtime ends the route, the
-      # consumer may not know why a call failed [SPEC RUNTIME l.1280].
+      # consumer may not know why a call failed [SPEC RUNTIME l.1274].
       let before = calls.countIt(it.at < until)
       check before < calls.len
       check calls[before ..^ 1].allIt(

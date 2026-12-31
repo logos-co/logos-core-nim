@@ -3,27 +3,37 @@
 ##
 ## Extracts every contract (`counter_module.cddl`, `tally_module.cddl`), Rust
 ## module (`Cargo.toml`, `Cargo.lock`, `src/lib.rs`), C++20 module
-## (`CMakeLists.txt`, `src/tally_impl.cpp`), C++20 host application
-## (`src/host_app.cpp`), C++20 deployment config generator
-## (`src/gen_config.cpp`), and `flake.nix` directly from `docs/STANDALONE-APP.md`:
+## (`CMakeLists.txt`, `src/tally_impl.cpp`), C++20 host programs
+## (`src/host_app.cpp`, `src/serve_app.cpp`, `src/runtime_host.hpp`), C++20 deployment
+## config generator (`src/gen_config.cpp`), and `flake.nix` directly from
+## `docs/STANDALONE-APP.md`:
 ##
-## 1. Audits the extracted Rust, C++20 (`host_app.cpp`, `tally_impl.cpp`,
+## 1. Audits the extracted Rust, C++20 (the programs, `tally_impl.cpp`,
 ##    `gen_config.cpp`), and Nix blocks for contract, safety, CBOR config, and
 ##    Host Embedding ABI consistency, and runs `lcn-common describe` (including
 ##    `lcn_orchestrator.config`), `lcn-common exports`,
 ##    `lcn-common static-table`, `lcn-common logos-types`, and
 ##    `lcn-common logos-runtime` against the extracted contracts. The guide's
 ##    generator is compared with the stand-in that writes the configurations here:
-##    the words both use, the scopes of each rule, and the kind and form of key.
+##    the words both use, for whom it writes rules and with which lists, and the kind and
+##    form of key. The guide's bridges are generated (DECISIONS G1438), so what the
+##    generator copies from the files of `lcn-app-config` is left out of that, and it must
+##    read every value of them. `lcn-node`, which can build the generator, compares the
+##    rules that it writes by hand with those of `lcn-app-config`.
 ##    This test does not build the guide's C++ and Rust sources. It cannot check the
 ##    Rust SDK's version in the guide's `Cargo.lock` either: core does not pin that SDK.
 ## 2. Builds `liblogos_runtime` (`-d:lcnInProcessRemote`), builds
 ##    contract-identical `counter_module`, `tally_module`, and
-##    `app_bridge_module` binaries plus a strict C++20 (`-std=c++20`) `host_app`
-##    linking `liblogos_runtime` and `app_bridge_module_static.o`, generates the
+##    `app_bridge` binaries plus a strict C++20 (`-std=c++20`) `host_app`
+##    linking `liblogos_runtime` and `app_bridge_static.o`, generates the
 ##    tutorial's `app-config.cbor` and ML-DSA-65 `trust.cbor` bundles, and executes
-##    both tutorial topologies:
-##    - Example 1 (All-Local): `app_bridge_module` (`direct_static`),
+##    both tutorial topologies.
+##    The stand-in's bridge is a Nim module, and `host_app --serve` is the guide's
+##    `serve_app`. It asks for the lists the generated class asks for, and
+##    `tally_module` for the method it calls. All their rules, in both Runtimes, are the
+##    ones that `bridgeNeeds` makes from a `.bridge` file with the guide's lists. Both
+##    examples:
+##    - Example 1 (All-Local): `app_bridge` (`direct_static`),
 ##      `tally_module` (`direct_dynamic`), and `counter_module`
 ##      (`hosted_dynamic` inside `logos-module-host`), delivering live
 ##      `counter.ticked_event` callbacks and typed results to `host_app`.
@@ -37,9 +47,10 @@ when defined(linux) or defined(macosx):
     std/[algorithm, os, osproc, posix, sequtils, sets, streams, strutils, tables, times]
   import results
   import unittest2
-  import ./support/[requirelog, roomytransport]
+  import ./support/[bridgepolicy, requirelog, roomytransport]
   import logos_sdk_common/base/hex
   import logos_sdk_common/cbor
+  import logos_sdk_common/codegen/describe
   import logos_sdk_common/crypto/blake3
   import logos_sdk_common/iface/accept
   import logos_sdk_common/testing/testdirs
@@ -258,7 +269,83 @@ when defined(linux) or defined(macosx):
       arm_lcn_Ap_allow: LcnApAllow(subject: subject, scopes: cset(scopes)),
     )
 
-  proc baseCaAndOrchRules(s: OrchestratorSettings): seq[LcnApRule] =
+  type Asking = enum
+    ## The guide's modules that open routes.
+    AppBridge ## of `host_app`
+    ServeBridge ## of `serve_app`
+    Tally ## no bridge, but its rules are of the same form
+
+  proc needsOf(
+      who: Asking,
+      counterCddl, tallyCddl: string,
+      runtime = "",
+      counter = localProvider("counter", "counter"),
+  ): LcnAppBridge =
+    ## What `lcn-common bridge` with the guide's lists and then `lcn-app-config bridge`
+    ## make for `who`, in the Runtime `runtime`, with counter_module at `counter`.
+    proc described(cddl: string): Described =
+      described(acceptContractSet(readFile(cddl)).tryGet)
+
+    proc counterBound(lists: string): BridgeBinding =
+      let reach = if counter.facade: "facade" else: "local"
+      bound(
+        "counter=counter_module.lcnbd,reach=" & reach & "," & lists,
+        described(counterCddl),
+      )
+
+    let b =
+      case who
+      of AppBridge:
+        makeBridge(
+          "app_bridge",
+          @[
+            counterBound("methods=get"),
+            bound("tally=tally_module.lcnbd", described(tallyCddl)),
+          ],
+          newSeq[string](),
+        ).tryGet
+      of ServeBridge:
+        makeBridge(
+          "app_bridge",
+          @[counterBound("methods=get,events=")],
+          @["list_modules", "set_provider_export"],
+        ).tryGet
+      of Tally:
+        makeBridge(
+          "tally_module", @[counterBound("methods=increment,events=")], newSeq[string]()
+        ).tryGet
+    var providers = @[counter]
+    if who == AppBridge:
+      providers.add(localProvider("tally", "tally"))
+    bridgeNeeds(
+      readBridge(encodeBridge(b).tryGet).tryGet,
+      BridgePlace(
+        instance: (if who == Tally: "tally" else: "bridge"),
+        runtime: runtime,
+        providers: providers,
+      ),
+    ).tryGet
+
+  proc defaultsWith(
+      own: seq[LcnOrchestratorDefault], bridge: Opt[LcnAppBridge]
+  ): OrchestratorSettings =
+    ## The orchestrator's settings with `own`, and the bridge's default after them.
+    result = OrchestratorSettings(
+      authority: Opt.some(
+        LcnOrchestratorTarget(module: "logos_capability_authority", instance: "ca")
+      ),
+      defaults: Opt.some(own),
+    )
+    if bridge.isSome:
+      let d = bridge.get.orchestrator_default
+      result.defaults.get.add(
+        LcnOrchestratorDefault(module: d.module, instance: d.instance)
+      )
+
+  proc baseCaAndOrchRules(
+      s: OrchestratorSettings, bridge = Opt.none(LcnAppBridge)
+  ): seq[LcnApRule] =
+    ## With `bridge`, its generated scope lets the orchestrator start it.
     let needs = orchestratorNeeds(s).tryGet
     var orchMethods: seq[LcnApDecl]
     var seen: seq[string]
@@ -271,8 +358,25 @@ when defined(linux) or defined(macosx):
       if o.methodName notin seen:
         seen.add(o.methodName)
         orchMethods.add(declName(o.methodName))
-      if o.methodName == "start_module" and o.instance notin starts:
+      if o.methodName == "start_module" and o.instance notin starts and
+          (bridge.isNone or o.instance != bridge.get.orchestrator_default.instance):
         starts.add(o.instance)
+    var orchScopes = @[
+      rcScope(cset(orchMethods)),
+      LcnApScope(
+        kind: LcnApScopeKind.lcn_Ap_module_execution,
+        arm_lcn_Ap_module_execution: LcnApModuleExecution(
+          targets: LcnApSelector(instances: Opt.some(csetStrings(starts))),
+          actions: @[
+            LcnApModuleExecutionActionsLIChoice(
+              kind: LcnApModuleExecutionActionsLIChoiceKind.Start
+            )
+          ],
+        ),
+      ),
+    ]
+    if bridge.isSome:
+      orchScopes.add(bridge.get.orchestrator_scope)
     @[
       allowRule(
         LcnApSubject(modules: Opt.some(@["logos_capability_authority"])),
@@ -288,23 +392,7 @@ when defined(linux) or defined(macosx):
           )
         ],
       ),
-      allowRule(
-        LcnApSubject(instances: Opt.some(@["orch"])),
-        [
-          rcScope(cset(orchMethods)),
-          LcnApScope(
-            kind: LcnApScopeKind.lcn_Ap_module_execution,
-            arm_lcn_Ap_module_execution: LcnApModuleExecution(
-              targets: LcnApSelector(instances: Opt.some(csetStrings(starts))),
-              actions: @[
-                LcnApModuleExecutionActionsLIChoice(
-                  kind: LcnApModuleExecutionActionsLIChoiceKind.Start
-                )
-              ],
-            ),
-          ),
-        ],
-      ),
+      allowRule(LcnApSubject(instances: Opt.some(@["orch"])), orchScopes),
     ]
 
   proc staticModule(instance, module, binding: string): LcnAppModule =
@@ -400,8 +488,11 @@ when defined(linux) or defined(macosx):
 
   proc writeLocalTutorialConfig(
       outDir, stateBase, counterCddl, tallyCddl, counterLib, tallyLib, moduleHost:
-        string
+        string,
+      copied = true,
   ) =
+    ## Without `copied`, only what the guide's generator writes by itself, and not what it
+    ## copies from the files of `lcn-app-config`.
     createDir(outDir)
     createDir(stateBase)
     let
@@ -409,49 +500,22 @@ when defined(linux) or defined(macosx):
       baseAbs = expandFilename(stateBase)
       counterRoot = contractRoot(counterCddl)
       tallyRoot = contractRoot(tallyCddl)
-      rcRoutes = cset(
-        [declName("close_route"), declName("establish_route"), declName("renew_route")]
-      )
-    type A = LcnApActionKind
-    let
-      callAndSub =
-        [A.Call, A.Discover, A.Establish_route, A.Renew_route, A.Subscribe_event]
-      callOnly = [A.Call, A.Discover, A.Establish_route, A.Renew_route]
-      orchSet = OrchestratorSettings(
-        authority: Opt.some(
-          LcnOrchestratorTarget(module: "logos_capability_authority", instance: "ca")
-        ),
-        defaults: Opt.some(
-          @[
-            LcnOrchestratorDefault(module: "app_bridge_module", instance: "bridge"),
-            LcnOrchestratorDefault(module: "counter_module", instance: "counter"),
-            LcnOrchestratorDefault(module: "tally_module", instance: "tally"),
-          ]
-        ),
-      )
-    var rules = baseCaAndOrchRules(orchSet)
-    rules.add(
-      allowRule(
-        LcnApSubject(instances: Opt.some(@["counter"])),
-        [paScope(exactContract(counterRoot), [A.Publish_event])],
-      )
-    )
-    rules.add(
-      allowRule(
-        LcnApSubject(instances: Opt.some(@["tally"])),
-        [rcScope(rcRoutes), paScope(exactContract(counterRoot), callOnly)],
-      )
-    )
-    rules.add(
-      allowRule(
-        LcnApSubject(instances: Opt.some(@["bridge"])),
-        [
-          rcScope(rcRoutes),
-          paScope(exactContract(counterRoot), callAndSub),
-          paScope(exactContract(tallyRoot), callOnly),
+      bridge =
+        if copied:
+          Opt.some(needsOf(AppBridge, counterCddl, tallyCddl))
+        else:
+          Opt.none(LcnAppBridge)
+      orchSet = defaultsWith(
+        @[
+          LcnOrchestratorDefault(module: "counter_module", instance: "counter"),
+          LcnOrchestratorDefault(module: "tally_module", instance: "tally"),
         ],
+        bridge,
       )
-    )
+    var rules = baseCaAndOrchRules(orchSet, bridge)
+    rules.add(needsOf(Tally, counterCddl, tallyCddl).rules)
+    if bridge.isSome:
+      rules.add(bridge.get.rules)
     let rt = LcnAppRuntime(
       work_dir: baseAbs / "work",
       state_root: Opt.some(baseAbs / "state"),
@@ -459,7 +523,7 @@ when defined(linux) or defined(macosx):
       module_host: Opt.some(expandFilename(moduleHost)),
       module_host_env: Opt.some(@SanitizerEnv),
     )
-    let cfg = LcnAppConfig(
+    var cfg = LcnAppConfig(
       runtime: rt,
       policy: LcnAppPolicy(
         kind: LcnAppPolicyKind.Capability_authority,
@@ -481,19 +545,24 @@ when defined(linux) or defined(macosx):
       modules: @[
         orchModule(orchSet),
         staticModule("ca", "logos_capability_authority", "logos_capability_authority"),
-        staticModule("bridge", "app_bridge_module", "app_bridge_module"),
         dynamicModule(
           "counter", "counter_module", counterLib, counterRoot, hosted = true
         ),
         dynamicModule("tally", "tally_module", tallyLib, tallyRoot, hosted = false),
       ],
     )
+    if bridge.isSome:
+      cfg.core_version = Opt.some(bridge.get.core_version)
+      cfg.modules.add(bridge.get.module)
     writeFileMode(outAbs / "app-config.cbor", cfg.encode().tryGet, Mode(0o644))
 
   proc writeRemoteTutorialConfigs(
       outDir, stateBase, counterCddl, tallyCddl, counterLib, tallyLib, host: string,
       port: uint16,
+      copied = true,
   ) =
+    ## Without `copied`, only what the guide's generator writes by itself. The rules of
+    ## the client's modules are in both: they name the Runtimes, which it makes.
     createDir(outDir)
     createDir(stateBase)
     let
@@ -501,9 +570,6 @@ when defined(linux) or defined(macosx):
       baseAbs = expandFilename(stateBase)
       counterRoot = contractRoot(counterCddl)
       tallyRoot = contractRoot(tallyCddl)
-      rcRoutes = cset(
-        [declName("close_route"), declName("establish_route"), declName("renew_route")]
-      )
       clientId = makeTutorialIdentity()
       serverId = makeTutorialIdentity()
       srvDir = outAbs / "server"
@@ -519,67 +585,50 @@ when defined(linux) or defined(macosx):
     writeFileMode(cliDir / "cert.der", clientId.cert, Mode(0o644))
     writeFileMode(cliDir / "trust.cbor", snapshotForPeer(serverId), Mode(0o600))
 
-    type A = LcnApActionKind
-    let
-      callAndSub =
-        [A.Call, A.Discover, A.Establish_route, A.Renew_route, A.Subscribe_event]
-      callOnly = [A.Call, A.Discover, A.Establish_route, A.Renew_route]
-      tlsAddr = LcnRtRemoteListenerAddress(
-        kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
-        arm_lcn_Rt_tls_tcp_runtime_address: LcnRtTlsTcpRuntimeAddress(
-          host: host, port: port, profile: "logos.remote.tls-tcp"
-        ),
-      )
+    let tlsAddr = LcnRtRemoteListenerAddress(
+      kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+      arm_lcn_Rt_tls_tcp_runtime_address: LcnRtTlsTcpRuntimeAddress(
+        host: host, port: port, profile: "logos.remote.tls-tcp"
+      ),
+    )
 
-    let srvOrch = OrchestratorSettings(
-      authority: Opt.some(
-        LcnOrchestratorTarget(module: "logos_capability_authority", instance: "ca")
-      ),
-      defaults: Opt.some(
-        @[
-          LcnOrchestratorDefault(module: "app_bridge_module", instance: "bridge"),
-          LcnOrchestratorDefault(module: "counter_module", instance: "counter"),
-        ]
-      ),
-    )
-    var srvRules = baseCaAndOrchRules(srvOrch)
-    srvRules.add(
-      allowRule(
-        LcnApSubject(instances: Opt.some(@["counter"])),
-        [paScope(exactContract(counterRoot), [A.Publish_event])],
-      )
-    )
-    srvRules.add(
-      allowRule(
-        LcnApSubject(instances: Opt.some(@["bridge"])),
-        [rcScope(cset([declName("list_modules"), declName("set_provider_export")]))],
-      )
-    )
-    srvRules.add(
-      allowRule(
-        LcnApSubject(
-          runtimes: Opt.some(@[clientId.id]),
-          instances: Opt.some(csetStrings(["bridge", "tally"])),
+    # The server's one listener is that of its Runtime Control too.
+    let
+      listener = LcnApRemoteAddress(
+        kind: LcnApRemoteAddressKind.Tls_tcp,
+        arm_Tls_tcp: LcnApRemoteAddressARTlsTcpMap(
+          profile: "logos.remote.tls-tcp", host: host, port: port
         ),
-        [
-          rcScope(
-            cset(
-              [
-                declName("close_route"),
-                declName("describe_provider"),
-                declName("establish_route"),
-                declName("get_readiness"),
-                declName("get_self"),
-                declName("list_modules"),
-                declName("renew_route"),
-              ]
-            )
-          ),
-          paScope(exactContract(counterRoot), callAndSub),
-        ],
       )
+      there = facadeProvider(
+        "counter",
+        "counter_module",
+        LcnAppProvider(
+          runtime_instance_id: serverId.id,
+          instance: "counter",
+          module: Opt.some("counter_module"),
+          control: listener,
+          listener: listener,
+        ),
+      )
+      app = needsOf(AppBridge, counterCddl, tallyCddl, clientId.id, there)
+      tally = needsOf(Tally, counterCddl, tallyCddl, clientId.id, there)
+      (appCopied, serve) =
+        if copied:
+          (Opt.some(app), Opt.some(needsOf(ServeBridge, counterCddl, tallyCddl)))
+        else:
+          (Opt.none(LcnAppBridge), Opt.none(LcnAppBridge))
+
+    let srvOrch = defaultsWith(
+      @[LcnOrchestratorDefault(module: "counter_module", instance: "counter")], serve
     )
-    let srvCfg = LcnAppConfig(
+    var srvRules = baseCaAndOrchRules(srvOrch, serve)
+    # What `lcn-app-config` asks of the server's operator, for the client's two modules.
+    for needs in [app, tally]:
+      srvRules.add(needs.operators.get[0].rules)
+    if serve.isSome:
+      srvRules.add(serve.get.rules)
+    var srvCfg = LcnAppConfig(
       runtime: LcnAppRuntime(
         work_dir: srvBase / "work",
         state_root: Opt.some(srvBase / "state"),
@@ -604,7 +653,6 @@ when defined(linux) or defined(macosx):
       modules: @[
         orchModule(srvOrch),
         staticModule("ca", "logos_capability_authority", "logos_capability_authority"),
-        staticModule("bridge", "app_bridge_module", "app_bridge_module"),
         dynamicModule(
           "counter", "counter_module", counterLib, counterRoot, hosted = false
         ),
@@ -628,56 +676,16 @@ when defined(linux) or defined(macosx):
         )
       ),
     )
+    if serve.isSome:
+      srvCfg.core_version = Opt.some(serve.get.core_version)
+      srvCfg.modules.add(serve.get.module)
     writeFileMode(srvDir / "app-config.cbor", srvCfg.encode().tryGet, Mode(0o644))
 
-    let cliOrch = OrchestratorSettings(
-      authority: Opt.some(
-        LcnOrchestratorTarget(module: "logos_capability_authority", instance: "ca")
-      ),
-      defaults: Opt.some(
-        @[
-          LcnOrchestratorDefault(module: "app_bridge_module", instance: "bridge"),
-          LcnOrchestratorDefault(module: "tally_module", instance: "tally"),
-        ]
-      ),
+    let cliOrch = defaultsWith(
+      @[LcnOrchestratorDefault(module: "tally_module", instance: "tally")], appCopied
     )
-    let remoteUseServer = LcnApScope(
-      kind: LcnApScopeKind.lcn_Ap_remote_use,
-      arm_lcn_Ap_remote_use: LcnApRemoteUse(
-        binding: LcnApRemoteBinding(
-          runtime_instance_id: serverId.id,
-          address: LcnApRemoteAddress(
-            kind: LcnApRemoteAddressKind.Tls_tcp,
-            arm_Tls_tcp: LcnApRemoteAddressARTlsTcpMap(
-              profile: "logos.remote.tls-tcp", host: host, port: port
-            ),
-          ),
-        )
-      ),
-    )
-    var cliRules = baseCaAndOrchRules(cliOrch)
-    cliRules.add(
-      allowRule(
-        LcnApSubject(instances: Opt.some(@["tally"])),
-        [
-          rcScope(rcRoutes),
-          remoteUseServer,
-          paScope(exactContract(counterRoot), callOnly),
-        ],
-      )
-    )
-    cliRules.add(
-      allowRule(
-        LcnApSubject(instances: Opt.some(@["bridge"])),
-        [
-          rcScope(rcRoutes),
-          remoteUseServer,
-          paScope(exactContract(counterRoot), callAndSub),
-          paScope(exactContract(tallyRoot), callOnly),
-        ],
-      )
-    )
-    let cliCfg = LcnAppConfig(
+    let cliRules = baseCaAndOrchRules(cliOrch, appCopied) & app.rules & tally.rules
+    var cliCfg = LcnAppConfig(
       runtime: LcnAppRuntime(
         work_dir: cliBase / "work",
         state_root: Opt.some(cliBase / "state"),
@@ -702,7 +710,6 @@ when defined(linux) or defined(macosx):
       modules: @[
         orchModule(cliOrch),
         staticModule("ca", "logos_capability_authority", "logos_capability_authority"),
-        staticModule("bridge", "app_bridge_module", "app_bridge_module"),
         dynamicModule("tally", "tally_module", tallyLib, tallyRoot, hosted = false),
       ],
       remote: Opt.some(
@@ -736,6 +743,9 @@ when defined(linux) or defined(macosx):
         )
       ),
     )
+    if appCopied.isSome:
+      cliCfg.core_version = Opt.some(app.core_version)
+      cliCfg.modules.add(app.module)
     writeFileMode(cliDir / "app-config.cbor", cliCfg.encode().tryGet, Mode(0o644))
 
   proc cppStrings(source: string): HashSet[string] =
@@ -763,9 +773,6 @@ when defined(linux) or defined(macosx):
       if key.text == name:
         return value
     raiseAssert "no field " & name
-
-  proc hasField(v: CborValue, name: string): bool =
-    v.entries.anyIt(it.key.text == name)
 
   proc fixedWords(config: CborValue): HashSet[string] =
     ## The map keys and text values of a stand-in's file that the guide's generator must
@@ -796,46 +803,12 @@ when defined(linux) or defined(macosx):
         discard
     words
 
-  type RuleScopes = tuple[instances, kinds: string]
-
-  proc standinRules(config: CborValue): seq[RuleScopes] =
-    ## The scope kinds of each rule for a module of the example, in the rules' order by
-    ## instance names. The rules of the authority and the orchestrator are built alike
-    ## in all files and are left to `fixedWords` and to the run.
-    for rule in config.field("policy").field("policy").field("rules").items:
-      let subject = rule.field("subject")
-      if not subject.hasField("instances"):
-        continue
-      let instances = subject.field("instances").items.mapIt(it.text)
-      if instances != @["orch"]:
-        let kinds = rule.field("scopes").items.mapIt(it.field("kind").text)
-        result.add((sorted(instances).join(" "), sorted(kinds).join(" ")))
-    result.sort()
-
   proc between(s, first, last: string, start = 0): string =
     let a = s.find(first, start)
     doAssert a >= 0, "the guide no longer has " & first
     let b = s.find(last, a + first.len)
     doAssert b >= 0, "the guide has no " & last & " after " & first
     s[a + first.len ..< b]
-
-  proc guideRules(genCfg, name: string): seq[RuleScopes] =
-    ## The same of the rules `gen_config.cpp` adds to the vector `name`: a scope's kind is
-    ## the one its helper function writes.
-    let opening = " " & name & ".push_back(allow_rule("
-    var at = genCfg.find(opening)
-    while at >= 0:
-      let rule = genCfg.between(opening, ";\n", at)
-      let instances = rule.between("{\"instances\", cbor_text_set({", "})")
-      var kinds: seq[string]
-      for piece in rule.split({' ', '(', '{', '\n', ','}):
-        if piece.endsWith("_scope"):
-          let helper = genCfg.between("\nValue " & piece & "(", "\n}\n")
-          kinds.add(helper.between("{\"kind\", Value::text(\"", "\")"))
-      let names = instances.split(", ").mapIt(it.strip(chars = {'"'}))
-      result.add((sorted(names).join(" "), sorted(kinds).join(" ")))
-      at = genCfg.find(opening, at + opening.len)
-    result.sort()
 
   const
     CounterStandinNim = """
@@ -887,6 +860,7 @@ import results
 import logos_sdk_common/cbor
 import logos_sdk_common/iface/accept
 import logos_sdk/kit/routes
+import ./asks
 import ../generated/[counter_module_calls, tally_module_kit]
 
 const CounterCddl = staticRead("../contracts/counter_module.cddl")
@@ -935,7 +909,9 @@ proc destroyModule(m: Tally) {.gcsafe, raises: [].} =
 proc ensureRoute(m: Tally): Result[RouteHandle, InvocationFailure] {.gcsafe, raises: [].} =
   if m.hasCounter:
     return ok(m.counter)
-  let opened = m.routes.openRoute(m.counterRoot, m.counterSchema).valueOr:
+  let opened = m.routes.openRoute(
+    m.counterRoot, m.counterSchema, access = asks(CounterCddl, @["counter.increment"], @[])
+  ).valueOr:
     return err(error)
   if opened.routes.len != 1 or opened.routes[0].handle.isErr:
     return err(failure(ecNotReady, "expected 1 counter_module provider"))
@@ -1009,15 +985,42 @@ int32_t app_bridge_export_counter(
 #endif
 """
 
+    AsksNim = """
+import results
+import logos_sdk_common/contracts/rc_types
+import logos_sdk_common/hash/hashinput
+import logos_sdk_common/iface/[accept, surface]
+
+proc asks*(
+    cddl: string, methods, events: seq[string]
+): LogosNSRuntimeControlRouteAccess {.gcsafe, raises: [].} =
+  ## Exactly these declarations of the contract, as a generated bridge asks for its
+  ## file's lists, and the guide's `tally_module` for the method it calls: the rules
+  ## allow a route with no other list.
+  proc roots(names: seq[string]): Opt[seq[seq[byte]]] {.gcsafe, raises: [].} =
+    var found: seq[seq[byte]]
+    let cs = acceptContractSet(cddl)
+    for name in names:
+      if cs.isOk and cs.get.primary.model.find(name).isSome:
+        found.add(
+          @(declarationRoot(cs.get.primary.model, cs.get.primary.model.find(name).get))
+        )
+    Opt.some(found)
+
+  LogosNSRuntimeControlRouteAccess(
+    methods: roots(methods), publish_events: roots(events), subscribe_events: roots(events)
+  )
+"""
+
     AppBridgeStandinNim = """
 import std/[locks, os, times]
 import results
 import logos_sdk_common/cbor
-import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/iface/accept
 import logos_sdk/kit/routes
+import ./asks
 import ../generated/[
-  app_bridge_module_kit,
+  app_bridge_kit,
   counter_module_calls,
   tally_module_calls,
 ]
@@ -1116,7 +1119,7 @@ proc destroyModule(m: AppBridge) {.gcsafe, raises: [].} =
     discard sub.unsubscribe()
   discard m.routes.close()
 
-exportAppBridgeModule(AppBridge)
+exportAppBridge(AppBridge)
 
 proc app_bridge_set_tick_callback(
     cb: TickCb, userdata: pointer
@@ -1134,7 +1137,7 @@ proc app_bridge_wait_ready(
   let tallySchema = schemaBytes(TallyCddl)
   let start = epochTime()
   let deadline = start + float(timeout_ms) / 1000.0
-  var lastErr = "app_bridge_module did not initialize"
+  var lastErr = "app_bridge did not initialize"
   # [IMPL] What a failed wait reports besides its last error (Fable's review of the C1
   # refresh-cap change): the counter route's tries, when the bridge became active and when
   # the last error came, in ms from the wait's start (-1: never), since `lastErr` can be old.
@@ -1152,7 +1155,11 @@ proc app_bridge_wait_ready(
           activeAtMs = sinceStart()
         if not gState.hasCounter:
           inc counterTries
-          let opened = gState.routes.openRoute(gState.counterRoot, counterSchema)
+          let opened = gState.routes.openRoute(
+            gState.counterRoot,
+            counterSchema,
+            asks(CounterCddl, @["counter.get"], @["counter.ticked_event"]),
+          )
           if opened.isOk and opened.get.routes.len == 1 and
               opened.get.routes[0].handle.isOk:
             gState.counter = opened.get.routes[0].handle.get
@@ -1174,7 +1181,11 @@ proc app_bridge_wait_ready(
             lastErr = "subscribe ticked_event: " & $s.error
             lastErrAtMs = sinceStart()
         if gState.hasCounter and gState.hasSub and not gState.hasTally:
-          let opened = gState.routes.openRoute(gState.tallyRoot, tallySchema)
+          let opened = gState.routes.openRoute(
+            gState.tallyRoot,
+            tallySchema,
+            asks(TallyCddl, @["tally.record_batch"], @[]),
+          )
           if opened.isOk and opened.get.routes.len == 1 and
               opened.get.routes[0].handle.isOk:
             gState.tally = opened.get.routes[0].handle.get
@@ -1317,7 +1328,7 @@ proc app_bridge_export_counter(
     HostAppCpp = """
 #include <logos_runtime.h>
 extern "C" {
-#include "app_bridge_module_static.h"
+#include "app_bridge_static.h"
 }
 #include "app_bridge.h"
 
@@ -1427,7 +1438,7 @@ int main(int argc, char** argv) {
 
     if (!check_logos("logos_runtime_register_binding",
                      logos_runtime_register_binding(
-                         runtime, &lcn_app_bridge_module_static_binding))) {
+                         runtime, &lcn_app_bridge_static_binding))) {
         logos_runtime_destroy(runtime);
         return 1;
     }
@@ -1536,6 +1547,7 @@ int main(int argc, char** argv) {
           counterLib = dir / "counter.lib",
           tallyLib = dir / "tally.lib",
           moduleHost = dir / "module-host",
+          copied = false,
         )
         writeRemoteTutorialConfigs(
           outDir = dir / "remote",
@@ -1546,23 +1558,57 @@ int main(int argc, char** argv) {
           tallyLib = dir / "tally.lib",
           host = "127.0.0.1",
           port = 19443,
+          copied = false,
         )
 
         let written = genCfg.cppStrings()
-        for (file, rulesOf) in [
-          ("local" / "app-config.cbor", "rules"),
-          ("remote" / "server" / "app-config.cbor", "srv_rules"),
-          ("remote" / "client" / "app-config.cbor", "cli_rules"),
-          ("remote" / "client" / "trust.cbor", ""),
+        for file in [
+          "local" / "app-config.cbor",
+          "remote" / "server" / "app-config.cbor",
+          "remote" / "client" / "app-config.cbor",
+          "remote" / "client" / "trust.cbor",
         ]:
           let config = decodeCbor(fileBytes(dir / file)).tryGet
           for word in config.fixedWords():
             if word notin written:
               wrong.add(file & ": gen_config.cpp never writes \"" & word & "\"")
-          if rulesOf.len > 0:
-            let (guides, standins) = (genCfg.guideRules(rulesOf), config.standinRules())
-            if guides != standins:
-              wrong.add(file & ": rules " & $guides & ", the stand-in's " & $standins)
+        # Whose rules it writes by hand, and with the lists of `needsOf`. The rules' own
+        # form is in the words above: leaving out the deny, or a scope, loses one.
+        for line in [
+          "Roots get{CounterModuleClient::method_root_get};",
+          "Roots increment{CounterModuleClient::method_root_increment};",
+          "Roots ticked{CounterModuleClient::event_root_ticked_event};",
+          "Roots record_batch{TallyModuleClient::method_root_record_batch};",
+          "add_route(tally_scopes, counter_root, counter_here, increment, {});",
+          "add_caller(rules, tally_here, std::move(tally_scopes));",
+          "add_route(tally_scopes, counter_root, counter_there, increment, {});",
+          "add_caller(cli_rules, tally_here, std::move(tally_scopes));",
+          "add_route(bridge_scopes, counter_root, counter_there, get, ticked);",
+          "add_route(bridge_scopes, tally_root, tally_here, record_batch, {});",
+          "add_caller(cli_rules, bridge_here, std::move(bridge_scopes));",
+          "add_route(tally_there, counter_root, counter_here, increment, {});",
+          "add_caller(srv_rules, of_client(\"tally\"), std::move(tally_there));",
+          "add_route(bridge_there, counter_root, counter_here, get, ticked);",
+          "add_caller(srv_rules, of_client(\"bridge\"), std::move(bridge_there));",
+        ]:
+          if line notin genCfg:
+            wrong.add("gen_config.cpp has no line " & line)
+        # What the bridge needs comes from the two files of `lcn-app-config bridge`. The
+        # generator checks their format, and uses each value of them that has a place in
+        # a configuration without a facade.
+        for word in [
+          AppBridgeFormat, "app-bridge.cbor", "serve-bridge.cbor", "core_version",
+          "module", "rules", "orchestrator_default", "orchestrator_scope",
+        ]:
+          if word notin written:
+            wrong.add("gen_config.cpp never names \"" & word & "\"")
+        for name in ["bridge", "serve"]:
+          for member in [
+            "core_version", "module", "rules", "default_module", "default_instance",
+            "orchestrator_scope",
+          ]:
+            if name & "." & member notin genCfg:
+              wrong.add("gen_config.cpp never uses " & name & "." & member)
         check wrong == newSeq[string]()
 
         # The guide writes the head of its PKCS#8 key by hand and puts the seed after it.
@@ -1587,7 +1633,8 @@ int main(int argc, char** argv) {
           "cddl contracts/counter_module.cddl", "cddl contracts/tally_module.cddl",
           "toml rust-counter/Cargo.toml", "toml rust-counter/Cargo.lock",
           "rust rust-counter/src/lib.rs", "cmake cpp-tally/CMakeLists.txt",
-          "cpp cpp-tally/src/tally_impl.cpp", "cpp host-app/src/host_app.cpp",
+          "cpp cpp-tally/src/tally_impl.cpp", "cpp host-app/src/runtime_host.hpp",
+          "cpp host-app/src/host_app.cpp", "cpp host-app/src/serve_app.cpp",
           "cpp host-app/src/gen_config.cpp", "nix flake.nix",
         ]:
           require key in b
@@ -1610,19 +1657,36 @@ int main(int argc, char** argv) {
         let tallyCpp = b["cpp cpp-tally/src/tally_impl.cpp"]
         check "class TallyModule final : public TallyModuleBase" in tallyCpp
         check "CounterModuleClient counter(*counter_route_);" in tallyCpp
+        check "access({CounterModuleClient::method_root_increment});" in tallyCpp
+        check "rr.access.publish_events.emplace();" in tallyCpp
+        check "rr.access.subscribe_events.emplace();" in tallyCpp
         check "create_tally_module(" in tallyCpp
+
+        let sharedCpp = b["cpp host-app/src/runtime_host.hpp"]
+        for sym in [
+          "SIGPIPE", "logos_runtime_create(", "logos_runtime_register_binding(",
+          "logos_runtime_start(", "logos_runtime_request_shutdown(",
+          "logos_runtime_wait_for_shutdown(", "logos_runtime_destroy(", "std::_Exit(1)",
+        ]:
+          check sym in sharedCpp
 
         let hostCpp = b["cpp host-app/src/host_app.cpp"]
         for sym in [
-          "SIGPIPE", "lcn_app_bridge_module_static_binding", "logos_runtime_create(",
-          "logos_runtime_register_binding(", "logos_runtime_start(",
-          "logos_runtime_request_shutdown(", "logos_runtime_wait_for_shutdown(",
-          "logos_runtime_destroy(", "subscribe_ticked_event(", "set_provider_export",
-          "create_app_bridge_module(",
-          "::logos::runtime::Tls_tcp_runtime_address tls_addr;",
-          "tls_addr.profile = \"logos.remote.tls-tcp\";",
+          "#include \"app_bridge_host.hpp\"", "AppBridge::create(", "wait_ready(",
+          "app.counter().subscribe_ticked_event(", "app.tally().record_batch(",
+          "app.counter().get(",
         ]:
           check sym in hostCpp
+
+        let serveCpp = b["cpp host-app/src/serve_app.cpp"]
+        for sym in [
+          "#include \"serve_bridge_host.hpp\"", "ServeBridge::create(", "wait_ready(",
+          "app.runtime_control().list_modules(",
+          "app.runtime_control().set_provider_export(",
+          "logos::runtime::Tls_tcp_runtime_address address;",
+          "address.profile = \"logos.remote.tls-tcp\";", "SERVER_READY ",
+        ]:
+          check sym in serveCpp
 
         let genCfgCpp = b["cpp host-app/src/gen_config.cpp"]
         for sym in [
@@ -1636,8 +1700,10 @@ int main(int argc, char** argv) {
         let flakeNix = b["nix flake.nix"]
         for sym in [
           "-d:lcnInProcessRemote", "lcn-common describe", "lcn_orchestrator.config",
-          "lcn-common static-table", "logos-sdk-gen render", "logos-cpp-gen render",
-          "logos-cpp-gen client", "mkLogosRustModule", "mkLogosCppModule", "-std=c++20",
+          "logos-sdk-gen render", "logos-cpp-gen render", "logos-cpp-gen client",
+          "mkLogosRustModule", "mkLogosCppModule", "mkLogosCppHostBridge",
+          "moduleName = \"app_bridge\";", "moduleName = \"serve_bridge\";",
+          "lcn-app-config bridge", "app-bridge.cbor", "serve-bridge.cbor", "-std=c++20",
           "src/gen_config.cpp", "-lcrypto",
         ]:
           check sym in flakeNix
@@ -1658,6 +1724,7 @@ int main(int argc, char** argv) {
           b["cddl contracts/tally_module.cddl"],
         )
         writeFile(work / "modules" / "counter_impl.nim", CounterStandinNim)
+        writeFile(work / "modules" / "asks.nim", AsksNim)
         writeFile(work / "modules" / "tally_impl.nim", TallyStandinNim)
         writeFile(work / "include" / "app_bridge.h", AppBridgeHeader)
         writeFile(work / "modules" / "app_bridge_impl.nim", AppBridgeStandinNim)
@@ -1701,7 +1768,7 @@ int main(int argc, char** argv) {
           @[lcnCommon, "describe", "--out:desc", "contracts/tally_module.cddl"], work
         ).code == 0
         require runArgs(
-          @[lcnCommon, "describe", "--out:desc", "--module:app_bridge_module"], work
+          @[lcnCommon, "describe", "--out:desc", "--module:app_bridge"], work
         ).code == 0
         require runArgs(
           @[
@@ -1717,7 +1784,7 @@ int main(int argc, char** argv) {
         ).code == 0
         check fileExists(work / "desc" / "counter_module.lcnbd")
         check fileExists(work / "desc" / "tally_module.lcnbd")
-        check fileExists(work / "desc" / "app_bridge_module.lcnbd")
+        check fileExists(work / "desc" / "app_bridge.lcnbd")
         check fileExists(work / "desc" / "lcn_orchestrator.lcnbd")
 
         require runArgs(@[lcnCommon, "logos-types", "--out:include"], work).code == 0
@@ -1726,7 +1793,7 @@ int main(int argc, char** argv) {
         check fileExists(work / "include" / "logos_runtime.h")
 
         require runArgs(
-          @[lcnCommon, "exports", "--out:link", "--module:app_bridge_module"], work
+          @[lcnCommon, "exports", "--out:link", "--module:app_bridge"], work
         ).code == 0
         let listExt = (when defined(macosx): "exports" else: "map")
         require runArgs(
@@ -1734,13 +1801,13 @@ int main(int argc, char** argv) {
             lcnCommon,
             "static-table",
             "--out:generated",
-            "--module:app_bridge_module",
-            "link/app_bridge_module." & listExt,
+            "--module:app_bridge",
+            "link/app_bridge." & listExt,
           ],
           work,
         ).code == 0
-        check fileExists(work / "generated" / "app_bridge_module_static.h")
-        check fileExists(work / "generated" / "app_bridge_module_static.c")
+        check fileExists(work / "generated" / "app_bridge_static.h")
+        check fileExists(work / "generated" / "app_bridge_static.c")
 
         # 2. Build liblogos_runtime (-d:lcnInProcessRemote).
         let runtimeLib = work / "lib" / ("liblogos_runtime." & LibExt)
@@ -1771,7 +1838,7 @@ int main(int argc, char** argv) {
           @[lcnGen, "kit", "--out:generated", "contracts/tally_module.cddl"],
           @[lcnGen, "calls", "--out:generated", "contracts/counter_module.cddl"],
           @[lcnGen, "calls", "--out:generated", "contracts/tally_module.cddl"],
-          @[lcnGen, "kit", "--out:generated", "--module:app_bridge_module"],
+          @[lcnGen, "kit", "--out:generated", "--module:app_bridge"],
         ]:
           require runArgs(cmd, work).code == 0
 
@@ -1809,8 +1876,8 @@ int main(int argc, char** argv) {
               (work / "generated" / "tally_module_kit.exports"),
           )
           buildSharedMod(
-            "app_bridge_module", "modules/app_bridge_impl.nim",
-            "--passL:-Wl,-install_name,@rpath/libapp_bridge_module.dylib",
+            "app_bridge", "modules/app_bridge_impl.nim",
+            "--passL:-Wl,-install_name,@rpath/libapp_bridge.dylib",
           )
         else:
           buildSharedMod(
@@ -1825,13 +1892,13 @@ int main(int argc, char** argv) {
             "--passL:-Wl,--version-script=" &
               (work / "generated" / "tally_module_kit.map"),
           )
-          buildSharedMod("app_bridge_module", "modules/app_bridge_impl.nim", "")
+          buildSharedMod("app_bridge", "modules/app_bridge_impl.nim", "")
 
-        let staticObj = work / "app_bridge_module_static.o"
+        let staticObj = work / "app_bridge_static.o"
         require runArgs(
           @[
             cCompiler(), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Iinclude",
-            "-Igenerated", "-c", "generated/app_bridge_module_static.c", "-o", staticObj,
+            "-Igenerated", "-c", "generated/app_bridge_static.c", "-o", staticObj,
           ],
           work,
         ).code == 0
@@ -1866,7 +1933,7 @@ int main(int argc, char** argv) {
           @[
             "-L" & (work / "lib"),
             "-llogos_runtime",
-            "-lapp_bridge_module",
+            "-lapp_bridge",
             "-Wl,-rpath," & (work / "lib"),
             "-o",
             hostApp,

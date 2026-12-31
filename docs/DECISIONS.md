@@ -6110,7 +6110,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   knows of the end, as below. **One order is left** (open, CR-14; found by reading, no run has shown it): when the other
   Runtime ends the admission, a session's stream can end here before the Control connection does, and without that
   Runtime's own `ProtocolError`. The observer has TRANSPORT_ERROR then, and a new call has it until the source knows of
-  the end. The specs allow that (l.1280); the order is to be closed in a later round. Before, a handle
+  the end. The specs ask for that code while no cause is known (l.1274; INTERFACE l.1458, l.1460), so what is missing
+  is only the cause; the order is to be closed in a later round. Before, a handle
   could get TRANSPORT_ERROR for good: the other Runtime's own message comes over another connection than the end of the
   Control connection, so nothing orders the two. A run under TSan showed it after that Runtime had ended the admission.
   - **Not when this Runtime closes the connection itself,** as at the end of the consumer's initialization or its own:
@@ -6486,6 +6487,29 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   use comes after admission. (2) `selectContractFromSet` trusts its one caller, which has compared the set's primary with
   the selected root.
 - **Status:** built for 0.7.0.
+
+### G1438 — The guide for a standalone app uses the generated bridge, and its server is a program of its own
+- **Kind:** IMPL · **Page:** `docs/STANDALONE-APP.md`. Follows G1420, G1422 and G1423.
+- **What was wrong:** the guide had its bridge's class and the class's rules written by hand, some 200 lines beside each
+  other: what G1420 and G1422 are there to avoid. Its rules were also wider than its calls.
+- **Decision:** the guide names its contracts, methods and events once, in `mkLogosCppHostBridge` of logos-sdk-cpp. The
+  class, the bridge's rules and its entries in the configuration are made from that list, and `core_version` with them.
+  - **`serve_app` beside `host_app`.** To export a module, a program needs `list_modules` and `set_provider_export`. One
+    program with two modes has one bridge, so the app would have had the permission to open its modules to other
+    machines, which it never uses. The part that starts the Runtime and ends it is a header that both share.
+  - **`increment` is left out** of the app's binding: the app only reads the counter, and the guide says so. The typed
+    client still has the function. The Runtime refuses the call, because the route does not contain the method.
+  - **The rules of the remote example are written by hand,** for the app's bridge, on both sides. They name the Runtime
+    ids, and the guide's generator makes those in the same run. They are the rules that `lcn-app-config` writes, and no
+    wider: people copy a guide. An app that keeps its identity uses `reach = "facade"` and `--facade` (G1424). What the
+    tool calls optional is left out, so a provider that gets a new id is found only when the app starts again.
+  - **`tally_module` asks for the one method it calls,** and its rules have the same form.
+- **What checks it:** `test_host_tutorial` compares the guide's generator with the stand-in's configurations as before,
+  checks that it uses each value of the generated files, and runs both examples with the rules that `bridgeNeeds` makes
+  from the guide's lists, in both Runtimes. The guide's own sources are not built here, since core has neither the C++
+  SDK nor the Rust SDK. `lcn-node` builds them, compares the rules written by hand with those of `lcn-app-config`, and
+  runs both examples. It also runs the generated class against this Runtime with its Capability Authority: providers
+  that come late, stand still, die or withdraw their trust, a call that the app gives up, and the app's end in a call.
 
 ### G1426 — lcn-node keeps the operator's own rules and settings in a file of the operator's
 - **Kind:** Decision (owner, 2026-12-26), for `lcn-node` · **Specs:** RUNTIME l.2640; CONFIGURATION l.144-145. Goes
@@ -24466,6 +24490,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1434 | A decision that waited for another one is used only if it still holds | IMPL | 7 |
 | G1436 | A stopped start has 2 s to end, and a host gets no order before its first messages | IMPL | 10 |
 | G1437 | What is said about a start that a stop has cut, and room for its host's end | IMPL | 10 |
+| G1438 | The guide for a standalone app uses the generated bridge, and its server is a program of its own | IMPL | 6 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1451 | `blockchain_module` v4 and its two public interfaces | Owner | 11 |
 | G1452 | What `send_transaction` checks, and what the operator must set | IMPL | 11 |
