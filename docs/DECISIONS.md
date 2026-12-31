@@ -6426,6 +6426,30 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_orc_only`, and the `-kit-refc` checks.
 - **Status:** built 2026-12-31.
 
+### G1504 — A retired app instance keeps what a move of its state has to check
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.3 (a retirement "MUST preserve … the metadata needed for its
+  separately authorized … migration"); PACKAGE MANAGER §11 (version order) · **Amends** I96
+- **What was wrong:** a tombstone held an instance id and a state assignment. Nothing told which module, package or
+  signer the state was of, so nothing could say later that it fits another instance. An app that was installed again
+  started empty, although its state was still there.
+- **Decision:** the tombstone of an instance that `create_module` made on a package, with a state assignment, keeps
+  the module, the retained package selection, the floor, a serial number and the time.
+  - **The floor** is the highest version whose start was accepted on this state. The Runtime cannot tell whether code
+    ran after an accepted start, so an accepted start counts. It goes by a stored `never_started` mark on the live
+    instance and not by its intent: an explicit stop leaves `uninitialized` too, and an app's removal stops every
+    instance. The mark goes in the same write as the intent. An instance of an older store has no mark and counts as
+    started, which is the safe side.
+  - **The signer** is the one of the first acceptance. A build signed again under another key, which a running
+    instance followed, is not stored.
+  - **`retired_seq`** orders the kept states. A wall clock can go back.
+  - **A configured instance keeps none:** its state is the operator's, who has `state_transfers`.
+- **Format:** new optional fields, so an older store loads unchanged. A build before this change refuses a store that
+  has one of them, as with G1430's.
+- **Limit:** a state that an older build retired has no facts, and nothing can bring it back. Its module is not known
+  either, so only the list of all kept states has it.
+- **Tests:** `test_store`; `test_package_selection`.
+- **Status:** built 2026-12-31.
+
 ### G1420 — One file says what an app's bridge module needs
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME Appendix A.1, l.4283 (an application's code runs as an admitted
   module instance). **In:** logos-sdk-common, `lcn-common bridge`.
@@ -24692,6 +24716,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1528 | On Windows the Runtime survives a remote process that ends with an error code | IMPL | 6 |
 | G1530 | A long queue to a remote process does not hold up the others | IMPL | 6 |
 | G1503 | Core is compiled with ORC only | IMPL (decided by the owner) | 6 |
+| G1504 | A retired app instance keeps what a move of its state has to check | IMPL | 6 |
 | G1527 | A package error's message is a text on one line, whatever bytes an archive holds | IMPL | 9 |
 
 ---

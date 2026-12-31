@@ -22,6 +22,9 @@ lcn.rs_state = {
   retired: [* lcn.rs_retired],
   create_keys: [* lcn.rs_create_key],
   ? completed_shutdown: true,
+  ; [G1504] how many retirements kept facts, the `retired_seq` of the last one.
+  ; Absent before the first.
+  ? retirements: uint64,
 }
 
 lcn.rs_instance = {
@@ -54,6 +57,14 @@ lcn.rs_instance = {
   ; [SPEC RUNTIME §9.3] Keyed start_module receipt retained atomically with the
   ; currently retained requested intent; cleared when the intent is replaced.
   ? start_receipt: lcn.rs_start_receipt,
+  ; [G1504] Only of an instance that `create_module` or an upgrade made from a
+  ; package, with a state assignment. never_started: no start of it was ever
+  ; accepted. Absent in a store of an earlier build, whose instances so count as
+  ; started. state_floor: the highest version whose start was accepted on the
+  ; state that was moved into it. A build before this change refuses a store
+  ; that has either.
+  ? never_started: true,
+  ? state_floor: tstr .size (1..128),
 }
 
 lcn.rs_start_receipt = {
@@ -90,6 +101,22 @@ lcn.rs_retired = {
   instance: tstr .size (1..128),
   ? state_assignment: tstr .size (1..128),
   ? host_locks: [* tstr .size (1..128)],
+  ? facts: lcn.rs_retired_facts,
+}
+
+; [G1504] What the state of a retired instance is, for a move of it into another
+; one (RUNTIME l.3762: a retirement preserves the metadata that a separately
+; authorized migration needs). Kept for an instance that `create_module` or an
+; upgrade made from a package, with a state assignment. selection: as it was first
+; accepted. floor: the highest version whose start was accepted on this state;
+; absent when none was. retired_seq orders the retirements; retired_at, Unix
+; seconds, is only shown. A build before this change refuses a store that has it.
+lcn.rs_retired_facts = {
+  module: tstr .size (1..64),
+  selection: lcn.rs_package_selection,
+  ? floor: tstr .size (1..128),
+  retired_seq: uint64,
+  retired_at: uint64,
 }
 
 ; one create_module key association (RUNTIME l.3496-3497); consumer_runtime:

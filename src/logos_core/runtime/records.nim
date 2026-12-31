@@ -57,6 +57,25 @@ type
     signerProfile*: string
     signerPublicKey*: seq[byte]
 
+  RetiredFacts* = object
+    ## [IMPL-DECISION G1504; SPEC RUNTIME l.3762] What a retired instance's state is, for a
+    ## move of it into another one.
+    module*: string
+    selection*: RetainedPackageSelection ## as the instance was first accepted
+    floor*: Opt[string]
+      ## the highest version whose start was accepted on this state, if any was
+    retiredSeq*: uint64 ## orders the retirements of a store
+    retiredAt*: uint64 ## wall clock, Unix seconds; only shown
+
+  StateRefusal* = enum
+    ## [IMPL-DECISION G1505] Why a retired instance's state is not moved into a package.
+    srNoFacts = "no-facts" ## retired by a build that kept none
+    srNoState = "no-state" ## its directory is gone: moved before, or purged
+    srBeingMoved = "being-moved" ## a replacement that is made already is owed it
+    srOtherPackage = "other-package"
+    srOtherPublisher = "other-publisher"
+    srFloor = "floor" ## a higher version was started on it
+
   Cardinality* = enum
     ## [SPEC RUNTIME §9.2] `provider_requirement_cardinality`
     cardSingle = "single"
@@ -124,6 +143,26 @@ func checkPackageSelection*(s: RetainedPackageSelection): Result[void, string] =
   if s.signerPublicKey.len != PackageSignerKeyBytes:
     return err("package signer public key must be 48 bytes")
   ok()
+
+func stateRefusal*(
+    f: RetiredFacts, package, version: string, signer: seq[byte]
+): Opt[StateRefusal] =
+  ## [IMPL-DECISION G1505] Whether the state with these facts may go to `package` at
+  ## `version`, signed with `signer`: the same package, under the key that the instance was
+  ## first accepted under, and no version below one that was started on it (PM l.1717's
+  ## order). The same version is allowed, another build of it included. A `version` that is
+  ## none is refused as too low.
+  if package != f.selection.package:
+    return Opt.some(srOtherPackage)
+  if signer != f.selection.signerPublicKey:
+    return Opt.some(srOtherPublisher)
+  if f.floor.isSome:
+    let
+      wanted = parseSemVer(version)
+      floor = parseSemVer(f.floor.get)
+    if wanted.isErr or floor.isErr or wanted.get < floor.get:
+      return Opt.some(srFloor)
+  Opt.none(StateRefusal)
 
 func checkRecord*(r: ModuleRecord): Result[void, string] =
   ## [SPEC RUNTIME §8] Rejects a malformed record instead of creating a

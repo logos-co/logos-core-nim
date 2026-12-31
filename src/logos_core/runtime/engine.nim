@@ -163,6 +163,7 @@ from ../transport/hello import
   SystemPurpose, helloRequest, readHello
 from ../transport/openproof import openProviderProofContextDigest
 from ../pm/contractset import pmContractSet
+import ../package/semver
 from ../package/trustdoc import
   decodeTrust, acceptedSigning, TrustInput, authorizesKey, authorizesPackage, PublicKey,
   PublicKeyBytes
@@ -441,6 +442,9 @@ type
       ## after a refused one. `packageSelection` keeps the original accepted
       ## signer for `get_execution_summary`, provenance only (RUNTIME l.3387;
       ## owner row 38, G692)
+    neverStarted: bool ## [G1504] it `keepsState` and no start of it was ever accepted
+    stateFloor: Opt[string]
+      ## [G1504] the highest version whose start was accepted on the state moved into it
     pendingProvisioned: Opt[seq[byte]]
       ## [5-8 D1(a)] configured `provisioned_configuration` for a pending
       ## package-backed instance, validated when first handoff resolves
@@ -501,6 +505,7 @@ type
     provider: bool
     pending: bool
     soloHosted: bool
+    neverStarted: bool
 
   InvKind = LogosNSRuntimeControlInventoryCollectionKind
 
@@ -939,6 +944,9 @@ type
     leftLocks: Table[string, seq[string]]
       ## [G1430] by retired id: the restart locks, as basenames, of its Module Hosts
       ## that were not confirmed ended when it was retired
+    kept: Table[string, RetiredFacts]
+      ## [G1504] by retired id: what its state is, for one that `keepsState`
+    retirements: uint64 ## [G1504] the last `retiredSeq` given
     saidMissing: HashSet[string]
       ## [G1427] the restart locks, as basenames, whose missing file a diagnostic of
       ## this run has named
@@ -2900,6 +2908,8 @@ func storedForm(x: Inst): StoredInstance =
     groupLocks: x.groupLocks,
     groupHosted: x.groupHosted,
     soloHosted: x.soloHosted,
+    neverStarted: x.neverStarted,
+    stateFloor: x.stateFloor,
   )
   if x.intent == inRequested:
     result.intentRevision = x.intentRevision
@@ -2909,12 +2919,19 @@ func storedForm(x: Inst): StoredInstance =
     # [G357] so a stop completed at the next open keeps it (l.3613)
     result.enforced = x.enforced
 
+func factsOfRetired(st: State, id: string): Opt[RetiredFacts] =
+  if id in st.kept:
+    Opt.some(st.kept.getOrDefault(id))
+  else:
+    Opt.none(RetiredFacts)
+
 proc snapshot(st: State): Snapshot =
   ## The persistent state as it is now (store.cddl).
   result = Snapshot(
     runtimeInstanceId: st.runtimeId,
     epoch: st.epoch,
     completedShutdown: st.completedShutdown,
+    retirements: st.retirements,
   )
   for x in st.instances.values:
     if st.storedAs.isSome and st.storedAs.get.instance == x.id:
@@ -2927,6 +2944,7 @@ proc snapshot(st: State): Snapshot =
         instance: id,
         stateAssignment: assignment,
         hostLocks: st.leftLocks.getOrDefault(id),
+        facts: st.factsOfRetired(id),
       )
     )
   result.createKeys = st.createKeys
@@ -3361,6 +3379,7 @@ func save(x: Inst): Saved =
     provider: x.provider,
     pending: x.pending,
     soloHosted: x.soloHosted,
+    neverStarted: x.neverStarted,
   )
 
 proc restore(x: Inst, s: Saved) =
@@ -3376,6 +3395,7 @@ proc restore(x: Inst, s: Saved) =
   x.provider = s.provider
   x.pending = s.pending
   x.soloHosted = s.soloHosted
+  x.neverStarted = s.neverStarted
 
 const Exhausted = "the execution revision is exhausted"
 
@@ -7447,6 +7467,7 @@ proc start(st: State, q: Request) {.gcsafe.} =
   # with this origin, before execution authorization or startup.
   let saved = x.save
   x.intent = inRequested
+  x.neverStarted = false # [G1504]
   x.intentOrigin = q.origin
   x.intentRevision = x.revision + 1
   if q.requestKey.isSome and not q.origin.host:
@@ -8306,6 +8327,28 @@ type RetireUndo = object
   instances: OrderedTable[string, Inst]
   keys: seq[CreateKey]
   tombstone: bool
+  retirements: uint64
+
+func keepsState(x: Inst): bool =
+  keepsState(x.created, x.record, x.packageSelection)
+
+func higherVersion(a, b: string): string =
+  ## [SPEC PM §11] By precedence. Both were checked when they were accepted.
+  if parseSemVer(a).get(SemVer()) < parseSemVer(b).get(SemVer()): b else: a
+
+func stateFloorNow(x: Inst): Opt[string] =
+  ## [IMPL-DECISION G1504] The highest version whose start was accepted on the state of
+  ## `x`, one that `keepsState`; none when none was. An accepted start counts although its
+  ## code may never have run: what ran cannot be told apart from it after an unclean end.
+  if x.neverStarted:
+    return x.stateFloor
+  let own = x.packageSelection.get.version
+  Opt.some(
+    if x.stateFloor.isSome:
+      higherVersion(own, x.stateFloor.get)
+    else:
+      own
+  )
 
 func hadSoloHost(y: Inst): bool =
   ## Whether a Module Host of `y`'s own may have run, so that its restart lock has to
@@ -8333,6 +8376,7 @@ proc retireMutation(st: State, y: Inst): RetireUndo =
     instances: instances,
     keys: keys,
     tombstone: not isRuntimeForm(y.id) or y.record.stateAssignment.isSome,
+    retirements: st.retirements,
   )
   st.instances.del(y.id)
   if result.tombstone:
@@ -8351,6 +8395,17 @@ proc retireMutation(st: State, y: Inst): RetireUndo =
       locks = st.unconfirmed(locks)
       if locks.len > 0:
         st.leftLocks[y.id] = locks
+    if y.keepsState:
+      # [IMPL-DECISION G1504; SPEC RUNTIME l.3762] "the metadata needed for its separately
+      # authorized … migration": what `upgradeInstance` checks before it moves this state.
+      inc st.retirements
+      st.kept[y.id] = RetiredFacts(
+        module: y.record.module,
+        selection: y.packageSelection.get,
+        floor: y.stateFloorNow,
+        retiredSeq: st.retirements,
+        retiredAt: uint64(max(getTime().toUnix, 0)),
+      )
   st.createKeys.keepItIf(it.instance != y.id)
 
 proc undoRetire(st: State, u: RetireUndo) =
@@ -8360,6 +8415,8 @@ proc undoRetire(st: State, u: RetireUndo) =
   if u.tombstone:
     st.tombstones.del(u.inst.id)
     st.leftLocks.del(u.inst.id)
+    st.kept.del(u.inst.id)
+    st.retirements = u.retirements
 
 proc initPermSettings(st: State, x: Inst, id: string, pkg: bool) =
   x.settings = initialSettings(
@@ -8393,6 +8450,7 @@ proc createInst(
     packagePin = Opt.none(PackagePin),
     packageSelection = Opt.none(RetainedPackageSelection),
     pendingProvisioned = Opt.none(seq[byte]),
+    stateFloor = Opt.none(string),
 ): Result[Inst, EngineError] =
   ## A local module-instance record: `unloaded`, intent `uninitialized`
   ## (§9.3 l.3492), written before it is exposed. Records come from the host
@@ -8473,6 +8531,8 @@ proc createInst(
     packageSelection: packageSelection,
     activeSigner: initSigner,
     pendingProvisioned: pendingProvisioned,
+    neverStarted: keepsState(created, record, packageSelection),
+    stateFloor: stateFloor,
   )
   if record.primaryContract.isSome or record.implements.len > 0:
     # [SPEC RUNTIME §9.3 l.2799-2806] Its provider record, kept across stop,
@@ -22160,6 +22220,8 @@ proc restore(st: State, snap: Snapshot) =
       groupLocks: s.groupLocks,
       groupHosted: s.groupHosted,
       soloHosted: s.soloHosted,
+      neverStarted: s.neverStarted,
+      stateFloor: s.stateFloor,
         # [G726] `activeSigner` stays none until this run's first handoff
     )
     if s.intent == inRequested:
@@ -22237,6 +22299,9 @@ proc restore(st: State, snap: Snapshot) =
     let left = st.unconfirmed(r.hostLocks)
     if left.len > 0:
       st.leftLocks[r.instance] = left
+    if r.facts.isSome:
+      st.kept[r.instance] = r.facts.get
+  st.retirements = snap.retirements
   st.createKeys = snap.createKeys
 
 proc restoreConfigs(st: State): Opt[string] =

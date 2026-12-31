@@ -29,6 +29,7 @@ import logos_sdk_common/base/utf8clip
 import logos_sdk_common/crypto/blake3
 import ../durable
 import logos_sdk_common/codegen/common_types
+import ../package/semver
 import ./[forwarded, plumbing, store_types]
 
 export results
@@ -74,6 +75,9 @@ type
       ## [C3-C7] True once this instance has ever been realized in a shared host.
     soloHosted*: bool
       ## [C3-C7] True once this instance has ever been realized in a solo host.
+    neverStarted*: bool ## [G1504] `keepsState`, and no start of it was ever accepted
+    stateFloor*: Opt[string]
+      ## [G1504] the highest version whose start was accepted on the state moved into it
 
   RetiredId* = object
     ## A tombstone: a retired host-assigned instance id, or a retired
@@ -82,6 +86,7 @@ type
     stateAssignment*: Opt[string] ## the assignment it keeps reserved
     hostLocks*: seq[string]
       ## [G1430] the restart locks whose Module Hosts were not confirmed ended
+    facts*: Opt[RetiredFacts] ## [G1504] of an instance that `keepsState`
 
   CreateKey* = object ## One `create_module` key association.
     consumer*: string
@@ -95,6 +100,7 @@ type
     instances*: seq[StoredInstance]
     retired*: seq[RetiredId]
     createKeys*: seq[CreateKey]
+    retirements*: uint64 ## [G1504] the last `retiredSeq` given
     completedShutdown*: bool
       ## [G357] this snapshot is the last one of a completed shutdown (RUNTIME
       ## l.3637): its `stopping` records ended cleanly. Only the snapshot
@@ -501,6 +507,19 @@ func packageSelectionOf(
   ?checkPackageSelection(sel)
   ok(sel)
 
+func keepsState*(
+    created: bool, record: ModuleRecord, selection: Opt[RetainedPackageSelection]
+): bool =
+  ## [IMPL-DECISION G1504] Whether the state of an instance can be moved into another one
+  ## after its retirement: a package gave its code, it has state, and the host did not
+  ## configure it. A configured instance's state is the operator's (`state_transfers`).
+  created and selection.isSome and record.stateAssignment.isSome
+
+func checkFloor(floor: string): Result[void, string] =
+  if parseSemVer(floor).isErr:
+    return err("its floor is no package version")
+  ok()
+
 func toRs(x: StoredInstance): LcnRsInstance =
   result = LcnRsInstance(
     instance: x.instance,
@@ -545,6 +564,9 @@ func toRs(x: StoredInstance): LcnRsInstance =
     result.group_hosted = Opt.some(true)
   if x.soloHosted:
     result.solo_hosted = Opt.some(true)
+  if x.neverStarted:
+    result.never_started = Opt.some(true)
+  result.state_floor = x.stateFloor
   if x.intent == inRequested:
     result.intent_revision = Opt.some(x.intentRevision)
     result.origin = Opt.some(
@@ -693,7 +715,36 @@ func fromRs(x: LcnRsInstance): Result[StoredInstance, string] =
       s.groupLocks.add(lk)
   s.groupHosted = x.group_hosted.isSome
   s.soloHosted = x.solo_hosted.isSome
+  s.neverStarted = x.never_started.isSome
+  s.stateFloor = x.state_floor
+  if s.neverStarted or s.stateFloor.isSome:
+    if not keepsState(s.created, s.record, s.packageSelection):
+      return err(
+        "instance " & x.instance &
+          ": never_started or state_floor on one that keeps no state"
+      )
+    if s.neverStarted and s.intent == inRequested:
+      return err("instance " & x.instance & ": never_started with requested intent")
+    if s.stateFloor.isSome:
+      checkFloor(s.stateFloor.get).isOkOr:
+        return err("instance " & x.instance & ": " & error)
   ok(s)
+
+func factsOf(f: LcnRsRetiredFacts): Result[RetiredFacts, string] =
+  if f.floor.isSome:
+    ?checkFloor(f.floor.get)
+  if f.retired_seq == 0:
+    return err("its retired_seq is 0")
+  let selection = ?packageSelectionOf(f.selection)
+  ok(
+    RetiredFacts(
+      module: f.module,
+      selection: selection,
+      floor: f.floor,
+      retiredSeq: f.retired_seq,
+      retiredAt: f.retired_at,
+    )
+  )
 
 proc encodeSnapshot*(snap: Snapshot): Result[seq[byte], string] =
   var x = LcnRsState(
@@ -703,6 +754,8 @@ proc encodeSnapshot*(snap: Snapshot): Result[seq[byte], string] =
   )
   if snap.completedShutdown:
     x.completed_shutdown = Opt.some(true)
+  if snap.retirements > 0:
+    x.retirements = Opt.some(snap.retirements)
   for i in snap.instances:
     x.instances.add(toRs(i))
   for r in snap.retired:
@@ -715,6 +768,20 @@ proc encodeSnapshot*(snap: Snapshot): Result[seq[byte], string] =
             Opt.some(r.hostLocks)
           else:
             Opt.none(seq[string]),
+        facts:
+          if r.facts.isSome:
+            let f = r.facts.get
+            Opt.some(
+              LcnRsRetiredFacts(
+                module: f.module,
+                selection: rsPackageSelection(f.selection),
+                floor: f.floor,
+                retired_seq: f.retiredSeq,
+                retired_at: f.retiredAt,
+              )
+            )
+          else:
+            Opt.none(LcnRsRetiredFacts),
       )
     )
   for k in snap.createKeys:
@@ -757,6 +824,7 @@ proc checkInvariants(s: Snapshot): Result[void, string] =
     if (x.revision shr 32) > s.epoch:
       return err("instance " & x.instance & ": a revision past the stored epoch")
   var retired = initHashSet[string]()
+  var serials = initHashSet[uint64]()
   for r in s.retired:
     if r.instance in ids or r.instance in retired:
       return err("retired instance " & r.instance & " is listed twice")
@@ -765,6 +833,15 @@ proc checkInvariants(s: Snapshot): Result[void, string] =
       if r.stateAssignment.get in assignments:
         return err("a retired state assignment is in use: " & r.stateAssignment.get)
       assignments.incl(r.stateAssignment.get)
+    if r.facts.isSome:
+      if r.stateAssignment.isNone:
+        return
+          err("retired instance " & r.instance & ": facts without a state assignment")
+      let serial = r.facts.get.retiredSeq
+      if serial > s.retirements or serial in serials:
+        return
+          err("retired instance " & r.instance & ": its retired_seq is not one of ours")
+      serials.incl(serial)
   var keys = initHashSet[(string, string)]()
   for k in s.createKeys:
     if (k.consumer, k.key) in keys:
@@ -784,6 +861,7 @@ proc decodeSnapshot*(data: openArray[byte]): Result[Snapshot, string] =
     runtimeInstanceId: x.runtime_instance_id,
     epoch: x.epoch,
     completedShutdown: x.completed_shutdown.isSome,
+    retirements: x.retirements.get(0),
   )
   for i in x.instances:
     s.instances.add(?fromRs(i))
@@ -799,6 +877,10 @@ proc decodeSnapshot*(data: openArray[byte]): Result[Snapshot, string] =
         return err("a v1 state store carries package-backed selection state")
       if i.groupLocks.len > 0 or i.groupHosted or i.soloHosted:
         return err("a v1 state store carries host-group quiescence state")
+      if i.neverStarted or i.stateFloor.isSome:
+        return err("a v1 state store carries the facts of kept state")
+    if x.retirements.isSome:
+      return err("a v1 state store carries the facts of kept state")
   for r in x.retired:
     var retired = RetiredId(instance: r.instance, stateAssignment: r.state_assignment)
     if r.host_locks.isSome:
@@ -811,6 +893,12 @@ proc decodeSnapshot*(data: openArray[byte]): Result[Snapshot, string] =
         if not isHostLockName(lk):
           return err("retired instance " & r.instance & ": invalid host_locks entry")
         retired.hostLocks.add(lk)
+    if r.facts.isSome:
+      if x.format.kind == LcnRsStateFormatChoiceKind.Case0:
+        return err("a v1 state store carries the facts of kept state")
+      let facts = factsOf(r.facts.get).valueOr:
+        return err("retired instance " & r.instance & ": " & error)
+      retired.facts = Opt.some(facts)
     s.retired.add(retired)
   for k in x.create_keys:
     let consumer = ?consumerOf(k.consumer, k.consumer_runtime)

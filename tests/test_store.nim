@@ -732,3 +732,146 @@ suite "run.store: the Runtime state store [IMPL]":
     var badPending = s1
     badPending.instances[0].state = msReady
     check decodeSnapshot(encodeSnapshot(badPending).tryGet).isErr
+
+  test "[IMPL-DECISION G1504] the facts of kept state round-trip, a store without them is as before, and one that contradicts itself is refused":
+    var commitment = ManifestCommitment(
+      commitmentModel: "logos.commitment-model.2026-10",
+      hashProfile: "logos.hash-profile.2026-08.choice-index",
+      hashSuite: "logos.hash-suite.blake3-256",
+    )
+    commitment.valueRoot[0] = 7
+    let sel = RetainedPackageSelection(
+      package: "logos.alpha",
+      version: "1.2.3",
+      manifestCommitment: commitment,
+      signerProfile: PackageSigningProfileId,
+      signerPublicKey: newSeq[byte](PackageSignerKeyBytes),
+    )
+    func facts(serial: uint64): Opt[RetiredFacts] =
+      Opt.some(
+        RetiredFacts(
+          module: "meter_module",
+          selection: sel,
+          floor: Opt.some("1.2.3-rc.1"),
+          retiredSeq: serial,
+          retiredAt: 1_798_761_600,
+        )
+      )
+
+    var record = meterRecord(Opt.some("s-1"))
+    record.strategy = stHostedDynamic
+    record.placement = "process"
+    record.binding = ""
+    record.artifact = ArtifactRecord(
+      id: "alpha",
+      localPath: "/tmp/libalpha.so",
+      hash: default(array[32, byte]),
+      hashSuite: "logos.hash-suite.blake3-256",
+    )
+    var s = Snapshot(
+      runtimeInstanceId: "0e5e1b7c-7c0c-4c4e-9f5e-1a2b3c4d5e6f",
+      epoch: 3,
+      instances: @[
+        StoredInstance(
+          instance: "m-1",
+          created: true,
+          providerId: "p-1",
+          record: record,
+          state: msUnloaded,
+          intent: inUninitialized,
+          packagePin: Opt.some(PackagePin(package: "logos.alpha", version: "1.2.3")),
+          packageSelection: Opt.some(sel),
+          neverStarted: true,
+          stateFloor: Opt.some("1.0.0"),
+        )
+      ],
+      retired: @[
+        RetiredId(instance: "m-0", stateAssignment: Opt.some("s-0"), facts: facts(2)),
+        RetiredId(instance: "old", stateAssignment: Opt.some("s-old")),
+      ],
+      retirements: 2,
+    )
+    let bytes = encodeSnapshot(s).tryGet
+    let back = decodeSnapshot(bytes).tryGet
+    check back.retired == s.retired and back.retirements == 2
+    check back.instances[0].neverStarted
+    check back.instances[0].stateFloor == Opt.some("1.0.0")
+    check encodeSnapshot(back).tryGet == bytes
+
+    # As an earlier build wrote it: nothing is known, so the instance counts as started.
+    var before = s
+    before.instances[0].neverStarted = false
+    before.instances[0].stateFloor = Opt.none(string)
+    before.retired[0].facts = Opt.none(RetiredFacts)
+    before.retirements = 0
+    let oldBytes = encodeSnapshot(before).tryGet
+    let old = cast[string](oldBytes)
+    for name in ["never_started", "state_floor", "facts", "retirements"]:
+      check name notin old
+    check not decodeSnapshot(oldBytes).tryGet.instances[0].neverStarted
+
+    proc refused(change: proc(s: var Snapshot)): bool =
+      var bad = s
+      change(bad)
+      decodeSnapshot(encodeSnapshot(bad).tryGet).isErr
+
+    check refused(
+      proc(s: var Snapshot) =
+        s.retired[0].facts = facts(0)
+    )
+    check refused(
+      proc(s: var Snapshot) =
+        s.retired[0].facts = facts(3)
+    )
+    check refused(
+      proc(s: var Snapshot) =
+        s.retired[1].facts = facts(2)
+    )
+    check refused(
+      proc(s: var Snapshot) =
+        s.retired[0].stateAssignment = Opt.none(string)
+    )
+    check refused(
+      proc(s: var Snapshot) =
+        s.retired[0].facts.get.floor = Opt.some("one")
+    )
+    check refused(
+      proc(s: var Snapshot) =
+        s.instances[0].created = false
+    )
+    check refused(
+      proc(s: var Snapshot) =
+        s.instances[0].record.stateAssignment = Opt.none(string)
+    )
+    check refused(
+      proc(s: var Snapshot) =
+        s.instances[0].stateFloor = Opt.some("v1")
+    )
+    check refused(
+      proc(s: var Snapshot) =
+        s.instances[0].intent = inRequested
+        s.instances[0].origin = hostOrigin()
+        s.instances[0].revision = (3'u64 shl 32) + 1
+        s.instances[0].intentRevision = (3'u64 shl 32) + 1
+    )
+
+  test "[IMPL-DECISION G1505] which package may take a state: the same one, under its first key, at a version not below its floor":
+    var f = RetiredFacts(
+      module: "meter_module",
+      selection: RetainedPackageSelection(
+        package: "logos.alpha", version: "2.0.0", signerPublicKey: @[1'u8]
+      ),
+      floor: Opt.some("1.10.0"),
+    )
+    for (package, version, signer, answer) in [
+      ("logos.alpha", "2.0.0", @[1'u8], Opt.none(StateRefusal)),
+      ("logos.alpha", "1.10.0", @[1'u8], Opt.none(StateRefusal)),
+      ("logos.alpha", "1.10.0-rc.1", @[1'u8], Opt.some(srFloor)),
+      ("logos.alpha", "1.9.9", @[1'u8], Opt.some(srFloor)),
+      ("logos.alpha", "newest", @[1'u8], Opt.some(srFloor)),
+      ("logos.alpha", "2.0.0", @[2'u8], Opt.some(srOtherPublisher)),
+      ("logos.beta", "2.0.0", @[1'u8], Opt.some(srOtherPackage)),
+    ]:
+      check f.stateRefusal(package, version, signer) == answer
+    f.floor = Opt.none(string)
+    check f.stateRefusal("logos.alpha", "0.0.1", @[1'u8]).isNone
