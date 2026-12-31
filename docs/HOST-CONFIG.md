@@ -1415,9 +1415,11 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
     data sent may wait for the peer's system to acknowledge it. On Linux it also takes the place of
     `keep_alive_probes` there: unanswered probes end that connection once it has been silent this long. A
     provider session has no such limit ([REMOTE.md](REMOTE.md), "Open Admission limits").
-  - Together they are the longest time for which the admission of a consumer that vanished is kept, 30 s with the
-    defaults: its decisions are refreshed as long as it lives (above, "Live admissions are decided again"), and events
-    for its subscriptions count as use, so neither an end of a decision nor `idle_ms` ends it.
+  - They limit how long the admission of a consumer that vanished is kept. Its decisions are refreshed as long as it
+    lives (above, "Live admissions are decided again"), and events for its subscriptions count as use, so neither an
+    end of a decision nor `idle_ms` ends it. With the defaults it is 30 s when this Runtime sends nothing on the
+    Control connection meanwhile. Data that it sends there starts the time of `unacknowledged_ms`, and the probes
+    wait for it. So allow for both times together, about 60 s.
 - **Results.** A result's message and detail stay in the calling thread's storage until that
   thread's next call into the library, or until the thread exits (our reading where RUNTIME l.3953
   is silent); `LOGOS_OK` carries neither.

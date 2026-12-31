@@ -6178,8 +6178,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     while a question is out, its answer counts for nothing, and the blocking evaluation takes its place. If that one
     fails, the next question comes with the consumer's next request, as before, or by these times, whichever is first.
   - **The answers.** An allow is installed (G1488). A denial ends the admission at once with `authority-revoked`. No
-    answer changes nothing, nor does one that is no valid decision, such as an allow that does not cover the
-    admission.
+    answer changes nothing, nor does one that is no valid decision. An allow of less does not exist: an
+    `admission_scope` covers only the same export (CA §3.6), so an allow of another scope is no valid decision. If
+    one of less came all the same, the Runtime would treat it as a denial.
   - **Nothing after the end counts** (l.1031, l.1039). So there is no last evaluation at the end, as G1368 has one for
     a route: the admission is over, and the consumer has to connect again.
   - **At a fixed end of access** each allow has the same `valid_until`. The Runtime goes on asking down to the 50 ms,
@@ -6218,6 +6219,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - **For `evaluation_workers`** the refreshes have a queue of their own, before that of the Hellos.
   - **When the refreshes alone exceed a limit, the limit wins.** Those that find no room wait for it, and an admission
     whose turn does not come ends with its decision.
+  - **What it does not reach:** a question that failed with less than two seconds left is followed by one in less than
+    a second (G1489). No place was kept for that one, so under a flood it can find the rate used up, and wait for
+    most of what is left.
 - **Evaluations after a policy change do not count in the windows.** They are no refreshes, there is one for each live
   admission and change, and they have a limit of their own, `max_reevaluations` (G1359).
 - **What the operator has to compare:** `evaluations_per_second` and its limit for one listener with the live
