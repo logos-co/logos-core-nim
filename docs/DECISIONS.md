@@ -6352,6 +6352,20 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   a start at its decision while the recovery looks and while the host ends, GRP-06a a canary, GRP-06b the log line).
 - **Status:** built 2026-12-31, for `v0.7.0`.
 
+### G1500 — `logosctl module start` ends with 4 when the module does not run
+- **Kind:** IMPL · **Beside** I85 and G1474 · **Specs** (`91b1e4cd`): RUNTIME l.1756, l.1887, l.3719, l.3837, l.3841
+- **What was wrong:** the Runtime answers a start with the state that the instance has afterwards. That is a success,
+  also when the start failed (`error`), or when a stop that somebody else ordered ended it (`unloaded`, `stopping`).
+  `logosctl module start` and `module recover` ended with 0 then, so a script went on without its module.
+- **Decision:** the Runtime's answer stays. For a recovery the specs say it plainly ("The response reports the
+  resulting local lifecycle state"). For a start they leave it open, and none of the typed refusals fits. `logosctl`
+  ends with 4 if a local instance is neither `loaded` nor `ready`, as `group stop --start-again` does (G1474).
+  `loaded` is what a second start gets while the module still initializes. The message says whether the start failed,
+  with its cause, or a stop ended it. With `--json` the code is `NOT_READY` and the whole answer is in `result`.
+  `module stop` stays as it is. A module of another Runtime has its state there, so a start of it ends as before.
+- **Tests:** `logosd-nim/tests/test_host_groups.nim` (GRP-06e).
+- **Status:** built 2026-12-31, for `v0.7.0`.
+
 ### G1420 — One file says what an app's bridge module needs
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME Appendix A.1, l.4283 (an application's code runs as an admitted
   module instance). **In:** logos-sdk-common, `lcn-common bridge`.
@@ -24556,6 +24570,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1494 | A lease knows from the endpoint whether it is under Open Admission | IMPL | 5 |
 | G1495 | A lease under Open Admission also ends when its own Runtime's authority for the remote use ends | IMPL | 5 |
 | G1499 | A supervisor withdraws a request only while nobody works on the module | IMPL | 6 |
+| G1500 | `logosctl module start` ends with 4 when the module does not run | IMPL | 6 |
 
 ---
 
