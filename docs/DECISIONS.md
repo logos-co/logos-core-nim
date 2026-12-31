@@ -6400,6 +6400,23 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_remote_routes` takes 12 MiB out in pieces of 8 KiB, and keeps another queue long, and counts the
   bytes that were moved.
 - **Status:** built 2027-01-01, for `v0.7.0`.
+### G1502 — No pin with another build's root under a live instance
+- **Kind:** IMPL · **Revises** G1038 and one point of G967 · **Specs:** RUNTIME l.3411, l.3483-3490 (a pin selects for
+  later creates; an existing instance keeps its selection), l.3723
+- **What was wrong:** a pin with another `expected_manifest_root` for the same package version was accepted while an
+  instance of the module was there. That instance runs the old build. From then on `logosctl` refused to start it
+  (G969), and logosd's next start retired it with its data. Nobody had asked for that: the operator approved a new
+  build, not the end of the old one.
+- **Decision:** `set-package-pin` with an `expected_manifest_root` compares it with the verified commitment of each
+  live instance of the module, by G969's own check. Another root is refused (`invalid-params`, "retire it first"), as
+  another version is. A pin without a root asks for no build and passes as before.
+- **What stays:** G969's check at a create, at a start through `logosctl` and at logosd's own start. An instance that
+  nobody approved can still be there after a crash between a create and its check, or after a retirement that failed.
+- **Who relied on the old rule:** no install order that we know. An app shell looks for an instance of the module before
+  it sets the pin, and stops if there is one. One test did; it makes its instance with a held create now.
+- **Tests:** `logosd-nim/tests/test_logosd_pkg_selection.nim` (G1502's own, and G969's).
+- **Status:** built 2026-12-31, after `v0.7.0`.
+
 ### G1503 — Core is compiled with ORC only
 - **Kind:** IMPL, decided by the owner 2026-12-31 · **Amends** G277, G123 and R5
 - **What was wrong:** core had a refc build that nothing ships. It cost 110 of its 691 checks on Linux. It refused
@@ -14553,7 +14570,7 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
     check to the pin's write, which a create takes to enter and to leave. A pin every instance agrees with
     passes (a second instance of the same version; the pin set again after `clear-package-pin`).
   - The commitment is not compared: a later approval replaces the root (Fable's §5.4 finding 4) and G969 refuses
-    and retires an instance without it.
+    and retires an instance without it. **Revised 2026-12-31 by G1502:** it is compared, and another root is refused.
   - `clear-package-pin` is not guarded (the uninstall order clears before it retires; G1034 keeps the version).
   - Not covered: a create by a subject an operator rule allows, outside `logosctl.sock`, is not tracked in flight.
   - `ui_views.builtin_apps`: a backend whose `modules` entry states no `primary_contract` is refused at load, as
@@ -24749,6 +24766,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1500 | `logosctl module start` ends with 4 when the module does not run | IMPL | 6 |
 | G1528 | On Windows the Runtime survives a remote process that ends with an error code | IMPL | 6 |
 | G1530 | A long queue to a remote process does not hold up the others | IMPL | 6 |
+| G1502 | No pin with another build's root under a live instance | IMPL | 6 |
 | G1503 | Core is compiled with ORC only | IMPL (decided by the owner) | 6 |
 | G1504 | A retired app instance keeps what a move of its state has to check | IMPL | 6 |
 | G1505 | The state of a retired app instance moves into a new one while the Runtime runs | IMPL | 6 |
