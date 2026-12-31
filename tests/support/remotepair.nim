@@ -40,7 +40,7 @@ when defined(posix) or defined(windows):
     ../../src/logos_core/testing/kit/vault_impl,
     ../../src/logos_core/testing/generated/vault_module_calls
   from ./fakeca import fakeCaRecord, fakeCaRegistration
-  import ./scriptedtarget
+  import ./[freeports, scriptedtarget]
 
   const
     MeterModule* = "meter_module"

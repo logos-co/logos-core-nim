@@ -78,6 +78,7 @@ when defined(posix) or defined(windows):
     Verdict, allow, fakeCaRecord, fakeCaRegistration, forget, hanging, hold,
     policyChanged, publish, received, release, resetFake, rule, sawCancel, setScript,
     useClock
+  import ./support/freeports
   from ./support/scriptedtarget import rcBoundaryForTarget, sendOkResponse
   from ./support/kitlease import
     KitLease, close, events, look, newKitLease, read, renew, route, told
@@ -294,15 +295,6 @@ when defined(posix) or defined(windows):
       primaryContract: Opt.some(toDigest(caRoots().contract).tryGet),
       stateAssignment: Opt.some("ca"),
     )
-
-  proc freePort(): uint16 =
-    let srv = createStreamServer(
-      initTAddress("127.0.0.1", Port(0)), flags = {ServerFlags.ReuseAddr}
-    )
-    result = uint16(srv.localAddress().port)
-    srv.stop()
-    srv.close()
-    waitFor srv.join()
 
   # Common helpers -----------------------------------------------------------------------------
 

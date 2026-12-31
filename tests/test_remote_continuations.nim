@@ -30,7 +30,7 @@ when defined(posix) or defined(windows):
   import
     ../src/logos_core/testing/
       [modulehostbuild, remotebuild, sanitizerenv, shortdir, slowdown, tls_fixtures]
-  import ./support/[remotepair, scriptedtarget]
+  import ./support/[freeports, remotepair, scriptedtarget]
 
   let
     repo = repoRoot(1)

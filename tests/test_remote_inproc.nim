@@ -37,7 +37,8 @@ when defined(posix):
   from ../src/logos_core/transport/tls/mldsa65 import toPkcs8
   from logos_sdk_common/codegen/describe import described
   from ../src/logos_core/authority/scopes import sortSet
-  import ./support/[bridgepolicy, closingrt, requirelog, roomytransport, tcptimes]
+  import
+    ./support/[bridgepolicy, closingrt, freeports, requirelog, roomytransport, tcptimes]
   from logos_sdk_common/testing/hosttools import deviceTarget, skipWithout
   when not deviceTarget:
     # [G1200] the refresh cap's case only: the scripted target is built for the
@@ -130,22 +131,6 @@ when defined(posix):
     vaultSchemaBytes = encodeCbor(schemaResponse(vaultSet, vaultRoot).tryGet)
 
   # Helpers: ephemeral loopback port, private files, snapshots, policies -------------------
-
-  proc freePort(): uint16 =
-    let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
-    doAssert fd.cint >= 0
-    defer:
-      discard posix.close(fd)
-    var one: cint = 1
-    discard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, addr one, SockLen(sizeof(one)))
-    var sa: Sockaddr_in
-    sa.sin_family = TSa_Family(posix.AF_INET)
-    sa.sin_port = posix.htons(0'u16)
-    sa.sin_addr.s_addr = posix.htonl(0x7f000001'u32)
-    doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-    var ln = SockLen(sizeof(sa))
-    doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr ln) == 0
-    posix.ntohs(sa.sin_port)
 
   proc silentListener(): tuple[fd: SocketHandle, port: uint16] =
     ## [G1200] A loopback TCP listener nobody accepts on: the kernel completes

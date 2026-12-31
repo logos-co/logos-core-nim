@@ -47,7 +47,7 @@ when defined(linux) or defined(macosx):
     std/[algorithm, os, osproc, posix, sequtils, sets, streams, strutils, tables, times]
   import results
   import unittest2
-  import ./support/[bridgepolicy, requirelog, roomytransport]
+  import ./support/[bridgepolicy, freeports, requirelog, roomytransport]
   import logos_sdk_common/base/hex
   import logos_sdk_common/cbor
   import logos_sdk_common/codegen/describe
@@ -176,22 +176,6 @@ when defined(linux) or defined(macosx):
       execCmdEx(quoteShellCommand(args), options = {poStdErrToStdOut}, workingDir = dir)
     checkpoint(args.join(" ") & "\n" & output)
     (output, code)
-
-  proc freePort(): uint16 =
-    let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
-    doAssert fd.cint >= 0
-    defer:
-      discard posix.close(fd)
-    var one: cint = 1
-    discard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, addr one, SockLen(sizeof(one)))
-    var sa: Sockaddr_in
-    sa.sin_family = TSa_Family(posix.AF_INET)
-    sa.sin_port = posix.htons(0'u16)
-    sa.sin_addr.s_addr = posix.htonl(0x7f000001'u32)
-    doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-    var ln = SockLen(sizeof(sa))
-    doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr ln) == 0
-    posix.ntohs(sa.sin_port)
 
   proc fileBytes(path: string): seq[byte] =
     let s = readFile(path)

@@ -40,7 +40,7 @@ when defined(posix) or defined(windows):
   from std/times import initDuration, inMilliseconds, inSeconds
   import unittest2
   import logos_sdk_common/testing/repopaths
-  import ./support/requirelog
+  import ./support/[freeports, requirelog]
   import logos_sdk_common/cbor
   import logos_sdk_common/crypto/blake3
   import logos_sdk_common/base/hex
@@ -184,26 +184,6 @@ when defined(posix) or defined(windows):
     ok()
 
   # The Runtime ---------------------------------------------------------------------------
-
-  proc freePort(): uint16 =
-    ## A loopback port nothing listens on now.
-    when defined(posix):
-      let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
-      doAssert fd.cint >= 0
-      var sa: Sockaddr_in
-      sa.sin_family = TSa_Family(posix.AF_INET)
-      sa.sin_addr.s_addr = htonl(0x7f000001'u32)
-      doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-      var len = SockLen(sizeof(sa))
-      doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr len) == 0
-      result = ntohs(sa.sin_port)
-      discard close(fd)
-    elif defined(windows):
-      var fd: cint = -1
-      var port: uint16 = 0
-      doAssert winTcpBindListen("127.0.0.1", 0, 1, addr fd, addr port) == 0
-      result = port
-      discard fdClose(fd)
 
   func tlsAt(port: uint16): LogosNSRuntimeRemoteListenerAddress =
     LogosNSRuntimeRemoteListenerAddress(

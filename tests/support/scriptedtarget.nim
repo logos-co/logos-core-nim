@@ -199,25 +199,6 @@ when defined(posix) or defined(windows):
 
     ScriptedTarget* = ptr ScriptedTargetObj
 
-  proc freePort*(): uint16 =
-    when defined(posix):
-      let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
-      doAssert fd.cint >= 0
-      var sa: Sockaddr_in
-      sa.sin_family = TSa_Family(posix.AF_INET)
-      sa.sin_addr.s_addr = htonl(0x7f000001'u32)
-      doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-      var slen = SockLen(sizeof(sa))
-      doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr slen) == 0
-      result = ntohs(sa.sin_port)
-      discard posix.close(fd)
-    elif defined(windows):
-      var fd: cint = -1
-      var port: uint16 = 0
-      doAssert winTcpBindListen("127.0.0.1", 0, 1, addr fd, addr port) == 0
-      result = port
-      discard fdClose(fd)
-
   proc rcBoundaryForTarget*(): Boundary =
     let docs = rcDocuments()
     let set = acceptContractSet(docs[0], docs[1], docs[2], AcceptOptions(system: true))

@@ -33,7 +33,9 @@ when defined(posix) or defined(windows):
       [modulehostbuild, remotebuild, shortdir, slowdown, tls_fixtures]
   from ../src/logos_core/remote/failfold import FoldWindowMs
   from ../src/logos_core/transport/tls/params import FailureCause, HandshakeFailure
-  import ./support/[fakeca, heldsession, openraces, realend, remotepair, scriptedtarget]
+  import
+    ./support/
+      [fakeca, freeports, heldsession, openraces, realend, remotepair, scriptedtarget]
   when defined(windows):
     import ./support/winproc
 

@@ -26,7 +26,8 @@ when defined(posix) or defined(windows):
   from ../src/logos_core/transport/tls/params import DefaultHandshakeTimeoutMs
   from ../src/logos_core/runtime/callside import AttemptServices
   import ../src/logos_core/testing/[remotebuild, shortdir, slowdown, tls_fixtures]
-  import ./support/[fakeca, openraces, remotepair, roomytransport, scriptedtarget]
+  import
+    ./support/[fakeca, freeports, openraces, remotepair, roomytransport, scriptedtarget]
 
   let
     repo = repoRoot(1)
