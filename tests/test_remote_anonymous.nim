@@ -1073,10 +1073,17 @@ when defined(posix) or defined(windows):
 
     proc decisions(f: Fx): int =
       ## How often the authority was asked whether to admit someone, once the
-      ## Runtime has looked at its clock and nothing is being evaluated.
-      discard f.e.routes()
-      check until(f.e.evaluationsForTests == 0)
-      received().countIt(it.what == "admission")
+      ## Runtime has looked at its clock and nothing is being evaluated, nor begins
+      ## when it looks again: what waited for a place begins at the end of the pass
+      ## that took the answer, and a question may be answered before that end.
+      result = -1
+      while true:
+        discard f.e.routes()
+        check until(f.e.evaluationsForTests == 0)
+        let now = received().countIt(it.what == "admission")
+        if now == result:
+          break
+        result = now
 
     proc asked(a: Admission): int =
       ## The same about `a` alone: by its identifier, the end of its consumer's.
@@ -1472,6 +1479,8 @@ when defined(posix) or defined(windows):
       check hanging.load == 1
       check f.hello(f.meterP).isErr
       release()
+      # No request here: the Runtime begins it by itself.
+      check until(received().countIt(it.what == "admission") == 4)
       check f.decisions == 4
       clk.advance(3 * Minutes)
       check f.admissions == 2
