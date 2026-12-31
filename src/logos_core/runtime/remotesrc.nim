@@ -91,6 +91,7 @@ when defined(lcnTestHooks):
     lateCloseMsForTests: Atomic[int]
     lateRoutesMsForTests: Atomic[int]
     lateTrustMsForTests: Atomic[int]
+    lateLossMsForTests: Atomic[int]
     closeCallMsForTests: Atomic[int]
 
   proc setLateCloseMsForTests*(ms: int) =
@@ -105,6 +106,10 @@ when defined(lcnTestHooks):
     ## This part comes this much later to a change of trust, and to each route the
     ## engine ended.
     lateTrustMsForTests.store(ms, moRelease)
+
+  proc setLateLossMsForTests*(ms: int) =
+    ## This part comes this much later to the end of an Open Admission's connection.
+    lateLossMsForTests.store(ms, moRelease)
 
   proc setCloseCallMsForTests*(ms: int) =
     ## [G1352] A `close_route` sent from now on waits this long for its answer
@@ -3782,6 +3787,8 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
         r.failBinding(st, b, ecTransport, "the remote Runtime Control connection ended")
       let a = st.openByConn.getOrDefault(k)
       if a != nil:
+        when defined(lcnTestHooks):
+          sleep(lateLossMsForTests.load(moAcquire))
         a.connOpen = false
         r.closeOpenAssoc(
           st,

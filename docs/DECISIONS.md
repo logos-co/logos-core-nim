@@ -6099,10 +6099,17 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Limit:** an operation that a Module Host had admitted before the Runtime heard of the close goes on as one under
   way. An `unsubscribe` is LOGOS_OK if the host has seen the close by then, and the connection's code if it was
   waiting for the provider; a call ends TRANSPORT_ERROR.
-- **An Open Admission whose Control connection or target process is lost by itself** takes its sessions along at the same
-  time. The Runtime treats the admission's end as the loss of authority once it knows of it (l.3006). Before that, a
-  session that closes has no known cause, and its handle has TRANSPORT_ERROR and keeps it (INTERFACE l.1458-1460). So
-  either code is right, by which close the Runtime sees first.
+- **An Open Admission ends with its Control connection** (`91b1e4cd` l.3002, l.3016), whoever closed it. The target
+  process here sees that first and closes the dependent sessions with it. Before it does, it now sends the consumer's
+  end of each one the `ProtocolError` NOT_AUTHORISED that the other Runtime sends for the same end (TRANSPORT §8.1;
+  `tellAdmissionEnd`). So the observer and a new call have this code whichever close the Runtime sees first. A call
+  under way stays TRANSPORT_ERROR, and `unsubscribe` is LOGOS_OK until the source knows of the end, as below. Before, a
+  handle could get TRANSPORT_ERROR for good: the other Runtime's own message comes over another connection than the end
+  of the Control connection, so nothing orders the two. A run under TSan showed it after that Runtime had ended the
+  admission.
+- **When the other Runtime itself is lost,** nobody ends the admission in order, and each connection closes for itself.
+  A session that closes before the Control connection has no known cause, and its handle has TRANSPORT_ERROR and keeps
+  it (INTERFACE l.1458-1460). The same holds when the target process here is lost, which closes all of them.
 - **The target's close can come before its answer to `close_route`,** and there is no note yet. That close carries
   NOT_READY (TRANSPORT §8.1, l.1076), so the observer and a new call get the same code. `unsubscribe` is LOGOS_OK until
   the answer: the source still has the route as `ready`, and only the path has ended (INTERFACE l.1486-1487).
@@ -6112,11 +6119,12 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   target that is not trusted any more, the closed route and the lost session, each with an observer, a new call,
   `unsubscribe` and a call under way, for a consumer in this process and, but for the closed route, for a hosted one.
   The end of the trust is tried twice: with the source's end of the route long after its close of the Control
-  connection, and with the whole source part late, while the target process closes the connection. `test_remote_inproc`,
-  through `runtimeUpdateRemoteTrust`: an enrolled target with newer active records, then without its enrollment, and with
-  it again. The opening races of `test_remote_source` and `test_hosted_routes`: the end of the enrollment during each
+  connection, and with the whole source part late, while the target process closes the connection. And the other Runtime
+  closes the Control connection alone, with the source part late. `test_remote_inproc`, through
+  `runtimeUpdateRemoteTrust`: an enrolled target with newer active records, then without its enrollment, and with it
+  again. The opening races of `test_remote_source` and `test_hosted_routes`: the end of the enrollment during each
   wait, with the source part late. After each, no note is left.
-- **Status:** built with fix round 513c.
+- **Status:** built with fix round 513c; what the target process sends, with the spec round `91b1e4cd`.
 
 ### G1488 — Under Open Admission each route and each session has an end of its own
 - **Kind:** SPEC, IMPL for a decision with the same end · **Specs** (`91b1e4cd`): RUNTIME §9.3.9.1 (l.2978-2989),

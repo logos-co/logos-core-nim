@@ -4635,6 +4635,7 @@ when defined(posix) or defined(windows):
         reWithdrawn =
           "the same, and its connection closes before the source hears of it"
         reClosed = "the consumer closes the route"
+        reControl = "the target closes the admission's Control connection alone"
         reLost = "the provider session alone is lost"
 
       Aside = object ## What `asideMain` does for a consumer in this process.
@@ -4653,7 +4654,7 @@ when defined(posix) or defined(windows):
         )
       )
 
-    test "[SPEC RUNTIME §7.5, §9.3.9.2] [SPEC INTERFACE §2.5] [IMPL-DECISION G1457] a route that its own Runtime ends gives the handle that cause even if the connection's close is seen first, to the observer, a new call and unsubscribe, in this process and in a Module Host: NOT_AUTHORISED when the target is not trusted any more, NOT_READY when the consumer closes it; the loss of the provider session alone is TRANSPORT_ERROR, as is each call under way":
+    test "[SPEC RUNTIME §7.5, §9.3.9.2] [SPEC INTERFACE §2.5] [IMPL-DECISION G1457] a route that its own Runtime ends gives the handle that cause even if the connection's close is seen first, to the observer, a new call and unsubscribe, in this process and in a Module Host: NOT_AUTHORISED when the target is not trusted any more or the admission's Control connection is lost, NOT_READY when the consumer closes it; the loss of the provider session alone is TRANSPORT_ERROR, as is each call under way":
       for hosted in [false, true]:
         resetFake()
         let p = heldPair(withModuleHost = hosted)
@@ -4662,6 +4663,7 @@ when defined(posix) or defined(windows):
           setLateCloseMsForTests(0)
           setLateRoutesMsForTests(0)
           setLateTrustMsForTests(0)
+          setLateLossMsForTests(0)
           p.close()
           resetFake()
         let
@@ -4750,17 +4752,28 @@ when defined(posix) or defined(windows):
               asideMain,
               Aside(binding: addr rb, request: request, code: addr closed),
             )
+          of reControl:
+            # The connecting process ends the session with it, long before the source
+            # hears of either.
+            setLateLossMsForTests(500)
+            let token = p.dst.diagnostics().filterIt("admitted for provider" in it)[^1].split(
+              "Open Admission "
+            )[1].split(' ')[0]
+            let driver = p.dstSup.driver
+            driver.close(driver.data, @[token])
           of reLost:
             check p.dst.closeSessionsForTests(route).isOk
           let cause =
             case how
-            of reUntrusted, reWithdrawn: ecNotAuthorised
+            of reUntrusted, reWithdrawn, reControl: ecNotAuthorised
             of reClosed: ecNotReady
             of reLost: ecTransport
           check session.awaitEnd == Opt.some(cause)
           check session.call(1) == Opt.some(cause)
-          # [SPEC INTERFACE l.1486-1487] Only the end of the path alone is OK here.
-          check session.unsubscribe() == Opt.some(if how == reLost: ecOk else: cause)
+          # [SPEC INTERFACE l.1486-1487] OK while only the path has ended: the source has
+          # not heard of the end of the Control connection yet, and has the route ready.
+          check session.unsubscribe() ==
+            Opt.some(if how in {reLost, reControl}: ecOk else: cause)
           if hosted:
             check h.asideEnd() == Opt.some(ecTransport)
           else:
@@ -4768,18 +4781,20 @@ when defined(posix) or defined(windows):
             check ErrorCode(called.load) == ecTransport
           let ended =
             case how
-            of reUntrusted, reWithdrawn: "revoked authority-revoked"
+            of reUntrusted, reWithdrawn, reControl: "revoked authority-revoked"
             of reClosed: "closed"
             of reLost: "ready"
           if how == reWithdrawn: # the Runtime itself ended it, before the source
             check p.src.srcRouteForTests(consumer, route) == ended
           else:
             check p.src.srcRouteForTests(consumer, route) == "ready"
-            check p.srcRsrc.routeEndsForTests == (if how == reLost: 0 else: 1)
+            if how != reControl: # when the source noted this one is not the case's
+              check p.srcRsrc.routeEndsForTests == (if how == reLost: 0 else: 1)
           openMeterHolds.store(false)
           setLateCloseMsForTests(0)
           setLateRoutesMsForTests(0)
           setLateTrustMsForTests(0)
+          setLateLossMsForTests(0)
           check waitUntil(
             proc(): bool =
               {.cast(gcsafe).}:
@@ -4799,6 +4814,8 @@ when defined(posix) or defined(windows):
               snapshotMessage(openTrustSnapshot([partyB])).encode.get
             )
             check p.src.srcRouteForTests(consumer, route) == ended
+          of reControl:
+            discard
           of reClosed:
             joinThread(closer)
             check ErrorCode(closed.load) == ecOk

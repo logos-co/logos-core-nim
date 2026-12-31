@@ -177,6 +177,22 @@ proc trackTask*(r: TargetCore, f: Future[void].Raising([])) =
 
 proc closeConn*(r: TargetCore, id: uint64) {.gcsafe.}
 
+proc sayNotAuthorised(leg: LegTransport) {.async: (raises: []).} =
+  try:
+    discard await leg.writeLeg(protocolError(ecNotAuthorised))
+  except CancelledError:
+    discard
+
+proc tellAdmissionEnd(r: TargetCore, id: uint64) =
+  ## [SPEC RUNTIME §7.5 (l.1273-1276), §9.3.9.2; IMPL-DECISION G1457] The consumer's end
+  ## of a provider session whose Open Admission ended gets the ProtocolError
+  ## NOT_AUTHORISED that the target sends for it too, before it closes. The target's
+  ## own can come later than the end of the Control connection, and the handle would
+  ## have ended with TRANSPORT_ERROR by then. One try, which waits for nothing.
+  let c = r.conns.getOrDefault(id)
+  if c != nil and not c.ended and c.legConn != nil:
+    asyncSpawn sayNotAuthorised(c.legConn)
+
 proc finishConn(r: TargetCore, id: uint64) =
   let c = r.conns.getOrDefault(id)
   if c == nil:
@@ -207,6 +223,7 @@ proc finishConn(r: TargetCore, id: uint64) =
       if oc.openControlConn == id:
         deps.add(otherId)
     for depId in deps:
+      r.tellAdmissionEnd(depId)
       r.closeConn(depId)
 
 proc sendOpenFailed(r: TargetCore, id: uint64, code: ErrorCode, msg: string) =
