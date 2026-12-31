@@ -3788,7 +3788,9 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       let a = st.openByConn.getOrDefault(k)
       if a != nil:
         when defined(lcnTestHooks):
-          sleep(lateLossMsForTests.load(moAcquire))
+          let late = lateLossMsForTests.load(moAcquire)
+          if late > 0:
+            sleep(late)
         a.connOpen = false
         r.closeOpenAssoc(
           st,

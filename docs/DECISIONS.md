@@ -6112,7 +6112,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - **Not when this Runtime closes the connection itself,** as at the end of the consumer's initialization or its own:
     the source has the cause then, and the process says nothing.
   - **One try, which holds nothing up** `[IMPL]`. When the consumer reads so slowly that the message finds no room at
-    once, the session closes without it, and the order of the two closes decides as before.
+    once, the session closes without it, and the order of the two closes decides as before. The relay has the same limit
+    the other way: when its write to a lost stream fails, what still waits for room on the leg is lost.
 - **When the other Runtime itself is lost,** nobody ends the admission in order, and each connection closes for itself.
   A session that closes before the Control connection has no known cause, and its handle has TRANSPORT_ERROR and keeps
   it (INTERFACE l.1458-1460). The same holds when the target process here is lost, which closes all of them.

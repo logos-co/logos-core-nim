@@ -299,7 +299,10 @@ proc down(
     var sent: Result[void, string]
     try:
       when defined(lcnTestHooks):
-        await sleepAsync(milliseconds(relayPauseMsForTests.load(moAcquire)))
+        # Only when it is set: a sleep of no length gives the turn away too.
+        let pause = relayPauseMsForTests.load(moAcquire)
+        if pause > 0:
+          await sleepAsync(milliseconds(pause))
       sent = await s.writeFrame(body.get)
     except CancelledError:
       break
