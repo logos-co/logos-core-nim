@@ -20,6 +20,9 @@
 
 {.push raises: [], gcsafe.}
 
+when defined(lcnTestHooks):
+  import std/[atomics, os]
+  from ../authority/scopes import MeActionKind
 import results
 import logos_sdk_common/base/perthread
 import logos_sdk_common/iface/outcome
@@ -27,9 +30,42 @@ import ../authority/logos_capability_authority_types
 from ../permissions import build
 import ./[authscopes, callside, invoke, plumbing]
 
+when defined(lcnTestHooks):
+  var
+    executionsHeld: Atomic[bool]
+    executionsWaiting: Atomic[int]
+
+  proc holdExecutionsForTests*(on: bool) =
+    ## Test hook [G1499]: while `on`, the authority is not asked whether a module may run,
+    ## so an accepted start stays open, until this is called again or the decision's
+    ## deadline passes.
+    executionsHeld.store(on)
+
+  proc heldExecutionsForTests*(): int =
+    ## The starts that wait because of it.
+    executionsWaiting.load
+
+  func isExecution(request: EvaluateRequest): bool =
+    for x in request.scopes:
+      if x.kind ==
+          LogosNSCapabilityAuthorityScopeKind.logos_NS_capability_authority_Module_execution_scope:
+        for a in x.arm_logos_NS_capability_authority_Module_execution_scope.actions:
+          if a.kind == MeActionKind.Start:
+            return true
+
+  proc awaitRelease(request: EvaluateRequest, ticket: ptr CallTicket) =
+    if not executionsHeld.load or not request.isExecution:
+      return
+    executionsWaiting += 1
+    while executionsHeld.load and not (ticket != nil and ticket.cancelled.load):
+      sleep(1)
+    executionsWaiting -= 1
+
 proc evaluateOn(s: ptr Shared, job: EvalJob): EvalResult =
   let request = EvaluateRequest.decode(job.request).valueOr:
     return EvalResult(verdict: evFailed, reason: "the request does not decode")
+  when defined(lcnTestHooks):
+    awaitRelease(request, job.ticket)
   let bytes = systemCall(
     s, job.dispatch, job.free, job.context, job.access, job.ticket, job.runtimeId,
     "evaluate", job.request,

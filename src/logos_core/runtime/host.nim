@@ -1515,6 +1515,24 @@ proc runtimeForceStopHostGroup*(
     return err(engineError(ecNotReady, "the Runtime has not started"))
   e.forceStopHostGroup(name)
 
+proc runtimeWithdrawRequest*(
+    rt: ptr LogosRuntimeHandle, instance: string, revision: uint64
+): Result[bool, EngineError] =
+  ## [IMPL-DECISION G1499] In-process hosts only (not exported in `liblogos_runtime`), for
+  ## a supervisor that must not end a start that somebody asked for: stops `instance`, as
+  ## `stop_module` does, only if its start is requested, its execution revision is still
+  ## the `revision` that the caller read, and no start or recovery of it is under way.
+  ## True: it was stopped and its request is gone. False: nothing was changed.
+  ## MODULE_ERROR: it was stopped, but that could not be written; the next write that
+  ## succeeds holds it, and shows it. It asks no authority, as `runtimeForceStopHostGroup`
+  ## asks none.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.withdrawRequest(instance, revision)
+
 proc runtimeSetHostGroupHook*(
     rt: ptr LogosRuntimeHandle, hook: HostGroupEventHook, userData: pointer
 ): Result[void, EngineError] =

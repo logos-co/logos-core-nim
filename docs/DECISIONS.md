@@ -6314,6 +6314,44 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   on (l.2994). Under enrollment the same moment is a failed renewal, and a later use opens the route again.
 - **Status:** built with the spec round `91b1e4cd` (I253). ROUTE-LEASE R11 states it as a limit.
 
+### G1499 — A supervisor withdraws a request only while nobody works on the module
+- **Kind:** IMPL · **Amends** G1245, G1246 and G1248 · **Specs** (`91b1e4cd`): RUNTIME §9.1, §9.3, §10.1
+- **What was wrong:** `logosd`'s group recovery looks at its groups every 5 s. It leaves some members down: in the mode
+  `bootstrap-only` each but the `bootstrap_member`, and in every mode a quarantined one. It read a list of the
+  instances, and called `stop_module` for each of these that was `requested` and `unloaded`. A start that somebody has
+  just asked for looks the same until the instance is `loaded`: while it waits for its turn, its write or its decision.
+  So the recovery ended it, if the group had hosted the member before. The caller was told "done, `unloaded`", and
+  nothing stood in the log. On an idle machine it ended 4 of 1000 starts.
+- **Decision:** `runtimeWithdrawRequest(rt, instance, revision)` (`runtime/host.nim`), for in-process hosts, with no
+  CDDL and no C ABI. It does what `stop_module` does, only if all of this holds, judged in one turn of the Runtime
+  thread:
+  - the instance's start is `requested`, and the instance is `unloaded` or in `error`;
+  - its execution revision is the one that the caller read;
+  - no start, stop or recovery of it waits for its turn, its write, its package or its decision.
+
+  It answers whether it stopped the instance. If not, nothing was changed. It answers once the change is on the disk,
+  or `MODULE_ERROR` if that failed, as every answer with a state does (I82). The instance is stopped then all the same,
+  and the next write that succeeds holds it.
+- **What it does not wait for:** a start whose method (`start_module`) is still being decided is not accepted yet. The
+  request before it is withdrawn, and the start then begins afresh, or is refused as stale if it named a revision.
+- **It asks no authority**, as `runtimeForceStopHostGroup` asks none. Before, the recovery stopped a member through
+  Runtime Control as `logosctl`. So a policy that refuses `logosctl` the stop of a member kept the recovery from
+  stopping it. That policy does not keep it from withdrawing a request that nobody works on. The withdrawal ends
+  nothing that runs or starts, and the recovery's own starts are decided as before. To supply the restart policy is
+  the host's (RUNTIME l.3969), and cleaning up needs no grant (CAPABILITY-AUTHORITY l.377).
+- **How an operator turns it off:** with the group's recovery mode `disabled`, which ends the whole recovery of the
+  group. Limit: no mode recovers the group and leaves these requests.
+- **In `logosd`:** its recovery stops members with this call only. Its log has a line for each that names logosd, the
+  group, the member, its module and the reason. If the change is not on the disk yet, it says so, as a warning. That
+  line is the record: the Runtime keeps the origin of a start, and none of a stop, and the authority has no call to
+  record any more. The other stops of logosd are ordered by a person, or name the revision that they read. One of them
+  ends a start on purpose: setting a view's input ends the orchestrator's recovery of that view, and starts it again.
+- **Tests:** `test_runtime_authority` (each condition by itself, a held recovery with an unmoved revision, a start
+  whose method is still being decided), `test_persist` (a start before it in one pass, a write that fails),
+  `test_recovery` (a cleanup that is pending, one that starts), `logosd-nim/tests/test_host_groups.nim` (GRP-04c holds
+  a start at its decision while the recovery looks and while the host ends, GRP-06a a canary, GRP-06b the log line).
+- **Status:** built 2026-12-31, for `v0.7.0`.
+
 ### G1420 — One file says what an app's bridge module needs
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME Appendix A.1, l.4283 (an application's code runs as an admitted
   module instance). **In:** logos-sdk-common, `lcn-common bridge`.
@@ -24517,6 +24555,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1492 | A Runtime of specs `91b1e4cd` and one of `513c8faa` open no Runtime Control to each other | SPEC | 5 |
 | G1494 | A lease knows from the endpoint whether it is under Open Admission | IMPL | 5 |
 | G1495 | A lease under Open Admission also ends when its own Runtime's authority for the remote use ends | IMPL | 5 |
+| G1499 | A supervisor withdraws a request only while nobody works on the module | IMPL | 6 |
 
 ---
 

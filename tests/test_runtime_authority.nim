@@ -168,11 +168,18 @@ var
   parkCode: array[4, Atomic[int]]
   parkDone: array[4, Atomic[bool]]
   parkView: array[4, Atomic[int]] ## the decoded state of a lifecycle response, or -1
+  parkStale: array[4, Atomic[uint64]] ## the revision that a stale answer names, or 0
   parkThreads: array[4, Thread[ParkArgs]]
 
 proc parkedCall(p: ParkArgs) {.thread.} =
   let r = rcCall(p.rc, p.name, p.params)
   parkCode[p.slot].store(ord(r.code))
+  parkStale[p.slot].store(
+    if r.refused.isSome:
+      r.refused.get.stale.get(0)
+    else:
+      0
+  )
   parkDone[p.slot].store(true)
 
 proc park(
@@ -1505,6 +1512,145 @@ suite "run.authority: execution (RUNTIME §3.6, §9.3)":
     release()
     sleep(50)
     check e.view("m1").tryGet.state == msUnloaded
+    e.finish()
+
+  test "[RUN-0357] [IMPL-DECISION G1499] a request is withdrawn only while nobody works on it: never under a start whose decision is pending, and not at an older revision":
+    let (e, orch) = ready()
+    check e.create(client(), "m1").isOk
+
+    proc revision(): uint64 =
+      e.view("m1").tryGet.execution.revision
+
+    proc requested(): bool =
+      e.view("m1").tryGet.execution.intent == inRequested
+
+    check e.withdrawRequest("nobody", 0).error.code == ecInvalidParams
+    # Nobody has asked for a start.
+    check not e.withdrawRequest("m1", revision()).tryGet
+    # A start is accepted and waits for its decision: `requested` and `unloaded`, with the
+    # revision that anyone reads.
+    hold()
+    setScript(rule(vHang, "execute"))
+    park(orch, "start_module", startReq("m1"))
+    check waitHanging()
+    check e.view("m1").tryGet.state == msUnloaded and requested()
+    check not e.withdrawRequest("m1", revision()).tryGet
+    check requested()
+    release()
+    check parkedCode() == ecOk
+    check e.view("m1").tryGet.state == msReady
+    check not e.withdrawRequest("m1", revision()).tryGet
+    check e.view("m1").tryGet.state == msReady
+
+    # The same for one that has failed: `error` until its new start is `loaded`.
+    proc failed() =
+      check e.reportFailure("m1", e.view("m1").tryGet.attempt).isOk
+      check waitUntil(
+        proc(): bool =
+          not e.cleanupPending("m1") and e.view("m1").tryGet.state == msError
+      )
+
+    failed()
+    hold()
+    setScript(rule(vHang, "execute"))
+    park(orch, "start_module", startReq("m1"))
+    check waitHanging()
+    check e.view("m1").tryGet.state == msError and requested()
+    check not e.withdrawRequest("m1", revision()).tryGet
+    release()
+    check parkedCode() == ecOk
+    check e.view("m1").tryGet.state == msReady
+    # A recovery that is accepted writes nothing, so its revision is the one that anyone
+    # reads. Only its pending decision tells of it.
+    failed()
+    let unmoved = revision()
+    hold()
+    setScript(rule(vHang, "execute"))
+    park(orch, "recover_module", recoverReq("m1", unmoved))
+    check waitHanging()
+    check e.view("m1").tryGet.state == msError and requested() and revision() == unmoved
+    check not e.withdrawRequest("m1", unmoved).tryGet
+    release()
+    check parkedCode() == ecOk
+    check e.view("m1").tryGet.state == msReady
+    # Nobody works on it now. What was read before the last change is too old.
+    let old = revision()
+    failed()
+    check revision() != old
+    check not e.withdrawRequest("m1", old).tryGet
+    check requested()
+    check e.withdrawRequest("m1", revision()).tryGet
+    check waitUntil(
+      proc(): bool =
+        e.view("m1").tryGet.state == msUnloaded
+    )
+    check e.view("m1").tryGet.execution.intent == inStopped
+    check e.view("m1").tryGet.failure.isNone
+    # A refused start leaves its request.
+    setScript(
+      rule(
+        vDeny,
+        "execute",
+        code = ord(LogosNSCapabilityAuthorityDenialCodeKind.Scope_denied),
+      )
+    )
+    check orch.lifecycle("start_module", "client_module", Opt.some("m1")).code ==
+      ecNotAuthorised
+    check e.view("m1").tryGet.state == msUnloaded and requested()
+    check e.withdrawRequest("m1", revision()).tryGet
+    check e.view("m1").tryGet.execution.intent == inStopped
+    check not e.withdrawRequest("m1", revision()).tryGet
+    e.finish()
+
+  test "[RUN-0357] [IMPL-DECISION G1499] a start whose method is still being decided is not accepted: the request before it is withdrawn, and the start begins afresh or is stale":
+    let (e, orch) = ready()
+    check e.create(client(), "m1").isOk
+    for names in [false, true]:
+      # A refused start leaves its request. No decision on the method is kept, so the next
+      # start asks again.
+      setScript(
+        allow("rc:start_module", validMs = 0),
+        rule(
+          vDeny,
+          "execute",
+          code = ord(LogosNSCapabilityAuthorityDenialCodeKind.Scope_denied),
+        ),
+      )
+      check orch.lifecycle("start_module", "client_module", Opt.some("m1")).code ==
+        ecNotAuthorised
+      let read = e.view("m1").tryGet
+      check read.state == msUnloaded and read.execution.intent == inRequested
+      hold()
+      var held = rule(vHang, "rc:start_module")
+      held.validMs = 0
+      setScript(held)
+      park(
+        orch,
+        "start_module",
+        encode(
+          LogosNSRuntimeControlStartModuleRequest(
+            module: "client_module",
+            instance: Opt.some("m1"),
+            expected_execution_revision:
+              if names:
+                Opt.some(read.execution.revision)
+              else:
+                Opt.none(uint64),
+          )
+        ).tryGet,
+      )
+      check waitHanging()
+      check e.withdrawRequest("m1", read.execution.revision).tryGet
+      check e.view("m1").tryGet.execution.intent == inStopped
+      release()
+      check parkedCode() == ecOk
+      let after = e.view("m1").tryGet
+      check parkStale[0].load == (if names: after.execution.revision else: 0'u64)
+      if names:
+        check after.state == msUnloaded and after.execution.intent == inStopped
+      else:
+        check after.state == msReady
+        check e.stop("m1").tryGet.state == msUnloaded
     e.finish()
 
   test "[RUN-0668] [RUN-0669] [CAP-0063] recover_module is decided for the requester, execution for the retained origin":

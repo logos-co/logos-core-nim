@@ -1364,6 +1364,9 @@ type
       ## live/starting group members `inStopped` (`keepIntent = false`) and
       ## terminate the GroupHost with `operatorGroupStop = true` so members finish
       ## cleanly in `msUnloaded` (never `msError`)
+    rqWithdrawRequest
+      ## [IMPL-DECISION G1499] protected in-process host call: stop `instance` if its
+      ## start is requested and nobody works on it
     rqSetHostGroupHook
       ## [IMPL-DECISION G1248] protected in-process host call: set or clear
       ## `onHostGroupEvent` at run time
@@ -1645,6 +1648,7 @@ type
       ## [IMPL-DECISION G1248; D2-C2] rqForceStopHostGroup: true if a live GroupHost was terminated
     groupHostPtr*: pointer
       ## [IMPL-DECISION G1248; D2-C2] rqForceStopHostGroup: retained GroupHost to await outside Runtime thread
+    withdrawn*: bool ## [IMPL-DECISION G1499] rqWithdrawRequest: the instance was stopped
     controlRun*: uint64
       ## [SPEC TRANSPORT §8.4.3.4] rqOpenRoutePrep: Control listener run id
     controlConnId*: uint64

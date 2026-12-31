@@ -360,6 +360,44 @@ suite "run.rc: recover_module (RUNTIME §9.3 l.3402-3409, §10.1)":
     check e.view("w").tryGet.state == msReady
     e.finish()
 
+  test "[RUN-1110] [IMPL-DECISION G1499] a request is withdrawn while its failed attempt is still cleaned, `stopping` until that is done, and not from one that starts":
+    let e = newEngine(rconfig())
+    let (_, arc) = e.startClient("a")
+    # `loaded`: its initialization runs.
+    discard e.create(slow(), "s").tryGet
+    slowGate.store(true)
+    var t: Thread[(Engine, string)]
+    startReply.store(-2)
+    createThread(t, startOn, (e, "s"))
+    check waitUntil(
+      proc(): bool =
+        e.view("s").tryGet.state == msLoaded and arc.realizing(e, "s")
+    )
+    let starts = e.view("s").tryGet
+    check not e.withdrawRequest("s", e.rev("s")).tryGet
+    check e.view("s").tryGet == starts
+    slowGate.store(false)
+    joinThread(t)
+    check startReply.load == ord(msReady)
+    discard e.create(counter(), "w").tryGet
+    check e.start("w").tryGet.state == msReady
+    counterDestroyGate.store(true)
+    e.failed("w", cleaned = false)
+    check e.cleanupPending("w")
+    check e.withdrawRequest("w", e.rev("w")).tryGet
+    let v = e.view("w").tryGet
+    check v.state == msStopping and v.execution.intent == inStopped
+    # Withdrawn once: nothing is requested any more.
+    check not e.withdrawRequest("w", e.rev("w")).tryGet
+    check arc.recoverOn("w", e.rev("w")).code == ecNotReady
+    counterDestroyGate.store(false)
+    check waitUntil(
+      proc(): bool =
+        e.view("w").tryGet.state == msUnloaded
+    )
+    check e.start("w").tryGet.state == msReady
+    e.finish()
+
   test "[RUN-0644] [RUN-0645] [RUN-0647] [RUN-0691] [RUN-0694] [IMPL-DECISION G173] recovery keeps intent and origin, and runs a new realization to ready":
     let e = newEngine(rconfig())
     let (_, arc) = e.startClient("a")

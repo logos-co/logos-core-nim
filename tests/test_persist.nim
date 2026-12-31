@@ -1645,18 +1645,35 @@ suite "run.persist: what permits something shares a state write as well (RUNTIME
       askStart
       askStop
       askRecover
+      askWithdraw
 
     Asked = object ## A request from a thread of its own.
       e: Engine
       ask: Ask
       instance: string
+      revision: uint64
       at: int ## where its answer goes
 
-  const Waits = -2
+  const
+    Waits = -2
+    Withdrawn = 100 ## `askWithdraw`: the request is gone
+    LeftAlone = 101 ## `askWithdraw`: nothing was changed
+
   var answers: array[64, Atomic[int]]
     ## by request: the state of the answer, `-10 - code` of an error, `Waits`
 
   proc asking(a: Asked) {.thread.} =
+    if a.ask == askWithdraw:
+      let done = a.e.withdrawRequest(a.instance, a.revision)
+      answers[a.at].store(
+        if done.isErr:
+          -10 - ord(done.error.code)
+        elif done.get:
+          Withdrawn
+        else:
+          LeftAlone
+      )
+      return
     let r =
       case a.ask
       of askStart:
@@ -1665,6 +1682,8 @@ suite "run.persist: what permits something shares a state write as well (RUNTIME
         a.e.stop(a.instance)
       of askRecover:
         a.e.recover(a.instance, 0)
+      of askWithdraw:
+        raiseAssert "handled above"
     answers[a.at].store(
       if r.isOk:
         ord(r.get.state)
@@ -1685,14 +1704,18 @@ suite "run.persist: what permits something shares a state write as well (RUNTIME
     )
     Asking(e: e)
 
-  proc ask(a: Asking, ask: Ask, instance: string) =
+  proc ask(a: Asking, ask: Ask, instance: string, revision = 0'u64) =
     ## The next request of the pass, after the one before.
     let at = a.threads.len
     answers[at].store(Waits)
     var t: ref Thread[Asked]
     new(t)
     a.threads.add(t)
-    createThread(t[], asking, Asked(e: a.e, ask: ask, instance: instance, at: at))
+    createThread(
+      t[],
+      asking,
+      Asked(e: a.e, ask: ask, instance: instance, revision: revision, at: at),
+    )
     let e = a.e
     check waitUntil(
       proc(): bool =
@@ -1807,6 +1830,81 @@ suite "run.persist: what permits something shares a state write as well (RUNTIME
       check storedOf(base, id).state == msUnloaded
       check e.recover(id, v.execution.revision).tryGet.state == msReady
     check keeperInits.load == n
+    e.finish()
+
+  test "[RUN-0357] [IMPL-DECISION G1499] a request is not withdrawn under a start that came before in the same pass":
+    let base = freshBase()
+    var e = openAt(base)
+    discard e.createdAll(1)
+
+    proc left(): uint64 =
+      ## `k1` with a request that nobody works on: the write of its attempt failed.
+      let a = e.hold
+      a.ask(askStart, "k1")
+      refuseWritesForTests(true, after = 1)
+      check a.release == @[-10 - ord(ecModule)]
+      refuseWritesForTests(false)
+      let v = e.view("k1").tryGet
+      check v.state == msUnloaded and v.execution.intent == inRequested
+      v.execution.revision
+
+    var a: Asking
+    let read = left()
+    a = e.hold
+    a.ask(askStart, "k1")
+    a.ask(askWithdraw, "k1", read)
+    check a.release == @[ord(msReady), LeftAlone]
+    check e.view("k1").tryGet.state == msReady
+    check e.stop("k1").tryGet.state == msUnloaded
+    # The other way round, the start is the later order.
+    let again = left()
+    a = e.hold
+    a.ask(askWithdraw, "k1", again)
+    a.ask(askStart, "k1")
+    check a.release == @[Withdrawn, ord(msReady)]
+    # With nobody else: gone, on the disk too.
+    check e.stop("k1").tryGet.state == msUnloaded
+    check e.withdrawRequest("k1", left()).tryGet
+    check e.view("k1").tryGet.execution.intent == inStopped
+    check storedOf(base, "k1").intent == inStopped
+    e.finish()
+
+  test "[RUN-0633] [IMPL-DECISION G1499] a request whose withdrawal could not be written is not answered as gone, whether its write is shared or not":
+    let base = freshBase()
+    var e = openAt(base)
+    discard e.createdAll(1)
+
+    proc left(): uint64 =
+      let a = e.hold
+      a.ask(askStart, "k1")
+      refuseWritesForTests(true, after = 1)
+      check a.release == @[-10 - ord(ecModule)]
+      refuseWritesForTests(false)
+      let v = e.view("k1").tryGet
+      check v.state == msUnloaded and v.execution.intent == inRequested
+      v.execution.revision
+
+    proc gone(): bool =
+      e.view("k1").tryGet.execution.intent == inStopped
+
+    let read = left()
+    refuseWritesForTests(true)
+    let r = e.withdrawRequest("k1", read)
+    check r.isErr and r.error.code == ecModule and NotPersisted in r.error.message
+    check not gone()
+    check storedOf(base, "k1").intent == inRequested
+    refuseWritesForTests(false)
+    # The next write shows it.
+    check waitUntil(gone)
+    check storedOf(base, "k1").intent == inStopped
+    let again = left()
+    let a = e.hold
+    a.ask(askWithdraw, "k1", again)
+    refuseWritesForTests(true)
+    check a.release == @[-10 - ord(ecModule)]
+    check not gone()
+    refuseWritesForTests(false)
+    check waitUntil(gone)
     e.finish()
 
   test "[RUN-0633] when the write of `ready` fails, each stays `loaded` and becomes `ready` once a write succeeds":

@@ -1704,16 +1704,20 @@ proc answerTyped(r: ReplyChannel, code: RcErrorCode, current = Opt.none(uint64))
   ## is set.
   r.answer(Reply(error: Opt.some(typedError(code, current))))
 
-proc answerView(r: ReplyChannel, x: Inst) =
-  ## The state an operation reached; MODULE_ERROR while that state is not
+proc answerWritten(r: ReplyChannel, x: Inst, given: Reply) =
+  ## `given`, which tells of a change of `x`; MODULE_ERROR while that change is not
   ## written (I82; RUNTIME l.3300). [G1397] An answer exposes the state as an
   ## event does: while the change waits for a shared write, the answer waits too.
   if x.awaitsWrite:
-    x.owedAnswers.add(OwedAnswer(reply: r, given: Reply(view: x.view)))
+    x.owedAnswers.add(OwedAnswer(reply: r, given: given))
   elif x.pending:
     r.answerError(ecModule, NotPersisted)
   else:
-    r.answer(Reply(view: x.view))
+    r.answer(given)
+
+proc answerView(r: ReplyChannel, x: Inst) =
+  ## The state an operation reached.
+  r.answerWritten(x, Reply(view: x.view))
 
 # Runtime Control events (step 7b; DECISIONS I86) ----------------------------------
 #
@@ -8176,6 +8180,30 @@ proc stop(st: State, q: Request) {.gcsafe.} =
     q.reply.answerView(x)
     return
   st.stopInstance(x, q.reply, keepIntent = false, q.origin.instance)
+
+proc withdrawRequest(st: State, q: Request) =
+  ## [IMPL-DECISION G1499; SPEC RUNTIME §9.1] Stops `instance`, as `stop_module` does, if
+  ## its start is requested and nobody works on it: it has the revision that the caller
+  ## read, and no start or recovery of it waits for its turn, its write, its package or
+  ## its decision. One that has begun is `loaded`. All of that is judged here, in one turn
+  ## of the Runtime thread: outside, an accepted start looks like a request left lying
+  ## until it is `loaded`, and its revision is the one that a caller reads.
+  let x = st.instances.getOrDefault(q.instance)
+  if x.isNil:
+    q.reply.answerError(ecInvalidParams, "unknown module instance")
+    return
+  if st.shuttingDown:
+    q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    return
+  let lies =
+    x.intent == inRequested and x.state in {msUnloaded, msError} and
+    q.expectedRevision == Opt.some(x.revision) and x.pendingExec.isNil and
+    not st.awaitsTurn(x)
+  if not lies:
+    q.reply.answer(Reply(withdrawn: false))
+    return
+  st.stopInstance(x, nil, keepIntent = false)
+  q.reply.answerWritten(x, Reply(withdrawn: true))
 
 proc recover(st: State, q: Request) {.gcsafe.} =
   ## [SPEC RUNTIME §9.3 recover_module, l.3402-3409; §10.1] A new attempt for
@@ -19501,6 +19529,8 @@ proc handle(st: State, q: Request) {.gcsafe.} =
         status.members = memberList
         status.managedInstances = managedList
         q.reply.answer(Reply(groupStatus: status))
+  of rqWithdrawRequest:
+    st.withdrawRequest(q)
   of rqForceStopHostGroup:
     # [IMPL-DECISION G1248; D2-C2] Operator-requested force stop of a host group:
     # mark every live/starting member `inStopped` (`keepIntent = false`), clear
@@ -23743,6 +23773,25 @@ proc forceStopHostGroup*(e: Engine, name: string): Result[bool, EngineError] =
         break
       os.sleep(5)
   ok(r.groupStopped)
+
+proc withdrawRequest*(
+    e: Engine, instance: string, revision: uint64
+): Result[bool, EngineError] =
+  ## [IMPL-DECISION G1499] Actor-serialized in-process host call: stops `instance` if its
+  ## start is requested, its execution revision is still `revision`, and no start or
+  ## recovery of it is under way. False: nothing was changed.
+  let r = e.call(
+    Request(
+      kind: rqWithdrawRequest,
+      instance: instance,
+      expectedRevision: Opt.some(revision),
+      origin: hostOrigin(),
+    )
+  )
+  if r.error.isSome:
+    err(r.error.get)
+  else:
+    ok(r.withdrawn)
 
 proc setHostGroupHook*(
     e: Engine, hook: HostGroupEventHook, userData: pointer
