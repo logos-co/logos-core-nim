@@ -37,7 +37,6 @@ Every Nimble command passes `--useSystemNim` so Nimble uses the pinned Nim 2.2.1
 ```bash
 nimble --useSystemNim setup -l
 nimble --useSystemNim test
-nimble --useSystemNim test_refc
 nimble --useSystemNim test_release
 nimble --useSystemNim build_runtime_lib
 ```

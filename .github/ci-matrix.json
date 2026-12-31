@@ -3,9 +3,9 @@
     { "level": "push", "os": "ubuntu-latest", "group": "orc-spec", "of": 4, "minutes": 150, "first": ["evaluate"] },
     { "level": "push", "os": "macos-latest", "group": "orc-spec", "of": 3, "minutes": 150, "first": ["evaluate"] },
     { "level": "nightly", "os": "ubuntu-24.04-arm", "group": "orc-spec", "of": 4, "minutes": 150, "first": ["evaluate"] },
-    { "level": "nightly", "os": "ubuntu-latest", "group": "refc", "of": 4, "minutes": 90 },
-    { "level": "nightly", "os": "ubuntu-24.04-arm", "group": "refc", "of": 4, "minutes": 90 },
-    { "level": "nightly", "os": "macos-latest", "group": "refc", "of": 3, "minutes": 90 },
+    { "level": "nightly", "os": "ubuntu-latest", "group": "refc", "of": 2, "minutes": 90 },
+    { "level": "nightly", "os": "ubuntu-24.04-arm", "group": "refc", "of": 2, "minutes": 90 },
+    { "level": "nightly", "os": "macos-latest", "group": "refc", "of": 2, "minutes": 90 },
     { "level": "nightly", "os": "ubuntu-latest", "group": "orc-release", "of": 3, "minutes": 90 },
     { "level": "nightly", "os": "ubuntu-24.04-arm", "group": "orc-release", "of": 3, "minutes": 90 },
     { "level": "nightly", "os": "macos-latest", "group": "orc-release", "of": 2, "minutes": 90 },
@@ -19,9 +19,7 @@
   "nimble": [
     { "level": "push", "os": "ubuntu-latest", "group": "live", "of": 1, "minutes": 90, "first": ["lock", "live", "peer"] },
     { "level": "nightly", "os": "ubuntu-latest", "group": "test", "of": 5, "minutes": 90 },
-    { "level": "nightly", "os": "ubuntu-latest", "group": "test_refc", "of": 5, "minutes": 90 },
-    { "level": "nightly", "os": "macos-latest", "group": "test", "of": 3, "minutes": 90, "first": ["lock"] },
-    { "level": "nightly", "os": "macos-latest", "group": "test_refc", "of": 3, "minutes": 90 }
+    { "level": "nightly", "os": "macos-latest", "group": "test", "of": 3, "minutes": 90, "first": ["lock"] }
   ],
   "windows": [
     { "level": "push", "os": "windows-2025", "group": "test", "of": 6, "minutes": 90, "first": ["build", "probes"] },

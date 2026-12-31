@@ -827,7 +827,7 @@ flowchart LR
 Contracts may mark sensitive request or response declarations with `_sensitive = ["..."]`. Because sensitivity participates in canonical schema identity, neither providers nor callers can strip it:
 
 - **Explicit Buffer Wiping:** Across the Runtime, served endpoints, Module Host, transport buffers, commitment intermediates, hashers, and `lcn-gen`-generated codecs, every owned copy of a marked payload is zeroed before deallocation or reuse (`logos_sdk_common/base/wipe`), including on validation failures, cancellations, and errors.
-- **ORC/ARC Requirement:** Marked contracts are permitted only in ORC/ARC builds (which provide deterministic destructor/wipe control); `refc` Runtime or Module Host builds refuse every marked contract before route establishment, with `LOGOS_ERR_MODULE`.
+- **ORC Requirement:** The Runtime and the Module Host erase their copies because they are built with ORC, whose channels move a message instead of copying it. No other build of them exists: core refuses another memory manager when it is compiled (G1503). A module may still be built with `refc`; its own copies are its own (G277).
 - **Zero Leakage:** Marked payloads and their `value_root`s never enter logs, diagnostics, carrier metadata, or `INVALID_PARAMS` error details (error reporting stops before any payload-derived key).
 - **Policy Retention Conflict Refusal:** If active Capability Authority policy requires retaining the value commitment of a marked payload (`call_audit`), the Runtime refuses the call with `LOGOS_ERR_NOT_AUTHORISED` **before** dispatch (`IFC-0581`).
 - **Remote Prohibition (`runtime/remotemarked.nim`):** No remote transport profile (`logos.remote.tls-tcp`, `logos.remote.quic`, their Open Admission forms, or any other) guarantees erasure inside third-party TLS record buffers, so any remote route whose allowed scope covers a marked method is rejected with `LOGOS_ERR_INVALID_PARAMS`.
@@ -851,9 +851,9 @@ sequenceDiagram
 
   Note over C,P: Marked _sensitive Payload Invocation Lifecycle
   C->>RT: establish_route(contract with _sensitive)
-  alt Remote Transport or refc Build
-    RT-->>C: Refused (remote: LOGOS_ERR_INVALID_PARAMS, refc: LOGOS_ERR_MODULE)
-  else Local ORC/ARC Route
+  alt Remote Transport
+    RT-->>C: Refused (LOGOS_ERR_INVALID_PARAMS)
+  else Local Route
     RT-->>C: Route Established
     C->>RT: call(marked_method, sensitive_params)
     RT->>RT: Check CA decision: retains marked value_root?
@@ -878,7 +878,7 @@ sequenceDiagram
   - `no-test-hooks`: Guarantees test-only hooks (`-d:lcnTestHooks`, `-d:logosTestSigning`, `testsigner.nim`) never appear in release binaries.
   - `lint-nostorage`: Enforces that `pm/` and `package/` never link a storage implementation library (it also checks every dependency list).
   - `mobile-audit` (`logos-sdk-common`'s `tools/libaudit.py`): run while installing the Android runtime libraries (`logos-runtime-android-{x86_64,arm64}`, which are checks where Android outputs exist) and by the `build-ios-runtime` app, which is not a check. It enforces exact symbol export lists, dynamic links to platform libraries only (Android: libc, libm, libdl, liblog; iOS: libSystem, libc++), 16 KiB Android page alignment, and zero `dlopen`/`dlsym`/`fork`/`exec*` references.
-  - Per-suite flake checks `<suite>-{orc,refc,orc-release}`, plus `-asan`, `-tsan` and `-msan` on Linux. The same runs exist as nimble tasks: `test`, `test_refc`, `test_release` (orc with `-d:release`), `test_asan`, `test_tsan`, `test_msan`.
+  - Per-suite flake checks `<suite>-{orc,orc-release}`, plus `-asan`, `-tsan` and `-msan` on Linux, and `<suite>-kit-refc` for the suites that load modules: an ORC host with its modules built with `refc`. The first ones exist as nimble tasks too: `test`, `test_release` (orc with `-d:release`), `test_asan`, `test_tsan`, `test_msan`.
 
 ### Deep-Dive Documentation Index
 

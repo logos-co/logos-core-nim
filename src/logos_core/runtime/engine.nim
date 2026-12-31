@@ -4327,16 +4327,14 @@ const LostAnswer = "the Module Loader's answer was lost and could not be resolve
 proc teardownDone(st: State, x: Inst) {.gcsafe.}
 proc cleanupFailed(st: State, x: Inst, reason: string) {.gcsafe.}
 func erases(st: State, mode: RouteMode): bool =
-  ## [DECISIONS G277] Whether the participants of a path of this kind erase
-  ## marked payloads: the Runtime and its served endpoint do on every local
-  ## kind in an orc or arc build, and on none under refc (`ChannelsMove`). A
-  ## remote kind, when one exists, starts without. No define or configuration
-  ## turns the refusal off; the test hook only adds kinds to refuse. A Module
-  ## Host is one of the participants: it erases at its own sites
-  ## (`host/endpoint`, `host/consumer`), and a refc host refuses its own part
-  ## (`host/main.initialize`, `host/consumer.materialize`), so a hosted end
-  ## does not change the answer.
-  result = ChannelsMove and mode in {rmDirect, rmLocalTransport}
+  ## [DECISIONS G277, G1503] Whether the participants of a path of this kind
+  ## erase marked payloads: the Runtime and its served endpoint do on every
+  ## local kind. A remote kind, when one exists, starts without. No define or
+  ## configuration turns the refusal off; the test hook only adds kinds to
+  ## refuse. A Module Host is one of the participants: it erases at its own
+  ## sites (`host/endpoint`, `host/consumer`), so a hosted end does not change
+  ## the answer.
+  result = mode in {rmDirect, rmLocalTransport}
   when defined(lcnTestHooks):
     if mode in st.erasureMissing:
       result = false

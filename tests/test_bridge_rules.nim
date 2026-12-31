@@ -530,18 +530,14 @@ suite "app bridge: the rules in one Runtime (DECISIONS G1422)":
     var h = w.handleOf(r, meterAll)
     check h.codeOf == ecOk
     let l = w.opens(post)
-    when ChannelsMove:
-      check l.code == ecOk
-      var g = w.handleOf(l, post, ledgerSchema)
-      check g.subscribes("ledger.posted_event") == ecOk
-      check invoke(addr g, LedgerPostRequest(key: "k", amount: 3)).isOk
-      check arrive(1)
-      let probe = invoke(addr g, LedgerProbeRequest(channel: 1))
-      check probe.isErr and probe.error.code == ecNotAuthorised
-      g.release()
-    else:
-      # [DECISIONS G277] The ledger has marked payloads, and a refc build refuses their routes.
-      check l.code == ecModule and l.message == MarkedUnsupported
+    check l.code == ecOk
+    var g = w.handleOf(l, post, ledgerSchema)
+    check g.subscribes("ledger.posted_event") == ecOk
+    check invoke(addr g, LedgerPostRequest(key: "k", amount: 3)).isOk
+    check arrive(1)
+    let probe = invoke(addr g, LedgerProbeRequest(channel: 1))
+    check probe.isErr and probe.error.code == ecNotAuthorised
+    g.release()
     # The whole contract, though the meter's binding has all of its own.
     check w.opens(bound("ledger=x", ledgerDescription)).code == ecNotAuthorised
     h.release()

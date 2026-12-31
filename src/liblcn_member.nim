@@ -22,6 +22,7 @@ when not (defined(posix) or defined(windows)):
 
 {.push raises: [].}
 
+import logos_core/orconly
 import logos_sdk_common/base/libvisibility
 import logos_sdk_common/base/hostsignals # before anything that imports chronos
 import logos_sdk_common/abi/cstatus

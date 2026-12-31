@@ -1,7 +1,9 @@
 ## Builds a child program for a suite once per test process, with this build's
-## memory manager, mode and sanitizer (the `kitbuild.nim` variant), so the
-## child always runs under the suite's sanitizer (`peerbuild.nim`,
-## `modulehostbuild.nim`; Tier 4b step 4b-3 plan §4.1).
+## mode and sanitizer (the `kitbuild.nim` variant), so the child always runs
+## under the suite's sanitizer (`peerbuild.nim`, `modulehostbuild.nim`; Tier 4b
+## step 4b-3 plan §4.1), and under orc whatever the suite's manager is: core's
+## programs take no other ([IMPL-DECISION G1503]), and a module repository's
+## suite may be a refc build.
 ##
 ## [DECISIONS G459] An installed helper of core's package: the suite's files and
 ## the child's output are the suite's repository's, the current directory, as in
@@ -44,15 +46,11 @@ template coreSrcDir*(): string =
   coreDirAt(coreSrcBuilt)
 
 proc buildChild*(
-    source, name, subdir: string,
-    defines: seq[string] = @[],
-    mm = kitMm,
-    extra: seq[string] = @[],
+    source, name, subdir: string, defines: seq[string] = @[], extra: seq[string] = @[]
 ): string =
   ## `source` (relative to the suite's repository, the current directory, or
   ## absolute) as `build/<subdir>/<variant>/<name>` under the current directory,
-  ## never inside an installed package; `mm` another memory manager than the
-  ## suite's (give it its own `subdir`); `extra` more compiler switches (the C
+  ## never inside an installed package; `extra` more compiler switches (the C
   ## test host's `--noMain`, DECISIONS G1125). A source that no configuration file
   ## covers, in an installed package, gets this build's search paths
   ## (`hostPathArgs`, DECISIONS G435).
@@ -72,7 +70,7 @@ proc buildChild*(
       dir / (name & ".tmp-" & $getCurrentProcessId() & ".exe")
     else:
       exe & ".tmp-" & $getCurrentProcessId()
-  var args = @[getCurrentCompilerExe(), "c", "--hints:off", "--mm:" & mm]
+  var args = @[getCurrentCompilerExe(), "c", "--hints:off", "--mm:orc"]
   when defined(release):
     args.add("-d:release")
   when kitSanitizer.len > 0:

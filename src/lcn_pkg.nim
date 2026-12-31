@@ -29,7 +29,7 @@ import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/crypto/blake3
 import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/[accept, surface]
-import ./logos_core/coredumps
+import ./logos_core/[coredumps, orconly]
 from ./logos_core/durable import createPrivateFile
 import ./logos_core/package/[lgx, records]
 import ./logos_core/permissions

@@ -10,12 +10,30 @@
 ## [DECISIONS G459] An installed helper of core's package since X0.5: the library's source is
 ## core's own, from `coreSrcDir`, and it is built under the working directory's `build/`, the
 ## suite's repository's, never inside an installed package.
+##
+## [IMPL-DECISION G1503] It is core's own module, so it is built as core is: by this build's
+## compiler and with no switch of `LCN_KIT_SWITCHES`, which give a check's other modules another
+## compiler or memory manager.
 
 import std/os
 import logos_sdk/testing/kitbuild
 from ./childbuild import coreSrcDir
 
 export kitbuild
+
+template asCore(build: untyped): string =
+  ## The library that `build` makes, without the environment's compiler and switches for modules.
+  const names = ["LCN_KIT_NIM", "LCN_KIT_SWITCHES"]
+  var kept: array[names.len, string]
+  for i, name in names:
+    kept[i] = getEnv(name)
+    delEnv(name)
+  try:
+    build
+  finally:
+    for i, name in names:
+      if kept[i].len > 0:
+        putEnv(name, kept[i])
 
 var built: string
 
@@ -41,16 +59,18 @@ proc pmLibrary*(): string =
     if given.len > 0 and fileExists(given):
       absolutePath(given)
     else:
-      buildKitLibraryIn(
-        KitTree(
-          sources: @[coreSrcDir],
-          generated: @[coreSrcDir / "logos_core" / "pm"],
-          build: absolutePath("build" / dir),
-        ),
-        "logos_package_manager.nim",
-        "logos_package_manager",
-        exports = "logos_package_manager",
-        defines = hooks & trace,
+      asCore(
+        buildKitLibraryIn(
+          KitTree(
+            sources: @[coreSrcDir],
+            generated: @[coreSrcDir / "logos_core" / "pm"],
+            build: absolutePath("build" / dir),
+          ),
+          "logos_package_manager.nim",
+          "logos_package_manager",
+          exports = "logos_package_manager",
+          defines = hooks & trace,
+        )
       )
   built
 
@@ -67,15 +87,17 @@ proc pmLibraryRebuilt*(): string =
       @["lcnTestHooks"]
     else:
       @[]
-  rebuilt = buildKitLibraryIn(
-    KitTree(
-      sources: @[coreSrcDir],
-      generated: @[coreSrcDir / "logos_core" / "pm"],
-      build: absolutePath("build" / "pm-lib-b"),
-    ),
-    "logos_package_manager.nim",
-    "logos_package_manager_b",
-    exports = "logos_package_manager",
-    defines = hooks,
+  rebuilt = asCore(
+    buildKitLibraryIn(
+      KitTree(
+        sources: @[coreSrcDir],
+        generated: @[coreSrcDir / "logos_core" / "pm"],
+        build: absolutePath("build" / "pm-lib-b"),
+      ),
+      "logos_package_manager.nim",
+      "logos_package_manager_b",
+      exports = "logos_package_manager",
+      defines = hooks,
+    )
   )
   rebuilt

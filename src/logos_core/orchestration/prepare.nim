@@ -484,9 +484,7 @@ proc methodRoot*(set: ContractSet, methodName: string): Result[Digest, string] =
   ## has no such method, when a payload of the method is marked (`MarkedText`:
   ## a preparation request is deployment configuration), or when the method
   ## names no declaration. `test_orchestration` checks the marked refusal on a
-  ## contract of its own. No fixture a Runtime serves can reach it in a refc
-  ## build, which refuses every route to a contract that marks a payload
-  ## (DECISIONS G277).
+  ## contract of its own.
   ## [IMPL-DECISION G1425] A method of an interface that the contract implements
   ## is refused too: a route to the contract does not carry it, and a route to
   ## the interface is one that the deployment has to name, here and in its rules.

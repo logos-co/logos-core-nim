@@ -129,9 +129,6 @@ task test, "Run every test suite under --mm:orc":
 task test_release, "Run every test suite under --mm:orc -d:release":
   runSuites("--mm:orc -d:release", "orc-release")
 
-task test_refc, "Run every test suite under --mm:refc":
-  runSuites("--mm:refc", "refc")
-
 # The sanitizer switches are in config.nims, their run-time defaults in
 # tests/support/sanitizers.c.
 task test_asan, "Run every test suite under AddressSanitizer and UBSan":

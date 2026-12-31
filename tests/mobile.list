@@ -58,6 +58,7 @@ android,ios test_module_host skip tests logos-module-host itself, a program the 
 android,ios test_module_host_c skip tests the C host program on liblcn_member, which the host's C compiler and nim build and the suite starts
 android,ios test_observe run
 android,ios test_observe_ca run
+android,ios test_orc_only skip compiles core's programs and libraries with the host's nim, which must refuse refc and arc
 android,ios test_orch_policy run
 android,ios test_orchestration run
 android,ios test_orchestration_host run

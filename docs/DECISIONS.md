@@ -6400,6 +6400,31 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_remote_routes` takes 12 MiB out in pieces of 8 KiB, and keeps another queue long, and counts the
   bytes that were moved.
 - **Status:** built 2027-01-01, for `v0.7.0`.
+### G1503 — Core is compiled with ORC only
+- **Kind:** IMPL, decided by the owner 2026-12-31 · **Amends** G277, G123 and R5
+- **What was wrong:** core had a refc build that nothing ships. It cost 110 of its 691 checks on Linux. It refused
+  marked payloads in three places of its own (G277), and paired a refc host with refc modules. The pairing that
+  exists, an ORC host with a refc module, had two suites.
+- **Decision:**
+  - **ORC only.** Each program and library of core refuses another memory manager when it is compiled
+    (`logos_core/orconly`), arc too: nothing builds with it. logosd's import the same file.
+  - **Modules choose.** A module may use refc or ORC, and so may a host app that embeds the built library
+    `liblogos_runtime`. Neither compiles core.
+  - **What takes the place of the refc runs:** the 29 suites that load modules run once more with an ORC host and
+    their modules built with refc, as `<suite>-kit-refc`. They keep the CI group `refc`. The switches come from
+    `LCN_KIT_SWITCHES`. Core's own module, the Package Manager, is built without them, by this build's compiler.
+    `nix/core.nix` names the suites that are left out, with the reason; a new one that loads a library joins by
+    itself. No sanitizer runs, since a refc library is built without one (G342).
+  - **Tests of other repositories** that compile core are ORC programs from their next relock on. `buildChild` builds
+    core's programs with ORC whatever the suite uses.
+  - **G277's refusals** in the Runtime and the Module Host are removed with their cases. The refusal of a path kind
+    without erasure stays, and the test hook that stands for one keeps IFC-0578 and IFC-0579 covered.
+- **What does not change:** nothing that the garbage collector owns crosses threads. Many comments explain such a
+  shape by refc. They are no leave to undo it: under ORC a reference count that two threads change is a race as well.
+- **Open:** whether a refc module, or a refc host app, erases its own copies of a marked payload (G277). The free scan
+  cannot tell: it does not see what a refc heap releases, so `test_wipe_routes` W-3 skips with refc modules.
+- **Tests:** `test_orc_only`, and the `-kit-refc` checks.
+- **Status:** built 2026-12-31.
 
 ### G1420 — One file says what an app's bridge module needs
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME Appendix A.1, l.4283 (an application's code runs as an admitted
@@ -6998,6 +7023,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   part 4b-3b.1, hosted ends in 4b-3b.2, the build condition after the Fable check). The claim scope,
   orc builds only, accepted by the owner 2026-11-15 "for now" (R5); erasure under refc stays open and
   is not planned. `test_wipe_routes` W-10, `test_hosted_routes` C-10.
+- **Amended by G1503:** the Runtime and the Module Host have no refc build any more, so the build
+  condition and its three refusals are gone. What stays open is the module's part: a refc module that
+  passes a marked payload through a Nim channel leaves an unerased copy.
 - **The remote profiles** (re-pin P4d; RUNTIME l.1808, l.2939; TRANSPORT l.1188-1189): `logos.remote.tls-tcp`
   and `logos.remote.quic` carry no marked payload. A route on either whose permitted method scope,
   after authority narrows it (RG-6), includes a method whose request or response is marked is refused
@@ -24608,6 +24636,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1500 | `logosctl module start` ends with 4 when the module does not run | IMPL | 6 |
 | G1528 | On Windows the Runtime survives a remote process that ends with an error code | IMPL | 6 |
 | G1530 | A long queue to a remote process does not hold up the others | IMPL | 6 |
+| G1503 | Core is compiled with ORC only | IMPL (decided by the owner) | 6 |
 
 ---
 

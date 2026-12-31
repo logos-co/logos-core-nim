@@ -3,8 +3,9 @@ name: CI
 # What runs when (G1475): .github/ci-matrix.json lists every job once, in one of two levels. `push` runs for
 # each push to master and each pull request: every suite in the main mode (orc) on Linux x86_64, macOS and
 # Windows, the lints, the spec gates, the lock check and what only the Nimble path can test. `nightly`
-# runs at night on master's newest commit, unless a nightly has finished on it: refc, the release
-# build, the sanitizers, Linux aarch64 and the Nimble path's suites. `full` is both, on demand:
+# runs at night on master's newest commit, unless a nightly has finished on it: refc (an orc host
+# with modules built with refc, G1503), the release build, the sanitizers, Linux aarch64 and the Nimble
+# path's suites. `full` is both, on demand:
 #   gh workflow run ci.yml -f level=full        (also -f kind=nix|nimble|windows, -f group=tsan)
 # The job `plan` picks the jobs (tools/ci/plan.py). The job `complete (<level>)` is green only when each
 # kind of job that was planned ended well, so look for it, not for the run's colour: GitHub counts a
@@ -21,7 +22,7 @@ name: CI
 # timeout-minutes count from when it starts.
 # The times behind the counts and limits: test_lcn_call takes 80 and 73 minutes under asan and msan
 # (0a459c9); test_package_selection an estimated 153 under asan and 111 under tsan (f1f4a70), which
-# more shards do not shorten; a refc shard of three took 88.6 minutes on x86_64 (e35ac5bf).
+# more shards do not shorten.
 
 on:
   pull_request:
@@ -43,7 +44,7 @@ on:
         options: [all, nix, nimble, windows]
         default: all
       group:
-        description: Only this group (orc-spec, refc, orc-release, asan, tsan, msan, live, test, test_refc, probes)
+        description: Only this group (orc-spec, refc, orc-release, asan, tsan, msan, live, test, probes)
         type: string
         default: ""
 
@@ -164,19 +165,13 @@ jobs:
           echo "head of $label: exit $headRc; tail: exit $tailRc"
           [ "$headRc" = 0 ] && [ "$tailRc" = 0 ]
 
-  # One job per OS, Nimble test task and shard of the suites (`LCN_SHARD`, logos_core.nimble). Both
-  # tasks in one Linux job passed 60 minutes on 2026-11-13 (orc 27 min, then refc); one job per task
-  # took 49 and 51 minutes on 18b7867, almost all of it compiling suites one after another. Linux
-  # ran three shards from dc2e7ef (2026-11-16), where its test_refc shards of two took 66 and 69
-  # minutes, and macOS two (44 and 46). On c4f5993c (2026-12-17, run 50006629768) Linux test_refc
-  # 1/3 was cancelled at 90 minutes with 31 of its 35 suites done, and macOS test_refc 1/2 took 86:
-  # the task's suites took 191 minutes in all on ca0fd4d0 (135 on dc2e7ef), and one shard 39
-  # minutes on one run and 74 on the next. Linux now runs five shards and macOS three, which on
-  # those two runs' suite times come to at least 54 (the cut run lacks three suites) and 53 to 59
-  # minutes of suites; more shards, not a longer limit, since the suites keep growing.
+  # One job per OS, Nimble test task and shard of the suites (`LCN_SHARD`, logos_core.nimble), almost
+  # all of it compiling suites one after another: 191 minutes in all on ca0fd4d0 (135 on dc2e7ef),
+  # and one shard 39 minutes on one run and 74 on the next. Linux runs five shards and macOS three;
+  # more shards, not a longer limit, since the suites keep growing.
   # The Nimble path from the same checkout, so it cannot rot (R2). `live` runs for each push: the lock,
   # the installs, and the cases that only this path can test, since a Nix build runs in a sandbox of
-  # its own. The groups `test` and `test_refc` are all suites, which the Nix jobs run too.
+  # its own. The group `test` is all suites, which the Nix jobs run too.
   nimble:
     needs: plan
     if: ${{ needs.plan.outputs.nimble != '[]' }}
@@ -298,7 +293,7 @@ jobs:
   # toolchain is nim-lang.org's Nim 2.2.14 and its MinGW-w64 gcc 11.1.0, pinned by SHA-256 in the
   # script and checked after a cache hit as after a download. No nasm: nothing on Windows
   # assembles with it (BLAKE3's assembly goes through gcc; BoringSSL builds without assembly
-  # there, 5-2). orc only: refc is covered on Linux and macOS (G123 as revised). The probes
+  # there, 5-2). Modules built with refc are covered on Linux and macOS (G123 as revised). The probes
   # (tools/winprobe, G107) run beside the suites on windows-2025 and alone on windows-2022, and
   # compare their facts with the committed ones for that build; they never fail the job. The leg
   # blocks since a run on master was green (44452740346 on 152fd1f; 5-4c, G123 as revised).

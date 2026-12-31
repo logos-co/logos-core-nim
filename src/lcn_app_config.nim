@@ -7,7 +7,7 @@ import std/[parseopt, sequtils, strutils]
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/codegen/descnames
-import ./logos_core/[coredumps, version]
+import ./logos_core/[coredumps, orconly, version]
 import ./logos_core/orchestration/bridgeneeds
 import ./logos_core/runtime/host_config_types
 

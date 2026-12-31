@@ -1002,7 +1002,8 @@ let
       '';
 
       checks =
-        t.suiteChecks {
+        # [DECISIONS G1503] Core is compiled with orc only, so no suite has a refc run.
+        lib.filterAttrs (name: _: !(lib.hasSuffix "-refc" name)) (t.suiteChecks {
           inherit nimDerivation;
           src = tree.nimSources;
           files = testFiles;
@@ -1014,7 +1015,8 @@ let
               LCN_TLS_PEER_PYTHON = "${tlsPeerPython}/bin/python3";
               LCN_TLS_PEER_OPENSSL = "${pkgs.openssl.bin}/bin/openssl";
             };
-        }
+        })
+        // refcModuleChecks nimDerivation
         // t.lintChecks {
           src = tree.nimSources;
           code = [
@@ -1060,6 +1062,51 @@ let
     {
       inherit packages apps checks;
     };
+
+  # [DECISIONS G1503] The product's pairing with a refc module: each suite that loads module
+  # libraries, with an orc Runtime and Module Host and its modules built with refc
+  # (`LCN_KIT_SWITCHES`, `testing/kitbuild`: a switch it repeats wins). The names end in `-refc`,
+  # so they are the CI group `refc`. A new suite that loads a library is in
+  # `nix/msan-dlopen-suites.json` and so joins by itself. Left out:
+  refcModuleSkips = {
+    test_host_orchestrator = "loads core's own library only";
+    test_host_tutorial = "builds its modules by the guide's own commands";
+    test_kit_mixed = "its orc run has a refc module already";
+    test_windows_profile = "for Windows only";
+    # The C form of a suite here: the same modules and cases, by another host program.
+    test_hosted_c = "test_hosted";
+    test_hosted_routes_c = "test_hosted_routes";
+    test_module_host_c = "test_module_host";
+    test_sandbox_c = "test_sandbox";
+  };
+  refcModuleChecks =
+    nimDerivation:
+    let
+      loading = sdk.lib.dlopenSuitesIn tree.root;
+      gone = lib.subtractLists loading (builtins.attrNames refcModuleSkips);
+    in
+    assert lib.assertMsg (gone == [ ])
+      "refcModuleSkips names what loads no library: ${lib.concatStringsSep ", " gone}";
+    lib.listToAttrs (
+      map (
+        suite:
+        lib.nameValuePair "${suite}-kit-refc" (nimDerivation {
+          name = "${suite}-kit-refc";
+          src = tree.nimSources;
+          # `refckit` is imported into each of these libraries and compiles under refc only. The
+          # variant's directory (`-sw`) shows that a library was built with the switches at all.
+          buildPhase = ''
+            runHook preBuild
+            export LCN_KIT_SWITCHES="--mm:refc --import:$PWD/${tree.tests}/support/refckit"
+            nim c -r --mm:orc --outdir:build ${tree.tests}/${suite}.nim
+            libs=$(find build -path '*-sw*/lib*' \( -name '*.so' -o -name '*.dylib' \))
+            [ -n "$libs" ] || { echo "${suite}-kit-refc: no refc module was built" >&2; exit 1; }
+            echo "${suite}-kit-refc: refc modules:" $libs
+            runHook postBuild
+          '';
+        })
+      ) (lib.subtractLists (builtins.attrNames refcModuleSkips) loading)
+    );
 
   # [DECISIONS G341] The test kit libraries built with the switches the node's libraries build
   # with (`LCN_KIT_SWITCHES`, `testing/kitbuild`), on this toolchain. Under each set, refc

@@ -439,11 +439,6 @@ proc initialize(life: var Lifecycle, m: LcnCarrierInit) =
   # rules; every other hosted module is refused them, as before.
   let b = completeProbe(code, probeCode(code, m.module), m.system.isSome).valueOr:
     refuse(error, P.Bind)
-  when not ChannelsMove:
-    # [DECISIONS G277] A refc host carries no marked payload: a provider that
-    # exposes a contract marking one is refused before `_MODULE_init`.
-    if b.provider and b.contracts.marksPayloads:
-      refuse(loaderError(lecRealizationFailed, MarkedUnsupportedByHost), P.Bind)
   checkLive(m.live, b[]).isOkOr:
     refuse(error, P.Bind)
   if b.provider:

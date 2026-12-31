@@ -2321,13 +2321,6 @@ proc materialize*(
   let input = view(schema, schemaLen)
   let set = acceptSchemaResponse(input, AcceptOptions(system: true)).valueOr:
     return status(ecInvalidParams, "invalid construction input: " & error)
-  when not ChannelsMove:
-    # [DECISIONS G277] A refc host carries no marked payload: a route whose
-    # selected contract marks one fails here, before the Runtime is asked,
-    # as the Runtime's own refusal would (`engine.erases`). [G1425] The selected
-    # contract is the set's primary; the route carries no interface it implements.
-    if set.primary.marksPayloads:
-      return status(ecModule, MarkedUnsupported)
   let m =
     if remoteHandle.isSome:
       nil

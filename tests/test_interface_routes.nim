@@ -42,7 +42,6 @@ import ../src/logos_core/transport/io/peercred
 import ../src/logos_core/testing/shortdir
 import logos_sdk_common/abi/types
 import logos_sdk_common/base/hex
-from logos_sdk_common/base/wipe import ChannelsMove
 import logos_sdk_common/cbor
 import logos_sdk_common/codegen/common_types
 import logos_sdk_common/commitment
@@ -538,7 +537,7 @@ suite "run.interface_routes: a rule on an interface holds however its provider i
 
   for who in [direct, transported]:
     test "[IMPL-DECISION G1425] [IMPL-DECISION G277] " & $who &
-      ": a method that an interface marks leaves the route to the module's contract as it is, in a refc build too, which refuses the interface's":
+      ": a method that an interface marks leaves the route to the module's contract as it is, and the interface's route carries it":
       var w = world(who, noticeRoot, sealRoot, allowed)
       var s = w.open(
         w.routeTo("own", w.providers[1], noticeRoot).expect("a route"),
@@ -551,12 +550,9 @@ suite "run.interface_routes: a rule on an interface holds however its provider i
       check noticeCalls.load == 1
       s.close()
       let r = w.routeTo("interface", w.providers[1], sealRoot)
-      when ChannelsMove:
-        var i = w.open(r.expect("a route"), NoticeModule, notice)
-        check i.call("take") == ecOk
-        i.close()
-      else:
-        check r.codeOf == ecModule
+      var i = w.open(r.expect("a route"), NoticeModule, notice)
+      check i.call("take") == ecOk
+      i.close()
       w.down()
 
   for who in [enrolled, stranger]:

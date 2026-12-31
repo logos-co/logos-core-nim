@@ -1660,9 +1660,7 @@ lcn_orchestrator.override = {
     (IF l.3905), and finds the method: a method the projection lacks is `failed MODULE_ERROR`, "no such
     method"; a method whose payloads are marked is refused with its own text, "the method's payloads
     are marked, and a preparation request is deployment configuration", since a marked payload obliges
-    every holder to erase its copies (IF §1.4.1). In a refc build a contract that marks any payload is
-    never routed (G277), so `establish_route` refuses every preparation of such a module, `failed
-    MODULE_ERROR`, "marked payloads are not supported on this path". It then establishes a route of its own (one provider,
+    every holder to erase its copies (IF §1.4.1). It then establishes a route of its own (one provider,
     cardinality `single`, access to that method only, a fresh `lprep-` request key), materializes it,
     calls with the entry's deadline or the time left in the request's bound, whichever is shorter, and
     closes the route when the call ends. Nothing is kept between requests.

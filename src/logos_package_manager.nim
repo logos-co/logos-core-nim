@@ -4,4 +4,5 @@
 ## compiled against, and the Module Host loads it under the host configuration's
 ## `package_manager` mark. docs/PACKAGE-MANAGER.md §6.
 
+import logos_core/orconly
 import logos_core/pm/facade

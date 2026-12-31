@@ -40,7 +40,7 @@ ONCE = {
     "probes": ("windows", {"windows-2025": "push", "windows-2022": "nightly"}),
 }
 # The groups that the jobs know; the Nix job compares its own with flake.nix.
-GROUPS = {"nimble": ("live", "test", "test_refc"), "windows": ("test", "probes")}
+GROUPS = {"nimble": ("live", "test"), "windows": ("test", "probes")}
 
 
 def load():

@@ -5,6 +5,7 @@
 ## linked (`host/main.runHost`); core dumps are settled first, inside
 ## `hostStart` (G795).
 
+import logos_core/orconly
 import logos_core/host/main
 import logos_core/utf8codepage
 

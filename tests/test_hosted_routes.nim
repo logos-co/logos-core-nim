@@ -38,7 +38,7 @@ when defined(posix) or defined(windows):
   import logos_sdk_common/abi/types
   import logos_sdk_common/base/clock
   from logos_sdk_common/base/entry import lcnCallback
-  from logos_sdk_common/base/wipe import ChannelsMove, MarkedUnsupported
+  from logos_sdk_common/base/wipe import MarkedUnsupported
   import logos_sdk_common/cbor
   import logos_sdk_common/commitment
   import logos_sdk_common/crypto/blake3
@@ -2573,11 +2573,10 @@ when defined(posix) or defined(windows):
       e.finish()
       check noHostLeft()
 
-    test "[IMPL-DECISION G244] [IMPL-DECISION G277] C-10 a route with a hosted end to a contract that marks a payload is made (G244 lifted, step 4b-3b); on a path kind without erasure, and in a refc build, it is refused MODULE_ERROR before readiness, as a direct one, and the host keeps no material":
+    test "[IMPL-DECISION G244] [IMPL-DECISION G277] C-10 a route with a hosted end to a contract that marks a payload is made (G244 lifted, step 4b-3b); on a path kind without erasure it is refused MODULE_ERROR before readiness, as a direct one, and the host keeps no material":
       # [SPEC INTERFACE l.368] The host erases marked payloads (step 4b-3b),
       # so a route with a hosted end is made; `erasureMissing` stands for a
-      # path kind without erasure, refused in `establish_route`. A refc build
-      # refuses every marked route itself (`ChannelsMove`), with no hook.
+      # path kind without erasure, refused in `establish_route`.
       var cfg = hosted()
       cfg.statics.add(checkStaticRegistration("vault", vaultTable()).tryGet)
       var c = cfg.serving()
@@ -2592,22 +2591,18 @@ when defined(posix) or defined(windows):
         "v",
       )
       check e.started(consumerRecord(), "c").state == msReady
-      when ChannelsMove:
-        let made = c.run("rc establish_route " & hexOf(establishReq("k", vaultRoot)))
-        check codeIn(made) == Opt.some(ecOk)
-        check e.setErasureMissingForTests({rmLocalTransport}).isOk
+      let made = c.run("rc establish_route " & hexOf(establishReq("k", vaultRoot)))
+      check codeIn(made) == Opt.some(ecOk)
+      check e.setErasureMissingForTests({rmLocalTransport}).isOk
       let line = c.run("rc establish_route " & hexOf(establishReq("k2", vaultRoot)))
       check codeIn(line) == Opt.some(ecModule)
       check MarkedUnsupported in line
-      when ChannelsMove:
-        check e.setErasureMissingForTests({}).isOk
-        check e.routes().len == 1
-      else:
-        check e.routes().len == 0
+      check e.setErasureMissingForTests({}).isOk
+      check e.routes().len == 1
       e.finish()
       check noHostLeft()
 
-    test "[IMPL-DECISION G1425] [IMPL-DECISION G277] C-10b a hosted consumer uses the route to a module's contract though an interface of that module marks a payload; a refc build refuses the interface's route only":
+    test "[IMPL-DECISION G1425] [IMPL-DECISION G277] C-10b a hosted consumer uses the route to a module's contract though an interface of that module marks a payload, and the interface's route too":
       var cfg = hosted()
       cfg.statics.add(checkStaticRegistration("notice", noticeTable()).tryGet)
       var c = cfg.serving()
@@ -2629,7 +2624,7 @@ when defined(posix) or defined(windows):
         check noticeCalls.load == 1
         check codeIn(c.run("release 0")) == Opt.some(ecOk)
       let other = c.run("rc establish_route " & hexOf(establishReq("k2", sealRoot)))
-      check codeIn(other) == Opt.some(when ChannelsMove: ecOk else: ecModule)
+      check codeIn(other) == Opt.some(ecOk)
       e.finish()
       check noHostLeft()
 

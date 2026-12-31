@@ -13,9 +13,9 @@
 ## not checked, and every other check runs. The module keeps what it stores
 ## outside the Nim heap: its own copies are its own (INTERFACE l.368, l.379).
 ##
-## [DECISIONS G277] A refc build routes no marked contract: there, the cases
-## that need a marked route are skipped, and W-10 checks the refusal on the
-## product paths, with no test hook. W-3's half in an audit host is here too.
+## W-10 checks the refusal of a marked contract on a path kind without erasure
+## (DECISIONS G277), for which a test hook stands. W-3's half in an audit host
+## is here too.
 
 import
   std/[
@@ -153,6 +153,9 @@ proc patterns(): seq[seq[byte]] =
     result.add(r)
 
 let scans = wipeAuditScans()
+let refcModules = "--mm:refc" in getEnv("LCN_KIT_SWITCHES")
+  ## [DECISIONS G1503] A `-kit-refc` check: the scan does not see what a refc module's heap
+  ## releases, so W-3, whose copy is the module's own, has nothing to find.
 
 proc found(p: pointer, n: int): int {.gcsafe.} =
   ## The patterns in a live region of `n` bytes, as the scan counts them,
@@ -377,18 +380,15 @@ suite "wipe: a direct route (W-4)":
     leftover()
 
   test "[IFC-0575] [IFC-0580] every method and rejection of a marked contract on a direct route leaves no copy of the canary or its value roots, and no diagnostic, record or file holds them":
-    when ChannelsMove:
-      let (e, orch) = ready(wipeConfig())
-      var h = orch.vaultHandle(e, Vault, "w4")
-      arm()
-      h.matrix()
-      h.release()
-      check e.absentFrom()
-      e.finish()
-      if scans:
-        check hits() == 0
-    else:
-      skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
+    let (e, orch) = ready(wipeConfig())
+    var h = orch.vaultHandle(e, Vault, "w4")
+    arm()
+    h.matrix()
+    h.release()
+    check e.absentFrom()
+    e.finish()
+    if scans:
+      check hits() == 0
 
   test "[IFC-0575] [IMPL-DECISION G276] a synchronous call that its route's end decides is TRANSPORT_ERROR, and what the provider gave is zeroed, a failure's text included":
     # The decision `routeCall` makes once the provider returned (RUNTIME
@@ -562,144 +562,125 @@ suite "wipe: generated code (W-8)":
       check hits() == 0
 
   test "[IFC-0577] the generated call helpers keep a marked request and response marked; a handler that keeps the request keeps it intact (INTERFACE l.379)":
-    when ChannelsMove:
-      let (e, orch) = ready(wipeConfig())
-      var h = orch.vaultHandle(e, Vault, "w8")
-      arm()
-      var rq = VaultStoreRequest(slot: uint32(Slot), secret: canary)
-      let s = invoke(addr h, rq)
-      wipeTyped(rq)
-      check s.isOk and s.get.stored
-      var held = vaultHolds(int(Slot))
-      check held == canary
-      wipe(held)
-      var f = invoke(addr h, VaultFetchRequest(slot: uint32(Slot)))
-      check f.isOk and f.get.secret == canary
-      wipeTyped(f)
-      var x = VaultExchangeRequest(slot: uint32(Slot), secret: canary)
-      var g = invoke(addr h, x)
-      wipeTyped(x)
-      check g.isOk and g.get.previous == canary
-      wipeTyped(g)
-      # A provider failure that holds the canary reaches this caller only.
-      var bad = VaultStoreRequest(slot: 3, secret: canary, note: Opt.some("echo"))
-      var failed = invoke(addr h, bad)
-      wipeTyped(bad)
-      check failed.isErr and failed.error.message.isSome and
-        finds(failed.error.message.get) == 1
-      wipeError(failed)
-      # Kept intact by the module: it answers for its own copies.
-      held = vaultHolds(int(Slot))
-      check held == canary
-      wipe(held)
-      h.release()
-      e.finish()
-      if scans:
-        check hits() == 0
-    else:
-      skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
+    let (e, orch) = ready(wipeConfig())
+    var h = orch.vaultHandle(e, Vault, "w8")
+    arm()
+    var rq = VaultStoreRequest(slot: uint32(Slot), secret: canary)
+    let s = invoke(addr h, rq)
+    wipeTyped(rq)
+    check s.isOk and s.get.stored
+    var held = vaultHolds(int(Slot))
+    check held == canary
+    wipe(held)
+    var f = invoke(addr h, VaultFetchRequest(slot: uint32(Slot)))
+    check f.isOk and f.get.secret == canary
+    wipeTyped(f)
+    var x = VaultExchangeRequest(slot: uint32(Slot), secret: canary)
+    var g = invoke(addr h, x)
+    wipeTyped(x)
+    check g.isOk and g.get.previous == canary
+    wipeTyped(g)
+    # A provider failure that holds the canary reaches this caller only.
+    var bad = VaultStoreRequest(slot: 3, secret: canary, note: Opt.some("echo"))
+    var failed = invoke(addr h, bad)
+    wipeTyped(bad)
+    check failed.isErr and failed.error.message.isSome and
+      finds(failed.error.message.get) == 1
+    wipeError(failed)
+    # Kept intact by the module: it answers for its own copies.
+    held = vaultHolds(int(Slot))
+    check held == canary
+    wipe(held)
+    h.release()
+    e.finish()
+    if scans:
+      check hits() == 0
 
   test "[IFC-0577] [IMPL-DECISION G339] the typed prepareInvoke over a wrapped handle erases a marked response once onDone returns":
-    when ChannelsMove:
-      let (e, orch) = ready(wipeConfig())
-      var h = orch.vaultHandle(e, Vault, "w8t")
-      arm()
-      var rq = VaultStoreRequest(slot: uint32(Slot), secret: canary)
-      let s = invoke(addr h, rq)
-      wipeTyped(rq)
-      check s.isOk and s.get.stored
-      let rh = wrapRoute(h).valueOr:
-        check false
-        return
-      typedFetched.store(0)
-      let c = rh.prepareInvoke(VaultFetchRequest(slot: uint32(Slot)), onTypedFetch).valueOr:
-        check false
-        return
-      c.submit()
-      check waitUntil(
-        proc(): bool =
-          typedFetched.load != 0
-      )
-      check typedFetched.load == 1 # the canary, decoded
-      check c.release().isOk
-      check rh.release().isOk
-      e.finish()
-      if scans:
-        check hits() == 0
-    else:
-      skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
+    let (e, orch) = ready(wipeConfig())
+    var h = orch.vaultHandle(e, Vault, "w8t")
+    arm()
+    var rq = VaultStoreRequest(slot: uint32(Slot), secret: canary)
+    let s = invoke(addr h, rq)
+    wipeTyped(rq)
+    check s.isOk and s.get.stored
+    let rh = wrapRoute(h).valueOr:
+      check false
+      return
+    typedFetched.store(0)
+    let c = rh.prepareInvoke(VaultFetchRequest(slot: uint32(Slot)), onTypedFetch).valueOr:
+      check false
+      return
+    c.submit()
+    check waitUntil(
+      proc(): bool =
+        typedFetched.load != 0
+    )
+    check typedFetched.load == 1 # the canary, decoded
+    check c.release().isOk
+    check rh.release().isOk
+    e.finish()
+    if scans:
+      check hits() == 0
 
   test "[IFC-0577] [IMPL-DECISION G276] the typed prepareInvoke erases a provider's failure text once onDone returns, and the copy it was checked in":
     # `store` marks its request, and a provider may echo it in its failure
     # (vault `echo`): neither the completion's checked status nor the failure
     # handed to onDone is released unzeroed.
-    when ChannelsMove:
-      let (e, orch) = ready(wipeConfig())
-      var h = orch.vaultHandle(e, Vault, "w8f")
-      arm()
-      let rh = wrapRoute(h).valueOr:
-        check false
-        return
-      typedRefused.store(0)
-      var rq =
-        VaultStoreRequest(slot: uint32(Slot), secret: canary, note: Opt.some("echo"))
-      let prepared = rh.prepareInvoke(rq, onTypedStore)
-      wipeTyped(rq)
-      let c = prepared.valueOr:
-        check false
-        return
-      c.submit()
-      check waitUntil(
-        proc(): bool =
-          typedRefused.load != 0
-      )
-      check typedRefused.load == 1 # the canary, in the failure's text
-      check c.release().isOk
-      check rh.release().isOk
-      e.finish()
-      if scans:
-        check hits() == 0
-    else:
-      skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
+    let (e, orch) = ready(wipeConfig())
+    var h = orch.vaultHandle(e, Vault, "w8f")
+    arm()
+    let rh = wrapRoute(h).valueOr:
+      check false
+      return
+    typedRefused.store(0)
+    var rq =
+      VaultStoreRequest(slot: uint32(Slot), secret: canary, note: Opt.some("echo"))
+    let prepared = rh.prepareInvoke(rq, onTypedStore)
+    wipeTyped(rq)
+    let c = prepared.valueOr:
+      check false
+      return
+    c.submit()
+    check waitUntil(
+      proc(): bool =
+        typedRefused.load != 0
+    )
+    check typedRefused.load == 1 # the canary, in the failure's text
+    check c.release().isOk
+    check rh.release().isOk
+    e.finish()
+    if scans:
+      check hits() == 0
 
 suite "wipe: G244 lifted (W-10)":
   teardown:
     disarmWipeAudit()
     leftover()
 
-  test "[IFC-0578] [IFC-0579] a contract that marks a payload is routed on every local path kind of an orc or arc build; on a kind without erasure, and on every kind of a refc build, it is refused MODULE_ERROR with no handle (DECISIONS G277)":
-    # [SPEC INTERFACE l.368-369] Under refc the refusal is the product's own
-    # (`ChannelsMove`); under orc and arc the hook stands for a kind without
-    # erasure.
+  test "[IFC-0578] [IFC-0579] a contract that marks a payload is routed on every local path kind; on a kind without erasure it is refused MODULE_ERROR with no handle (DECISIONS G277)":
+    # [SPEC INTERFACE l.368-369] The hook stands for a kind without erasure.
     let (e, orch) = ready(wipeConfig())
-    when ChannelsMove:
-      check orch.vaultRoute(e, Vault, "direct").code == ecOk
-      check e.setErasureMissingForTests({rmDirect}).isOk
+    check orch.vaultRoute(e, Vault, "direct").code == ecOk
+    check e.setErasureMissingForTests({rmDirect}).isOk
     let refused = orch.vaultRoute(e, Vault, "refused")
     check refused.code == ecModule
     check refused.message == MarkedUnsupported
     check refused.response.len == 0
-    when ChannelsMove:
-      check e.setErasureMissingForTests({}).isOk
-      check e.routes().len == 1
-    else:
-      check e.routes().len == 0
+    check e.setErasureMissingForTests({}).isOk
+    check e.routes().len == 1
     check e.view(Vault).tryGet.state == msReady
     e.finish()
     when defined(posix):
       let (t, torch) = ready(wipeConfig(transported = true))
-      when ChannelsMove:
-        check torch.vaultRoute(t, Vault, "transported").code == ecOk
-        check t.setErasureMissingForTests({rmLocalTransport}).isOk
+      check torch.vaultRoute(t, Vault, "transported").code == ecOk
+      check t.setErasureMissingForTests({rmLocalTransport}).isOk
       let no = torch.vaultRoute(t, Vault, "refused")
       check no.code == ecModule
       check no.message == MarkedUnsupported
       check no.response.len == 0
-      when ChannelsMove:
-        check t.setErasureMissingForTests({}).isOk
-        check t.routes().len == 1
-      else:
-        check t.routes().len == 0
+      check t.setErasureMissingForTests({}).isOk
+      check t.routes().len == 1
       t.finish()
 
 suite "wipe: a transported route (W-6)":
@@ -708,21 +689,18 @@ suite "wipe: a transported route (W-6)":
     leftover()
 
   test "[IFC-0575] [IFC-0576] every method and rejection of a marked contract on a local-transport route leaves no copy in the Runtime, its served endpoint or the caller's binding":
-    when ChannelsMove:
-      when defined(posix):
-        let (e, orch) = ready(wipeConfig(transported = true))
-        var h = orch.vaultHandle(e, Vault, "w6")
-        arm()
-        h.matrix()
-        h.release()
-        check e.absentFrom()
-        e.finish()
-        if scans:
-          check hits() == 0
-      else:
-        skip()
+    when defined(posix):
+      let (e, orch) = ready(wipeConfig(transported = true))
+      var h = orch.vaultHandle(e, Vault, "w6")
+      arm()
+      h.matrix()
+      h.release()
+      check e.absentFrom()
+      e.finish()
+      if scans:
+        check hits() == 0
     else:
-      skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
+      skip()
 
 # Retention (W-9) --------------------------------------------------------------------
 
@@ -826,40 +804,34 @@ suite "wipe: retention of a marked payload (W-9)":
     leftover()
 
   test "[IFC-0581] on a direct route a decision that retains a marked side refuses the call NOT_AUTHORISED before dispatch, recorded as sensitive-retention without a value root; an unmarked method keeps its root":
-    when ChannelsMove:
-      let (e, orch) = caReady()
+    let (e, orch) = caReady()
+    e.retention(orch)
+    # On a path kind without erasure the route is refused after its authority
+    # and contract checks, whatever the decision retains, and nothing is
+    # downgraded to ordinary handling (INTERFACE l.366-368; G277).
+    check e.setErasureMissingForTests({rmDirect}).isOk
+    for i, keep in [true, false]:
+      var rule = allow("establish")
+      rule.retainRequest = keep
+      rule.retainResponse = keep
+      setScript(rule)
+      let refused = orch.vaultRoute(e, Vault, "w9-" & $i)
+      check refused.code == ecModule
+      check refused.message == MarkedUnsupported
+    check e.setErasureMissingForTests({}).isOk
+    e.finish()
+    if scans:
+      check hits() == 0
+
+  test "[IFC-0581] the same on a local-transport route: the served endpoint admits through the same check":
+    when defined(posix):
+      let (e, orch) = caReady(transported = true)
       e.retention(orch)
-      # On a path kind without erasure the route is refused after its authority
-      # and contract checks, whatever the decision retains, and nothing is
-      # downgraded to ordinary handling (INTERFACE l.366-368; G277).
-      check e.setErasureMissingForTests({rmDirect}).isOk
-      for i, keep in [true, false]:
-        var rule = allow("establish")
-        rule.retainRequest = keep
-        rule.retainResponse = keep
-        setScript(rule)
-        let refused = orch.vaultRoute(e, Vault, "w9-" & $i)
-        check refused.code == ecModule
-        check refused.message == MarkedUnsupported
-      check e.setErasureMissingForTests({}).isOk
       e.finish()
       if scans:
         check hits() == 0
     else:
-      skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
-
-  test "[IFC-0581] the same on a local-transport route: the served endpoint admits through the same check":
-    when ChannelsMove:
-      when defined(posix):
-        let (e, orch) = caReady(transported = true)
-        e.retention(orch)
-        e.finish()
-        if scans:
-          check hits() == 0
-      else:
-        skip()
-    else:
-      skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
+      skip()
 
 # Asynchronous calls (W-5) -----------------------------------------------------------
 
@@ -1111,19 +1083,13 @@ suite "wipe: asynchronous calls (W-5)":
     leftover()
 
   test "[IFC-0576] [IFC-0575] a deferred provider's request stays intact until its execution is released, through a cancel and a timeout, and no copy is left once it is":
-    when ChannelsMove:
-      deferredCalls(transported = false)
-    else:
-      skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
+    deferredCalls(transported = false)
 
   test "[IFC-0576] [IFC-0575] the same through a local-transport route: a Cancel and a late Response":
-    when ChannelsMove:
-      when defined(posix):
-        deferredCalls(transported = true)
-      else:
-        skip()
+    when defined(posix):
+      deferredCalls(transported = true)
     else:
-      skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
+      skip()
 
   test "[IFC-0575] the serving loop alone: a provider's answer after its CANCELLED is discarded and leaves no copy":
     when defined(posix):
@@ -1445,32 +1411,6 @@ when defined(posix):
     checkpoint("materialize: " & m)
     codeIn(m) == Opt.some(ecOk)
 
-  proc refusedInit(e: Engine, r: ModuleRecord, instance: string): bool =
-    ## [DECISIONS G277] A provider a refc Module Host refuses at `init`: the
-    ## instance ends in error with the host's message.
-    discard e.create(r, instance).tryGet
-    discard e.start(instance)
-    let v = e.view(instance).tryGet
-    checkpoint(
-      "state " & $v.state & ": " & (if v.failure.isSome: v.failure.get.reason else: "")
-    )
-    v.state == msError and v.failure.isSome and
-      MarkedUnsupportedByHost in v.failure.get.reason
-
-  var refcHost: string
-
-  proc refcHostProgram(): string =
-    ## [DECISIONS G277] The Module Host built under refc, for a suite that is
-    ## not: the Runtime erases, the host refuses its own part.
-    if refcHost.len == 0:
-      refcHost = buildChild(
-        "src/logos_module_host.nim",
-        "logos-module-host",
-        "module-host-refc",
-        mm = "refc",
-      )
-    refcHost
-
   proc callVia(
       c: var Consumer, slot: int, meth: string, params: var seq[byte]
   ): string =
@@ -1615,223 +1555,157 @@ when defined(posix):
       leftover()
 
     test "[IFC-0575] [IFC-0576] [IFC-0580] W-7 every method, rejection and a Cancel on a route to a hosted provider leaves no copy in the audit host, the Runtime or the caller, no carrier frame holds one, and nor does the host's stderr":
-      when ChannelsMove:
-        let since = hostEnds().len
-        let cfg = hostedConfig()
-        let hold = cfg.stateOf("hv")
-        engineWork = cfg.workDir
-        vaultReset()
-        let e = fixtureEngine(cfg)
-        e.audited()
-        captureStderr()
-        traceAll()
-        check e.started(hostedVault(), HVault).state == msReady
-        let (_, orch) = e.startClient()
-        var h = orch.vaultHandle(e, HVault, "w7")
-        arm()
-        h.matrix(local = false)
-        h.heldCancel(hold)
-        h.release()
-        check noneTraced()
-        check e.absentFrom()
-        e.finish()
-        # Every host ended, and so wrote all it will, before the capture is read.
-        check graceful(since, 1)
-        check restoreStderr()
-        check noHostLeft()
-        if scans:
-          check hits() == 0
-      else:
-        skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
+      let since = hostEnds().len
+      let cfg = hostedConfig()
+      let hold = cfg.stateOf("hv")
+      engineWork = cfg.workDir
+      vaultReset()
+      let e = fixtureEngine(cfg)
+      e.audited()
+      captureStderr()
+      traceAll()
+      check e.started(hostedVault(), HVault).state == msReady
+      let (_, orch) = e.startClient()
+      var h = orch.vaultHandle(e, HVault, "w7")
+      arm()
+      h.matrix(local = false)
+      h.heldCancel(hold)
+      h.release()
+      check noneTraced()
+      check e.absentFrom()
+      e.finish()
+      # Every host ended, and so wrote all it will, before the capture is read.
+      check graceful(since, 1)
+      check restoreStderr()
+      check noHostLeft()
+      if scans:
+        check hits() == 0
 
     test "[IFC-0575] [IFC-0576] [IFC-0580] W-7 the same from a hosted consumer, to a provider the Runtime serves and to a hosted one: no copy in either host or the Runtime":
-      when ChannelsMove:
-        let since = hostEnds().len
-        var cfg = hostedConfig()
-        let hold = cfg.stateOf("hv")
-        let local = cfg.stateOf("v")
-        engineWork = cfg.workDir
-        vaultReset()
-        var c = cfg.serving()
-        let e = fixtureEngine(cfg)
-        e.audited()
-        captureStderr()
-        var record = vaultRecord()
-        record.stateAssignment = Opt.some("v")
-        traceAll()
-        check e.started(record, Vault).state == msReady
-        check e.started(hostedVault(), HVault).state == msReady
-        check e.started(hostedProbe(), HProbe).state == msReady
-        arm()
-        check c.routeVia(e, Vault, "local", 0)
-        c.probeMatrix(0, local)
-        writeFile(c.dir / "done", "") # the next Cancel's line is the first again
-        check c.routeVia(e, HVault, "hosted", 1)
-        c.probeMatrix(1, hold)
-        check noneTraced()
-        check e.absentFrom()
-        e.finish()
-        # Every host ended, and so wrote all it will, before the capture is read.
-        check graceful(since, 2)
-        check restoreStderr()
-        check noHostLeft()
-        if scans:
-          check hits() == 0
-      else:
-        skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
+      let since = hostEnds().len
+      var cfg = hostedConfig()
+      let hold = cfg.stateOf("hv")
+      let local = cfg.stateOf("v")
+      engineWork = cfg.workDir
+      vaultReset()
+      var c = cfg.serving()
+      let e = fixtureEngine(cfg)
+      e.audited()
+      captureStderr()
+      var record = vaultRecord()
+      record.stateAssignment = Opt.some("v")
+      traceAll()
+      check e.started(record, Vault).state == msReady
+      check e.started(hostedVault(), HVault).state == msReady
+      check e.started(hostedProbe(), HProbe).state == msReady
+      arm()
+      check c.routeVia(e, Vault, "local", 0)
+      c.probeMatrix(0, local)
+      writeFile(c.dir / "done", "") # the next Cancel's line is the first again
+      check c.routeVia(e, HVault, "hosted", 1)
+      c.probeMatrix(1, hold)
+      check noneTraced()
+      check e.absentFrom()
+      e.finish()
+      # Every host ended, and so wrote all it will, before the capture is read.
+      check graceful(since, 2)
+      check restoreStderr()
+      check noHostLeft()
+      if scans:
+        check hits() == 0
 
     test "[IFC-0581] W-9 on a route to a hosted provider a decision that retains a marked side refuses the call NOT_AUTHORISED before dispatch; the host never runs it":
-      when ChannelsMove:
-        let since = hostEnds().len
-        var cfg = hostedConfig()
-        discard cfg.stateOf("hv")
-        cfg.statics.add(fakeCaRegistration())
-        cfg.authority = Opt.some(
-          AuthorityPolicy(instance: Ca, evaluationDeadline: initDuration(seconds = 60))
-        )
-        engineWork = cfg.workDir
-        resetFake()
-        let e = fixtureEngine(cfg)
-        e.audited()
-        captureStderr()
-        let (_, orch) = e.startClient()
-        check e.started(hostedVault(), HVault).state == msReady
-        discard e.started(fakeCaRecord(), Ca)
-        check e.authorityBound()[0]
-        e.retention(orch, HVault)
-        e.finish()
-        # Every host ended, and so wrote all it will, before the capture is read.
-        check graceful(since, 1)
-        check restoreStderr()
-        if scans:
-          check hits() == 0
-      else:
-        skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
+      let since = hostEnds().len
+      var cfg = hostedConfig()
+      discard cfg.stateOf("hv")
+      cfg.statics.add(fakeCaRegistration())
+      cfg.authority = Opt.some(
+        AuthorityPolicy(instance: Ca, evaluationDeadline: initDuration(seconds = 60))
+      )
+      engineWork = cfg.workDir
+      resetFake()
+      let e = fixtureEngine(cfg)
+      e.audited()
+      captureStderr()
+      let (_, orch) = e.startClient()
+      check e.started(hostedVault(), HVault).state == msReady
+      discard e.started(fakeCaRecord(), Ca)
+      check e.authorityBound()[0]
+      e.retention(orch, HVault)
+      e.finish()
+      # Every host ended, and so wrote all it will, before the capture is read.
+      check graceful(since, 1)
+      check restoreStderr()
+      if scans:
+        check hits() == 0
 
-    test "[IFC-0578] [IFC-0579] W-10 a marked contract is routed to a hosted provider and from a hosted consumer; with the path kind without erasure, and in a refc build, it is refused MODULE_ERROR with no handle, and a refc host refuses the provider at init":
+    test "[IFC-0578] [IFC-0579] W-10 a marked contract is routed to a hosted provider and from a hosted consumer; with the path kind without erasure it is refused MODULE_ERROR with no handle":
       var cfg = hostedConfig()
       discard cfg.stateOf("hv")
       var c = cfg.serving()
       let e = fixtureEngine(cfg)
       check e.started(vaultRecord(), Vault).state == msReady
-      when ChannelsMove:
-        check e.started(hostedVault(), HVault).state == msReady
-      else:
-        check e.refusedInit(hostedVault(), HVault)
+      check e.started(hostedVault(), HVault).state == msReady
       check e.started(hostedProbe(), HProbe).state == msReady
-      when ChannelsMove:
-        let (_, orch) = e.startClient()
-        check orch.vaultRoute(e, HVault, "to-hosted").code == ecOk
-        check codeIn(c.establishVia(e, Vault, "from-hosted")) == Opt.some(ecOk)
-        check e.setErasureMissingForTests({rmLocalTransport}).isOk
-        let refused = orch.vaultRoute(e, HVault, "refused")
-        check refused.code == ecModule
-        check refused.message == MarkedUnsupported
-        check refused.response.len == 0
+      let (_, orch) = e.startClient()
+      check orch.vaultRoute(e, HVault, "to-hosted").code == ecOk
+      check codeIn(c.establishVia(e, Vault, "from-hosted")) == Opt.some(ecOk)
+      check e.setErasureMissingForTests({rmLocalTransport}).isOk
+      let refused = orch.vaultRoute(e, HVault, "refused")
+      check refused.code == ecModule
+      check refused.message == MarkedUnsupported
+      check refused.response.len == 0
       let line = c.establishVia(e, Vault, "refused-hosted")
       check codeIn(line) == Opt.some(ecModule)
       check MarkedUnsupported in line
-      when ChannelsMove:
-        check e.setErasureMissingForTests({}).isOk
-        check e.routes().len == 2
-      else:
-        check e.routes().len == 0
+      check e.setErasureMissingForTests({}).isOk
+      check e.routes().len == 2
       e.finish()
       check noHostLeft()
 
-    test "[IFC-0578] [IFC-0579] W-10 a refc Module Host under an orc Runtime refuses its own part: a provider whose contract marks a payload fails init, and a hosted consumer's route to one fails at materialization, MODULE_ERROR":
-      when ChannelsMove and (defined(msan) or (defined(asan) and not defined(clang))):
-        # Under gcc's AddressSanitizer refc's stack scan is instrumented
-        # (nimbase.h's CLANG_NO_SANITIZE_ADDRESS is empty but for clang), so a
-        # refc program reports its own scan of the stack as an overflow. Under
-        # MemorySanitizer, which nimbase.h exempts it from on no compiler, the
-        # scan reads stack memory nothing initialized, such as its own
-        # `registers` buffer (on x86_64 and aarch64).
+    test "W-3 the free scan proves itself in an audit host: a copy the module releases unwiped makes the host exit 97 at its graceful end, with the report on its stderr":
+      if not scans or refcModules:
         skip()
-      elif ChannelsMove:
-        when defined(asan):
-          # refc scans the stack conservatively and cannot see AddressSanitizer's
-          # fake stack frames, so a refc host under detect_stack_use_after_return
-          # frees what its locals still hold. Its hosts start without fake
-          # stacks (the last setting wins); this process read its own at start.
-          let asanOptions = getEnv("ASAN_OPTIONS")
-          putEnv(
-            "ASAN_OPTIONS",
-            (if asanOptions.len > 0: asanOptions & ":" else: "") &
-              "detect_stack_use_after_return=0",
-          )
-          defer:
-            if asanOptions.len == 0:
-              delEnv("ASAN_OPTIONS")
-            else:
-              putEnv("ASAN_OPTIONS", asanOptions)
-        let program = refcHostProgram()
-        var cfg = hostedConfig()
-        cfg.moduleHost = Opt.some(program)
+      else:
+        let since = hostEnds().len
+        let cfg = hostedConfig()
         discard cfg.stateOf("hv")
-        var c = cfg.serving()
+        engineWork = cfg.workDir
+        vaultReset()
         let e = fixtureEngine(cfg)
-        check e.started(vaultRecord(), Vault).state == msReady
-        check e.refusedInit(hostedVault(), HVault)
-        check e.started(hostedProbe(), HProbe).state == msReady
-        let line = c.materializeVia(e, Vault, "refc-host", 0)
-        check codeIn(line) == Opt.some(ecModule)
-        check MarkedUnsupported in line
+        e.audited()
+        captureStderr()
+        check e.started(hostedVault(), HVault).state == msReady
+        let (_, orch) = e.startClient()
+        var h = orch.vaultHandle(e, HVault, "w3")
+        var b = storeReq(note = "leak")
+        var r = h.raw("store", b)
+        wipe(b)
+        check r.code == ecOk
+        wipe(r)
+        h.release()
+        # [IMPL-DECISION G567] The graceful end's nonzero status is one log
+        # line, and the stop stays completed.
+        check e.stop(HVault).tryGet.state == msUnloaded
+        check waitUntil(
+          proc(): bool =
+            e.diagnostics().anyIt(
+              "the Module Host of " & HVault &
+                " ended after its last message with exit status " & $ExitWipeAudit in it
+            )
+        )
+        check e.diagnostics().countIt("ended after its last message" in it) == 1
+        check e.view(HVault).tryGet.state == msUnloaded
         e.finish()
         check waitUntil(
           proc(): bool =
-            hostPids(program).len == 0
+            hostEnds().len >= since + 1
         )
-      else:
-        skip() # the W-10 case above runs this build's own refc host
-
-    test "W-3 the free scan proves itself in an audit host: a copy the module releases unwiped makes the host exit 97 at its graceful end, with the report on its stderr":
-      when ChannelsMove:
-        if not scans:
-          skip()
-        else:
-          let since = hostEnds().len
-          let cfg = hostedConfig()
-          discard cfg.stateOf("hv")
-          engineWork = cfg.workDir
-          vaultReset()
-          let e = fixtureEngine(cfg)
-          e.audited()
-          captureStderr()
-          check e.started(hostedVault(), HVault).state == msReady
-          let (_, orch) = e.startClient()
-          var h = orch.vaultHandle(e, HVault, "w3")
-          var b = storeReq(note = "leak")
-          var r = h.raw("store", b)
-          wipe(b)
-          check r.code == ecOk
-          wipe(r)
-          h.release()
-          # [IMPL-DECISION G567] The graceful end's nonzero status is one log
-          # line, and the stop stays completed.
-          check e.stop(HVault).tryGet.state == msUnloaded
-          check waitUntil(
-            proc(): bool =
-              e.diagnostics().anyIt(
-                "the Module Host of " & HVault &
-                  " ended after its last message with exit status " & $ExitWipeAudit in
-                  it
-              )
-          )
-          check e.diagnostics().countIt("ended after its last message" in it) == 1
-          check e.view(HVault).tryGet.state == msUnloaded
-          e.finish()
-          check waitUntil(
-            proc(): bool =
-              hostEnds().len >= since + 1
-          )
-          let ends = hostEnds()
-          check ends.len == since + 1 and ends[^1].exited and
-            ends[^1].status == ExitWipeAudit
-          let report = readFile(errPath)
-          check "wipe audit: pattern" in report
-          writeFile(errPath, "") # expected: not shown again
-          check restoreStderr()
-          check noHostLeft()
-      else:
-        skip() # [DECISIONS G277] a refc build routes no marked contract (W-10)
+        let ends = hostEnds()
+        check ends.len == since + 1 and ends[^1].exited and
+          ends[^1].status == ExitWipeAudit
+        let report = readFile(errPath)
+        check "wipe audit: pattern" in report
+        writeFile(errPath, "") # expected: not shown again
+        check restoreStderr()
+        check noHostLeft()

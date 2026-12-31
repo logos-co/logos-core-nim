@@ -294,8 +294,8 @@ execution scope `local-transport` in a `process` (G272). So:
 Tier 4b step 4b-3b (DECISIONS I92) builds the erasure of marked payloads (INTERFACE §1.4.1), so the
 **INTERFACE** entry changes: IFC-0575 to IFC-0577, IFC-0580 and IFC-0581 are claimed, and
 **SECURITY CONSIDERATIONS** claimed SEC-0057 until re-pin P6b, where SEC l.404 became descriptive and
-the IFC units carry it. IFC-0575 is claimed for orc builds of the Runtime and the
-host; a refc build of either never carries a marked payload. So:
+the IFC units carry it. IFC-0575 is claimed for the Runtime and the
+host, which have orc builds only (G1503). So:
 
 - **Who erases** (G277, the owner's reading of l.388): each participant answers for its own copies.
   The Runtime, the endpoints it serves, the Module Host and the code lcn-gen generates are the
@@ -312,11 +312,9 @@ host; a refc build of either never carries a marked payload. So:
   one whose permitted scope includes a marked method is refused INVALID_PARAMS (RUNTIME l.1877,
   l.3149-3153; TRANSPORT l.1315-1319; `runtime/remotemarked`) at `establish_route` and `renew_route`,
   and no provider session is admitted or renewed for it (G414).
-- **Builds** (G277's build condition, IF l.388-389): a participant erases only in an orc or arc
-  build, where a channel moves a message's heap parts; under refc a channel deep-copies each message
-  and frees the copy unerased. A refc Runtime refuses every marked route, with G244's code, message
-  and place; a refc Module Host fails the `init` of a provider whose contract marks a payload, and a
-  hosted consumer's materialization of a route to one. No channel message holds a payload's bytes or
+- **Builds** (G277's build condition, IF l.388-389): the Runtime and the Module Host erase because
+  they are orc builds, where a channel moves a message's heap parts; under refc a channel deep-copies
+  each message and frees the copy unerased. They have no other build (G1503). No channel message holds a payload's bytes or
   a payload value root inline (G276; W-12), since a channel copies inline bytes into its queue and
   never clears them.
 - **Diagnostics** (G278): for a marked request the INVALID_PARAMS path stops before the first key
@@ -336,12 +334,10 @@ host; a refc build of either never carries a marked payload. So:
   block, carrier frame, host stderr, diagnostic, record or engine file holds a pattern. The carrier
   trace exempts exactly the `init`'s `wipe_audit`, the patterns themselves, and runs from before the
   hosts start. The scan proves itself in-process and in an audit host (W-3: a copy left unwiped on
-  purpose makes the host exit 97), which tells an armed host from one never armed. The scan sees the
-  Nim heap under orc and arc; under refc the cases that need a marked route are skipped, and W-10
-  and `test_hosted_routes` C-10 check the refusal on the product paths, with no test hook. A refc
-  host under an orc Runtime is checked too.
-- **Not claimed** (also under "Properties not claimed"): a host ended by force, a refc build of the
-  Runtime or the Module Host (it refuses instead), values reached through a ref in generated code
+  purpose makes the host exit 97), which tells an armed host from one never armed. W-10 and
+  `test_hosted_routes` C-10 check the refusal on a path kind without erasure, for which a test hook
+  stands.
+- **Not claimed** (also under "Properties not claimed"): a host ended by force, values reached through a ref in generated code
   under refc, the kit's per-thread failure text until the thread's next kit call, and values held on
   the stack.
 
@@ -1080,12 +1076,9 @@ The core gate at the close (`--closed-tier 1 --closed-tier 2 --closed-tier 3 --c
     `_exit(70)` on a broken carrier (G266), ends the process without running any wipe. This is a
     non-claim for that host's own buffers only (LOADER l.571 permits the forced end); the Runtime's
     and the peer's keep their claim.
-  - **A refc build of the Runtime or the Module Host**: under refc, Nim's `Channel[T]` deep-copies
-    each message into the channel's region and frees that copy inside the standard library,
-    unerased, and the Runtime and the host pass payload bytes in channel messages. So a refc build
-    never carries a marked payload: the Runtime refuses every marked route, and the host a marked
-    provider at `init` and a marked route at materialization (G277). IFC-0575 is claimed for orc
-    builds of the Runtime and the host. What ships is orc (`build_runtime_lib`, the packaged host).
+  - **A module built with refc**: what it copies is its own (G277), the messages of a Nim channel
+    among them, which refc deep-copies and frees unerased. The Runtime and the Module Host have orc
+    builds only (G1503).
   - **Generated code under refc** is claimed except for values reached through a ref (a recursive
     type): `wipeTyped` follows a ref only when it can see the ref is the value's alone, which only
     orc and arc can tell. Under orc a ref another owner shares is left to that owner.

@@ -4,6 +4,7 @@
 ## (`logos_core/remote/listener.nim`); 5-7a-4 adds the target role.
 
 from std/cmdline import commandLineParams
+import logos_core/orconly
 import logos_core/coredumps
 import logos_core/remote/[listener, target]
 import logos_core/utf8codepage

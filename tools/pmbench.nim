@@ -40,7 +40,7 @@
 ## `unitbytes` (5-3c-4, G482, G447's constants) measures what an inspection holds in the heap, as
 ## 5-5-3 measured the cache's constants: the heap's growth over many inspections built one by one,
 ## for shapes of contracts listed and provided, and prints each contract's bytes beyond its encoding.
-## Run it under orc and refc with `-d:release`.
+## Run it with `--mm:orc -d:release`.
 ##
 ## `installed <records> <dependencies>` (5-5-4, G449; plan §9's measurements; Fable's 5-5-4 check §4)
 ## builds a snapshot of that many records at the longest identities (a 128-byte name, PM §4's bound, and a

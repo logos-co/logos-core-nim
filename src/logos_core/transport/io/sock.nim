@@ -14,6 +14,7 @@
 when defined(windows):
   import std/[atomics, os]
 import results
+import ../../orconly
 import ./winbuild
 
 export results, winbuild
