@@ -28,7 +28,10 @@
 ##    `authority-revoked`).
 
 when defined(posix) or defined(windows):
-  import std/[atomics, locks, monotimes, os, sequtils, strutils, times, typedthreads]
+  import
+    std/[
+      algorithm, atomics, locks, monotimes, os, sequtils, strutils, times, typedthreads
+    ]
   when defined(posix):
     import chronos/selectors2
   elif defined(windows):
@@ -47,7 +50,7 @@ when defined(posix) or defined(windows):
   import logos_sdk_common/testing/[repopaths, specdata]
   import logos_sdk/testing/generated/[meter_module_calls, meter_module_types]
   import logos_sdk/testing/fixtures/meter_impl
-  import ../src/logos_core/authority/[facts, policy_types, provider]
+  import ../src/logos_core/authority/[facts, policy_types, provider, state_types]
   from ../src/logos_core/authority/logos_capability_authority_types as ca_types import
     nil
   import ../src/logos_core/remote/carrier
@@ -123,12 +126,14 @@ when defined(posix) or defined(windows):
     openMeterSurfaceLen: int
     openMeterHolds: Atomic[bool] ## a read of channel 14 does not return
     openMeterHeld: Atomic[int] ## how many reads of it came
+    openMeterTop: Atomic[uint32] ## the highest channel that a read ran on
 
   initLock(openMeterLock)
 
   proc resetOpenMeterObs() =
     withLock openMeterLock:
       openMeterCalls = 0
+      openMeterTop.store(0)
       openMeterLastKind = 0'u32
       openMeterLastRtLen = 0
       zeroMem(addr openMeterLastAdmId[0], 32)
@@ -236,6 +241,8 @@ when defined(posix) or defined(windows):
       copyMem(addr reqBytes[0], paramsCbor, int(paramsLen))
     let req = MeterReadRequest.decode(reqBytes).valueOr:
       return LogosResult(code: CErrorCode(ecInvalidParams))
+    withLock openMeterLock:
+      openMeterTop.store(max(openMeterTop.load, req.channel))
     if req.channel == 14:
       openMeterHeld.atomicInc
       while openMeterHolds.load:
@@ -662,6 +669,11 @@ when defined(posix) or defined(windows):
       if rec.route == routeId and rec.failure.isSome:
         return rec.failure.get.code
     ""
+
+  proc onAuditedRouteEnd(
+      code: CErrorCode, userData: pointer
+  ) {.cdecl, gcsafe, raises: [].} =
+    cast[ptr Atomic[int]](userData)[].store(int(code))
 
   proc waitUntil(pred: proc(): bool {.gcsafe.}, ms = 5000): bool =
     let dl = getMonoTime() + initDuration(milliseconds = ms * Slow)
@@ -4470,8 +4482,12 @@ when defined(posix) or defined(windows):
         check p.dst.diagnostics().countIt("admitted for provider" in it) == 1
         check p.dst.diagnostics().countIt("ended (authority-revoked" in it) == 1
 
-    test "[SPEC CA l.1294, l.1305] [CAP-0548] [IMPL-DECISION G1489] a Capability Authority that cannot store its audit records decides nothing: a live admission lasts to the end of its last decision and no longer, and once they can be stored a consumer is admitted again":
-      const ValidMs = (when defined(windows): 20_000 else: 8_000) * Slow
+    test "[SPEC CA l.1294, l.1305] [CAP-0548] [IMPL-DECISION G376] [IMPL-DECISION G1489] a Capability Authority that cannot store its audit records decides nothing: a live admission lasts to the end of its last decision and no longer, and once they can be stored a consumer is admitted again":
+      # A write of the authority may take a fifth of this before an admission ends for
+      # want of an answer, and it is several flushes. A disk that stalls longer makes
+      # this case red without a fault: the admission has then expired before the
+      # records are taken away, and there is none of the question it still asked.
+      const ValidMs = max(20_000, 8_000 * Slow)
       let p = newOpenPair(admissionValidityMs = uint64(ValidMs))
       defer:
         p.close()
@@ -4485,6 +4501,34 @@ when defined(posix) or defined(windows):
         result = p.c1Rc.connectOpen(ep, p.rcRoot, rb).code == ecOk
         if result:
           rb.vtable.release(addr rb)
+
+      proc nowMs(): uint64 =
+        uint64(clocks.wallMs(clocks.systemClock()))
+
+      proc decisions(): seq[uint64] =
+        ## When the authority admitted the first consumer in its log, each time, as
+        ## the stored records have it.
+        var admitted: seq[tuple[at: uint64, id: seq[byte]]]
+        for file in walkFiles(audit / "*.cbor"):
+          let segment = readFile(file)
+          for r in LcnAsSegment.decode(segment.toOpenArrayByte(0, segment.high)).tryGet.records:
+            let a = AuditRecord.decode(r.record).tryGet
+            if a.kind == AuditKind.Evaluate_allow and
+                a.arm_Evaluate_allow.scopes.anyIt(
+                  it.kind ==
+                    LogosNSCapabilityAuthorityScopeKind.logos_NS_capability_authority_Admission_scope
+                ):
+              admitted.add(
+                (
+                  a.arm_Evaluate_allow.timestamp,
+                  @(a.arm_Evaluate_allow.consumer.asAdmission.admission_id),
+                )
+              )
+        admitted.sort(
+          proc(a, b: tuple[at: uint64, id: seq[byte]]): int =
+            cmp(a.at, b.at)
+        )
+        admitted.filterIt(it.id == admitted[0].id).mapIt(it.at)
 
       var rb: LogosRuntimeControlBinding
       let opened = p.openRoute(ep, p.meterProv, "k-audit", rb)
@@ -4502,6 +4546,12 @@ when defined(posix) or defined(windows):
           addr rh,
         ).code
       ) == ecOk
+      # What the consumer's own Runtime says about the route's end, once it has one.
+      var told: Atomic[int]
+      told.store(-1)
+      require ErrorCode(
+        rh.vtable.observeEnd(addr rh, onAuditedRouteEnd, addr told).code
+      ) == ecOk
       check callRouteRead(addr rh, 1).code == ecOk
       # It lives past its first decision while the records can be stored.
       sleep(ValidMs + ValidMs div 2)
@@ -4509,25 +4559,75 @@ when defined(posix) or defined(windows):
       check ends() == 0
       moveDir(audit, audit & ".aside")
       writeFile(audit, "") # no folder: nothing can be written into it
-      let since = getMonoTime()
+      # Calls without a pause until after its end, each with the moment before it and
+      # on a channel of its own, so that the provider can say which of them ran.
+      const FirstChannel = 1_000
+      var calls: seq[tuple[at: uint64, code: ErrorCode]]
+      proc callNow(): ErrorCode =
+        let at = nowMs()
+        result = callRouteRead(addr rh, uint32(FirstChannel + calls.len)).code
+        calls.add((at, result))
+
       check waitUntil(
         proc(): bool =
+          discard callNow()
           ends() == 1,
-        2 * ValidMs,
+        3 * ValidMs div Slow, # `waitUntil` has the factor too
       )
-      # The last decision was at most `ValidMs` old, and the next one is asked for
-      # some time before its end.
-      check (getMonoTime() - since).inMilliseconds < ValidMs + 5_000 * Slow
+      let seen = nowMs()
       check waitUntil(
         proc(): bool =
-          callRouteRead(addr rh, 3).code == ecNotAuthorised
+          discard callNow()
+          told.load >= 0
       )
+      let known = calls.len
+      # The end is also measured on the monotonic clock, which can be a little ahead.
+      const ClocksApartMs = 100
+      for _ in 1 .. 10:
+        sleep(ClocksApartMs div 5)
+        discard callNow()
       rh.vtable.release(addr rh)
       rb.vtable.release(addr rb)
       check not admittedNow()
       removeFile(audit)
       moveDir(audit & ".aside", audit)
       check waitUntil(admittedNow)
+
+      # [G376] A record counts as kept once the authority has it in memory. So a
+      # decision after the break still counts if no write had failed before it. When
+      # each was made is in the records, which could be stored again. The last of them
+      # must be the one that counted. A rare red has no fault in it: an answer that is
+      # on its way for more than a tenth of the validity is recorded, but the Runtime
+      # no longer takes it, and the admission ends with the decision before.
+      let ended = decisions().mapIt(it + uint64(ValidMs))
+      require ended.len > 0
+      let until = ended[^1]
+      checkpoint "the end was seen at " & $seen & ", the recorded decisions end at " &
+        $ended
+      check seen + ClocksApartMs >= until
+      check seen < until + 5_000 * Slow
+      # What counts is the end of the last decision, however late anybody hears of
+      # it: no call begun after it ran. Until its own Runtime ends the route, the
+      # consumer may not know why a call failed [SPEC RUNTIME l.1280].
+      let before = calls.countIt(it.at < until)
+      check before < calls.len
+      check calls[before ..^ 1].allIt(
+        it.code == ecNotAuthorised or it.code == ecTransport
+      )
+      check int(openMeterTop.load) < FirstChannel + before
+      # Once its Runtime has told of the handle's end, each call gets the code that the
+      # observer got, or NOT_AUTHORISED when the route's own end is known there. The
+      # observer's is NOT_AUTHORISED too, but for one order of closes (G1457).
+      let after = calls[known ..^ 1].mapIt(it.code)
+      let named = after.find(ecNotAuthorised)
+      checkpoint "the observer got code " & $told.load & ", the calls after it " & $after
+      check told.load in [int(ecNotAuthorised), int(ecTransport)]
+      check after.allIt(it == ecNotAuthorised or int(it) == told.load)
+      check named < 0 or after[named ..^ 1].allIt(it == ecNotAuthorised)
+      # Up to then all went on, but for one that was under way at the end.
+      let wellBefore = calls.countIt(it.at + ClocksApartMs < until)
+      check wellBefore > 1
+      check calls[0 ..< wellBefore - 1].allIt(it.code == ecOk)
 
     test "[IMPL-DECISION G1380] a close_route without an answer fails though the authority is silent about another consumer's Open Admission association, which only a route keeps":
       resetFake()

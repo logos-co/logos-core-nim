@@ -1353,7 +1353,10 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   - **The audit log.** Each of these evaluations is a record of the authority's: at the same rate, and for as long as
     the admissions live. With the numbers above, the default 16,384 of `audit.admission_records` hold about an hour.
   - **A slow authority or audit store.** One that stalls for longer than the time ahead ends the admissions that
-    are due meanwhile.
+    are due meanwhile. When records can no longer be stored, the authority gives no more decisions once a write has
+    failed. Those given before that still count (G376), and an admission lasts for one validity at most after the last
+    of them. With an authority that has little to do, that is up to almost two validities after the fault; a busy
+    one writes later, so it can be longer.
 
   Whoever reaches such a listener can cause diagnostics at will: failed handshakes, refused Hellos,
   admissions and their ends, failed route requests, provider connections refused, opened and ended. The

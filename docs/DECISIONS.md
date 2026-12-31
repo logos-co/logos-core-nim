@@ -6105,8 +6105,12 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   it as loss of route authority (l.3016). The target process here sees that loss first and closes the dependent sessions
   with it. Before it does, it now sends the consumer's end of each one the `ProtocolError` NOT_AUTHORISED that the other
   Runtime sends for the same end (TRANSPORT §8.1; `tellAdmissionEnd`; that it is this process which sends it is
-  `[IMPL]`). So the observer and a new call have this code whichever close the Runtime sees first. A call under way
-  stays TRANSPORT_ERROR, and `unsubscribe` is LOGOS_OK until the source knows of the end, as below. Before, a handle
+  `[IMPL]`). So the observer and a new call have this code whether the Runtime sees the close of the session or that of
+  the Control connection first. A call under way stays TRANSPORT_ERROR, and `unsubscribe` is LOGOS_OK until the source
+  knows of the end, as below. **One order is left** (open, CR-14; found by reading, no run has shown it): when the other
+  Runtime ends the admission, a session's stream can end here before the Control connection does, and without that
+  Runtime's own `ProtocolError`. The observer has TRANSPORT_ERROR then, and a new call has it until the source knows of
+  the end. The specs allow that (l.1280); the order is to be closed in a later round. Before, a handle
   could get TRANSPORT_ERROR for good: the other Runtime's own message comes over another connection than the end of the
   Control connection, so nothing orders the two. A run under TSan showed it after that Runtime had ended the admission.
   - **Not when this Runtime closes the connection itself,** as at the end of the consumer's initialization or its own:
@@ -6210,6 +6214,10 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     of the validity or more. The Capability Authority writes these records itself.
   - An authority or an audit store that stalls for longer than the time ahead now ends admissions with all their
     routes.
+  - When records can no longer be stored, the decisions given before a write has failed still count: their records are
+    kept in memory (G376). An admission then lasts for one validity at most after the last of them. With an authority
+    that has little to do, that is up to almost two validities after the fault. A busy one writes later (G376 has no
+    time limit for it), so it can be longer.
   - With a validity of less than ten evaluation deadlines, 50 s by default, the first question has less than a whole
     deadline. The Runtime says so once in its diagnostics.
 - **Tests:** `test_remote_anonymous` ("how long an admission lives") with a test clock: when it asks, a failure and no
@@ -6217,7 +6225,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   a denial, a policy change meanwhile, with an older answer that comes before or after the new decision, an
   authority that is bound again, and a shutdown that lasts past a refresh and the ends of two decisions.
   `test_remote_open_admission` with real time, over TLS; and with the real Capability Authority, whose audit records
-  cannot be stored for a while: it decides nothing then, and the admission ends.
+  cannot be stored for a while: once a write has failed it decides nothing, no call made after the end of its last
+  decision is let through, and the admission ends.
 - **Status:** built with the spec round `91b1e4cd` (I252).
 
 ### G1490 — The refreshes of live admissions go before strangers' Hellos
