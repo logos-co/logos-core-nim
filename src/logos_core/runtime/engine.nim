@@ -8372,6 +8372,15 @@ proc initPermSettings(st: State, x: Inst, id: string, pkg: bool) =
   if x.settings.application == saFailed:
     x.failure = Opt.some(Failure(kind: fkPermissionEnforcementFailed))
 
+proc freshInstanceId(st: State): Result[string, EngineError] =
+  ## [SPEC RUNTIME §9.2 l.2557-2560; IMPL] The random prefix keeps a fresh
+  ## address apart from every earlier one; a collision fails closed.
+  inc st.created
+  let id = "m-" & st.prefix & "-" & $st.created
+  if st.known(id):
+    return err(engineError(ecModule, "a fresh instance id collided"))
+  ok(id)
+
 proc createInst(
     st: State,
     record: ModuleRecord,
@@ -8433,12 +8442,7 @@ proc createInst(
     )
   var id = instance
   if id.len == 0:
-    # [SPEC RUNTIME §9.2 l.2557-2560; IMPL] The random prefix keeps a fresh
-    # address apart from every earlier one; a collision fails closed.
-    inc st.created
-    id = "m-" & st.prefix & "-" & $st.created
-    if st.known(id):
-      return err(engineError(ecModule, "a fresh instance id collided"))
+    id = ?st.freshInstanceId()
   elif id.len > MaxInstanceIdBytes or not isValidUtf8(id):
     return
       err(engineError(ecInvalidParams, "an instance id must have 1 to 128 UTF-8 bytes"))
@@ -15262,6 +15266,114 @@ proc transferredMissing(st: State, x: Inst): Opt[string] =
     return Opt.none(string)
   Opt.some("the state transferred to " & x.id & " is missing: " & dir)
 
+type TransferRefusal = tuple[code: ErrorCode, why: string]
+  ## Why the state of an instance cannot be moved or copied now.
+
+proc transferSource(st: State, source: string): Result[string, TransferRefusal] =
+  ## Checks 5 and 6 of `checkTransfers`: the state assignment of `source`, a live
+  ## or retired instance, whose directory is there.
+  let y = st.instances.getOrDefault(source)
+  var assignment = Opt.none(string)
+  if y != nil:
+    assignment = y.record.stateAssignment
+  elif source in st.tombstones:
+    assignment = st.tombstones.getOrDefault(source)
+  if assignment.isNone:
+    return err(
+      (ecInvalidParams, "the transfer source is unknown or kept no state assignment")
+    )
+  let dir = dirOf(st.cfg.stateRoot.get, assignment.get)
+  if entryKind(dir) notin {ekDir, ekLinkToDir}:
+    return err((ecInvalidParams, "the transfer source has no state directory: " & dir))
+  ok(assignment.get)
+
+proc sourceQuiescent(st: State, source: string): Result[void, TransferRefusal] =
+  ## [SPEC RUNTIME l.3413, l.3428-3435; IMPL-DECISION I96, G275, G1430] Checks 8, 8a
+  ## and 9 of `checkTransfers`: nothing may use the state of `source`, a live or
+  ## retired instance, any more.
+  let y = st.instances.getOrDefault(source)
+  if y != nil:
+    discard st.pruneGroupHosts(y)
+    if y.hasUnconfirmedGroupHost:
+      # [AMEND RUNTIME §9.3; Rule 11; C3-C7] State transfer MUST NOT occur
+      # while the source's shared Module Host is still running.
+      return
+        err((ecNotReady, "the transfer source's shared Module Host has not yet ended"))
+    when defined(posix) or defined(windows):
+      if y.hadSoloHost and not fileExists(lockPath(st.cfg.workDir, y.id)):
+        # 8a [owner's condition 1; G275; C3-C7] An absent restart lock is no
+        # evidence that no solo host of an earlier run holds the state (an
+        # edited work_dir, a cleaned hosts/). Group-only instances use
+        # `y.groupLocks` below instead.
+        return err(
+          (
+            ecNotReady,
+            "the transfer source is hosted and its restart lock is missing, so its host's end cannot be confirmed: " &
+              lockPath(st.cfg.workDir, y.id),
+          )
+        )
+      if y.groupLocks.len > 0:
+        # [AMEND RUNTIME §9.3; C3-C7] Unconfirmed `grp-<uuid>.lock` entries
+        # (e.g., across an unclean restart): prune ONLY when the file exists
+        # AND exclusive non-blocking flock succeeds (`lockExistsAndFree`).
+        var stillLocked: seq[string]
+        for lk in y.groupLocks:
+          let p = groupLockPath(st.cfg.workDir, lk)
+          if not lockExistsAndFree(p):
+            stillLocked.add(p)
+        if stillLocked.len > 0:
+          return err(
+            (
+              ecNotReady,
+              "a shared Module Host of an earlier run may still hold the transfer source's state (or its lock file is missing): " &
+                stillLocked[0],
+            )
+          )
+        y.groupLocks.setLen(0)
+    if y.prevHost:
+      # 8 [G275; SPEC RUNTIME l.2568, l.912] The source's Module Host of an
+      # earlier run may still run: its holder is found by the lock file.
+      return err(
+        (
+          ecNotReady,
+          "a Module Host of an earlier run may still hold the transfer source's state: " &
+            lockPath(st.cfg.workDir, y.id),
+        )
+      )
+    if not st.ownsNothing(y) or y.realizationStatus != rsAbsent:
+      # 8 [SPEC RUNTIME l.3413, l.3397, l.3428-3431]
+      return
+        err((ecNotReady, "the transfer source still has a realization or its cleanup"))
+    for z in st.instances.values:
+      # 9 [SPEC RUNTIME l.3433-3435]
+      if z != y and z.intent == inRequested and not z.intentOrigin.host and
+          z.intentOrigin.instance == y.id:
+        return err(
+          (ecNotReady, "the transfer source is the origin of retained execution intent")
+        )
+  else:
+    when defined(posix) or defined(windows):
+      # [IMPL-DECISION G1430] 8 and 8a for a retired source: its record is gone, and
+      # its tombstone names the locks that nobody saw free. A tombstone that an older
+      # core wrote names none; its own lock still decides when it is held.
+      var left = st.unconfirmed(st.leftLocks.getOrDefault(source))
+      if left.len == 0 and not lockFree(st.cfg.workDir, source):
+        left.add(lockName(source))
+      if left.len > 0:
+        let path = groupLockPath(st.cfg.workDir, left[0])
+        return err(
+          (
+            ecNotReady,
+            if fileExists(path):
+              "a Module Host of an earlier run may still hold the retired transfer source's state: " &
+                path
+            else:
+              "the retired transfer source was hosted and a restart lock is missing, so its host's end cannot be confirmed: " &
+                path,
+          )
+        )
+  ok()
+
 proc checkTransfers(
     st: State, configured: seq[BootstrapInstance], transfers: seq[StateTransfer]
 ): Result[seq[bool], EngineError] =
@@ -15313,28 +15425,10 @@ proc checkTransfers(
       # 4
       return
         err(transferError(ecInvalidParams, t, "instance " & t.target & " was retired"))
-    # 5
-    let y = st.instances.getOrDefault(t.source)
-    var assignment = Opt.none(string)
-    if y != nil:
-      assignment = y.record.stateAssignment
-    elif t.source in st.tombstones:
-      assignment = st.tombstones.getOrDefault(t.source)
-    if assignment.isNone:
-      return err(
-        transferError(
-          ecInvalidParams, t,
-          "the transfer source is unknown or kept no state assignment",
-        )
-      )
-    # 6
-    let from_dir = dirOf(root, assignment.get)
-    if entryKind(from_dir) notin {ekDir, ekLinkToDir}:
-      return err(
-        transferError(
-          ecInvalidParams, t, "the transfer source has no state directory: " & from_dir
-        )
-      )
+    # 5, 6
+    let source = st.transferSource(t.source).valueOr:
+      return err(transferError(error.code, t, error.why))
+    let from_dir = dirOf(root, source)
     # 7: never a merge into what is there
     let to_dir = dirOf(root, listed.getOrDefault(t.target).stateAssignment.get)
     if entryKind(to_dir) != ekMissing:
@@ -15345,99 +15439,9 @@ proc checkTransfers(
           "the replacement's state directory already exists: " & to_dir,
         )
       )
-    if y != nil:
-      discard st.pruneGroupHosts(y)
-      if y.hasUnconfirmedGroupHost:
-        # [AMEND RUNTIME §9.3; Rule 11; C3-C7] State transfer MUST NOT occur
-        # while the source's shared Module Host is still running.
-        return err(
-          transferError(
-            ecNotReady, t, "the transfer source's shared Module Host has not yet ended"
-          )
-        )
-      when defined(posix) or defined(windows):
-        if y.hadSoloHost and not fileExists(lockPath(st.cfg.workDir, y.id)):
-          # 8a [owner's condition 1; G275; C3-C7] An absent restart lock is no
-          # evidence that no solo host of an earlier run holds the state (an
-          # edited work_dir, a cleaned hosts/). Group-only instances use
-          # `y.groupLocks` below instead.
-          return err(
-            transferError(
-              ecNotReady,
-              t,
-              "the transfer source is hosted and its restart lock is missing, so its host's end cannot be confirmed: " &
-                lockPath(st.cfg.workDir, y.id),
-            )
-          )
-        if y.groupLocks.len > 0:
-          # [AMEND RUNTIME §9.3; C3-C7] Unconfirmed `grp-<uuid>.lock` entries
-          # (e.g., across an unclean restart): prune ONLY when the file exists
-          # AND exclusive non-blocking flock succeeds (`lockExistsAndFree`).
-          var stillLocked: seq[string]
-          for lk in y.groupLocks:
-            let p = groupLockPath(st.cfg.workDir, lk)
-            if not lockExistsAndFree(p):
-              stillLocked.add(p)
-          if stillLocked.len > 0:
-            return err(
-              transferError(
-                ecNotReady,
-                t,
-                "a shared Module Host of an earlier run may still hold the transfer source's state (or its lock file is missing): " &
-                  stillLocked[0],
-              )
-            )
-          y.groupLocks.setLen(0)
-      if y.prevHost:
-        # 8 [G275; SPEC RUNTIME l.2568, l.912] The source's Module Host of an
-        # earlier run may still run: its holder is found by the lock file.
-        return err(
-          transferError(
-            ecNotReady,
-            t,
-            "a Module Host of an earlier run may still hold the transfer source's state: " &
-              lockPath(st.cfg.workDir, y.id),
-          )
-        )
-      if not st.ownsNothing(y) or y.realizationStatus != rsAbsent:
-        # 8 [SPEC RUNTIME l.3413, l.3397, l.3428-3431]
-        return err(
-          transferError(
-            ecNotReady, t, "the transfer source still has a realization or its cleanup"
-          )
-        )
-      for z in st.instances.values:
-        # 9 [SPEC RUNTIME l.3433-3435]
-        if z != y and z.intent == inRequested and not z.intentOrigin.host and
-            z.intentOrigin.instance == y.id:
-          return err(
-            transferError(
-              ecNotReady, t,
-              "the transfer source is the origin of retained execution intent",
-            )
-          )
-    else:
-      when defined(posix) or defined(windows):
-        # [IMPL-DECISION G1430] 8 and 8a for a retired source: its record is gone, and
-        # its tombstone names the locks that nobody saw free. A tombstone that an older
-        # core wrote names none; its own lock still decides when it is held.
-        var left = st.unconfirmed(st.leftLocks.getOrDefault(t.source))
-        if left.len == 0 and not lockFree(st.cfg.workDir, t.source):
-          left.add(lockName(t.source))
-        if left.len > 0:
-          let path = groupLockPath(st.cfg.workDir, left[0])
-          return err(
-            transferError(
-              ecNotReady,
-              t,
-              if fileExists(path):
-                "a Module Host of an earlier run may still hold the retired transfer source's state: " &
-                  path
-              else:
-                "the retired transfer source was hosted and a restart lock is missing, so its host's end cannot be confirmed: " &
-                  path,
-            )
-          )
+    # 8, 8a, 9
+    st.sourceQuiescent(t.source).isOkOr:
+      return err(transferError(error.code, t, error.why))
     if t.mode == tmCopy:
       when not (defined(posix) or defined(windows)):
         # 11 [IMPL]
