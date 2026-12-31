@@ -3006,9 +3006,7 @@ when defined(posix):
         target_runtime: b.id, admission_id: newSeq[byte](32)
       )
       let admitted = LogosNSRuntimeControlOpenAdmissionResult(
-        admission: admission,
-        `export`: l.wanted,
-        valid_until: uint64(nowPosix() + 3_600) * 1_000,
+        admission: admission, `export`: l.wanted
       )
       d.core.spawnOpenRc(l.openRc)
       require l.judgedAre(1)

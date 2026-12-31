@@ -105,15 +105,13 @@ proc validateOpenAdmissionResult*(
     expectedTargetRuntime: string,
     expectedExportBytes: openArray[byte],
     profile: string,
-    nowWallMs: uint64,
 ): Result[LogosNSRuntimeControlOpenAdmissionResult, string] =
   ## [SPEC RUNTIME §9.3.9.1; TRANSPORT §3.1, §8.4.3.1; PLAN-C2]
   ## Validates the target Runtime's `open_admission_result` Hello response token:
   ## 1. Exact deterministic-CBOR `logos.runtime_control.open_admission_result`.
   ## 2. `admission.target_runtime` == authenticated target Runtime, 32-byte `admission_id`.
   ## 3. `export` == requested export (deterministic CBOR equality including optional fields).
-  ## 4. `valid_until > 0` and `valid_until > nowWallMs`.
-  ## 5. `PLAN-C2`: `share_control_connection == true` is ONLY valid for
+  ## 4. `PLAN-C2`: `share_control_connection == true` is ONLY valid for
   ##    `logos.remote.open.quic` — MUST be rejected for `logos.remote.open.tls-tcp`!
   if token.len == 0:
     return err("empty open_admission_result token")
@@ -126,8 +124,6 @@ proc validateOpenAdmissionResult*(
     return err("cannot encode open_admission_result.export")
   if gotExportBytes != @expectedExportBytes:
     return err("open_admission_result export does not match requested export")
-  if res.valid_until == 0'u64 or res.valid_until <= nowWallMs:
-    return err("open_admission_result valid_until is not in the future")
   if res.share_control_connection:
     if profile != "logos.remote.open.quic":
       return err(

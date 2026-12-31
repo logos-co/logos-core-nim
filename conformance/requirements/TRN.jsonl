@@ -1,4 +1,4 @@
-{"spec": "spec-module-transport.md", "rev": "513c8faaeac02b35eb091ba41b5ee12f9cb6262e", "next": 488, "next_overlay": 2, "overlay": "shared-module-host"}
+{"spec": "spec-module-transport.md", "rev": "91b1e4cda0e6050e0a07e646ce2b123385c7827d", "next": 488, "next_overlay": 2, "overlay": "shared-module-host"}
 {"id": "TRN-0001", "kind": "heading", "section": "LOGOS-MODULE-TRANSPORT", "heading": "LOGOS-MODULE-TRANSPORT", "line": 1, "fingerprint": "25eec70a8a1991308e19bcb7c5c58709", "text": "LOGOS-MODULE-TRANSPORT"}
 {"id": "TRN-0002", "kind": "heading", "section": "Abstract", "heading": "Abstract", "line": 12, "fingerprint": "bdb8d0f24449b057b6f7f4ba3768217c", "text": "Abstract"}
 {"id": "TRN-0003", "kind": "kw", "section": "Abstract", "heading": "Abstract", "line": 46, "fingerprint": "c6af0060d1c1f945560e0bbc1a7d0f3d", "text": "A conforming implementation MUST preserve the same method names, event names, schema-defined payload shapes, and success/error semantics that would apply in direct mode."}

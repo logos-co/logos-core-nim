@@ -121,6 +121,9 @@ type
     decideBy*: Opt[MonoTime]
       ## [IMPL; G1368] when the asker needs the answer, if that is before the
       ## evaluation deadline
+    refresh*: bool
+      ## [IMPL-DECISION G1490] a fresh decision on a live Open Admission: for the
+      ## authority a question as any other, and here before those of new strangers
     delivery*: bool
       ## [IMPL; G1361] a subscriber's authority to receive one event, asked as it is
       ## published: the publishing thread waits for the answer
@@ -256,6 +259,33 @@ func monoEnd*(until, wallNow: uint64, monoNow: int64, atMost = high(uint64)): in
     else:
       0'u64
   monoIn(left, monoNow)
+
+const AskAgainNs* = 50_000_000'i64
+  ## [IMPL; G1368] A failed or unanswered evaluation ahead of a decision's end is
+  ## not asked for again this short before it, which bounds how often it is.
+
+func askAheadMs*(leftMs, evaluationMs: int64): int64 =
+  ## [IMPL; G1368, G1489] How long before the end of a decision that lasts
+  ## `leftMs` more the next one is asked for: twice the evaluation deadline, so
+  ## that the first evaluation has all of it, but a fifth at most.
+  min(leftMs div 5, 2 * evaluationMs)
+
+func askAgainNs*(leftNs: int64): Opt[int64] =
+  ## [IMPL; G1368] After how long an evaluation that failed is asked for again,
+  ## `leftNs` before the decision's end: half of that; none when it is near.
+  if leftNs >= AskAgainNs:
+    Opt.some(leftNs div 2)
+  else:
+    Opt.none(int64)
+
+func hurriedNs*(leftNs, evaluationNs: int64): Opt[int64] =
+  ## [IMPL; G1368] The time of an evaluation asked for `leftNs` before the end of
+  ## the decision that it replaces, when it is less than the whole deadline: half
+  ## of what is left, so that one without an answer does not decide the end.
+  if leftNs >= AskAgainNs and leftNs div 2 < evaluationNs:
+    Opt.some(leftNs div 2)
+  else:
+    Opt.none(int64)
 
 func allowAll*(): AuthzPolicy =
   AuthzPolicy()

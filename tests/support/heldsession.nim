@@ -6,6 +6,11 @@
 ## Open Admission (`test_remote_open_admission.nim`). The source's Capability
 ## Authority is `support/fakeca`.
 ##
+## Under Open Admission the target's can be the same `fakeca` (`admitted`): then
+## the target's decisions on the session's admission are as short as the source's
+## on its remote use, so both Runtimes must ask for fresh ones (RUNTIME §9.3.9.2;
+## CA §8), and what fails in a round fails for both.
+##
 ## The decisions end in real time, and this process asks for each a fifth of its
 ## time ahead of the last one's end. A machine that keeps the process from running
 ## for longer than that ends a session that nothing is wrong with. So a round that
@@ -46,6 +51,10 @@ when defined(posix) or defined(windows):
       decisions*: int
         ## how many it depends on: one for its route, and under Open Admission
         ## one for the admission's own connection
+      admitted*: proc(): int
+        ## how many Open Admissions the target has made, if `fakeca` is its
+        ## authority too; else nil
+      setBack*: proc() ## sets the wall clock of both Runtimes back, or nil
 
     DirectHold* = ref object ## What a consumer in this process holds.
       handle*: LogosRouteHandle
@@ -59,8 +68,12 @@ when defined(posix) or defined(windows):
       heDenied = "a policy change that denies"
       heSilent = "an authority that no longer answers"
       heFailing = "an authority that answers with an error"
+      heRefused = "the target's authority refuses the admission at its next refresh"
+      heUnanswered = "the target's authority no longer answers"
 
   const
+    SourceEnds* = {heDenied .. heFailing}
+    TargetEnds = {heRefused, heUnanswered}
     FirstMs =
       (when defined(windows): 8_000
       elif defined(macosx): 4_000
@@ -71,6 +84,7 @@ when defined(posix) or defined(windows):
       ## wrong one takes a minute at least (an unanswered evaluation) or never
       ## comes
     RemoteUse = "remote-use"
+    Admission = "admission"
     DecisionOver = "the remote-use decision has expired"
       ## why an opening is refused whose decision ran out meanwhile
     MeterEvent = "meter.changed_event"
@@ -298,14 +312,25 @@ when defined(posix) or defined(windows):
       .mapIt($((it.ticks - start.ticks) div 1_000_000))
       .join(", ")
 
+  proc admissionsAsked(): int =
+    ## The target's evaluations of any admission since `forget`.
+    received().countIt(it.what == Admission)
+
+  proc allowFor(consumer: string, validMs: int) =
+    ## Each decision on its remote use, and on its admission if `fakeca` makes
+    ## that too, is valid for `validMs`.
+    setScript(
+      allow(RemoteUse, consumer, validMs = validMs), allow(Admission, validMs = validMs)
+    )
+
   proc decideShortly*(consumer: string) =
     ## Each decision on its remote use is valid for `decisionMs` from now on.
-    setScript(allow(RemoteUse, consumer, validMs = decisionMs))
+    consumer.allowFor(decisionMs)
 
   proc decideForOpening*(consumer: string) =
     ## The same for `openingMs`, for a session that is opened next.
     decided = getMonoTime()
-    setScript(allow(RemoteUse, consumer, validMs = openingMs()))
+    consumer.allowFor(openingMs())
 
   proc awaitEnd*(s: HeldSession): Opt[ErrorCode] =
     ## What the observer of the handle's end got; none if it got nothing in time.
@@ -384,26 +409,41 @@ when defined(posix) or defined(windows):
           askedAt(s.consumer, start) & " ms of " & $msSince(start) & ", with " & $calls &
           " calls"
       )
+    if s.admitted != nil and admissionsAsked() < decisions:
+      result.add("the target asked for only " & $admissionsAsked() & " decisions")
 
   proc outlives(s: var HeldSession, how: Verdict, validMs: int): seq[string] =
     ## One evaluation ahead of the end of a decision valid for `validMs`, which
     ## leaves time for another on a loaded machine, ends by `how`, and the next
-    ## succeeds.
-    setScript(allow(RemoteUse, s.consumer, validMs = validMs))
+    ## succeeds. So too at the target, if `fakeca` is its authority.
+    let atTarget = s.admitted != nil
+    forget()
+    s.consumer.allowFor(validMs)
+    if atTarget and
+        not until(
+          proc(): bool =
+            admissionsAsked() > 0,
+          openingMs(),
+        ):
+      return @["the target asked for no decision ahead of the end"]
     let (code, first, _) = s.decideAnew()
     if code != Opt.some(ecOk):
       return @["the session does not carry a call: " & $code]
     forget()
     let consumer = s.consumer
-    setScript(rule(how, RemoteUse, consumer))
+    if how == vHang:
+      hold()
+    setScript(rule(how, RemoteUse, consumer), rule(how, Admission))
     if not until(
       proc(): bool =
-        asked(consumer) > 0,
+        asked(consumer) > 0 and (not atTarget or admissionsAsked() > 0),
       validMs,
     ):
       return @["no decision was asked for ahead of the end"]
     let failed = askedAt(consumer, first)
     decideShortly(consumer)
+    defer:
+      release()
     s.livesOn(2).mapIt(
       "after an evaluation with " & $how & " (asked for " & failed &
         " ms after the change): " & it
@@ -418,9 +458,24 @@ when defined(posix) or defined(windows):
 
     if how == heDenied:
       setScript(allow(RemoteUse, s.consumer)) # its own end is far away
-    let (code, first, last) = s.decideAnew()
+    elif how in TargetEnds:
+      # The source's decisions reach far, and the target's do not.
+      setScript(allow(RemoteUse, s.consumer), allow(Admission, validMs = decisionMs))
+    var (code, first, last) = s.decideAnew()
     if code != Opt.some(ecOk):
       return @["the session does not carry a call: " & $code]
+    if how in TargetEnds:
+      forget()
+      if not until(
+        proc(): bool =
+          admissionsAsked() > 0,
+        openingMs(),
+      ):
+        return @["the target asked for no decision ahead of the end"]
+      # When the target asked for the decision that is the last.
+      last = getMonoTime()
+      let ticks = received().filterIt(it.what == Admission)[0].ticks
+      first = last - initDuration(nanoseconds = last.ticks - ticks)
     forget()
     var since = last
     case how
@@ -433,18 +488,31 @@ when defined(posix) or defined(windows):
       hold()
     of heFailing:
       setScript(rule(vError, RemoteUse, s.consumer))
+    of heRefused:
+      setScript(rule(vDeny, Admission))
+    of heUnanswered:
+      setScript(rule(vHang, Admission))
+      hold()
     let ended = s.awaitEnd()
     let (atLeast, atMost) = (msSince(first), msSince(since))
     expect ended == Opt.some(ecNotAuthorised), "the handle ended with " & $ended
     if how == heDenied:
       expect atMost <= soonMs(), "it took " & $atMost & " ms to end"
+    elif how == heRefused:
+      # With the question for the next decision, a fifth of the time ahead.
+      expect atMost <= decisionMs + soonMs(), "it ended after " & $atMost & " ms"
+      expect admissionsAsked() == 1, $admissionsAsked() & " decisions were asked for"
     else:
       # Not before the last decision's end, and not after it: an evaluation
       # that is not answered goes on for a minute in these fixtures. The end is
       # counted from the whole millisecond in which the decision was made.
       expect atLeast >= decisionMs - 1, "it ended after " & $atLeast & " ms"
       expect atMost <= decisionMs + soonMs(), "it ended after " & $atMost & " ms"
-      let n = asked(s.consumer)
+      let n =
+        if how == heUnanswered:
+          admissionsAsked()
+        else:
+          asked(s.consumer)
       expect n in 1 .. 40, $n & " decisions were asked for"
     let after = s.call(1)
     expect after == Opt.some(ecNotAuthorised), "a later call gave " & $after
@@ -453,6 +521,11 @@ when defined(posix) or defined(windows):
   proc livesAndEnds(s: var HeldSession, how: HeldEnd): seq[string] =
     let before = sessionEndsForTests()
     let consumer = s.consumer
+    let admissions =
+      if s.admitted != nil:
+        s.admitted()
+      else:
+        0
     forget()
     decideShortly(consumer)
     if how == heDenied:
@@ -465,10 +538,19 @@ when defined(posix) or defined(windows):
       var bad = s.livesOn(3)
       if bad.len == 0:
         bad = s.outlives(vError, 3 * decisionMs)
+      if bad.len == 0 and s.admitted != nil:
+        # Given up after half of what is left; the next question, half of the rest
+        # later, still leaves a fortieth of this for its answer.
+        bad = s.outlives(vHang, openingMs())
+      if bad.len == 0 and s.setBack != nil:
+        s.setBack()
+        bad = s.livesOn(3).mapIt("after the wall clocks were set back: " & it)
       if bad.len > 0:
         return bad
       if sessionEndsForTests() != before:
         return @["the session was replaced"]
+      if s.admitted != nil and s.admitted() != admissions:
+        return @["the target made another admission"]
     result = s.endsWith(how)
     if not until(
       proc(): bool =
@@ -567,10 +649,10 @@ when defined(posix) or defined(windows):
     ## round again, which needs another session.
     again
 
-  iterator heldRounds*(): tuple[how: HeldEnd, n: int] =
+  iterator heldRounds*(ends = SourceEnds): tuple[how: HeldEnd, n: int] =
     ## Each end, with a number of its own for each round.
     var n = 0
-    for how in HeldEnd:
+    for how in ends:
       while true:
         again = false
         yield (how, n)

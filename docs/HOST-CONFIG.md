@@ -1289,7 +1289,7 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
   address. `facade_freshness_ms` bounds reflected-state validity (100 ms–3,600,000 ms, default
   30,000 ms); `max_continuation_hops` bounds transparent continuation resolution (1–16, default 4).
 - **Open Admission limits** (`remote.open_admission`; RUNTIME §9.3.9.1, §9.3.9.2; TRANSPORT §8.6;
-  DECISIONS G1355 to G1361 and G1370, [IMPL]). What consumers without an enrollment may use of this Runtime, all of
+  DECISIONS G1355 to G1361, G1370 and G1488 to G1490, [IMPL]). What consumers without an enrollment may use of this Runtime, all of
   them together unless the table says otherwise. An absent field keeps its default; a value outside its
   range refuses the configuration, naming the range. Enrolled Runtimes and local modules have limits of their own, which
   none of this counts toward. The two `max_outgoing_` fields are for the other direction: what this
@@ -1297,9 +1297,9 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
 
   | Field | Default | Range | At the limit |
   |---|---|---|---|
-  | `max_evaluations` | 64 | 1–256 | admissions being evaluated at once; one more Hello is refused `NOT_AUTHORISED` |
+  | `max_evaluations` | 64 | 1–256 | admissions being evaluated at once, new ones and live ones that are decided again ahead of their end; one more Hello is refused `NOT_AUTHORISED`, and a live admission waits |
   | `max_evaluations_per_listener` | 16 | 1–256 | the same, for one listener |
-  | `evaluations_per_second` | 256 | 1–100,000 | admissions evaluated within any second; one more Hello is refused `NOT_AUTHORISED` |
+  | `evaluations_per_second` | 256 | 1–100,000 | admissions evaluated within any second, new and live ones; one more Hello is refused `NOT_AUTHORISED`, and a live admission waits |
   | `evaluations_per_second_per_listener` | 64 | 1–100,000 | the same, for one listener |
   | `max_associations` | 1,024 | 1–65,536 | live admissions; one more Hello is refused `NOT_AUTHORISED` |
   | `max_associations_per_listener` | 256 | 1–65,536 | the same, for one listener |
@@ -1334,9 +1334,26 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
 
   `idle_ms` ends the cheapest way to hold a place among the live admissions, a connection that only stays
   open. It does not end the others: a caller that sends one request before each `idle_ms` keeps its place
-  until its authority ends, so what bounds an admission is the `valid_until` that the Capability Authority
-  gives it. There is no limit for each source address: callers behind one address translator would share
-  it, and a caller with many addresses would not notice it.
+  for as long as the Capability Authority goes on admitting it. There is no limit for each source address:
+  callers behind one address translator would share it, and a caller with many addresses would not notice it.
+
+  **Live admissions are decided again** (CA l.1026; DECISIONS G1489, G1490). The Runtime asks the Capability
+  Authority for the next decision on each live admission before the one in force ends, also on one that nothing
+  uses: twice `evaluation_deadline_ms` ahead, but a fifth of the decision's validity at most. While that decision
+  lasts, nothing waits. When none follows in time, the admission ends with all its routes
+  (`authority-expired`), and the consumer has to connect again. What to set up for it:
+
+  - **The rate.** These evaluations count in `evaluations_per_second` and `max_evaluations`, and go before new
+    Hellos. They need about 1.25 times the live admissions, divided by the validity in seconds, in each second.
+    With `max_associations` at 1,024 and `decision_validity_ms` at 300,000, that is about 4 in a second. When it is
+    more than the limits, the limits win and admissions end. The evaluations after a policy change have
+    `max_reevaluations`, and count in neither of the two.
+  - **The validity.** Below ten times `evaluation_deadline_ms` (50 s by default) the first question has less than
+    a whole deadline to be answered in. The Runtime says so once in its diagnostics.
+  - **The audit log.** Each of these evaluations is a record of the authority's: at the same rate, and for as long as
+    the admissions live. With the numbers above, the default 16,384 of `audit.admission_records` hold about an hour.
+  - **A slow authority or audit store.** One that stalls for longer than the time ahead ends the admissions that
+    are due meanwhile.
 
   Whoever reaches such a listener can cause diagnostics at will: failed handshakes, refused Hellos,
   admissions and their ends, failed route requests, provider connections refused, opened and ended. The
@@ -1398,6 +1415,9 @@ can apply a new value while it runs) and, optionally, a package `default_value`.
     data sent may wait for the peer's system to acknowledge it. On Linux it also takes the place of
     `keep_alive_probes` there: unanswered probes end that connection once it has been silent this long. A
     provider session has no such limit ([REMOTE.md](REMOTE.md), "Open Admission limits").
+  - Together they are the longest time for which the admission of a consumer that vanished is kept, 30 s with the
+    defaults: its decisions are refreshed as long as it lives (above, "Live admissions are decided again"), and events
+    for its subscriptions count as use, so neither an end of a decision nor `idle_ms` ends it.
 - **Results.** A result's message and detail stay in the calling thread's storage until that
   thread's next call into the library, or until the thread exits (our reading where RUNTIME l.3953
   is silent); `LOGOS_OK` carries neither.

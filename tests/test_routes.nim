@@ -186,7 +186,6 @@ suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)
     )
     proc connect(bytes: seq[byte], useRoot = rcRoot): RcResult =
       var expected = useRoot
-      var validUntil: uint64 = 0
       toResult(
         rc.vtable.connectRemote(
           rc,
@@ -194,7 +193,6 @@ suite "run.routes: Runtime Control binding (RUNTIME §9, §9.3; INTERFACE §5.2)
           csize_t(bytes.len),
           addr expected,
           addr acquired,
-          addr validUntil,
         )
       )
 

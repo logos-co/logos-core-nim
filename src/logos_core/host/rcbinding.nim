@@ -837,7 +837,6 @@ proc remoteConnectRemoteOp(
     endpointLen: csize_t,
     expectedRoot: ptr ContractRoot,
     outBinding: ptr LogosRuntimeControlBinding,
-    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE l.3879-3881; IFC-0494] Only permitted on the local binding.
   bindingEnter()
@@ -964,7 +963,6 @@ proc rcConnectRemoteOp(
     endpointLen: csize_t,
     expectedRoot: ptr ContractRoot,
     outBinding: ptr LogosRuntimeControlBinding,
-    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.cdecl.} =
   ## As `bindings.rcConnectRemoteOp`: the input checks here, the rest by the
   ## Runtime.
@@ -973,7 +971,7 @@ proc rcConnectRemoteOp(
   if outBinding != nil:
     outBinding.vtable = nil
     outBinding.state = nil
-  checkConnectRemoteInput(endpoint, endpointLen, expectedRoot, outAdmissionValidUntil).isOkOr:
+  checkConnectRemoteInput(endpoint, endpointLen, expectedRoot).isOkOr:
     return status(error)
   if outBinding == nil:
     return status(ecInvalidParams, "null binding output")
@@ -1001,8 +999,6 @@ proc rcConnectRemoteOp(
     remoteBindings = rb
   outBinding.vtable = addr remoteRcVtable
   outBinding.state = rb
-  if a.validUntil > 0'u64:
-    outAdmissionValidUntil[] = a.validUntil
   LogosResult()
 
 proc rcReleaseOp(

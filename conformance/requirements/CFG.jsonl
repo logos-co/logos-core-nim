@@ -1,4 +1,4 @@
-{"spec": "spec-module-configuration.md", "rev": "513c8faaeac02b35eb091ba41b5ee12f9cb6262e", "next": 160}
+{"spec": "spec-module-configuration.md", "rev": "91b1e4cda0e6050e0a07e646ce2b123385c7827d", "next": 160}
 {"id": "CFG-0001", "kind": "heading", "section": "LOGOS-MODULE-CONFIGURATION", "heading": "LOGOS-MODULE-CONFIGURATION", "line": 1, "fingerprint": "ba1838215db019e85ef2303e8c593e20", "text": "LOGOS-MODULE-CONFIGURATION"}
 {"id": "CFG-0002", "kind": "heading", "section": "Abstract", "heading": "Abstract", "line": 12, "fingerprint": "bdb8d0f24449b057b6f7f4ba3768217c", "text": "Abstract"}
 {"id": "CFG-0003", "kind": "heading", "section": "Scope", "heading": "Scope", "line": 28, "fingerprint": "cec016df8465c6d8a99897c0fbdc5e28", "text": "Scope"}

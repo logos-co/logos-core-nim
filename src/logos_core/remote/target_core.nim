@@ -96,13 +96,6 @@ type
 proc nowMs(): int64 =
   getMonoTime().ticks div 1_000_000
 
-proc nowWallMsUint64(): uint64 =
-  let t = getTime()
-  let s = t.toUnix()
-  if s <= 0:
-    return 0'u64
-  uint64(s) * 1000'u64 + uint64(t.nanosecond div 1_000_000)
-
 proc sendReports(r: TargetCore, reports: openArray[FoldReport]) =
   for x in reports:
     r.emit(handshakeFailed(x.failure, x.count))
@@ -376,7 +369,7 @@ proc dialAndHello(
       await s.close()
       return err((ecInvalidParams, "the response names another module"))
     let admCheck = validateOpenAdmissionResult(
-      rh.token, r.runtime, expectedExport, TlsOpenTcpProfile, nowWallMsUint64()
+      rh.token, r.runtime, expectedExport, TlsOpenTcpProfile
     )
     if admCheck.isErr:
       var tmpCb = cb

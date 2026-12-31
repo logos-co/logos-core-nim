@@ -1,4 +1,4 @@
-{"spec": "spec-module-security-considerations.md", "rev": "513c8faaeac02b35eb091ba41b5ee12f9cb6262e", "next": 59}
+{"spec": "spec-module-security-considerations.md", "rev": "91b1e4cda0e6050e0a07e646ce2b123385c7827d", "next": 59}
 {"id": "SEC-0001", "kind": "heading", "section": "LOGOS-MODULE-SECURITY-CONSIDERATIONS", "heading": "LOGOS-MODULE-SECURITY-CONSIDERATIONS", "line": 1, "fingerprint": "9bb0255b1ea788a446f696869fe9b85a", "text": "LOGOS-MODULE-SECURITY-CONSIDERATIONS"}
 {"id": "SEC-0002", "kind": "heading", "section": "Abstract", "heading": "Abstract", "line": 12, "fingerprint": "bdb8d0f24449b057b6f7f4ba3768217c", "text": "Abstract"}
 {"id": "SEC-0003", "kind": "heading", "section": "§1", "heading": "1. Scope", "line": 27, "fingerprint": "6688f655bb958ce1f611d30df40b23af", "text": "1. Scope"}

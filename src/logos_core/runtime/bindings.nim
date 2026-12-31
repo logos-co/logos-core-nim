@@ -105,13 +105,12 @@ proc rcConnectRemoteOp(
     endpointLen: csize_t,
     expectedRoot: ptr ContractRoot,
     outBinding: ptr LogosRuntimeControlBinding,
-    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.cdecl.} =
   bindingEnter()
   if outBinding != nil:
     outBinding.vtable = nil
     outBinding.state = nil
-  checkConnectRemoteInput(endpoint, endpointLen, expectedRoot, outAdmissionValidUntil).isOkOr:
+  checkConnectRemoteInput(endpoint, endpointLen, expectedRoot).isOkOr:
     return status(error)
   # [SPEC INTERFACE §5.2] Decoding and schema failures carry validation detail.
   let v = decodePayload(view(endpoint, endpointLen)).valueOr:
@@ -234,7 +233,6 @@ proc rcConnectRemoteOp(
     bindingBytes,
     root,
     outBinding,
-    outAdmissionValidUntil,
   )
 
 proc rcReleaseOp(
@@ -869,7 +867,6 @@ proc remoteConnectRemoteOp(
     endpointLen: csize_t,
     expectedRoot: ptr ContractRoot,
     outBinding: ptr LogosRuntimeControlBinding,
-    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.cdecl.} =
   ## [SPEC INTERFACE l.3879-3881; IFC-0494] `connect_remote` is permitted only
   ## on the local Runtime Control binding; on an acquired remote binding it
@@ -998,7 +995,6 @@ proc hookConnectRemote(
     bindingBytes: seq[byte],
     expectedRoot: Digest,
     outBinding: ptr LogosRuntimeControlBinding,
-    outAdmissionValidUntil: ptr uint64,
 ): LogosResult {.nimcall, gcsafe, raises: [].} =
   let r = cast[RemoteSrc](src)
   let opened = r.acquireBinding(
@@ -1016,9 +1012,6 @@ proc hookConnectRemote(
   st.targetRuntime = fixed(targetRuntime)
   outBinding.vtable = addr remoteRcVtable
   outBinding.state = st
-  # Mutual Runtime Enrollment writes 0; Open Admission writes `valid_until > 0`.
-  if outAdmissionValidUntil != nil:
-    outAdmissionValidUntil[] = opened.validUntil
   LogosResult()
 
 proc hookMaterializeLocal(

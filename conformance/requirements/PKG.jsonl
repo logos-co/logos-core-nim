@@ -1,4 +1,4 @@
-{"spec": "spec-module-package-manager.md", "rev": "513c8faaeac02b35eb091ba41b5ee12f9cb6262e", "next": 669}
+{"spec": "spec-module-package-manager.md", "rev": "91b1e4cda0e6050e0a07e646ce2b123385c7827d", "next": 669}
 {"id": "PKG-0001", "kind": "heading", "section": "LOGOS-MODULE-PACKAGE-MANAGER", "heading": "LOGOS-MODULE-PACKAGE-MANAGER", "line": 1, "fingerprint": "14df3e9880930079e2eeefdf4db7fa06", "text": "LOGOS-MODULE-PACKAGE-MANAGER"}
 {"id": "PKG-0002", "kind": "heading", "section": "Abstract", "heading": "Abstract", "line": 12, "fingerprint": "bdb8d0f24449b057b6f7f4ba3768217c", "text": "Abstract"}
 {"id": "PKG-0003", "kind": "kw", "section": "Abstract", "heading": "Abstract", "line": 24, "fingerprint": "b3f7cf3e5da0714ef704a8eed594e9d4", "text": "Every Package Manager provider MUST be a local module provider backed by a local module instance."}

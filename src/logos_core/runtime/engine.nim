@@ -790,8 +790,14 @@ type
     providerInstance: string ## owning local module instance id
     decisionId: string
     authorityGen: uint64 ## CA binding generation under which admission was granted
-    validUntilWallMs: uint64 ## finite CA `valid_until` (never extended on re-eval)
-    monoDeadline: int64 ## monotonic deadline immune to wall-clock rollback
+    validUntilWallMs: uint64 ## the CA `valid_until` of the decision in force
+    monoDeadline: int64 ## its end by the monotonic clock, which nobody sets back
+    refreshMono: int64
+      ## [SPEC CA §8 l.1026; G1489] monotonic ns: when a fresh decision is asked for;
+      ## `high(int64)`: not any more, the end is near
+    refreshTry: int ## the refresh whose answer counts
+    refreshing: bool ## it is out, and blocks nothing (`reauth` does)
+    refreshWaits: bool ## it is due, and the limits have no room (`openRefreshAgain`)
     lastUsed: int64
       ## [IMPL; G1356] monotonic ns: its last Runtime Control request, or traffic on a
       ## session of one of its routes (`used`)
@@ -1145,6 +1151,13 @@ type
       ## those being evaluated again; the next of the queue begins under
       ## `openMaxReevals`
     openReauthPumping: bool ## `pumpOpenReauth` runs: an answer came at once
+    openRefreshQueue: Deque[WaitingEval]
+      ## [G1490] the refreshes of live admissions that wait for a worker: before
+      ## `openEvalQueue`, and no more than may be out at once
+    openRefreshAgain: int64
+      ## when the rate has room again for a refresh that waits (`refreshWaits`)
+    openRefreshPumping: bool ## `pumpRefreshes` runs: an answer came at once
+    openShortNoted: bool ## a short validity of admissions was diagnosed
 
 const
   MaxPasses = 8 ## [IMPL] handler passes per operation; more is an evaluation failure
@@ -4924,10 +4937,10 @@ proc monoNow(st: State): int64 =
 
 proc clocks(st: State): (uint64, int64) =
   ## [G1399] One reading of the wall and the monotonic clock, for an Open
-  ## Admission and its routes: they have the same deadlines (`boundBy`), and read
-  ## twice one could pass in between, for the routes alone. The monotonic clock
-  ## first: a deadline that `monoEnd` set, by the wall clock's reading first,
-  ## passes no earlier than that clock reaches the end.
+  ## Admission and its routes: with the same `valid_until`, read twice, it could
+  ## pass in between, for the routes alone. The monotonic clock first: a deadline
+  ## that `monoEnd` set, by the wall clock's reading first, passes no earlier than
+  ## that clock reaches the end.
   let mono = st.monoNow
   (st.wallNow, mono)
 
@@ -4936,6 +4949,7 @@ when defined(lcnTestHooks):
     cuPass ## `expireRoutes`: the Open Admissions, then every route
     cuRoute ## `expireIfDue`: a route's admission, then the route
     cuDecision ## `evaluated`: a decision, then how long the cache has it
+    cuAnswer ## `judge`: the deadlines, then the answer about an Open Admission
 
   var clockSteps: array[ClockUse, Atomic[int]]
 
@@ -4949,9 +4963,12 @@ when defined(lcnTestHooks):
     if ms > 0:
       st.clock.advance(ms)
 
-proc evaluationDeadline(st: State): Duration =
-  let d = st.cfg.authority.get(AuthorityPolicy()).evaluationDeadline
+func evaluationDeadlineOf(cfg: EngineConfig): Duration =
+  let d = cfg.authority.get(AuthorityPolicy()).evaluationDeadline
   if d <= initDuration(): DefaultEvaluationDeadline else: d
+
+proc evaluationDeadline(st: State): Duration =
+  st.cfg.evaluationDeadlineOf
 
 proc derivedRule(st: State, q: AuthzRequest): bool =
   ## [SPEC RUNTIME l.1548-1566, l.1590-1596; plan §2.13] The rules protected
@@ -5118,11 +5135,11 @@ func answered(w: WaitingEval): bool =
   ## binding was lost, or the Runtime shuts down.
   w.pending.done or w.pending.filled[w.index]
 
-proc dropAnsweredEvals(st: State) =
-  for _ in 0 ..< st.openEvalQueue.len:
-    let w = st.openEvalQueue.popFirst()
+proc dropAnswered(waiting: var Deque[WaitingEval]) =
+  for _ in 0 ..< waiting.len:
+    let w = waiting.popFirst()
     if not w.answered:
-      st.openEvalQueue.addLast(w)
+      waiting.addLast(w)
 
 proc startEval(
     st: State, p: Pending, i: int, bytes: seq[byte], cacheable: bool, retries = 0
@@ -5145,16 +5162,20 @@ proc startEval(
   if open and st.openEvalBusy >= st.limits.openEvalWorkers:
     # [SPEC TRANSPORT §8.6; IMPL] They keep some of the lane's workers busy, not
     # all: what waits, waits apart, and takes no one else's place.
+    let w = WaitingEval(
+      pending: p, index: i, bytes: bytes, cacheable: cacheable, retries: retries
+    )
+    if q.refresh:
+      # [IMPL-DECISION G1490] What strangers newly ask for ends no live admission.
+      st.openRefreshQueue.dropAnswered()
+      st.openRefreshQueue.addLast(w)
+      return
     if st.openEvalQueue.len >= EvalQueue:
-      st.dropAnsweredEvals()
+      st.openEvalQueue.dropAnswered()
     if st.openEvalQueue.len >= EvalQueue:
       st.fill(p, i, st.failure(q, "the evaluation queue is full"))
     else:
-      st.openEvalQueue.addLast(
-        WaitingEval(
-          pending: p, index: i, bytes: bytes, cacheable: cacheable, retries: retries
-        )
-      )
+      st.openEvalQueue.addLast(w)
     return
   if not q.renewal and st.evalBusy >= EvalWorkers + EvalQueue:
     # [IMPL] An admission failure before evaluation begins. [CA §5.1
@@ -6069,9 +6090,15 @@ proc isStale(st: State, e: Eval, res: EvalResult): bool =
   false
 
 proc pumpOpenEvals(st: State) =
-  ## Begins the evaluations for Open Admission consumers there is room for.
-  while st.openEvalQueue.len > 0 and st.openEvalBusy < st.limits.openEvalWorkers:
-    let w = st.openEvalQueue.popFirst()
+  ## Begins the evaluations for Open Admission consumers there is room for, the
+  ## refreshes of live admissions first [G1490].
+  while st.openRefreshQueue.len + st.openEvalQueue.len > 0 and
+      st.openEvalBusy < st.limits.openEvalWorkers:
+    let w =
+      if st.openRefreshQueue.len > 0:
+        st.openRefreshQueue.popFirst()
+      else:
+        st.openEvalQueue.popFirst()
     if w.answered:
       continue
     let q = w.pending.reqs[w.index]
@@ -6424,16 +6451,15 @@ proc setValidity(st: State, r: Route, a: AuthzAnswer) =
     r.expiresAt = Opt.none(uint64)
     r.monoDeadline = Opt.none(int64)
 
-proc boundBy(r: Route, adm: OpenAdmission) =
-  ## [SPEC RUNTIME §9.3.9.2; G1399] A route of `adm` ends no later than `adm`. One
-  ## with the same end has the same deadline on the monotonic clock too: its own
-  ## was computed at another moment, may come a moment earlier, and would end the
-  ## route alone when the wall clock was set back.
-  if r.expiresAt.isNone or adm.validUntilWallMs <= r.expiresAt.get:
-    r.expiresAt = Opt.some(adm.validUntilWallMs)
-    r.monoDeadline = Opt.some(adm.monoDeadline)
-  elif r.monoDeadline.isNone or adm.monoDeadline < r.monoDeadline.get:
-    r.monoDeadline = Opt.some(adm.monoDeadline)
+func refreshDue(st: State, adm: OpenAdmission): int64 =
+  ## When this thread must look at the next decision on `adm`; `high(int64)`: an
+  ## answer comes first, or none is asked for any more.
+  if adm.refreshing or adm.reauth in {raQueued, raPending}:
+    high(int64)
+  elif adm.refreshWaits:
+    st.openRefreshAgain
+  else:
+    adm.refreshMono
 
 proc nextExpiry(st: State): Opt[MonoTime] =
   ## When the Runtime thread next checks route validity, on the real
@@ -6467,7 +6493,9 @@ proc nextExpiry(st: State): Opt[MonoTime] =
       let d =
         getMonoTime() +
         initDuration(
-          nanoseconds = max(min(adm.monoDeadline, st.idleEnd(adm)) - st.monoNow, 0)
+          nanoseconds = max(
+            min([adm.monoDeadline, st.idleEnd(adm), st.refreshDue(adm)]) - st.monoNow, 0
+          )
         )
       if t.isNone or d < t.get:
         t = Opt.some(d)
@@ -10275,10 +10303,6 @@ proc establish(st: State, q: Request, x: Inst) =
   for (r, ans) in made:
     st.routes[r.id] = r
     st.setValidity(r, ans)
-    if isOpen:
-      # [SPEC RUNTIME §9.3.9.2] Route validity cannot outlive its Open Admission.
-      r.boundBy(openAdm)
-      st.timed.incl(r.id)
     let rec = r.record(st.runtimeId)
     redacted.routes.add(rec)
     if r.mode == rmLocalTransport:
@@ -10386,9 +10410,6 @@ proc shorten(st: State, r: Route, a: AuthzAnswer) =
   let d = monoEnd(a.validUntil.get, wall, mono)
   if r.monoDeadline.isNone or d < r.monoDeadline.get:
     r.monoDeadline = Opt.some(d)
-  let adm = st.openAdmissions.getOrDefault(r.openAdmissionToken)
-  if adm != nil:
-    r.boundBy(adm)
   st.timed.incl(r.id)
 
 proc pumpReauth(st: State) {.gcsafe.}
@@ -10478,10 +10499,8 @@ proc setSrcRemoteUseValidity(
   if remMs <= 0:
     r.remoteUseRenewMono = Opt.none(int64)
   else:
-    # [IMPL; G1368] Twice the evaluation deadline ahead, so that the first
-    # evaluation has all of it (`startSrcReauth`), but a fifth at most.
-    let margin = min(remMs div 5, 2 * st.evaluationDeadline.inMilliseconds)
-    r.remoteUseRenewMono = Opt.some(mono + max(remMs - margin, 1'i64) * 1_000_000)
+    let ahead = askAheadMs(remMs, st.evaluationDeadline.inMilliseconds)
+    r.remoteUseRenewMono = Opt.some(mono + max(remMs - ahead, 1'i64) * 1_000_000)
   st.srcTimed.incl(k)
 
 func srcReauthRequests(r: Route): seq[AuthzRequest] =
@@ -10552,11 +10571,6 @@ proc resumeSrcLinkDrains(st: State, r: Route) =
         if ls.active and not ls.paused and ls.queue.len > 0 and not ls.draining:
           st.dispatchLinkDrain(ls)
 
-const SrcReauthAgainNs = 50_000_000'i64
-  ## [IMPL; G1368] A failed or unanswered `remote_use_scope` evaluation is not
-  ## asked again this short before the decision's end, which bounds how often it
-  ## is.
-
 proc srcReauthorized(st: State, r: Route, attempt: int, a: AuthzAnswer) =
   ## [SPEC RUNTIME §9.3.8; CA l.937-941; CORE3B-F2] Settles one
   ## `remote_use_scope` re-evaluation for a materialized remote route.
@@ -10588,10 +10602,11 @@ proc srcReauthorized(st: State, r: Route, attempt: int, a: AuthzAnswer) =
             r.reauth = raFailed
           if r.remoteUseMono.isSome and r.remoteUseRenewMono.isNone:
             # [IMPL; G1368] The session ends with the decision, so one failure
-            # must not decide it: asked again after half of what is left.
-            let left = r.remoteUseMono.get - st.monoNow
-            if left >= SrcReauthAgainNs:
-              r.remoteUseRenewMono = Opt.some(st.monoNow + left div 2)
+            # must not decide it.
+            let mono = st.monoNow
+            let again = askAgainNs(r.remoteUseMono.get - mono)
+            if again.isSome:
+              r.remoteUseRenewMono = Opt.some(mono + again.get)
   st.pumpReauth()
   st.releaseSrcReauthWaiters(r)
   if not r.isTerminal and r.reauth == raNone:
@@ -10610,10 +10625,10 @@ proc startSrcReauth(st: State, r: Route, blockOps = true) =
     # [IMPL; G1368] One that gets no answer must not decide the session's end
     # either: it has half of what is left, and is then asked again as a failed one
     # (`srcReauthorized`).
-    let left = r.remoteUseMono.get - st.monoNow
-    let half = initDuration(nanoseconds = left div 2)
-    if left >= SrcReauthAgainNs and half < st.evaluationDeadline:
-      let by = getMonoTime() + half
+    let time =
+      hurriedNs(r.remoteUseMono.get - st.monoNow, st.evaluationDeadline.inNanoseconds)
+    if time.isSome:
+      let by = getMonoTime() + initDuration(nanoseconds = time.get)
       for q in reqs.mitems:
         q.decideBy = Opt.some(by)
       r.remoteUseHurried = true
@@ -11037,10 +11052,6 @@ proc renew(st: State, q: Request, x: Inst) =
     return
   let (decision, expires) = (r.decisionId, r.expiresAt)
   st.setValidity(r, ans)
-  if isOpen:
-    # [SPEC RUNTIME §9.3.9.2] Route renewal cannot extend Open Admission.
-    r.boundBy(openAdm)
-    st.timed.incl(r.id)
   st.routeChangedRc(r, decision, expires)
   if r.reauth != raNone:
     inc r.reauthTry # a re-authorization still out no longer applies
@@ -12047,6 +12058,8 @@ proc expireOpenAdmissionIfDue(st: State, adm: OpenAdmission) =
   if adm != nil and adm.over(st.wallNow, st.monoNow):
     st.withdrawOpenAdmission(adm, rfAuthorityExpired)
 
+proc pumpRefreshes(st: State, monoNow: int64) {.gcsafe.}
+
 proc expireOpenAdmissions(st: State, wallNow: uint64, monoNow: int64) =
   ## [SPEC RUNTIME §9.3.9.2 l.2990-2992] The admissions that end now: at the
   ## authority's deadline, and [IMPL; G1356] with `route-timeout` those that
@@ -12076,6 +12089,7 @@ proc expireOpenAdmissions(st: State, wallNow: uint64, monoNow: int64) =
       st.withdrawOpenAdmission(
         adm, rfRouteTimeout, why = "idle for " & $st.limits.openIdleMs & " ms"
       )
+  st.pumpRefreshes(monoNow)
 
 proc pumpOpenReauth(st: State) =
   ## Begins the re-evaluations there is room for. One that ends at once calls
@@ -12097,16 +12111,96 @@ proc pumpOpenReauth(st: State) =
   st.openReauthPumping = false
 
 proc queueOpenReauth(st: State, adm: OpenAdmission) =
-  ## `adm` is evaluated again when its turn comes; blocked until then.
+  ## `adm` is evaluated again when its turn comes; blocked until then. The answer
+  ## to a refresh asked for before counts for nothing.
+  inc adm.refreshTry
+  adm.refreshing = false
+  adm.refreshWaits = false
   adm.reauth = raQueued
   st.openReauthQueue.addLast((adm.token, ""))
 
+proc installDecision(
+    st: State, adm: OpenAdmission, a: AuthzAnswer, wall: uint64, mono: int64
+): bool =
+  ## [SPEC CA §8 l.1026-1034; IMPL-DECISION G1488, G1489] The allow `a`, valid until
+  ## its `valid_until`, is the decision in force from here on, with its own end:
+  ## later or earlier than the one before. False: it is over already. One with the
+  ## same end confirms the decision in force, and its end by the monotonic clock
+  ## stays the earlier of the two.
+  let until = a.validUntil.get
+  var ends = monoEnd(until, wall, mono, atMost = until - a.issuedAt)
+  if until == adm.validUntilWallMs:
+    ends = min(ends, adm.monoDeadline)
+  if until <= wall or ends <= mono:
+    return false
+  adm.decisionId = a.decisionId
+  adm.validUntilWallMs = until
+  adm.monoDeadline = ends
+  adm.refreshWaits = false
+  adm.refreshMono = high(int64)
+  let deadline = st.evaluationDeadline.inMilliseconds
+  if ends - mono >= AskAgainNs:
+    let left = (ends - mono) div 1_000_000
+    adm.refreshMono = mono + max(left - askAheadMs(left, deadline), 1) * 1_000_000
+  if not st.openShortNoted and until - a.issuedAt < 10 * uint64(deadline):
+    st.openShortNoted = true
+    st.diagnose(
+      "admissions without an enrollment are decided for " & $(until - a.issuedAt) &
+        " ms at a time: with less than " & $(10 * deadline) &
+        " ms, ten evaluation deadlines, a refresh has less than a whole one to be answered in"
+    )
+  true
+
+proc admissionRequest(adm: OpenAdmission, decideBy = Opt.none(MonoTime)): AuthzRequest =
+  AuthzRequest(
+    action: aaAdmission,
+    operation: "admission",
+    consumer: adm.consumer,
+    binding: adm.exportBytes,
+    fresh: true,
+    decideBy: decideBy,
+  )
+
+proc hurriedBy(st: State, adm: OpenAdmission): Opt[MonoTime] =
+  ## [IMPL; G1489] When a question on `adm` asked now is given up, so that another
+  ## can follow before its decision ends.
+  let time =
+    hurriedNs(adm.monoDeadline - st.monoNow, st.evaluationDeadline.inNanoseconds)
+  if time.isSome:
+    Opt.some(getMonoTime() + initDuration(nanoseconds = time.get))
+  else:
+    Opt.none(MonoTime)
+
+proc judge(st: State, adm: OpenAdmission, a: AuthzAnswer): bool =
+  ## [SPEC CA §8 l.1026-1040; IMPL-DECISION G1489] What the fresh answer `a` does to
+  ## the live admission `adm`: an allow is installed, which is true; a deny, or an
+  ## allow of less, withdraws it; no answer changes nothing, and is asked for again
+  ## while the decision in force lasts. Nothing that comes after its end counts.
+  when defined(lcnTestHooks):
+    st.stepClock(cuAnswer)
+  let (wall, mono) = st.clocks
+  if adm.over(wall, mono):
+    st.withdrawOpenAdmission(adm, rfAuthorityExpired)
+    return false
+  if a.allows and a.source == psAuthority and a.validUntil.isSome and
+      a.validUntil.get > a.issuedAt:
+    if st.installDecision(adm, a, wall, mono):
+      return true
+  elif a.outcome in {azAllow, azDeny}:
+    st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
+    return false
+  let again = askAgainNs(adm.monoDeadline - mono)
+  adm.refreshMono =
+    if again.isSome:
+      mono + again.get
+    else:
+      high(int64)
+  false
+
 proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
   ## [SPEC CA §8; PLAN-C1] Re-evaluates `admission_scope` under the SAME CA
-  ## binding generation, admission_reference, and export. A fresh allow enforces
-  ## `min(current, new valid_until)` (NEVER extends original deadline); a deny
-  ## withdraws with `authority-revoked`; a temporary eval failure keeps access
-  ## blocked (`raFailed`) without withdrawing.
+  ## binding generation, admission_reference, and export, after the policy changed:
+  ## until an allow is there, the admission permits nothing.
   if adm.isNil or adm.closed:
     return
   if not st.authorityMode or st.caInst.isNil or st.gen != adm.authorityGen:
@@ -12117,15 +12211,8 @@ proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
   inc st.openReauthBusy
   let attempt = adm.reauthTry
   let gen = adm.authorityGen
-  let req = AuthzRequest(
-    action: aaAdmission,
-    operation: "admission",
-    consumer: adm.consumer,
-    binding: adm.exportBytes,
-    fresh: true,
-  )
   st.decideDetached(
-    @[req],
+    @[adm.admissionRequest(st.hurriedBy(adm))],
     proc(got: seq[AuthzAnswer]) =
       dec st.openReauthBusy
       defer:
@@ -12136,34 +12223,11 @@ proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
       if st.gen != gen:
         st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
         return
-      let a = got[0]
-      if a.allows and a.source == psAuthority and a.validUntil.isSome and
-          a.validUntil.get > a.issuedAt:
-        let newWall = a.validUntil.get
-        let (wall, mono) = (st.wallNow, st.monoNow)
-        if newWall <= wall:
-          st.withdrawOpenAdmission(adm, rfAuthorityExpired)
-          return
-        let shorter = newWall < adm.validUntilWallMs
-        # [SPEC CA §8; PLAN-C1] NEVER extend original admission deadline!
-        adm.validUntilWallMs = min(adm.validUntilWallMs, newWall)
-        let newMono = monoEnd(newWall, wall, mono, atMost = newWall - a.issuedAt)
-        adm.monoDeadline = min(adm.monoDeadline, newMono)
-        if shorter:
-          for r in st.routes.values:
-            if not r.isTerminal and r.openAdmissionToken == adm.token and
-                r.expiresAt == Opt.some(adm.validUntilWallMs):
-              r.boundBy(adm) # decided first, with the same new end
-        adm.decisionId = a.decisionId
-        adm.reauth = raNone
+      let allowed = st.judge(adm, got[0])
+      if not adm.closed:
+        adm.reauth = if allowed: raNone else: raFailed
         st.releaseOpenReauthWaiters(adm.token)
-      else:
-        case a.outcome
-        of azAllow, azDeny:
-          st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
-        of azEvaluationFailed, azRefused:
-          adm.reauth = raFailed
-          st.releaseOpenReauthWaiters(adm.token),
+    ,
     proc() =
       # Shutdown. What still waits goes the same way: nothing begins any more.
       dec st.openReauthBusy
@@ -12171,6 +12235,139 @@ proc startOpenAdmissionReauth(st: State, adm: OpenAdmission) =
         st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
       st.pumpOpenReauth(),
   )
+
+type OpenEvalPlaces = tuple[listener, total: int]
+  ## Places among the evaluations for one listener, and among all of them.
+
+proc dropBefore(times: var Deque[int64], start: int64) =
+  while times.len > 0 and times.peekFirst < start:
+    discard times.popFirst()
+
+proc openEvalRefusal(
+    st: State, key: seq[byte], mono: int64, soon, now: OpenEvalPlaces = (0, 0)
+): tuple[why: string, again: int64] =
+  ## [SPEC RUNTIME §9.3.9.1 l.2974, §9.3.9.2 l.3000] Which limit on the evaluations
+  ## for the listener `key` has no room for one more, and when it may have again;
+  ## none is an empty `why`. Kept for others are `soon` places of the rate and `now`
+  ## places of those out at once.
+  const Second = 1_000_000_000'i64
+  result.again = high(int64)
+  st.openEvalTimestampsTotal.dropBefore(mono - Second)
+  if st.openEvalTimestampsTotal.len + soon.total >= st.limits.openEvalRatePerSecTotal:
+    result.why = "aggregate Open Admission evaluation rate limit exceeded"
+    if st.openEvalTimestampsTotal.len > 0:
+      result.again = st.openEvalTimestampsTotal.peekFirst + Second + 1
+    return
+  st.openEvalTimestampsPerListener.withValue(key, times):
+    times[].dropBefore(mono - Second)
+    if times[].len + soon.listener >= st.limits.openEvalRatePerSecPerListener:
+      result.why = "per-listener Open Admission evaluation rate limit exceeded"
+      if times[].len > 0:
+        result.again = times[].peekFirst + Second + 1
+      return
+  do:
+    if soon.listener >= st.limits.openEvalRatePerSecPerListener:
+      result.why = "per-listener Open Admission evaluation rate limit exceeded"
+      return
+  if st.openEvalsInFlightTotal + now.total >= st.limits.openMaxEvalsTotal or
+      st.openEvalsInFlightPerListener.getOrDefault(key) + now.listener >=
+      st.limits.openMaxEvalsPerListener:
+    result.why = "Open Admission outstanding evaluation concurrency limit exceeded"
+
+proc takeOpenEval(st: State, key: seq[byte], mono: int64) =
+  ## One evaluation for the listener `key` begins at `mono`.
+  st.openEvalTimestampsTotal.addLast(mono)
+  st.openEvalTimestampsPerListener.mgetOrPut(key, initDeque[int64]()).addLast(mono)
+  inc st.openEvalsInFlightTotal
+  st.openEvalsInFlightPerListener.mgetOrPut(key, 0).inc
+
+proc leaveOpenEval(st: State, key: seq[byte]) =
+  ## One evaluation for the listener `key` has ended.
+  if st.openEvalsInFlightTotal > 0:
+    dec st.openEvalsInFlightTotal
+  let n = st.openEvalsInFlightPerListener.getOrDefault(key)
+  if n > 1:
+    st.openEvalsInFlightPerListener[key] = n - 1
+  else:
+    st.openEvalsInFlightPerListener.del(key)
+
+proc startRefresh(st: State, adm: OpenAdmission, mono: int64) =
+  ## [SPEC CA §8 l.1026; IMPL-DECISION G1489] Asks for a fresh decision on `adm` while
+  ## the one in force goes on, which nothing waits for.
+  if not st.authorityMode or st.caInst.isNil or st.gen != adm.authorityGen:
+    st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
+    return
+  inc adm.refreshTry
+  adm.refreshing = true
+  adm.refreshWaits = false
+  let (attempt, gen, key) = (adm.refreshTry, adm.authorityGen, adm.receivingListener)
+  st.takeOpenEval(key, mono)
+  var request = adm.admissionRequest(st.hurriedBy(adm))
+  request.refresh = true
+  st.decideDetached(
+    @[request],
+    proc(got: seq[AuthzAnswer]) =
+      st.leaveOpenEval(key)
+      if not adm.closed and adm.refreshTry == attempt:
+        adm.refreshing = false
+        if st.gen != gen:
+          st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
+        else:
+          discard st.judge(adm, got[0])
+    ,
+    proc() =
+      st.leaveOpenEval(key)
+      if not adm.closed:
+        st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
+    ,
+  )
+
+proc pumpRefreshes(st: State, monoNow: int64) =
+  ## [IMPL-DECISION G1489, G1490] Begins the refreshes that are due and have room
+  ## under the limits that a Hello has too, the decision that ends first before the
+  ## others. The next pass begins what waits for one of them to end.
+  if st.openRefreshPumping or st.shuttingDown:
+    return
+  var due: seq[OpenAdmission]
+  for adm in st.openAdmissions.values:
+    if not adm.closed and not adm.refreshing and adm.reauth notin {raQueued, raPending} and
+        adm.refreshMono <= monoNow:
+      due.add(adm)
+  if due.len == 0:
+    return
+  st.openRefreshPumping = true
+  st.openRefreshAgain = high(int64)
+  due.sort(
+    proc(a, b: OpenAdmission): int =
+      cmp(a.monoDeadline, b.monoDeadline)
+  )
+  for adm in due:
+    if adm.closed:
+      continue
+    if adm.reauth != raNone:
+      # Blocked, and its last question got no answer: this one is not quiet.
+      st.queueOpenReauth(adm)
+      continue
+    let refusal = st.openEvalRefusal(adm.receivingListener, monoNow)
+    if refusal.why.len == 0:
+      st.startRefresh(adm, monoNow)
+    else:
+      adm.refreshWaits = true
+      st.openRefreshAgain = min(st.openRefreshAgain, refusal.again)
+  st.openRefreshPumping = false
+  st.pumpOpenReauth()
+
+proc refreshesDue(st: State, key: seq[byte], by: int64, most: int): OpenEvalPlaces =
+  ## [IMPL-DECISION G1490] The places that refreshes due until `by` need, of one
+  ## listener no more than the `most` it can get.
+  var each: Table[seq[byte], int]
+  for adm in st.openAdmissions.values:
+    if not adm.closed and not adm.refreshing and adm.reauth == raNone and
+        adm.refreshMono <= by:
+      each.mgetOrPut(adm.receivingListener, 0).inc
+  for k, n in each:
+    result.total += min(n, most)
+  result.listener = min(each.getOrDefault(key), most)
 
 proc reauthOpenAdmissions(st: State) =
   ## [SPEC CA §8] After a `policy_changed` every live admission is evaluated
@@ -12232,13 +12429,7 @@ proc openAdmissionHello(st: State, q: Request) =
   proc releaseEvalSlot() =
     if st.op != nil and st.op.reserved.getOrDefault("open_eval_slot") == "1":
       st.op.reserved["open_eval_slot"] = "0"
-      if st.openEvalsInFlightTotal > 0:
-        dec st.openEvalsInFlightTotal
-      let curL = st.openEvalsInFlightPerListener.getOrDefault(recvKey)
-      if curL > 1:
-        st.openEvalsInFlightPerListener[recvKey] = curL - 1
-      elif curL == 1:
-        st.openEvalsInFlightPerListener.del(recvKey)
+      st.leaveOpenEval(recvKey)
 
   proc refuse(why: string) =
     releaseEvalSlot()
@@ -12292,34 +12483,25 @@ proc openAdmissionHello(st: State, q: Request) =
   let firstPass =
     st.op == nil or st.op.reserved.getOrDefault("open_eval_checked") != "1"
   if firstPass:
+    # [IMPL-DECISION G1490] The refreshes of live admissions go first: those that are
+    # due begin now, and the places for those of the next second are kept.
     let nowNs = st.monoNow
-    let windowStart = nowNs - 1_000_000_000'i64
-    while st.openEvalTimestampsTotal.len > 0 and
-        st.openEvalTimestampsTotal.peekFirst() < windowStart:
-      discard st.openEvalTimestampsTotal.popFirst()
-    if st.openEvalTimestampsTotal.len >= st.limits.openEvalRatePerSecTotal:
-      refuse("aggregate Open Admission evaluation rate limit exceeded")
-      return
-    var lDeque = st.openEvalTimestampsPerListener.getOrDefault(recvKey)
-    while lDeque.len > 0 and lDeque.peekFirst() < windowStart:
-      discard lDeque.popFirst()
-    if lDeque.len >= st.limits.openEvalRatePerSecPerListener:
-      st.openEvalTimestampsPerListener[recvKey] = lDeque
-      refuse("per-listener Open Admission evaluation rate limit exceeded")
-      return
-    let inFlightListener = st.openEvalsInFlightPerListener.getOrDefault(recvKey)
-    if st.openEvalsInFlightTotal >= st.limits.openMaxEvalsTotal or
-        inFlightListener >= st.limits.openMaxEvalsPerListener:
-      refuse("Open Admission outstanding evaluation concurrency limit exceeded")
+    st.pumpRefreshes(nowNs)
+    let refusal = st.openEvalRefusal(
+      recvKey,
+      nowNs,
+      soon = st.refreshesDue(
+        recvKey, nowNs + 1_000_000_000, st.limits.openEvalRatePerSecPerListener
+      ),
+      now = st.refreshesDue(recvKey, nowNs, st.limits.openMaxEvalsPerListener),
+    )
+    if refusal.why.len > 0:
+      refuse(refusal.why)
       return
     if associationsFull():
       refuse("Open Admission live association limit exceeded")
       return
-    st.openEvalTimestampsTotal.addLast(nowNs)
-    lDeque.addLast(nowNs)
-    st.openEvalTimestampsPerListener[recvKey] = lDeque
-    inc st.openEvalsInFlightTotal
-    st.openEvalsInFlightPerListener[recvKey] = inFlightListener + 1
+    st.takeOpenEval(recvKey, nowNs)
     if st.op != nil:
       st.op.reserved["open_eval_checked"] = "1"
       st.op.reserved["open_eval_slot"] = "1"
@@ -12396,29 +12578,7 @@ proc openAdmissionHello(st: State, q: Request) =
     # Others evaluated beside this one may have taken the last place.
     refuse("Open Admission live association limit exceeded")
     return
-  let validUntil = ans.validUntil.get
-  let (wall, mono) = (st.wallNow, st.monoNow)
-  let monoDeadline = monoEnd(validUntil, wall, mono, atMost = validUntil - ans.issuedAt)
-  if monoDeadline <= mono:
-    refuse("admission_scope decision already expired")
-    return
-  let resObj = LogosNSRuntimeControlOpenAdmissionResult(
-    admission: LogosNSRuntimeAdmissionReference(
-      target_runtime: st.runtimeId, admission_id: @admId
-    ),
-    `export`: exportRec,
-    valid_until: validUntil,
-    # [SPEC RUNTIME §9.3.9.1; TRANSPORT §8.4.3.1; PLAN-C2] ALWAYS false on
-    # `logos.remote.open.tls-tcp` (true is valid ONLY for `logos.remote.open.quic`).
-    share_control_connection: false,
-  )
-  let resBytes = encode(resObj).valueOr:
-    refuse("cannot encode open_admission_result")
-    return
-  inc st.remoteNext
-  let token = "remote-" & $st.remoteNext
   let adm = OpenAdmission(
-    token: token,
     controlRun: q.controlRun,
     controlConnId: q.controlConnId,
     admissionId: admId,
@@ -12429,13 +12589,29 @@ proc openAdmissionHello(st: State, q: Request) =
     exportRec: exportRec,
     provider: exportRec.provider,
     providerInstance: providerInst.id,
-    decisionId: ans.decisionId,
     authorityGen: st.gen,
-    validUntilWallMs: validUntil,
-    monoDeadline: monoDeadline,
-    lastUsed: st.monoNow,
     reauth: raNone,
   )
+  let (wall, mono) = (st.wallNow, st.monoNow)
+  if not st.installDecision(adm, ans, wall, mono):
+    refuse("admission_scope decision already expired")
+    return
+  let resObj = LogosNSRuntimeControlOpenAdmissionResult(
+    admission: LogosNSRuntimeAdmissionReference(
+      target_runtime: st.runtimeId, admission_id: @admId
+    ),
+    `export`: exportRec,
+    # [SPEC RUNTIME §9.3.9.1; TRANSPORT §8.4.3.1; PLAN-C2] ALWAYS false on
+    # `logos.remote.open.tls-tcp` (true is valid ONLY for `logos.remote.open.quic`).
+    share_control_connection: false,
+  )
+  let resBytes = encode(resObj).valueOr:
+    refuse("cannot encode open_admission_result")
+    return
+  inc st.remoteNext
+  let token = "remote-" & $st.remoteNext
+  adm.token = token
+  adm.lastUsed = st.monoNow
   st.openAdmissions[token] = adm
   st.openAdmissionIds.incl(admId)
   st.remoteConns[token] = RemoteConn(
@@ -12445,7 +12621,7 @@ proc openAdmissionHello(st: State, q: Request) =
     onAdmitted,
     "",
     "Open Admission " & token & " admitted for provider " & adm.provider &
-      " valid_until=" & $validUntil,
+      " valid_until=" & $adm.validUntilWallMs,
   )
   q.reply.answer(Reply(id: token, name: consumer, bytes: resBytes))
 
@@ -12606,6 +12782,10 @@ proc openRouteAdmit(st: State, q: Request) =
       target.state != esServing or p.id & "/" & p.current != target.realization:
     refuse("the provider is not ready", r.id)
     return
+  if tb.expires.isNone or tb.validUntil.get(0) <= 0:
+    # The admission's end is none of a session's (l.3115): it needs its route's.
+    refuse("its route has no end", r.id)
+    return
   let redeemed = st.tickets.redeem(q.hello, st.monoNow)
   if redeemed.isErr:
     refuse(ticketFault(redeemed.error), r.id)
@@ -12614,9 +12794,7 @@ proc openRouteAdmit(st: State, q: Request) =
   let token = "rs-" & $st.remoteNext
   let b = redeemed.get
   let leg = legBindingOf(b, target.callee.endpoint, target.module, token)
-  let t = st.tickets.issue(
-    leg, st.monoNow, min(leg.expires.get(high(int64)), adm.monoDeadline)
-  )
+  let t = st.tickets.issue(leg, st.monoNow, tb.expires.get)
   var hello = Opt.none(seq[byte])
   if t.isOk:
     let h = helloRequest(target.module, t.get, b.contract)
@@ -12634,9 +12812,6 @@ proc openRouteAdmit(st: State, q: Request) =
     )
     q.reply.answerError(ecModule, "the provider's endpoint cannot be reached")
     return
-  var wallExp = adm.validUntilWallMs
-  if b.validUntil.isSome and b.validUntil.get > 0:
-    wallExp = min(wallExp, uint64(b.validUntil.get))
   st.remoteSessions[token] = RemoteSession(
     token: token,
     route: r.id,
@@ -12644,7 +12819,7 @@ proc openRouteAdmit(st: State, q: Request) =
     binding: b,
     channel: q.channel,
     certDeadlineMs: q.certDeadlineMs,
-    expiresAtWallMs: Opt.some(wallExp),
+    expiresAtWallMs: Opt.some(uint64(tb.validUntil.get)),
   )
   st.used(adm)
   st.diagnoseOpen(
@@ -13651,8 +13826,6 @@ proc remoteRouteRenew(st: State, q: Request) =
   var succWallMs = uint64(tb.validUntil.get)
   if r.expiresAt.isSome:
     succWallMs = min(succWallMs, r.expiresAt.get)
-  if openAdm != nil:
-    succWallMs = min(succWallMs, openAdm.validUntilWallMs)
   if rs.certDeadlineMs.isSome:
     succWallMs = min(succWallMs, rs.certDeadlineMs.get)
   if succWallMs <= wallNow:
@@ -13668,8 +13841,6 @@ proc remoteRouteRenew(st: State, q: Request) =
     succMono = min(succMono, tb.expires.get)
   if r.monoDeadline.isSome:
     succMono = min(succMono, r.monoDeadline.get)
-  if openAdm != nil:
-    succMono = min(succMono, openAdm.monoDeadline)
   if succMono <= monoNow:
     q.reply.answerError(ecNotAuthorised, NotAuthorisedMessage)
     return
@@ -16660,7 +16831,7 @@ proc hostedReleased(st: State, q: Request) =
 # Route handles ------------------------------------------------------------------
 
 proc remoteUseInForce(st: State, q: Request, consumer: string): Opt[Reply] =
-  ## [SPEC RUNTIME §9.3.16 l.3614; G1368] The validity of the decision under
+  ## [SPEC RUNTIME §9.3.8; G1368] The validity of the decision under
   ## which the route `q` names is used, when it is for the addresses `q` names and
   ## nothing has put it in doubt: never more than what either clock leaves.
   let r = st.srcRoutes.getOrDefault((consumer, q.route))
@@ -18713,8 +18884,8 @@ when defined(lcnTestHooks):
     case q.reason
     of "evaluations":
       let n =
-        st.evals.len + st.openEvalQueue.len + st.reauthQueue.len + st.srcReauthQueue.len +
-        st.openReauthQueue.len
+        st.evals.len + st.openEvalQueue.len + st.openRefreshQueue.len +
+        st.reauthQueue.len + st.srcReauthQueue.len + st.openReauthQueue.len
       q.reply.answer(Reply(generation: uint64(n)))
     of "occupy":
       sleep(int(q.generation))
@@ -22708,6 +22879,7 @@ proc openEngine*(cfg: EngineConfig): Result[Engine, EngineError] =
   e.audit.setSink(cfg.callRecordSink, cfg.callRecordSinkData)
   e.clock = cfg.clock
   e.limits = cfg.limits.effective
+  e.evaluationDeadline = cfg.evaluationDeadlineOf
   e.payloadDepth = depth
   e.inbox.open()
   e.jobs.open()

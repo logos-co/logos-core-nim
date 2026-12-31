@@ -798,7 +798,6 @@ type
       bindingBytes: seq[byte],
       expectedRoot: Digest,
       outBinding: ptr LogosRuntimeControlBinding,
-      outAdmissionValidUntil: ptr uint64,
     ): LogosResult {.nimcall, gcsafe, raises: [].}
     materializeLocal*: proc(
       src: pointer,
@@ -2155,6 +2154,9 @@ type
     limits*: EngineLimits
       ## `EngineConfig.limits` with the defaults filled in, for the remote side's
       ## threads; written before any thread starts
+    evaluationDeadline*: Duration
+      ## `AuthorityPolicy.evaluationDeadline` with the default filled in, for the
+      ## remote side; written before any thread starts
     remoteSrc*: pointer
       ## [G416, G572] `remotesrc.RemoteSrc`, given by `host.nim` before bootstrap; written
       ## by the Runtime thread (`rqAttachRemoteSrc`), and read elsewhere only by what

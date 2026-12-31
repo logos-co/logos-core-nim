@@ -2352,7 +2352,6 @@ when not DirectStaticOnly and defined(posix):
       )
     ).tryGet
     var outB: LogosRuntimeControlBinding
-    var validUntil: uint64 = 0
     let t0 = getMonoTime()
     let r = rc.vtable.connectRemote(
       rc,
@@ -2360,7 +2359,6 @@ when not DirectStaticOnly and defined(posix):
       csize_t(ep.len),
       addr root,
       addr outB,
-      addr validUntil,
     )
     result.ms = (getMonoTime() - t0).inMilliseconds
     result.code = ErrorCode(r.code)
@@ -3368,14 +3366,12 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
     let bad = @[0xFF'u8]
     var root: ContractRoot
     var outBinding: LogosRuntimeControlBinding
-    var validUntil: uint64 = 0
     let rBad = rc.vtable.connectRemote(
       rc,
       cast[ptr UncheckedArray[uint8]](unsafeAddr bad[0]),
       csize_t(bad.len),
       addr root,
       addr outBinding,
-      addr validUntil,
     )
     check ErrorCode(rBad.code) == ecInvalidParams
     check rBad.detail != nil and rBad.detailLen > 0
@@ -3394,14 +3390,12 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
       )
     ).tryGet
     # Wrong expected_contract_root fails Step 5 (VERSION_MISMATCH) before Step 6.
-    validUntil = 0
     let rWrongRoot = rc.vtable.connectRemote(
       rc,
       cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
       csize_t(ep.len),
       addr root,
       addr outBinding,
-      addr validUntil,
     )
     check ErrorCode(rWrongRoot.code) == ecVersionMismatch
     check outBinding.vtable == nil
@@ -3412,14 +3406,12 @@ suite "run.host-api: the termination hook (RUNTIME l.3685-3688) [IMPL-DECISION G
       rcDocs[0], rcDocs[1], rcDocs[2], AcceptOptions(system: true)
     ).tryGet.primary.root
     var rcRootArr = ContractRoot(rcRootDigest)
-    validUntil = 0
     let rDenied = rc.vtable.connectRemote(
       rc,
       cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
       csize_t(ep.len),
       addr rcRootArr,
       addr outBinding,
-      addr validUntil,
     )
     check ErrorCode(rDenied.code) == ecNotAuthorised
     check outBinding.vtable == nil

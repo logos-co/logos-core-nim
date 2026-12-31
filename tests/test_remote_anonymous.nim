@@ -865,7 +865,7 @@ when defined(posix) or defined(windows):
       check left == OpenKept(records: left.records)
       f.finish()
 
-  suite "run.remote_anonymous: an admission that nothing uses (RUNTIME §9.3.9.2 l.2990-2992)":
+  suite "run.remote_anonymous: how long an admission lives (RUNTIME §9.3.9.2; CA §8)":
     const Hour = 3_600_000'i64
     var clk: Clock
 
@@ -954,6 +954,7 @@ when defined(posix) or defined(windows):
         let a = f.hello(f.meterP).tryGet
         let routes =
           @[f.establish(a, "k1").tryGet.route, f.establish(a, "k2").tryGet.route]
+        setScript(rule(vStatus, "admission")) # no other decision comes
         clk.advance(Hour - 1)
         check f.admissions == 1
         stepClockForTests(look, 1)
@@ -975,87 +976,6 @@ when defined(posix) or defined(windows):
         f.hangUp(a)
         f.finish()
 
-    test "[RUN-0584] [IMPL-DECISION G1399] a route whose own decision has its admission's valid_until ends with it also by the monotonic clock, after the wall clock was set back":
-      # The wall clock is a second ahead when the route's decision is timed, and
-      # right when its admission's is: for the same end the route's deadline would
-      # come a second sooner. By how the clocks tick it is a part of a millisecond.
-      type Timed = enum
-        atOpening
-        atRenewal
-        afterItsAdmission ## both ends moved by a policy change
-        beforeItsAdmission
-
-      proc held(what: string, validMs: int64): Rule =
-        result = rule(vHang, what)
-        result.validMs = validMs
-
-      for how in Timed:
-        checkpoint($how)
-        let f = newFx(
-          proc(c: var EngineConfig) =
-            c.clock = clk
-            c.limits.openIdleMs = 2 * int(Hour)
-            c.limits.openMaxReevals = (if how == beforeItsAdmission: 2 else: 1)
-            c.limits.openEvalWorkers = 3
-            useClock(clk)
-        )
-        let wall = clk.wallMs
-        let life =
-          if how in {atOpening, atRenewal}:
-            Hour
-          else:
-            Hour div 2
-        setScript(allow(validMs = Hour))
-        let a = f.hello(f.meterP).tryGet
-        var route: string
-        if how != atOpening:
-          route = f.establish(a, "k1").tryGet.route
-        case how
-        of atOpening:
-          clk.setWall(wall + 1000)
-          setScript(allow(validMs = life - 1000))
-          route = f.establish(a, "k1").tryGet.route
-        of atRenewal:
-          clk.setWall(wall + 1000)
-          setScript(allow(validMs = life - 1000))
-          check f.renew(a, "k2", route).isOk
-        of afterItsAdmission:
-          setScript(
-            allow("admission", validMs = life), held("renew-route", life - 1000)
-          )
-          hold()
-          check publish(PolicyChangedName, policyChanged(1, 2))
-          check until(hanging.load == 1) # one at a time: the admission is through
-          clk.setWall(wall + 1000)
-          release()
-        of beforeItsAdmission:
-          setScript(
-            held("admission", life), allow("renew-route", validMs = life - 1000)
-          )
-          hold()
-          clk.setWall(wall + 1000)
-          check publish(PolicyChangedName, policyChanged(1, 2))
-          check until(f.endOf(route) == uint64(wall + life))
-          clk.setWall(wall)
-          release()
-        check until(f.endOf(route) == uint64(wall + life))
-        # Answered once the admission is through: the same request again.
-        check f.establish(a, "k1").tryGet.route == route
-        clk.setWall(wall - 60_000)
-        clk.advance(life - 1000)
-        check f.admissions == 1
-        check f.listed.getOrDefault(route) ==
-          (LogosNSRuntimeControlRouteStateKind.Ready, "")
-        clk.advance(1000)
-        check until(f.admissions == 0)
-        let line = f.ended(a)
-        check line.len == 1 and
-          line[0].endsWith("ended (authority-expired), with its routes " & route)
-        check f.listed.getOrDefault(route) ==
-          (LogosNSRuntimeControlRouteStateKind.Revoked, "authority-expired")
-        f.hangUp(a)
-        f.finish()
-
     test "[RUN-0938] [IMPL-DECISION G1450] an admission, its route and a session of it work under a valid_until that is centuries ahead":
       for far in [9_467_280_000_000'i64, high(int64)]:
         let f = newFx()
@@ -1069,7 +989,7 @@ when defined(posix) or defined(windows):
         f.hangUp(a)
         f.finish()
 
-    test "[RUN-1299] [IMPL-DECISION G1356] use keeps an admission: a Runtime Control request, a call, an event, and a call that still runs; it ends idle_ms after the last of them, and its authority's deadline is not moved":
+    test "[RUN-1299] [IMPL-DECISION G1356] use keeps an admission: a Runtime Control request, a call, an event, and a call that still runs; it ends idle_ms after the last of them, and use moves its authority's deadline by nothing":
       let f = timed()
       var
         asks = f.hello(f.meterP).tryGet
@@ -1113,8 +1033,9 @@ when defined(posix) or defined(windows):
       for k in [calling, hearing, waiting, speaking]:
         waitFor k.leg.closeWait()
 
-      # Used every 45 s, it still ends when the authority said.
+      # Used every 45 s, it still ends when the authority said, if that says no more.
       let last = f.hello(f.meterP).tryGet
+      setScript(rule(vStatus, "admission"), allow(validMs = Hour))
       var turns = 0
       while f.admissions == 1 and turns < 200:
         inc turns
@@ -1132,6 +1053,580 @@ when defined(posix) or defined(windows):
       clk.advance(1_500)
       check until(f.admissions == 0)
       f.finish()
+
+    # A fresh decision before the one in force ends. The evaluation deadline of these
+    # cases is 60 s, so the next one is asked for a fifth of the validity ahead, and
+    # 120 s at most.
+
+    const Minutes = 60_000'i64
+
+    proc lasting(tune: proc(c: var EngineConfig) = nil): Fx =
+      ## A Runtime on the test clock where nothing ends for want of use.
+      newFx(
+        proc(c: var EngineConfig) =
+          c.clock = clk
+          c.limits.openIdleMs = 100 * int(Hour)
+          useClock(clk)
+          if tune != nil:
+            tune(c)
+      )
+
+    proc decisions(f: Fx): int =
+      ## How often the authority was asked whether to admit someone, once the
+      ## Runtime has looked at its clock and nothing is being evaluated.
+      discard f.e.routes()
+      check until(f.e.evaluationsForTests == 0)
+      received().countIt(it.what == "admission")
+
+    proc asked(a: Admission): int =
+      ## The same about `a` alone: by its identifier, the end of its consumer's.
+      let id = a.consumer[^64 ..^ 1]
+      received().countIt(
+        it.what == "admission" and id in it.request.mapIt(it.toHex(2).toLowerAscii).join
+      )
+
+    test "[CAP-0544] [CAP-0548] [IMPL-DECISION G1488] [IMPL-DECISION G1489] a session and its subscription under an admission go on over many decisions on it: every event comes once, the consumer and the route stay, and the route keeps its own end":
+      let f = lasting()
+      setScript(allow("admission", validMs = 10 * Minutes), allow(validMs = 2 * Hour))
+      let a = f.hello(f.meterP).tryGet
+      let route = f.establish(a, "k1").tryGet
+      var k = f.session(a, MeterModule, meterRoot, route.ticketOf).tryGet.open
+      check k.subscribe(1)
+      let own = f.endOf(route.route)
+      for i in 1 .. 6:
+        clk.advance(8 * Minutes)
+        check f.admissions == 1
+        check until(f.decisions == i + 1)
+        # Channel 15 publishes the event that the session itself receives.
+        check k.read(15)
+        while k.events.len < i and k.take().len > 0:
+          discard
+        check k.events.len == i
+        check f.endOf(route.route) == own
+      check f.ended(a).len == 0
+      waitFor k.leg.closeWait()
+      f.hangUp(a)
+      f.finish()
+
+    test "[CAP-0544] [IMPL-DECISION G1489] a quiet admission is decided again as well, a fifth of the validity ahead, and once for each decision":
+      let f = lasting()
+      setScript(allow(validMs = 5 * Minutes))
+      discard f.hello(f.meterP).tryGet
+      clk.advance(4 * Minutes - 1000)
+      check f.admissions == 1
+      check f.decisions == 1
+      clk.advance(1000)
+      for i in 2 .. 4:
+        check f.admissions == 1
+        check f.decisions == i
+        for _ in 1 .. 5:
+          check f.admissions == 1
+        check f.decisions == i
+        clk.advance(4 * Minutes)
+      f.finish()
+
+    test "[RUN-1300] [IMPL-DECISION G1489] a refresh that is denied ends the admission at once and its routes with it, whatever their own ends say; an allow that does not cover the admission is no decision":
+      for verdict in [vDeny, vUncovered]:
+        checkpoint($verdict)
+        let f = lasting()
+        setScript(allow("admission", validMs = 10 * Minutes), allow(validMs = Hour))
+        let a = f.hello(f.meterP).tryGet
+        let route = f.establish(a, "k1").tryGet.route
+        setScript(rule(verdict, "admission"), allow(validMs = Hour))
+        clk.advance(8 * Minutes)
+        if verdict == vDeny:
+          check until(f.admissions == 0)
+          check f.ended(a).anyIt("ended (authority-revoked" in it)
+          check f.listed.getOrDefault(route) ==
+            (LogosNSRuntimeControlRouteStateKind.Revoked, "authority-revoked")
+        else:
+          check f.decisions >= 2
+          check f.admissions == 1
+        f.finish()
+
+    test "[CAP-0544] [RUN-1300] [IMPL-DECISION G1489] while a refresh gets no answer the admission goes on, is asked about again after half of what is left, and ends at its deadline; one answer in between is enough":
+      for answered in [false, true]:
+        checkpoint($answered)
+        let f = lasting()
+        setScript(allow("admission", validMs = 10 * Minutes), allow(validMs = Hour))
+        let a = f.hello(f.meterP).tryGet
+        let route = f.establish(a, "k1").tryGet.route
+        setScript(rule(vStatus, "admission"), allow(validMs = Hour))
+        clk.advance(8 * Minutes)
+        check f.admissions == 1
+        check f.decisions == 2
+        clk.advance(1 * Minutes - 1000)
+        check f.admissions == 1
+        check f.decisions == 2
+        if answered:
+          setScript(allow(validMs = Hour))
+        clk.advance(1000)
+        check f.admissions == 1
+        check f.decisions == 3
+        check f.renew(a, "k2", route).isOk # nothing was blocked
+        clk.advance(1 * Minutes)
+        if answered:
+          check f.admissions == 1
+          check f.ended(a).len == 0
+        else:
+          check f.admissions == 0
+          check f.ended(a).anyIt("ended (authority-expired" in it)
+          check f.listed.getOrDefault(route) ==
+            (LogosNSRuntimeControlRouteStateKind.Revoked, "authority-expired")
+        f.finish()
+
+    test "[CAP-0548] [IMPL-DECISION G1489] an allow that comes after the end of the decision before it brings nothing back":
+      let f = lasting()
+      setScript(allow("admission", validMs = 10 * Minutes), allow(validMs = Hour))
+      let a = f.hello(f.meterP).tryGet
+      let route = f.establish(a, "k1").tryGet.route
+      setScript(rule(vHang, "admission"), allow(validMs = Hour))
+      hold()
+      clk.advance(8 * Minutes)
+      check f.admissions == 1
+      check until(hanging.load == 1)
+      check f.renew(a, "k2", route).isOk # a refresh blocks nothing
+      clk.advance(2 * Minutes)
+      check f.admissions == 0
+      check f.ended(a).anyIt("ended (authority-expired" in it)
+      release()
+      check f.decisions == 2
+      check f.admissions == 0
+      check f.renew(a, "k3", route).isErr
+      f.finish()
+
+    test "[CAP-0545] [CAP-0546] [IMPL-DECISION G1488] a fresh decision with an earlier end is the one in force, and one with the same end moves nothing, also when the wall clock was set back":
+      block earlier:
+        let f = lasting()
+        setScript(allow(validMs = 10 * Minutes))
+        let a = f.hello(f.meterP).tryGet
+        setScript(allow("admission", validMs = 5_000))
+        clk.advance(8 * Minutes)
+        check f.admissions == 1
+        check f.decisions == 2
+        setScript(rule(vStatus, "admission"))
+        clk.advance(4_999)
+        check f.admissions == 1
+        clk.advance(1)
+        check f.admissions == 0
+        check f.ended(a).anyIt("ended (authority-expired" in it)
+        f.finish()
+      block cutoff:
+        # The authority admits until one moment, whatever it is asked.
+        let f = lasting()
+        setScript(allow(validMs = 10 * Minutes))
+        let a = f.hello(f.meterP).tryGet
+        var left = 2 * Minutes
+        setScript(allow("admission", validMs = left))
+        clk.advance(8 * Minutes)
+        for i in 2 .. 5:
+          check f.admissions == 1
+          check f.decisions == i
+          let next = left div 5
+          setScript(allow("admission", validMs = next))
+          clk.advance(int(left - next))
+          left = next
+        clk.advance(int(left))
+        check f.admissions == 0
+        check f.ended(a).anyIt("ended (authority-expired" in it)
+        f.finish()
+      block clockSetBack:
+        let f = lasting()
+        setScript(allow(validMs = 10 * Minutes))
+        let a = f.hello(f.meterP).tryGet
+        let wall = clk.wallMs
+        clk.advance(8 * Minutes)
+        # An hour earlier by the wall clock, the same end is an hour further.
+        clk.setWall(wall + 8 * Minutes - Hour)
+        setScript(allow("admission", validMs = Hour + 2 * Minutes))
+        check f.admissions == 1
+        check f.decisions == 2
+        setScript(rule(vStatus, "admission"))
+        clk.advance(2 * Minutes - 1)
+        check f.admissions == 1
+        clk.advance(1)
+        check f.admissions == 0
+        check f.ended(a).anyIt("ended (authority-expired" in it)
+        f.finish()
+
+    test "[CAP-0547] [IMPL-DECISION G1488] an allow that is over when it comes is no decision: a Hello with it is refused, and an admission keeps the end it had and is asked about again":
+      let f = lasting()
+      # The authority's clock is an hour behind, so its hour ends now.
+      var behind = newTestClock(clk.wallMs - Hour)
+      defer:
+        useClock(clk)
+        freeClock(behind)
+      setScript(allow(validMs = 10 * Minutes))
+      let a = f.hello(f.meterP).tryGet
+      useClock(behind)
+      setScript(allow("admission", validMs = Hour))
+      check f.hello(f.meterP).isErr
+      check f.admissions == 1
+      behind.advance(8 * Minutes)
+      clk.advance(8 * Minutes)
+      check f.admissions == 1
+      check f.decisions == 3
+      clk.advance(1 * Minutes)
+      check f.admissions == 1
+      check f.decisions == 4
+      clk.advance(1 * Minutes)
+      check f.admissions == 0
+      check f.ended(a).anyIt("ended (authority-expired" in it)
+      f.finish()
+
+    test "[CAP-0547] [RUN-0566] [IMPL-DECISION G1488] an allow without an end is no decision: it admits nobody, gives no route, and does not follow the one in force":
+      let f = lasting()
+      setScript(allow("admission", validMs = 0))
+      check f.hello(f.meterP).isErr
+      check f.admissions == 0
+      setScript(allow("admission", validMs = 10 * Minutes), allow(validMs = 0))
+      let a = f.hello(f.meterP).tryGet
+      let route = f.establish(a, "k1")
+      check route.isErr and route.error.code == ecNotAuthorised
+      check f.admissions == 1
+      setScript(allow("admission", validMs = 0))
+      clk.advance(8 * Minutes)
+      check f.admissions == 1
+      check f.decisions >= 1
+      clk.advance(2 * Minutes)
+      check f.admissions == 0
+      check f.ended(a).anyIt("ended (authority-expired" in it)
+      f.finish()
+
+    test "[CAP-0547] [CAP-0548] [IMPL-DECISION G1489] an answer counts by the time at which the Runtime takes it: with the admission over by then it brings nothing back, and with itself over by then it is none":
+      block admissionOver:
+        let f = lasting()
+        setScript(allow("admission", validMs = 10 * Minutes))
+        let a = f.hello(f.meterP).tryGet
+        stepClockForTests(cuAnswer, int(2 * Minutes))
+        clk.advance(8 * Minutes)
+        check f.decisions == 2
+        check f.admissions == 0
+        check f.ended(a).anyIt("ended (authority-expired" in it)
+        f.finish()
+      block answerOver:
+        let f = lasting()
+        setScript(allow("admission", validMs = 10 * Minutes))
+        let a = f.hello(f.meterP).tryGet
+        setScript(allow("admission", validMs = 30_000))
+        stepClockForTests(cuAnswer, 30_000)
+        clk.advance(8 * Minutes)
+        check f.decisions == 2
+        check f.admissions == 1 # by the decision before, for 90 s more
+        setScript(allow("admission", validMs = 10 * Minutes))
+        clk.advance(1 * Minutes)
+        check f.admissions == 1
+        check f.decisions == 3
+        clk.advance(1 * Minutes)
+        check f.admissions == 1
+        check f.ended(a).len == 0
+        f.finish()
+
+    test "[CAP-0525] [IMPL-DECISION G1489] a policy change while a refresh is out blocks the admission until it is decided under the new policy: neither the older answer nor one that fails lifts that":
+      let f = lasting()
+      setScript(allow("admission", validMs = 10 * Minutes), allow(validMs = Hour))
+      let a = f.hello(f.meterP).tryGet
+      let route = f.establish(a, "k1").tryGet.route
+      setScript(rule(vHang, "admission"), allow(validMs = Hour))
+      hold()
+      clk.advance(8 * Minutes)
+      check f.admissions == 1
+      check until(hanging.load == 1)
+      setScript(rule(vStatus, "admission"), allow(validMs = Hour))
+      check publish(PolicyChangedName, policyChanged(1, 2))
+      check f.renew(a, "k2", route).isErr
+      release()
+      check f.decisions >= 3
+      check f.admissions == 1
+      check f.renew(a, "k3", route).isErr
+      setScript(allow(validMs = Hour))
+      check f.renew(a, "k4", route).isOk
+      check f.ended(a).len == 0
+      f.finish()
+
+    test "[CAP-0525] [CAP-0343] [IMPL-DECISION G1489] a refresh that was out at a policy change counts for nothing once the decision under the new policy is there: its answer is asked for again, and is neither a longer allow nor a denial":
+      for older in [allow("admission", validMs = Hour), rule(vDeny, "admission")]:
+        checkpoint $older.verdict
+        let f = lasting()
+        setScript(allow("admission", validMs = 10 * Minutes), allow(validMs = Hour))
+        let a = f.hello(f.meterP).tryGet
+        let route = f.establish(a, "k1").tryGet.route
+        setScript(rule(vHang, "admission"), allow(validMs = Hour))
+        hold()
+        clk.advance(8 * Minutes)
+        check f.admissions == 1
+        check until(hanging.load == 1)
+        setScript(allow("admission", validMs = 5 * Minutes), allow(validMs = Hour))
+        check publish(PolicyChangedName, policyChanged(1, 2))
+        check f.renew(a, "k2", route).isOk
+        setScript(older, allow(validMs = Hour))
+        release()
+        check until(hanging.load == 0)
+        check f.decisions == 4 # and the Runtime has every answer
+        check f.admissions == 1
+        check f.ended(a).len == 0
+        # The one under the new policy is in force, and is refreshed before its end.
+        setScript(rule(vStatus, "admission"), allow(validMs = Hour))
+        clk.advance(5 * Minutes)
+        check f.admissions == 0
+        check f.ended(a).anyIt("ended (authority-expired" in it)
+        f.finish()
+
+    test "[CAP-0525] [IMPL-DECISION G1489] an admission that no decision was obtained for after a policy change is asked about again by the time also, and works again with an allow that nobody asked for":
+      let f = lasting()
+      setScript(allow("admission", validMs = 10 * Minutes), allow(validMs = Hour))
+      let a = f.hello(f.meterP).tryGet
+      let route = f.establish(a, "k1").tryGet.route
+      setScript(rule(vStatus, "admission"), allow(validMs = Hour))
+      check publish(PolicyChangedName, policyChanged(1, 2))
+      check until(f.decisions == 2)
+      setScript(allow(validMs = Hour))
+      clk.advance(5 * Minutes)
+      check f.admissions == 1
+      check until(f.decisions == 3)
+      let before = f.decisions
+      check f.renew(a, "k2", route).isOk
+      check f.decisions == before
+      f.finish()
+
+    test "[CAP-0548] [IMPL-DECISION G1489] an admission ends with the authority's binding while a refresh of it is out, and the answer changes nothing":
+      let f = lasting()
+      setScript(allow("admission", validMs = 10 * Minutes))
+      let a = f.hello(f.meterP).tryGet
+      setScript(rule(vHang, "admission"))
+      hold()
+      clk.advance(8 * Minutes)
+      check f.admissions == 1
+      check until(hanging.load == 1)
+      var stopped: Atomic[bool]
+      type Stop = object
+        e: Engine
+        done: ptr Atomic[bool]
+
+      var th: Thread[Stop]
+      createThread(
+        th,
+        proc(x: Stop) {.thread.} =
+          discard x.e.stop(Ca)
+          x.done[].store(true),
+        Stop(e: f.e, done: addr stopped),
+      )
+      check until(f.admissions == 0)
+      check f.ended(a).anyIt("ended (authority-revoked" in it)
+      release()
+      check until(stopped.load)
+      joinThread(th)
+      check f.admissions == 0
+      f.finish()
+
+    test "[RUN-1289] [IMPL-DECISION G1490] the refreshes of live admissions go before what strangers newly ask for: under a flood of Hellos every one of many is decided in time, and the limits hold":
+      const Rate = 8
+      let f = lasting(
+        proc(c: var EngineConfig) =
+          c.limits.openEvalRatePerSecPerListener = Rate
+      )
+      setScript(allow("admission", validMs = 100_000), allow(validMs = Hour))
+      var all: seq[Admission]
+      while all.len < 3 * Rate:
+        if all.len mod Rate == 0:
+          clk.advance(1_001)
+        all.add(f.hello(f.meterP).tryGet)
+      forget()
+      clk.advance(85_000) # all are due: 20 s ahead
+      var refused = 0
+      for second in 1 .. 4:
+        for _ in 1 .. 2 * Rate:
+          let h = f.hello(f.meterP)
+          if h.isErr:
+            inc refused
+          else:
+            f.hangUp(h.get)
+        check f.decisions <= second * Rate
+        clk.advance(1_001)
+      for a in all:
+        check asked(a) == 1
+      check refused > 0
+      clk.advance(15_000)
+      discard f.e.routes()
+      for a in all:
+        check f.ended(a).len == 0
+      # With nothing due the next stranger has a place.
+      check f.hello(f.meterP).isOk
+      f.finish()
+
+    test "[RUN-1289] [IMPL-DECISION G1490] a refresh waits when as many evaluations are out as may be, and is made as soon as one ends":
+      let f = lasting(
+        proc(c: var EngineConfig) =
+          c.limits.openMaxEvalsPerListener = 1
+          c.limits.openEvalWorkers = 3
+      )
+      setScript(allow("admission", validMs = 10 * Minutes))
+      let all = [f.hello(f.meterP).tryGet, f.hello(f.meterP).tryGet]
+      setScript(rule(vHang, "admission"))
+      hold()
+      clk.advance(8 * Minutes)
+      check f.admissions == 2
+      check until(hanging.load == 1)
+      check f.admissions == 2
+      os.sleep(100)
+      check hanging.load == 1
+      check f.hello(f.meterP).isErr
+      release()
+      check f.decisions == 4
+      clk.advance(3 * Minutes)
+      check f.admissions == 2
+      for a in all:
+        check f.ended(a).len == 0
+      f.finish()
+
+    test "[RUN-1289] [IMPL-DECISION G1490] of several refreshes that are due with room for one at a time, the one whose decision ends first goes first":
+      let f = lasting(
+        proc(c: var EngineConfig) =
+          c.limits.openMaxEvalsPerListener = 1
+      )
+      var all: seq[Admission]
+      for i in 0 .. 4:
+        setScript(allow("admission", validMs = 10 * Minutes - int64(i) * 1_000))
+        all.add(f.hello(f.meterP).tryGet)
+      forget()
+      setScript(allow("admission", validMs = 10 * Minutes))
+      clk.advance(8 * Minutes + 1) # all are due: 120 s ahead at most
+      check f.admissions == 5
+      check until(received().countIt(it.what == "admission") == 5)
+      var order: seq[int]
+      for got in received():
+        if got.what == "admission":
+          let about = got.request.mapIt(it.toHex(2).toLowerAscii).join
+          for i, a in all:
+            if a.consumer[^64 ..^ 1] in about:
+              order.add(i)
+      check order == @[4, 3, 2, 1, 0]
+      f.finish()
+
+    test "[RUN-1289] [IMPL-DECISION G1490] a refresh that the rate has no room for is made when it has, though nothing else happens then":
+      let f = lasting(
+        proc(c: var EngineConfig) =
+          c.limits.openEvalRatePerSecPerListener = 1
+      )
+      setScript(allow("admission", validMs = 10 * Minutes))
+      let a = f.hello(f.meterP).tryGet
+      clk.advance(1_001)
+      let b = f.hello(f.meterP).tryGet
+      forget()
+      clk.advance(8 * Minutes) # both are due
+      check f.admissions == 2
+      check f.decisions == 1
+      os.sleep(200) # what the end of that evaluation still rings is over
+      clk.advance(1_001)
+      # No request here: the Runtime wakes by itself.
+      check until(received().countIt(it.what == "admission") == 2)
+      check asked(a) == 1 and asked(b) == 1
+      f.finish()
+
+    test "[RUN-1289] [IMPL-DECISION G1490] of what waits for a worker a refresh goes before a Hello that came earlier":
+      let f = lasting(
+        proc(c: var EngineConfig) =
+          c.limits.openEvalWorkers = 1
+      )
+      var all: seq[Admission]
+      for validity in [10 * Minutes, 11 * Minutes]:
+        setScript(allow("admission", validMs = validity))
+        all.add(f.hello(f.meterP).tryGet)
+      forget()
+      setScript(rule(vHang, "admission"))
+      hold()
+      clk.advance(8 * Minutes)
+      check f.admissions == 2
+      check until(hanging.load == 1) # the first one's refresh has the worker
+      let stranger = f.askHello(f.meterP)
+      check until(f.e.evaluationsForTests == 2)
+      clk.advance(1 * Minutes)
+      check f.admissions == 2
+      check until(f.e.evaluationsForTests == 3)
+      release()
+      check stranger.granted
+      check f.decisions == 3
+      var order: seq[int]
+      for got in received():
+        if got.what == "admission":
+          let about = got.request.mapIt(it.toHex(2).toLowerAscii).join
+          order.add(all.mapIt(it.consumer[^64 ..^ 1] in about).find(true))
+      check order == @[0, 1, -1]
+      f.finish()
+
+    test "[RUN-1289] [IMPL-DECISION G1490] the place in the rate that a refresh due within the next second needs is kept for it: a Hello before that second has it, one within it is refused":
+      let f = lasting(
+        proc(c: var EngineConfig) =
+          c.limits.openEvalRatePerSecPerListener = 1
+      )
+      setScript(allow("admission", validMs = 10 * Minutes))
+      let a = f.hello(f.meterP).tryGet
+      forget()
+      clk.advance(8 * Minutes - 2_000)
+      f.hangUp(f.hello(f.meterP).tryGet)
+      clk.advance(1_100) # the rate has its place again, and the refresh is due in 900 ms
+      check f.hello(f.meterP).isErr
+      check asked(a) == 0
+      clk.advance(900)
+      check f.admissions == 1
+      check until(asked(a) == 1)
+      clk.advance(1_001)
+      check f.hello(f.meterP).isOk
+      f.finish()
+
+    test "[IMPL-DECISION G1356] [IMPL-DECISION G1489] a refresh is no use of the admission: a quiet one still ends after idle_ms":
+      let f = timed(idleMs = 4 * int(Minutes))
+      setScript(allow(validMs = 1 * Minutes))
+      let a = f.hello(f.meterP).tryGet
+      for i in 1 .. 4:
+        clk.advance(50_000)
+        check f.admissions == 1
+        check f.decisions == i + 1
+      clk.advance(39_999)
+      check f.admissions == 1
+      clk.advance(1)
+      check until(f.admissions == 0)
+      check f.ended(a).anyIt("ended (route-timeout" in it)
+      f.finish()
+
+    test "[RUN-0938] [IMPL-DECISION G1488] an admission and its routes have ends of their own: a route with the shorter one ends alone, and one with the longer one lasts past the end of the admission's first decision":
+      let f = lasting()
+      setScript(
+        allow("admission", validMs = 10 * Minutes), allow(validMs = 30 * Minutes)
+      )
+      let a = f.hello(f.meterP).tryGet
+      let long = f.establish(a, "k1").tryGet
+      check long.expires_at == Opt.some(uint64(clk.wallMs + 30 * Minutes))
+      setScript(
+        allow("admission", validMs = 10 * Minutes), allow(validMs = 4 * Minutes)
+      )
+      let short = f.establish(a, "k2").tryGet
+      var k = f.session(a, MeterModule, meterRoot, long.ticketOf).tryGet.open
+      clk.advance(4 * Minutes)
+      check f.admissions == 1
+      check until(
+        f.listed.getOrDefault(short.route) ==
+          (LogosNSRuntimeControlRouteStateKind.Revoked, "authority-expired")
+      )
+      clk.advance(4 * Minutes)
+      check f.admissions == 1
+      check f.decisions == 2
+      clk.advance(5 * Minutes)
+      check f.admissions == 1
+      check f.listed.getOrDefault(long.route) ==
+        (LogosNSRuntimeControlRouteStateKind.Ready, "")
+      check k.read(1)
+      waitFor k.leg.closeWait()
+      f.finish()
+
+    test "[IMPL-DECISION G1489] the first decision on an admission with a validity under ten evaluation deadlines is a line for the operator, the others are none":
+      let f = lasting()
+      setScript(allow(validMs = 5 * Minutes))
+      for _ in 1 .. 3:
+        discard f.hello(f.meterP).tryGet
+      check f.e.diagnostics().countIt("decided for 300000 ms at a time" in it) == 1
+      f.finish()
+
   suite "run.remote_anonymous: what the Runtime records (RUNTIME l.3420-3440)":
     var clk: Clock
 

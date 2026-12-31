@@ -2290,16 +2290,16 @@ the mirrors. The flake check `oracle-selftest` cross-checks the vectors with ind
   `tests/vectors/slhdsa/`), and `oracle/gen_cose_vectors.py --check` (the COSE_Sign1 vectors,
   `tests/vectors/package/cose.json`).
 
-## Spec revision `513c8faa` and provisional spec overlay (`D32` — `shared-module-host`, `D33`)
+## Spec revision `91b1e4cd` and provisional spec overlay (`D32` — `shared-module-host`, `D33`)
 
 On `master` (`v0.7.0-rc`), `logos-sdk-common` pins `logos-lips` `draft/logos-core-module-specs` at
-`513c8faa` (`DECISIONS D33`, `I226`) and applies the rebased `spec/overlay/shared-module-host.patch`
+`91b1e4cd` (`DECISIONS D33`, `I226`, `I252`) and applies the rebased `spec/overlay/shared-module-host.patch`
 (`DECISIONS D32`, `I223`). `spectrace sync` assigns overlay-only unit IDs (`*-A001`..`*-A022`; 41 overlay
 units across `BCP`, `CAP`, `LDR`, `RUN`, `TRN`, retiring `TRN-0184` in favor of `TRN-A001`), and every
 claimed overlay unit is covered by `tests/test_host_groups.nim`, `tests/test_host_groups_c.nim`,
 `tests/test_ldr_schema.nim`, `tests/test_loader.nim`, or `conformance/inspection/LDR.toml` (`LDR-A014`).
-Core's conformance gate covers **2,839/2,839** claimed units at `513c8faa` + `D32` (`TRN` 376, `IFC` 162,
-`RUN` 1004, `CFG` 117, `LDR` 174, `PKG` 492, `CAP` 490, `SEC` 0, `BCP` 24). Because the overlay changes
+Core's conformance gate covers **2,847/2,847** claimed units at `91b1e4cd` + `D32` (`TRN` 376, `IFC` 160,
+`RUN` 1009, `CFG` 117, `LDR` 174, `PKG` 492, `CAP` 495, `SEC` 0, `BCP` 24). Because the overlay changes
 the Module Loader, Capability Authority, and Runtime Control schemas prior to upstream spec-owner acceptance,
-`master` carries an explicit non-conformance notice against published `513c8faa`; conformant `6cac8335`
+`master` carries an explicit non-conformance notice against published `91b1e4cd`; conformant `6cac8335`
 builds live on `release/v0.6.x`.

@@ -3343,7 +3343,6 @@ when defined(posix) or defined(windows):
         stopScriptedTarget(st)
       # A direct consumer's handler stays inside while the host ends.
       var rb: LogosRuntimeControlBinding
-      var validUntil: uint64 = 0
       var ep = endpointBytes(pB.id, st.port)
       var root = ContractRoot(p.rcRoot)
       let opened = p.c1Rc.vtable.connectRemote(
@@ -3352,7 +3351,6 @@ when defined(posix) or defined(windows):
         csize_t(ep.len),
         addr root,
         addr rb,
-        addr validUntil,
       )
       if opened.message != nil:
         checkpoint("connect_remote said: " & $opened.message)

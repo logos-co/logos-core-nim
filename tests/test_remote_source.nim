@@ -87,14 +87,12 @@ when defined(posix) or defined(windows):
       outB: var LogosRuntimeControlBinding,
   ): tuple[code: ErrorCode, msg: string] =
     var root = ContractRoot(rcRoot)
-    var validUntil: uint64 = 0
     let r = rc.vtable.connectRemote(
       rc,
       cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
       csize_t(ep.len),
       addr root,
       addr outB,
-      addr validUntil,
     )
     (ErrorCode(r.code), (if r.message == nil: "" else: $r.message))
 
@@ -838,7 +836,7 @@ when defined(posix) or defined(windows):
       rb.vtable.release(addr rb)
 
   suite "run.remote_source: scripted TLS target (RUN-0508, RUN-0532, RUN-0538, RUN-0587, TRN-0222, IFC-0497, G575)":
-    test "[RUN-0508] [IFC-0497] [IFC-0502] [IFC-0994] [IFC-0995] [IFC-0996] [IFC-0997] [IFC-1000] [TRN-0277] a Hello response with another module, a token or another root fails connect_remote with Transport's own code, which goes back as a ProtocolError, with no binding and no open connection":
+    test "[RUN-0508] [IFC-0497] [IFC-0502] [IFC-0994] [IFC-0995] [IFC-0996] [IFC-0997] [TRN-0277] a Hello response with another module, a token or another root fails connect_remote with Transport's own code, which goes back as a ProtocolError, with no binding and no open connection":
       let (w, s) = nextCaseDir()
       let p = newRemotePair(w, s, partyA, partyB, partyC)
       defer:
@@ -2385,6 +2383,211 @@ when defined(posix) or defined(windows):
         check call(rb) == ecNotAuthorised
         c.vtable.release(addr c)
         rb.vtable.release(addr rb)
+
+    test "[RUN-1359] [RUN-1361] [RUN-1362] [RUN-1363] [CAP-0543] [IMPL-DECISION G1491] a connect_remote binding that carries nothing lives on over several remote-use decisions, each replaced in time: once after an evaluation that failed, once after an allow that was over when it came, once after no answer, and once with the wall clock set back an hour; its subscription hears every event once":
+      resetFake()
+      defer:
+        resetRemoteSrcWallOffsetMsForTests()
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true))
+      defer:
+        p.finish()
+      defer:
+        release()
+      let st =
+        startScriptedTarget(ScriptConfig(server: partyB, client: partyA, mode: smOkRc))
+      defer:
+        stopScriptedTarget(st)
+      const
+        ShortMs = 3_000 * min(Slow, 4)
+        # The next decision is asked for a fifth of this ahead. An evaluation
+        # without an answer is given up after half of that, and the next comes half
+        # of the rest later: it has a fortieth of this for its answer.
+        LongMs = 10_000 * min(Slow, 4)
+      type Turn = enum
+        tnAllow
+        tnError
+        tnOver
+        tnHang
+        tnSetBack
+
+      proc decide(validMs: int) =
+        setScript(allow("remote-use", "c1", validMs = validMs))
+
+      proc nextAsked(before: int): bool =
+        waitUntil(
+          proc(): bool =
+            asked("c1") > before,
+          LongMs + 10_000 * Slow,
+        )
+
+      decide(ShortMs)
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      var e, ends: Watch
+      var sub: LogosSubscriptionId
+      check ErrorCode(
+        rb.vtable.observeSubscriptionEnd(addr rb, onWatchedEnd, addr ends).code
+      ) == ecOk
+      check ErrorCode(
+        rb.vtable.subscribe(addr rb, InventoryEvent, onWatchedEvent, addr e, addr sub).code
+      ) == ecOk
+      let accepts = st.accepts.load
+      let began = getMonoTime()
+      var events = 0
+      for turn in [tnAllow, tnError, tnOver, tnHang, tnSetBack, tnAllow]:
+        checkpoint $turn
+        let before = asked("c1")
+        case turn
+        of tnAllow:
+          check nextAsked(before)
+        of tnError, tnOver:
+          if turn == tnError:
+            setScript(rule(vError, "remote-use", "c1"))
+          else:
+            decide(0)
+          check nextAsked(before)
+          decide(ShortMs)
+          check nextAsked(before + 1)
+        of tnHang:
+          # This one is allowed for longer, and the next gets no answer.
+          decide(LongMs)
+          check nextAsked(before)
+          let cancelled = sawCancel.load
+          hold()
+          setScript(rule(vHang, "remote-use", "c1"))
+          check nextAsked(before + 1)
+          decide(ShortMs)
+          check nextAsked(before + 2)
+          check sawCancel.load == cancelled + 1
+          release()
+        of tnSetBack:
+          setRemoteSrcWallOffsetMsForTests(-3_600_000)
+          check nextAsked(before)
+        inc events
+        st.emit.store(events)
+        check until(e.returned.load == events)
+        check ends.returned.load == 0
+        check st.accepts.load == accepts
+      # No decision was asked for twice, and the last is not the first one's end.
+      check asked("c1") == 1 + 6 + 4
+      check (getMonoTime() - began).inMilliseconds > 3 * ShortMs
+      check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecOk
+
+    test "[RUN-1359] [RUN-1360] [IMPL-DECISION G1491] a remote-use decision that ends with no other ends the Runtime Control subscriptions of its binding at once, NOT_AUTHORISED, however far the wall clock was set back; the binding carries nothing and waits for one last answer: with an allow it can be used again, and without one it is closed":
+      resetFake()
+      defer:
+        resetRemoteSrcWallOffsetMsForTests()
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true))
+      defer:
+        p.finish()
+      defer:
+        release()
+      let st =
+        startScriptedTarget(ScriptConfig(server: partyB, client: partyA, mode: smOkRc))
+      defer:
+        stopScriptedTarget(st)
+      const ValidMs = 3_000 * min(Slow, 4)
+      for last in [vHang, vHangError, vHangDeny]:
+        checkpoint $last
+        resetRemoteSrcWallOffsetMsForTests()
+        st.emit.store(0)
+        let began = getMonoTime()
+        setScript(allow("remote-use", "c1", validMs = ValidMs))
+        var rb: LogosRuntimeControlBinding
+        require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+        var e, ends: Watch
+        var sub: LogosSubscriptionId
+        check ErrorCode(
+          rb.vtable.observeSubscriptionEnd(addr rb, onWatchedEnd, addr ends).code
+        ) == ecOk
+        check ErrorCode(
+          rb.vtable.subscribe(addr rb, InventoryEvent, onWatchedEvent, addr e, addr sub).code
+        ) == ecOk
+        setRemoteSrcWallOffsetMsForTests(-3_600_000)
+        # What it answers when `release` lets it: everything until then hangs.
+        setScript(rule(last, "remote-use", "c1"))
+        hold()
+        check waitUntil(
+          proc(): bool =
+            ends.returned.load == 1,
+          ValidMs + 10_000 * Slow,
+        )
+        check ErrorCode(ends.code.load) == ecNotAuthorised
+        check (getMonoTime() - began).inMilliseconds >= ValidMs - 1
+        check st.activeConns.load == 1
+        st.emit.store(1)
+        # The last question has the whole evaluation deadline, a minute here.
+        check until(hanging.load > 0)
+        sleep(200 * Slow)
+        check e.begun.load == 0
+        release()
+        if last == vHang:
+          check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecOk
+          var again: LogosSubscriptionId
+          check ErrorCode(
+            rb.vtable.subscribe(
+              addr rb, InventoryEvent, onWatchedEvent, addr e, addr again
+            ).code
+          ) == ecOk
+          check until(e.returned.load == 1)
+          check ends.returned.load == 1
+        else:
+          check until(st.activeConns.load == 0)
+          check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecNotAuthorised
+        rb.vtable.release(addr rb)
+        check until(st.activeConns.load == 0)
+
+    test "[RUN-1360] [IMPL-DECISION G1491] a remote-use decision that the wall clock ends while a question with little time is out still gets its last question, with the whole deadline: the binding can be used again after its allow":
+      resetFake()
+      defer:
+        resetRemoteSrcWallOffsetMsForTests()
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let p = newRemotePair(w, s, partyA, partyB, partyC, PairOpts(srcFakeCa: true))
+      defer:
+        p.finish()
+      defer:
+        release()
+      let st =
+        startScriptedTarget(ScriptConfig(server: partyB, client: partyA, mode: smOkRc))
+      defer:
+        stopScriptedTarget(st)
+      # Asked again after four fifths of it, and given up after half of the rest.
+      const ValidMs = 5_000 * min(Slow, 4)
+      setScript(allow("remote-use", "c1", validMs = ValidMs))
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
+      defer:
+        rb.vtable.release(addr rb)
+      var e, ends: Watch
+      var sub: LogosSubscriptionId
+      check ErrorCode(
+        rb.vtable.observeSubscriptionEnd(addr rb, onWatchedEnd, addr ends).code
+      ) == ecOk
+      check ErrorCode(
+        rb.vtable.subscribe(addr rb, InventoryEvent, onWatchedEvent, addr e, addr sub).code
+      ) == ecOk
+      setScript(rule(vHang, "remote-use", "c1"))
+      hold()
+      check waitUntil(
+        proc(): bool =
+          hanging.load == 1,
+        ValidMs + 10_000 * Slow,
+      )
+      let before = asked("c1")
+      setRemoteSrcWallOffsetMsForTests(3_600_000)
+      check until(ends.returned.load == 1)
+      check ErrorCode(ends.code.load) == ecNotAuthorised
+      setScript(allow("remote-use", "c1", validMs = 7_200_000))
+      check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecOk
+      check asked("c1") == before + 1
+      check st.activeConns.load == 1
 
     test "[SPEC PM §4.1; CA l.929-943] the end of the trust in a consumer's signer evaluates its open remote routes and connect_remote bindings again: kept with an allow, and an evaluation that began before it decides nothing":
       resetFake()
@@ -4137,7 +4340,7 @@ when defined(posix) or defined(windows):
           checkpoint $change & " during " & $wait
           check openCase(world, o, wait, change) == newSeq[string]()
 
-    test "[SPEC RUNTIME §9.3.8, §9.3.13; CA §3.7] [IMPL-DECISION G1379] a session needs a decision for its route's Control address and one for its invocation address: without either it carries no call, the refusal of either ends it, the first also after its binding was released, a renewal through another binding, also during the opening, puts that one's address in place of the first, and the decision that ends first bounds both the route and a continued session":
+    test "[SPEC RUNTIME §9.3.8, §9.3.13; CA §3.7] [IMPL-DECISION G1379] a session needs a decision for its route's Control address and one for its invocation address: without either it carries no call, the refusal of either ends it, the first also after its binding was released, a renewal through another binding, also during the opening, puts that one's address in place of the first, and the decision that ends first bounds the route, but not a continued session":
       resetFake()
       defer:
         resetFake()
@@ -4170,7 +4373,8 @@ when defined(posix) or defined(windows):
         checkpoint "continued: " & $continued
         check returnedCase(world, o, continued) == newSeq[string]()
 
-      # The first of the two decisions to end bounds the route and its session.
+      # The first of the two decisions to end bounds the route, and neither its
+      # session (RUNTIME §9.3.16).
       proc renewOn(
           port: uint16, route: string
       ): LogosNSRuntimeControlRenewRouteResponse =
@@ -4203,8 +4407,8 @@ when defined(posix) or defined(windows):
         require session.isSome and
           session.get.kind ==
           LogosNSRuntimeControlRenewalSessionOutcomeKind.logos_NS_runtime_control_Renewal_session_continued
-        check session.get.arm_logos_NS_runtime_control_Renewal_session_continued.valid_for_ms in
-          1'u64 .. uint64(ShortMs)
+        check session.get.arm_logos_NS_runtime_control_Renewal_session_continued.valid_for_ms >
+          uint64(ShortMs)
         o.letGo()
         o.leave()
 
@@ -5252,7 +5456,7 @@ when defined(posix) or defined(windows):
       check asked("c1") == 1
       d.letGo()
 
-    test "[SPEC RUNTIME §9.3.8, §9.3.16] [IMPL-DECISION G1368] a continued session reports nearly the full validity of a remote-use decision: a fresh one, or the one in force while that is new; without an answer in time it has the one in force, and after a denial there is none":
+    test "[SPEC RUNTIME §9.3.8, §9.3.16] [IMPL-DECISION G1368] a continued session reports the validity of its renewed route, which no remote-use decision limits; its renewal asks for a fresh one, or goes by the one in force while that is new or no answer comes in time, and after a denial there is no session":
       resetFake()
       defer:
         resetFake()
@@ -5275,6 +5479,7 @@ when defined(posix) or defined(windows):
         Aged = ValidMs div 8 ## more than a tenth of it
         Within = (when defined(windows): 6_000 else: 2_000) * min(Slow, 4)
           ## for a renewal without its wait for the authority
+        RouteMs = 600_000 ## what the target's authority gives a route
       setScript(allow("remote-use", "c1", validMs = ValidMs))
       let (d, route) = p.heldRoute("k-fresh")
       let session = d.held("c1")
@@ -5299,10 +5504,10 @@ when defined(posix) or defined(windows):
       sleep(Aged)
       forget()
       let fresh = left(addr rb, route, "k-1")
-      check fresh in ValidMs - Within .. ValidMs
+      check fresh in RouteMs - Within .. RouteMs
       check asked("c1") == 1
       let again = left(addr rb, route, "k-2")
-      check again in ValidMs - 2 * Within .. ValidMs
+      check again in RouteMs - Within .. RouteMs
       check asked("c1") == 1
 
       sleep(Aged)
@@ -5311,9 +5516,10 @@ when defined(posix) or defined(windows):
         setScript(rule(verdict, "remote-use", "c1"))
         hold()
         let began = getMonoTime()
-        check left(addr rb, route, "k-3-" & $n) in 1 .. ValidMs - Aged
-        # Half of the exchange's time at most.
-        check (getMonoTime() - began).inMilliseconds < ExchangeMs div 2 + Within
+        # Less the wait for the authority: half of the exchange's time at most.
+        const Most = ExchangeMs div 2 + Within
+        check left(addr rb, route, "k-3-" & $n) in RouteMs - Most .. RouteMs
+        check (getMonoTime() - began).inMilliseconds < Most
         check asked("c1") == 2 + n
         release()
         check session.call(1) == Opt.some(ecOk)

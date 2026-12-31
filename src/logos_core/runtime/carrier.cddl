@@ -553,7 +553,6 @@ lcn.carrier_rc_reply = {
   ? path: tstr .size (1..1024),
   ? ticket: bstr .size 32,
   ? remote: uint64,
-  ? valid_until: uint64,
   ? code: uint8,
   ? failure: lcn.carrier_failure,
 }

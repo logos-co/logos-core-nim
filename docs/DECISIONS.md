@@ -5183,7 +5183,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Limits:** another call without a limit (`renew_route` over a silent connection) still waits until the connection
   ends. The calls that a stopped facade sends over a binding that stays open have no limit of their own.
 - **Tests:** `test_remote_open_admission`, a target that takes the `close_route` and says nothing, for each way it is
-  sent and each way it ends, an admission that expires meanwhile, a `close_route` that is refused before it is sent, and
+  sent and each way it ends, an admission that the target or its certificate ends meanwhile, or that the target ends
+  after the call was given up, a `close_route` that is refused before it is sent, and
   two routes of one association; `test_remote_source`, the Mutual connection; `openraces.nim`, an unanswered close at
   all five waits.
 - **Status:** built with fix round 513c, N4.
@@ -5205,6 +5206,13 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - **Settings:** `remote.keep_alive_idle_ms`, `remote.keep_alive_interval_ms`, `remote.unacknowledged_ms` (1,000 to
     600,000 ms) and `remote.keep_alive_probes` (1 to 20), for this Runtime's ends as a provider and as a consumer.
   - **A socket option that the system lacks or refuses** is said once per process, and the connection goes on.
+- **Since `91b1e4cd` this is the only bound on an admission whose peer is gone** and that is not idle. Before, the
+  first decision's `valid_until` ended it at the latest. Now the target goes on asking for decisions, and the
+  authority cannot see that nobody answers (G1489). Events for a live subscription count as use, so `idle_ms` (G1356)
+  does not end it either. The Control connection ends 30 s after the peer was last heard, by the defaults, whether
+  data is under way or not. The admission ends with it, as `authority-revoked`, with its routes and with sessions that
+  have connections of their own, and nothing is asked about it any more. The consumer's Runtime finds a target that is
+  gone in the same way.
 - **What stays open:**
   - A provider session whose path is lost with data under way ends, on Linux, only when the system gives up sending
     (`tcp_retries2`, by its default after about 15 minutes; not measured here), or with its Control connection.
@@ -5221,6 +5229,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   a refused option; a consumer that takes nothing for four times the limit; the path gone, at either end, idle and with
   data under way (Linux: a TCP option of the test's own socket makes both ends drop each other's segments).
   `test_remote_facades`, the settings and their ranges; `test_remote_inproc`, that they reach the sockets.
+  `test_remote_open_admission`: two whole Runtimes and a live subscription when the path goes, idle and with events
+  under way, while the authority would go on allowing (Linux).
 - **Status:** built with fix round 513c, N4.
 
 ### G1354 — No remote profile carries a marked payload
@@ -5283,8 +5293,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     ended" records `authority-revoked` when neither expiry nor a disabled listener or export is the cause, has nothing to
     name. Nobody withdrew an authority, and a consumer that was only quiet may connect again.
   - Both happen in one step of the Runtime. The diagnostic says `route-timeout: idle for … ms` and names the routes.
-- **What it does not stop:** a caller that sends one request before each `idle_ms` keeps its place. What bounds that one
-  is the `valid_until` that the authority gives.
+- **What it does not stop:** a caller that sends one request before each `idle_ms` keeps its place. Since spec revision
+  `91b1e4cd` only an authority that stops admitting it bounds that one: the Runtime asks again ahead of each
+  decision's end (G1489). Before, it was the `valid_until` of the first decision.
 - **What the consumer's own Runtime makes of it:** its provider sessions end with NOT_READY, and it loses the Control
   association. The spec has it treat a lost association as a loss of authority (l.3053), so a later use of the route is
   NOT_AUTHORISED there and its state `revoked`, as G1352 has it for an admission that ends. It does not learn
@@ -5294,7 +5305,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   l.2990 makes it have them. **For the owner:** whether to have a limit for each source address or prefix all the same.
   It is left out on purpose: callers behind one address translator would share it, and a caller with many addresses
   would not notice it.
-- **Tests:** `test_remote_anonymous` ("an admission that nothing uses"); `test_remote_open_admission`, what the
+- **Tests:** `test_remote_anonymous` ("how long an admission lives"); `test_remote_open_admission`, what the
   consumer's Runtime sees, over TLS. RUN-1165 was recorded by inspection as a rule
   whose condition never holds; it has a test now.
 - **Status:** built with fix round 513c, part 3 (I233).
@@ -5364,7 +5375,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Decision:** admissions and the routes they hold wait in one queue of their own, and at most `max_reevaluations` (16;
   1 to 256) are begun from it at once, as `ReauthBatch` does for mutual routes.
   - **The queue bounds the admissions.** One that waits permits nothing: what its caller asks for parks until its turn has
-    come, and is no way past the others. It still ends at its authority's deadline.
+    come, and is no way past the others. It still ends with the decision that was in force.
   - **It does not bound the routes that are used.** Once an admission had its turn, an operation on a route of it that is
     still queued has the route evaluated at once, past `max_reevaluations`. What bounds those is that evaluations for
     strangers keep `evaluation_workers` busy at most (G1361): past 256 that wait they fail, and are asked again at the
@@ -5538,9 +5549,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **What was wrong:** a provider session had the `valid_until` of the `remote_use_scope` decision that admitted its
   dial as a fixed end. With the default of five minutes it ended then with `NOT_AUTHORISED`, though the Runtime had
   replaced the decision in time and the route was good for an hour.
-- **Decision, a session as first opened:** its fixed end is the earliest of its ticket's expiry, the certificate
-  deadline and the Open Admission deadline. What §9.3.8 asks of remote use is held by the engine for the route, which a
-  replacement moves: every call, subscription and event of a session passes it.
+- **Decision, a session as first opened:** its fixed end is the earlier of its ticket's expiry and the certificate
+  deadline (up to `513c8faa` also the Open Admission's, G1488). What §9.3.8 asks of remote use is held by the engine
+  for the route, which a replacement moves: every call, subscription and event of a session passes it.
   - **At the end of a decision without a replacement** the engine ends the route's sessions with `NOT_AUTHORISED`, at
     that time and not when the authority has answered: an evaluation may take up to its own deadline. A session whose
     handle still connects ends when it has connected, and the materialization answers `NOT_AUTHORISED`. The route waits
@@ -5560,26 +5571,24 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
       less than 50 ms ahead, or one whose decision the wall clock ended early.
     - What waits for an evaluation after a policy or grant change this shortly before the end is refused when the
       evaluation's shorter time is over.
-    - The decisions of Runtime Control bindings and Open Admission associations are asked for as before: once, a fifth
-      of the validity ahead (5 s at most) and with the whole deadline, then with their next operation or event.
-  - **A binding or an association is held** where a session is ended: past its decision's end its operations wait and its
-    events are kept, and it ends only when the last evaluation gives no allow. For the session l.2841 is read by the
-    letter ("expires without replacement"); the binding keeps the older reading, and nothing passes on it meanwhile.
+    - The decisions of Runtime Control bindings and Open Admission associations are asked for by the same times (G1491).
+  - **A binding or an association is held** where a session is ended: past its decision's end its operations wait, and
+    it ends only when the last evaluation gives no allow. For the session l.2841 is read by the letter ("expires
+    without replacement"), and since G1491 for the binding's subscriptions too; nothing passes on the binding
+    meanwhile.
   - **Runtime Control events that wait for the consumer** are checked when they are handed to its lane, not again before
     each handler: that is their commitment, and l.2842 and CA l.1015 leave what is committed alone. A route's events are
     checked before each handler because the engine starts each of them itself, while these wait in the lane, no more than
     the subscription's pending deliveries, and a denial discards them there.
 - **Decision, a continued session:** `renew_route` asks for a fresh decision after the provider accepted and before the
-  successor is installed, so that `valid_for_ms` is near a full validity. It does not ask when no more than a tenth of
-  the one in force has passed. A denial ends the session (`not-continued`), as before. No answer, or a failed
-  evaluation, falls back to the decision in force, never past its end; one that a policy change has put in doubt is not
-  in force. The wait is half of what is left of the exchange's time, of the caller's own limit and of the predecessor's
-  bound. A failed evaluation used to end the session.
-- **l.3614 is built as it says, and is a finding:** the remote-use deadline "in force at installation" stays a fixed cap
-  of a continued session, which a later replacement does not move. So a session renewed once ends earlier than one never
-  renewed, unless its consumer renews it again before `valid_for_ms` is over. A module learns that bound from the result.
-  The finding for the spec owner is drafted in the report, section 6; if the text changes, `smInstallRenewal` is the
-  place.
+  successor is installed. (That was for `valid_for_ms`, which the decision then limited.) It does not ask when no more
+  than a tenth of the one in force has passed. A denial ends the session (`not-continued`), as before. No answer, or a
+  failed evaluation, falls back to the decision in force, never past its end; one that a policy change has put in doubt
+  is not in force. The wait is half of what is left of the exchange's time, of the caller's own limit and of the
+  predecessor's bound. A failed evaluation used to end the session.
+- **Up to `513c8faa`** the remote-use deadline in force at the installation was a fixed cap of a continued session,
+  which a later replacement did not move. So a session renewed once ended earlier than one never renewed. That was a
+  finding for the spec owner. `91b1e4cd` takes the cap out of the session (l.3629), and G1488 builds it.
 - **Of a route with two addresses** all of this holds for both decisions together (G1379).
 - **Limits:** `renew_route`'s own exchange with the provider goes out under the Control binding's decision; that for the
   invocation address follows before the installation. `unsubscribe`, `cancel` and the registration of observers ask for no
@@ -5671,9 +5680,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Decision:** a route has two inputs when the `remote_binding_input` of its Control address and that of its invocation
   address differ as encoded (l.489), and one when they are equal. Both must be allowed before the ticket is spent and
   before the dial. What G1368 says of a route's decision holds for the two together: a denial or a narrowed allow of
-  either one revokes the route; without a decision for either one nothing new passes; the one that ends first is the end
-  of both, ahead of which both are asked for again; and it bounds a continued session and `valid_for_ms`. A grant that
-  either one used counts as the route's.
+  either one revokes the route; without a decision for either one nothing new passes; and the one that ends first is the
+  end of both, ahead of which both are asked for again. (Up to `513c8faa` it also bounded a continued session and
+  `valid_for_ms`, G1488.) A grant that either one used counts as the route's.
 - **Two evaluations,** asked at the same time, and not one with two scopes: core's policy allows a request only when one
   rule or one grant holds every scope of it (G207), so an operator with a rule for each address would be refused.
 - **Which Control address** `[IMPL]`: that of the binding which returned the route last, by `establish_route` or
@@ -5787,6 +5796,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Status:** built with fix round 513c.
 
 ### G1399 — An Open Admission and its routes end by one reading of the clocks
+- **Since `91b1e4cd` (G1488)** a route has an end of its own, and "the same end is the same deadline" below is gone.
+  What stays is the one reading of both clocks for an admission and its routes, for an admission's end still takes them
+  along.
 - **Kind:** IMPL · **Specs:** RUNTIME l.2940-2946, l.2990-2992, l.3000, l.3050-3052, l.3420-3426 (RUN-0584). Beside
   G1355 and G1357. **Report:** a red run of `test_remote_anonymous` in the CI of core `f1f4a700`.
 - **What was wrong:** a route of an Open Admission has the admission's own deadline, unless its own is earlier. The
@@ -5850,10 +5862,10 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 ### G1403 — A lease over a remote binding ends with it
 - **Kind:** IMPL · **For:** each SDK
 - **Decision:** A lease over a `connect_remote` binding ends with it and gets no new admission. Under Open Admission
-  it has ended at the deadline, at the binding's release, or when a renewal and the open after it were both refused
-  with `NOT_AUTHORISED` and the handle reported its end. Then: the carried subscriptions' ends, the lease's end once,
-  and every later use answers the code without a Runtime Control call. The admission's deadline caps the end, and no
-  renewal is made at it.
+  it has ended at the binding's release, or when a renewal and the open after it were both refused with
+  `NOT_AUTHORISED` and the handle reported its end [SPEC RUNTIME l.3004, l.3009, l.3011 at `91b1e4cd`; INTERFACE
+  l.3947]. Then: the carried subscriptions' ends, the lease's end once, and every later use answers the code without a
+  Runtime Control call. (Up to `513c8faa` it also ended at the admission's deadline, which nobody tells it now, G1488.)
 
 ### G1404 — In a confined module a lease makes its handles on a thread of their own
 - **Kind:** IMPL · **For:** each SDK
@@ -5913,10 +5925,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 
 ### G1411 — `renew_now`, and `left`, which asks the Runtime nothing
 - **Kind:** IMPL · **For:** each SDK
-- **Decision:** `renew_now`: one renewal although none is due, also in a pause and at an admission's deadline. A
-  success when the Runtime renewed the route and the lease has a handle. It begins no pause; a gain ends one. For a
-  listener whose provider ends an admission without traffic (G1356). `left` answers what the handle still has, and
-  asks the Runtime nothing.
+- **Decision:** `renew_now`: one renewal although none is due, also in a pause. A success when the Runtime renewed the
+  route and the lease has a handle. It begins no pause; a gain ends one. For a listener whose provider ends an
+  admission without traffic (G1356). `left` answers what the handle still has, and asks the Runtime nothing.
 
 ### G1412 — An event already received is not lost when its subscription is carried
 - **Kind:** IMPL · **For:** each SDK
@@ -6106,6 +6117,162 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   it again. The opening races of `test_remote_source` and `test_hosted_routes`: the end of the enrollment during each
   wait, with the source part late. After each, no note is left.
 - **Status:** built with fix round 513c.
+
+### G1488 — Under Open Admission each route and each session has an end of its own
+- **Kind:** SPEC, IMPL for a decision with the same end · **Specs** (`91b1e4cd`): RUNTIME §9.3.9.1 (l.2978-2989),
+  §9.3.9.2 (l.3002-3016), §9.3.13 (l.3115), §9.3.16 (l.3622-3630); CA §3.6 (l.474-477), §8 (l.1026-1032). Amends
+  G1356, G1368, G1379, G1399, G1403 and G1411.
+- **What changed:** up to `513c8faa` an admission ended with the decision that made it. The target sent that date in
+  its answer to the Hello, and every route, ticket and session under the admission ended by it. Now a fresh decision
+  can replace the one in force any number of times (G1489), and the consumer's Runtime is told no date.
+- **Decision, the target's side:**
+  - **The decision in force has its own end,** by the wall clock and by a monotonic bound, both from one reading when
+    it is installed (G1450). A replacement can end later or earlier than the one before it.
+  - **One with the same `valid_until` is a confirmation** `[IMPL]`: the earlier of the two monotonic ends stays. A
+    policy that ends access at a fixed time answers so, and a clock that was set back in between must not add time
+    (l.1028).
+  - **An allow without `valid_until`, or one that is over when it comes, is no decision** (l.1029). It is not
+    installed, and the one in force goes on to its end.
+  - **Routes, tickets and sessions** end by their own decision and by the certificates. `expires_at`,
+    `session.expires_at` and `valid_for_ms` hold nothing of the admission. A route always has an end, since an allow
+    without one gives none, and so has each of its sessions.
+  - **A renewal** asks whether the admission is authorized when the successor is installed, and takes no end from it
+    (l.3625).
+  - **When the admission ends, everything under it ends,** at the same moment and with the cause, as before (G1352,
+    G1399): `authority-expired` when no replacement came in time.
+- **Decision, the source's side:**
+  - **The association has no date.** It carries nothing any more when the target has closed it, or at the deadline of
+    the target's certificate, the only end that this side can know.
+  - **No remote-use decision limits a continued session** (l.3629). The renewal still asks for a fresh one, as G1368
+    says, and a denial still ends the session. The route's end by its remote-use decisions is enforced beside it.
+  - **For each end that the target made there is one answer** `[IMPL]`: `NOT_AUTHORISED` for the next operation, and
+    the route is `revoked` with `authority-revoked`. The connection's close names no cause (TRANSPORT l.1074), so this
+    side cannot tell a denial from a time that ran out. The target's own record can.
+- **Cost:** Runtimes of the two spec revisions cannot work together (G1492).
+- **Tests:** `test_remote_anonymous` ("how long an admission lives"), `test_remote_open_admission` and
+  `test_remote_source` ([IMPL-DECISION G1488]). In `test_remote_open_admission` a session and its subscription live on
+  over several decisions on both sides, and their own end is that of neither decision. A module's route lease does too,
+  with the SDK's own lease (logos-sdk-common docs/ROUTE-LEASE.md R11), and ends once, after its subscription, when the
+  target's authority refuses. An allow without an end admits nobody, gives no route and follows no decision.
+- **Status:** built with the spec round `91b1e4cd` (I252).
+
+### G1489 — The target asks for an admission's next decision ahead of its end, and again after a failure
+- **Kind:** SPEC, IMPL for the times · **Specs** (`91b1e4cd`): CA §8 (l.1026-1040), §3.6 (l.474-477); RUNTIME §9.3.9.2
+  (l.3000-3003). Beside G1359, G1368 and G1488.
+- **Decision:** the Runtime asks its Capability Authority again for every live admission, also for one that nothing
+  uses.
+  - **When** `[IMPL]`: as G1368 has it for a route's remote-use decision. The first question goes out twice
+    `evaluation_deadline_ms` ahead of the end, but a fifth of the validity at most. After a failure or no answer the
+    next one follows after half of what is left, and none in the last 50 ms. A question that could not have its whole
+    evaluation deadline before the end is given up after half of what is left, so that another can follow.
+  - **It blocks nothing.** While the decision in force lasts, calls and events go on. That is the difference from the
+    evaluation after a policy change (G1359), which blocks until an allow is there (l.1035). When the policy changes
+    while a question is out, its answer counts for nothing, and the blocking evaluation takes its place. If that one
+    fails, the next question comes with the consumer's next request, as before, or by these times, whichever is first.
+  - **The answers.** An allow is installed (G1488). A denial ends the admission at once with `authority-revoked`. No
+    answer changes nothing, nor does one that is no valid decision, such as an allow that does not cover the
+    admission.
+  - **Nothing after the end counts** (l.1031, l.1039). So there is no last evaluation at the end, as G1368 has one for
+    a route: the admission is over, and the consumer has to connect again.
+  - **At a fixed end of access** each allow has the same `valid_until`. The Runtime goes on asking down to the 50 ms,
+    and the admission ends at that time with `authority-expired`.
+  - **Another generation of the authority's binding** ends the admission, as before (l.1030).
+- **A question is no use of the admission:** `idle_ms` (G1356) goes on counting. One whose peer is gone ends with its
+  Control connection (G1353).
+- **What it costs the operator:**
+  - Each question is an evaluation with its audit record (l.3000): the number of live admissions, in every four fifths
+    of the validity or more. The Capability Authority writes these records itself.
+  - An authority or an audit store that stalls for longer than the time ahead now ends admissions with all their
+    routes.
+  - With a validity of less than ten evaluation deadlines, 50 s by default, the first question has less than a whole
+    deadline. The Runtime says so once in its diagnostics.
+- **Tests:** `test_remote_anonymous` ("how long an admission lives") with a test clock: when it asks, a failure and no
+  answer, the clock set back, a fixed end of access, an allow that is over when it comes or when the Runtime takes it,
+  a denial, a policy change meanwhile, with an older answer that comes before or after the new decision, and an
+  authority that is bound again. `test_remote_open_admission` with real time, over TLS; and with the real Capability
+  Authority, whose audit records cannot be stored for a while: it decides nothing then, and the admission ends.
+- **Status:** built with the spec round `91b1e4cd` (I252).
+
+### G1490 — The refreshes of live admissions go before strangers' Hellos
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.3.9.1 (l.2974-2976), §9.3.9.2 (l.2999-3000); CA §8 (l.1026).
+  Beside G1355, G1359, G1361 and G1489.
+- **What the text leaves open:** the limits on the rate of evaluations and on those that are out at once hold for
+  refreshes too (l.3000), and no order is given. Without one, a stranger who sends Hellos could use up the rate, and
+  live admissions would end because their refresh finds no room.
+- **Decision:** a refresh counts in the same windows as a Hello, for its listener and in all, and has the first place.
+  - **Of several that are due,** the one whose decision ends first goes first.
+  - **A Hello is refused** when it would take a place that a refresh needs: for the rate one that is due within the
+    next second, for those out at once one that is due now. The refusal is the uniform one, as at any limit.
+  - **For `evaluation_workers`** the refreshes have a queue of their own, before that of the Hellos.
+  - **When the refreshes alone exceed a limit, the limit wins.** Those that find no room wait for it, and an admission
+    whose turn does not come ends with its decision.
+- **Evaluations after a policy change do not count in the windows.** They are no refreshes, there is one for each live
+  admission and change, and they have a limit of their own, `max_reevaluations` (G1359).
+- **What the operator has to compare:** `evaluations_per_second` and its limit for one listener with the live
+  admissions divided by the validity that the authority gives. HOST-CONFIG says how.
+- **Tests:** `test_remote_anonymous` ([IMPL-DECISION G1490]): refreshes that alone exceed the rate, under a flood of
+  Hellos; two that are due with room for one; five with room for one, in the order of their ends; one that waits for
+  room while nothing else happens; one that waits for a worker with a Hello before it; the place that is kept for the
+  one due within the next second.
+- **Status:** built with the spec round `91b1e4cd` (I252).
+
+### G1491 — Bindings and associations ask for their next remote-use decision as routes do
+- **Kind:** SPEC, IMPL for the times and for what waits · **Specs** (`91b1e4cd`): RUNTIME §9.3.8 (l.2844-2852); CA
+  §3.7 (l.482-485). Amends G1368.
+- **What was wrong:** the source Runtime asked once for the next decision of a Runtime Control binding or an Open
+  Admission association, 5 s ahead at most, and after a failure only with its next operation or event. So one failed
+  evaluation could end a quiet binding, though the text asks for the decision "even without traffic" (l.2845).
+- **Decision:** every live binding and association asks, used or not `[IMPL]`, with the times of G1368: twice the
+  evaluation deadline ahead, a fifth of the validity at most, and again after a failure down to 50 ms.
+- **At the end of a decision without another one** the text ends the "dependent sessions and subscriptions" (l.2851),
+  and a failed evaluation withdraws nothing (l.2850). Neither names the route or the binding. So `[IMPL]`:
+  - **Provider sessions and subscriptions end at that time** with `NOT_AUTHORISED`, those to Runtime Control events
+    over the binding included. Before, a binding kept its events for the last evaluation.
+  - **The route, the binding and the association carry nothing, and wait for one last evaluation** with the whole
+    deadline. An allow makes them usable again; what has ended does not come back. A denial or no answer ends them.
+- **Tests:** `test_remote_source` ([IMPL-DECISION G1491]): a binding that carries nothing, over several decisions with
+  an error, an answer that comes too late, one that never comes and a clock that is set back; one that the wall clock
+  ends while a question with little time is out; and the subscriptions of a binding at the end of a decision, for each
+  way that no other follows. `tests/support/heldsession.nim`, for a
+  session.
+- **Status:** built with the spec round `91b1e4cd` (I252).
+
+### G1492 — A Runtime of specs `91b1e4cd` and one of `513c8faa` open no Runtime Control to each other
+- **Kind:** SPEC · **Specs** (`91b1e4cd`): RUNTIME §9.3.9.1 (l.2978-2989); INTERFACE §2.5 and Appendix A. Beside
+  G1488.
+- **What changed in the interfaces:**
+  - **The schema of Runtime Control has another root:** `open_admission_result` lost `valid_until`. The record is
+    closed, so a missing or an extra field is refused, and the Hello compares the root anyway.
+  - **Runtime Control's vtable has ABI version 6:** `connect_remote` lost `out_admission_valid_until`. The C mapping
+    has revision 8.
+  - **The private channel** to Module Hosts and `logos_remote` changed with it. These are of one build with the
+    Runtime, as before.
+- **What follows, for whoever runs or builds one:**
+  - **Between Runtimes:** no Runtime Control opens, under Open Admission and under Mutual Runtime Enrollment alike.
+    Both sides have to be brought to one revision, and until then their routes to each other end and none is made.
+  - **Between a Runtime and its modules:** a module built with an earlier SDK has to be built again. The vtable's
+    version is compared exactly.
+- **Tests:** `test_remote_source`: a Hello answer with another root is `VERSION_MISMATCH`, with no binding and no open
+  connection. `test_routes`: the vtable's version. Both are pins of `logos-sdk-common`, with tests of their own there.
+- **Status:** built with the spec round `91b1e4cd` (I252).
+
+### G1494 — A lease knows from the endpoint whether it is under Open Admission
+- **Kind:** IMPL · **For:** each SDK · **Specs** (`91b1e4cd`): RUNTIME §9.3.8 (l.2818)
+- **What changed:** `connect_remote` answers no deadline any more, and nothing else in its answer tells Open Admission
+  from Mutual Runtime Enrollment. A lease has to know: only an admission can be over for good.
+- **Decision:** the endpoint that the consumer gave tells it: its `admission` is absent for Mutual Runtime Enrollment
+  and present for Open Admission (l.2818). The SDK reads that one key once, after `connect_remote` succeeded. Under
+  enrollment a lease never ends by refusals (G1403).
+- **Status:** built with the spec round `91b1e4cd` (I253).
+
+### G1495 — A lease under Open Admission also ends when its own Runtime's authority for the remote use ends
+- **Kind:** IMPL · **For:** each SDK · **Specs** (`91b1e4cd`): RUNTIME §9.3.8 (l.2851), §9.3.9.2 (l.2994)
+- **What the lease can see:** its own Runtime ends the sessions too when its authority for the remote use ends without
+  a replacement (l.2851), and refuses both requests meanwhile. Those are the signs of an admission's end (G1403), and
+  the lease cannot tell the two apart.
+- **Decision:** it ends as at an admission's end. Its consumer connects again, and shares the admission if that lives
+  on (l.2994). Under enrollment the same moment is a failed renewal, and a later use opens the route again.
+- **Status:** built with the spec round `91b1e4cd` (I253). ROUTE-LEASE R11 states it as a limit.
 
 ### G1420 — One file says what an app's bridge module needs
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME Appendix A.1, l.4283 (an application's code runs as an admitted
@@ -24279,6 +24446,13 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1475 | CI runs in levels: every push, nightly, on demand | SCOPE | 12 |
 | G1477 | A live host group takes a module that a change of its definition adds | Owner | 10 |
 | G1478 | logosd: an admitted module joins the running host, and `restart_required` says when it cannot | Owner | 10 |
+| G1488 | Under Open Admission each route and each session has an end of its own | SPEC, IMPL | 5 |
+| G1489 | The target asks for an admission's next decision ahead of its end, and again after a failure | SPEC, IMPL | 5 |
+| G1490 | The refreshes of live admissions go before strangers' Hellos | IMPL | 5 |
+| G1491 | Bindings and associations ask for their next remote-use decision as routes do | SPEC, IMPL | 5 |
+| G1492 | A Runtime of specs `91b1e4cd` and one of `513c8faa` open no Runtime Control to each other | SPEC | 5 |
+| G1494 | A lease knows from the endpoint whether it is under Open Admission | IMPL | 5 |
+| G1495 | A lease under Open Admission also ends when its own Runtime's authority for the remote use ends | IMPL | 5 |
 
 ---
 
@@ -24462,6 +24636,8 @@ of work follows the tiers in `docs/SPEC-STATUS.md`: most settled areas first.
 | I244 | IMPL | One client per contract, `logos-sdk-cpp` and `logos-sdk-rust` | **Built:** G1416 in both generators, for interfaces too; the constants, `route_request()` and `lease::access_list` in Rust. Every root and schema response in a client is compared with `logos-sdk-common`'s. In Rust's hosted check a consumer leases an interface of a module with that interface's own client on a real Runtime, and the same call on a route to the module's contract is METHOD_NOT_FOUND. All committed clients changed. |
 | I245 | IMPL | Offline reader of a stopped Runtime's instances: `stateadmin.showState`, for logosd's `logosctl state show` (RUNTIME l.2542-2552, l.2945-2955; CONFIG l.142-146, l.253-268; G141, G143, I87, I93) | **Built.** For each live instance, or for one: its module, source, package, provider record, permission settings and configuration records, and the root of what the held configuration provides now. **It judges nothing itself:** `configOf`, `settingsOf`, `config.select`, `acceptConfiguration` and `checkValue` are the procs a start uses, and where a start refuses an instance's record, the reader refuses and names the instance. **A provided value that a start refuses is an answer** (`pkRefused` with the reason: not complete, a package without a configuration, no revision left, no room beside the current one), and the other instances are answered beside it. A start that was refused leaves its configuration in the session, and a launcher reads the store before it replaces that one: a failure here would keep the correction out. **Absent is not empty:** no settings record means that no profile was selected, not that every permission is denied; an ineligible record is not the absence of one (CONFIG l.144-145). **Values only for a named instance:** one may have 8 MiB, and may be secret. Without the values the roots are enough: a selected record whose root is the last provisioned one holds nothing that a person set. Settings are given as stored, a `pending` status included, and not checked against a profile, which the reader does not have. A provided value of an entry that declares another configuration than the instance has gives no root. No store format changed, and nothing in the engine. **Tests.** test_stateadmin (what is absent, the four selections, the refusals, the provided roots, a refused value beside a good one, no blob left), test_config (a real engine: the reader says what the next start then does). |
 | I251 | IMPL | A refused resubscription, `logos-sdk-cpp`, `logos-sdk-rust` and `logos-sdk-nim` | **Built:** G1417 in all three, with the same set of tests in each: a refusal that passes, one that stays, one beside a part that still delivers, five replacements in a moment, nine subscriptions in one try, and the form that does not block. In C++ a subscription whose old handle was released had also never moved again, and its final refusal was never told; that is repaired by itself, before the cure. |
+| I252 | IMPL | Specs `91b1e4cd` (logos-lips `91b1e4cda0e6050e0a07e646ce2b123385c7827d`, with the `D32` overlay): Open Admission lives on while its decisions are refreshed | **Built:** G1488 to G1492. The ledgers follow the new text; fourteen units are new (`RUN-1358` to `RUN-1364`, `CAP-0543` to `CAP-0548`, `BCP-0112`) and six are retired (`RUN-1293`, `RUN-1305`, `CAP-0526`, `IFC-0998` to `IFC-1000`). `logos-sdk-common` and `logos-sdk-nim` at the same revision: C mapping revision 8 and Runtime Control ABI 6, whose `connect_remote` has five parameters, and no `valid_until` in the Hello's answer. So modules have to be built again, and a Runtime of this revision and one of `513c8faa` cannot open Runtime Control to each other. The private channel to the Module Hosts and `logos_remote` changed with it; they are of one build with the Runtime, as before. In a test, a session and its subscription go on under Open Admission, over TLS, for several decisions on both sides, with a failed evaluation, one without an answer and both wall clocks set back an hour, and each event comes once. | 2026-12-31 |
+| I253 | IMPL | The SDKs at specs `91b1e4cd`: a lease under Open Admission that lives on | **Built:** `logos-sdk-common` (mirrors, pins, C mapping revision 8, Runtime Control ABI 6, a stand-in that refreshes its admissions, `lcn-conform`'s row `admission_refreshed` in place of `admission_quiet`, ROUTE-LEASE R2, R10 and R11), and the Nim, C++ and Rust SDKs without `admission_valid_until`: G1494, G1495, and G1403 and G1411 as they read now. A module that counted down to an admission's deadline listens to the end of its lease or subscription instead. A module's own mock of Runtime Control needs the vtable of version 6. | 2026-12-31 |
 | I170 | IMPL | Tier 5: `logosctl daemon start` (G88's third follow-up, G560; the owner's "Yes, before run 2", 2026-11-26; planning's brief; Fable's review `tier5-plans/fable-checks/daemon-start.md` and planning's rulings on it) | **Built.** `src/logos_core/cli/daemonstart.nim` (which logosd: the one beside logosctl, links resolved, checked as `module_host` is; the log `logs/logosd.log`, three earlier ones kept, rotated under the session lock; the environment: `HOME`, `runtime.module_host_env`'s names read under the lock, the sanitizer settings, never `LOGOSCTL_SESSION_DIR`; the early exit reaped; the log's tail cleaned with `logtext.oneLine` and bounded) over `cli/daemonspawn.c` and its header (one `posix_spawn`: a session of its own, the session directory, the file mask 077, fd 0 `/dev/null`, the log on 1 and 2, every other descriptor close-on-exec first on every system, every signal at its default). `cli/startwait.nim`: the start list's wait, the node launcher's rule in one copy. `runtime/sanitizervars.nim`: the sanitizer settings logosd passes to its remote program and `daemon start` to logosd, one list (`remotesup` now passes `MSAN_OPTIONS` too); `tools/lint/layers.toml` lets the CLI import it. `src/logosctl.nim`: `daemon start [--wait-ready] [--log-level L]`; up when logosd lives, the socket answers `status` and its listener's pid is logosd's (`peerCred`); exits 0, 1 (`not-a-session`, `session-locked`, `logosd-unusable`, `logosd-ended` with 1), 2 (`logosd-ended`, `start-timeout` with its phase) and 4 (`instance-failed`); 120 s by default; a SIGINT or SIGTERM during the wait prints logosd's pid and log; a failed start names the session's deployment; the global `--timeout` takes a duration. `daemon/session.nim`: the layout gains `logs/`; each holder of the session lock records `<pid> <program>` through the lock's descriptor (`privateAccess`, so `durable.nim` is unchanged), parsed strictly (`parseHolder`, `holderOf`). The flake: `logosctl`'s package links its logosd into `bin/` (no store path compiled in, G145); `logosd-smoke` keeps its direct start and adds one through `logosctl daemon start --wait-ready`, stopped with `daemon stop --wait`, its clean stop read from the session's log: it checks the package's link, then starts from a copy of logosd's package with logosctl in its `bin/`, since the build sandbox shows the store as owned by nobody, which the program check refuses. `tests/support/daemonbuild.nim` links the suites' logosd beside their logosctl; `nix/msan-dlopen-suites.json` lists `test_daemon_start`, which loads a library (I77 (8)). **Docs.** DAEMON.md (the quick start; §2 `logs/` and the lock's advisory record; §12 where the log is and the exits; §13 the command, its environment contract and the platform caveats; §14 its wait), README, CONFORMANCE unchanged (no claim moves). **Tests.** `test_daemon_start` (new): the record's strict parse and the tail's cleaning; a start with JSON and text, its session, working directory, file mask (Linux) and the lock's record, `status`, `daemon stop --wait`, the rotation; a second start refused (1) with logosd's pid, its log untouched by inode and content, and with an unnamed holder; logosd's exit 1 (a lost store, G192) as 1 with the log's tail; a timeout under `test_hooks.ctl_command_delay_ms` (2, phase, pid, non-production); `--wait-ready` with a hosted instance ready and one failing its digest (4, logosd running); `--wait-ready` across an unclean end (the restored `error` waited on until recovered) and with an instance the operator stopped (named, not waited for); the environment of logosd and of its Module Host, no inherited descriptor (a pipe's EOF), SIGHUP, SIGINT and SIGCHLD at their defaults under an ignoring shell (Linux `SigIgn`) and a Module Host's end seen; a session path with spaces in a command substitution, `--log-level warn` and the NON-PRODUCTION notice; another logosd answering on a shared socket directory not taken as this start's; stand-ins beside a copy of logosctl (exit 3 as 2 with the escape sequences cleaned, exit 1 as 1, three old logs, the umask, a link resolved to its directory, a group-writable or missing logosd refused); the usage errors and an empty directory left empty for `init`. `tests/support/procinfo.nim`. | 2026-11-26 |
 | I171 | IMPL | Tier 5 wave 3 step W3-S, the core part: per-module stop deadlines, the orderly-end diagnostic and the preparation service (plan `tier5-plans/stepW3-S-plan.md` draft 3, §3.1-§3.7, §4.1; G561-G567; planning's build go and C3 go, 2026-11-26) | **Built.** C1 (`a0517c3`): the host field `stop_deadlines` (`runtime/host_config.cddl`, regenerated `host_config_types.nim`; `host_config.nim`'s checks; `plumbing.nim`'s lookup; `engine.nim`'s `newStopDeadline`, `stopDeadlineOf`, `drainDeadline`, `applyExpired`), HOST-CONFIG.md's `stop_deadlines` section and the `runtime` rows (G561, G566). C1d (`04a2185`): `daemon/daemon_config_types.nim` regenerated by `tools/regen_nim.nim`, nothing else (planning's C1d ruling). C2 (`d373b89`): `HostEndNote.clean` and `hostEnded`'s line (G567). C3 (`a5dbd6e`): `orchestration/prepare.nim` (the entries and their checks, the private thread layout, the schedule, one call's open, prepare and close), the worker's preparation service (`worker.nim`: requests and waiters in shared memory, the registry by `runtime_instance_id`, `closeService` from `destroyModule`, quiescing in `decideOne`, the run with at most 16 calls), P7 in `orchestration.nim`, P5's `preparationNeeds`, the test hooks `stallPreparations` and `setQuiesceLimitForTests`; the fixture `tests/kit/stopper_module.cddl` and `stopper_impl.nim` (direct, per-slot atomics) with its generated kit (`genfixtures_core.nim`); HOST-CONFIG.md's Preparations and P7 (G562-G565). C3b (`79e7389`): a phase's entries kept by the worker until the phase ends, `undoPreparation` and `endPreparation` taking none, the kept undo deadlines in the registry's block for the caller's wait, P7's protected-input and one-validator text (Fable's check §9). C4b: G569, the owner's acceptance in G562, and this row's deviation text. **Found while building.** `get_readiness` answers no provider address (`engine.nim`'s answer leaves `provider` out, while `list_modules`' record carries it), so a call reads the instance's record from `list_modules`; a follow-up for the engine, not changed here. A `discover` rule that names providers covers no discovery (the request names none), as I148 found for S14: P5's text and the capability-authority case grant it in a rule of its own. In a refc build `establish_route` refuses every route to a contract that marks a payload (G277), so no preparation of such a module succeeds there: the stopper fixture marks none, and the marked-method refusal is `test_orchestration`'s case on a contract of its own (`methodRoot`; C3d, after server.lan's refc run of `test_orchestration_host` failed on the marked stopper). **Gate fixes.** C3c: `?` hoisted out of the unpack constructors (lint-ctor-try), `test_orchestration_host` in `nix/msan-dlopen-suites.json`, IFC 3.9.1 read with `mirror()` (lint-xpkg); C1e: G561's hosted stop case holds the forced end, as S-24 does, since Linux confirms it before a poll sees `cleanup-timeout`; C3d as above. **Tests.** `test_host` (the `stop_deadlines` checks and lookup), `test_engine`, `test_hosted`, `test_hosted_permissions` (C1); `test_hosted`, `test_wipe_routes` (C2); `test_orchestration` (the checks, `entryFor`, the schedule and the squeeze, the layout's round trip, the line, P7 with no orchestrator) and `test_orchestration_host` (C3, 14 cases, first Fable's open limit: the `direct_static` orchestrator calls a `hosted_dynamic` provider over its own route, its comment naming Fable's evidence P-1, MX-4 and W-7; C3b's kept-entry case makes 15). **Found too:** the orchestrator's declaration cannot change under a retained store (G569). **Deviations from the plan.** The entries reach the orchestrator with each stop's or shutdown's P7 request, where plan §3.2 put `preparations` and `prepare_grace_ms` in the orchestrator's `config.cddl` and `settings.nim` checked them: planning's ruling (a), final after Fable's check §9, since a changed declaration makes every retained logosd store unrealizable (RUNTIME l.1319-1322; G569). `config.cddl`, its types and `settings.nim` are unchanged; Fable's four changes are built: the phase's entries kept until the phase ends (C3b), protected input only and the one validator with two callers (P7's doc comment, C3b; the daemon's caller in W3-S.3), and the Nim type in P7 with the daemon's own CDDL rule (C3; the rule in W3-S.3). P7 refuses only the orchestrator's own worker, not Runtime threads (W3-S.3's ctl instance calls from its handler; the wait is bounded). `endPreparation`'s bound is the grace passed, not the longest chain of undo deadlines. The quiescing limit has a test hook. No `observe_end` registration: one call per route, closed by the worker. **Limits.** A preparation's answer is released unread (G562). | 2026-11-26 |
 | I172 | IMPL | Tier 5 wave 3 step W3-S.3, the daemon part of W3-S: logosd's preparation requests (plan `tier5-plans/stepW3-S-plan.md` §4.2-§4.3, §6, §7; G568; planning's W3-S.3 brief, 2026-11-27, on X0.5's tip `199fd11`, rebased onto master `c214316`) | **Built.** D0 (`8637ae3`, core): the stopper fixture (`stopper_impl.nim`, `stopper_module.cddl` and its generated kit) moves to `logos_core/testing/kit` and `generated`, shared through `kittree` as G459's vault and bulk are, so `test_logosd` can host it. D0b (`637c041`, core): P5's `PreparationRcMethods` (`describe_provider`, `establish_route`, `close_route`) and HOST-CONFIG.md's needs. D1 (`ac793f4`): `daemon_config.cddl`'s `stop_deadlines`, `orchestration.preparations` (`lcn.dc_preparation`, `lcn.dc_preparation_undo`) and `prepare_grace_ms`, the regenerated types, `config.nim`'s checks (`PrepSettings`, `preparationContract`), compose's pass-through and S2's per-entry rules (`preparationGrants`), DAEMON.md §3, `orchestration/prepare` on lint-layers' daemon allowlist. D2 (`d09abee`): `preparing.nim` (the handoff), logosd's helper thread and second signal, `startDaemon`'s `startFailed` hook, the ctl instance's `stop_module` and `shutdown_runtime` flows, logosctl's waits, S2's Runtime Control methods, `test_hooks.prepare_unavailable`, RUN-1079's claim (core's and the SDK's files give it `out-of-scope:daemon`, X0.5's claimant rule), DAEMON.md §5, §7, §13, §14. D3 (`c846c95`): DEPLOYMENT.md §1 (G569's sentence), §13 (the Preparation row, the stop-timeout sum and table, the node's storage preparation), §26, the facts, the units' comments. D4: G568, this row, G563/G564/G569's status, I171's commit ids after the rebase onto X0.4 (`a0517c3`, `04a2185`, `d373b89`, `a5dbd6e`, `79e7389`), SPEC-STATUS. **Found while building.** P5's text named only provider-access actions, and logosd's S2 granted the orchestrator no `describe_provider`: every preparation failed `NOT_AUTHORISED` in the first live run. Core's own capability-authority case grants every Runtime Control method, so it could not show it; fixed in core by D0b. A failed start destroys the Runtime inside `startDaemon` before logosd marks the signal paths ended, so a first signal's late request could reach a destroyed handle: the `startFailed` hook clears the handle first (the window existed before W3-S.3 for a signal, and a preparation would have widened it to the phase's bound). **Tests.** `test_daemon_config` (the fields and checks, the contract under capability-authority, `stop_deadlines`' pass-through, G569's unchanged orchestrator record, S2 decided by the CA with the route's Runtime Control methods), `test_logosd` (a suite of six: SIGTERM, a second SIGTERM, `daemon stop`, `module stop` with its undo after a stale `--if-revision`, RUN-1079's hang and unavailable cases), `test_deployment` (the sixth default; the units' 90 s against the sum at the defaults and the node's figures). **Not tested:** another consumer's `shutdown_runtime` (no test module holds that grant; nothing but `ctlmodule.nim` calls P7). **Deviations from the plan.** A test hook, `prepare_unavailable`, makes the service unavailable by naming an unregistered Runtime, rather than failing the orchestrator's binding; the shell's waits read the bound from the session's daemon configuration as it is, which a configuration changed since the start can make shorter or longer than the running logosd's; DAEMON.md §7 and §14 say so, and that the stop or shutdown carries on (planning's acceptance of both deviations in its merge go, 2026-11-27). | 2026-11-27 |

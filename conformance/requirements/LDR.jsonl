@@ -1,4 +1,4 @@
-{"spec": "spec-module-loader.md", "rev": "513c8faaeac02b35eb091ba41b5ee12f9cb6262e", "next": 194, "next_overlay": 23, "overlay": "shared-module-host"}
+{"spec": "spec-module-loader.md", "rev": "91b1e4cda0e6050e0a07e646ce2b123385c7827d", "next": 194, "next_overlay": 23, "overlay": "shared-module-host"}
 {"id": "LDR-0001", "kind": "heading", "section": "LOGOS-MODULE-LOADER", "heading": "LOGOS-MODULE-LOADER", "line": 1, "fingerprint": "0227fb4831a130d0c8f50e9594c849be", "text": "LOGOS-MODULE-LOADER"}
 {"id": "LDR-0002", "kind": "heading", "section": "Abstract", "heading": "Abstract", "line": 12, "fingerprint": "bdb8d0f24449b057b6f7f4ba3768217c", "text": "Abstract"}
 {"id": "LDR-0003", "kind": "kw", "section": "Abstract", "heading": "Abstract", "line": 26, "fingerprint": "4f107037746bf04936b335b1a513e69f", "text": "Every Module Loader provider MUST be a local module provider backed by a local module instance."}

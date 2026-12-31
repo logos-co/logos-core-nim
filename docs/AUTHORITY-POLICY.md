@@ -241,7 +241,7 @@ refused otherwise ("not a set").
 | Field | Meaning |
 |---|---|
 | `source` | `[a-z0-9][a-z0-9._-]{0,127}`. Names the policy in logs; not used for decisions. |
-| `decision_validity_ms` | How long an allow from a rule stays valid: 1,000 to 86,400,000 ms, default 3,600,000. An allow from a grant ends at the earlier of this and the grant's `expires_at`. |
+| `decision_validity_ms` | How long an allow from a rule stays valid: 1,000 to 86,400,000 ms, default 3,600,000. An allow from a grant ends at the earlier of this and the grant's `expires_at`. It also sets how often each live Open Admission is decided again, and so how many audit records that makes (docs/HOST-CONFIG.md, "Live admissions are decided again"). |
 | `audit.records` | How many audit records are kept: 1,024 to 1,048,576, default 65,536 (below, "Retention"). |
 | `audit.admission_records` | How many of them are kept for what the consumers of Open Admission cause, beside the others: 1,024 to 1,048,576, default 16,384. |
 | `rules` | At least one rule. |

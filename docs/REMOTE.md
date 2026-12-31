@@ -419,16 +419,15 @@ process in the `target` role (`runtime/remotesup.nim`; `remote/target.nim`):
 - **Remote use and an open session (G1368):** a provider session does not end with the `remote_use_scope`
   decision it was opened under. The Runtime asks for the route's next one ahead of its end: twice
   `evaluation_deadline_ms`, but a fifth of the decision's validity at most. It asks again if that evaluation
-  fails or gets no answer. For that of a Runtime Control binding or an Open Admission association it asks once,
-  and then with its next operation or event. When a route's decision ends without another, the route's sessions
-  end with `NOT_AUTHORISED` at that time; when the policy denies, at once. So an authority has for its answer
+  fails or gets no answer. It does the same for each Runtime Control binding and Open Admission association, also
+  for one that nothing uses (G1491). When a decision ends without another, the route's sessions and the
+  binding's subscriptions end with `NOT_AUTHORISED` at that time; when the policy denies, at once. So an authority has for its answer
   `evaluation_deadline_ms`, or a tenth of the validity where that is less: with `remote_use_decision_ttl_ms`
   at 20 s and the default deadline of 5 s, that is 2 s. One that always needs longer loses the open sessions at
   the end of each decision.
   `remote_use_decision_ttl_ms` (five minutes by default) is so the longest time a session goes on while the
-  authority does not answer. After a `renew_route` that continued a session, the text gives the session a
-  fixed end: that of the decision in force then, in `session.expires_at` and `valid_for_ms`. A module that
-  renews has to go on renewing within them.
+  authority does not answer. The decision is no part of a session's own end: `session.expires_at` and
+  `valid_for_ms` after a `renew_route` are those of the renewed route and of the certificates (RUNTIME l.3629).
 - **Two addresses, two rules (G1379):** under Mutual Runtime Enrollment a session needs a `remote-use` decision
   for the target's Runtime Control address and one for the address of the provider's listener, which the target
   names in the route. Where they are the same address, one decision serves. A policy with the Control address
@@ -617,8 +616,15 @@ evaluation / association resources (`src/logos_core/transport/tls/params.nim`,
 | Keep-alive, on both ends of the Control connection and of its provider sessions | Silence before the first TCP probe, time between probes, and probes without an answer | `remote.keep_alive_idle_ms` (15 s), `remote.keep_alive_interval_ms` (5 s), `remote.keep_alive_probes` (3) | The connection ends; with a Control connection, its admission, routes and sessions. |
 | `unacknowledgedMs`, on both ends of the Control connection | Time that data sent may wait for the peer's system to acknowledge it | `remote.unacknowledged_ms` (30 s) | The same. |
 
+The evaluations of live admissions, which the Runtime makes again ahead of each decision's end, count in the
+first limits on evaluations too and go before new Hellos (G1489, G1490). One that finds no room waits for it;
+an admission whose decision ends meanwhile ends with its routes. How to set the limits for that is in
+[HOST-CONFIG.md](HOST-CONFIG.md), "Live admissions are decided again".
+
 How a peer that no longer answers is noticed (G1353):
 
+- This is what ends the admission of a consumer that vanished with a live subscription, and at the consumer's
+  Runtime the association with a target that vanished. No decision's end does it, since each is replaced in time.
 - The peer's operating system answers the probes, not its program. A phone whose app is suspended keeps
   its admission while its system answers. One that loses its network for 30 s loses the admission, and has
   to connect again.
