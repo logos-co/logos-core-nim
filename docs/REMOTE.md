@@ -456,6 +456,10 @@ process in the `target` role (`runtime/remotesup.nim`; `remote/target.nim`):
   `close_route` answers `closed`, and is sent again while a connection to its Runtime remains. A refusal is an
   answer and ends nothing. An Open Admission that ends while the call is under way, for example because its
   connection is lost, ends the route as it does without the call: `revoked`.
+- **`NOT_AUTHORISED` on a remote handle under Open Admission (G1457)** need not be a refusal by a policy. The
+  admission ends with its Control connection, so a connection that is lost says the same. A session that is lost
+  alone, or first, says `TRANSPORT_ERROR`. After either one the consumer asks for a new route, as a route lease does by
+  itself.
 - **Marked methods and dial failures:** Source-side materialization refuses any remote route whose
   permitted scope includes a marked method before opening a session (defence in depth beside target
   enforcement). Dial-side TLS handshake failures are folded and recorded by cause and verifier step,

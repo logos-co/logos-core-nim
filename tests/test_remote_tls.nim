@@ -2274,6 +2274,17 @@ when defined(posix):
 
   const Large = 16 * 1024 * 1024 ## the largest frame body
 
+  proc legPair(): tuple[near, far: LegTransport] =
+    ## Both ends of a leg.
+    var pair: array[2, cint]
+    doAssert px.socketpair(px.AF_UNIX, px.SOCK_STREAM, 0, pair) == 0
+    for x in pair:
+      discard px.fcntl(x, px.F_SETFL, px.fcntl(x, px.F_GETFL) or px.O_NONBLOCK)
+    (
+      fromPipe2(AsyncFD(pair[0])).expect("a leg"),
+      fromPipe2(AsyncFD(pair[1])).expect("a leg"),
+    )
+
   proc newBench(
       open: bool, trusted: openArray[Party], cfg: TlsConfig, admits = false
   ): Bench =
@@ -2319,12 +2330,9 @@ when defined(posix):
     ): Future[Result[LegTransport, LegFailure]] {.
         async: (raises: [CancelledError]), gcsafe
     .} =
-      var pair: array[2, cint]
-      doAssert px.socketpair(px.AF_UNIX, px.SOCK_STREAM, 0, pair) == 0
-      for x in pair:
-        discard px.fcntl(x, px.F_SETFL, px.fcntl(x, px.F_GETFL) or px.O_NONBLOCK)
-      l.legs.add(fromPipe2(AsyncFD(pair[1])).expect("a leg"))
-      return ok(fromPipe2(AsyncFD(pair[0])).expect("a leg"))
+      let (near, far) = legPair()
+      l.legs.add(far)
+      return ok(near)
     let say: ListenerSayFn = proc(msg: string) {.gcsafe, raises: [].} =
       l.said.add(msg)
     l.core = startAdopted(
@@ -2750,6 +2758,7 @@ when defined(posix):
   type Dialler = ref object ## A target process's core, with this test as its Runtime.
     core: TargetCore
     opened: seq[uint64]
+    ready: seq[uint64] ## the provider sessions that wait for their consumer
     failed: seq[ErrorCode]
     failures: seq[uint64] ## the count of each `handshake_failed`
     said: seq[string]
@@ -2762,6 +2771,8 @@ when defined(posix):
       case m.kind
       of K.lcn_Rch_rc_opened:
         d.opened.add(m.arm_lcn_Rch_rc_opened.id)
+      of K.lcn_Rch_session_ready:
+        d.ready.add(m.arm_lcn_Rch_session_ready.id)
       of K.lcn_Rch_open_failed:
         d.failed.add(ErrorCode(m.arm_lcn_Rch_open_failed.code))
       of K.lcn_Rch_handshake_failed:
@@ -2815,6 +2826,60 @@ when defined(posix):
     let there = proc(): bool =
       l.judged.len == n
     waitUntil(there, 5_000)
+
+  proc admit(l: Bench, d: Dialler): LogosNSRuntimeAdmissionReference =
+    ## Connection 1 of `d`: the Control connection of an Open Admission.
+    result = LogosNSRuntimeAdmissionReference(
+      target_runtime: b.id, admission_id: newSeq[byte](32)
+    )
+    let admitted =
+      LogosNSRuntimeControlOpenAdmissionResult(admission: result, `export`: l.wanted)
+    d.core.spawnOpenRc(l.openRc)
+    doAssert l.judgedAre(1)
+    l.core.admitHello(
+      LcnRchHelloAdmit(
+        id: l.judged[0],
+        response:
+          helloRequest(Control, encode(admitted).get, default(Digest)).expect("a Hello"),
+      )
+    )
+    let opened = proc(): bool =
+      d.opened == @[1'u64]
+    doAssert waitUntil(opened, 5_000)
+
+  proc join(l: Bench, d: Dialler, admission: LogosNSRuntimeAdmissionReference) =
+    ## Connection 2 of `d`: a provider session under `admission`, whose Hello has
+    ## reached the provider's end of its leg, `l.legs[0]`.
+    d.core.spawnOpenSession(
+      LcnRchOpenSession(
+        id: 2,
+        host: "127.0.0.1",
+        port: l.port,
+        provider: "p1",
+        expected_root: @(default(Digest)),
+        local_ticket: newSeq[byte](32),
+        profile: Opt.some(TlsOpenTcpProfile),
+        control_conn_id: Opt.some(1'u64),
+        open_proof: Opt.some(
+          LcnRchOpenProof(
+            admission: encode(admission).get,
+            export_ref: encode(l.wanted).get,
+            route: "r1",
+            access: @[0xA0'u8],
+            raw_ticket: newSeq[byte](32),
+          )
+        ),
+      )
+    )
+    doAssert l.judgedAre(2)
+    l.core.admitHello(
+      LcnRchHelloAdmit(
+        id: l.judged[1], leg: Opt.some(LcnRchLeg(path: "x", hello: @[9'u8]))
+      )
+    )
+    let joined = proc(): bool =
+      l.legs.len == 1
+    doAssert waitUntil(joined, 5_000)
 
   func total(counts: seq[uint64]): uint64 =
     for n in counts:
@@ -2993,6 +3058,95 @@ when defined(posix):
       check d.failures.total == uint64(dials)
       l.stop()
 
+  suite "tls.why a session ended":
+    ## [IMPL-DECISION G1457] What the reason of an end goes through on its way.
+    const Refusal = ecNotAuthorised
+
+    proc next(leg: LegTransport): Opt[seq[byte]] =
+      ## The next frame of the leg; none at its end.
+      let f = leg.readLeg(Large)
+      doAssert (waitFor f.withTimeout(milliseconds(5_000 * Slow))), "the leg stays open"
+      f.value
+
+    test "[SPEC TRANSPORT §8.1] [IMPL-DECISION G1457] a frame of the peer that meets a leg which the provider has just closed does not cost the peer the ProtocolError that names why, and a peer that reads nothing holds nothing up":
+      var cfg = fastConfig(10_000 * Slow)
+      cfg.closeWaitMs = 500
+      for reads in [true, false]:
+        checkpoint("the peer reads: " & $reads)
+        let l = newBench(false, [a, b], cfg, admits = true)
+        l.leg = Opt.some(LcnRchLeg(path: "x", hello: @[9'u8]))
+        let s = l.dial()
+        check (waitFor s.writeFrame(@[1'u8])).isOk
+        let joined = proc(): bool =
+          l.legs.len == 1
+        require waitUntil(joined, 5_000)
+        let provider = l.legs[0]
+        check provider.next == Opt.some(@[9'u8])
+        check (waitFor provider.writeLeg(@[7'u8]))
+        check (waitFor s.readFrame()).get.get.body == @[7'u8]
+        if reads:
+          setRelayPauseMsForTests(100)
+        else: # more than the systems take
+          check (waitFor provider.writeLeg(newSeq[byte](Large)))
+        check (waitFor provider.writeLeg(protocolErrorBody(Refusal)))
+        waitFor provider.closeWait()
+        let began = Moment.now()
+        check (waitFor s.writeFrame(@[2'u8])).isOk
+        if reads:
+          let f = waitFor s.readFrame()
+          check f.isOk and f.get.isSome
+          if f.isOk and f.get.isSome:
+            check f.get.get.body == protocolErrorBody(Refusal)
+        else:
+          let freed = proc(): bool =
+            l.held == 0
+          check waitUntil(freed, 5_000)
+          check Moment.now() - began >= milliseconds(RefusalMs)
+        setRelayPauseMsForTests(0)
+        waitFor s.close()
+        l.stop()
+
+    test "[SPEC RUNTIME §9.3.9.2] [IMPL-DECISION G1457] the consumer's end of a provider session under Open Admission is told NOT_AUTHORISED when the Control connection is lost, and nothing when its own Runtime closes that connection or when the session alone is lost":
+      type How = enum
+        hwControlLost = "the Control connection is lost"
+        hwControlClosed = "its own Runtime closes the Control connection"
+        hwSessionLost = "the provider session alone is lost"
+
+      for how in How:
+        checkpoint($how)
+        let l = newBench(true, [], fastConfig(10_000 * Slow))
+        let d = newDialler(true, fastConfig(10_000 * Slow))
+        l.join(d, l.admit(d))
+        let provider = l.legs[0]
+        check provider.next == Opt.some(@[9'u8])
+        let hello = helloRequest("p1", @[], default(Digest)).expect("a Hello")
+        check (waitFor provider.writeLeg(hello))
+        let ready = proc(): bool =
+          d.ready == @[2'u64]
+        require waitUntil(ready, 5_000)
+        let (consumer, served) = legPair()
+        let serving = d.core.serveLeg(served)
+        check (
+          waitFor consumer.writeLeg(
+            helloRequest("p1", newSeq[byte](32), default(Digest)).expect("a Hello")
+          )
+        )
+        check consumer.next == Opt.some(hello)
+        case how
+        of hwControlLost:
+          l.core.closeConn(l.judged[0])
+        of hwControlClosed:
+          d.core.closeConn(1)
+        of hwSessionLost:
+          l.core.closeConn(l.judged[1])
+        if how == hwControlLost:
+          check consumer.next == Opt.some(protocolErrorBody(Refusal))
+        check consumer.next == Opt.none(seq[byte])
+        waitFor consumer.closeWait()
+        waitFor serving
+        waitFor d.core.stop()
+        l.stop()
+
   suite "tls.silent peer":
     test "[SPEC TRANSPORT §8.4.3.1] [IMPL-DECISION G1353] both ends of an Open Admission Control connection and of its provider sessions have keep-alive with the configured times, and both ends of the Control connection alone the limit on unacknowledged data; a Mutual connection has neither":
       var cfg = fastConfig(10_000 * Slow)
@@ -3002,60 +3156,13 @@ when defined(posix):
       cfg.unacknowledgedMs = 44_000
       let l = newBench(true, [], cfg)
       let d = newDialler(true, cfg)
-      let admission = LogosNSRuntimeAdmissionReference(
-        target_runtime: b.id, admission_id: newSeq[byte](32)
-      )
-      let admitted = LogosNSRuntimeControlOpenAdmissionResult(
-        admission: admission, `export`: l.wanted
-      )
-      d.core.spawnOpenRc(l.openRc)
-      require l.judgedAre(1)
-      l.core.admitHello(
-        LcnRchHelloAdmit(
-          id: l.judged[0],
-          response: helloRequest(Control, encode(admitted).get, default(Digest)).expect(
-              "a Hello"
-            ),
-        )
-      )
-      let opened = proc(): bool =
-        d.opened == @[1'u64]
-      require waitUntil(opened, 5_000)
+      let admission = l.admit(d)
       let control = tcpEnds(l.port)
       check control.len == 2
       for e in control:
         checkpoint("the Control connection's end, accepted: " & $e.accepted)
         check timesOf(e.fd) == (true, 21, 7, 4, 44_000)
-      d.core.spawnOpenSession(
-        LcnRchOpenSession(
-          id: 2,
-          host: "127.0.0.1",
-          port: l.port,
-          provider: "p1",
-          expected_root: @(default(Digest)),
-          local_ticket: newSeq[byte](32),
-          profile: Opt.some(TlsOpenTcpProfile),
-          control_conn_id: Opt.some(1'u64),
-          open_proof: Opt.some(
-            LcnRchOpenProof(
-              admission: encode(admission).get,
-              export_ref: encode(l.wanted).get,
-              route: "r1",
-              access: @[0xA0'u8],
-              raw_ticket: newSeq[byte](32),
-            )
-          ),
-        )
-      )
-      require l.judgedAre(2)
-      l.core.admitHello(
-        LcnRchHelloAdmit(
-          id: l.judged[1], leg: Opt.some(LcnRchLeg(path: "x", hello: @[9'u8]))
-        )
-      )
-      let joined = proc(): bool =
-        l.legs.len == 1
-      require waitUntil(joined, 5_000)
+      l.join(d, admission)
       let session = tcpEnds(l.port).filterIt(it notin control)
       check session.len == 2
       for e in session:

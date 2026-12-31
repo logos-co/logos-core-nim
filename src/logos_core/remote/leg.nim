@@ -23,7 +23,8 @@
 ## the connection's end is reported.
 ##
 ## One leg per connection; the end of either ends both (TRANSPORT
-## l.1274-1277). A frame from the leg over the peer's frame limit ends them
+## l.1274-1277), once what the leg's other end wrote before it closed is passed
+## on (G1457). A frame from the leg over the peer's frame limit ends them
 ## too, as a frame over the TLS side's own limit does, and is answered
 ## INVALID_PARAMS as that one is (l.367-368). Frames are relayed one
 ## at a time, each written before the next is read, so neither side's
@@ -46,6 +47,8 @@ import ../transport/tls/stream
 
 when defined(windows):
   import ../transport/io/[watch, winasync]
+when defined(lcnTestHooks):
+  import std/atomics
 
 when defined(windows):
   type LegTransport* = WinSocketStream
@@ -229,10 +232,21 @@ proc readLeg*(
       return Opt.none(seq[byte])
   return Opt.some(body)
 
+when defined(lcnTestHooks):
+  var relayPauseMsForTests: Atomic[int]
+
+  proc setRelayPauseMsForTests*(ms: int) =
+    ## A relay passes each frame of its leg on this much later.
+    relayPauseMsForTests.store(ms, moRelease)
+
 proc up(
-    s: TlsStream, leg: LegTransport, onTlsControl: RelayControlFn = nil
+    s: TlsStream,
+    leg: LegTransport,
+    down: Future[void].Raising([]),
+    onTlsControl: RelayControlFn = nil,
 ) {.async: (raises: []).} =
-  ## The connection's frames to the leg, until either ends.
+  ## The connection's frames to the leg, until either ends. `down` is the relay the
+  ## other way.
   while true:
     var f: Result[Opt[TlsFrame], string]
     try:
@@ -254,6 +268,13 @@ proc up(
     except CancelledError:
       discard
     if not sent:
+      # [SPEC TRANSPORT §8.1; IMPL-DECISION G1457] The leg was closed at its other
+      # end. What was written there before is still to be passed on, the ProtocolError
+      # that names the reason with it. A peer that reads nothing holds it up no longer.
+      try:
+        discard await race(down, sleepAsync(milliseconds(RefusalMs)))
+      except CancelledError, ValueError:
+        discard
       break
   await leg.closeWait()
   await s.close()
@@ -277,6 +298,8 @@ proc down(
       break
     var sent: Result[void, string]
     try:
+      when defined(lcnTestHooks):
+        await sleepAsync(milliseconds(relayPauseMsForTests.load(moAcquire)))
       sent = await s.writeFrame(body.get)
     except CancelledError:
       break
@@ -294,8 +317,8 @@ proc relayStreams*(
 ) {.async: (raises: []).} =
   ## [G414, G416] Relays frames both ways between `s` and `leg` until either
   ## side ends; both are closed when this returns.
-  let u = up(s, leg, onTlsControl)
   let d = down(s, leg, limit, rejectLegControl)
+  let u = up(s, leg, d, onTlsControl)
   await u
   await d
 
