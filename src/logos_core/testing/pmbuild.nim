@@ -23,6 +23,7 @@ export kitbuild
 
 template asCore(build: untyped): string =
   ## The library that `build` makes, without the environment's compiler and switches for modules.
+  ## They are gone from the whole process meanwhile: a suite builds one library at a time.
   const names = ["LCN_KIT_NIM", "LCN_KIT_SWITCHES"]
   var kept: array[names.len, string]
   for i, name in names:

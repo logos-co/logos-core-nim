@@ -1067,13 +1067,16 @@ let
   # libraries, with an orc Runtime and Module Host and its modules built with refc
   # (`LCN_KIT_SWITCHES`, `testing/kitbuild`: a switch it repeats wins). The names end in `-refc`,
   # so they are the CI group `refc`. A new suite that loads a library is in
-  # `nix/msan-dlopen-suites.json` and so joins by itself. Left out:
+  # `nix/msan-dlopen-suites.json` and so joins by itself. No check here runs under a sanitizer:
+  # to the kit's builder these libraries are orc ones, so it would build them with the
+  # sanitizer, which refc does not take. Left out:
   refcModuleSkips = {
     test_host_orchestrator = "loads core's own library only";
     test_host_tutorial = "builds its modules by the guide's own commands";
     test_kit_mixed = "its orc run has a refc module already";
     test_windows_profile = "for Windows only";
     # The C form of a suite here: the same modules and cases, by another host program.
+    # `test_host_groups_c` stays in on purpose: refc modules under a host written in C.
     test_hosted_c = "test_hosted";
     test_hosted_routes_c = "test_hosted_routes";
     test_module_host_c = "test_module_host";
@@ -1102,6 +1105,8 @@ let
             libs=$(find build -path '*-sw*/lib*' \( -name '*.so' -o -name '*.dylib' \))
             [ -n "$libs" ] || { echo "${suite}-kit-refc: no refc module was built" >&2; exit 1; }
             echo "${suite}-kit-refc: refc modules:" $libs
+            echo "${suite}-kit-refc: other libraries:" $(find build -not -path '*-sw*' \
+              \( -name 'lib*.so' -o -name 'lib*.dylib' \))
             runHook postBuild
           '';
         })
