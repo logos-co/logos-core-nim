@@ -6185,6 +6185,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - **At a fixed end of access** each allow has the same `valid_until`. The Runtime goes on asking down to the 50 ms,
     and the admission ends at that time with `authority-expired`.
   - **Another generation of the authority's binding** ends the admission, as before (l.1030).
+  - **Once a shutdown has begun** `[IMPL]` nobody is asked any more. A question that is out is given up, and a late
+    answer changes nothing. The decision in force holds until its own end (l.1027, l.1032, l.1037), if the shutdown
+    does not end the admission before.
 - **A question is no use of the admission:** `idle_ms` (G1356) goes on counting. One whose peer is gone ends with its
   Control connection (G1353).
 - **What it costs the operator:**
@@ -6196,9 +6199,10 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     deadline. The Runtime says so once in its diagnostics.
 - **Tests:** `test_remote_anonymous` ("how long an admission lives") with a test clock: when it asks, a failure and no
   answer, the clock set back, a fixed end of access, an allow that is over when it comes or when the Runtime takes it,
-  a denial, a policy change meanwhile, with an older answer that comes before or after the new decision, and an
-  authority that is bound again. `test_remote_open_admission` with real time, over TLS; and with the real Capability
-  Authority, whose audit records cannot be stored for a while: it decides nothing then, and the admission ends.
+  a denial, a policy change meanwhile, with an older answer that comes before or after the new decision, an
+  authority that is bound again, and a shutdown that lasts past a refresh and the ends of two decisions.
+  `test_remote_open_admission` with real time, over TLS; and with the real Capability Authority, whose audit records
+  cannot be stored for a while: it decides nothing then, and the admission ends.
 - **Status:** built with the spec round `91b1e4cd` (I252).
 
 ### G1490 — The refreshes of live admissions go before strangers' Hellos

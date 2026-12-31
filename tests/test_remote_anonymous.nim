@@ -98,6 +98,7 @@ when defined(posix) or defined(windows):
   var
     watcherRc: ptr LogosRuntimeControlBinding ## since its last init
     watcherTold: Atomic[int] ## the events it got
+    watcherStays: Atomic[bool] ## while true, its destroy does not return
 
   proc watcherName(): cstring {.cdecl, gcsafe, raises: [].} =
     WatcherModule
@@ -110,7 +111,8 @@ when defined(posix) or defined(windows):
     LogosResult()
 
   proc watcherDestroy(ctx: ptr LogosModuleContext) {.cdecl, gcsafe, raises: [].} =
-    discard
+    while watcherStays.load:
+      os.sleep(5)
 
   proc watcherEvent(
       name: cstring, data: ptr UncheckedArray[uint8], len: csize_t, userData: pointer
@@ -1150,6 +1152,59 @@ when defined(posix) or defined(windows):
           check f.decisions >= 2
           check f.admissions == 1
         f.finish()
+
+    test "[CAP-0544] [IMPL-DECISION G1489] once a shutdown has begun nobody is asked again: an admission whose refresh is out and one whose refresh comes due keep the decision in force until its own end, a late answer changes nothing, and the Runtime does not look again and again":
+      let f = lasting(
+        proc(c: var EngineConfig) =
+          c.shutdownGrace = initDuration(seconds = 60 * Slow)
+          # The admissions' providers stay until the watcher is gone.
+          c.ordering = @[(Ca, WatcherId), (MeterId, WatcherId), (VaultId, WatcherId)]
+      )
+      discard f.e.create(
+        ModuleRecord(
+          module: WatcherModule, strategy: stDirectStatic, binding: "watcher"
+        ),
+        WatcherId,
+      ).tryGet
+      check f.e.start(WatcherId).tryGet.state == msReady
+      setScript(allow("admission", validMs = 10 * Minutes), allow(validMs = Hour))
+      let asked = f.hello(f.meterP).tryGet
+      clk.advance(3 * Minutes)
+      let due = f.hello(f.vaultP).tryGet
+      setScript(rule(vHang, "admission"), allow(validMs = Hour))
+      hold()
+      clk.advance(5 * Minutes)
+      check f.admissions == 2
+      check until(hanging.load == 1)
+      let questions = received().countIt(it.what == "admission")
+      check questions == 3
+      watcherStays.store(true)
+      defer:
+        watcherStays.store(false)
+      f.e.requestShutdown()
+      check until(f.e.view(WatcherId).tryGet.state == msStopping)
+      check f.admissions == 2
+      release()
+      clk.advance(1 * Minutes)
+      check f.admissions == 2
+      check f.ended(asked).len == 0
+      # The first one's decision ends; the other one's refresh would be due by now.
+      clk.advance(2 * Minutes + 30_000)
+      check f.admissions == 1
+      check f.ended(asked).anyIt("ended (authority-expired" in it)
+      check f.ended(due).len == 0
+      let waits = f.e.waitsForTests
+      os.sleep(300)
+      let more = f.e.waitsForTests - waits
+      checkpoint "passes in 300 ms: " & $more
+      check more < 30
+      clk.advance(2 * Minutes)
+      check f.admissions == 0
+      check f.ended(due).anyIt("ended (authority-expired" in it)
+      check received().countIt(it.what == "admission") == questions
+      check f.e.view(MeterId).tryGet.state == msReady
+      watcherStays.store(false)
+      f.finish()
 
     test "[CAP-0544] [RUN-1300] [IMPL-DECISION G1489] while a refresh gets no answer the admission goes on, is asked about again after half of what is left, and ends at its deadline; one answer in between is enough":
       for answered in [false, true]:

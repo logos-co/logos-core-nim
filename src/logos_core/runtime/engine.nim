@@ -6453,8 +6453,9 @@ proc setValidity(st: State, r: Route, a: AuthzAnswer) =
 
 func refreshDue(st: State, adm: OpenAdmission): int64 =
   ## When this thread must look at the next decision on `adm`; `high(int64)`: an
-  ## answer comes first, or none is asked for any more.
-  if adm.refreshing or adm.reauth in {raQueued, raPending}:
+  ## answer comes first, or none is asked for any more, as once a shutdown has
+  ## begun (`pumpRefreshes`).
+  if st.shuttingDown or adm.refreshing or adm.reauth in {raQueued, raPending}:
     high(int64)
   elif adm.refreshWaits:
     st.openRefreshAgain
@@ -12316,10 +12317,9 @@ proc startRefresh(st: State, adm: OpenAdmission, mono: int64) =
           discard st.judge(adm, got[0])
     ,
     proc() =
-      st.leaveOpenEval(key)
-      if not adm.closed:
-        st.withdrawOpenAdmission(adm, rfAuthorityRevoked)
-    ,
+      # Shutdown: nothing waited for this answer, and the decision in force holds
+      # until its own end.
+      st.leaveOpenEval(key),
   )
 
 proc pumpRefreshes(st: State, monoNow: int64) =
@@ -22662,6 +22662,8 @@ proc runtimeLoop(s: ptr Shared) =
     st.compactRoutes()
     if not again:
       # [G1431] What the write let begin may already ask for the next one.
+      when defined(lcnTestHooks):
+        discard s.waitedForTests.fetchAdd(1)
       s.bell.wait(st.nextDeadline())
   if st.aside.len > 0:
     discard st.passEnd() # those that still wait for an answer are refused
@@ -22943,6 +22945,11 @@ when defined(lcnTestHooks):
     ## Test hook: the evaluations that run now, those nobody waits for any more
     ## included, and those that wait for a place.
     int(e.call(Request(kind: rqTransportHook, reason: "evaluations")).generation)
+
+  proc waitsForTests*(e: Engine): int =
+    ## Test hook: how often the Runtime thread has had nothing to do and waited, for
+    ## a message or its next deadline.
+    e.waitedForTests.load
 
   proc changesInOneWriteForTests*(e: Engine): int =
     ## [G1397] The most changes that one state write covered so far, of those that

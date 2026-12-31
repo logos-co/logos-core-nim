@@ -2179,6 +2179,8 @@ type
         ## releases the Module Loader answered, each answer posted
       mostSharedForTests*: Atomic[int]
         ## [G1397] the most changes one state write covered, of those that waited
+      waitedForTests*: Atomic[int]
+        ## how often the Runtime thread waited for a message or its next deadline
       onePassForTests*: Atomic[bool]
         ## the messages of `shutdownInOnePassForTests` or `holdPassForTests` are all
         ## posted
