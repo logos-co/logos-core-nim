@@ -1552,6 +1552,61 @@ proc runtimeSetHostGroupHook*(
     return e.setHostGroupHook(hook, userData)
   ok()
 
+proc runtimeUpgradeInstance*(
+    rt: ptr LogosRuntimeHandle, request: UpgradeRequest
+): Result[Upgraded, UpgradeRefused] =
+  ## [SPEC RUNTIME l.3762; IMPL-DECISION G1505] In-process hosts only (not exported in
+  ## `liblogos_runtime`): makes a new instance of a module on a package and moves the state
+  ## of one named retired instance into it, in one write. The package is the state's own,
+  ## under `requireSigner`, at a version that is not below one started on that state.
+  ## Nothing else of the retired instance comes with it. It asks no authority: who may ask
+  ## for it is the host's to decide.
+  if rt == nil:
+    return err(UpgradeRefused(error: engineError(ecInvalidParams, "runtime is null")))
+  let e = engineOf(rt)
+  if e == nil:
+    return
+      err(UpgradeRefused(error: engineError(ecNotReady, "the Runtime has not started")))
+  e.upgradeInstance(request)
+
+proc runtimeReplacementOf*(
+    rt: ptr LogosRuntimeHandle, source: string
+): Result[Opt[string], EngineError] =
+  ## [IMPL-DECISION G1505] In-process hosts only: the live instance that the state of the
+  ## retired `source` was moved into, if any. It answers what an `UpgradeRefused.unknown`
+  ## left open, also in a later run.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.replacementOf(source)
+
+proc runtimeRetiredStates*(
+    rt: ptr LogosRuntimeHandle, module = ""
+): Result[seq[RetiredState], EngineError] =
+  ## [IMPL-DECISION G1505] In-process hosts only: what the retired instances of `module`
+  ## left, in the order in which they were retired; without `module` of all, also of those
+  ## that a build before G1504 retired, whose module nobody knows.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.retiredStates(module)
+
+proc runtimeInstanceFacts*(
+    rt: ptr LogosRuntimeHandle, instance: string
+): Result[StateFacts, EngineError] =
+  ## [IMPL-DECISION G1505] In-process hosts only: what a retirement of the live `instance`
+  ## would keep of it, so that a host can tell before it whether the state could be moved.
+  if rt == nil:
+    return err(engineError(ecInvalidParams, "runtime is null"))
+  let e = engineOf(rt)
+  if e == nil:
+    return err(engineError(ecNotReady, "the Runtime has not started"))
+  e.instanceFacts(instance)
+
 proc runtimeReplaceProtectedInput*(
     rt: ptr LogosRuntimeHandle, instance: string, data: openArray[byte]
 ): Result[void, EngineError] =

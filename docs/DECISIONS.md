@@ -6450,6 +6450,40 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_store`; `test_package_selection`.
 - **Status:** built 2026-12-31.
 
+### G1505 — The state of a retired app instance moves into a new one while the Runtime runs
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.3 (state is migrated by a separately authorized action; a name,
+  a version or a root alone makes no state compatible) · **Amends** I96, G305, G306
+- **What was wrong:** the only move was `state_transfers`: with the Runtime stopped, into an instance that the
+  configuration names. An app's instance has a name that the Runtime gave it, so its state could never be used again.
+- **Decision:** `runtimeUpgradeInstance`, for in-process hosts, with no Runtime Control method. It takes one named
+  retired instance, never a match, and makes a new instance of the same module on the same package.
+  - **The rule** is one function, `records.stateRefusal`, so that a host's preview and the move cannot differ: the
+    same package, the same signer or another key that the caller names, and no version below the floor.
+  - **It asks no authority.** Who may ask is the host's to say. In logosd that is its owner-only socket and an offline
+    switch.
+  - **One write decides.** The record of the move is written first, under an id that nothing names yet, then the write
+    that makes the instance, then the rename. A refused write takes the record back. After the write only a success is
+    answered, with `directoryOwed` when the rename failed.
+  - **A state is promised once.** `sourceQuiescent` refuses a retired source whose rename is still owed, for
+    `state_transfers` as well. Otherwise an entry there could take the directory from the instance it was promised to.
+  - `runtimeReplacementOf`, `runtimeRetiredStates` and `runtimeInstanceFacts` answer from the same records.
+- **Not carried over:** grants, permission settings, configuration, routes.
+- **Tests:** `test_package_selection`, with a real Package Manager and signed packages; `test_transfer` unchanged.
+- **Status:** built 2026-12-31.
+
+### G1506 — A move that is decided but not in place holds up only its own instance
+- **Kind:** IMPL · **Amends** I96
+- **What was wrong:** a rename that failed at a start of the Runtime refused that start. With G1505 a person's app could
+  so keep the whole Runtime from starting.
+- **Decision:** for an instance that `create_module` or an upgrade made, the start of the Runtime writes a diagnostic
+  and goes on. Each start of the instance tries the rename again before it is realized. Until it succeeds the start
+  fails with a fixed reason; the system's words, which name paths, are in the diagnostic only. The instance never
+  starts on an empty directory. A configured target still refuses the start of the Runtime.
+- The offline purge of such a source is refused as before and now says that the next start of the instance completes
+  the move.
+- **Tests:** `test_package_selection`; `test_stateadmin`.
+- **Status:** built 2026-12-31.
+
 ### G1420 — One file says what an app's bridge module needs
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME Appendix A.1, l.4283 (an application's code runs as an admitted
   module instance). **In:** logos-sdk-common, `lcn-common bridge`.
@@ -24717,6 +24751,8 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1530 | A long queue to a remote process does not hold up the others | IMPL | 6 |
 | G1503 | Core is compiled with ORC only | IMPL (decided by the owner) | 6 |
 | G1504 | A retired app instance keeps what a move of its state has to check | IMPL | 6 |
+| G1505 | The state of a retired app instance moves into a new one while the Runtime runs | IMPL | 6 |
+| G1506 | A move that is decided but not in place holds up only its own instance | IMPL | 6 |
 | G1527 | A package error's message is a text on one line, whatever bytes an archive holds | IMPL | 9 |
 
 ---

@@ -537,7 +537,8 @@ when defined(posix):
     ../src/logos_core/testing/
       [modulehostbuild, pmbuild, pmfixture, sanitizerenv, shortdir]
   import ../src/logos_core/pm/input_types
-  from std/posix import EACCES, EPERM
+  from ../src/logos_core/runtime/hostlock import closeLock, loTaken, takeHostLock
+  from std/posix import EACCES, EPERM, geteuid
   from ./support/fakeca import nil
   from ../src/logos_core/sandbox import
     sandboxCapabilities, sandboxSupported, setSandboxUnsupportedForTests
@@ -591,6 +592,9 @@ when defined(posix):
     ).tryGet
     caRoot = caSet.primary.root
     caSchema = encodeCbor(schemaResponse(caSet, caRoot).tryGet)
+
+  proc asRoot(): bool =
+    geteuid() == 0
 
   proc digestOf(path: string): array[32, byte] =
     let bytes = readFile(path)
@@ -2430,6 +2434,455 @@ when defined(posix):
         let s2 = e.start("m_v2")
         check s2.isOk and s2.get.state == msReady
         check summaryOf(rc, rtId, "m_v2").selection.get.package.get.version == "2.0.0"
+
+    # A retired instance's state goes to a new instance (DECISIONS G1504 to G1506) ------
+
+    type Site = object
+      ## One deployment across runs of its Runtime: `c`, the fake storage module and the
+      ## Package Manager, and instances that `c` makes on a pin.
+      name, runtimeId: string
+
+    proc site(name: string): Site =
+      removeDir(work / name)
+      inc suiteIdx
+      Site(
+        name: name, runtimeId: "99999999-8888-4777-8666-" & align($suiteIdx, 12, '0')
+      )
+
+    proc stateDir(s: Site): string =
+      work / s.name / "state"
+
+    proc storeDir(s: Site): string =
+      work / s.name / "store"
+
+    const Objects = ["meter-1.0.0", "meter-1.0.0-key2", "meter-2.0.0", "other-9.0.0"]
+
+    template runningWith(
+        s: Site,
+        catalog: seq[byte],
+        e, rc, pm: untyped,
+        extra: seq[BootstrapInstance],
+        moves: seq[StateTransfer],
+        body: untyped,
+    ) =
+      block:
+        let cfg = hostedConfig(
+          trustBoth,
+          catalog,
+          storeDir = Opt.some(s.storeDir),
+          stateRoot = Opt.some(s.stateDir),
+          workDirOverride = Opt.some(work / s.name / "work"),
+          runtimeId = s.runtimeId,
+        )
+        writeStorageObjects(
+          s.stateDir,
+          "f",
+          catalog,
+          [
+            (Objects[0], pkgMeter100),
+            (Objects[1], pkgMeter100Key2),
+            (Objects[2], pkgMeter200),
+            (Objects[3], pkgOther900),
+          ],
+        )
+        let e {.inject.} = openEngine(cfg).tryGet
+        defer:
+          e.shutdown()
+          check e.close()
+        let booted = e.bootstrap(
+          @[
+            BootstrapInstance(instance: "c", record: client()),
+            BootstrapInstance(instance: "hf", record: fakeRecord()),
+            BootstrapInstance(instance: "pm", record: pmRecord()),
+          ] & extra,
+          "c",
+          transfers = moves,
+        )
+        doAssert booted.isOk, booted.error.message
+        let rc {.inject.} = latestClientRc()
+        doAssert e.start("hf").isOk and e.start("pm").isOk
+        var driver = openRoute(rc, fakeRoot, fakeSchema)
+        var pm {.inject.} = openRoute(rc, pmRoot, pmSchema)
+        defer:
+          driver.release()
+          pm.release()
+        doAssert invoke(
+          addr driver,
+          FetchFakeSetReadinessRequest(
+            readiness: FetchFakeSetReadinessRequestReadinessChoice(
+              kind: FetchFakeSetReadinessRequestReadinessChoiceKind.Ready
+            )
+          ),
+        ).isOk
+        waitPmReady(e, pm, "logos.meter", "1.0.0")
+        body
+
+    template running(s: Site, e, rc, pm: untyped, body: untyped) =
+      s.runningWith(
+        catMain, e, rc, pm, newSeq[BootstrapInstance](), newSeq[StateTransfer]()
+      ):
+        body
+
+    var createKeys = 0
+    proc made(
+        e: Engine,
+        rc: ptr LogosRuntimeControlBinding,
+        version = "1.0.0",
+        package = "logos.meter",
+    ): string =
+      ## An instance that `c` creates on `package`, as an app's install does.
+      inc createKeys
+      doAssert e.setPackagePin(MeterModule, package, version, "process").isOk
+      let r = createViaRc(rc, MeterModule, "app-" & $createKeys)
+      doAssert r.kind ==
+        LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module
+      r.arm_Map_instance_module.instance
+
+    proc retired(e: Engine, rc: ptr LogosRuntimeControlBinding, instance: string) =
+      let r = rc.rcCall(
+        "retire_module",
+        encode(
+          LogosNSRuntimeControlRetireModuleRequest(
+            target: LogosNSRuntimeModuleInstanceAddress(
+              runtime_instance_id: e.runtimeInstanceId, module_instance_id: instance
+            ),
+            expected_execution_revision: e.view(instance).tryGet.execution.revision,
+          )
+        ).tryGet,
+      )
+      doAssert r.code == ecOk, r.message
+
+    proc dirOfLive(s: Site, e: Engine, instance: string): string =
+      s.stateDir / e.view(instance).tryGet.stateAssignment.get
+
+    proc rootOf(
+        pm: var LogosRouteHandle, version = "1.0.0", package = "logos.meter"
+    ): Digest =
+      ## What a deployment pins: the value root of the installed package's manifest.
+      let v = pm.pmCall(
+        "inspect_package",
+        cborMap((cbor("package"), cbor(package)), (cbor("version"), cbor(version))),
+      )
+      let b = v
+        .lookup("inspection").get
+        .lookup("manifest_commitment").get
+        .lookup("value_root").get.bytes
+      for i in 0 ..< 32:
+        result[i] = b[i]
+
+    proc wanted(
+        source: string, root: Digest, version = "1.0.0", signer = @orgPub1
+    ): UpgradeRequest =
+      UpgradeRequest(
+        source: source,
+        module: MeterModule,
+        pin: PackagePin(package: "logos.meter", version: version),
+        placement: "process",
+        expectedRoot: root,
+        requireSigner: signer,
+      )
+
+    proc stateOf(e: Engine, instance: string): RetiredState =
+      for s in e.retiredStates(MeterModule).tryGet:
+        if s.instance == instance:
+          return s
+      doAssert false, instance & " left no state of " & MeterModule
+
+    test "[RUN-1000] [IMPL-DECISION G1504] [IMPL-DECISION G1505] what a retired app instance stored is read by the instance that an upgrade makes, once; a plain create starts empty":
+      let s = site("up-take")
+      var first, second, third: string
+      s.running(e, rc, pm):
+        installPkg(pm, "logos.meter", "1.0.0")
+        installPkg(pm, "logos.meter", "2.0.0")
+        first = e.made(rc)
+        check e.instanceFacts(first).tryGet.facts.get.floor.isNone
+        check e.start(first).tryGet.state == msReady
+        check e.instanceFacts(first).tryGet.facts.get.floor == Opt.some("1.0.0")
+        writeFile(s.dirOfLive(e, first) / "marker", "kept")
+        check e.stop(first).tryGet.state == msUnloaded
+        check e.retiredStates(MeterModule).tryGet.len == 0
+        let live = e.upgradeInstance(wanted(first, rootOf(pm, "2.0.0"), "2.0.0"))
+        check live.isErr and live.error.error.code == ecInvalidParams
+        check live.error.refusal.isNone and not live.error.unknown
+        e.retired(rc, first)
+
+        let left = e.stateOf(first)
+        check left.present and left.movingTo.isNone
+        check readFile(left.dir / "marker") == "kept"
+        let f = left.facts.get
+        check f.module == MeterModule and f.selection.package == "logos.meter"
+        check f.selection.version == "1.0.0"
+        check f.selection.signerPublicKey == @orgPub1
+        check f.floor == Opt.some("1.0.0") and f.retiredSeq == 1 and f.retiredAt > 0
+
+        # Without the upgrade a new instance has a directory of its own.
+        let plain = e.made(rc)
+        check e.start(plain).tryGet.state == msReady
+        check not fileExists(s.dirOfLive(e, plain) / "marker")
+        check e.stop(plain).tryGet.state == msUnloaded
+
+        let up = e.upgradeInstance(wanted(first, rootOf(pm, "2.0.0"), "2.0.0"))
+        check up.isOk
+        second = up.tryGet.instance
+        check not up.tryGet.directoryOwed
+        check second notin [first, plain]
+        let v = e.view(second).tryGet
+        check v.state == msUnloaded and v.execution.intent == inUninitialized
+        check readFile(s.dirOfLive(e, second) / "marker") == "kept"
+        check not dirExists(left.dir)
+        # It was started at 1.0.0 only, so far.
+        check e.instanceFacts(second).tryGet.facts.get.floor == Opt.some("1.0.0")
+        check e.start(second).tryGet.state == msReady
+        check summaryOf(rc, s.runtimeId, second).selection.get.package.get.version ==
+          "2.0.0"
+        check e.instanceFacts(second).tryGet.facts.get.floor == Opt.some("2.0.0")
+
+        # The state went once, and the Runtime says where to.
+        check not e.stateOf(first).present
+        let again = e.upgradeInstance(wanted(first, rootOf(pm, "2.0.0"), "2.0.0"))
+        check again.isErr and again.error.refusal == Opt.some(srNoState)
+        check e.replacementOf(first).tryGet == Opt.some(second)
+        check e.replacementOf(plain).tryGet.isNone
+      s.running(e, rc, pm):
+        check e.replacementOf(first).tryGet == Opt.some(second)
+        check e.stateOf(first).facts.get.retiredSeq == 1
+        check e.instanceFacts(second).tryGet.facts.get.floor == Opt.some("2.0.0")
+        check readFile(s.dirOfLive(e, second) / "marker") == "kept"
+        check e.stop(second).isOk
+        e.retired(rc, second)
+        check e.stateOf(second).facts.get.retiredSeq == 2
+        check e.replacementOf(first).tryGet.isNone
+        # Taken on, from one instance to the next.
+        let up = e.upgradeInstance(wanted(second, rootOf(pm, "2.0.0"), "2.0.0"))
+        third = up.tryGet.instance
+        check readFile(s.dirOfLive(e, third) / "marker") == "kept"
+
+    test "[IMPL-DECISION G1504] the floor is the highest version whose start was accepted on a state: it goes with the state, and a stop alone does not raise it":
+      let s = site("up-floor")
+      s.running(e, rc, pm):
+        installPkg(pm, "logos.meter", "1.0.0")
+        installPkg(pm, "logos.meter", "2.0.0")
+        let (one, two) = (rootOf(pm, "1.0.0"), rootOf(pm, "2.0.0"))
+        # Never started, but stopped, as an app's removal stops each instance.
+        let fresh = e.made(rc, "2.0.0")
+        check e.stop(fresh).isOk
+        check e.view(fresh).tryGet.execution.intent == inStopped
+        e.retired(rc, fresh)
+        check e.stateOf(fresh).facts.get.floor.isNone
+        createDir(e.stateOf(fresh).dir)
+        let lower = e.upgradeInstance(wanted(fresh, one)).tryGet.instance
+        # Now 1.0.0 was started on it, and 2.0.0 takes it and is only stopped.
+        check e.start(lower).tryGet.state == msReady
+        check e.stop(lower).isOk
+        e.retired(rc, lower)
+        let higher = e.upgradeInstance(wanted(lower, two, "2.0.0")).tryGet.instance
+        check e.stop(higher).isOk
+        e.retired(rc, higher)
+        check e.stateOf(higher).facts.get.floor == Opt.some("1.0.0")
+        check e.stateOf(higher).facts.get.selection.version == "2.0.0"
+        let back = e.upgradeInstance(wanted(higher, one)).tryGet.instance
+        e.retired(rc, back)
+        let up = e.upgradeInstance(wanted(back, two, "2.0.0")).tryGet.instance
+        check e.start(up).tryGet.state == msReady
+        check e.stop(up).isOk
+        e.retired(rc, up)
+        let below = e.upgradeInstance(wanted(up, one))
+        check below.isErr and below.error.refusal == Opt.some(srFloor)
+        check e.stateOf(up).present
+        let same = e.upgradeInstance(wanted(up, two, "2.0.0"))
+        check same.isOk
+
+    test "[IMPL-DECISION G1505] an upgrade is refused, with nothing changed, for another package, signer, module or manifest, for what is not known or not kept, and when its write fails":
+      let s = site("up-refused")
+      var left: string
+      let confirmed = BootstrapInstance(
+        instance: "configured",
+        record: pkgRecord(MeterModule, "logos.meter", "1.0.0", Opt.some("conf")),
+      )
+      s.runningWith(catMain, e, rc, pm, @[confirmed], newSeq[StateTransfer]()):
+        installPkg(pm, "logos.meter", "1.0.0")
+        installPkg(pm, "logos.other", "9.0.0")
+        check e.start("configured").tryGet.state == msReady
+        check e.instanceFacts("configured").tryGet.facts.isNone
+        check e.instanceFacts("nobody").error.code == ecInvalidParams
+        check e.stop("configured").isOk
+        left = e.made(rc)
+        check e.start(left).tryGet.state == msReady
+        writeFile(s.dirOfLive(e, left) / "marker", "kept")
+        check e.stop(left).isOk
+        e.retired(rc, left)
+        let root = rootOf(pm)
+        let instances = e.list().len
+
+        proc refusedWith(u: UpgradeRequest): (ErrorCode, Opt[StateRefusal]) =
+          let r = e.upgradeInstance(u)
+          doAssert r.isErr and not r.error.unknown
+          (r.error.error.code, r.error.refusal)
+
+        var u = wanted(left, rootOf(pm, "9.0.0", "logos.other"), "9.0.0")
+        u.pin.package = "logos.other"
+        check refusedWith(u) == (ecInvalidParams, Opt.some(srOtherPackage))
+        check refusedWith(wanted(left, root, signer = @orgPub2)) ==
+          (ecInvalidParams, Opt.some(srOtherPublisher))
+        u = wanted(left, root)
+        u.module = "probe_module"
+        check refusedWith(u) == (ecInvalidParams, Opt.none(StateRefusal))
+        u = wanted(left, root)
+        u.placement = "nowhere"
+        check refusedWith(u) == (ecInvalidParams, Opt.none(StateRefusal))
+        check refusedWith(wanted("nobody", root)) ==
+          (ecInvalidParams, Opt.none(StateRefusal))
+        var other = root
+        other[0] = other[0] xor 1
+        check refusedWith(wanted(left, other)) ==
+          (ecInvalidParams, Opt.none(StateRefusal))
+        # 2.0.0 is not installed: the Package Manager refuses the handoff.
+        check refusedWith(wanted(left, root, "2.0.0")) ==
+          (ecModule, Opt.none(StateRefusal))
+        if not asRoot():
+          let blocked = s.storeDir / (SnapshotName & ".tmp")
+          createDir(blocked)
+          check refusedWith(wanted(left, root)) == (ecModule, Opt.none(StateRefusal))
+          removeDir(blocked)
+        check e.list().len == instances
+        check readFile(e.stateOf(left).dir / "marker") == "kept"
+        check toSeq(walkFiles(s.storeDir / "xfer-*")).len == 0
+      s.running(e, rc, pm):
+        # `configured` is no longer named: once retired, its state is the operator's.
+        e.retired(rc, "configured")
+        check e.retiredStates(MeterModule).tryGet.mapIt(it.instance) == @[left]
+        check e.retiredStates().tryGet.mapIt(it.instance) == @[left, "configured"]
+        let r = e.upgradeInstance(wanted("configured", rootOf(pm)))
+        check r.isErr and r.error.refusal == Opt.some(srNoFacts)
+        check e.upgradeInstance(wanted(left, rootOf(pm))).isOk
+
+    test "[IMPL-DECISION G1505] a package signed by another key takes the state only when the owner names that key":
+      let s = site("up-signer")
+      var left: string
+      s.running(e, rc, pm):
+        installPkg(pm, "logos.meter", "1.0.0")
+        left = e.made(rc)
+        check e.start(left).tryGet.state == msReady
+        check e.stop(left).isOk
+        e.retired(rc, left)
+        removePkg(pm, "logos.meter", "1.0.0")
+      s.runningWith(
+        catKey2, e, rc, pm, newSeq[BootstrapInstance](), newSeq[StateTransfer]()
+      ):
+        installPkg(pm, "logos.meter", "1.0.0")
+        let root = rootOf(pm)
+        let r = e.upgradeInstance(wanted(left, root))
+        check r.isErr and r.error.refusal == Opt.some(srOtherPublisher)
+        let named = e.upgradeInstance(wanted(left, root, signer = @orgPub2))
+        check named.isOk
+        check e.instanceFacts(named.tryGet.instance).tryGet.facts.get.selection.signerPublicKey ==
+          @orgPub2
+
+    test "[IMPL-DECISION G1506] a move whose rename fails is made: the instance does not start empty, its next start makes the rename, a bootstrap goes on without it, and nobody else gets the state":
+      if asRoot():
+        skip()
+        break
+      let s = site("up-owed")
+      var left, up: string
+      var taking = client()
+      taking.stateAssignment = Opt.some("t-state")
+      let taker = BootstrapInstance(instance: "taker", record: taking)
+      s.running(e, rc, pm):
+        installPkg(pm, "logos.meter", "1.0.0")
+        left = e.made(rc)
+        check e.start(left).tryGet.state == msReady
+        writeFile(s.dirOfLive(e, left) / "marker", "kept")
+        check e.stop(left).isOk
+        e.retired(rc, left)
+        let root = rootOf(pm)
+        # Nothing can be renamed in the state root.
+        setFilePermissions(s.stateDir, {fpUserRead, fpUserExec})
+        let r = e.upgradeInstance(wanted(left, root))
+        setFilePermissions(s.stateDir, {fpUserRead, fpUserWrite, fpUserExec})
+        check r.isOk and r.tryGet.directoryOwed
+        up = r.tryGet.instance
+        check e.replacementOf(left).tryGet == Opt.some(up)
+        check e.stateOf(left).present and e.stateOf(left).movingTo == Opt.some(up)
+        let twice = e.upgradeInstance(wanted(left, root))
+        check twice.isErr and twice.error.refusal == Opt.some(srBeingMoved)
+        check twice.error.movingTo == up
+        setFilePermissions(s.stateDir, {fpUserRead, fpUserExec})
+        let held = e.start(up)
+        setFilePermissions(s.stateDir, {fpUserRead, fpUserWrite, fpUserExec})
+        check held.isErr or held.tryGet.state == msError
+        check e.view(up).tryGet.failure.get.reason ==
+          "the state moved to this instance is not in place yet"
+        check e.stop(up).isOk
+        check e.stateOf(left).present
+      s.running(e, rc, pm):
+        # The open made it.
+        check readFile(s.dirOfLive(e, up) / "marker") == "kept"
+        check e.start(up).tryGet.state == msReady
+        check e.stop(up).isOk
+        # The case again, and now the open cannot make it either.
+        e.retired(rc, up)
+        setFilePermissions(s.stateDir, {fpUserRead, fpUserExec})
+        let r = e.upgradeInstance(wanted(up, rootOf(pm)))
+        setFilePermissions(s.stateDir, {fpUserRead, fpUserWrite, fpUserExec})
+        check r.tryGet.directoryOwed
+        left = up
+        up = r.tryGet.instance
+      block:
+        var cfg = hostedConfig(
+          trustBoth,
+          catMain,
+          storeDir = Opt.some(s.storeDir),
+          stateRoot = Opt.some(s.stateDir),
+          workDirOverride = Opt.some(work / s.name / "work"),
+          runtimeId = s.runtimeId,
+        )
+        let named = @[
+          BootstrapInstance(instance: "c", record: client()),
+          BootstrapInstance(instance: "hf", record: fakeRecord()),
+          BootstrapInstance(instance: "pm", record: pmRecord()),
+        ]
+        let e = openEngine(cfg).tryGet
+        setFilePermissions(s.stateDir, {fpUserRead, fpUserExec})
+        let taken = e.bootstrap(
+          named & taker,
+          "c",
+          transfers = @[StateTransfer(source: left, target: "taker", mode: tmMove)],
+        )
+        check taken.isErr and taken.error.code == ecNotReady
+        check "is still owed to " & up in taken.error.message
+        e.shutdown()
+        check e.close()
+        let e2 = openEngine(cfg).tryGet
+        check e2.bootstrap(named, "c").isOk
+        check e2.stateOf(left).movingTo == Opt.some(up)
+        setFilePermissions(s.stateDir, {fpUserRead, fpUserWrite, fpUserExec})
+        e2.shutdown()
+        check e2.close()
+      s.running(e, rc, pm):
+        check readFile(s.dirOfLive(e, up) / "marker") == "kept"
+        check e.start(up).tryGet.state == msReady
+
+    test "[RUN-1000] [IMPL-DECISION G1430] [IMPL-DECISION G1505] a state that a Module Host of its instance may still use is not moved until that host has ended":
+      let s = site("up-held")
+      s.running(e, rc, pm):
+        installPkg(pm, "logos.meter", "1.0.0")
+        let left = e.made(rc)
+        check e.start(left).tryGet.state == msReady
+        writeFile(s.dirOfLive(e, left) / "marker", "kept")
+        check e.stop(left).isOk
+        # What its module forked, say, still holds the lock when it is retired.
+        let (taken, held) = takeHostLock(work / s.name / "work", left)
+        check taken == loTaken
+        e.retired(rc, left)
+        let r = e.upgradeInstance(wanted(left, rootOf(pm)))
+        check r.isErr and r.error.error.code == ecNotReady
+        check r.error.refusal.isNone and not r.error.unknown
+        check e.replacementOf(left).tryGet.isNone
+        check readFile(e.stateOf(left).dir / "marker") == "kept"
+        closeLock(held)
+        let up = e.upgradeInstance(wanted(left, rootOf(pm))).tryGet
+        check not up.directoryOwed
+        check readFile(s.dirOfLive(e, up.instance) / "marker") == "kept"
 
     test "[PKG-0424] [PKG-0512] CA policy packages rule, non-matching signer denial, ModuleExecutionScope package/version/artifact, default_package_permissions, retire hook & protected grants":
       let baseDir = work / "pkg-ca"

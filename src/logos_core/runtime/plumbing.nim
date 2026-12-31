@@ -612,6 +612,45 @@ type
       ## whoever shows it clips and escapes it; logosd's check ignores it.
     resolved*: bool
 
+  UpgradeRequest* = object
+    ## [IMPL-DECISION G1505] rqUpgradeInstance: a new instance of `module` on `pin`, with
+    ## the state of `source`, a retired instance.
+    source*: string
+    module*: string
+    pin*: PackagePin
+    placement*: string ## `"process"` or `"sandbox"`
+    expectedRoot*: Digest
+      ## the value root of the manifest commitment that the deployment pinned
+    requireSigner*: seq[byte]
+      ## the package signer's key: the state's own, or another one that the owner named
+
+  Upgraded* = object ## [IMPL-DECISION G1505] The new instance has the state.
+    instance*: string
+    directoryOwed*: bool
+      ## the state's directory could not be moved into its place yet; the next start of
+      ## `instance` does it
+
+  UpgradeRefused* = object ## [IMPL-DECISION G1505]
+    error*: EngineError
+    refusal*: Opt[StateRefusal] ## the rule that refused it, when one did
+    movingTo*: string ## srBeingMoved: the instance that is owed the state
+    unknown*: bool
+      ## The Runtime's answer was not received: the move may be made, now or later
+      ## (`runtimeReplacementOf` tells). Otherwise nothing was changed.
+
+  RetiredState* = object ## [IMPL-DECISION G1505] What one retired instance left.
+    instance*: string
+    facts*: Opt[RetiredFacts]
+      ## none for one that a build before G1504 retired, or whose state cannot be moved
+    dir*: string ## its state directory
+    present*: bool ## `dir` is there
+    movingTo*: Opt[string] ## an instance that is owed it
+
+  StateFacts* = object
+    ## [IMPL-DECISION G1505] What a retirement of a live instance would keep.
+    module*: string
+    facts*: Opt[RetiredFacts] ## without `retiredSeq` and `retiredAt`; none: nothing
+
   ExposureField* = enum
     ## [G412; Q4] A field of a listener or export record Runtime Control can
     ## turn off.
@@ -1370,6 +1409,15 @@ type
     rqSetHostGroupHook
       ## [IMPL-DECISION G1248] protected in-process host call: set or clear
       ## `onHostGroupEvent` at run time
+    rqUpgradeInstance ## [G1505] protected in-process host call: `upgrade`
+    rqReplacementOf
+      ## [G1505] protected in-process host call: the live instance that the state of the
+      ## retired `instance` was moved into
+    rqRetiredStates
+      ## [G1505] protected in-process host call: what retired instances of `module` left;
+      ## of every module when it is empty
+    rqInstanceFacts
+      ## [G1505] protected in-process host call: what a retirement of `instance` would keep
     rqReplaceProtected
       ## [G965] protected in-process host call: atomically replace `instance`'s
       ## protected realization input (`payload`) while `unloaded` with no transition
@@ -1649,6 +1697,12 @@ type
     groupHostPtr*: pointer
       ## [IMPL-DECISION G1248; D2-C2] rqForceStopHostGroup: retained GroupHost to await outside Runtime thread
     withdrawn*: bool ## [IMPL-DECISION G1499] rqWithdrawRequest: the instance was stopped
+    lost*: bool ## [IMPL-DECISION G1505] `call` made this answer: none was received
+    upgraded*: Upgraded ## [G1505] rqUpgradeInstance
+    refusal*: Opt[StateRefusal] ## [G1505] rqUpgradeInstance, with `error`
+    replacement*: string ## [G1505] rqReplacementOf; rqUpgradeInstance: `movingTo`
+    states*: seq[RetiredState] ## [G1505] rqRetiredStates
+    facts*: seq[StateFacts] ## [G1505] rqInstanceFacts: the one, on the heap (G276)
     controlRun*: uint64
       ## [SPEC TRANSPORT §8.4.3.4] rqOpenRoutePrep: Control listener run id
     controlConnId*: uint64
@@ -1773,6 +1827,8 @@ type
     decideBy*: Opt[MonoTime]
       ## [G1368] rqConnectRemoteAuth: when its answer is needed at the latest
     packagePin*: PackagePin ## [5-8 D1(b)] rqSetPackagePin: exact package pin
+    upgrade*: seq[UpgradeRequest]
+      ## [G1505] rqUpgradeInstance: the one request, on the heap (G276)
     persistentState*: bool
       ## [5-8 D1(b)] rqSetPackagePin, rqRegisterDeclaration: fresh state assignment
     pinPlacement*: string ## [G1139; D1-C1] rqSetPackagePin: `"process"` or `"sandbox"`
@@ -2540,7 +2596,9 @@ proc call*(e: Engine, q: sink Request): Reply =
     # is the safer answer than a second close. No test reaches this: the
     # receive does not raise in any case the suites can make.
     return Reply(
-      error: Opt.some(engineError(ecNotReady, "no reply")), legFdAdopted: carriedLeg
+      error: Opt.some(engineError(ecNotReady, "no reply")),
+      legFdAdopted: carriedLeg,
+      lost: true,
     )
   e.giveSlot(slot)
 

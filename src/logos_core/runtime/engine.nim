@@ -712,6 +712,9 @@ type
     persistentState: bool
     placement: string
     cancelled: bool
+    upgrade: seq[UpgradeRequest]
+      ## [G1505] not a `create_module`: the host moves this retired instance's state into
+      ## the new one. No consumer and no request key
 
   LoaderCallKind = enum
     lcCapabilities ## the binding check's `list_capabilities`
@@ -7491,6 +7494,7 @@ proc start(st: State, q: Request) {.gcsafe.} =
   )
 
 proc transferredMissing(st: State, x: Inst): Opt[string] {.gcsafe.}
+proc completeMove(st: State, x: Inst): Result[bool, string] {.gcsafe.}
 
 func resourceFolderOf(st: State, x: Inst): Opt[string] =
   ## [IMPL-DECISION G1133] The packaged resource folder `x`'s sandbox gets
@@ -7634,6 +7638,10 @@ proc realizeThroughLoader(st: State, a: Attempt) =
   let refused = st.loaderRefusal(lmRealize)
   if refused.isSome:
     fail(refused.get)
+  st.completeMove(x).isOkOr:
+    # [IMPL-DECISION G1506] The system's words name paths: they are the operator's.
+    st.diagnose("the state transfer to " & x.id & " cannot be completed: " & error)
+    fail("the state moved to this instance is not in place yet")
   let missing = st.transferredMissing(x)
   if missing.isSome:
     st.diagnose(missing.get)
@@ -8451,6 +8459,7 @@ proc createInst(
     packageSelection = Opt.none(RetainedPackageSelection),
     pendingProvisioned = Opt.none(seq[byte]),
     stateFloor = Opt.none(string),
+    followUp: Accepted = nil,
 ): Result[Inst, EngineError] =
   ## A local module-instance record: `unloaded`, intent `uninitialized`
   ## (§9.3 l.3492), written before it is exposed. Records come from the host
@@ -8461,6 +8470,8 @@ proc createInst(
   ## [I96] `retiring`, a state transfer's live source, is retired in the same
   ## write (`retireMutation`; the caller then runs `retireCommitted`); on a
   ## failed write both are undone.
+  ## [G1505] `followUp` is called with the outcome of that write, after this
+  ## proc's own part of it; never when the instance is refused before the write.
   if st.shuttingDown:
     return err(engineError(ecNotReady, "the Runtime is shutting down"))
   if not origin.host and not created:
@@ -8628,7 +8639,10 @@ proc createInst(
           discard st.store.deleteSide(PrmSide, id)
       elif x.configurable and x.config.revision > 0:
         # [SPEC CONFIG l.335-336] The source's staging, after the creation.
-        st.publishConfig(x),
+        st.publishConfig(x)
+      if followUp != nil:
+        followUp(refused)
+    ,
   )
   # [G1431] While changes are gathered (`bootstrap`) the outcome is not known yet.
   if failed.isSome:
@@ -9510,11 +9524,163 @@ proc retire(st: State, q: Request, x: Inst) {.gcsafe.} =
     )
   )
 
+type TransferRefusal = tuple[code: ErrorCode, why: string]
+  ## Why the state of an instance cannot be moved or copied now.
+
+func what(pc: PendingCreate): string =
+  if pc.upgrade.len > 0: "the upgrade of" else: "create_module"
+
 func createRequest(consumer, module: string): AuthzRequest =
   ## The decision a `create_module` of `module` by `consumer` needs.
   AuthzRequest(
     action: aaLifecycle, operation: $rmCreateModule, consumer: consumer, module: module
   )
+
+proc transferSource(
+  st: State, source: string
+): Result[string, TransferRefusal] {.gcsafe.}
+
+proc owedTo(st: State, source: string): Opt[string] {.gcsafe.}
+proc sourceQuiescent(
+  st: State, source: string
+): Result[void, TransferRefusal] {.gcsafe.}
+
+proc answerRefusal(r: ReplyChannel, refusal: StateRefusal, why: string, to = "") =
+  ## [IMPL-DECISION G1505] A rule of `upgradeInstance` refuses this state.
+  r.answer(
+    Reply(
+      error: Opt.some(engineError(ecInvalidParams, why)),
+      refusal: Opt.some(refusal),
+      replacement: to,
+    )
+  )
+
+proc upgradeSource(
+    st: State, r: ReplyChannel, u: UpgradeRequest
+): Opt[tuple[assignment: string, facts: RetiredFacts]] =
+  ## [IMPL-DECISION G1505] The state that `u` names, if it may go to its package now. If
+  ## not, `r` has the answer: nothing was changed. `requireSigner` stands for the key: it is
+  ## the state's own, or another one that the owner accepted (`facts` of `retiredStates`).
+  template refuse(refusal: StateRefusal, why: string, to = "") =
+    r.answerRefusal(refusal, why, to)
+    return Opt.none(tuple[assignment: string, facts: RetiredFacts])
+
+  template fail(code: ErrorCode, why: string) =
+    r.answerError(code, why)
+    return Opt.none(tuple[assignment: string, facts: RetiredFacts])
+
+  if u.source in st.instances:
+    fail(ecInvalidParams, "the source of the state is a live instance")
+  if u.source notin st.tombstones:
+    fail(ecInvalidParams, "the source of the state is unknown")
+  let facts = st.factsOfRetired(u.source).valueOr:
+    refuse(srNoFacts, "nothing is known of the state of " & u.source)
+  if facts.module != u.module:
+    fail(ecInvalidParams, "the state of " & u.source & " is not one of " & u.module)
+  let to = st.owedTo(u.source)
+  if to.isSome:
+    refuse(
+      srBeingMoved, "the state of " & u.source & " is still owed to " & to.get, to.get
+    )
+  let assignment = st.transferSource(u.source).valueOr:
+    st.diagnose("the state of " & u.source & " cannot be moved: " & error.why)
+    refuse(srNoState, "the state of " & u.source & " is no longer there")
+  let refusal =
+    facts.stateRefusal(u.pin.package, u.pin.version, facts.selection.signerPublicKey)
+  if refusal.isSome:
+    refuse(
+      refusal.get,
+      case refusal.get
+      of srOtherPackage:
+        "the state is of package " & facts.selection.package
+      else:
+        "version " & facts.floor.get("") & " was started on the state",
+    )
+  st.sourceQuiescent(u.source).isOkOr:
+    st.diagnose("the state of " & u.source & " cannot be moved: " & error.why)
+    fail(error.code, "the state of " & u.source & " may still be in use")
+  Opt.some((assignment, facts))
+
+proc upgradeResolved(st: State, pc: PendingCreate, vh: VerifiedHandoff) =
+  ## [SPEC RUNTIME l.3762, l.3726-3729; IMPL-DECISION G1505] The commit turn of
+  ## `upgradeInstance`: the source is judged again, the handoff is the pinned one, and then
+  ## one write makes the new instance, which so owns the state. Its record of the move is
+  ## written before, under an id that nothing names until then; the open drops such a record
+  ## (`reapSides`). The rename comes after: while it is owed, `transferredMissing` keeps the
+  ## new instance from an empty start, and each start of it, and each open, makes it.
+  when defined(lcnTestHooks):
+    doAssert not st.together, "[G1505] the move is committed in a turn of its own"
+  let
+    u = pc.upgrade[0]
+    root = st.cfg.stateRoot.get
+    source = st.upgradeSource(pc.q.reply, u).valueOr:
+      return
+  if vh.selection.signerProfile != PackageSigningProfileId or
+      vh.selection.signerPublicKey != u.requireSigner:
+    pc.q.reply.answerRefusal(srOtherPublisher, "the package has another signer")
+    return
+  if vh.selection.manifestCommitment.valueRoot != u.expectedRoot:
+    pc.q.reply.answerError(
+      ecInvalidParams, "the installed package is not the one with the expected manifest"
+    )
+    return
+  let id = st.freshInstanceId().valueOr:
+    pc.q.reply.answerError(error.code, error.message)
+    return
+  inc st.assignments
+  let assignment = "s-" & st.prefix & "-" & $st.assignments
+  if entryKind(dirOf(root, assignment)) != ekMissing:
+    pc.q.reply.answerError(ecModule, "a fresh state assignment has a directory")
+    return
+  let rec = XferRecord(
+    source: u.source,
+    sourceAssignment: source.assignment,
+    mode: tmMove,
+    epoch: st.epoch,
+    at: uint64(max(getTime().toUnix, 0)),
+  )
+  let bytes = xferBytes(rec).valueOr:
+    pc.q.reply.answerError(ecModule, "the record of the move cannot be encoded")
+    return
+  st.store.putSide(XferSide, id, bytes).isOkOr:
+    st.diagnose("the transfer record of " & id & " was not written: " & error)
+    pc.q.reply.answerError(ecModule, "the record of the move could not be persisted")
+    return
+  var record = vh.record
+  record.stateAssignment = Opt.some(assignment)
+  var answered = false
+  let made = st.createInst(
+    record,
+    id,
+    hostOrigin(),
+    created = true,
+    configuration = vh.configuration,
+    packagePin = Opt.some(pc.pin),
+    packageSelection = Opt.some(vh.selection),
+    stateFloor = source.facts.floor,
+    followUp = proc(refused: Opt[EngineError]) =
+      answered = true
+      if refused.isSome:
+        discard st.store.deleteSide(XferSide, id)
+        pc.q.reply.answerError(refused.get.code, refused.get.message)
+        return
+      # From here on the state is the new instance's, whatever else happens.
+      st.xfers[id] = rec
+      let moved = moveDir(root, rec.sourceAssignment, assignment)
+      if moved.isErr:
+        st.diagnose("the state transfer to " & id & " is not complete: " & moved.error)
+      else:
+        st.diagnose(
+          "state transfer: " & u.source & " (" & rec.sourceAssignment & ") to " & id &
+            " (" & assignment & "), move, by an upgrade of " & u.module
+        )
+      pc.q.reply.answer(
+        Reply(upgraded: Upgraded(instance: id, directoryOwed: moved.isErr))
+      ),
+  )
+  if made.isErr and not answered:
+    discard st.store.deleteSide(XferSide, id)
+    pc.q.reply.answerError(made.error.code, made.error.message)
 
 proc createHandoffResolved(
     st: State, pc: PendingCreate, authorised: bool, verdict: HandoffVerdict
@@ -9559,17 +9725,18 @@ proc createHandoffResolved(
     answerAllError(ecModule, "persistent_state needs state_root")
     return
   let vh = verdict.valueOr:
-    st.diagnose("create_module " & pc.module & ": " & error.reason)
+    st.diagnose(pc.what & " " & pc.module & ": " & error.reason)
     answerAllTyped(recDeclarationUnavailable)
     return
   if st.acceptedPackageTrust.isSome and
       not signerAccepted(
         st.acceptedPackageTrust.get, vh.selection.package, signerOf(vh.selection)
       ):
-    st.diagnose(
-      "create_module " & pc.module & ": the package signer is no longer trusted"
-    )
+    st.diagnose(pc.what & " " & pc.module & ": the package signer is no longer trusted")
     answerAllTyped(recDeclarationUnavailable)
+    return
+  if pc.upgrade.len > 0:
+    st.upgradeResolved(pc, vh)
     return
   var record = vh.record
   if pc.persistentState:
@@ -9608,6 +9775,10 @@ proc createVerified(st: State, pc: PendingCreate, verdict: HandoffVerdict) =
   ## that is not in `pendingCreates` because its handoff failed at once.
   if pc.cancelled:
     return
+  if pc.upgrade.len > 0:
+    # [IMPL-DECISION G1505] The host's own: whoever may call it is the host's to say.
+    st.createHandoffResolved(pc, authorised = true, verdict)
+    return
   st.decideDetached(
     @[createRequest(pc.consumerId, pc.module)],
     proc(got: seq[AuthzAnswer]) =
@@ -9615,6 +9786,106 @@ proc createVerified(st: State, pc: PendingCreate, verdict: HandoffVerdict) =
     proc() =
       st.createHandoffResolved(pc, authorised = false, verdict),
   )
+
+proc awaitHandoff(st: State, pc: PendingCreate) =
+  ## `pc` goes on with the Package Manager's handoff of its pin, once it is verified.
+  var resumedSync = false
+  let hid = st.requestHandoff(
+    pc.pin.package,
+    pc.pin.version,
+    pc.module,
+    getMonoTime() + st.cfg.startupDeadline,
+    proc(outcome: CallOutcome) {.closure, gcsafe, raises: [].} =
+      resumedSync = true
+      pc.handoffId = 0
+      if pc.cancelled:
+        return
+      st.verifyDetached(
+        HandoffJob(
+          outcome: outcome, pin: pc.pin, module: pc.module, placement: pc.placement
+        ),
+        proc(verdict: HandoffVerdict) =
+          st.createVerified(pc, verdict),
+      ),
+  )
+  if not resumedSync and not pc.cancelled:
+    pc.id = hid
+    pc.handoffId = hid
+    st.pendingCreates[hid] = pc
+
+proc upgradeInstance(st: State, q: Request) =
+  ## [SPEC RUNTIME l.3762, l.3726-3729; IMPL-DECISION G1505] The state of a retired
+  ## instance goes to a new instance of its module on `pin`. What can be judged now is, so
+  ## that a hopeless request asks nothing of the Package Manager; all of it is judged again
+  ## with the verified handoff (`upgradeResolved`).
+  let u = q.upgrade[0]
+  if st.shuttingDown:
+    q.reply.answerError(ecNotReady, "the Runtime is shutting down")
+    return
+  if not st.store.isPersistent or st.cfg.stateRoot.isNone:
+    q.reply.answerError(ecInvalidParams, "an upgrade needs a store and a state root")
+    return
+  let shape =
+    if checkModuleName(u.module, system = false).isErr:
+      "not a module's name"
+    elif checkPackagePin(u.pin).isErr:
+      "not a package pin"
+    elif u.placement notin ["process", "sandbox"]:
+      "placement must be \"process\" or \"sandbox\""
+    elif u.placement == "sandbox" and not sandboxSupported():
+      "sandbox placement is not supported on this platform"
+    else:
+      ""
+  if shape.len > 0:
+    q.reply.answerError(ecInvalidParams, shape)
+    return
+  st.requireReady(q)
+  if st.instances.len >= MaxInstances:
+    q.reply.answerError(ecModule, "the Runtime holds as many instances as it can")
+    return
+  if st.upgradeSource(q.reply, u).isNone:
+    return
+  st.awaitHandoff(
+    PendingCreate(
+      q: q,
+      module: u.module,
+      pin: u.pin,
+      persistentState: true,
+      placement: u.placement,
+      upgrade: @[u],
+    )
+  )
+
+proc retiredStates(st: State, module: string): seq[RetiredState] =
+  ## [IMPL-DECISION G1505] In the order of the retirements; `present` is the caller's to
+  ## find out, off this thread.
+  if st.cfg.stateRoot.isNone:
+    return
+  let root = st.cfg.stateRoot.get
+  for id, assignment in st.tombstones:
+    let facts = st.factsOfRetired(id)
+    if assignment.isNone or
+        (module.len > 0 and (facts.isNone or facts.get.module != module)):
+      continue
+    result.add(
+      RetiredState(
+        instance: id,
+        facts: facts,
+        dir: dirOf(root, assignment.get),
+        movingTo: st.owedTo(id),
+      )
+    )
+
+func instanceFacts(x: Inst): StateFacts =
+  result.module = x.record.module
+  if x.keepsState:
+    result.facts = Opt.some(
+      RetiredFacts(
+        module: x.record.module,
+        selection: x.packageSelection.get,
+        floor: x.stateFloorNow,
+      )
+    )
 
 proc createModule(st: State, q: Request, x: Inst) =
   ## [SPEC RUNTIME §9.3 create_module, l.3480-3503] A fresh instance from the
@@ -9705,29 +9976,7 @@ proc createModule(st: State, q: Request, x: Inst) =
       persistentState: pinPersistent,
       placement: pinPlacement,
     )
-    var resumedSync = false
-    let hid = st.requestHandoff(
-      pin.package,
-      pin.version,
-      req.module,
-      getMonoTime() + st.cfg.startupDeadline,
-      proc(outcome: CallOutcome) {.closure, gcsafe, raises: [].} =
-        resumedSync = true
-        pc.handoffId = 0
-        if pc.cancelled:
-          return
-        st.verifyDetached(
-          HandoffJob(
-            outcome: outcome, pin: pc.pin, module: pc.module, placement: pc.placement
-          ),
-          proc(verdict: HandoffVerdict) =
-            st.createVerified(pc, verdict),
-        ),
-    )
-    if not resumedSync and not pc.cancelled:
-      pc.id = hid
-      pc.handoffId = hid
-      st.pendingCreates[hid] = pc
+    st.awaitHandoff(pc)
     return
   var record = d.record
   if d.persistentState:
@@ -15248,6 +15497,22 @@ proc staticMismatches(st: State, configured: seq[BootstrapInstance]) =
 func transferError(code: ErrorCode, t: StateTransfer, why: string): EngineError =
   engineError(code, "state transfer " & t.source & " to " & t.target & ": " & why)
 
+proc completeMove(st: State, x: Inst): Result[bool, string] =
+  ## [I96; IMPL-DECISION G1506] The rename that a committed move into `x` still owes: its
+  ## directory is missing, and the source's is there. True when it was made now.
+  if st.cfg.stateRoot.isNone or x.id notin st.xfers or x.record.stateAssignment.isNone:
+    return ok(false)
+  let
+    root = st.cfg.stateRoot.get
+    rec = st.xfers.getOrDefault(x.id)
+    assignment = x.record.stateAssignment.get
+  if rec.mode != tmMove or entryKind(dirOf(root, assignment)) != ekMissing or
+      entryKind(dirOf(root, rec.sourceAssignment)) notin {ekDir, ekLinkToDir}:
+    return ok(false)
+  ?moveDir(root, rec.sourceAssignment, assignment)
+  st.diagnose("completed the state transfer to " & x.id)
+  ok(true)
+
 proc sweepTransfers(st: State): Opt[EngineError] =
   ## [IMPL-DECISION I96; plan §2.6] Before anything of this start: a transfer
   ## an earlier start committed whose rename was not made is completed. Only
@@ -15267,15 +15532,17 @@ proc sweepTransfers(st: State): Opt[EngineError] =
       continue
     case rec.mode
     of tmMove:
-      if entryKind(dirOf(root, rec.sourceAssignment)) in {ekDir, ekLinkToDir}:
-        # The commit happened, so the rename is owed.
-        moveDir(root, rec.sourceAssignment, assignment).isOkOr:
-          return Opt.some(
-            engineError(
-              ecModule, "the state transfer to " & id & " cannot be completed: " & error
-            )
-          )
-        st.diagnose("completed the state transfer to " & id)
+      # The commit happened, so the rename is owed.
+      let made = st.completeMove(x)
+      if made.isErr:
+        let why = "the state transfer to " & id & " cannot be completed: " & made.error
+        if not x.created:
+          return Opt.some(engineError(ecModule, why))
+        # [IMPL-DECISION G1506] An app's instance (`upgradeInstance`): the Runtime comes up
+        # without it, and each start of it tries again (`realizeThroughLoader`).
+        st.diagnose(why)
+        continue
+      if made.get:
         continue
     of tmCopy:
       let staging = stagingName(assignment)
@@ -15326,9 +15593,6 @@ proc transferredMissing(st: State, x: Inst): Opt[string] =
     return Opt.none(string)
   Opt.some("the state transferred to " & x.id & " is missing: " & dir)
 
-type TransferRefusal = tuple[code: ErrorCode, why: string]
-  ## Why the state of an instance cannot be moved or copied now.
-
 proc transferSource(st: State, source: string): Result[string, TransferRefusal] =
   ## Checks 5 and 6 of `checkTransfers`: the state assignment of `source`, a live
   ## or retired instance, whose directory is there.
@@ -15346,6 +15610,19 @@ proc transferSource(st: State, source: string): Result[string, TransferRefusal] 
   if entryKind(dir) notin {ekDir, ekLinkToDir}:
     return err((ecInvalidParams, "the transfer source has no state directory: " & dir))
   ok(assignment.get)
+
+proc owedTo(st: State, source: string): Opt[string] =
+  ## [IMPL-DECISION G1505] The live instance that the state of the retired `source` was
+  ## moved to, while its directory still waits for that.
+  let root = st.cfg.stateRoot.get
+  for id, rec in st.xfers:
+    if rec.source == source and rec.mode == tmMove:
+      let x = st.instances.getOrDefault(id)
+      if x != nil and x.record.stateAssignment.isSome and
+          entryKind(dirOf(root, x.record.stateAssignment.get)) == ekMissing and
+          entryKind(dirOf(root, rec.sourceAssignment)) in {ekDir, ekLinkToDir}:
+        return Opt.some(id)
+  Opt.none(string)
 
 proc sourceQuiescent(st: State, source: string): Result[void, TransferRefusal] =
   ## [SPEC RUNTIME l.3413, l.3428-3435; IMPL-DECISION I96, G275, G1430] Checks 8, 8a
@@ -15412,6 +15689,11 @@ proc sourceQuiescent(st: State, source: string): Result[void, TransferRefusal] =
           (ecNotReady, "the transfer source is the origin of retained execution intent")
         )
   else:
+    let to = st.owedTo(source)
+    if to.isSome:
+      # [IMPL-DECISION G1505] Without this a second move would take the directory from
+      # the instance that it is promised to, and past the checks of `upgradeInstance`.
+      return err((ecNotReady, "the state of " & source & " is still owed to " & to.get))
     when defined(posix) or defined(windows):
       # [IMPL-DECISION G1430] 8 and 8a for a retired source: its record is gone, and
       # its tombstone names the locks that nobody saw free. A tombstone that an older
@@ -19668,6 +19950,23 @@ proc handle(st: State, q: Request) {.gcsafe.} =
         info.extends = x.record.extends
         info.requestedPermissions = x.record.requestedPermissions
       q.reply.answer(Reply(handoff: Opt.some(info)))
+  of rqUpgradeInstance:
+    st.upgradeInstance(q)
+  of rqReplacementOf:
+    # [G1505] `st.xfers` has live targets only.
+    var found = ""
+    for id, rec in st.xfers:
+      if rec.source == q.instance and rec.mode == tmMove:
+        found = id
+    q.reply.answer(Reply(replacement: found))
+  of rqRetiredStates:
+    q.reply.answer(Reply(states: st.retiredStates(q.module)))
+  of rqInstanceFacts:
+    let x = st.instances.getOrDefault(q.instance)
+    if x.isNil:
+      q.reply.answerError(ecInvalidParams, "unknown module instance")
+    else:
+      q.reply.answer(Reply(facts: @[x.instanceFacts]))
   of rqReplaceProtected:
     # [G965] Replace an instance's protected realization input strictly
     # while it is unloaded with no active transition or stop in flight.
@@ -23895,6 +24194,52 @@ proc instanceHandoff*(
     err(engineError(ecModule, "missing handoff info"))
   else:
     ok(r.handoff.get)
+
+proc upgradeInstance*(e: Engine, u: UpgradeRequest): Result[Upgraded, UpgradeRefused] =
+  ## [IMPL-DECISION G1505] Protected in-process host call: a new instance of `u.module` on
+  ## `u.pin` with the state of the retired instance `u.source`. It waits while the Package
+  ## Manager hands the package off. An error changed nothing, unless it is `unknown`.
+  let r = e.call(Request(kind: rqUpgradeInstance, upgrade: @[u]))
+  if r.error.isSome:
+    err(
+      UpgradeRefused(
+        error: r.error.get, refusal: r.refusal, movingTo: r.replacement, unknown: r.lost
+      )
+    )
+  else:
+    ok(r.upgraded)
+
+proc replacementOf*(e: Engine, source: string): Result[Opt[string], EngineError] =
+  ## [IMPL-DECISION G1505] Protected in-process host call: the live instance that the state
+  ## of the retired instance `source` was moved into, if there is one.
+  let r = e.call(Request(kind: rqReplacementOf, instance: source))
+  if r.error.isSome:
+    err(r.error.get)
+  elif r.replacement.len == 0:
+    ok(Opt.none(string))
+  else:
+    ok(Opt.some(r.replacement))
+
+proc retiredStates*(e: Engine, module = ""): Result[seq[RetiredState], EngineError] =
+  ## [IMPL-DECISION G1505] Protected in-process host call: what the retired instances of
+  ## `module` left, in the order in which they were retired; of every module when it is
+  ## empty, and only then also of those whose module is not known.
+  let r = e.call(Request(kind: rqRetiredStates, module: module))
+  if r.error.isSome:
+    return err(r.error.get)
+  var states = r.states
+  for s in states.mitems:
+    s.present = entryKind(s.dir) in {ekDir, ekLinkToDir}
+  ok(states)
+
+proc instanceFacts*(e: Engine, instance: string): Result[StateFacts, EngineError] =
+  ## [IMPL-DECISION G1505] Protected in-process host call: what a retirement of the live
+  ## `instance` would keep of it.
+  let r = e.call(Request(kind: rqInstanceFacts, instance: instance))
+  if r.error.isSome:
+    err(r.error.get)
+  else:
+    ok(r.facts[0])
 
 proc replaceProtectedInput*(
     e: Engine, instance: string, data: openArray[byte]

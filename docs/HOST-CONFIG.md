@@ -2183,7 +2183,9 @@ identity, and every configured instance is new.
   - For a package-backed instance (`strategy: "package"`), its exact pin is immutable for the instance's
     life: changing the configured pin (or switching between package-backed and non-package) on an
     existing instance id makes `start` return `LOGOS_ERR_INVALID_PARAMS` (DECISIONS G92, G692); upgrade
-    by configuring a replacement instance with its own id and `state_transfers`. `artifact_adoption` is
+    by configuring a replacement instance with its own id and `state_transfers`. The state of an instance
+    that a module created on a pin can move while the Runtime runs ("Moving kept state while the Runtime
+    runs", below). `artifact_adoption` is
     refused for package-backed instances. Before every start, restart and recovery, the Runtime requests
     a fresh authenticated Package Manager handoff (G351, G692): if the Package Manager is not ready,
     refuses the handoff, or returns a differing package, version, manifest commitment, artifact id/hash/suite
@@ -2255,7 +2257,8 @@ identity, and every configured instance is new.
   retirement is not deletion (BCP l.400). The library deletes no state directory. A host removes a
   retired instance's directory offline, with the Runtime stopped (logosd's `logosctl state purge`,
   [DAEMON.md](https://github.com/logos-co/logosd-nim/blob/master/docs/DAEMON.md) §11; DECISIONS G143), and never one a state transfer still owes (its
-  replacement's directory missing: start the Runtime once first). The tombstone keeps the
+  replacement's directory missing: the next start of the replacement completes it, once the directory can
+  be moved). The tombstone keeps the
   assignment reserved, so it is never reused. A name in `state_root` starting with `+` is the
   Runtime's (an unfinished copy or purge) and is removed at the next start. A replacement
   instance gets a retired or replaced instance's state only through `state_transfers` (below).
@@ -2333,7 +2336,8 @@ removes the file before its initialization.
   `+purge-…` name in `state_root` that no committed transfer owes is removed, with a diagnostic;
   `+` is outside an assignment's characters, so no instance owns such a name). A crash after it is
   completed at the next start, before anything runs: the directory (or the whole staging copy) is
-  renamed and a diagnostic says "completed the state transfer to b". If neither
+  renamed and a diagnostic says "completed the state transfer to b". When the rename fails there, the
+  start is refused. If neither
   directory is there any more (deleted by hand), a diagnostic says "the state directory of b is
   missing", and every start of `b` fails (`error`, `other`, "the state transferred to b is
   missing") without creating an empty directory, until the directory is restored from the backup or
@@ -2411,6 +2415,56 @@ earlier run. Find it with `lsof <file>` or `fuser <file>`, end it, and start aga
 l.912). For an intent that names `a`, stop or retire that instance while the Runtime runs, then
 start again. A refused start runs nothing (RUNTIME l.3955) and leaves the store and both directories
 as they were; a `LOGOS_ERR_MODULE` after the write leaves the rename to the next start.
+
+
+## Moving kept state while the Runtime runs
+
+`state_transfers` needs the Runtime stopped and a replacement that the configuration names. An instance that
+a module made with `create_module` on a package pin, as an app's install does, has another way (DECISIONS
+G1504 to G1506). It is for in-process hosts, in `runtime/host.nim`; the C ABI does not have it.
+
+**What a retirement keeps.** For such an instance, with a state assignment, its tombstone keeps the module, the
+package selection that the instance was first accepted with (its version, manifest commitment and signer), the
+order and the time of the retirement, and the **floor**: the highest version whose start was accepted on that
+state, if any was. A start that was accepted counts although it then failed. An instance that was only stopped
+raises no floor. A configured instance keeps none of this: its state is the operator's.
+
+**`runtimeUpgradeInstance(rt, request)`** names one retired instance as `source`, and the module, the package
+pin, the placement, the value root of the expected manifest commitment and the expected signer key. The Runtime
+asks the Package Manager for the package's handoff and verifies it, as for a `create_module`. Then it makes a
+new instance and moves the source's directory into its fresh assignment. It refuses, with nothing changed:
+
+| `refusal` | When |
+|---|---|
+| `no-facts` | the source was retired by a build before G1504, or was no such instance |
+| `no-state` | its directory is gone: it was moved before, or purged |
+| `being-moved` | an earlier move of it is made and its rename is still owed; `movingTo` names the instance |
+| `other-package` | the pin names another package than the state's |
+| `other-publisher` | the installed package is not signed by `requireSigner`: the state's own signer, or another key that the owner named |
+| `floor` | the pin's version is lower than the floor. The same version is taken, another build of it too |
+
+Without a `refusal` the error's code says what it was: `INVALID_PARAMS` for a source that is live or unknown, for
+another module, and for a package whose manifest is not the expected one; `NOT_READY` while a Module Host may
+still hold the state (DECISIONS G1430); `MODULE_ERROR` when something could not be written, or when the Package
+Manager gave no handoff. An error with `unknown` set is none of these: no answer was received. Then
+`runtimeReplacementOf(rt, source)` tells later whether the move was made, in another run too.
+
+- **Whoever calls it decides.** The Runtime asks no authority for the move. The new instance's first start meets
+  every check that a created instance's start meets.
+- **What the new instance gets.** The files only, as after `state_transfers`: no grant, permission setting,
+  configuration or route of the old one. It can be retired and its state moved on in the same way. The floor
+  goes with the state.
+- **Order.** The record of the move is written, then one write makes the instance, then the directory is
+  renamed. After that write the answer is always a success. With `directoryOwed` the rename has failed. The new
+  instance then does not start on an empty directory: each start of it, and each start of the Runtime, tries the
+  rename again. Until it succeeds a start fails with "the state moved to this instance is not in place yet", and the
+  diagnostic has the system's words. The Runtime itself comes up without that instance. An entry of
+  `state_transfers` that names such a source is refused: its state is owed to another instance.
+
+`runtimeRetiredStates(rt, module)` lists what the retired instances of a module left, in the order of their
+retirement; without a module it lists all, also those of an earlier build, whose module nobody knows.
+`runtimeInstanceFacts(rt, instance)` gives what a retirement of a live instance would keep, so a host can ask
+before it whether the state could be moved.
 
 ## Observation
 

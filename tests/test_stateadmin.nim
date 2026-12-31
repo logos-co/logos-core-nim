@@ -283,7 +283,7 @@ suite "run.state: offline state list and purge (G143; I96, part 7c)":
     fill(stateOf(base, "m-state"), [("data", "m's")])
     let r = purgeState(storeOf(base), rootOf(base), instance = Opt.some("m"))
     check r.isErr and r.error.code == ecNotReady
-    check "start the Runtime once to complete it" in r.error.message
+    check "the next start of b completes it" in r.error.message
     check readFile(stateOf(base, "m-state") / "data") == "m's"
     # Once `b`'s directory is there, `m`'s leftover may go.
     fill(stateOf(base, "b-state"), [])

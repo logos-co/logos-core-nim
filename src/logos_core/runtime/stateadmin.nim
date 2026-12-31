@@ -525,7 +525,8 @@ proc purgeState*(
           stateError(
             ecNotReady,
             "the state transfer from " & name & " to " & target &
-              " is not complete: start the Runtime once to complete it",
+              " is not complete: the next start of " & target &
+              " completes it, once its directory can be moved",
           )
         )
     let dir = dirOf(stateRoot, name)
