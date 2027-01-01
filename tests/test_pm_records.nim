@@ -4,6 +4,7 @@
 ## handoff's fields, configuration and refusals, and the exact 16 MiB edge.
 
 import std/[sequtils, strutils]
+from std/unicode import Rune, `$`
 import unittest2
 import logos_sdk_common/commitment
 import logos_sdk_common/iface/accept
@@ -415,6 +416,16 @@ suite "responses (G450)":
     check publicMessage("a\xffé") == "a\\xff\\xc3\\xa9"
     check publicMessage("é\r\n\x00\xc2\x85") == "é\\x0d\\x0a\\x00\\xc2\\x85"
     check publicMessage(publicMessage("\xff\n")) == publicMessage("\xff\n")
+    for u in [0x200E, 0x200F, 0x2028, 0x2029, 0x202A, 0x202E, 0x2066, 0x2069]:
+      let c = $Rune(u)
+      checkpoint "U+" & toHex(u, 4)
+      check c.len == 3
+      let shown = publicMessage("a" & c & "b")
+      check shown == "a" & c.mapIt("\\x" & toHex(ord(it), 2).toLowerAscii).join & "b"
+      check publicMessage("é" & c) == "é" & publicMessage(c)
+    # Their neighbours are text like any other.
+    let beside = [0x200D, 0x2010, 0x2027, 0x202F, 0x2065, 0x206A].mapIt($Rune(it)).join
+    check publicMessage(beside) == beside
     check errorResult(pecInvalidPackage, "\xff".repeat(300))["error"].validAs(
       PackageErrorType
     )

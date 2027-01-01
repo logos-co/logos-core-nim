@@ -12308,7 +12308,10 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
     given as a number.
   - **A message is made printable** (`printable`), where a package error is made and again where an answer is
     (`publicMessage`): a control character becomes `\xNN`, and so does every byte above 7F when the whole is not
-    UTF-8. The second place covers messages of later code. Escaping twice changes nothing.
+    UTF-8. The line and paragraph separators (U+2028, U+2029) and the marks that turn the direction of writing
+    (U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069) are written the same way: some viewers break a line there, or
+    show a message in another order than it has. The second place covers messages of later code. Escaping twice changes
+    nothing.
 - **Why control characters too:** a name that is valid UTF-8 may hold a line break or an escape sequence. It would
   break a line of the log, or act on the terminal of whoever shows the message.
 - **Tests:** `test_lgx` (each kind of entry with six such names), `test_pm_install` (the whole way, with the answer
