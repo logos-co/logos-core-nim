@@ -3,14 +3,19 @@
 ## list`, `state show` and `state purge` do, with the Runtime stopped.
 ##
 ## All read the Runtime's store under its lock (`store.openStore`: refused
-## while a Runtime holds it) and never write its snapshot: the engine stays
-## its only writer. A purge removes the preserved state directory of a
+## while a Runtime holds it). A purge writes one record into its snapshot, with the
+## engine's own writer (`store.write`): that the state of one assignment was purged, and
+## when (DECISIONS G1524). Nothing else here writes the store, and a snapshot that this
+## build would not write byte for byte as it was read is left alone.
+##
+## A purge removes the preserved state directory of a
 ## retired instance (RUNTIME l.3452-3453: retirement is not deletion; this is
-## the separately authorized disposal, BCP l.399-400): the directory is first
-## renamed to a `+purge-…` name and `state_root` flushed, then removed without
-## following any link, so an interrupted purge leaves a name the next start
-## removes (`engine.sweepTransfers`). The tombstone keeps reserving the
-## assignment: it is never reused.
+## the separately authorized disposal, BCP l.399-400), in three steps: the directory is
+## renamed to `+purging-<assignment>` and `state_root` flushed; the record is written;
+## the directory is removed without following any link. When it is interrupted, the next
+## purge of that state or the next start (`engine.sweepTransfers`) goes by the record: it
+## removes the rest, or puts the directory back (`statexfer.settlePurge`). The tombstone
+## keeps reserving the assignment: it is never reused.
 ##
 ## `showState` reads the records with the engine's own procs (`configOf`,
 ## `settingsOf`, `config.select`, and `configcheck` for a provided value), so
@@ -20,7 +25,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[algorithm, os, strutils, sysrand, tables]
+import std/[algorithm, os, strutils, sysrand, tables, times]
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/iface/outcome
@@ -36,7 +41,10 @@ type
     hoLive = "live" ## a known instance's assignment
     hoRetired = "retired" ## a tombstone's, kept reserved
     hoNone = "none" ## a directory no instance and no tombstone names
-    hoUnfinished = "unfinished" ## a `+transfer-…` or `+purge-…` name
+    hoPurged = "purged"
+      ## [G1524] no directory: the operator purged it. `instance` is the retired one that
+      ## had it, if any
+    hoUnfinished = "unfinished" ## a `+transfer-…`, `+purging-…` or `+purge-…` name
 
   StateEntry* = object ## One line of `state list`.
     name*: string ## the assignment, or the reserved name
@@ -48,6 +56,7 @@ type
     files*: uint64
     origin*: string ## "from a (a-state), move": how its state came
     moved*: string ## "to b, move": where its state went
+    purgedAt*: Opt[uint64] ## [G1524] of `hoPurged`: Unix seconds
 
   StateError* = object
     code*: ErrorCode
@@ -146,6 +155,7 @@ func stateError(code: ErrorCode, message: string): StateError =
 type Opened = object
   store: Store
   snap: Snapshot
+  hasSnap: bool ## a Runtime has written its state here
   xfers: OrderedTable[string, XferRecord] ## target → record
 
 proc open(storeDir: string): Result[Opened, StateError] =
@@ -155,7 +165,7 @@ proc open(storeDir: string): Result[Opened, StateError] =
     return err(stateError(ecInvalidParams, "there is no Runtime store at " & storeDir))
   let (st, snap) = openStore(storeDir).valueOr:
     return err(stateError(ecModule, "the Runtime store: " & error))
-  var o = Opened(store: st, snap: snap.get(Snapshot()))
+  var o = Opened(store: st, snap: snap.get(Snapshot()), hasSnap: snap.isSome)
   let sides = o.store.listSide(XferSide).valueOr:
     o.store.close()
     return err(stateError(ecModule, "the Runtime store cannot be read: " & error))
@@ -192,6 +202,16 @@ func assignmentOf(o: Opened, instance: string, retired = false): Opt[string] =
         return r.stateAssignment
   Opt.none(string)
 
+func purgedAt(o: Opened, assignment: string): Opt[uint64] =
+  ## [G1524]
+  for r in o.snap.retired:
+    if r.stateAssignment == Opt.some(assignment):
+      return r.purgedAt
+  for p in o.snap.purged:
+    if p.assignment == assignment:
+      return Opt.some(p.purgedAt)
+  Opt.none(uint64)
+
 proc listState*(storeDir, stateRoot: string): Result[seq[StateEntry], StateError] =
   ## [G143] Every assignment the store names and every directory in
   ## `state_root`, by name: its holder, size and transfer provenance.
@@ -213,6 +233,8 @@ proc listState*(storeDir, stateRoot: string): Result[seq[StateEntry], StateError
       if at(n).holder == hoNone:
         at(n).holder = hoRetired
         at(n).instance = r.instance
+  for p in o.snap.purged:
+    at(p.assignment).name = p.assignment
   var names: seq[string] = @[]
   try:
     for f in walkDir(stateRoot, relative = true):
@@ -222,6 +244,11 @@ proc listState*(storeDir, stateRoot: string): Result[seq[StateEntry], StateError
   for n in names:
     if isReserved(n):
       at(n).holder = hoUnfinished
+      if n.purgingOf.isSome:
+        let assignment = n.purgingOf.get
+        at(n).origin =
+          "from " & assignment & ", an interrupted purge: the next start " &
+          (if o.purgedAt(assignment).isSome: "removes it" else: "puts it back")
     else:
       at(n).name = n # a directory no instance names: `none`
   for target, r in o.xfers:
@@ -243,6 +270,11 @@ proc listState*(storeDir, stateRoot: string): Result[seq[StateEntry], StateError
     e.link = kind == ekLinkToDir
     if e.present:
       (e.bytes, e.files) = usage(dirOf(stateRoot, name))
+    elif kind == ekMissing and e.holder in {hoRetired, hoNone}:
+      # [G1524] A directory that came back by another hand is shown as what it is.
+      e.purgedAt = o.purgedAt(name)
+      if e.purgedAt.isSome:
+        e.holder = hoPurged
     found.add(e)
   found.sort(
     proc(a, b: StateEntry): int =
@@ -431,13 +463,8 @@ proc showState*(
   )
   ok(found)
 
-func validName(s: string): bool =
-  ## An assignment's alphabet (`realizer.pathSafe`), so the directory is
-  ## inside `state_root` and never a reserved name.
-  s.len > 0 and s notin [".", ".."] and
-    s.allCharsInSet({'a' .. 'z', 'A' .. 'Z', '0' .. '9', '.', '_', '-'})
-
 proc purgeName(): Result[string, string] =
+  ## For a store without a state: the next start removes what has such a name.
   var b: array[16, byte]
   if not urandom(b):
     return err("no random bytes for the purge's name")
@@ -445,6 +472,42 @@ proc purgeName(): Result[string, string] =
   for x in b:
     s.add(toHex(int(x), 2).toLowerAscii)
   ok(s)
+
+proc recordPurge(s: var Snapshot, assignment: string) =
+  ## [IMPL-DECISION G1524] The purge in the state, and nothing else of it changed: on the
+  ## tombstone that has the assignment, else under its name. What was kept for a move of
+  ## this state (G1504) goes with it.
+  let now = uint64(max(getTime().toUnix, 0))
+  for r in s.retired.mitems:
+    if r.stateAssignment == Opt.some(assignment):
+      r.purgedAt = Opt.some(now)
+      r.facts = Opt.none(RetiredFacts)
+      return
+  for p in s.purged.mitems:
+    if p.assignment == assignment:
+      p.purgedAt = now
+      return
+  s.purged.add(PurgedName(assignment: assignment, purgedAt: now))
+
+proc takeBack(stateRoot, name, aside, why: string): StateError =
+  ## [IMPL-DECISION G1524] A purge failed before its record: the directory keeps its name.
+  if entryKind(dirOf(stateRoot, aside)) != ekMissing:
+    moveDir(stateRoot, aside, name).isOkOr:
+      if entryKind(dirOf(stateRoot, aside)) != ekMissing:
+        return stateError(
+          ecModule,
+          why & "; nothing was purged, and the next start puts " &
+            dirOf(stateRoot, aside) & " back to its name: " & error,
+        )
+  stateError(ecModule, why & "; nothing was purged")
+
+when defined(lcnTestHooks):
+  var stopsAfter: int
+
+  proc stopPurgeForTests*(step: int) =
+    ## [G1524] Each purge ends after this step as a killed process would: 1, the
+    ## directory has its other name; 2, the record is written. 0: none does.
+    stopsAfter = step
 
 proc purgeState*(
     storeDir, stateRoot: string,
@@ -456,8 +519,9 @@ proc purgeState*(
   ## of the retired `instance`, or, with `assignment`, a directory that no
   ## instance and no tombstone holds. Refused for a live instance, for an
   ## assignment one of `configured` (the deployment's own) names, for a
-  ## symbolic link, and while a state transfer from it is owed. Windows:
-  ## MODULE_ERROR.
+  ## symbolic link, and while a state transfer from it is owed.
+  ## [IMPL-DECISION G1524] The Runtime's state then says that it was purged, unless there
+  ## was nothing to remove, or the Runtime has no state yet.
   when not (defined(posix) or defined(windows)):
     return err(stateError(ecModule, "purge is not supported on this platform"))
   else:
@@ -491,7 +555,7 @@ proc purgeState*(
           err(stateError(ecInvalidParams, "instance " & id & " was never retired here"))
     else:
       name = assignment.get
-      if not validName(name):
+      if not name.isAssignment:
         return err(stateError(ecInvalidParams, "not a state assignment: " & name))
       for x in o.snap.instances:
         if x.record.stateAssignment == Opt.some(name):
@@ -534,9 +598,30 @@ proc purgeState*(
           )
         )
     let dir = dirOf(stateRoot, name)
+    var done = Purged(assignment: name, dir: dir)
+    let left = dirOf(stateRoot, purgingName(name))
+    if entryKind(left) != ekMissing:
+      # [G1524] An earlier purge of this state was interrupted.
+      let (bytes, files) = usage(left)
+      let settled = settlePurge(stateRoot, name, o.purgedAt(name).isSome).valueOr:
+        return err(stateError(ecModule, error))
+      case settled
+      of plRemoved:
+        done =
+          Purged(assignment: name, dir: dir, removed: true, bytes: bytes, files: files)
+      of plPutBack:
+        discard
+      of plBoth:
+        return err(
+          stateError(
+            ecInvalidParams,
+            "an interrupted purge left " & left & ", and " & dir &
+              " is there again: remove the one that is not needed yourself",
+          )
+        )
     case entryKind(dir)
     of ekMissing:
-      return ok(Purged(assignment: name, dir: dir, removed: false))
+      return ok(done)
     of ekLinkToDir:
       return err(
         stateError(
@@ -549,10 +634,48 @@ proc purgeState*(
     of ekDir:
       discard
     let (bytes, files) = usage(dir)
-    let aside = purgeName().valueOr:
-      return err(stateError(ecModule, error))
+    var aside = purgingName(name)
+    let before = o.snap
+    if o.hasSnap:
+      # A file that holds more than this build can write back is not written at all.
+      let isOurs = o.store.holds(before).valueOr:
+        return err(stateError(ecModule, "the Runtime store: " & error))
+      if not isOurs:
+        return err(
+          stateError(
+            ecNotReady,
+            "the Runtime's state is in an earlier format: start the Runtime once, stop " &
+              "it, and purge then",
+          )
+        )
+    else:
+      # A store that knows nothing calls nothing missing, and a first state is the
+      # Runtime's to write.
+      aside = purgeName().valueOr:
+        return err(stateError(ecModule, error))
     moveDir(stateRoot, name, aside).isOkOr:
-      return err(stateError(ecModule, error))
+      return err(takeBack(stateRoot, name, aside, error))
+    when defined(lcnTestHooks):
+      if stopsAfter == 1:
+        return err(stateError(ecModule, "a test stops the purge after step 1"))
+    if o.hasSnap:
+      o.snap.recordPurge(name)
+      o.store.write(o.snap).isOkOr:
+        let why = "the purge cannot be recorded: " & error
+        if o.store.holds(before) == Result[bool, string].ok(true):
+          return err(takeBack(stateRoot, name, aside, why))
+        # The new state may be there already, only not for sure. Whichever the disk has,
+        # it says what becomes of the directory.
+        return err(
+          stateError(
+            ecModule,
+            why & "; the next start finishes the purge or puts " &
+              dirOf(stateRoot, aside) & " back to its name",
+          )
+        )
+    when defined(lcnTestHooks):
+      if stopsAfter == 2:
+        return err(stateError(ecModule, "a test stops the purge after step 2"))
     removeTree(stateRoot, aside).isOkOr:
       return err(
         stateError(
@@ -561,4 +684,12 @@ proc purgeState*(
             ")",
         )
       )
-    ok(Purged(assignment: name, dir: dir, removed: true, bytes: bytes, files: files))
+    ok(
+      Purged(
+        assignment: name,
+        dir: dir,
+        removed: true,
+        bytes: done.bytes + bytes,
+        files: done.files + files,
+      )
+    )

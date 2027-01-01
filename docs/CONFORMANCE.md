@@ -446,7 +446,8 @@ with a fresh state assignment of its own (G305), the state of an instance it rep
   erasure. Windows has no flush of a directory: there the copy flushes its files alone.
 - Part 7c builds the separately authorized disposal of preserved state (RUNTIME l.3587-3588, BCP
   l.394-395): `logosctl state purge`, offline, for a retired instance's directory only, never while a
-  transfer from it is owed; and `logosctl state list`. The tombstone keeps the assignment reserved.
+  transfer from it is owed; and `logosctl state list`. The tombstone keeps the assignment reserved and says that
+  the state was purged (DECISIONS G1524).
 
 ### What is claimed at the end of Tier 4b
 

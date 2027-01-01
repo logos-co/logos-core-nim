@@ -909,6 +909,54 @@ suite "run.store: the Runtime state store [IMPL]":
         s.instances[0].intentRevision = (3'u64 shl 32) + 1
     )
 
+  test "[IMPL-DECISION G1524] the record of a purge round-trips, a store without one is as before, and one that contradicts itself is refused":
+    var s = sample()
+    let without = encodeSnapshot(s).tryGet
+    check "purged" notin cast[string](without)
+    s.retired[0].purgedAt = Opt.some(1_798_761_600'u64)
+    s.purged = @[
+      PurgedName(assignment: "part-a", purgedAt: 1_798_761_601),
+      PurgedName(assignment: "part-b", purgedAt: 0),
+    ]
+    let
+      bytes = encodeSnapshot(s).tryGet
+      back = decodeSnapshot(bytes).tryGet
+    check back.retired == s.retired and back.purged == s.purged
+    check encodeSnapshot(back).tryGet == bytes
+
+    proc refused(change: proc(s: var Snapshot)): bool =
+      var bad = s
+      change(bad)
+      decodeSnapshot(encodeSnapshot(bad).tryGet).isErr
+
+    check refused(
+      proc(s: var Snapshot) =
+        s.retired[0].stateAssignment = Opt.none(string)
+    )
+    check refused(
+      proc(s: var Snapshot) =
+        s.purged[1].assignment = "part-a"
+    )
+    check refused(
+      proc(s: var Snapshot) =
+        s.purged[0].assignment = "meter-state" # a known instance's
+    )
+    check refused(
+      proc(s: var Snapshot) =
+        s.purged[0].assignment = "old-state" # a retired one's
+    )
+    # The first format has neither field.
+    for byName in [false, true]:
+      var old = sample()
+      if byName:
+        old.purged = s.purged
+      else:
+        old.retired = s.retired
+      var raw = LcnRsState.decode(encodeSnapshot(old).tryGet).tryGet
+      raw.format = LcnRsStateFormatChoice(kind: LcnRsStateFormatChoiceKind.Case0)
+      let r = decodeSnapshot(encodeCbor(toCbor(raw)))
+      check r.isErr and "a v1 state store carries the record of a purge" in r.error
+
   test "[IMPL-DECISION G1505] which package may take a state: the same one, under its first key, at a version not below its floor":
     var f = RetiredFacts(
       module: "meter_module",

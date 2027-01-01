@@ -1,6 +1,7 @@
 ; logos-core-nim.runtime-state.v2: the Runtime's persistent state (DECISIONS
 ; I82). One Logos deterministic-CBOR lcn.rs_state value in
-; <store_dir>/runtime-state.cbor, written by runtime/store.nim and nothing else.
+; <store_dir>/runtime-state.cbor, written by runtime/store.nim and nothing else: for the
+; Runtime, and for one record of the offline purge (stateadmin.nim, G1524).
 ;
 ; Arrays may be empty here. The checks the schema cannot express (unique ids,
 ; intent fields, keys naming known instances, unshared state assignments) are
@@ -25,6 +26,16 @@ lcn.rs_state = {
   ; [G1504] how many retirements kept facts, the `retired_seq` of the last one.
   ; Absent before the first.
   ? retirements: uint64,
+  ; [G1524] Of state assignments that no instance and no tombstone has.
+  ? purged: [* lcn.rs_purged],
+}
+
+; [G1524] The state directory of `assignment` was removed by the host's offline
+; purge (stateadmin.nim), at `purged_at`, Unix seconds, which is only shown. The
+; entry goes when an instance takes the assignment.
+lcn.rs_purged = {
+  assignment: tstr .size (1..128),
+  purged_at: uint64,
 }
 
 lcn.rs_instance = {
@@ -102,6 +113,8 @@ lcn.rs_retired = {
   ? state_assignment: tstr .size (1..128),
   ? host_locks: [* tstr .size (1..128)],
   ? facts: lcn.rs_retired_facts,
+  ; [G1524] when the offline purge removed its state directory, as in lcn.rs_purged
+  ? purged_at: uint64,
 }
 
 ; [G1504] What the state of a retired instance is, for a move of it into another

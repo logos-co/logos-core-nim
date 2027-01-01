@@ -22,6 +22,7 @@ import logos_sdk_common/testing/repopaths
 import
   ../src/logos_core/runtime/
     [dcache, engine, handoffcheck, host, host_config, routes, store]
+from ../src/logos_core/runtime/stateadmin import purgeState
 import ../src/logos_core/runtime/host_config_types except
   LcnAuthorityPolicy, LcnAuthorityPolicyAuditMap,
   LcnApModuleExecutionActionsLIChoiceKind, LcnApActionKind
@@ -2691,6 +2692,23 @@ when defined(posix):
         check e.stateOf(up).present
         let same = e.upgradeInstance(wanted(up, two, "2.0.0"))
         check same.isOk
+
+    test "[IMPL-DECISION G1524] a state that was purged while the Runtime was stopped is no longer there for an upgrade":
+      let s = site("up-purged")
+      var old: string
+      s.running(e, rc, pm):
+        installPkg(pm, "logos.meter", "1.0.0")
+        installPkg(pm, "logos.meter", "2.0.0")
+        old = e.made(rc)
+        check e.start(old).tryGet.state == msReady
+        check e.stop(old).isOk
+        e.retired(rc, old)
+        check e.stateOf(old).present
+      check purgeState(s.storeDir, s.stateDir, instance = Opt.some(old)).tryGet.removed
+      s.running(e, rc, pm):
+        let r = e.upgradeInstance(wanted(old, rootOf(pm, "2.0.0"), "2.0.0"))
+        check r.isErr and r.error.refusal == Opt.some(srNoState)
+        check e.retiredStates(MeterModule).tryGet.len == 0
 
     test "[IMPL-DECISION G1505] an upgrade is refused, with nothing changed, for another package, module or manifest, for what is not known or not kept, and when its write fails":
       let s = site("up-refused")

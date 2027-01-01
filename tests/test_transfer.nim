@@ -22,6 +22,7 @@ import unittest2
 import logos_sdk_common/testing/repopaths
 import
   ../src/logos_core/runtime/[artifact, engine, store, store_types, hostlock, statexfer]
+from ../src/logos_core/runtime/stateadmin import purgeState, stopPurgeForTests
 from ../src/logos_core/durable import
   DiskOp, DiskOpKind, flushesForTests, noteDiskForTests, notedDiskForTests,
   refuseFlushesForTests, refuseWritesForTests, TmpSuffix
@@ -1511,3 +1512,163 @@ suite "run.transfer: a replacement instance filled by copy (I96; RUNTIME l.3411-
     check dirExists(stateOf(base, "operator-notes"))
     check dirExists(stateOf(base, "a-state"))
     e.finish()
+
+when defined(posix) or defined(windows):
+  suite "run.transfer: a start after a purge (G1524)":
+    teardown:
+      stopPurgeForTests(0)
+      leftover()
+
+    proc purge(base, instance: string): bool =
+      purgeState(storeOf(base), base / "state", instance = Opt.some(instance)).isOk
+
+    proc withRetired(base: string): BootstrapInstance =
+      ## `a` is retired and its state is there; `b`, configured, has a copy.
+      var e = seeded(base)
+      e.restart(base)
+      result = BootstrapInstance(instance: "b", record: holder("b-state"))
+      check e.boot(@[result], @[cp("a", "b")]).isOk
+      e.finish()
+
+    test "[IMPL-DECISION G1524] a purge that ended before its record: the next start puts the directory back; after it: the next start removes it, and the record stays":
+      for step in [1, 2]:
+        checkpoint "after step " & $step
+        let
+          base = freshBase()
+          b = withRetired(base)
+          dir = stateOf(base, "a-state")
+        stopPurgeForTests(step)
+        check not base.purge("a")
+        stopPurgeForTests(0)
+        check reserved(base) == @[purgingName("a-state")]
+        var e = openAt(base)
+        check e.boot(@[b]).isOk
+        check reserved(base).len == 0
+        let a = retiredOf(base).filterIt(it.instance == "a")[0]
+        check a.stateAssignment == Opt.some("a-state")
+        if step == 1:
+          check e.diagnosed("put " & dir & " back")
+          check readFile(dir / "data") == "a's state"
+          check a.purgedAt.isNone
+          check e.retiredStates.tryGet.anyIt(it.instance == "a" and it.present)
+        else:
+          check e.diagnosed("finished the purge of " & dir)
+          check not dirExists(dir)
+          check a.purgedAt.isSome
+        check readFile(stateOf(base, "b-state") / "data") == "a's state"
+        # The Runtime's own writes keep it.
+        check e.start("b").tryGet.state == msReady
+        check e.stop("b").tryGet.state == msUnloaded
+        e.restart(base)
+        check retiredOf(base).filterIt(it.instance == "a")[0].purgedAt == a.purgedAt
+        e.finish()
+
+    test "[IMPL-DECISION G1524] the directory of an interrupted purge stays as it is while its state has another one; the start says so":
+      let
+        base = freshBase()
+        b = withRetired(base)
+        dir = stateOf(base, "a-state")
+      stopPurgeForTests(1)
+      check not base.purge("a")
+      stopPurgeForTests(0)
+      createDir(dir)
+      var e = openAt(base)
+      check e.boot(@[b]).isOk
+      check e.diagnosed(dir & " is there again")
+      check readFile(stateOf(base, purgingName("a-state")) / "data") == "a's state"
+      check dirExists(dir)
+      e.finish()
+
+    test "[IMPL-DECISION G1524] a state whose purge ended before its record can go to another instance in the very next start; after the record that is refused":
+      for step in [1, 2]:
+        checkpoint "after step " & $step
+        let
+          base = freshBase()
+          b = withRetired(base)
+          c = BootstrapInstance(instance: "c", record: holder("c-state"))
+        stopPurgeForTests(step)
+        check not base.purge("a")
+        stopPurgeForTests(0)
+        var e = openAt(base)
+        let booted = e.boot(@[b, c], @[mv("a", "c")])
+        check booted.isOk == (step == 1)
+        if booted.isOk:
+          check readFile(stateOf(base, "c-state") / "data") == "a's state"
+          check not dirExists(stateOf(base, "a-state"))
+          check e.start("c").tryGet.state == msReady
+          check e.stop("c").tryGet.state == msUnloaded
+        else:
+          check booted.error.code == ecInvalidParams
+          check "has no state directory" in booted.error.message
+          check not dirExists(stateOf(base, "c-state"))
+        check reserved(base).len == 0
+        e.finish()
+
+    test "[IMPL-DECISION G1524] the record of a name that no instance had goes when an instance takes the name":
+      let base = freshBase()
+      var e = seeded(base)
+      e.finish()
+      createDir(stateOf(base, "old-state"))
+      check purgeState(
+        storeOf(base), base / "state", assignment = Opt.some("old-state")
+      ).tryGet.removed
+      check stored(base).purged.mapIt(it.assignment) == @["old-state"]
+      let a = BootstrapInstance(instance: "a", record: holder("a-state"))
+      e = openAt(base)
+      check e.boot(@[a]).isOk
+      check stored(base).purged.len == 1
+      e.finish()
+      let c = BootstrapInstance(instance: "c", record: holder("old-state"))
+      e = openAt(base)
+      check e.boot(@[a, c]).isOk
+      check stored(base).purged.len == 0
+      check e.start("c").tryGet.state == msReady
+      check e.stop("c").tryGet.state == msUnloaded
+      e.restart(base)
+      # `c` goes, and its state is there: no purge of an earlier one is said of it.
+      let d = BootstrapInstance(instance: "d", record: holder("d-state"))
+      check e.boot(@[a, d], @[cp("c", "d")]).isOk
+      let was = retiredOf(base).filterIt(it.instance == "c")
+      check was.len == 1 and was[0].purgedAt.isNone
+      check stored(base).purged.len == 0
+      e.finish()
+
+    test "[RUN-1194] [IMPL-DECISION G1524] a purge between a completed shutdown and the next start leaves the shutdown a completed one":
+      for isPurged in [false, true]:
+        let
+          base = freshBase()
+          ep = 2_300_000'u64
+        createDir(base / "state")
+        createDir(stateOf(base, "r-state"))
+        writeSnapshot(
+          base,
+          Snapshot(
+            runtimeInstanceId: "rt-purge",
+            epoch: ep,
+            instances: @[
+              StoredInstance(
+                instance: "x",
+                record: holder("x-state"),
+                state: msStopping,
+                failure: Opt.some(
+                  Failure(kind: fkCleanupTimeout, reason: "the stop deadline passed")
+                ),
+                revision: (ep shl 32) + 9,
+                intent: inRequested,
+                intentRevision: (ep shl 32) + 2,
+                origin: hostOrigin(),
+                enforced: Opt.some(Failure(kind: fkAuthorityRevoked)),
+              )
+            ],
+            retired: @[RetiredId(instance: "r", stateAssignment: Opt.some("r-state"))],
+            completedShutdown: true,
+          ),
+        )
+        if isPurged:
+          check base.purge("r")
+        var e = openAt(base)
+        let v = e.view("x").tryGet
+        check v.state == msUnloaded and v.failure.get.kind == fkAuthorityRevoked
+        check retiredOf(base)[0].purgedAt.isSome == isPurged
+        check not stored(base).completedShutdown
+        e.finish()

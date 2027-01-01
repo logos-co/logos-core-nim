@@ -1,21 +1,28 @@
 ## Offline administration of module state (`runtime/stateadmin.nim`; Tier 4b
-## step 4b-7, part 7c; DECISIONS G143 as re-decided 2026-11-15, I96, I245): what
+## step 4b-7, part 7c; DECISIONS G143 as re-decided 2026-11-15, I96, I245, G1524): what
 ## `logosctl state list`, `state show` and `state purge` do. Stores are written directly
 ## (`store.nim`), as a stopped Runtime leaves them; state directories live in
 ## the worktree's `build/` (renames and modes need POSIX semantics).
 
-import std/[os, sequtils, strutils]
+import std/[os, random, sequtils, strutils, times]
 when defined(posix):
   import std/posix
 elif defined(windows):
   import std/osproc
 import unittest2
+import logos_sdk_common/cbor
+import logos_sdk_common/commitment
 import logos_sdk_common/crypto/blake3
 import logos_sdk_common/testing/repopaths
 import
-  ../src/logos_core/runtime/
-    [config, configcheck, plumbing, records, settings, stateadmin, statexfer, store]
-import ./support/coretuner
+  ../src/logos_core/runtime/[
+    config, configcheck, plumbing, records, settings, stateadmin, statexfer, store,
+    store_types,
+  ]
+from ../src/logos_core/runtime/hostlock import lockName
+from ../src/logos_core/durable import
+  noteDiskForTests, notedDiskForTests, refuseFlushesForTests, refuseWritesForTests
+import ./support/[coretuner, powercut]
 import logos_sdk/testing/kitbuild
 
 let work = scratchBase(repoRoot(1) / "build") / "stateadmin" / kitVariant
@@ -77,6 +84,10 @@ proc writeStore(
 
 proc snapshotBytes(base: string): string =
   readFile(storeOf(base) / SnapshotName)
+
+proc stored(base: string): Snapshot =
+  let text = snapshotBytes(base)
+  decodeSnapshot(text.toOpenArrayByte(0, text.high)).tryGet
 
 proc fill(dir: string, files: openArray[(string, string)]) =
   createDir(dir)
@@ -208,7 +219,6 @@ suite "run.state: offline state list and purge (G143; I96, part 7c)":
       check dirExists(stateOf(base, "r-state"))
     else:
       let base = layout()
-      let before = snapshotBytes(base)
       # `c`, the copy's target, is retired and its directory gone: no rename
       # is owed to it, so `r` stays purgeable.
       removeDir(stateOf(base, "c-state"))
@@ -217,9 +227,9 @@ suite "run.state: offline state list and purge (G143; I96, part 7c)":
       check p.bytes == 5 and p.files == 1
       check not dirExists(stateOf(base, "r-state"))
       check reserved(base) == @[stagingName("z-state")]
-      check snapshotBytes(base) == before
-      let xs = listState(storeOf(base), rootOf(base)).tryGet
-      check xs.anyIt(it.name == "r-state" and it.holder == hoRetired and not it.present)
+      check stored(base).retired.anyIt(
+        it.instance == "r" and it.stateAssignment == Opt.some("r-state")
+      )
       # Again: nothing left to remove.
       let again =
         purgeState(storeOf(base), rootOf(base), instance = Opt.some("r")).tryGet
@@ -325,6 +335,351 @@ suite "run.state: offline state list and purge (G143; I96, part 7c)":
     check not dirExists(dir)
     check readFile(outside / "keep") == "kept"
     check reserved(base) == @[stagingName("z-state")]
+
+# The record of a purge (G1524) ------------------------------------------------------
+
+func keptFacts(serial: uint64): Opt[RetiredFacts] =
+  Opt.some(
+    RetiredFacts(
+      module: "holder_module",
+      selection: RetainedPackageSelection(
+        package: "logos.alpha",
+        version: "1.2.3",
+        manifestCommitment: ManifestCommitment(
+          commitmentModel: "logos.commitment-model.2026-10",
+          hashProfile: "logos.hash-profile.2026-08.choice-index",
+          hashSuite: "logos.hash-suite.blake3-256",
+        ),
+        signerProfile: PackageSigningProfileId,
+        signerPublicKey: newSeq[byte](PackageSignerKeyBytes),
+      ),
+      floor: Opt.some("1.0.0"),
+      retiredSeq: serial,
+      retiredAt: 1_798_761_600,
+    )
+  )
+
+proc bytesOf(s: Snapshot): string =
+  for b in encodeSnapshot(s).tryGet:
+    result.add(char(b))
+
+proc afterShutdown(): (string, Snapshot) =
+  ## The state that a completed shutdown left, with something in each of its fields: `x`,
+  ## whose stop was still under way; `r` and `q`, retired with their states there; and
+  ## `orphan`, a directory that no instance had.
+  let base = freshBase()
+  var x = live("x", "x-state", 7)
+  x.state = msStopping
+  x.failure = Opt.some(Failure(kind: fkCleanupTimeout, reason: "the deadline passed"))
+  x.enforced = Opt.some(Failure(kind: fkAuthorityRevoked))
+  x.intent = inRequested
+  x.intentRevision = (3_000_000'u64 shl 32) + 2
+  x.origin = hostOrigin()
+  var made = live("made", "made-state", 3)
+  made.created = true
+  let snap = Snapshot(
+    runtimeInstanceId: "rt-admin",
+    epoch: 3_000_000,
+    instances: @[x, made],
+    retired: @[
+      RetiredId(
+        instance: "r",
+        stateAssignment: Opt.some("r-state"),
+        hostLocks: @[lockName("r")],
+        facts: keptFacts(2),
+      ),
+      RetiredId(
+        instance: "q",
+        stateAssignment: Opt.some("q-state"),
+        hostLocks: @[lockName("q")],
+        facts: keptFacts(1),
+      ),
+    ],
+    createKeys:
+      @[CreateKey(consumer: "x", key: "k", module: "holder_module", instance: "made")],
+    retirements: 2,
+    completedShutdown: true,
+  )
+  var (s, _) = openStore(storeOf(base)).tryGet
+  s.write(snap).tryGet
+  s.close()
+  for name in ["x-state", "made-state", "r-state", "q-state", "orphan"]:
+    fill(stateOf(base, name), [("data", name), ("sub/more", "more")])
+  (base, snap)
+
+proc entry(base, name: string): StateEntry =
+  for x in listState(storeOf(base), rootOf(base)).tryGet:
+    if x.name == name:
+      return x
+  doAssert false, name & " is not in the list"
+
+proc purge(base, name: string): Result[Purged, StateError] =
+  ## `r` by its instance, anything else by its assignment.
+  if name == "r-state":
+    purgeState(storeOf(base), rootOf(base), instance = Opt.some("r"))
+  else:
+    purgeState(storeOf(base), rootOf(base), assignment = Opt.some(name))
+
+func purgeOf(s: Snapshot, name: string): Opt[uint64] =
+  for r in s.retired:
+    if r.stateAssignment == Opt.some(name):
+      return r.purgedAt
+  for p in s.purged:
+    if p.assignment == name:
+      return Opt.some(p.purgedAt)
+  Opt.none(uint64)
+
+proc isWhole(dir, name: string): bool =
+  fileExists(dir / "data") and readFile(dir / "data") == name and
+    fileExists(dir / "sub" / "more") and readFile(dir / "sub" / "more") == "more"
+
+when defined(posix) or defined(windows):
+  suite "run.state: what a purge leaves in the Runtime's state (G1524)":
+    teardown:
+      stopPurgeForTests(0)
+      refuseWritesForTests(false)
+      refuseFlushesForTests(false)
+      noteDiskForTests(false)
+
+    test "[IMPL-DECISION G1524] the state says that the directory was purged and when, and everything else in it stays as it was read":
+      let (base, before) = afterShutdown()
+      let began = uint64(getTime().toUnix)
+      check base.purge("r-state").tryGet.removed
+      check base.purge("orphan").tryGet.removed
+      let ended = uint64(getTime().toUnix)
+      let now = stored(base)
+      check now.retired[0].purgedAt.get in began .. ended
+      check now.purged.len == 1 and now.purged[0].purgedAt in began .. ended
+      var wanted = before
+      wanted.retired[0].purgedAt = now.retired[0].purgedAt
+      # Nothing is left that they describe.
+      wanted.retired[0].facts = Opt.none(RetiredFacts)
+      wanted.purged =
+        @[PurgedName(assignment: "orphan", purgedAt: now.purged[0].purgedAt)]
+      check snapshotBytes(base) == bytesOf(wanted)
+      check now.completedShutdown
+
+      let r = base.entry("r-state")
+      check r.holder == hoPurged and r.instance == "r" and not r.present
+      check r.purgedAt == now.retired[0].purgedAt
+      let o = base.entry("orphan")
+      check o.holder == hoPurged and o.instance == "" and not o.present
+      check o.purgedAt.isSome
+      check base.entry("q-state").holder == hoRetired
+      check base.entry("q-state").purgedAt.isNone
+
+      # A directory that comes back by another hand is shown as what it is.
+      for name in ["r-state", "orphan"]:
+        fill(stateOf(base, name), [("data", "copied back")])
+      check base.entry("r-state").holder == hoRetired
+      check base.entry("orphan").holder == hoNone
+      check base.entry("r-state").purgedAt.isNone and
+        base.entry("orphan").purgedAt.isNone
+      check base.purge("orphan").tryGet.removed
+      check stored(base).purged.len == 1
+      check base.entry("orphan").holder == hoPurged
+
+    test "[IMPL-DECISION G1524] no record of what was not there, and never a first state":
+      let (base, _) = afterShutdown()
+      removeDir(stateOf(base, "r-state"))
+      let before = snapshotBytes(base)
+      check not base.purge("r-state").tryGet.removed
+      check not base.purge("never-was").tryGet.removed
+      check snapshotBytes(base) == before
+      check base.entry("r-state").holder == hoRetired
+
+      let empty = freshBase()
+      var (s, none) = openStore(storeOf(empty)).tryGet
+      check none.isNone
+      s.close()
+      fill(stateOf(empty, "orphan"), [("data", "x")])
+      let p = empty.purge("orphan").tryGet
+      check p.removed and p.files == 1
+      check not dirExists(stateOf(empty, "orphan")) and reserved(empty).len == 0
+      check not fileExists(storeOf(empty) / SnapshotName)
+      check listState(storeOf(empty), rootOf(empty)).tryGet.len == 0
+      # The Runtime still finds a new store (G1002).
+      (s, none) = openStore(storeOf(empty)).tryGet
+      check none.isNone and s.wasNew
+      s.close()
+
+    test "[IMPL-DECISION G1524] a purge that ends after any of its steps: the list says what is so, and the next purge of that state finishes it":
+      for name in ["r-state", "orphan"]:
+        checkpoint name
+        let (base, before) = afterShutdown()
+        let
+          aside = stateOf(base, purgingName(name))
+          size = uint64(name.len + 4)
+
+        # The directory has its other name, and nothing says that it was purged.
+        stopPurgeForTests(1)
+        check base.purge(name).isErr
+        check not dirExists(stateOf(base, name)) and aside.isWhole(name)
+        check snapshotBytes(base) == bytesOf(before)
+        check base.entry(purgingName(name)).holder == hoUnfinished
+        check base.entry(purgingName(name)).origin ==
+          "from " & name & ", an interrupted purge: the next start puts it back"
+        if name == "r-state":
+          check base.entry(name).holder == hoRetired and not base.entry(name).present
+        # The purge of another state leaves it alone.
+        stopPurgeForTests(0)
+        check purgeState(storeOf(base), rootOf(base), instance = Opt.some("q")).tryGet.removed
+        check aside.isWhole(name)
+
+        # Once more; then it ends with the record written.
+        stopPurgeForTests(2)
+        check base.purge(name).isErr
+        check not dirExists(stateOf(base, name)) and aside.isWhole(name)
+        let recorded = snapshotBytes(base)
+        check stored(base).purgeOf(name).isSome
+        check base.entry(name).holder == hoPurged
+        check base.entry(purgingName(name)).origin ==
+          "from " & name & ", an interrupted purge: the next start removes it"
+
+        stopPurgeForTests(0)
+        let p = base.purge(name).tryGet
+        check p.removed and p.assignment == name and p.files == 2 and p.bytes == size
+        check p.dir == stateOf(base, name)
+        check reserved(base).len == 0 and not dirExists(stateOf(base, name))
+        check snapshotBytes(base) == recorded
+        check not base.purge(name).tryGet.removed
+
+    test "[IMPL-DECISION G1524] an interrupted purge whose state has a directory again is the operator's to decide":
+      let (base, before) = afterShutdown()
+      stopPurgeForTests(1)
+      check base.purge("r-state").isErr
+      stopPurgeForTests(0)
+      fill(stateOf(base, "r-state"), [("data", "another")])
+      let again = base.purge("r-state")
+      check again.isErr and again.error.code == ecInvalidParams
+      check "is there again" in again.error.message
+      check stateOf(base, purgingName("r-state")).isWhole("r-state")
+      check readFile(stateOf(base, "r-state") / "data") == "another"
+      check snapshotBytes(base) == bytesOf(before)
+      removeDir(stateOf(base, purgingName("r-state")))
+      check base.purge("r-state").tryGet.removed
+      check stored(base).purgeOf("r-state").isSome
+
+    test "[IMPL-DECISION G1524] a purge that cannot be recorded purges nothing":
+      let (base, before) = afterShutdown()
+      refuseWritesForTests(true)
+      let p = base.purge("r-state")
+      refuseWritesForTests(false)
+      check p.isErr and p.error.code == ecModule
+      check "cannot be recorded" in p.error.message
+      check "nothing was purged" in p.error.message
+      check stateOf(base, "r-state").isWhole("r-state")
+      check reserved(base).len == 0
+      check snapshotBytes(base) == bytesOf(before)
+      check base.purge("r-state").tryGet.removed
+
+      # Each flush of a purge once.
+      var
+        after = 0
+        failed = 0
+      while true:
+        checkpoint "after " & $after & " flushes"
+        let (base, before) = afterShutdown()
+        refuseFlushesForTests(true, after)
+        let p = base.purge("r-state")
+        refuseFlushesForTests(false)
+        let
+          aside = stateOf(base, purgingName("r-state"))
+          isRecorded = stored(base).purgeOf("r-state").isSome
+        if p.isOk:
+          check isRecorded and reserved(base).len == 0
+          break
+        inc failed
+        if isRecorded:
+          check not dirExists(stateOf(base, "r-state"))
+        else:
+          check snapshotBytes(base) == bytesOf(before)
+          check aside.isWhole("r-state") or stateOf(base, "r-state").isWhole("r-state")
+        discard base.purge("r-state").tryGet
+        check stored(base).purgeOf("r-state").isSome
+        check reserved(base).len == 0 and not dirExists(stateOf(base, "r-state"))
+        inc after
+      # Windows flushes no directory.
+      check failed >= (when defined(windows): 1 else: 3)
+
+    test "[IMPL-DECISION G1524] a state that this build cannot write back as it was read is not written, and nothing is purged":
+      let (base, before) = afterShutdown()
+      var raw = LcnRsState.decode(encodeSnapshot(before).tryGet).tryGet
+
+      proc refusedWith(bytes: seq[byte], code: ErrorCode, text: string) =
+        var file = newString(bytes.len)
+        for i, b in bytes:
+          file[i] = char(b)
+        writeFile(storeOf(base) / SnapshotName, file)
+        let p = base.purge("r-state")
+        check p.isErr and p.error.code == code and text in p.error.message
+        if p.isErr and text notin p.error.message:
+          echo p.error.message
+        check stateOf(base, "r-state").isWhole("r-state") and reserved(base).len == 0
+        check snapshotBytes(base) == file
+
+      # A field that only a later build knows.
+      var later = toCbor(raw)
+      later.entries.add((cbor("zz_later"), cbor(1'u64)))
+      refusedWith(encodeCbor(later), ecModule, "does not decode")
+      # A format that only a later build knows: the last character of its name.
+      var bytes = encodeSnapshot(before).tryGet
+      let at = bytesOf(before).find(StoreFormat) + StoreFormat.high
+      check char(bytes[at]) == '2'
+      bytes[at] = byte('3')
+      refusedWith(bytes, ecModule, "does not decode")
+      # The first format: a start of the Runtime brings it up to date.
+      raw = LcnRsState.decode(
+        encodeSnapshot(
+          Snapshot(
+            runtimeInstanceId: "rt-admin",
+            epoch: 1,
+            retired: @[RetiredId(instance: "r", stateAssignment: Opt.some("r-state"))],
+          )
+        ).tryGet
+      ).tryGet
+      raw.format = LcnRsStateFormatChoice(kind: LcnRsStateFormatChoiceKind.Case0)
+      refusedWith(encodeCbor(toCbor(raw)), ecNotReady, "start the Runtime once")
+
+    test "[IMPL-DECISION G1524] a power cut at any moment of a purge leaves the whole state without a record, or the record without the state":
+      for name in ["r-state", "orphan"]:
+        let (base, _) = afterShutdown()
+        var disk = loadDisk(base)
+        noteDiskForTests(true)
+        check base.purge(name).tryGet.removed
+        let ops = notedDiskForTests()
+        noteDiskForTests(false)
+        let at = work / "cut"
+        var
+          rng = initRand(1524)
+          cuts = 0
+          isPurged = 0
+        for i in 0 .. ops.len:
+          if i > 0:
+            disk.apply(ops[i - 1])
+          for image in disk.images(rng):
+            inc cuts
+            checkpoint name & ", image " & $cuts & ", after " & $i & " of " & $ops.len
+            let (isThere, bytes) = image.bytesAt("store" / SnapshotName)
+            check isThere
+            let snap = decodeSnapshot(bytes)
+            check snap.isOk
+            if snap.isErr:
+              continue
+            let
+              hasDir = image.bytesAt("state" / name / "data").isThere
+              hasAside = image.bytesAt("state" / purgingName(name) / "data").isThere
+            check hasDir != hasAside
+            if snap.get.purgeOf(name).isSome:
+              inc isPurged
+              check not hasDir
+            image.putUnder(at)
+            check at.purge(name).tryGet.removed
+            check stored(at).purgeOf(name).isSome
+            check reserved(at).len == 0 and not dirExists(stateOf(at, name))
+        echo "  ", cuts, " images, ", isPurged, " with the record"
+        check cuts - isPurged >= 3 and isPurged >= 1
+        removeDir(at)
 
 # state show -------------------------------------------------------------------------
 

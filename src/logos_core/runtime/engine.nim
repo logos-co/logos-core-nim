@@ -955,6 +955,11 @@ type
     kept: Table[string, RetiredFacts]
       ## [G1504] by retired id: what its state is, for one that `keepsState`
     retirements: uint64 ## [G1504] the last `retiredSeq` given
+    purged: Table[string, uint64]
+      ## [G1524] by retired id: when the host's offline purge removed its state, Unix
+      ## seconds
+    purgedNames: OrderedTable[string, uint64]
+      ## [G1524] the same by state assignment, for one that no instance had
     saidMissing: HashSet[string]
       ## [G1427] the restart locks, as basenames, whose missing file a diagnostic of
       ## this run has named
@@ -2933,6 +2938,8 @@ func factsOfRetired(st: State, id: string): Opt[RetiredFacts] =
   else:
     Opt.none(RetiredFacts)
 
+proc assignmentInUse(st: State, assignment: string, skip = ""): Opt[string] {.gcsafe.}
+
 proc snapshot(st: State): Snapshot =
   ## The persistent state as it is now (store.cddl).
   result = Snapshot(
@@ -2953,8 +2960,17 @@ proc snapshot(st: State): Snapshot =
         stateAssignment: assignment,
         hostLocks: st.leftLocks.getOrDefault(id),
         facts: st.factsOfRetired(id),
+        purgedAt:
+          if id in st.purged:
+            Opt.some(st.purged.getOrDefault(id))
+          else:
+            Opt.none(uint64),
       )
     )
+  for assignment, at in st.purgedNames:
+    # [G1524] An entry goes when an instance takes its name.
+    if st.assignmentInUse(assignment).isNone:
+      result.purged.add(PurgedName(assignment: assignment, purgedAt: at))
   result.createKeys = st.createKeys
 
 when defined(lcnTestHooks):
@@ -9626,6 +9642,9 @@ proc upgradeSource(
     fail(ecInvalidParams, "the source of the state is a live instance")
   if u.source notin st.tombstones:
     fail(ecInvalidParams, "the source of the state is unknown")
+  if u.source in st.purged:
+    # [G1524] Its facts went with it.
+    refuse(srNoState, "the state of " & u.source & " was purged")
   let facts = st.factsOfRetired(u.source).valueOr:
     refuse(srNoFacts, "nothing is known of the state of " & u.source)
   if facts.module != u.module:
@@ -15570,6 +15589,13 @@ proc completeMove(st: State, x: Inst): Result[bool, string] =
   st.diagnose("completed the state transfer to " & x.id)
   ok(true)
 
+func hasPurge(st: State, assignment: string): bool =
+  ## [G1524] The state says that the directory of `assignment` was purged.
+  for id, a in st.tombstones:
+    if a == Opt.some(assignment):
+      return id in st.purged
+  assignment in st.purgedNames
+
 proc sweepTransfers(st: State): Opt[EngineError] =
   ## [IMPL-DECISION I96; plan §2.6] Before anything of this start: a transfer
   ## an earlier start committed whose rename was not made is completed. Only
@@ -15628,6 +15654,29 @@ proc sweepTransfers(st: State): Opt[EngineError] =
     except CatchableError as e:
       return Opt.some(engineError(ecModule, "the state root cannot be read: " & e.msg))
     for name in reserved:
+      if name.purgingOf.isSome:
+        # [IMPL-DECISION G1524] One that the state does not have was not made.
+        let
+          assignment = name.purgingOf.get
+          dir = dirOf(root, assignment)
+          left = settlePurge(root, assignment, st.hasPurge(assignment)).valueOr:
+            return Opt.some(
+              engineError(
+                ecModule,
+                "the interrupted purge of " & dir & " cannot be settled: " & error,
+              )
+            )
+        st.diagnose(
+          case left
+          of plRemoved:
+            "finished the purge of " & dir
+          of plPutBack:
+            "put " & dir & " back: its purge was interrupted before it was recorded"
+          of plBoth:
+            "an interrupted purge left " & dirOf(root, name) & ", and " & dir &
+              " is there again: remove the one that is not needed"
+        )
+        continue
       removeTree(root, name).isOkOr:
         return Opt.some(
           engineError(
@@ -22700,6 +22749,10 @@ proc restore(st: State, snap: Snapshot) =
       st.leftLocks[r.instance] = left
     if r.facts.isSome:
       st.kept[r.instance] = r.facts.get
+    if r.purgedAt.isSome:
+      st.purged[r.instance] = r.purgedAt.get
+  for p in snap.purged:
+    st.purgedNames[p.assignment] = p.purgedAt
   st.retirements = snap.retirements
   st.createKeys = snap.createKeys
 

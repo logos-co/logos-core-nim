@@ -87,6 +87,14 @@ type
     hostLocks*: seq[string]
       ## [G1430] the restart locks whose Module Hosts were not confirmed ended
     facts*: Opt[RetiredFacts] ## [G1504] of an instance that `keepsState`
+    purgedAt*: Opt[uint64]
+      ## [G1524] when the offline purge removed its state directory, Unix seconds
+
+  PurgedName* = object
+    ## [G1524] A state assignment of no instance and no tombstone, whose directory the
+    ## offline purge removed.
+    assignment*: string
+    purgedAt*: uint64 ## Unix seconds
 
   CreateKey* = object ## One `create_module` key association.
     consumer*: string
@@ -101,6 +109,7 @@ type
     retired*: seq[RetiredId]
     createKeys*: seq[CreateKey]
     retirements*: uint64 ## [G1504] the last `retiredSeq` given
+    purged*: seq[PurgedName] ## [G1524]
     completedShutdown*: bool
       ## [G357] this snapshot is the last one of a completed shutdown (RUNTIME
       ## l.3637): its `stopping` records ended cleanly. Only the snapshot
@@ -787,8 +796,14 @@ proc encodeSnapshot*(snap: Snapshot): Result[seq[byte], string] =
             )
           else:
             Opt.none(LcnRsRetiredFacts),
+        purged_at: r.purgedAt,
       )
     )
+  if snap.purged.len > 0:
+    var purged: seq[LcnRsPurged]
+    for p in snap.purged:
+      purged.add(LcnRsPurged(assignment: p.assignment, purged_at: p.purgedAt))
+    x.purged = Opt.some(purged)
   for k in snap.createKeys:
     x.create_keys.add(
       LcnRsCreateKey(
@@ -847,6 +862,12 @@ proc checkInvariants(s: Snapshot): Result[void, string] =
         return
           err("retired instance " & r.instance & ": its retired_seq is not one of ours")
       serials.incl(serial)
+    if r.purgedAt.isSome and r.stateAssignment.isNone:
+      return err("retired instance " & r.instance & ": a purge without an assignment")
+  for p in s.purged:
+    if p.assignment in assignments:
+      return err("the purged state assignment " & p.assignment & " is listed twice")
+    assignments.incl(p.assignment)
   var keys = initHashSet[(string, string)]()
   for k in s.createKeys:
     if (k.consumer, k.key) in keys:
@@ -886,6 +907,8 @@ proc decodeSnapshot*(data: openArray[byte]): Result[Snapshot, string] =
         return err("a v1 state store carries the facts of kept state")
     if x.retirements.isSome:
       return err("a v1 state store carries the facts of kept state")
+    if x.purged.isSome:
+      return err("a v1 state store carries the record of a purge")
   for r in x.retired:
     var retired = RetiredId(instance: r.instance, stateAssignment: r.state_assignment)
     if r.host_locks.isSome:
@@ -904,7 +927,13 @@ proc decodeSnapshot*(data: openArray[byte]): Result[Snapshot, string] =
       let facts = factsOf(r.facts.get).valueOr:
         return err("retired instance " & r.instance & ": " & error)
       retired.facts = Opt.some(facts)
+    if r.purged_at.isSome:
+      if x.format.kind == LcnRsStateFormatChoiceKind.Case0:
+        return err("a v1 state store carries the record of a purge")
+      retired.purgedAt = r.purged_at
     s.retired.add(retired)
+  for p in x.purged.get(@[]):
+    s.purged.add(PurgedName(assignment: p.assignment, purgedAt: p.purged_at))
   for k in x.create_keys:
     let consumer = ?consumerOf(k.consumer, k.consumer_runtime)
     s.createKeys.add(
@@ -981,6 +1010,16 @@ proc write*(s: var Store, snap: Snapshot): Result[void, string] =
     return ok()
   ?s.writeStaged()
   writeAtomic(s.dir, SnapshotName, bytes)
+
+proc holds*(s: Store, snap: Snapshot): Result[bool, string] =
+  ## [IMPL-DECISION G1524] The snapshot on the disk has exactly the bytes that `write`
+  ## makes of `snap`; of a store in memory, always.
+  if not s.isPersistent:
+    return ok(true)
+  let
+    wanted = ?encodeSnapshot(snap)
+    found = ?readBounded(s.dir / SnapshotName, MaxStoreBytes)
+  ok(found.isSome and found.get == wanted)
 
 proc close*(s: var Store) =
   ## Releases the lock.

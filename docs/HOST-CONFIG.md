@@ -2259,8 +2259,10 @@ identity, and every configured instance is new.
   [DAEMON.md](https://github.com/logos-co/logosd-nim/blob/master/docs/DAEMON.md) §11; DECISIONS G143), and never one a state transfer still owes (its
   replacement's directory missing: the next start of the replacement completes it, once the directory can
   be moved). The tombstone keeps the
-  assignment reserved, so it is never reused. A name in `state_root` starting with `+` is the
-  Runtime's (an unfinished copy or purge) and is removed at the next start. A replacement
+  assignment reserved, so it is never reused. The store says that the state was purged, and when
+  (DECISIONS G1524). A name in `state_root` starting with `+` is the
+  Runtime's (an unfinished copy or purge) and is removed at the next start, but for `+purging-<assignment>`
+  while the store does not have that purge: it was not made, and the directory gets its name back. A replacement
   instance gets a retired or replaced instance's state only through `state_transfers` (below).
 - **Bounds.** At most `MaxInstances` (1024) known instances, retained ones included, for
   `create_module`.
@@ -2336,7 +2338,8 @@ removes the file before its initialization.
   Processes a module started on its own are outside this evidence, as for a restart.
 - **Interrupted transfers.** A crash before `b` is written leaves nothing: the transfer record is
   removed at the next start, and so is an unfinished staging directory (every `+transfer-…` and
-  `+purge-…` name in `state_root` that no committed transfer owes is removed, with a diagnostic;
+  `+purge-…` name in `state_root` that no committed transfer owes is removed, with a diagnostic, and
+  every `+purging-…` name is settled as under "Retention" above;
   `+` is outside an assignment's characters, so no instance owns such a name). A crash after it is
   completed at the next start, before anything runs: the directory (or the whole staging copy) is
   renamed and a diagnostic says "completed the state transfer to b". When the rename fails there, the

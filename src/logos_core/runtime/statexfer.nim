@@ -157,7 +157,12 @@ const
   StagingPrefix* = "+transfer-"
     ## [IMPL-DECISION I96] A `copy`'s staging directory in `state_root`. `+` is
     ## outside an assignment's alphabet, so no instance owns such a name.
-  PurgePrefix* = "+purge-" ## part 7c's purge renames a directory to this first
+  PurgePrefix* = "+purge-"
+    ## part 7c's purge of a store without a state renames a directory to this first; the
+    ## name alone says that it goes. So did every purge before G1524
+  PurgingPrefix* = "+purging-"
+    ## [IMPL-DECISION G1524] A purge renames a directory to this and its assignment first.
+    ## It goes once the Runtime's state has the purge; until then it can be put back.
   MaxTransferFiles* = 1_000_000 ## entries (files and directories) one `copy` may hold
   MaxTransferDepth* = 64 ## directory levels below the source's root
   FreeSpaceMargin* = 64'u64 * 1024 * 1024
@@ -187,9 +192,26 @@ func stagingName*(assignment: string): string =
   for i in 0 ..< 16:
     result.add(toHex(int(d[i]), 2).toLowerAscii)
 
+func isAssignment*(s: string): bool =
+  ## The alphabet of a state assignment (`realizer.pathSafe`), so that its directory is
+  ## inside `state_root` and has no reserved name.
+  s.len > 0 and s notin [".", ".."] and
+    s.allCharsInSet({'a' .. 'z', 'A' .. 'Z', '0' .. '9', '.', '_', '-'})
+
+func purgingName*(assignment: string): string =
+  PurgingPrefix & assignment
+
+func purgingOf*(name: string): Opt[string] =
+  ## [G1524] The assignment of a `purgingName`.
+  if name.startsWith(PurgingPrefix):
+    let assignment = name[PurgingPrefix.len .. ^1]
+    if assignment.isAssignment:
+      return Opt.some(assignment)
+  Opt.none(string)
+
 func isReserved*(name: string): bool =
   ## A name in `state_root` only a transfer or a purge makes.
-  name.startsWith(StagingPrefix) or name.startsWith(PurgePrefix)
+  name.startsWith(StagingPrefix) or name.startsWith(PurgePrefix) or name.purgingOf.isSome
 
 func failure(kind: TreeFailureKind, message: string): TreeFailure =
   TreeFailure(kind: kind, message: message)
@@ -792,3 +814,27 @@ else:
 
   proc removeTree*(parent, name: string): Result[void, string] =
     err("not supported on this platform")
+
+# Purge (G1524) ---------------------------------------------------------------------
+
+type PurgeLeft* = enum
+  ## What `settlePurge` did with the directory of an interrupted purge.
+  plRemoved
+  plPutBack
+  plBoth
+    ## nothing: its own name has a directory again, and no one can tell which to keep
+
+proc settlePurge*(
+    stateRoot, assignment: string, isRecorded: bool
+): Result[PurgeLeft, string] =
+  ## [IMPL-DECISION G1524] `purgingName(assignment)` is there: a purge was interrupted. When
+  ## the Runtime's state has it, the directory goes; otherwise nothing was purged, and the
+  ## directory gets its name back.
+  let aside = purgingName(assignment)
+  if isRecorded:
+    ?removeTree(stateRoot, aside)
+    return ok(plRemoved)
+  if entryKind(dirOf(stateRoot, assignment)) != ekMissing:
+    return ok(plBoth)
+  ?moveDir(stateRoot, aside, assignment)
+  ok(plPutBack)

@@ -2510,6 +2510,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   is missing (NOT_READY: the rename is owed). The tombstone keeps reserving the assignment. After
   `move`, the source's directory is gone and `state list` shows where it went (the target's
   transfer record, kept even when the target is retired). The audit store stays 4b-6's (G301).
+- **Amended 2027-01-01 (G1524):** a purge leaves a record, and uses the name `+purging-<assignment>`.
 
 ---
 
@@ -6501,6 +6502,44 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   the move.
 - **Tests:** `test_package_selection`; `test_stateadmin`.
 - **Status:** built 2026-12-31.
+
+### G1524 — A purge leaves a record
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.3 (a retirement preserves the state until its separately
+  authorized disposal); BCP l.395-400. Amends G143 and I96.
+- **What was wrong:** the offline purge of a state wrote nothing. A state that its owner had removed looked like one
+  that was lost. Whoever compares the states that should be there with those that are (a launcher, a backup) had to stop
+  at both.
+- **Decision:** the Runtime's state says that the directory of an assignment was purged, and when. For a retired
+  instance the tombstone has `purged_at`. For a directory that no instance had, there is an entry in a new list,
+  `purged`. The facts that were kept for a move of the state (G1504) go with it: an upgrade from it answers `no-state`.
+  - **Three steps:** the directory gets the name `+purging-<assignment>`; the record is written; the directory is
+    removed. What is found under that name after an interruption goes by the record alone. With one, the rest is
+    removed. Without one nothing was purged, and the directory gets its name back. The next start does that, and so does
+    the next purge of the same state, which then goes on. If the state has a directory again by then, neither touches
+    one of the two, and both say so.
+  - **Who writes:** `stateadmin.nim` writes this one record, under the store's lock and with the engine's own writer.
+    Until now the engine was the only writer of its state. Everything else goes back as it was read, above all
+    `completed_shutdown`: without it the next start would take a clean shutdown for a crash.
+  - **What it does not write:** a file that this build would not write byte for byte as it was read. A field or a format
+    that it does not know fails the open. A state in an earlier form needs one start of the Runtime first, and the purge
+    says so and changes nothing.
+  - **No record** where there was nothing to remove, or where the store has no state yet: a first state is the Runtime's
+    to write, and a store that knows nothing calls nothing missing. Such a purge uses a `+purge-…` name, which always
+    goes at the next start, as before.
+  - **When the record cannot be written,** the directory gets its name back at once and the purge fails. If the new
+    state may already be on the disk, only not for sure, the directory waits for the next start or purge.
+  - **`state list`** shows the kind `purged` with its time, as long as no directory has that name. One that comes back
+    by another hand is shown as what it is. Of an interrupted purge it says what the next start does.
+  - **An entry of the list** goes when an instance takes the name. By assignment only a name can be purged that the
+    configuration does not give to one of its instances, a former name for example.
+- **Limits:**
+  - A purge by an earlier build left no record, and a second purge does not make one.
+  - An earlier build refuses a store with this record, as with G1504's. It does not know `+purging-…` either, and
+    leaves such a directory alone.
+  - A purge does not look at the restart locks of a retired instance (G1430), as before.
+- **Tests:** `test_stateadmin` ("what a purge leaves in the Runtime's state") with a stop after each step, each flush
+  that fails and each power cut; `test_transfer` ("a start after a purge"); `test_store`; `test_package_selection`.
+- **Status:** built 2027-01-01.
 
 ### G1435 — What a start of the Runtime makes goes to the disk as one group
 - **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.3.17 l.3679 ("MUST persist the revision with the corresponding
@@ -24916,6 +24955,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1504 | A retired app instance keeps what a move of its state has to check | IMPL | 6 |
 | G1505 | The state of a retired app instance moves into a new one while the Runtime runs | IMPL | 6 |
 | G1506 | A move that is decided but not in place holds up only its own instance | IMPL | 6 |
+| G1524 | A purge leaves a record | IMPL | 6 |
 | G1527 | A package error's message is a text on one line, whatever bytes an archive holds | IMPL | 9 |
 
 ---
