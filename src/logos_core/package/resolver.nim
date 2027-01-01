@@ -122,11 +122,11 @@ type
     ## most once per source record in one root operation, always with the
     ## resolver input's `trust`.
 
-  RetainedCheck* =
-    proc(p: InstalledPackage): Result[void, string] {.gcsafe, raises: [].}
+  RetainedCheck* = proc(p: InstalledPackage): bool {.gcsafe, raises: [].}
     ## [SPEC PM §11 l.1302-1303] Whether the retained artifact bytes of an
-    ## installed record are present and match their signed digests; the error
-    ## says what is absent or altered. The installed store backs it (5-5).
+    ## installed record are present and match their signed digests. What is
+    ## absent or changed is the operator's log's to say: an answer has no room
+    ## for it (G1455). The installed store backs it (5-5).
 
   InstalledPackage* = object
     ## What resolution reads from one installed package record. An installed
@@ -640,7 +640,7 @@ type
     entries: Table[(string, string), seq[int]] ## by ascending source encoding
     inspected: Table[seq[byte], Inspection]
       ## [IMPL-DECISION G455] the inspections supplied so far, by source encoding
-    retainedAnswers: Table[int, Result[void, string]]
+    retainedAnswers: Table[int, bool]
       ## the retained-bytes answers supplied so far, by installed record
     evals: seq[Eval] ## the completed evaluations, read in place
     evalAt: Table[(string, string), int] ## by identity, the index in `evals`
@@ -1198,10 +1198,14 @@ proc evaluate(r: var Resolver, id: PackageIdentity): Result[int, PackageError] =
         if e.installed notin r.retainedAnswers:
           r.miss = Opt.some(Suspension(kind: suNeedRetained, record: e.installed))
           return err(pending())
-        r.retainedAnswers.getOrDefault(e.installed).isOkOr:
+        if not r.retainedAnswers.getOrDefault(e.installed):
           # [SPEC PM §11 l.1302-1303]
           return err(
-            packageError(pecArtifactIntegrity, "the installed " & $id & ": " & error)
+            packageError(
+              pecArtifactIntegrity,
+              "the installed " & $id &
+                ": its retained artifact bytes are absent or changed",
+            )
           )
         if not r.trust.accepts(p.signer, id.package):
           # [SPEC PM §11 l.1292-1293] [IMPL-DECISION G166] A withdrawn signer.
@@ -2935,11 +2939,11 @@ proc supply*(run: ResolverRun, source: PackageSource, inspection: sink Inspectio
       run.r[].countRead(inspection.inputCount)
     run.r.inspected[k] = inspection
 
-proc supplyRetained*(run: ResolverRun, record: int, answer: Result[void, string]) =
+proc supplyRetained*(run: ResolverRun, record: int, intact: bool) =
   ## The retained-bytes answer for the installed record a `suNeedRetained`
   ## named. Ignored once the run gave its outcome or is being released.
   if not run.steps.isNil:
-    run.r.retainedAnswers[record] = answer
+    run.r.retainedAnswers[record] = intact
 
 func supplied*(run: ResolverRun): int =
   ## The inspections supplied so far.

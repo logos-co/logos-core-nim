@@ -376,6 +376,8 @@ func parseHeader(
       prefix & "/" & name
     else:
       name
+  if not isValidUtf8(path): # before a message holds it
+    return err("a path that is not UTF-8")
   let kind =
     case char(h[156])
     of '0', '\0':
@@ -389,7 +391,7 @@ func parseHeader(
     of 'x', 'g':
       return err("a pax header (G40: none are written or read): " & path)
     else:
-      return err("a special file (type " & $char(h[156]) & "): " & path)
+      return err("a special file (type " & $h[156] & "): " & path)
   if ?textField(h, 157, 100) != "":
     return err("a link name on " & path)
   if ?octalField(h, 108, 8) != 0 or ?octalField(h, 116, 8) != 0:
@@ -822,11 +824,10 @@ type Input = object
     file: File
   isOpen: bool
   buf: seq[byte]
-  path: string
   stop: LgxStop
 
 proc memoryInput(data: openArray[byte], stop: LgxStop): Input =
-  result = Input(size: int64(data.len), stop: stop, path: "the archive")
+  result = Input(size: int64(data.len), stop: stop)
   if data.len > 0:
     result.mem = cast[ptr UncheckedArray[byte]](unsafeAddr data[0])
 
@@ -836,43 +837,37 @@ proc fileInput(path: string, stop: LgxStop): Result[Input, Fault] =
   when defined(posix):
     let fd = posix.open(cstring(path), O_RDONLY or O_NOFOLLOW or O_CLOEXEC)
     if fd < 0:
-      return err(readFault("cannot open the archive " & path & ": " & $strerror(errno)))
+      return err(readFault("cannot open the archive: " & $strerror(errno)))
     var st: Stat
     if fstat(fd, st) != 0:
       let e = errno
       discard posix.close(fd)
-      return err(readFault("cannot stat the archive " & path & ": " & $strerror(e)))
+      return err(readFault("cannot stat the archive: " & $strerror(e)))
     if not S_ISREG(st.st_mode):
       discard posix.close(fd)
-      return err(readFault("the archive " & path & " is not a regular file"))
+      return err(readFault("the archive is not a regular file"))
     ok(
       Input(
         size: int64(st.st_size),
         fd: fd,
         isOpen: true,
         buf: newSeq[byte](PieceBytes),
-        path: path,
         stop: stop,
       )
     )
   else:
     var f: File
     if not open(f, path, fmRead):
-      return err(readFault("cannot open the archive " & path))
+      return err(readFault("cannot open the archive"))
     var size = 0'i64
     try:
       size = getFileSize(f)
     except IOError as e:
       close(f)
-      return err(readFault("cannot size the archive " & path & ": " & e.msg))
+      return err(readFault("cannot size the archive: " & e.msg))
     ok(
       Input(
-        size: size,
-        file: f,
-        isOpen: true,
-        buf: newSeq[byte](PieceBytes),
-        path: path,
-        stop: stop,
+        size: size, file: f, isOpen: true, buf: newSeq[byte](PieceBytes), stop: stop
       )
     )
 
@@ -912,16 +907,14 @@ proc refill(inp: var Input): Result[void, Fault] =
       if n < 0:
         if errno == EINTR:
           continue
-        return err(
-          readFault("cannot read the archive " & inp.path & ": " & $strerror(errno))
-        )
+        return err(readFault("cannot read the archive: " & $strerror(errno)))
     else:
       try:
         n = readBuffer(inp.file, addr inp.buf[got], want - got)
       except IOError as e:
-        return err(readFault("cannot read the archive " & inp.path & ": " & e.msg))
+        return err(readFault("cannot read the archive: " & e.msg))
     if n == 0:
-      return err(readFault("the archive " & inp.path & " ends before its size"))
+      return err(readFault("the archive ends before its size"))
     got += n
   inp.win = cast[ptr UncheckedArray[byte]](addr inp.buf[0])
   inp.len = want
@@ -930,7 +923,7 @@ proc refill(inp: var Input): Result[void, Fault] =
 proc takeByte(inp: var Input): Result[byte, Fault] =
   ?inp.refill()
   if inp.at >= inp.len:
-    return err(readFault("the archive " & inp.path & " ends before its size"))
+    return err(readFault("the archive ends before its size"))
   let b = inp.win[inp.at]
   inc inp.at
   ok(b)
@@ -941,7 +934,7 @@ proc consume(inp: var Input, n: int64, crc: var culong): Result[void, Fault] =
   while left > 0:
     ?inp.refill()
     if inp.at >= inp.len:
-      return err(readFault("the archive " & inp.path & " ends before its size"))
+      return err(readFault("the archive ends before its size"))
     let k = int(min(left, int64(inp.len - inp.at)))
     crc = crc32(crc, cast[ptr uint8](addr inp.win[inp.at]), cuint(k))
     inp.at += k

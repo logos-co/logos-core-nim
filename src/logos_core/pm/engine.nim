@@ -889,7 +889,7 @@ proc refused(e: var Engine, bi: int, reason: string, cmds: var seq[Command]) =
 
   cmds.log(
     "binding " & b.name.escape & ": the route to " & b.instance.escape & " was refused: " &
-      reason.escape
+      reason.quoted
   )
   b.state = rsBackoff
   b.route = ""
@@ -987,7 +987,7 @@ proc onEstablished(e: var Engine, ev: Event, cmds: var seq[Command]) =
     of raRefused:
       cmds.log(
         "binding " & b.name.escape & ": the route could not be renewed: " &
-          ev.reason.escape
+          ev.reason.quoted
       )
       cmds.add(
         Command(kind: cmRelease, binding: b.name, instance: b.instance, route: b.route)
@@ -1266,7 +1266,7 @@ proc advanceRequest(e: var Engine, request: uint64, cmds: var seq[Command]) =
         return
       # [G455] `resolve` (5-3b's and 5-3c's probe) has no installed state, so no
       # record is asked for.
-      d.supplyRetained(s.record, Result[void, string].err("no installed state"))
+      d.supplyRetained(s.record, intact = false)
       continue
     of dsNeed:
       let source = s.source
@@ -1313,7 +1313,11 @@ func fetching(e: Engine, request: uint64): bool =
   false
 
 proc refetchFailed(
-  e: var Engine, request: uint64, reason: string, cmds: var seq[Command]
+  e: var Engine,
+  request: uint64,
+  cause: UnavailableCause,
+  reason: string,
+  cmds: var seq[Command],
 )
 
 proc supplyTo(
@@ -1342,7 +1346,7 @@ proc supplyNone(
   ## `cause` to its operation if that is still running. [G446] An operation that fetched an
   ## evicted archive again fails.
   if request notin e.requests:
-    e.refetchFailed(request, reason, cmds)
+    e.refetchFailed(request, cause, reason, cmds)
     return
   cmds.log(
     "an archive from the binding " & source.storage.escape & " is not available: " &
@@ -1580,13 +1584,7 @@ proc onWorked(e: var Engine, r: sink WorkerResult, cmds: var seq[Command]) =
     if r.failure.len > 0:
       # [IMPL-DECISION G1455] It names the file, below the state directory: the log's.
       cmds.log("an installed package's retained check failed: " & r.failure)
-    d.supplyRetained(
-      r.record,
-      if r.failure.len == 0:
-        Result[void, string].ok()
-      else:
-        Result[void, string].err("its retained artifact bytes are absent or changed"),
-    )
+    d.supplyRetained(r.record, intact = r.failure.len == 0)
     e.advanceRequest(r.request, cmds)
     return
   if r.file notin e.spools:
@@ -2468,7 +2466,9 @@ proc refetch(
   ## source, into the operation's budget; it must have the digest it was judged by.
   let bi = e.index(p.source.get.storage)
   if bi < 0:
-    e.refetchFailed(request, "its source names no configured binding", cmds)
+    e.refetchFailed(
+      request, ucNoStorage, "its source names no configured binding", cmds
+    )
     return
   e.operations.withValue(request, op):
     op.phase = mpRefetching
@@ -2487,7 +2487,11 @@ proc refetch(
   e.enqueue(bi, job, cmds)
 
 proc refetchFailed(
-    e: var Engine, request: uint64, reason: string, cmds: var seq[Command]
+    e: var Engine,
+    request: uint64,
+    cause: UnavailableCause,
+    reason: string,
+    cmds: var seq[Command],
 ) =
   var live = false
   var identity: PackageIdentity
@@ -2498,11 +2502,7 @@ proc refetchFailed(
   if not live:
     return
   cmds.log("an evicted archive could not be fetched again: " & reason)
-  e.fail(
-    request,
-    packageError(pecPackageUnavailable, $identity & ": its archive is not available"),
-    cmds,
-  )
+  e.fail(request, archiveUnavailable($identity, cause), cmds)
 
 proc refetched(
     e: var Engine,
@@ -2531,11 +2531,13 @@ proc refetched(
   if failure.len > 0:
     cmds.log(spoolFailed(failure))
     e.unspool(file, cmds)
-    e.refetchFailed(request, "the archive could not be spooled", cmds)
+    e.refetchFailed(request, ucNotKept, "the archive could not be spooled", cmds)
     return
   if ev.isNone or ev.get.digest != digest:
     e.unspool(file, cmds)
-    e.refetchFailed(request, "fetched again, the archive has another digest", cmds)
+    e.refetchFailed(
+      request, ucChanged, "fetched again, the archive has another digest", cmds
+    )
     return
   let x = ev.get
   e.spools.withValue(file, sp):

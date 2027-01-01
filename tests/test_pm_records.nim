@@ -411,6 +411,13 @@ suite "responses (G450)":
     check cut.len == 512
     check cut == repeat("é", 256)
     check publicMessage(repeat('a', 511) & "é").len == 511
+    # [IMPL-DECISION G1527] Any bytes come out as a text on one line.
+    check publicMessage("a\xffé") == "a\\xff\\xc3\\xa9"
+    check publicMessage("é\r\n\x00\xc2\x85") == "é\\x0d\\x0a\\x00\\xc2\\x85"
+    check publicMessage(publicMessage("\xff\n")) == publicMessage("\xff\n")
+    check errorResult(pecInvalidPackage, "\xff".repeat(300))["error"].validAs(
+      PackageErrorType
+    )
     check errorResult(pecInvalidRequest, long)["error"].validAs(PackageErrorType)
     check errorResult(pecInvalidRequest, long)["error"]["message"].getText.get.len == 512
     var refusals: seq[HandoffError]

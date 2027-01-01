@@ -189,10 +189,15 @@ proc evaluate(r: var Resolver, id: PackageIdentity): Result[Eval, PackageError] 
         )
       )
     else:
-      r.retained(p).isOkOr:
+      if not r.retained(p):
         # [SPEC PM §11 l.1302-1303]
-        return
-          err(packageError(pecArtifactIntegrity, "the installed " & $id & ": " & error))
+        return err(
+          packageError(
+            pecArtifactIntegrity,
+            "the installed " & $id &
+              ": its retained artifact bytes are absent or changed",
+          )
+        )
       if not r.trust.accepts(p.signer, id.package):
         # [SPEC PM §11 l.1292-1293] [IMPL-DECISION G166] A withdrawn signer.
         e.installedError = Opt.some(

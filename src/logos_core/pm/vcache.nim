@@ -193,7 +193,12 @@ proc judgePackage*(
       return (
         Opened(
           inspection: Inspection(kind: ikUnavailable, cause: ucNotKept),
-          failure: error.msg,
+          failure:
+            # The reader's text names no file (PKG-0360): the log's line does.
+            if source.kind == lsFile:
+              source.path & ": " & error.msg
+            else:
+              error.msg,
         ),
         Opt.none(LgxPackage),
       )

@@ -65,10 +65,10 @@ type
       ## [IMPL-DECISION G455] (5-3c-3) the most work it counted between two turn
       ## checks, once it is done
 
-proc noRetained(p: InstalledPackage): Result[void, string] {.gcsafe, raises: [].} =
+proc noRetained(p: InstalledPackage): bool {.gcsafe, raises: [].} =
   ## Never called: the run asks for each answer (`dsRetained`), which the engine has the
   ## worker hash (G448).
-  err("the retained check is asked for, never called")
+  false
 
 proc initDriver*(
     catalog: openArray[CatalogEntry],
@@ -132,9 +132,9 @@ proc supply*(d: Driver, source: PackageSource, inspection: sink Inspection) =
   ## The inspection of a source a `dsNeed` step named, taken, not copied.
   d.run.supply(source, inspection)
 
-proc supplyRetained*(d: Driver, record: int, answer: Result[void, string]) =
+proc supplyRetained*(d: Driver, record: int, intact: bool) =
   ## The retained-bytes answer for the record a `dsRetained` step named.
-  d.run.supplyRetained(record, answer)
+  d.run.supplyRetained(record, intact)
 
 func supplied*(d: Driver): int =
   ## The inspections supplied so far.

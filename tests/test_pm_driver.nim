@@ -173,10 +173,8 @@ suite "resolution driver (G405)":
           catalog: u.catalog,
           limits: MaxResolverLimits,
           inspect: inspect,
-          retained: proc(
-              p: InstalledPackage
-          ): Result[void, string] {.gcsafe, raises: [].} =
-            err("none"),
+          retained: proc(p: InstalledPackage): bool {.gcsafe, raises: [].} =
+            false,
         ),
         r,
         counters,

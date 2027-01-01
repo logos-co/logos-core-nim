@@ -10,6 +10,7 @@ import logos_sdk_common/cbor
 import ../src/logos_core/package/[errors, lgx, manifest, records, resolver]
 import ../src/logos_core/pm/input_types as pm_input_types
 import ./support/[lgxbuild, pmworld]
+from ./support/lgxcorpus import Raw, entriesOf, gz, raw, tar
 
 when defined(posix):
   import std/posix
@@ -736,6 +737,9 @@ when defined(posix) or defined(windows):
         s.objects[bytesOf("mid@1.0.0")] = other
         s.w.serve(s.objects, s.calls)
         check s.resultOf(1).errorCode == "package-unavailable"
+        check s.resultOf(1).errorMessage ==
+          $ident("mid", "1.0.0") & ": its archive is not available: its storage gave " &
+          "another archive than the one that was judged"
         check s.w.logs.anyIt("another digest" in it)
         check s.w.e.snapshot.identities == @[ident("base", "1.0.0")]
         check s.w.e.spooled == 0
@@ -1703,6 +1707,27 @@ suite "no foreign words and no host path in an answer (G1455; PM §14)":
       $ident("app", "1.0.0") &
       ": its archive is not available: it could not be kept on this machine"
     check s.w.logs.anyIt(s.w.spoolDir in it)
+
+  test "[PKG-0360] [IMPL-DECISION G1527] a storage's archive with any bytes in a header: the answer is one that its caller can read":
+    for (flag, name, said) in [
+      ('1', "zz/\xff\xfe", "a path that is not UTF-8"),
+      ('\xff', "zz/a", "a special file (type 255): zz/a"),
+      ('2', "zz/\x1b[2Ja\nb", "a symbolic link: zz/\\x1b[2Ja\\x0ab"),
+    ]:
+      var es = app100.entriesOf
+      var r = raw(name)
+      r.typeflag = flag
+      es.add(r)
+      var s = scene([(entryOf("app", "1.0.0"), gz(tar(es)))])
+      s.submit(1, inspect("app"))
+      s.w.serve(s.objects, s.calls)
+      # As on the wire: what the caller's decoder takes.
+      let answer = decodeCbor(encodeCbor(s.resultOf(1)))
+      checkpoint name.escape
+      check answer.isOk
+      if answer.isOk:
+        check answer.get.errorCode == "invalid-package"
+        check said in answer.get.errorMessage
 
   test "[PKG-0360] [IMPL-DECISION G1455] with no catalog in use the answer says which of the three it is, at every method":
     const

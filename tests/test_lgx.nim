@@ -3,10 +3,11 @@
 ## fields can be set to anything. The builders are in `support/lgxcorpus.nim`
 ## (step 5-5-2b), which `test_lgx_equiv` shares; `gunzip` is the oracle's.
 
-import std/[algorithm, os, sequtils, sets, strutils, tables]
+import std/[algorithm, os, sequtils, sets, strutils, tables, unicode]
 import unittest2
 import logos_sdk_common/base/hex
 import logos_sdk_common/cbor
+import logos_sdk_common/cbor/utf8
 import logos_sdk_common/crypto/blake3
 import logos_sdk_common/iface/accept
 from logos_sdk_common/iface/surface import schemaCommitment
@@ -123,6 +124,35 @@ suite "pkg.lgx: archive rules (PM §7.1, §8)":
             es[es.indexOf("variants/linux-x86_64/lib/libbeta.so")].typeflag = f
         )
       ) == "invalid-package"
+
+  test "[PKG-0360] [IMPL-DECISION G1527] whatever bytes an entry's header holds, the refusal's message is a text on one line":
+    let good = entriesOf(pack())
+
+    proc refusal(flag: char, name: string): string =
+      ## The message for an archive whose only fault is a last entry of this kind and name.
+      var last = raw(name, data = b("x"))
+      last.typeflag = flag
+      let opened =
+        openLgx(gz(tar(good & last)), trust, linuxHost, DefaultLgxLimits, PathRules())
+      check opened.isErr
+      if opened.isErr:
+        check $opened.error.code == "invalid-package"
+        result = opened.error.msg
+
+    for flag in ['0', '1', '2', '5', 'x', 'L', '\n', '\x1b', '\xff']:
+      for name in [
+        "zz/\xff", "zz/a\nb", "zz/\x1b[2J", "zz/\x7f", "zz/\xc2\x9b2J", "zz/a\xe2\x80"
+      ]:
+        let msg = refusal(flag, name)
+        checkpoint "type " & $ord(flag) & ", " & name.escape & ": " & msg.escape
+        check msg.len > 0
+        check isValidUtf8(msg)
+        for c in msg.toRunes:
+          check int(c) >= 0x20 and int(c) notin 0x7f .. 0x9f
+    check refusal('1', "zz/\xff") == "a path that is not UTF-8"
+    check refusal('1', "zz/a\nb") == "a hard link: zz/a\\x0ab"
+    check refusal('\xff', "zz/a") == "a special file (type 255): zz/a"
+    check refusal('1', "zz/café") == "a hard link: zz/café"
 
   test "[PKG-0199] [PKG-0200] paths are relative UTF-8 NFC with no empty, ., .. segments, backslash or NUL":
     for p in [

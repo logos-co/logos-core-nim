@@ -216,8 +216,8 @@ proc inputOf*(s: Shape, limits: ResolverLimits): ResolverInput =
         source: PackageSource, trust: TrustInput
     ): Inspection {.gcsafe, raises: [].} =
       held(values(source, trust), check),
-    retained: proc(p: InstalledPackage): Result[void, string] {.gcsafe, raises: [].} =
-      ok(),
+    retained: proc(p: InstalledPackage): bool {.gcsafe, raises: [].} =
+      true,
   )
 
 proc lift*(n, v: int): Shape =
@@ -380,7 +380,7 @@ proc driveShape*(
         ),
       )
     of dsRetained:
-      d.supplyRetained(st.record, Result[void, string].ok())
+      d.supplyRetained(st.record, intact = true)
     of dsTurn:
       discard
     of dsDone:

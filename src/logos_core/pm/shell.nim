@@ -288,7 +288,8 @@ proc releaseIfIdle(s: Shell, l: Link) =
     let r = s.routeSet.release(l.handle)
     if r.isErr:
       s.say(
-        "a replaced route of " & l.binding & " was not released: " & reasonOf(r.error)
+        "a replaced route of " & l.binding & " was not released: " &
+          quotedReason(r.error)
       )
     l.handle = nil
 
@@ -961,7 +962,7 @@ proc closeShell*(s: Shell): Future[void] {.async: (raises: []).} =
     l.retiring = true
   let r = s.routeSet.close()
   if r.isErr:
-    s.say("the route set was not closed cleanly: " & reasonOf(r.error))
+    s.say("the route set was not closed cleanly: " & quotedReason(r.error))
   s.routeSet = nil
   s.links.clear()
   s.retired.setLen(0)

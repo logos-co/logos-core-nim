@@ -196,17 +196,12 @@ proc inspector(u: Universe): Inspector =
   resolverInspector(u.valueInspector)
 
 proc retained(u: Universe): RetainedCheck =
-  result = proc(p: InstalledPackage): Result[void, string] {.gcsafe, raises: [].} =
+  result = proc(p: InstalledPackage): bool {.gcsafe, raises: [].} =
     u.checked.add($p.identity)
-    if $p.identity in u.altered:
-      err("test: a retained artifact is altered")
-    else:
-      ok()
+    $p.identity notin u.altered
 
-let intact: RetainedCheck = proc(
-    p: InstalledPackage
-): Result[void, string] {.gcsafe, raises: [].} =
-  ok()
+let intact: RetainedCheck = proc(p: InstalledPackage): bool {.gcsafe, raises: [].} =
+  true
 
 proc limits(
     names = 100, depth = 100, candidates = 100, attempts = 10_000
@@ -2344,7 +2339,7 @@ suite "pkg.resolver: an inspection's encodings (G482)":
             check run.heldContractsForTests(r) == 3000 # supplied, not walked yet
             supplied = true
         of suNeedRetained:
-          run.supplyRetained(s.record, Result[void, string].ok())
+          run.supplyRetained(s.record, intact = true)
         of suTurn:
           # Within R's walk: its numbers are not done, and its inspection holds none.
           if supplied and run.numbered.records == 0 and run.numbered.contracts > 0:

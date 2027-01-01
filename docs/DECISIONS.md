@@ -12278,10 +12278,13 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
     nobody knows that: a fetching module may name its list of certificates, which is a host path, or the address that it
     reached. This answer and the one for an object over its bound also had our own limits in them.
 - **Decision:**
-  - **An archive that is not available has a cause and no text** (`UnavailableCause`, six of them, each a sentence of
+  - **An archive that is not available has a cause and no text** (`UnavailableCause`, seven of them, each a sentence of
     ours that names a kind and no value). The type has no room for a text, so none can come back by mistake. The answer
-    is "ID: its archive is not available: CAUSE", and "the root source: …" for a supplied source.
-  - **The retained check** answers "the installed ID: its retained artifact bytes are absent or changed".
+    is "ID: its archive is not available: CAUSE", and "the root source: …" for a supplied source. An archive that was
+    fetched again during an install has its cause too: another one than was judged, for example.
+  - **The retained check** answers "the installed ID: its retained artifact bytes are absent or changed". It is a yes
+    or a no to the resolver, so it has no room for a text either.
+  - **The archive's reader names no file.** Who gave it the file adds the path to the log's line.
   - **The operator's log has the whole reason,** in a line of its own where the reason comes up. A provider's words are
     cut to 256 bytes, on one line and quoted there. `unavailable` has its `detail` there as well, which was lost before,
     for an archive and for the catalog.
@@ -12292,6 +12295,25 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   certificates", so that a person can be told that one apart. It changes a contract.
 - **Status:** built. `tests/test_pm_install.nim`, suite "no foreign words and no host path in an answer", and the case
   of the retained check; `tests/test_pm_fetch.nim`.
+
+### G1527 — A package error's message is a text on one line, whatever bytes an archive holds
+- **Kind:** IMPL, a cure · **Specs** (`91b1e4cd`): PM §14 l.1519 (an error message is diagnostic text only), PKG-0360,
+  PKG-0200; INTERFACE (a `tstr` is UTF-8). Beside G450 and G1455.
+- **What was wrong:** the reader put an entry's name, and the byte for its kind, into the refusal's message before it
+  had checked that the name is UTF-8. Nothing on the way out looked. So a storage whose archive has such a header got
+  an answer that its caller's decoder refuses, where `invalid-package` was due. A header is read before anything of
+  the archive is verified, so any storage could do this. A case shows it on the code before.
+- **Decision:**
+  - **The reader checks the name first.** What is not UTF-8 is refused as that, without the name. An unknown kind is
+    given as a number.
+  - **A message is made printable** (`printable`), where a package error is made and again where an answer is
+    (`publicMessage`): a control character becomes `\xNN`, and so does every byte above 7F when the whole is not
+    UTF-8. The second place covers messages of later code. Escaping twice changes nothing.
+- **Why control characters too:** a name that is valid UTF-8 may hold a line break or an escape sequence. It would
+  break a line of the log, or act on the terminal of whoever shows the message.
+- **Tests:** `test_lgx` (each kind of entry with six such names), `test_pm_install` (the whole way, with the answer
+  decoded as its caller does), `test_pm_records`.
+- **Status:** built 2027-01-01.
 
 ## 10. logosctl, logosd and the session
 
@@ -24667,6 +24689,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1528 | On Windows the Runtime survives a remote process that ends with an error code | IMPL | 6 |
 | G1530 | A long queue to a remote process does not hold up the others | IMPL | 6 |
 | G1503 | Core is compiled with ORC only | IMPL (decided by the owner) | 6 |
+| G1527 | A package error's message is a text on one line, whatever bytes an archive holds | IMPL | 9 |
 
 ---
 
