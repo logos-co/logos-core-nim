@@ -247,8 +247,17 @@ proc listState*(storeDir, stateRoot: string): Result[seq[StateEntry], StateError
       if n.purgingOf.isSome:
         let assignment = n.purgingOf.get
         at(n).origin =
-          "from " & assignment & ", an interrupted purge: the next start " &
-          (if o.purgedAt(assignment).isSome: "removes it" else: "puts it back")
+          "from " & assignment & ", an interrupted purge: the next start " & (
+            if o.purgedAt(assignment).isSome:
+              "removes it"
+            elif entryKind(dirOf(stateRoot, assignment)) != ekMissing:
+              "leaves it, since " & assignment &
+                " has a directory again: remove the one that is not needed"
+            else:
+              "puts it back"
+          )
+      elif n.startsWith(PurgePrefix):
+        at(n).origin = "an interrupted purge: the next start removes it"
     else:
       at(n).name = n # a directory no instance names: `none`
   for target, r in o.xfers:
@@ -496,8 +505,9 @@ proc takeBack(stateRoot, name, aside, why: string): StateError =
       if entryKind(dirOf(stateRoot, aside)) != ekMissing:
         return stateError(
           ecModule,
-          why & "; nothing was purged, and the next start puts " &
-            dirOf(stateRoot, aside) & " back to its name: " & error,
+          why & "; nothing was purged, but the directory has the name " &
+            dirOf(stateRoot, aside) & " now: " & error &
+            ". The list of the states says what the next start does with it",
         )
   stateError(ecModule, why & "; nothing was purged")
 

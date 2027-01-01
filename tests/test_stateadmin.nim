@@ -550,6 +550,9 @@ when defined(posix) or defined(windows):
       check base.purge("r-state").isErr
       stopPurgeForTests(0)
       fill(stateOf(base, "r-state"), [("data", "another")])
+      check base.entry(purgingName("r-state")).origin ==
+        "from r-state, an interrupted purge: the next start leaves it, since r-state " &
+        "has a directory again: remove the one that is not needed"
       let again = base.purge("r-state")
       check again.isErr and again.error.code == ecInvalidParams
       check "is there again" in again.error.message

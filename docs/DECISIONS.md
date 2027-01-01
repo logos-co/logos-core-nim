@@ -6516,7 +6516,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     removed. What is found under that name after an interruption goes by the record alone. With one, the rest is
     removed. Without one nothing was purged, and the directory gets its name back. The next start does that, and so does
     the next purge of the same state, which then goes on. If the state has a directory again by then, neither touches
-    one of the two, and both say so.
+    one of the two, and both say so, and `state list` too. A name that was purged before has that purge's record: so a
+    second purge of it that is interrupted is always finished.
   - **Who writes:** `stateadmin.nim` writes this one record, under the store's lock and with the engine's own writer.
     Until now the engine was the only writer of its state. Everything else goes back as it was read, above all
     `completed_shutdown`: without it the next start would take a clean shutdown for a crash.
