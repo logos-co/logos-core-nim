@@ -5,8 +5,10 @@
 ## is `test_authority_module`.
 
 import
-  std/
-    [algorithm, atomics, monotimes, os, random, sequtils, sets, strutils, tables, times]
+  std/[
+    algorithm, atomics, math, monotimes, os, random, sequtils, sets, strutils, tables,
+    times,
+  ]
 when defined(windows):
   from ../src/logos_core/transport/io/sock import winProtectPath
 import unittest2
@@ -3940,6 +3942,23 @@ suite "cap.writer: no decision waits for the disk (G1526)":
       now.after = notedDiskForTests().len
       marks.add(now)
 
+    proc isFloorAhead(e: Env): bool =
+      ## Its floor is on the disk, and nothing from there on.
+      if not fileExists(e.dir / MetaName):
+        return false
+      let floor = e.meta().audit_floor
+      if floor == 0:
+        return false
+      for name in walkDir(e.dir / AuditDir, relative = true):
+        if not name.path.endsWith(".cbor"):
+          continue # what a cut left of a write; an open removes it
+        let
+          data = readFile(e.dir / AuditDir / name.path)
+          s = decode(LcnAsSegment, data.toOpenArrayByte(0, data.high)).get
+        if s.admissions == 0 and s.first >= floor:
+          return false
+      true
+
     proc flushed() =
       e.a.flushAudit()
       now.top = max(e.numbers().toSeq)
@@ -3952,9 +3971,14 @@ suite "cap.writer: no decision waits for the disk (G1526)":
     let g = e.issue("m-b", "m-c", @[callM1()]).grantOf.grant_id
     now.active = @[g]
     mark()
-    evaluations(600)
     for n in 1 .. 20:
       doAssert e.admit(n).decisionOf.allowed
+    # To the last record of a segment: what comes after the flush is in the next one, and
+    # no other record has a number as high as its floor.
+    e.a.flushAudit()
+    evaluations(
+      512 - e.segments().filterIt(it.admissions == 0).mapIt(it.records.len).sum
+    )
     flushed()
     evaluations(700) # a floor that goes ahead of the segment it names
     check eventually(
@@ -3982,6 +4006,7 @@ suite "cap.writer: no decision waits for the disk (G1526)":
       rng = initRand(1526)
       cuts = 0
       opened = 0
+      ahead = 0
     let at = freshDir()
     for i in 0 .. ops.len:
       if i > 0:
@@ -3992,12 +4017,15 @@ suite "cap.writer: no decision waits for the disk (G1526)":
           must = m
       for image in disk.images(rng):
         inc cuts
+        image.putUnder(at)
+        let isAhead = Env(dir: at).isFloorAhead
+        if isAhead:
+          inc ahead
         # The thread sanitizer and its like make an open dear.
-        if Slow > 1 and cuts mod 5 != 0:
+        if Slow > 1 and cuts mod 5 != 0 and not isAhead:
           continue
         inc opened
         checkpoint "image " & $cuts & ", after " & $i & " of " & $ops.len & " operations"
-        image.putUnder(at)
         var c = open(p, limits, dir = at)
         check c.a.policyRevision >= must.revision
         for id in must.active:
@@ -4010,7 +4038,9 @@ suite "cap.writer: no decision waits for the disk (G1526)":
         # than all before it, and only what is below a floor is gone.
         c.a.flushAudit()
         let before = c.numbers()
-        check must.top == 0 or max(before.toSeq) >= must.top
+        # The last one is there, or it was let go: it is below the floor.
+        check must.top == 0 or must.top < c.meta().audit_floor or
+          max(before.toSeq) >= must.top
         check c.evaluate("m-a", @[callM1()]).decisionOf.allowed
         c.reopen(p, limits)
         c.a.flushAudit()
@@ -4018,12 +4048,16 @@ suite "cap.writer: no decision waits for the disk (G1526)":
         let fresh = (after - before).toSeq
         check fresh.len == 1
         check before.len == 0 or fresh[0] > max(before.toSeq)
+        check must.top == 0 or fresh[0] > must.top
         let m = c.meta()
         for x in before - after:
           check x < max(m.audit_floor, m.admission_floor.get(0))
         c.close()
-    echo "  ", cuts, " images, ", opened, " opened, of ", ops.len, " operations"
-    check opened > 50
+    echo "  ",
+      cuts, " images, ", opened, " opened, of ", ops.len,
+      " operations; the floor ahead: ", ahead
+    check cuts > 50 and opened >= cuts div 5
+    check ahead > 0
     removeDir(at)
 
   test "[IMPL-DECISION G1526] the operator reads once that the disk stands still, and once that it answers again":
