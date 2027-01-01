@@ -36,9 +36,10 @@ credential), §6c (durable disables) and §10 (remote surfaces).
   and their enrollment records, under one revision with its own continuity mark. It is apart from the
   package trust file, and its records are RUNTIME's published `logos.runtime_trust` schema (`D33`)
   unchanged.
-- **Trust updates** (owner decision B3; `D33`). Under `logosd`, every `logosctl remote …` command that
-  writes holds the session lock and is refused while logosd runs, so CLI trust changes apply at the next
-  start. At the `liblogos_runtime` seam, hosts can also push a higher-revision trust snapshot live via
+- **Trust updates** (owner decision B3; `D33`). While `logosd` runs, `logosctl remote trust anchor`,
+  `enroll` and `import`, and `logosctl reload-remote-trust FILE`, go through it and apply at once. `init`,
+  `reestablish`, and any of them with `--offline`, hold the session lock, are refused while logosd runs, and
+  apply at its next start. At the `liblogos_runtime` seam, hosts push a higher-revision trust snapshot live via
   `runtimeUpdateRemoteTrust` (`host.nim`), which immediately closes active connections and associations
   whose peer enrollment or Open Admission trust was revoked or invalidated. The routes to and from a Runtime
   that is not trusted any more are revoked, and stay so when the trust comes back (G1457). When

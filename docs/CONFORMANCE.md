@@ -2292,7 +2292,7 @@ the mirrors. The flake check `oracle-selftest` cross-checks the vectors with ind
 
 ## Spec revision `91b1e4cd` and provisional spec overlay (`D32` — `shared-module-host`, `D33`)
 
-On `master` (`v0.7.0-rc`), `logos-sdk-common` pins `logos-lips` `draft/logos-core-module-specs` at
+On `master` (`v0.7.0`), `logos-sdk-common` pins `logos-lips` `draft/logos-core-module-specs` at
 `91b1e4cd` (`DECISIONS D33`, `I226`, `I252`) and applies the rebased `spec/overlay/shared-module-host.patch`
 (`DECISIONS D32`, `I223`). `spectrace sync` assigns overlay-only unit IDs (`*-A001`..`*-A022`; 41 overlay
 units across `BCP`, `CAP`, `LDR`, `RUN`, `TRN`, retiring `TRN-0184` in favor of `TRN-A001`), and every

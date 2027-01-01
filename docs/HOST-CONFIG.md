@@ -1087,7 +1087,7 @@ error at `create`.
 
 ### `host_groups`
 
-[AMEND LOADER §6.1, RUNTIME §5.3; DECISIONS D32, G1300–G1306, I223] Optional array of protected host-group definitions (`lcn.app_host_group`) that allow multiple admitted `hosted_dynamic` module instances to share one Module Host process in `placement: "process"` on POSIX (Linux and macOS; refused on Windows until Phase 6).
+[AMEND LOADER §6.1, RUNTIME §5.3; DECISIONS D32, G1300–G1306, I223] Optional array of protected host-group definitions (`lcn.app_host_group`) that allow multiple admitted `hosted_dynamic` module instances to share one Module Host process in `placement: "process"` on Linux, macOS and Windows.
 
 | Field | Meaning |
 |---|---|
