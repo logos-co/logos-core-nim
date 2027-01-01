@@ -181,7 +181,8 @@ proc makeByHand(workDir, lock: string) =
       when defined(windows):
         quoteShellCommand(["powershell", "-NoProfile", "-Command", command])
       else:
-        "umask 022; " & command
+        # The PATH of a process in the iOS Simulator has no folder with `mkdir`.
+        "PATH=\"$PATH:/usr/bin:/bin\"; umask 022; " & command
     )
     doAssert code == 0, command & ": " & output
 
