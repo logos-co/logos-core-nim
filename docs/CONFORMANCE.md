@@ -2073,6 +2073,11 @@ The hooks so far (markers `host`, `host_endpoint`, `engine`, `plumbing`, `sideta
   it is exposed, and `ownedForTests` counts the realizations whose ownership was stored first.
   `durable.refuseWritesForTests` makes writes fail, from a given one on. `test_persist`,
   `test_runtime_authority` and `test_host_groups` call them.
+- The disk (DECISIONS G1435): `durable.refuseFlushesForTests` makes flushes fail, from a given one on,
+  `setFlushDelayForTests` slows each, and `flushesForTests` counts them. Between two calls of
+  `durable.noteDiskForTests`, each operation on a durable file is noted, also those of the restart locks and
+  of a moved state directory; `notedDiskForTests` gives the list. `tests/support/powercut.nim` builds from it
+  what a power cut may leave. `test_transfer`, `test_store` and `test_persist` call them.
 
 - `remotesrc` (DECISIONS G573): `closesOpenForTests` counts `closeAtTarget`'s calls still
   without an outcome. The refresh cap and the open's bound, test hooks until G1200, are the host

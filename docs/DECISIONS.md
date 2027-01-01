@@ -6502,6 +6502,72 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_package_selection`; `test_stateadmin`.
 - **Status:** built 2026-12-31.
 
+### G1435 — What a start of the Runtime makes goes to the disk as one group
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.3.17 l.3725 ("MUST persist the revision with the corresponding
+  state before exposing the change"), l.3770 · **Amends** G1431, I96 · **Decided by the owner** (2026-12-30): "3 yes".
+- **What was wrong:** a start after an update makes new instances. Each has up to three small files beside the state
+  file: its configuration (`cfg`), its permission settings (`prm`) and, when a state moves, the record of it (`xfer`).
+  Each file was flushed by itself, twice, and each moved state had a state write and a flush of its own. The first
+  start after an update of a desktop session with 14 modules made 55 flushes before anything could run. And when the
+  second of two moves was refused, the first one stayed: its source was retired, though the start had failed.
+- **Decision:** the instances that one bootstrap makes, and the moves of their states, are one group.
+  1. Each new instance is checked and made in memory, its restart lock is made, and its records are kept in memory.
+     Each record gets its temporary name at once, empty. A copied state is staged and flushed as before.
+  2. The records are written and flushed: first the bytes of all, then all names, then the directories: the store's,
+     that of the restart locks, and its parent. A start that was killed may have made the directory of the locks and
+     not come to its flush, so the parent is flushed each time.
+  3. **One state write** makes all the new instances and retires all sources. This is the commit.
+  4. The moved directories are renamed, with one flush of the state root.
+- **All or none.** A refusal at any instance or move leaves the store as it was. This replaces the sentence of G1431 "If
+  one of the instances is refused, those before it are written and stay, as before": now none is made. Only a changed
+  configuration of an instance that was there before stays changed. It is written before the group, as it was.
+- **The state file stays the only mark that counts.** A record of an instance that it does not name is removed at the
+  next open. So a half set is never read as a whole one. Two orders carry this, and each has a test:
+  - *Bytes before names,* since a record that cannot be read refuses the whole store.
+  - *Names and locks before the state,* since a named instance without its configuration refuses the start, and one
+    without its restart lock counts as lost (G1427).
+- **Where the rule sits:** `Store.write`, the one place that writes the state file after the open. What was gathered is
+  flushed there first, and if that fails no state is written. No caller can get around it.
+- **After a flush that failed** no file is flushed a second time, since the system may have dropped the bytes. The
+  temporary files go, and the next try writes new ones from memory.
+- **One flush for several files** is used on APFS only. `fcntl(2)` says of `F_FULLFSYNC`: "data that had been fsync'd on
+  the same device before is guaranteed to be persisted when this call returns". So each file gets `fsync` and the last
+  one the full flush, before the first rename. A file on another device, or on another file system, gets its own. Linux
+  has `fsync` for each file: `syncfs` would also wait for what every other program has written. Windows is as before.
+- **The empty temporary names have a reader.** A program that starts the Runtime may go by the changes in the store's
+  directory to see that a long start goes on, and give up when nothing changes. So they must come one by one.
+- **The moves:** each rename follows from the change that the state write made, whoever caused that write. One that
+  fails refuses the start as before, but the others are made, and the next start makes what is missing.
+- **Also:** the removal of records that nothing names takes one flush for all of them; `state list` calls a source
+  "moved" only when the state names the target; the undo of a retirement puts back its own instance only, in its old
+  place in the inventory.
+- **Format:** none is new. An older build reads every state that this leaves.
+- **Unchanged:** an instance that `create_module` makes, a changed configuration or permission setting, and the Module
+  Loader's own records.
+- **Limit:** a start that only changes configurations gains nothing.
+- **Measured:** a start of the Runtime that moves the states of three instances and makes three more, each with a
+  configuration, permission settings and a restart lock, with the start of the orchestration instance. Medians of two
+  times 15 runs on macOS and 25 on Linux, before and after:
+
+  | Disk | Before | Now |
+  |---|---|---|
+  | macOS, internal | 0.31 s | 0.05 s |
+  | macOS, a slow disk image | 1.4 s | 0.24 s |
+  | Linux, NVMe | 0.025 s | 0.011 s |
+  | the same, each flush 45 ms longer | 2.6 s | 1.1 s |
+
+  It took 57 flushes, and takes 11 on APFS and 25 on Linux. With one state moved and one new instance: 23 before, now
+  11 and 15.
+- **Tests:**
+  - `test_transfer`, the suite of this row: each file operation of a start is noted, and for each moment the test builds
+    what a power cut may leave, with what was not flushed there or not. In each the store is whole, in the old state or
+    the new one, and every named instance has its records and its lock. A part of them is started again and ends like a
+    start without a cut. Also a write and a flush that fail at each point; a refused last instance; the number of
+    flushes.
+  - `test_store`: staged records are found as if they were written. `test_persist`: a refused instance leaves none.
+    `test_stateadmin`: the record of a move that was never decided.
+- **Status:** built 2027-01-01.
+
 ### G1420 — One file says what an app's bridge module needs
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME Appendix A.1, l.4283 (an application's code runs as an admitted
   module instance). **In:** logos-sdk-common, `lcn-common bridge`.
@@ -8035,7 +8101,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   (I82). One write that fails refuses all requests that share it, where before the next one had a write of its own.
 - **`bootstrap`** makes and updates all configured instances with one write. If it fails, none is made and the bootstrap
   is refused. Before, those made until then stayed. If one of the instances is refused, those before it are written and
-  stay, as before. They count as configured, and one as the orchestration instance, only once they are written.
+  stay, as before (**no longer since G1435: none is made**). They count as configured, and one as the orchestration
+  instance, only once they are written.
 - **The lock of an instance's own Module Host** is noted with the attempt that starts it, no longer in a write of its
   own. So who cleans up after a realization is on the disk before the realization is requested (l.3945), as before.
 - **Members of one host group** are accepted one per write, since each is judged by the members before it.
@@ -24733,6 +24800,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1432 | A module that is stopped while it starts does not end its group's Module Host | IMPL | 10 |
 | G1433 | What a remote process sends right before it ends is recorded | IMPL | 10 |
 | G1434 | A decision that waited for another one is used only if it still holds | IMPL | 7 |
+| G1435 | What a start of the Runtime makes goes to the disk as one group | IMPL | 6 |
 | G1436 | A stopped start has 2 s to end, and a host gets no order before its first messages | IMPL | 10 |
 | G1437 | What is said about a start that a stop has cut, and room for its host's end | IMPL | 10 |
 | G1438 | The guide for a standalone app uses the generated bridge, and its server is a program of its own | IMPL | 6 |

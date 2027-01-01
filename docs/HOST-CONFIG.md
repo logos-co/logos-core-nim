@@ -2277,13 +2277,16 @@ Runtime Control method moves state.
 At the next `start`, before the orchestration instance or anything else starts (DECISIONS I96):
 
 1. Every entry is checked, and a refused one fails the start with nothing changed (table below).
-2. For each entry, in order: for `copy`, `state_root/<a's assignment>` is copied into a staging
-   directory `state_root/+transfer-<hash of b's assignment>` and flushed; `b`'s transfer record is
-   written; then one write creates `b` (`unloaded`, intent `uninitialized`, its own assignment) and
-   retires `a` if it is still known (RUNTIME l.3413: the deployment's stop; its intent ends with it);
-   then `state_root/<a's assignment>` (`move`) or the staging directory (`copy`) is renamed to
-   `state_root/<b's assignment>` and `state_root` flushed. A diagnostic says "state transfer: a
-   (a-state) to b (b-state), move", or "…, copy, N bytes in K files".
+2. For `copy`, `state_root/<a's assignment>` is copied into a staging directory
+   `state_root/+transfer-<hash of b's assignment>` and flushed. The transfer records are written. Then one
+   write creates every `b` (`unloaded`, intent `uninitialized`, its own assignment), with the other new
+   instances of the configuration, and retires every `a` that is still known (RUNTIME l.3413: the
+   deployment's stop; its intent ends with it). So all entries take effect or none (DECISIONS G1435): a
+   start that is refused or cut off before it leaves every `a` as it was. Then, for each entry,
+   `state_root/<a's assignment>` (`move`) or the staging directory (`copy`) is renamed to
+   `state_root/<b's assignment>`, and `state_root` is flushed. A rename that fails refuses the start, and the
+   next start makes it. A diagnostic says "state transfer: a (a-state) to b (b-state), move", or "…, copy,
+   N bytes in K files".
 3. `b` starts only the ordinary way (the orchestration module or a Runtime Control `start_module`;
    the bootstrap itself when `b` is the orchestration instance), with its own authorization,
    initialization and readiness (RUNTIME l.3418).
