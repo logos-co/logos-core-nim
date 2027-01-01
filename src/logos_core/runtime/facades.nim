@@ -63,6 +63,7 @@ type
     procRun*: uint64
     configGen*: uint64
     stops*: uint64 ## the accepted `stop_module` requests
+    stoppedAt*: uint64 ## [G1520] the place by arrival of the latest of them
     reflected*: ReflectedState
     seenState*: ModuleState
     seenFailure*: Opt[FacadeFailure]

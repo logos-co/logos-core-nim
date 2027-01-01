@@ -6503,6 +6503,34 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_package_selection`; `test_stateadmin`.
 - **Status:** built 2026-12-31.
 
+### G1520 — A stop ends the start that came before it and still waits
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.1 (l.1743, l.1748, l.1751, l.1755-1758)
+- **What was wrong:** a `start_module` of a module waits until the Capability Authority has allowed the call. A stop of
+  the same instance by somebody else was admitted meanwhile and answered `unloaded`. When the allow came, the start went
+  on, and the module ran though the stop had come later. The stop's caller could not see that a start waited.
+- **Decision:** the Runtime numbers the requests as they come. A start whose instance was stopped, while it waited, by a
+  request that came later counts as the earlier of the two, and the stop ended it. It changes nothing and answers the
+  instance's state as it is, as a start does since I85 that a stop found waiting for its execution decision.
+  - **A stop that came before the start** does not end it, also if the stop waited and was admitted while the start
+    waited for its decision.
+  - **The order:** both requests overlap, so either order is allowed (l.1743). In this one the start was there first. So
+    it may answer OK with `stopping`. NOT_READY is for a start that comes while the instance is `stopping` (l.1758).
+  - **Also when the stop changed nothing,** since the instance was `unloaded` and nobody had asked for it: a stop ends a
+    request in every state (l.1755). And also for a start that names a revision: the revision guards against a mismatch,
+    and here nothing mismatches (l.1748). If the stop did change the revision, such a start is stale as before.
+  - **A start that is refused** is NOT_AUTHORISED as before, and learns nothing of the stop.
+  - **Only a stop that somebody asked for** counts: not the end of an authorization, a shutdown or a changed definition,
+    and not a withdrawal (G1499). That one is for a request that nobody works on, and a start that waits is a new one.
+- **A facade's start** was ended only by a stop that was accepted once the start was (G697). Now a later stop ends it
+  also while it waits for its decision. It answers NOT_READY, as it does in the other case: the state it would show is
+  that of another Runtime.
+- **Nothing to do for** a recovery, which has to name its revision, a retirement, after which the identifier never comes
+  back, and the host's own start, which waits for its turn only and has its place before the stop.
+- **Tests:** `test_runtime_authority` ([IMPL-DECISION G1520]): a start whose decision waits, of an instance that runs or
+  does not, with a revision or without, then allowed or refused; the start after that; and a withdrawal.
+  `test_remote_facades`: the same for a facade.
+- **Status:** built 2027-01-01.
+
 ### G1524 — A purge leaves a record
 - **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.3 (a retirement preserves the state until its separately
   authorized disposal); BCP l.395-400. Amends G143 and I96.
@@ -25001,6 +25029,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1504 | A retired app instance keeps what a move of its state has to check | IMPL | 6 |
 | G1505 | The state of a retired app instance moves into a new one while the Runtime runs | IMPL | 6 |
 | G1506 | A move that is decided but not in place holds up only its own instance | IMPL | 6 |
+| G1520 | A stop ends the start that came before it and still waits | IMPL | 6 |
 | G1524 | A purge leaves a record | IMPL | 6 |
 | G1526 | The authority writes on a thread of its own, and no decision waits for an audit record | IMPL | 7 |
 | G1527 | A package error's message is a text on one line, whatever bytes an archive holds | IMPL | 9 |

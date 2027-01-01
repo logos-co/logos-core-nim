@@ -349,6 +349,8 @@ type
     current: string ## the token of the realization that is current
     provider: bool
     keepIntent: bool ## the stop in progress is a shutdown stop
+    stoppedAt: uint64
+      ## [G1520] `OpCtx.came` of the latest stop that was asked for and admitted
     stopWaiters: seq[StopWaiter]
     stopDeadline: Opt[MonoTime]
       ## [G61] while `stopping` after an explicit stop: when its cleanup failure
@@ -616,6 +618,7 @@ type
     passes: int
     waited: Table[string, int]
       ## by route: the re-authorization it waited for (`routeAuthorized`)
+    came: uint64 ## [G1520] its place among all requests, by arrival
 
   Then = proc(answers: seq[AuthzAnswer]) {.closure, gcsafe, raises: [].}
   Abort = proc() {.closure, gcsafe, raises: [].}
@@ -848,6 +851,7 @@ type
     authorizer: Authorizer
     instances: OrderedTable[string, Inst]
     places: uint64 ## [G1435] the latest `Inst.place`
+    arrivals: uint64 ## [G1520] the latest `OpCtx.came`
     attempts: Table[int, Attempt] ## by job id (bind and init jobs)
     teardowns: Table[int, Inst] ## by job id (destroy jobs)
     applies: Table[int, Inst] ## [I87] by job id (apply jobs)
@@ -7466,6 +7470,9 @@ proc start(st: State, q: Request) {.gcsafe.} =
   ## l.1826-1833] The target and the revision (`lookup`, steps 4 and 5), the
   ## table's rows in order (step 6), then readiness (step 7), which every
   ## success passes, a view or a join included.
+  ## [IMPL-DECISION G1520; SPEC RUNTIME l.1743, l.1751, l.1755-1757] A stop that came after
+  ## it and was admitted while it waited for a decision ended it: it is answered as a start
+  ## that the stop found accepted (I85), with what there is now.
   let x = st.lookup(q, "start_module").valueOr:
     q.answerFailure(error)
     return
@@ -7475,6 +7482,10 @@ proc start(st: State, q: Request) {.gcsafe.} =
       proc() =
         st.start(q),
     )
+    return
+  if q.kind == rqRc and x.stoppedAt > st.op.came:
+    st.requireReady(q)
+    q.reply.answerView(x)
     return
   case x.state
   of msLoaded, msReady:
@@ -8246,6 +8257,8 @@ proc stop(st: State, q: Request) {.gcsafe.} =
     q.reply.answerError(ecNotReady, "the Module Loader still owns realizations")
     return
   st.requireReady(q)
+  # [G1520] Whatever it finds: a stop ends the request in every state (l.1755).
+  x.stoppedAt = max(x.stoppedAt, st.op.came)
   if q.kind == rqRc:
     # [SPEC RUNTIME l.3551-3556] Success means the stop is accepted and the
     # instance is `stopping` or `unloaded`; completion is reported through
@@ -9138,6 +9151,8 @@ proc selectLifecycle(
     return ok(LifecycleTarget(kind: ltFacade, facade: f))
   ok(LifecycleTarget(kind: ltInstance, instance: instMatches[0]))
 
+const FacadeStopped = "the facade was stopped"
+
 proc lifecycleCall(st: State, q: Request, x: Inst) =
   ## `start_module` and `stop_module` through the step 2 paths (for local
   ## instances) or facade lifecycle (for remote-module facades).
@@ -9199,6 +9214,10 @@ proc lifecycleCall(st: State, q: Request, x: Inst) =
       if not st.remoteAvailable:
         q.reply.answerError(ecModule, NoRemoteTransport)
         return
+      if f.stoppedAt > st.op.came:
+        # [IMPL-DECISION G1520] It waited for its decision meanwhile.
+        q.reply.answerError(ecNotReady, FacadeStopped)
+        return
       if f.localStarted and not f.procFailed and f.procRun != 0:
         q.reply.answerEncoded(st.facadeLifecycleResponse(rmStartModule, f))
         return
@@ -9221,6 +9240,7 @@ proc lifecycleCall(st: State, q: Request, x: Inst) =
       let wasRunning = f.localStarted or f.procRun != 0
       inc f.configGen
       inc f.stops
+      f.stoppedAt = max(f.stoppedAt, st.op.came)
       f.localStarted = false
       f.procFailed = false
       f.procFailReason = Opt.none(string)
@@ -9256,7 +9276,7 @@ proc facadeLifecycleCommit(st: State, q: Request) =
   if f.stops != q.facadeStops:
     # [SPEC RUNTIME l.3543-3548; G697] A stop accepted after phase 1 stands:
     # starting the facade again takes a later start.
-    q.reply.answerError(ecNotReady, "the facade was stopped")
+    q.reply.answerError(ecNotReady, FacadeStopped)
     return
   inc f.configGen
   f.localStarted = true
@@ -22270,7 +22290,8 @@ proc handle(st: State, m: sink Msg) {.gcsafe.} =
       return
     # [I85] The request's decisions stay with it while it is parked.
     let saved = st.op
-    st.op = OpCtx(q: m.request)
+    inc st.arrivals
+    st.op = OpCtx(q: m.request, came: st.arrivals)
     st.handle(m.request)
     st.op = saved
     st.checkBinding()

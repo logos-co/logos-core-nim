@@ -1835,6 +1835,68 @@ when defined(posix) or defined(windows):
         if n == 0:
           require startFacadeRc(p.c1Rc, MeterModule).code == ecOk
 
+    test "[SPEC RUNTIME l.1743, l.1755] [IMPL-DECISION G1520] a stop that is admitted while the start of a facade waits for its decision ends that start; the next one runs":
+      resetFake()
+      defer:
+        resetFake()
+      let (w, s) = nextCaseDir()
+      let dstPort = freePort()
+      let root = meterContractRoot()
+      let p = newRemotePair(
+        w,
+        s,
+        partyA,
+        partyB,
+        partyC,
+        PairOpts(
+          dstPort: dstPort,
+          dstAllowVault: true,
+          srcFakeCa: true,
+          withSecondConsumer: true,
+          srcFacades:
+            @[mkFacadeCfg("fac-waits", partyB.id, dstPort, root, started = false)],
+        ),
+      )
+      defer:
+        p.finish()
+
+      type StartJob = object
+        rc: ptr LogosRuntimeControlBinding
+        code: ptr Atomic[int]
+
+      proc startIt(j: StartJob) {.thread.} =
+        {.cast(gcsafe).}:
+          j.code[].store(ord(startFacadeRc(j.rc, MeterModule).code))
+
+      for n, allowed in [true, false]:
+        checkpoint $allowed
+        # So the start's decision is not in the cache.
+        check publish(PolicyChangedName, policyChanged(uint64(n), uint64(n + 1)))
+        hold()
+        setScript(
+          rule((if allowed: vHang else: vHangDeny), "rc:start_module", consumer = "c1")
+        )
+        var code: Atomic[int]
+        var starter: Thread[StartJob]
+        createThread(starter, startIt, StartJob(rc: p.c1Rc, code: addr code))
+        check waitUntil(
+          proc(): bool =
+            hanging.load == 1
+        )
+        check stopFacadeRc(p.c2Rc, MeterModule).code == ecOk
+        fakeca.release()
+        joinThread(starter)
+        check ErrorCode(code.load) == (if allowed: ecNotReady else: ecNotAuthorised)
+        let r = getReadinessByProvider(p.c1Rc, MeterModule, "fac-waits")
+        check r.code == ecOk
+        check r.resp.state.kind == LogosNSRuntimeControlStateKind.Unloaded
+      setScript()
+      check startFacadeRc(p.c1Rc, MeterModule).code == ecOk
+      # Started: its target's state is not known before a refresh.
+      let r = getReadinessByProvider(p.c1Rc, MeterModule, "fac-waits")
+      check r.resp.state.kind == LogosNSRuntimeControlStateKind.Error
+      check r.resp.failure == Opt.some("remote-state-unknown")
+
     test "[RUN-1048] [IMPL-DECISION G697] a stop that finishes after a later start leaves the started facade's process alone":
       let (w, s) = nextCaseDir()
       let dstPort = freePort()

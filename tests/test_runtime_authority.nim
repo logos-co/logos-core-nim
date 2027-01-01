@@ -209,10 +209,12 @@ proc parkedCode(slot = 0, seconds = 10 * Slow): ErrorCode =
   joinThread(parkThreads[slot])
   ErrorCode(parkCode[slot].load)
 
-proc startReq(instance: string): seq[byte] =
+proc startReq(instance: string, expected = Opt.none(uint64)): seq[byte] =
   encode(
     LogosNSRuntimeControlStartModuleRequest(
-      module: "client_module", instance: Opt.some(instance)
+      module: "client_module",
+      instance: Opt.some(instance),
+      expected_execution_revision: expected,
     )
   ).tryGet
 
@@ -1195,6 +1197,106 @@ suite "run.authority: parked operations (CA §8; I75)":
     release()
     check e.awaitShutdown().isOk or true
     check e.close()
+
+  test "[SPEC RUNTIME l.1743, l.1755-1757] [IMPL-DECISION G1520] a stop that is admitted while a start waits for its decision ends that start: allowed, it answers with what there is and runs nothing; the next start runs":
+    let (e, orch) = ready()
+    check e.create(client(), "m1").isOk
+    var policy = 0'u64
+
+    proc execution(): auto =
+      e.view("m1").tryGet.execution
+
+    for runs in [false, true]:
+      for names in [false, true]: # the start names a revision
+        for decided in [vHang, vHangDeny]:
+          checkpoint (if runs: "ready" else: "unloaded") &
+            (if names: ", with a revision" else: "") & ", " & $decided
+          if runs:
+            check e.start("m1").tryGet.state == msReady
+          inc policy # so the start's decision is not in the cache
+          check publish(PolicyChangedName, policyChanged(policy - 1, policy))
+          let
+            inits = clientInits.load
+            before = execution()
+          hold()
+          setScript(rule(decided, "rc:start_module"))
+          park(
+            orch,
+            "start_module",
+            startReq(
+              "m1",
+              if names:
+                Opt.some(before.revision)
+              else:
+                Opt.none(uint64),
+            ),
+          )
+          check waitHanging()
+          check e.stop("m1").isOk
+          let stopped = execution()
+          check (stopped.revision == before.revision) == (before.intent == inStopped)
+          release()
+          if decided == vHangDeny:
+            check parkedCode() == ecNotAuthorised
+          else:
+            check parkedCode() == ecOk
+            # A stale revision is an answer of its own (RUNTIME l.1748).
+            check parkStale[0].load == (if names and runs: stopped.revision else: 0'u64)
+          check clientInits.load == inits
+          check e.view("m1").tryGet.state == msUnloaded
+          check execution().intent == inStopped
+          check execution().revision == stopped.revision
+          # A start that comes after the stop is another one.
+          setScript()
+          check orch.rcCall("start_module", startReq("m1")).code == ecOk
+          check e.view("m1").tryGet.state == msReady
+          check clientInits.load == inits + 1
+          check e.stop("m1").isOk
+    e.finish()
+
+  test "[SPEC RUNTIME l.1743] [IMPL-DECISION G1520] a start that came after a stop runs, also when that stop is admitted while the start waits for its decision":
+    let (e, orch) = ready()
+    check e.create(client(), "m1").isOk
+    check e.start("m1").tryGet.state == msReady
+    hold()
+    holdLater()
+    setScript(rule(vHang, "rc:stop_module"), rule(vHangLater, "rc:start_module"))
+    park(orch, "stop_module", stopReq("m1"), 0)
+    check waitHanging()
+    park(orch, "start_module", startReq("m1"), 1)
+    check waitHanging(2)
+    let inits = clientInits.load
+    release()
+    check parkedCode(0) == ecOk
+    check waitUntil(
+      proc(): bool =
+        e.view("m1").tryGet.state == msUnloaded
+    )
+    check not parkDone[1].load
+    releaseLater()
+    check parkedCode(1) == ecOk
+    check e.view("m1").tryGet.state == msReady
+    check clientInits.load == inits + 1
+    e.finish()
+
+  test "[IMPL-DECISION G1520] [IMPL-DECISION G1499] the withdrawal of a request that nobody works on is no stop of a start that waits for its decision":
+    let (e, orch) = ready()
+    check e.create(client(), "m1").isOk
+    check e.start("m1").tryGet.state == msReady
+    check e.reportFailure("m1", e.view("m1").tryGet.attempt).isOk
+    check waitUntil(
+      proc(): bool =
+        not e.cleanupPending("m1") and e.view("m1").tryGet.state == msError
+    )
+    hold()
+    setScript(rule(vHang, "rc:start_module"))
+    park(orch, "start_module", startReq("m1"))
+    check waitHanging()
+    check e.withdrawRequest("m1", e.view("m1").tryGet.execution.revision).tryGet
+    release()
+    check parkedCode() == ecOk
+    check e.view("m1").tryGet.state == msReady
+    e.finish()
 
   test "[CAP-0342] [CAP-0343] [CAP-0209] [IMPL-DECISION G1434] a decision that ends while its operation waits for another one is asked for again; the new one counts, and the call's record names it":
     let (e, orch) = ready()
