@@ -1976,6 +1976,48 @@ when defined(posix) or defined(windows):
         e.finish()
         check noHostLeft()
 
+    test "[SPEC INTERFACE l.2009, l.2021, l.2051-2053] [IMPL-DECISION G1523] while the Runtime's thread stands still, a hosted consumer prepares, submits and cancels calls, and releases those that are not under way; the release of one that is under way waits for its end":
+      let cfg = hosted()
+      var c = cfg.serving()
+      let e = fixtureEngine(cfg)
+      discard e.started(hostedMeter(), "hm")
+      discard e.started(consumerRecord(), "c")
+      let route = c.establishVia("k")
+      check c.materializeVia(0, route) == Opt.some(ecOk)
+      for i in 0 .. 2:
+        check codeIn(c.run("prepare rc " & $i & " get_self a0 -")) == Opt.some(ecOk)
+      check codeIn(c.run("submit 0")) == Opt.some(ecOk)
+      check c.noted("done", "0 0 ")
+      e.holdPassForTests()
+      check waitUntil(
+        proc(): bool =
+          e.postedForTests == 0
+      )
+      for line in [
+        "prepare rc 3 get_self a0 -",
+        # Neither a method nor a request is judged before the submission (l.2021).
+        "prepare rc 4 no_such_method a0 -",
+        "prepare 0 5 read " & malformedRead & " -",
+        "release-call 0", # completed
+        "release-call 1", # not submitted
+        "submit 2",
+        "cancel 2",
+        "submit 3",
+        "submit 4",
+        "submit 5",
+      ]:
+        checkpoint line
+        check codeIn(c.run(line)) == Opt.some(ecOk)
+      let n = c.post("release-call 3")
+      check c.outcome(n, seconds = 1) == "none"
+      e.endPassForTests()
+      check codeIn(c.outcome(n)) == Opt.some(ecOk)
+      for i in [2, 4, 5]:
+        check codeIn(c.run("release-call " & $i)) == Opt.some(ecOk)
+      check codeIn(c.run("release 0")) == Opt.some(ecOk)
+      e.finish()
+      check noHostLeft()
+
     test "[SPEC INTERFACE l.2038-2046] a killed host's prepared Runtime Control calls give their places back, submitted or not":
       let cfg = hosted()
       var c = cfg.serving()

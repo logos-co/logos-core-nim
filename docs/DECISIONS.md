@@ -6599,6 +6599,28 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   a late observer.
 - **Status:** built 2027-01-01.
 
+### G1523 — What of a hosted module's prepared calls waits for the Runtime, and what does not
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): INTERFACE §2.9.1 (l.2007-2009, l.2021, l.2050-2057).
+- **The question:** a module in a Module Host prepares a call by a message, and waits for its answer without a limit.
+  Does a Runtime whose thread stands still, as at a slow disk, hold the module's thread, perhaps a window's?
+- **The answer is no, and nothing was changed.** A worker for the hosts' requests answers a prepare. It needs no turn of
+  the Runtime's thread, because a prepare is refused for capacity only. An unknown method and a request that does not
+  decode come through the completion (l.2021), for a module in the Runtime's own process as well.
+- **So these end at once while the Runtime's thread stands still:** `prepare_call`, `submit`, `cancel`, and the
+  `release` of a call that was not submitted or is completed.
+- **What still waits:**
+  - **The `release` of a call under way.** It ends with the call's completion (l.2052), and that is the turn of the
+    Runtime's thread. Who must not wait lets the call end first, or releases on another thread.
+  - **The synchronous operations,** as they do everywhere.
+  - **Everything, if the whole process of the Runtime is suspended,** or if all 64 workers wait for its thread: then a
+    module's prepare waits, with no error, until a worker is free. If that is ever seen, the smaller way to end it is to
+    answer a prepare where the carrier is read. A limit for that wait was weighed: the module would get MODULE_ERROR
+    after some seconds for a call that the Runtime may still prepare. The thread of a window has to stay out of Runtime
+    Control in any case (`NonBlockingThreadGuard` in the C++ SDK's guide).
+- **Tests:** `test_hosted_routes` ([IMPL-DECISION G1523]): each of these with the Runtime's thread held, and the release
+  under way that waits.
+- **Status:** checked by that test 2027-01-01.
+
 ### G1524 — A purge leaves a record
 - **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.3 (a retirement preserves the state until its separately
   authorized disposal); BCP l.395-400. Amends G143 and I96.
@@ -25100,6 +25122,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1520 | A stop ends the start that came before it and still waits | IMPL | 6 |
 | G1521 | The consumer's side ends the calls of an ended route when the provider's side does not | IMPL | 6 |
 | G1522 | Under Open Admission, an observer waits half a second for the reason of a handle's end | IMPL | 6 |
+| G1523 | What of a hosted module's prepared calls waits for the Runtime, and what does not | IMPL | 5 |
 | G1524 | A purge leaves a record | IMPL | 6 |
 | G1526 | The authority writes on a thread of its own, and no decision waits for an audit record | IMPL | 7 |
 | G1527 | A package error's message is a text on one line, whatever bytes an archive holds | IMPL | 9 |
