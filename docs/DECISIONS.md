@@ -6366,6 +6366,22 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `logosd-nim/tests/test_host_groups.nim` (GRP-06e).
 - **Status:** built 2026-12-31, for `v0.7.0`.
 
+### G1528 — On Windows the Runtime survives a remote process that ends with an error code
+- **Kind:** IMPL · **Beside** G746 and G416 · **Specs:** none.
+- **What was wrong:** the supervisor of the `logos_remote` processes turned a process's exit code into a signed number
+  with a range check. Windows' own error codes are all above 0x7FFFFFFF: 0xC0000005 for an access violation, 0xC000013A
+  for a console that was closed. So a listener or a target that crashed ended the whole Runtime with it, in a release
+  build too, without an orderly stop. A Runtime with a remote process on its console ended that way each time its window
+  was closed, and its key holder could be ended before it had written its count.
+- **Decision:** the code is taken over bit by bit, without the check. It is only compared and printed: the diagnostic
+  gives it as a signed number, as `%ERRORLEVEL%` does. The process is then handled as on the other systems: a listener
+  is started again, a target's routes end, and the next connection starts a new target. Module Hosts were never
+  concerned, their code is kept without a sign.
+- **Tests:** `test_remote_source` ends both processes from outside, with the code of a closed console on Windows, and
+  looks at the code that the supervisor gives. `logosd-nim/tests/test_remote_lifecycle.nim` closes logosd's window and
+  asks for logosd's exit code 0 and for the key holder's count (G410).
+- **Status:** built 2027-01-01, for `v0.7.0`.
+
 ### G1420 — One file says what an app's bridge module needs
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME Appendix A.1, l.4283 (an application's code runs as an admitted
   module instance). **In:** logos-sdk-common, `lcn-common bridge`.
@@ -24571,6 +24587,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1495 | A lease under Open Admission also ends when its own Runtime's authority for the remote use ends | IMPL | 5 |
 | G1499 | A supervisor withdraws a request only while nobody works on the module | IMPL | 6 |
 | G1500 | `logosctl module start` ends with 4 when the module does not run | IMPL | 6 |
+| G1528 | On Windows the Runtime survives a remote process that ends with an error code | IMPL | 6 |
 
 ---
 

@@ -30,7 +30,7 @@ when defined(posix) or defined(windows):
   from ../src/logos_core/runtime/remoterc import setCloseRouteDelayForTests
   import
     ../src/logos_core/testing/
-      [modulehostbuild, remotebuild, shortdir, slowdown, tls_fixtures]
+      [modulehostbuild, remotebuild, shortdir, signals, slowdown, tls_fixtures]
   from ../src/logos_core/remote/failfold import FoldWindowMs
   from ../src/logos_core/transport/tls/params import FailureCause, HandshakeFailure
   import
@@ -40,6 +40,8 @@ when defined(posix) or defined(windows):
     ]
   when defined(windows):
     import ./support/winproc
+  else:
+    from std/posix import SIGKILL
 
   let
     repo = repoRoot(1)
@@ -212,6 +214,18 @@ when defined(posix) or defined(windows):
     asyncDoneFlag: Atomic[bool]
     asyncDoneCode: Atomic[int]
     evCount: Atomic[int]
+
+  # [G1528] How many processes the supervisors saw end by `signalPid(_, SIGKILL)`.
+  var errorEnds: Atomic[int]
+
+  proc countErrorEnd(data: pointer, text: string) {.nimcall, gcsafe, raises: [].} =
+    const how =
+      when defined(windows):
+        "exited with status -1073741510" # 0xC000013A
+      else:
+        "ended by signal 9"
+    if how in text:
+      discard errorEnds.fetchAdd(1)
 
   proc onAsyncDone(
       userData: pointer,
@@ -680,6 +694,39 @@ when defined(posix) or defined(windows):
       require connectRem(p.c1Rc, partyB.id, p.dstPort, p.rcRoot, rbNew).code == ecOk
       check rcCall(addr rbNew, "list_routes", @[0xA0'u8]).code == ecOk
       rbNew.vtable.release(addr rbNew)
+
+    test "[IMPL-DECISION G1528] a listener and a target that end with an error code, on Windows a closed console's, end nothing else: both Runtimes go on and connect again":
+      let (w, s) = nextCaseDir()
+      let others = hostPids(remoteProgram())
+      let p = newRemotePair(
+        w, s, partyA, partyB, partyC, PairOpts(dstAllowVault: true, note: countErrorEnd)
+      )
+      defer:
+        p.finish()
+      let provider = partyB.id
+      var rb: LogosRuntimeControlBinding
+      require connectRem(p.c1Rc, provider, p.dstPort, p.rcRoot, rb).code == ecOk
+      check rcCall(addr rb, "list_routes", @[0xA0'u8]).code == ecOk
+      errorEnds.store(0)
+      let own = hostPids(remoteProgram()).filterIt(it notin others)
+      check own.len == 2 # the target and the listener
+      for pid in own:
+        check signalPid(pid, SIGKILL) == 0 # on Windows its code is 0xC000013A
+      check until(rcCall(addr rb, "list_routes", @[0xA0'u8]).code == ecTransport)
+      rb.vtable.release(addr rb)
+      # Both supervisors took the end and give its code as it is.
+      check until(errorEnds.load == 2)
+      # This works only once the listener was started again, after a pause, and
+      # needs a new target.
+      var again: LogosRuntimeControlBinding
+      check waitUntil(
+        proc(): bool =
+          connectRem(p.c1Rc, provider, p.dstPort, p.rcRoot, again).code == ecOk,
+        20_000 * Slow,
+      )
+      if again.vtable != nil:
+        check rcCall(addr again, "list_routes", @[0xA0'u8]).code == ecOk
+        again.vtable.release(addr again)
 
     test "[IMPL-DECISION G741] [IMPL-DECISION G745] [IMPL-DECISION G746] idle logos_remote processes, the target and the listener, wait for their events (no measurable CPU time), without SeBackup and SeRestore, and not on the console of a Runtime that writes elsewhere":
       let (w, s) = nextCaseDir()

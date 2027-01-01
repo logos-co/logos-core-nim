@@ -482,6 +482,7 @@ when defined(posix) or defined(windows):
       dstCustomExports*: bool
       withSecondConsumer*: bool
       withModuleHost*: bool
+      note*: RemoteNote ## takes what both supervisors note; nil: nobody does
 
     RemotePair* = ref object
       src*, dst*: plumbing.Engine
@@ -560,6 +561,11 @@ when defined(posix) or defined(windows):
         opts.srcOpenTimeoutMs
       else:
         15_000 * min(Slow, 4)
+    let noteHook =
+      if opts.note != nil:
+        opts.note
+      else:
+        RemoteNote(pairNoteHook)
     var pairTls = defaultTlsConfig()
     pairTls.handshakeTimeoutMs = 10_000 * min(Slow, 3)
     let rExe = remoteProgram()
@@ -596,7 +602,7 @@ when defined(posix) or defined(windows):
       certificate: dstParty.cert,
       sign: pairSignHook,
       signData: cast[pointer](dstParty.key),
-      note: pairNoteHook,
+      note: noteHook,
     )
     let dstSup = newRemoteSupervisor(
       rExe, dstDir, dstSnap, dstHooks, endpointDir = shortBase / "dst", tls = pairTls
@@ -734,7 +740,7 @@ when defined(posix) or defined(windows):
       certificate: srcParty.cert,
       sign: pairSignHook,
       signData: cast[pointer](srcParty.key),
-      note: pairNoteHook,
+      note: noteHook,
     )
     let srcSup = newRemoteSupervisor(
       rExe, srcDir, srcSnap, srcHooks, endpointDir = shortBase / "src", tls = pairTls

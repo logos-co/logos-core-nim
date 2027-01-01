@@ -1638,7 +1638,8 @@ when defined(posix) or defined(windows):
                 closeProcess(p.winProc)
                 closeJob(p.winJob)
                 p.winRunning = false
-                s.ended(p, cint(code))
+                # [G1528] Windows' own codes lie above `high(int32)`: no range check
+                s.ended(p, cast[cint](code))
             elif p.state == psStarting and now >= p.deadline:
               s.note(
                 "the listener at " & p.name & " did not listen within " &
@@ -1710,7 +1711,7 @@ when defined(posix) or defined(windows):
                 closeProcess(t.winProc)
                 closeJob(t.winJob)
                 t.winRunning = false
-                s.endedTarget(t, cint(code))
+                s.endedTarget(t, cast[cint](code)) # as the listener's
             elif t.state == psStarting and now >= t.deadline:
               s.note(
                 "the target process for " & rt & " did not become ready within " &
