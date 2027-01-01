@@ -6529,9 +6529,12 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   also while it waits for its decision. It answers NOT_READY, as it does in the other case: the state it would show is
   that of another Runtime.
 - **Nothing to do for** a recovery, which has to name its revision, a retirement, after which the identifier never comes
-  back, and the host's own start, which waits for its turn only and has its place before the stop.
+  back, and the host's own start, which waits for its turn only and has its place before the stop. Nor for a facade that
+  is stopped, removed and added again under the same provider while a start waits: that start runs on the new facade,
+  which the specs allow, since the requests overlap (l.1743). The count of G697 has the same limit.
 - **Tests:** `test_runtime_authority` ([IMPL-DECISION G1520]): a start whose decision waits, of an instance that runs or
-  does not, with a revision or without, then allowed or refused; the start after that; and a withdrawal.
+  does not, with a revision or without, then allowed or refused; the start after that; an answer with `stopping`; and a
+  withdrawal.
   `test_remote_facades`: the same for a facade.
 - **Status:** built 2027-01-01.
 

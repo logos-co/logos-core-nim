@@ -176,6 +176,7 @@ var
   parkDone: array[4, Atomic[bool]]
   parkView: array[4, Atomic[int]] ## the decoded state of a lifecycle response, or -1
   parkStale: array[4, Atomic[uint64]] ## the revision that a stale answer names, or 0
+  parkState: array[4, Atomic[int]] ## the state in the answer of a start, or -1
   parkThreads: array[4, Thread[ParkArgs]]
 
 proc parkedCall(p: ParkArgs) {.thread.} =
@@ -186,6 +187,13 @@ proc parkedCall(p: ParkArgs) {.thread.} =
       r.refused.get.stale.get(0)
     else:
       0
+  )
+  let started = LogosNSRuntimeControlStartModuleResponse.decode(r.response)
+  parkState[p.slot].store(
+    if p.name == "start_module" and started.isOk and started.get.accepted.isSome:
+      ord(started.get.accepted.get.state.kind)
+    else:
+      -1
   )
   parkDone[p.slot].store(true)
 
@@ -1252,6 +1260,37 @@ suite "run.authority: parked operations (CA §8; I75)":
           check e.view("m1").tryGet.state == msReady
           check clientInits.load == inits + 1
           check e.stop("m1").isOk
+    e.finish()
+
+  test "[SPEC RUNTIME l.1743, l.1755-1757] [IMPL-DECISION G1520] a start that a stop ended answers with `stopping` while that stop is under way":
+    let (e, orch) = ready()
+    check e.create(client(), "m1").isOk
+    check e.start("m1").tryGet.state == msReady
+    let inits = clientInits.load
+    hold()
+    setScript(rule(vHang, "rc:start_module"))
+    park(orch, "start_module", startReq("m1"), 0)
+    check waitHanging()
+    clientDestroyGate.store(true)
+    defer:
+      clientDestroyGate.store(false)
+    park(orch, "stop_module", stopReq("m1"), 1)
+    check waitUntil(
+      proc(): bool =
+        e.view("m1").tryGet.state == msStopping
+    )
+    release()
+    check parkedCode(0) == ecOk
+    check parkState[0].load == ord(LogosNSRuntimeControlStateKind.Stopping)
+    # The stop's own answer does not wait for its end either.
+    check parkedCode(1) == ecOk
+    check e.view("m1").tryGet.state == msStopping
+    clientDestroyGate.store(false)
+    check waitUntil(
+      proc(): bool =
+        e.view("m1").tryGet.state == msUnloaded
+    )
+    check clientInits.load == inits
     e.finish()
 
   test "[SPEC RUNTIME l.1743] [IMPL-DECISION G1520] a start that came after a stop runs, also when that stop is admitted while the start waits for its decision":
