@@ -2051,6 +2051,12 @@ static int letter_folder(WCHAR letter, int top_is_root, WCHAR *out, int cap) {
   size_t len = wcslen(def + 4);
   while (len > 3 && def[4 + len - 1] == L'\\') def[4 + --len] = L'\0';
   if (len < 3 || len >= (size_t)cap || def[5] != L':' || def[6] != L'\\') return -EACCES;
+  /* A definition made in the raw form can hold a name that the rules for paths change, as
+     one that ends in a period. Those rules would then walk another folder than the letter's. */
+  WCHAR same[2048];
+  DWORD n = GetFullPathNameW(def + 4, (DWORD)(sizeof same / sizeof same[0]), same, NULL);
+  if (n == 0 || n >= (DWORD)(sizeof same / sizeof same[0]) || wcscmp(same, def + 4) != 0)
+    return -EACCES;
   wcscpy(out, def + 4);
   return 1;
 }
@@ -2250,9 +2256,12 @@ int lcn_win_check_ancestors(const char *path, int check_leaf_write, char *errbuf
                       (int)sizeof why);
     if (r < 0 || top_is_root == 1) break;
     const WCHAR letter = full[0];
-    r = letters == 8 ? -EACCES
-                     : letter_folder(letter, top_is_root, full,
-                                     (int)(sizeof full / sizeof full[0]));
+    if (letters == 8) {
+      r = -EACCES;
+      set_err(why, (int)sizeof why, "its letter leads through too many others");
+      break;
+    }
+    r = letter_folder(letter, top_is_root, full, (int)(sizeof full / sizeof full[0]));
     if (r < 0) {
       set_err(why, (int)sizeof why, "it is not known what %c:\\ stands for", (char)letter);
     }

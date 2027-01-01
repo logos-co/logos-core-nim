@@ -21496,7 +21496,9 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **A letter that is no root:** one of `subst` hid the folders above the one that it stands for. The check now goes on over the path
   in the letter's own definition, up to its volume's root, also from one such letter to the next. So a junction or a symbolic link in
   that path is refused, as it is in a path of its own; the path that Windows gives for the open folder would have hidden it. The
-  refusal ends with the folder that the letter stands for. A letter whose meaning is not known is refused.
+  refusal ends with the folder that the letter stands for. A letter whose meaning is not known is refused. So is one
+  that was defined in the raw form with a name that the rules for paths change, as one that ends in a period, since
+  they would lead to another folder. So is one that leads through more than seven other letters.
 - **A letter for a share of the network** passes here as before, since nothing can be asked above a share. The same place by its name
   (`\\server\share`) is refused. A place for endpoints and a file of rules on a share are refused either way, by the check of the
   volume; a state directory is not. **Known:** for a share of this same computer the folders above it are here, and are not looked at.
