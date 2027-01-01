@@ -1017,7 +1017,9 @@ proc putSide*(
     return ok()
   if s.gathering:
     # Its name is there at once: a launcher that waits for a start sees by the change of
-    # this directory that the start goes on.
+    # this directory that the start goes on. It is always a new record: to take it back,
+    # `deleteSide` removes its final name as well, so one that replaces another on the disk
+    # cannot be staged.
     ?makeTmp(s.dir, name)
     s.staged[name] = bytes
     return ok()

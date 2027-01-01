@@ -23,8 +23,8 @@ import logos_sdk_common/testing/repopaths
 import
   ../src/logos_core/runtime/[artifact, engine, store, store_types, hostlock, statexfer]
 from ../src/logos_core/durable import
-  DiskOp, flushesForTests, noteDiskForTests, notedDiskForTests, refuseFlushesForTests,
-  refuseWritesForTests, TmpSuffix
+  DiskOp, DiskOpKind, flushesForTests, noteDiskForTests, notedDiskForTests,
+  refuseFlushesForTests, refuseWritesForTests, TmpSuffix
 import logos_sdk_common/pins
 import logos_sdk_common/abi/types
 import logos_sdk_common/cbor
@@ -1189,6 +1189,20 @@ suite "run.transfer.group: the records of one bootstrap go to the disk together 
     e.finish()
     g.isUpdated(g.base)
     g.cutEverywhere(disk, ops, old, sidesIn(g.base))
+
+  test "[IMPL-DECISION G1435] a lock that is made outside a start has the names of its directories flushed too, when a killed process had made those":
+    when defined(posix):
+      let workDir = freshBase() / "work"
+      createDir(workDir / "hosts")
+      for make in [makeHostLock, makeGroupLock]:
+        noteDiskForTests(true)
+        check make(workDir, "one")
+        let ops = notedDiskForTests()
+        noteDiskForTests(false)
+        for dir in [workDir / "hosts", workDir]:
+          check ops.anyIt(it.kind == doFlushDir and it.path == dir)
+    else:
+      skip()
 
   test "[RUN-0633] [IMPL-DECISION G1435] a write or a flush that fails at any point of it makes nothing and retires nothing, and the next start makes all of it":
     for flushes in [false, true]:

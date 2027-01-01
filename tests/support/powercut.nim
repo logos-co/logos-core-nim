@@ -5,7 +5,11 @@
 ## (`durable.noteDiskForTests`), stops after any of them, and gets images of what may be on
 ## the disk then. Whatever was not flushed may be there or not, in any combination: each
 ## new name, each rename, each removal, and the bytes of each file, which may also be cut
-## short.
+## short. A file that is made again counts as empty, never as still holding its old bytes.
+##
+## On Windows a flush of any file, and a rename with write-through, takes every earlier
+## change of a name with it: NTFS keeps those in one log and writes it in order. No
+## directory is flushed there. That is how NTFS works, not a promise in its documentation.
 
 import std/[algorithm, hashes, os, random, sets, strutils, tables]
 import ../../src/logos_core/durable
@@ -83,6 +87,14 @@ proc drain(n: Node) =
   for x in n.names.values:
     x.drain()
 
+when defined(windows):
+  proc keepNames(n: Node) =
+    n.kept = n.names
+    n.late.setLen(0)
+    for x in n.names.values:
+      if x.isDir:
+        x.keepNames()
+
 proc isUnder(path, root: string): bool =
   path == root or path.startsWith(root & DirSep)
 
@@ -111,6 +123,8 @@ proc apply*(d: var Disk, op: DiskOp) =
     d.top.drain()
   of doFlush:
     d.nodeAt(d.partsOf(op.path)).isSure = true
+    when defined(windows):
+      d.top.keepNames()
   of doRename:
     let (dir, a) = d.dirOf(op.path)
     let (other, b) = d.dirOf(op.to)
@@ -119,6 +133,8 @@ proc apply*(d: var Disk, op: DiskOp) =
     dir.names.del(a)
     dir.names[b] = n
     dir.late.add(Change(gone: a, name: b, node: n))
+    when defined(windows):
+      d.top.keepNames()
   of doRemove:
     let (dir, name) = d.dirOf(op.path)
     dir.names.del(name)

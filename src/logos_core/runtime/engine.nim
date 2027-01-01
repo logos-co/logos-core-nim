@@ -8442,7 +8442,9 @@ proc retireMutation(st: State, y: Inst): RetireUndo =
   st.createKeys.keepItIf(it.instance != y.id)
 
 proc undoRetire(st: State, u: RetireUndo) =
-  ## The write failed: what `retireMutation` changed is as it was, in its old place.
+  ## The write failed: what `retireMutation` changed is as it was, the instance in its old
+  ## place. After two undone retirements the keys may stand in another order; nothing goes
+  ## by it.
   var
     all: OrderedTable[string, Inst]
     isBack = false

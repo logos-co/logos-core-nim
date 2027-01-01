@@ -134,46 +134,50 @@ proc closeLock*(h: HostLock) =
     if h != 0'u64:
       discard winCloseHandle(uint(h))
 
-proc makeLockFile(workDir, path: string): Opt[bool] =
+proc makeLockFile(workDir, path: string): bool =
   ## [IMPL-DECISION G1427] Makes the lock file `path`, held by nobody, when it is not
-  ## there; none: it cannot be made. Gives whether its directory was made for it. Nothing
-  ## is flushed. On POSIX no lock is taken: a process that another thread forks meanwhile
-  ## would hold it until its exec.
-  when defined(posix):
-    let dir = workDir / "hosts"
+  ## there; false: it cannot be made. Nothing is flushed. On POSIX no lock is taken: a
+  ## process that another thread forks meanwhile would hold it until its exec.
+  let dir = workDir / "hosts"
+  when defined(lcnTestHooks):
     let fresh = not dirExists(dir)
+  when defined(posix):
     try:
       createDir(dir)
       setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
     except OSError, IOError:
-      return Opt.none(bool)
+      return false
     let fd = posix.open(cstring(path), O_RDWR or O_CREAT or O_CLOEXEC, 0o600)
     if fd < 0:
-      return Opt.none(bool)
+      return false
     discard posix.close(fd)
-    when defined(lcnTestHooks):
-      if fresh:
-        noteDisk(doMakeDir, dir)
-      noteDisk(doMake, path)
-    Opt.some(fresh)
   elif defined(windows):
     if fileExists(path):
-      return Opt.some(false)
+      return true
     let (taken, h) = takeHostLockAt(workDir, path)
     closeLock(h)
     if taken == loFailed:
-      return Opt.none(bool)
-    when defined(lcnTestHooks):
+      return false
+  when defined(lcnTestHooks):
+    when defined(posix) or defined(windows):
+      if fresh:
+        noteDisk(doMakeDir, dir)
       noteDisk(doMake, path)
-    Opt.some(false)
-  else:
-    Opt.some(false)
+  true
+
+proc directoriesOf(workDir: string): seq[string] =
+  ## [IMPL-DECISION G1435] What holds the name of a restart lock. Always both, since a
+  ## process that was killed may have made them and not come to its flush.
+  @[workDir / "hosts", workDir]
 
 proc makeLockAt(workDir, path: string): bool =
   ## `makeLockFile`, with its directory entry on the disk when this returns.
-  let fresh = makeLockFile(workDir, path).valueOr:
+  if not makeLockFile(workDir, path):
     return false
-  syncDir(workDir / "hosts").isOk and (not fresh or syncDir(workDir).isOk)
+  for dir in directoriesOf(workDir):
+    if syncDir(dir).isErr:
+      return false
+  true
 
 proc makeHostLock*(workDir, instance: string): bool =
   ## [IMPL-DECISION G1427] Makes `instance`'s restart lock file, held by nobody, when
@@ -182,11 +186,10 @@ proc makeHostLock*(workDir, instance: string): bool =
 
 proc makeHostLockFile*(workDir, instance: string): Opt[seq[string]] =
   ## [IMPL-DECISION G1435] The same without the flush: the caller flushes the directories
-  ## that it gets before anything names the instance. Always both, since a start that was
-  ## killed may have made them and not come to its flush.
-  if makeLockFile(workDir, lockPath(workDir, instance)).isNone:
+  ## that it gets before anything names the instance.
+  if not makeLockFile(workDir, lockPath(workDir, instance)):
     return Opt.none(seq[string])
-  Opt.some(@[workDir / "hosts", workDir])
+  Opt.some(directoriesOf(workDir))
 
 proc makeGroupLock*(workDir, lockFileName: string): bool =
   ## [IMPL-DECISION G1427] The same for a host group's lock file.

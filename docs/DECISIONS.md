@@ -6503,8 +6503,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Status:** built 2026-12-31.
 
 ### G1435 — What a start of the Runtime makes goes to the disk as one group
-- **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.3.17 l.3725 ("MUST persist the revision with the corresponding
-  state before exposing the change"), l.3770 · **Amends** G1431, I96 · **Decided by the owner** (2026-12-30): "3 yes".
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.3.17 l.3679 ("MUST persist the revision with the corresponding
+  state before exposing the change") · **Amends** G1427, G1431, I96 · **Decided by the owner** (2026-12-30): that these
+  records are saved together.
 - **What was wrong:** a start after an update makes new instances. Each has up to three small files beside the state
   file: its configuration (`cfg`), its permission settings (`prm`) and, when a state moves, the record of it (`xfer`).
   Each file was flushed by itself, twice, and each moved state had a state write and a flush of its own. The first
@@ -6514,13 +6515,16 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   1. Each new instance is checked and made in memory, its restart lock is made, and its records are kept in memory.
      Each record gets its temporary name at once, empty. A copied state is staged and flushed as before.
   2. The records are written and flushed: first the bytes of all, then all names, then the directories: the store's,
-     that of the restart locks, and its parent. A start that was killed may have made the directory of the locks and
-     not come to its flush, so the parent is flushed each time.
+     that of the restart locks, and its parent. A process that was killed may have made the directory of the locks and
+     not come to its flush, so the parent is flushed each time, also for a lock that `create_module` or a host group
+     makes.
   3. **One state write** makes all the new instances and retires all sources. This is the commit.
   4. The moved directories are renamed, with one flush of the state root.
 - **All or none.** A refusal at any instance or move leaves the store as it was. This replaces the sentence of G1431 "If
   one of the instances is refused, those before it are written and stay, as before": now none is made. Only a changed
-  configuration of an instance that was there before stays changed. It is written before the group, as it was.
+  configuration of an instance that was there before stays changed. It is written before the group, as it was. One
+  consequence: a configuration sets B, the start that stages it is refused, and the host goes back to the configuration
+  with A. That start stages A again, over a value that somebody had set at run time in the meantime.
 - **The state file stays the only mark that counts.** A record of an instance that it does not name is removed at the
   next open. So a half set is never read as a whole one. Two orders carry this, and each has a test:
   - *Bytes before names,* since a record that cannot be read refuses the whole store.
@@ -6542,6 +6546,11 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   "moved" only when the state names the target; the undo of a retirement puts back its own instance only, in its old
   place in the inventory.
 - **Format:** none is new. An older build reads every state that this leaves.
+- **On Windows** nothing flushes the name of a restart lock, as before. That it is there after a power cut once the
+  state file is rests on how NTFS keeps its log, not on a promise. The test's model takes it so.
+- **As before:** if the last flush of a state write fails, the write has failed, although the new state may have its
+  name on the disk. The records that it names are then removed, and the next write puts the old state back. A process
+  that ends in between leaves a state whose new instances have no configuration.
 - **Unchanged:** an instance that `create_module` makes, a changed configuration or permission setting, and the Module
   Loader's own records.
 - **Limit:** a start that only changes configurations gains nothing.
@@ -6563,7 +6572,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     what a power cut may leave, with what was not flushed there or not. In each the store is whole, in the old state or
     the new one, and every named instance has its records and its lock. A part of them is started again and ends like a
     start without a cut. Also a write and a flush that fail at each point; a refused last instance; the number of
-    flushes.
+    flushes. Not shown: a state that is copied and not moved; an `fsync` that fails on macOS.
   - `test_store`: staged records are found as if they were written. `test_persist`: a refused instance leaves none.
     `test_stateadmin`: the record of a move that was never decided.
 - **Status:** built 2027-01-01.
