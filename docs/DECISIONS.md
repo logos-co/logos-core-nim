@@ -9138,7 +9138,8 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
 - **Decision:** `LCN_SANDBOX_LIVE_REQUIRED=1` turns each live case's skip in `tests/test_sandbox.nim` into a failure,
   and makes `tests/test_loader.nim` require `sandbox` in the advertisement. CI's `nimble` jobs on Linux and macOS set it and
   print the kernel, on Linux with its LSM list; the Nix checks still skip where the probe says no. macOS came later: run
-  52363727852 showed that the probe says yes on its runners. Test hooks (test builds only):
+  52363727852 showed that the probe says yes on its runners. **Now** a push runs them on Linux alone, and on macOS the
+  nightly's `nimble` jobs do (`.github/ci-matrix.json`). Test hooks (test builds only):
   `setSandboxUnsupportedForTests`, `setDropSandboxPolicyForTests`, `setSkipGrantCheckForTests`.
 - **Status:** built by `track-b-fixes`.
 
@@ -18244,7 +18245,7 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   - `blockchain_public_send` `739cd8064e6c4ff05e76f953ed1d38a4b77e6fd2f059caf98578adecc1f8e754`
   - the configuration's schema v4 `e534fae047152acc52a636d5112cad3c965ce9b9f8a75f30a2502f78f524faa8`
 - **When v4's root ends:** when one of the two interfaces grows. The module then implements the interface's new root,
-  and that contract does not extend v4. So nothing is granted on v4's root but `discover`.
+  and that contract does not extend v4. So nothing is granted to a consumer on v4's root but `discover`.
 - **A chain upgrade changes what `send_transaction` takes while its root stays.** The bytes are the chain's encoding
   of the era in force. The app learns the fork digest in force from `transaction_terms`.
 - **Supersedes** the drafts G1015 (classes) and G1016 (the interfaces' names and contents).
@@ -22749,6 +22750,8 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Tests:** `an_exception_that_meets_terminate_is_not_written`, `entry_init_sets_the_terminate_handler`,
   `tests/probe/host.c` through `tests/run-leg.sh`.
 - **Status:** built 2026-12-02 (logos-sdk-cpp `4e4d3b2`, `8f38e93`); accepted by planning the same day at `111c272`.
+- **On Windows 2026-12-27** (logos-sdk-cpp `f1c74af`), by `GetModuleHandleExW` with the PIN flag: `tests/probe/host.c`,
+  130 checks, 0 failed; the same host with libraries that do not pin themselves ends with 0xC0000005.
 
 ### G1473 — On Windows, a library that a thread has registered with stays loaded, and a thread's end runs from mcfgthread's list too
 - **Kind:** IMPL (from the review of the thread-end fix, 2026-12-27) · **Specs:** RUNTIME l.370 (a direct

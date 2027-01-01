@@ -377,6 +377,8 @@ when defined(posix) or defined(windows):
         n = asked(consumer)
         result.last = getMonoTime()
       elif msSince(result.first) > 10_000 * Slow:
+        echo "  the Runtime did not come to rest after the change: ",
+          n, " questions for the consumer, settled: ", s.settled()
         break
       sleep(2)
 
