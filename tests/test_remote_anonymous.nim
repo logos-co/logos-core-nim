@@ -2091,7 +2091,8 @@ when defined(posix) or defined(windows):
 
     proc asked(): int =
       ## How often the authority was asked whether that observer may use
-      ## `list_routes`.
+      ## `list_routes`. A question reaches it on a thread of its own, perhaps
+      ## after the strangers that it was asked for are gone.
       received().countIt(it.what == ListRoutes and it.consumer == Peer)
 
     proc watch(f: Fx) =
@@ -2129,6 +2130,7 @@ when defined(posix) or defined(windows):
       for i in 1 .. 25:
         f.visit()
       check f.settled
+      check until(asked() >= 1)
       check asked() == 1
       # A grant that leaves the deny as it is.
       check publish(
@@ -2178,6 +2180,7 @@ when defined(posix) or defined(windows):
       for i in 1 .. 25:
         f.visit()
       check f.settled
+      check until(received().anyIt(it.what == ListRoutes and it.consumer == WatcherId))
       check received().countIt(it.what == ListRoutes and it.consumer == WatcherId) == 1
       check watcherTold.load == 0
       discard f.e.create(
@@ -2254,6 +2257,7 @@ when defined(posix) or defined(windows):
       for i in 1 .. 3:
         f.visit()
       check f.settled
+      check until(asked() >= 1)
       check asked() == 1
       discard f.e.create(
         ModuleRecord(
@@ -2290,6 +2294,7 @@ when defined(posix) or defined(windows):
         f.visit()
       check f.settled
       # The first change is told at once, the others in the turns that passed.
+      check until(hints() >= 1)
       let turns = int((Moment.now() - began).nanoseconds div (Interval * 1_000_000))
       let first = hints()
       check first in 1 .. 1 + turns

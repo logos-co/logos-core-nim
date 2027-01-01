@@ -8,7 +8,8 @@
 ## handshake failure folding, and G575 stop-deadline enforcement.
 
 when defined(posix) or defined(windows):
-  import std/[atomics, monotimes, os, sequtils, strutils, times, typedthreads]
+  import
+    std/[algorithm, atomics, monotimes, os, sequtils, strutils, times, typedthreads]
   import unittest2
   import logos_sdk_common/testing/repopaths
   import ./support/requirelog
@@ -2467,12 +2468,27 @@ when defined(posix) or defined(windows):
       proc decide(validMs: int) =
         setScript(allow("remote-use", "c1", validMs = validMs))
 
-      proc nextAsked(before: int): bool =
+      proc answers(): seq[Answered] =
+        answered().filterIt(it.what == "remote-use" and it.consumer == "c1")
+
+      func allows(a: Answered): bool =
+        a.verdict == vAllow and a.validMs > 0
+
+      proc next(seen: int, fits: proc(a: Answered): bool {.gcsafe.}): bool =
+        ## After the first `seen` answers there is one that `fits`. A slow machine
+        ## may bring more: an evaluation that was given up is asked for again.
         waitUntil(
           proc(): bool =
-            asked("c1") > before,
+            let all = answers()
+            for i in seen ..< all.len:
+              if fits(all[i]):
+                return true
+          ,
           LongMs + 10_000 * Slow,
         )
+
+      proc allowed(a: Answered): bool =
+        a.allows and not a.cancelled
 
       decide(ShortMs)
       var rb: LogosRuntimeControlBinding
@@ -2492,40 +2508,62 @@ when defined(posix) or defined(windows):
       var events = 0
       for turn in [tnAllow, tnError, tnOver, tnHang, tnSetBack, tnAllow]:
         checkpoint $turn
-        let before = asked("c1")
+        let seen = answers().len
         case turn
         of tnAllow:
-          check nextAsked(before)
+          check next(seen, allowed)
         of tnError, tnOver:
           if turn == tnError:
             setScript(rule(vError, "remote-use", "c1"))
           else:
             decide(0)
-          check nextAsked(before)
+          check next(
+            seen,
+            proc(a: Answered): bool =
+              not a.allows,
+          )
+          let failed = answers().len
           decide(ShortMs)
-          check nextAsked(before + 1)
+          check next(failed, allowed)
         of tnHang:
           # This one is allowed for longer, and the next gets no answer.
           decide(LongMs)
-          check nextAsked(before)
+          check next(
+            seen,
+            proc(a: Answered): bool =
+              a.allowed and a.validMs == LongMs,
+          )
           let cancelled = sawCancel.load
           hold()
           setScript(rule(vHang, "remote-use", "c1"))
-          check nextAsked(before + 1)
+          check waitUntil(
+            proc(): bool =
+              hanging.load > 0,
+            LongMs + 10_000 * Slow,
+          )
+          let hung = answers().len
           decide(ShortMs)
-          check nextAsked(before + 2)
-          check sawCancel.load == cancelled + 1
+          check next(hung, allowed)
+          check sawCancel.load > cancelled
           release()
         of tnSetBack:
           setRemoteSrcWallOffsetMsForTests(-3_600_000)
-          check nextAsked(before)
+          check next(seen, allowed)
         inc events
         st.emit.store(events)
         check until(e.returned.load == events)
         check ends.returned.load == 0
         check st.accepts.load == accepts
-      # No decision was asked for twice, and the last is not the first one's end.
-      check asked("c1") == 1 + 6 + 4
+      # No decision that came in time was asked for twice, and the last is not the
+      # first one's end.
+      check asked("c1") >= 1 + 6 + 4
+      let inOrder = answers().sortedByIt(it.came)
+      for i in 1 ..< inOrder.len:
+        let a = inOrder[i - 1]
+        if a.allowed:
+          checkpoint "answer " & $i & " of " & $inOrder.len & ", valid for " & $a.validMs &
+            " ms, took " & $((a.ended - a.came) div 1_000_000) & " ms"
+          check (inOrder[i].came - a.came) div 1_000_000 > a.validMs div 2
       check (getMonoTime() - began).inMilliseconds > 3 * ShortMs
       check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecOk
 

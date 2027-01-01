@@ -108,6 +108,14 @@ type
     port*: uint16 ## of the address, for `remote-use`; otherwise 0
     ticks*: int64 ## when it came, as `getMonoTime().ticks`
 
+  Answered* = object ## An evaluation this fake has answered.
+    what*: string
+    consumer*: string
+    verdict*: Verdict
+    validMs*: int64 ## of the rule it was answered by
+    came*, ended*: int64 ## `getMonoTime().ticks`
+    cancelled*: bool ## the Runtime had given it up when the answer was ready
+
 const
   CaModuleName* = AuthorityModule
   Everything* = 600_000'i64 ## ten minutes
@@ -120,7 +128,7 @@ type SharedText = object
 
 var
   lock: Lock
-  script, records: SharedText
+  script, records, answers: SharedText
   fakeClock: Clock ## set before an engine starts
   order: Atomic[int]
   decisions: Atomic[int]
@@ -382,9 +390,34 @@ proc received*(): seq[Received] =
     except ValueError:
       discard
 
+proc answered*(): seq[Answered] =
+  ## The evaluations answered, in the order of their answers.
+  var text: string
+  withLock lock:
+    text = answers.getText()
+  for line in text.split('\x1E'):
+    if line.len == 0:
+      continue
+    let f = line.split('\x1F')
+    try:
+      result.add(
+        Answered(
+          what: f[0],
+          consumer: f[1],
+          verdict: Verdict(parseInt(f[2])),
+          validMs: parseBiggestInt(f[3]),
+          came: parseBiggestInt(f[4]),
+          ended: parseBiggestInt(f[5]),
+          cancelled: f[6] == "1",
+        )
+      )
+    except ValueError:
+      discard
+
 proc forget*() =
   withLock lock:
     records.len = 0
+    answers.len = 0
 
 proc resetFake*() =
   ## A new authority: no script, no records, policy revision 0, the gate open.
@@ -745,6 +778,7 @@ proc fakeDispatch(
       else:
         (csize_t(0), csize_t(0))
     var rules: seq[Rule]
+    let came = getMonoTime().ticks
     withLock lock:
       let text = script.getText()
       records.addText(
@@ -758,13 +792,27 @@ proc fakeDispatch(
           $rtLen,
           $modLen,
           $port,
-          $getMonoTime().ticks,
+          $came,
         ].join("\x1F") & "\x1E"
       )
       for part in text.split('\x1E'):
         if part.len > 0:
           rules.add(decodeRule(part))
     var r = matching(rules, what, consumer, port)
+    defer:
+      let cancelled = inv != nil and inv.vtable.isCancelled(inv)
+      withLock lock:
+        answers.addText(
+          [
+            what,
+            consumer,
+            $ord(r.verdict),
+            $r.validMs,
+            $came,
+            $getMonoTime().ticks,
+            (if cancelled: "1" else: "0"),
+          ].join("\x1F") & "\x1E"
+        )
     if r.verdict == vHang and hangGate.load and hangPasses.fetchSub(1) > 0:
       r.verdict = vAllow
     if r.verdict in {vHang, vHangDeny, vHangError}:
