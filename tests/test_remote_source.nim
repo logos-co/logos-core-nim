@@ -2465,8 +2465,16 @@ when defined(posix) or defined(windows):
         tnHang
         tnSetBack
 
+      var steps: seq[(int64, string)] # what this thread did, and when
+
+      proc script(r: Rule) =
+        setScript(r)
+        steps.add(
+          (getMonoTime().ticks, "script: " & $r.verdict & " for " & $r.validMs & " ms")
+        )
+
       proc decide(validMs: int) =
-        setScript(allow("remote-use", "c1", validMs = validMs))
+        script(allow("remote-use", "c1", validMs = validMs))
 
       proc answers(): seq[Answered] =
         answered().filterIt(it.what == "remote-use" and it.consumer == "c1")
@@ -2490,6 +2498,47 @@ when defined(posix) or defined(windows):
       proc allowed(a: Answered): bool =
         a.allows and not a.cancelled
 
+      proc story(): string =
+        ## Every question with its time and why it was asked, between the steps of this
+        ## thread, for a red: how many there are depends on the machine.
+        var lines = steps
+        var why = "the connect"
+        var early = 0'i64 # before this one the next question has no need
+        let all = answers()
+        for q in received():
+          if q.what != "remote-use" or q.consumer != "c1":
+            continue
+          if q.ticks < early:
+            why = "WITHOUT NEED, the last answer came in time"
+          early = 0
+          var line = "question, " & why & ": "
+          let at = all.findIt(it.came == q.ticks)
+          if at < 0:
+            line.add("no answer yet")
+            why = "after one without an answer"
+          else:
+            let a = all[at]
+            line.add(
+              $a.verdict & " for " & $a.validMs & " ms, took " &
+                $((a.ended - a.came) div 1_000_000) & " ms"
+            )
+            if a.cancelled:
+              line.add(", given up before that")
+            why =
+              if a.allowed:
+                early = a.came + a.validMs * 500_000
+                "the next decision"
+              elif a.cancelled:
+                "after one that was given up"
+              else:
+                "after one that failed"
+          lines.add((q.ticks, line))
+        result = "\n"
+        for (ticks, what) in lines.sortedByIt(it[0]):
+          result.add(
+            "  " & $((ticks - lines[0][0]) div 1_000_000) & " ms: " & what & "\n"
+          )
+
       decide(ShortMs)
       var rb: LogosRuntimeControlBinding
       require connectRem(p.c1Rc, partyB.id, st.port, p.rcRoot, rb).code == ecOk
@@ -2508,13 +2557,14 @@ when defined(posix) or defined(windows):
       var events = 0
       for turn in [tnAllow, tnError, tnOver, tnHang, tnSetBack, tnAllow]:
         checkpoint $turn
+        steps.add((getMonoTime().ticks, $turn))
         let seen = answers().len
         case turn
         of tnAllow:
           check next(seen, allowed)
         of tnError, tnOver:
           if turn == tnError:
-            setScript(rule(vError, "remote-use", "c1"))
+            script(rule(vError, "remote-use", "c1"))
           else:
             decide(0)
           check next(
@@ -2535,7 +2585,7 @@ when defined(posix) or defined(windows):
           )
           let cancelled = sawCancel.load
           hold()
-          setScript(rule(vHang, "remote-use", "c1"))
+          script(rule(vHang, "remote-use", "c1"))
           check waitUntil(
             proc(): bool =
               hanging.load > 0,
@@ -2561,11 +2611,12 @@ when defined(posix) or defined(windows):
       for i in 1 ..< inOrder.len:
         let a = inOrder[i - 1]
         if a.allowed:
-          checkpoint "answer " & $i & " of " & $inOrder.len & ", valid for " & $a.validMs &
-            " ms, took " & $((a.ended - a.came) div 1_000_000) & " ms"
+          checkpoint "question " & $(i + 1) & " of " & $inOrder.len
           check (inOrder[i].came - a.came) div 1_000_000 > a.validMs div 2
       check (getMonoTime() - began).inMilliseconds > 3 * ShortMs
       check rcCall(addr rb, "get_self", @[0xA0'u8]).code == ecOk
+      if testStatusIMPL == TestStatus.FAILED:
+        echo story()
 
     test "[RUN-1359] [RUN-1360] [IMPL-DECISION G1491] a remote-use decision that ends with no other ends the Runtime Control subscriptions of its binding at once, NOT_AUTHORISED, however far the wall clock was set back; the binding carries nothing and waits for one last answer: with an allow it can be used again, and without one it is closed":
       resetFake()
