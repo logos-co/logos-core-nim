@@ -286,6 +286,11 @@ type
     path: cstring
     next: ptr WinAcGrant
 
+  LockAnswer = enum
+    laNone ## not asked, or not answered yet
+    laStored
+    laRefused
+
   HostObj = object
     sup: HostSupervisor
     refs: Atomic[int]
@@ -364,6 +369,8 @@ type
     operatorStopped: bool ## [G1248; D2-C2]
     memberAlone: bool ## [AMEND RUNTIME §4.2.1]
     memberEndedOnCtl: bool ## set when `group_member_ended` arrived on fd 3
+    lockAnswer: LockAnswer
+      ## [IMPL-DECISION G1525] under `lock`: what the Runtime said to `lockStored`
     groupNext: ptr HostObj ## linked list inside `GroupHostObj.members`
     next: ptr HostObj
 
@@ -450,6 +457,11 @@ type
     ## callee posts precedes anything they report [R27]. A callee that keeps
     ## `h` retains it.
 
+  LockNotify* = proc(ctx: pointer, h: Host) {.nimcall, gcsafe, raises: [].}
+    ## [IMPL-DECISION G1525] The Loader's thread: `h` joined a group host whose lock the
+    ## store may not name. The callee retains `h`, returns at once, and the Runtime thread
+    ## answers with `answerLock`.
+
   AbandonFn* = proc(call: ptr LogosAsyncCall) {.nimcall, gcsafe, raises: [].}
     ## Releases a local prepared call of a host that ended without releasing
     ## it. Never waits for the Runtime thread; returns once no callback of the
@@ -489,6 +501,8 @@ type
     queued: int ## jobs sent and not yet taken, under `lock`
     onEnd: EndNotify
     onEndCtx: pointer
+    onLock: LockNotify
+    onLockCtx: pointer
     abandon: AbandonFn
     onIo: IoSink ## [G273] where a host's loop events go
     onIoCtx: pointer
@@ -596,6 +610,12 @@ when defined(posix) or defined(windows):
       return
     s.onEnd = fn
     s.onEndCtx = ctx
+
+  proc setLockNotify*(s: HostSupervisor, fn: LockNotify, ctx: pointer) =
+    ## Before the first spawn.
+    if s != nil:
+      s.onLock = fn
+      s.onLockCtx = ctx
 
   proc setAbandon*(s: HostSupervisor, fn: AbandonFn) =
     ## Before the first host.
@@ -1330,6 +1350,18 @@ when defined(posix) or defined(windows):
       if gate != nil:
         cast[JoinGateForTests](gate)(cstring(instance))
 
+    var lockGate: Atomic[pointer]
+
+    proc setLockGateForTests*(gate: JoinGateForTests) =
+      ## [G1525] Runs in each hosted start on the Loader's thread, before it asks the
+      ## Runtime to store the lock of the host that it joined; never when it need not ask.
+      lockGate.store(cast[pointer](gate))
+
+    proc lockGateForTests*(instance: string) =
+      let gate = lockGate.load
+      if gate != nil:
+        cast[JoinGateForTests](gate)(cstring(instance))
+
     var hookLock: Lock
     var heldHosts, brokenHosts: array[64, uint] ## [plan §2.3] under `hookLock`
     var holdingAll: bool ## [plan §2.3] under `hookLock`: every host's end is held
@@ -1792,6 +1824,27 @@ when defined(posix) or defined(windows):
   proc dropGroup*(g: GroupHost) =
     if g != nil and g.refs.fetchSub(1) == 1:
       freeGroup(g)
+
+  proc lockStored*(h: Host): bool =
+    ## [IMPL-DECISION G1525] On the Loader's thread, which holds no lock here and has
+    ## joined `h` to a group host: asks the Runtime to store the name of that host's lock
+    ## for the member, and waits for its answer. False when it did not store it, or the
+    ## start is over. The Runtime thread answers always: it does not leave while a hosted
+    ## start runs (`busy`), and it never waits for the Loader.
+    let s = h.sup
+    if s.onLock == nil:
+      return false
+    s.onLock(s.onLockCtx, h)
+    withLock h.lock:
+      while h.lockAnswer == laNone:
+        wait(h.cond, h.lock)
+      result = h.lockAnswer == laStored
+
+  proc answerLock*(h: Host, stored: bool) =
+    ## [IMPL-DECISION G1525] The Runtime thread's answer to `lockStored`.
+    withLock h.lock:
+      h.lockAnswer = (if stored: laStored else: laRefused)
+      broadcast(h.cond)
 
   proc initSent*(h: Host): bool =
     ## [G1436] The Loader has written `init`: the module's initialization may run.
@@ -5020,6 +5073,9 @@ else:
   proc busy*(s: HostSupervisor): bool =
     false
 
+  proc setLockNotify*(s: HostSupervisor, fn: LockNotify, ctx: pointer) =
+    discard
+
   proc closeSupervisor*(s: HostSupervisor) =
     discard
 
@@ -5120,10 +5176,19 @@ else:
     proc initGateForTests*(instance: string) =
       discard
 
+    proc lockGateForTests*(instance: string) =
+      discard
+
   proc retainGroup*(g: GroupHost) =
     discard
 
   proc dropGroup*(g: GroupHost) =
+    discard
+
+  proc lockStored*(h: Host): bool =
+    false
+
+  proc answerLock*(h: Host, stored: bool) =
     discard
 
   proc initSent*(h: Host): bool =

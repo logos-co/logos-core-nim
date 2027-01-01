@@ -15843,7 +15843,7 @@ proc sourceQuiescent(st: State, source: string): Result[void, TransferRefusal] =
           return err(
             (
               ecNotReady,
-              "a shared Module Host of an earlier run may still hold the transfer source's state (or its lock file is missing): " &
+              "a shared Module Host that ran the transfer source, of this run or an earlier one, may still hold its state (or its lock file is missing): " &
                 stillLocked[0],
             )
           )
@@ -20842,6 +20842,41 @@ proc hostEnded(st: State, h: Host, e: HostEndNote) =
   if x.realization != nil:
     st.hostFailed(x, f)
 
+proc lockAsked(st: State, h: Host) =
+  ## [AMEND RUNTIME §9.3; IMPL-DECISION G1525] The start of `h`'s member joined another
+  ## Module Host than the one whose lock its own start stored, and waits before the
+  ## member's initialization. "Stored" leaves only after a write that has the name. The
+  ## first name stays: a host that had it may have run the member before, and
+  ## `unconfirmed` takes it out once its file is free.
+  var x: Inst
+  for y in st.instances.values:
+    if y.attempt != nil and hostIn(y.attempt.services) == h:
+      x = y
+      break
+  if x.isNil or x.attempt.cancelled or x.attempt.expired or x.attempt.failed:
+    h.answerLock(stored = false)
+    return
+  let name = groupLockName(h.hostGroup)
+  if name.len == 0:
+    # Its host ended meanwhile: `init` fails, and the start with it.
+    h.answerLock(stored = true)
+    return
+  let isNew = name notin x.groupLocks
+  if isNew or st.storeFailed:
+    if isNew:
+      x.groupLocks.add(name)
+    let w = st.persist()
+    if w.isErr:
+      # As when the first name is not stored, and not as at the end of a start, where the
+      # module runs already: nothing of it is loaded, so the start fails.
+      if isNew:
+        x.groupLocks.setLen(x.groupLocks.high)
+      st.storeFailure(w.error)
+      h.answerLock(stored = false)
+      return
+    st.written(nil)
+  h.answerLock(stored = true)
+
 proc overtaken(a: Attempt, phase: Opt[FailedPhase]): bool =
   ## [AMEND RUNTIME §5.3; G1477] The Loader refused `a` because its group's definition
   ## changed after the start was accepted. Only the Loader knows: a module may also fail by
@@ -22419,8 +22454,8 @@ proc handle(st: State, m: sink Msg) {.gcsafe.} =
     dec st.busy
     st.jobClock = getMonoTime()
   of mkCallDone, mkDiagnostic, mkAsync, mkCallJobDone, mkDeferredIdle, mkEvaluated,
-      mkRcHandled, mkIo, mkHostEnded, mkSubEndDone, mkSysCallDone, mkHandoffVerified,
-      mkFacadeProcEnded:
+      mkRcHandled, mkIo, mkHostEnded, mkLockAsked, mkSubEndDone, mkSysCallDone,
+      mkHandoffVerified, mkFacadeProcEnded:
     discard
   case m.kind
   of mkBound:
@@ -22486,6 +22521,10 @@ proc handle(st: State, m: sink Msg) {.gcsafe.} =
   of mkHostEnded:
     let h = cast[Host](m.host)
     st.hostEnded(h, m.hostEnd)
+    dropHost(h) # the message's
+  of mkLockAsked:
+    let h = cast[Host](m.host)
+    st.lockAsked(h)
     dropHost(h) # the message's
   of mkFacadeProcEnded:
     st.facadeProcEnded(m.facadeProvider, m.facadeRun, m.facadeHow)
@@ -22832,9 +22871,10 @@ proc restore(st: State, snap: Snapshot) =
     var groupLocks = s.groupLocks
     if s.groupHosted and s.state in {msLoaded, msStopping, msError}:
       # [IMPL-DECISION G1465] A start stores a name before its Loader call, and the
-      # call may join a host that another member's start made meanwhile: that host's
-      # name is stored when the start has ended well. So a member of a start that had
-      # not, takes every group's lock that is held. All are of hosts of the earlier run.
+      # call may join a host that another member's start made meanwhile. An older build
+      # stored that host's name when the start had ended well, this one before the
+      # member's initialization (G1525). So a member of a start that had not, takes every
+      # group's lock that is held. All are of hosts of the earlier run.
       if heldAtOpening.isNone:
         heldAtOpening = Opt.some(heldGroupLocks(st.cfg.workDir))
       for lk in heldAtOpening.get:
@@ -23120,6 +23160,11 @@ proc hostEndSink(ctx: pointer, h: Host, e: HostEnd) {.nimcall, gcsafe, raises: [
       ),
     )
   )
+
+proc lockSink(ctx: pointer, h: Host) {.nimcall, gcsafe, raises: [].} =
+  ## [IMPL-DECISION G1525] The Loader's thread: `h`'s member waits for `lockAsked`.
+  retain(h)
+  cast[ptr Shared](ctx).post(Msg(kind: mkLockAsked, host: h))
 
 func endpointBase(cfg: EngineConfig): string =
   ## [C36] `runtime.endpoint_dir`, by default `<work_dir>/endpoints`.
@@ -23446,7 +23491,7 @@ proc freeEngine(e: Engine) =
       break
     if not got:
       break
-    if m.kind == mkHostEnded:
+    if m.kind in {mkHostEnded, mkLockAsked}:
       dropHost(cast[Host](m.host))
   e.inbox.close()
   e.jobs.close()
@@ -23600,6 +23645,7 @@ proc openEngine*(cfg: EngineConfig): Result[Engine, EngineError] =
       # [G1121] Index i is `cfg.hostPrograms[i]` (`hostProgramIndex`).
       discard addProgram(cast[HostSupervisor](e.hosts), p.path, p.env, p.disclaim)
     setEndNotify(cast[HostSupervisor](e.hosts), hostEndSink, cast[pointer](e))
+    setLockNotify(cast[HostSupervisor](e.hosts), lockSink, cast[pointer](e))
     setAbandon(cast[HostSupervisor](e.hosts), abandonCall)
   when defined(lcnTestHooks):
     e.ownFaults = cfg.loaderFaults.isNil

@@ -9495,6 +9495,35 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   back. `test_rcevents_ca`: the event, then denied or allowed.
 - **Status:** built.
 
+### G1525 — The store has the name of a member's Module Host before the member's initialization
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.3 (l.2568, l.3413); LOADER §6.1. Amends G1465.
+- **What was wrong:** a member's start stores the name of a group restart lock before its Loader call. That call can
+  end in another host: one that another start made meanwhile, or one under a fresh name because the host that was there
+  ended. The store got that host's name only when the start ended well. A start that failed in its initialization never
+  stored it. Once such a member was stopped or retired, its state could be moved while the host might still run it.
+- **Decision:** after the join and before `init`, the Loader's thread compares the two names. When they differ it asks
+  the Runtime to store the name, and waits for the answer. "Stored" comes only after a write that has the name. The
+  order is: the question, the last look at the cancellation, then `init`. That look stays the last thing before the
+  module's code.
+  - **The names are the same in nearly every start,** and then nothing is asked and no write is added.
+  - **The first name stays on the list.** It may be that of a host that the member ran in before. The next start takes
+    it out once its file is free (`unconfirmed`), and a move looks at the file.
+  - **A write that fails fails the start.** Nothing of the module is loaded at that moment. The name leaves the list
+    again, as the first name does. At the end of a start it is otherwise: the module runs then, so the start goes on
+    and the write is tried again (I82).
+  - **A start that is over gets "no".** Its cancellation is set by then, so the Loader answers `CANCELLED` and no
+    failure.
+  - **The wait always ends.** The Runtime's thread never waits for the Loader, and it does not leave while a hosted
+    start runs.
+- **Limits:**
+  - After "stored", a stop at the last look leaves the name of a host in which the member was never initialized. A move
+    of its state then waits for that host, as it does today for a first name that a running host has.
+  - The refusal of a move named a host of an earlier run only. Its words cover this run too now.
+- **Tests:** `test_host_groups`: HG-19 (the store of a killed Runtime has the name), HG-44 (an initialization that
+  fails, a stop, then a move), HG-45 (the write fails), HG-46 (a stop or the shutdown while the question waits, before
+  it and after it), HG-47 (the usual start asks for nothing and writes as often as before).
+- **Status:** built 2027-01-01.
+
 ### G1526 — The authority writes on a thread of its own, and no decision waits for an audit record
 - **Kind:** IMPL · **Specs** (`91b1e4cd`): CA §9 (l.1294, l.1301, l.1305-1310). Amends G376, G1357 and G1489.
 - **What was wrong:** one thread decided and wrote. While the disk held a sync, nobody got a decision, the Runtime
@@ -15812,10 +15841,8 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   members waiting until it can be opened or is taken away. The diagnostic says so.
 - **Found with it:** a member that waited for a held file and had a name whose file was missing too waited for the whole run,
   though such a name holds nobody at the opening (G1427). It no longer counts at the later tries either.
-- **Known:** a member whose start did not end well in a joined host, by its initialization or because the Runtime refused the
-  answer, has not that host's name. If it was stopped or retired after that, the next start does not make up for it.
-- **For later:** store the name of the joined host before the member's initialization begins, so that the store is right at each
-  moment. It needs a step from the host's supervisor back to the engine in the middle of the Loader call.
+- **Since G1525** a start stores the name of the host that it joined before the member's initialization. This row stays
+  for stores that an older build left, and as a second line.
 - **Status:** built for 0.7.0. **Tests:** `test_host_groups`: HG-19 (POSIX) kills a Runtime while one member initializes in the
   host that another's start made, and keeps the lock held by a process that the module forked. HG-18 writes such a store itself,
   in each of the three states, and runs on Windows too, where a Runtime's end takes every process of its hosts with it.
@@ -25124,6 +25151,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1522 | Under Open Admission, an observer waits half a second for the reason of a handle's end | IMPL | 6 |
 | G1523 | What of a hosted module's prepared calls waits for the Runtime, and what does not | IMPL | 5 |
 | G1524 | A purge leaves a record | IMPL | 6 |
+| G1525 | The store has the name of a member's Module Host before the member's initialization | IMPL | 7 |
 | G1526 | The authority writes on a thread of its own, and no decision waits for an audit record | IMPL | 7 |
 | G1527 | A package error's message is a text on one line, whatever bytes an archive holds | IMPL | 9 |
 

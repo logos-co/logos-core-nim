@@ -153,8 +153,8 @@ proc startHosted*(
     return cancelledStart()
 
   var grp: GroupHost = nil
+  var actualLock = ""
   if spec.hostGroup.isSome:
-    var actualLock = ""
     grp = h.supervisor.joinOrSpawnGroup(
       spec.hostGroup.get, groupProgramIdx, spec.workDir, groupLockName, h, spec.module,
       spec.moduleInstance, actualLock,
@@ -269,6 +269,19 @@ proc startHosted*(
     for i in 0 ..< b.len:
       b[i] = call.configuration[i]
     init.configuration = Opt.some(b)
+  if grp != nil and actualLock != groupLockName:
+    # [AMEND RUNTIME §9.3; IMPL-DECISION G1525] The host is another one than the store
+    # names for this member: another start made it, or the one that was there ended.
+    # Nothing of the member may run in it before the store has its lock's name.
+    when defined(lcnTestHooks):
+      lockGateForTests(spec.moduleInstance)
+    if not h.lockStored():
+      h.endHost("the Runtime did not store which Module Host it joined", grp)
+      if wasCancelled():
+        return cancelledStart()
+      return failedWith(
+        realizationFailed("the Runtime could not store which Module Host it joined")
+      )
   if wasCancelled():
     # [LDR-0086; IMPL-DECISION G1436] The last moment at which nothing of the module was
     # loaded: a `realize` that is cancelled before `_MODULE_init` creates nothing. A host

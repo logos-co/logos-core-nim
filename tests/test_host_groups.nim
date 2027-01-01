@@ -65,7 +65,8 @@ else:
 
   import logos_sdk_common/testing/repopaths
   import ../src/logos_core/testing/sanitizerenv
-  from ../src/logos_core/durable import setFlushDelayForTests, writesForTests
+  from ../src/logos_core/durable import
+    refuseWritesForTests, setFlushDelayForTests, writesForTests
   import
     ../src/logos_core/runtime/[
       authscopes, authz, carrier, carrierid, engine, host_config, hostgroups, hostlock,
@@ -395,20 +396,29 @@ else:
       ]
     )
 
+  var p2Came, p1Ready: Atomic[bool]
+
+  proc overlap(instance: cstring) {.nimcall, gcsafe, raises: [].} =
+    ## p1 makes the group's host only once p2's attempt has chosen a name of its own,
+    ## and p2 goes on, into that host, once p1 is ready.
+    if $instance == "p2":
+      p2Came.store(true)
+      while not p1Ready.load:
+        sleep(1)
+    else:
+      while not p2Came.load:
+        sleep(1)
+
+  var
+    asks: Atomic[int] ## [G1525] the starts that had to ask for their host's lock
+    mayAsk: Atomic[bool]
+
+  proc asking(instance: cstring) {.nimcall, gcsafe, raises: [].} =
+    discard asks.fetchAdd(1)
+    while not mayAsk.load:
+      sleep(1)
+
   when defined(posix):
-    var p2Came, p1Ready: Atomic[bool]
-
-    proc overlap(instance: cstring) {.nimcall, gcsafe, raises: [].} =
-      ## p1 makes the group's host only once p2's attempt has chosen a name of its own,
-      ## and p2 goes on, into that host, once p1 is ready.
-      if $instance == "p2":
-        p2Came.store(true)
-        while not p1Ready.load:
-          sleep(1)
-      else:
-        while not p2Came.load:
-          sleep(1)
-
     proc runToBeKilled(dir: string) =
       ## The Runtime of HG-19. It never ends by itself in the test.
       seqNum = 900 # an endpoint directory that no test of the first program has
@@ -2552,7 +2562,7 @@ else:
         discard run.waitForExit()
         run.close()
 
-        # The store has p2 in its start, with a name that no host took.
+        # The store has p2 in its start, with a name that no host took first.
         var theirs: string
         block:
           var (st, was) = openStore(cfg.storeDir.get).tryGet
@@ -2562,9 +2572,12 @@ else:
               check inst.state == msReady and inst.groupLocks.len == 1
               theirs = groupLockPath(cfg.workDir, inst.groupLocks[0])
             elif inst.instance == "p2":
-              check inst.state == msLoaded and inst.groupLocks.len == 1
+              # [IMPL-DECISION G1525] And behind it the name of the host that it is in.
+              check inst.state == msLoaded and inst.groupLocks.len == 2
               let unused = groupLockPath(cfg.workDir, inst.groupLocks[0])
               check unused != theirs and lockExistsAndFree(unused)
+              if inst.groupLocks.len == 2:
+                check groupLockPath(cfg.workDir, inst.groupLocks[1]) == theirs
         check fileExists(theirs) and not lockExistsAndFree(theirs)
         discard cfg.prepareAt("p1")
         discard cfg.prepareAt("p2")
@@ -2621,6 +2634,220 @@ else:
         check readFile(cfg.stateRoot.get / "p3" / "payload.txt") == "hello-group-state"
         g.shutdown()
         discard g.close()
+
+    # [IMPL-DECISION G1525] The name of the host that a member joined -------------------
+
+    proc storedLocks(cfg: EngineConfig, instance: string): seq[string] =
+      let text = readFile(cfg.storeDir.get / SnapshotName)
+      let snap = decodeSnapshot(text.toOpenArrayByte(0, text.high)).tryGet
+      for inst in snap.instances:
+        if inst.instance == instance:
+          return inst.groupLocks
+
+    proc heldBeside(e: Engine, s: var Starting, t: var Thread[ptr Starting]): string =
+      ## p2's start has stored a name of its own and waits, and p1 is ready in a host that
+      ## its own start made, whose lock this is. `p1Ready` lets p2 go on into that host.
+      p2Came.store(false)
+      p1Ready.store(false)
+      asks.store(0)
+      mayAsk.store(true)
+      setJoinGateForTests(overlap)
+      setLockGateForTests(asking)
+      s.inBackground(t, e, "p2")
+      check waitUntil(
+        proc(): bool =
+          p2Came.load
+      )
+      check e.start("p1").tryGet.state == msReady
+      e.groupLockForTests("p1")
+
+    proc goesOn(s: var Starting, t: Thread[ptr Starting]): int =
+      ## p2's start goes on to its end, and its answer.
+      p1Ready.store(true)
+      joinThread(t)
+      setJoinGateForTests(nil)
+      setLockGateForTests(nil)
+      s.code.load
+
+    proc twoOfUi(dir: string): tuple[cfg: EngineConfig, e: Engine] =
+      result.cfg = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+      result.e = openEngine(result.cfg).tryGet
+      for m in ["p1", "p2"]:
+        discard result.cfg.prepareAt(m)
+        check result.e.create(probeRec(m), m).isOk
+
+    test "[RUN-A008] [IMPL-DECISION G1525] HG-44: a member whose initialization fails in a host that another start made: the store has that host's name, and the member's state is not moved while the host may run":
+      let dir = freshDir("hg44")
+      let (cfg, e) = twoOfUi(dir)
+      let rtId = e.runtimeInstanceId
+      check e.create(client(), "orch").isOk
+      discard cfg.prepareAt("p2", "fail-init")
+      writeFile(cfg.stateRoot.get / "p2" / "payload.txt", "hello-group-state")
+      var s: Starting
+      var t: Thread[ptr Starting]
+      let theirs = e.heldBeside(s, t)
+      check theirs notin cfg.storedLocks("p2")
+      check s.goesOn(t) == ord(ecOk)
+      check asks.load == 1
+      check e.view("p2").get.state == msError
+      check readLinesSafe(cfg.stateRoot.get / "p2" / "inits").len > 0
+      check theirs in cfg.storedLocks("p2")
+      # Stopped, it is no member any more that waits for every group's host (G1465).
+      check e.stop("p2").isOk
+      check theirs in cfg.storedLocks("p2")
+      check e.view("p1").get.state == msReady
+      e.shutdown()
+      discard e.close()
+      check noHostLeft()
+
+      for isHeld in [true, false]: # as if the Runtime had ended and the host had not
+        checkpoint "held: " & $isHeld
+        var fd = InvalidHostLock
+        if isHeld:
+          let (taken, got) = takeGroupLock(cfg.workDir, theirs)
+          check taken == loTaken
+          fd = got
+        var again = baseCfg(dir, groups = @[groupDef("ui")], withStore = true)
+        again.runtimeInstanceId = rtId
+        let f = openEngine(again).tryGet
+        let moved = f.bootstrap(
+          @[
+            BootstrapInstance(instance: "orch", record: client()),
+            BootstrapInstance(instance: "p1", record: probeRec("p1")),
+            BootstrapInstance(instance: "p3", record: probeRec("p3")),
+          ],
+          "orch",
+          @[StateTransfer(source: "p2", target: "p3", mode: tmCopy)],
+        )
+        check moved.isErr == isHeld
+        if moved.isErr:
+          check moved.error.code == ecNotReady
+          check groupLockPath(cfg.workDir, theirs) in moved.error.message
+        else:
+          check readFile(cfg.stateRoot.get / "p3" / "payload.txt") == "hello-group-state"
+        f.shutdown()
+        discard f.close()
+        closeLock(fd)
+
+    test "[RUN-A008] [RUN-0358] [IMPL-DECISION G1525] HG-45: the name of the joined host cannot be stored: the member is not initialized and its start fails, the others go on, and it can start again":
+      let dir = freshDir("hg45")
+      let (cfg, e) = twoOfUi(dir)
+      var s: Starting
+      var t: Thread[ptr Starting]
+      let theirs = e.heldBeside(s, t)
+      let pid = e.groupPidForTests("p1")
+      refuseWritesForTests(true)
+      check s.goesOn(t) != ord(ecOk)
+      refuseWritesForTests(false)
+      # Nothing that is not stored is shown, the failure neither.
+      check waitUntil(
+        proc(): bool =
+          e.diagnostics.anyIt("the execution state is persisted again" in it)
+      )
+      let v = e.view("p2").get
+      checkpoint $v.state & " " & $v.failure
+      check v.state == msError and v.failure.isSome
+      if v.failure.isSome:
+        check "could not store which Module Host it joined" in v.failure.get.reason
+      check readLinesSafe(cfg.stateRoot.get / "p2" / "inits").len == 0
+      check e.view("p1").get.state == msReady
+      # Not kept in memory either: p2 left that host without an initialization.
+      check theirs notin cfg.storedLocks("p2")
+      check e.start("p2").tryGet.state == msReady
+      check e.groupPidForTests("p2") == pid
+      check theirs in cfg.storedLocks("p2")
+      e.shutdown()
+      discard e.close()
+      check noHostLeft()
+
+    test "[RUN-A008] [LDR-0086] [IMPL-DECISION G1525] HG-46: a stop, or the Runtime's shutdown, while a start waits for the name of its host to be stored":
+      type Way = enum
+        stopFirst
+        askedFirst
+        shutdownFirst
+
+      proc stopP2(e: Engine) {.thread.} =
+        discard e.stop("p2")
+
+      proc endsAll(e: Engine) {.thread.} =
+        e.shutdown()
+
+      for way in Way:
+        checkpoint $way
+        let (cfg, e) = twoOfUi(freshDir("hg46-" & $way))
+        var s: Starting
+        var t: Thread[ptr Starting]
+        discard e.heldBeside(s, t)
+        mayAsk.store(false)
+        p1Ready.store(true)
+        check waitUntil(
+          proc(): bool =
+            asks.load == 1
+        )
+        # The start needs the Runtime's thread for its answer, so the engine stays.
+        check e.tryClose().isErr
+        e.holdPassForTests()
+        var other: Thread[Engine]
+
+        proc posted(n: int) =
+          check waitUntil(
+            proc(): bool =
+              e.postedForTests >= n
+          )
+
+        if way == askedFirst:
+          mayAsk.store(true)
+          posted(1)
+          createThread(other, stopP2, e)
+        else:
+          createThread(other, (if way == stopFirst: stopP2 else: endsAll), e)
+          posted(1)
+          mayAsk.store(true)
+        posted(2)
+        e.endPassForTests()
+        # As for any start that a stop ends: the instance as it is then.
+        check s.goesOn(t) == ord(ecOk)
+        joinThread(other)
+        let v = e.view("p2").get
+        checkpoint $v.state & " " & $v.failure
+        check v.state == msUnloaded and v.failure.isNone
+        if way != askedFirst:
+          check readLinesSafe(cfg.stateRoot.get / "p2" / "inits").len == 0
+        if way != shutdownFirst:
+          check e.view("p1").get.state == msReady
+          e.shutdown()
+        check e.close()
+        check noHostLeft()
+
+    test "[IMPL-DECISION G1525] HG-47: a member that joins the host its own start found asks for nothing, and no start writes more files than before":
+      let (cfg, e) = twoOfUi(freshDir("hg47"))
+      setLockGateForTests(asking)
+      asks.store(0)
+      mayAsk.store(true)
+      check e.start("p1").isOk
+      var writes = writesForTests()
+      check e.start("p2").isOk
+      let usual = writesForTests() - writes
+      check asks.load == 0
+      check cfg.storedLocks("p2") == @[e.groupLockForTests("p1")]
+      check e.stop("p2").isOk
+      check e.stop("p1").isOk
+      check noHostLeft()
+
+      # Into the host of another start: one write more, as at the end of a start before.
+      var s: Starting
+      var t: Thread[ptr Starting]
+      writes = writesForTests()
+      discard e.heldBeside(s, t)
+      let before = writesForTests() - writes # of p1's start and the first part of p2's
+      check s.goesOn(t) == ord(ecOk)
+      check asks.load == 1
+      let all = writesForTests() - writes
+      checkpoint "usual " & $usual & ", before " & $before & ", all " & $all
+      check all <= 2 * usual + 1
+      e.shutdown()
+      discard e.close()
+      check noHostLeft()
 
     test "[RUN-A008] [IMPL-DECISION G1430] HG-16: a member that was retired while its group ran on is not moved before the host ended":
       let dir = freshDir("hg16")

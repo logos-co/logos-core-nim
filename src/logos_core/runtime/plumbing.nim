@@ -2027,6 +2027,9 @@ type
     mkHostEnded
       ## [I91; R27] a Module Host's end, before the Loader reports anything
       ## that follows from it (`host`, `hostEnd`)
+    mkLockAsked
+      ## [IMPL-DECISION G1525] a member joined a group host whose lock its store may not
+      ## name, and its start waits for the answer (`host`)
     mkSubEndDone ## [G225] a subscription-end report job ended (`job`)
     mkSysCallDone ## [G492] the binding's own worker finished with a call
     mkHandoffVerified ## [G730] a Package Manager handoff was verified (`job`)
@@ -2125,9 +2128,9 @@ type
       verified*: HandoffNote
     of mkIo:
       io*: IoEvent
-    of mkHostEnded:
+    of mkHostEnded, mkLockAsked:
       host*: pointer ## retained for the message; the Runtime thread drops it
-      hostEnd*: HostEndNote
+      hostEnd*: HostEndNote ## `mkHostEnded`'s
     of mkFacadeProcEnded:
       facadeProvider*: string
       facadeRun*: uint64

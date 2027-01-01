@@ -1955,7 +1955,7 @@ ends it for the Module Loader; nothing restarts it (LOADER l.105). The packaged 
   `host-terminated`) once it can take it. After a completed shutdown that left it `stopping`
   (DECISIONS G357) it stays `stopping`, `unknown`, until the lock is free, then completes its stop. A
   member of a host group whose start had not ended waits for each `grp-<uuid>.lock` that is held, since
-  the store may not name its host yet (DECISIONS G1465). A diagnostic names every file that an instance
+  a store that an older build left may not name its host (DECISIONS G1465, G1525). A diagnostic names every file that an instance
   waits for. Nothing ever connects to a host of an earlier run. The files are not removed;
   they hold no data.
 - **A hosted provider** (an instance whose record names a contract; DECISIONS G267, G273, G274):
