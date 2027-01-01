@@ -699,36 +699,6 @@ when defined(posix) or defined(windows):
         f.seen(text)
     )
 
-  var
-    standstillMs: Atomic[int]
-    standstillOver: Atomic[bool]
-    standstillThread: Thread[MonoTime]
-
-  proc standstillMain(began: MonoTime) {.thread.} =
-    # It may itself begin after the standstill, or after all is over.
-    var last = began
-    while true:
-      let over = standstillOver.load
-      sleep(10)
-      let now = getMonoTime()
-      standstillMs.store(max(standstillMs.load, int((now - last).inMilliseconds)))
-      last = now
-      if over:
-        break
-
-  template longestStandstill(body: untyped): int =
-    ## How long this process stood still at most while `body` ran, in ms. A machine may
-    ## stop everything for seconds; what the Runtime allows 2 s for is then over. The
-    ## thread that measures has this process's processors and priority, and so has the
-    ## listener's process, which this one starts.
-    standstillMs.store(0)
-    standstillOver.store(false)
-    createThread(standstillThread, standstillMain, getMonoTime())
-    body
-    standstillOver.store(true)
-    joinThread(standstillThread)
-    standstillMs.load
-
   proc acceptedFd(listener: cint): cint =
     ## The next connection to `listener`, not blocking.
     var fd: cint = -1
@@ -1693,53 +1663,51 @@ when defined(posix) or defined(windows):
       check f.e.diagnostics().countIt(text in it) == 1
       f.finish()
 
+    test "[IMPL-DECISION G1469] the time in which the supervision thread stood still does not count towards the 2 s that a stopped process has":
+      # It stands still itself from 200 ms after it listened, and takes its stop after that.
+      putEnv("LCN_REMOTE_TEST_WEDGE_MS", "3300")
+      let f = newFx(exports = @[])
+      delEnv("LCN_REMOTE_TEST_WEDGE_MS")
+      defer:
+        holdSupervisionForTests(false)
+      sleep(500)
+      f.sup.stopListener(addressKey(tlsAt(f.port)))
+      sleep(200) # the stop is ordered
+      holdSupervisionForTests(true)
+      sleep(2_400)
+      holdSupervisionForTests(false)
+      check waitUntil(
+        proc(): bool =
+          f.sup.startListener(addressKey(tlsAt(f.port)), "127.0.0.1", f.port).isOk
+      )
+      check not f.seen(overdueText("remote listener 127.0.0.1:" & $f.port))
+      f.finish()
+
     test "[IMPL-DECISION G1433] the last read of an ended listener's channel waits for nobody: not for another process that holds the channel, silent or writing; and a message cut off there is dropped, which is said":
       for left in ["half", "held", "written"]:
         when not defined(posix):
           if left != "half":
             continue
         checkpoint(left)
-        # When everything stands still for longer than the 2 s that the process has, it
-        # is killed as soon as all goes on. Such a round shows nothing and is repeated.
-        var judged = false
-        for _ in 1 .. 5:
-          putEnv("LCN_REMOTE_TEST_LEAVE", left)
-          let f = newFx(exports = @[], snap = failSnapshot)
-          delEnv("LCN_REMOTE_TEST_LEAVE")
-          f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
-          f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
-          let t0 = getMonoTime()
-          var recorded, again = false
-          let stood = longestStandstill:
-            f.sup.stopListener(addressKey(tlsAt(f.port)))
-            recorded = f.reaches(fcEnrollment, EnrollmentStep, 2)
-            # The process that was left there would stay for a minute.
-            again = waitUntil(
-              proc(): bool =
-                f.sup.startListener(addressKey(tlsAt(f.port)), "127.0.0.1", f.port).isOk
-            )
-          let name = "remote listener 127.0.0.1:" & $f.port
-          if stood > 1_000:
-            let killed = f.seen(overdueText(name))
-            echo "    ",
-              left,
-              ": everything stood still for ",
-              stood,
-              " ms",
-              (if killed: ", the process was killed: repeated" else: "")
-            if killed:
-              f.finish()
-              continue
-          judged = true
-          check recorded
-          check f.failedCount(fcEnrollment, EnrollmentStep) == 2
-          check again
-          check (getMonoTime() - t0).inSeconds < 30
-          check f.seen(droppedText(name)) == (left != "held")
-          check not f.seen(overdueText(name))
-          f.finish()
-          break
-        check judged
+        putEnv("LCN_REMOTE_TEST_LEAVE", left)
+        let f = newFx(exports = @[], snap = failSnapshot)
+        delEnv("LCN_REMOTE_TEST_LEAVE")
+        f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
+        f.refusedDial(clientContext(stranger), keySigner(stranger.key, tlsClient))
+        let t0 = getMonoTime()
+        f.sup.stopListener(addressKey(tlsAt(f.port)))
+        check f.reaches(fcEnrollment, EnrollmentStep, 2)
+        check f.failedCount(fcEnrollment, EnrollmentStep) == 2
+        # The process that was left there would stay for a minute.
+        check waitUntil(
+          proc(): bool =
+            f.sup.startListener(addressKey(tlsAt(f.port)), "127.0.0.1", f.port).isOk
+        )
+        check (getMonoTime() - t0).inSeconds < 30
+        let name = "remote listener 127.0.0.1:" & $f.port
+        check f.seen(droppedText(name)) == (left != "held")
+        check not f.seen(overdueText(name))
+        f.finish()
 
     test "[RUN-0587] [IMPL-DECISION G1433] whoever was refused before the stop is in the record, also when the listener's process is held up right after it told the peer":
       putEnv("LCN_REMOTE_TEST_REFUSED_MS", "300")
@@ -1979,6 +1947,38 @@ when defined(posix) or defined(windows):
         check sup.startFacadeProc("p", a.id).error.code == ecNotReady
         sup.post(1, [toMessage(LcnRchCloseConn(id: 1))])
         freeRemoteSupervisor(sup)
+
+  suite "run.remote-routes: the supervisor's limits [IMPL-DECISION G1469]":
+    proc goOnMain(ms: int) {.thread.} =
+      sleep(ms)
+      holdStartsForTests(false)
+
+    test "[IMPL-DECISION G1469] a listener and a target that got ready while the supervision thread stood still, for longer than a start may take, are started":
+      const LimitMs = 2_000 * Slow
+      createDir(work / "g1469")
+      let sup = newRemoteSupervisor(
+        rExe,
+        work / "g1469",
+        snapshot,
+        hooks,
+        endpointDir = shortBase / "g1469",
+        startTimeoutMs = LimitMs,
+      )
+      doAssert sup != nil
+      let port = freePort()
+      for what in ["listener", "target"]:
+        checkpoint what
+        var goOn: Thread[int]
+        holdStartsForTests(true)
+        createThread(goOn, goOnMain, LimitMs + 1_000)
+        let t0 = getMonoTime()
+        if what == "listener":
+          check sup.startListener(addressKey(tlsAt(port)), "127.0.0.1", port).isOk
+        else:
+          check sup.acquireTarget(a.id).isOk
+        check (getMonoTime() - t0).inMilliseconds > LimitMs # the premise
+        joinThread(goOn)
+      closeRemoteSupervisor(sup)
 
   when defined(linux):
     suite "run.remote-routes: the core dump switch (G795)":

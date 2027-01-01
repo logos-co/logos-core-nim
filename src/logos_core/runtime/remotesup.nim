@@ -102,14 +102,25 @@ when defined(lcnTestHooks):
     ## until this is called with false. It reads no process's channel meanwhile.
     supervisionHeld.store(held)
 
+  var startsHeld: Atomic[bool]
+
+  proc holdStartsForTests*(held: bool) =
+    ## Test hook [G1469]: the supervision thread stands still there while a process that it
+    ## started has not said yet that it listens or is ready.
+    startsHeld.store(held)
+
 const
   RemoteProgramName* = "logos_remote"
   TargetModuleName* = "logos_remote"
     ## [DECISIONS G416; plan §3.1] reserved system name for the target
     ## process's unix-stream local-leg endpoint (`createEndpoint`)
   TickMs = 50 ## [IMPL] the supervision loop's longest wait
+  TurnMs = 4 * TickMs
+    ## [IMPL-DECISION G1469] the most that the time between two looks at the clock counts
+    ## towards a limit (`clock`)
   StopGrace = times.initDuration(seconds = 2)
-    ## [IMPL; plan §3.1 item 5] from `stop` or the channel's close to SIGKILL
+    ## [IMPL; plan §3.1 item 5] from `stop` or the channel's close to SIGKILL; as every
+    ## limit here on the supervision thread's clock
   ReadMax = 4 * 1024 * 1024
     ## [IMPL; G1433] the most that is read from one process's channel at once. More than a
     ## system keeps unread in one, so a read after the process ended leaves nothing of it;
@@ -345,6 +356,8 @@ type
     testKeyBuf: SharedBytes
     tls: TlsConfig
     startTimeoutMs: int ## [IMPL; G1200] from the spawn to `listening` or `target_ready`
+    lookedAt: MonoTime ## supervision thread: its last look at the clock (`clock`)
+    stoodNs: int64 ## supervision thread: for how long it stood still until then
     hooks: RemoteHooks
     inbound: RemoteInbound
     outbound: RemoteOutbound
@@ -487,6 +500,19 @@ func failedTargetText*(f: HandshakeFailure, count: uint64): string =
   if f.step.isSome:
     result.add(", step " & $f.step.get)
   result.add(")")
+
+proc clock(s: RemoteSupervisor): MonoTime =
+  ## [IMPL-DECISION G1469] Supervision thread: the time that its limits go by. When the
+  ## machine or this process is held, the processes it watches did not run either, or
+  ## what they said is still unread. So the time since its last look counts for at most
+  ## `TurnMs`, and a limit that passed meanwhile ends only after it ran for that long.
+  const Most = int64(TurnMs) * 1_000_000
+  let now = getMonoTime()
+  let passed = (now - s.lookedAt).inNanoseconds
+  if passed > Most and s.lookedAt.ticks != 0:
+    s.stoodNs += passed - Most
+  s.lookedAt = now
+  now - times.initDuration(nanoseconds = s.stoodNs)
 
 proc note(s: RemoteSupervisor, text: string) =
   if s.hooks.note != nil:
@@ -773,7 +799,7 @@ when defined(posix) or defined(windows):
     p.reader = newRchReader()
     p.outq.clear()
     p.state = psStarting
-    p.deadline = getMonoTime() + times.initDuration(milliseconds = s.startTimeoutMs)
+    p.deadline = s.clock + times.initDuration(milliseconds = s.startTimeoutMs)
     let snap = LcnRchMessage.decode(s.snapshotBuf.getSharedBytes)
     if snap.isOk:
       p.outq.add(frameOf(snap.get).get(newSeq[byte]()))
@@ -799,7 +825,7 @@ when defined(posix) or defined(windows):
       closeSock(p.ctl)
       p.ctl = -1
 
-  proc beginStop(p: RemoteProc, closeNow: bool) =
+  proc beginStop(s: RemoteSupervisor, p: RemoteProc, closeNow: bool) =
     ## [SPEC RUNTIME l.3303] No new connection at the address: the socket
     ## closes now; the process ends in order, or is killed after the grace.
     if p.listenFd >= 0:
@@ -810,7 +836,7 @@ when defined(posix) or defined(windows):
         p.closeCtl()
       else:
         p.queue(toMessage(LcnRchStop()))
-      p.killAt = getMonoTime() + StopGrace
+      p.killAt = s.clock + StopGrace
     p.state = psStopping
     p.reply(ecTransport, "the listener was stopped before it listened")
 
@@ -964,7 +990,7 @@ when defined(posix) or defined(windows):
           FirstBackoffMs
         else:
           min(p.backoffMs * 2, MaxBackoffMs)
-      p.restartAt = getMonoTime() + times.initDuration(milliseconds = p.backoffMs)
+      p.restartAt = s.clock + times.initDuration(milliseconds = p.backoffMs)
       p.state = psWaiting
       s.note(
         "the listener at " & p.name & " " & how & "; started again in " & $p.backoffMs &
@@ -1165,7 +1191,7 @@ when defined(posix) or defined(windows):
     p.reader = newRchReader()
     p.outq.clear()
     p.state = psStarting
-    p.deadline = getMonoTime() + times.initDuration(milliseconds = s.startTimeoutMs)
+    p.deadline = s.clock + times.initDuration(milliseconds = s.startTimeoutMs)
     let snap = LcnRchMessage.decode(s.snapshotBuf.getSharedBytes)
     if snap.isOk:
       p.outq.add(frameOf(snap.get).get(newSeq[byte]()))
@@ -1182,13 +1208,13 @@ when defined(posix) or defined(windows):
     )
     ok()
 
-  proc beginTargetStop(p: TargetProc, closeNow: bool) =
+  proc beginTargetStop(s: RemoteSupervisor, p: TargetProc, closeNow: bool) =
     if p.pid > 0:
       if closeNow:
         p.closeTargetCtl()
       else:
         p.queueTarget(toMessage(LcnRchStop()))
-      p.killAt = getMonoTime() + StopGrace
+      p.killAt = s.clock + StopGrace
     p.state = psStopping
     p.replyTargets(ecTransport, "the target process stopped before it was ready")
 
@@ -1437,7 +1463,7 @@ when defined(posix) or defined(windows):
         of jkStop:
           let p = procs.getOrDefault(j.key)
           if p != nil and p.state != psStopping:
-            p.beginStop(closeNow = false)
+            s.beginStop(p, closeNow = false)
         of jkTargetAcquire, jkFacadeStart:
           handleTargetAcquire(j)
         of jkTargetRelease:
@@ -1446,7 +1472,7 @@ when defined(posix) or defined(windows):
           if p != nil and p.id == j.run and p.uses > 0:
             dec p.uses
             if p.uses == 0 and not p.pinned:
-              p.idleAt = getMonoTime() + TargetIdleGrace
+              p.idleAt = s.clock + TargetIdleGrace
         of jkTargetKill, jkFacadeKill:
           let tk = if j.targetKey.len > 0: j.targetKey else: j.runtime
           let p = targets.getOrDefault(tk)
@@ -1457,7 +1483,7 @@ when defined(posix) or defined(windows):
           if p != nil:
             p.pinned = false
             if p.state != psStopping:
-              p.beginTargetStop(closeNow = false)
+              s.beginTargetStop(p, closeNow = false)
         of jkUpdateTrust:
           s.snapshotBuf.setSharedBytes(j.snapshot)
           let decoded = LcnRchMessage.decode(j.snapshot)
@@ -1474,12 +1500,12 @@ when defined(posix) or defined(windows):
         shutting = true
         for p in procs.values:
           if p.state != psStopping:
-            p.beginStop(closeNow = true)
+            s.beginStop(p, closeNow = true)
           else:
             p.closeCtl()
         for t in targets.values:
           if t.state != psStopping:
-            t.beginTargetStop(closeNow = true)
+            s.beginTargetStop(t, closeNow = true)
           else:
             t.closeTargetCtl()
       # Answers from the sign thread.
@@ -1626,6 +1652,14 @@ when defined(posix) or defined(windows):
       when defined(lcnTestHooks):
         while supervisionHeld.load:
           sleep(5)
+        if startsHeld.load:
+          var isStarting = false
+          for p in procs.values:
+            isStarting = isStarting or p.state == psStarting
+          for t in targets.values:
+            isStarting = isStarting or t.state == psStarting
+          while isStarting and startsHeld.load:
+            sleep(5)
         let pauseMs = reapPauseMs.load
         if pauseMs > 0:
           var isStopping = false
@@ -1636,7 +1670,7 @@ when defined(posix) or defined(windows):
           if isStopping:
             sleep(pauseMs)
       # Reaping, deadlines and restarts.
-      let now = getMonoTime()
+      let now = s.clock
       var gone: seq[seq[byte]]
       for key, p in procs.mpairs:
         if p.pid > 0:
@@ -1731,7 +1765,7 @@ when defined(posix) or defined(windows):
             elif t.state == psListening and not t.pinned and t.uses == 0 and
                 now >= t.idleAt:
               # [G572] 2 s idle grace elapsed after last binding/session/once-only.
-              t.beginTargetStop(closeNow = false)
+              s.beginTargetStop(t, closeNow = false)
             elif t.state == psStopping and now >= t.killAt:
               s.sayTargetOverdue(t)
               s.killTargetGroup(t, "it is stopping")
@@ -1760,7 +1794,7 @@ when defined(posix) or defined(windows):
               t.killAt = now
             elif t.state == psListening and not t.pinned and t.uses == 0 and
                 now >= t.idleAt:
-              t.beginTargetStop(closeNow = false)
+              s.beginTargetStop(t, closeNow = false)
             elif t.state == psStopping and now >= t.killAt:
               s.sayTargetOverdue(t)
               s.killTargetGroup(t, "it is stopping")

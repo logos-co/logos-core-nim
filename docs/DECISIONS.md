@@ -15550,9 +15550,9 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   process takes it, and each failure up to then is recorded, also when a peer keeps the process from ending and it is
   killed.
 - **What is not:**
-  - A process that does not take its stop within the 2 s is killed with what it holds. A line in the same record says that
-    failures may be missing (`overdueText`). The same line comes when a peer only delayed the end; nothing is missing then,
-    which the Runtime cannot know.
+  - A process that does not take its stop within the 2 s (on the clock of G1469) is killed with what it holds. A line
+    in the same record says that failures may be missing (`overdueText`). The same line comes when a peer only delayed
+    the end; nothing is missing then, which the Runtime cannot know.
   - A process that crashes, or that somebody else kills, loses what it holds. Its end is in the log.
   - At the end of the Runtime the channels are closed at once, with no grace (plan §3.1).
 - **Tests:** `test_remote_tls`, the suite of this row: each core sends what it holds before it closes a connection. Each
@@ -15567,6 +15567,28 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   up with the reader, which then finds the channel empty.
   `test_remote_source`: the idle end of a process that dials.
 - **Status:** built.
+
+### G1469 — The supervisor of the remote processes leaves out the time in which it stood still
+- **Kind:** IMPL · **Specs:** none. **Adds to** G416, G572, G1200 and G1433, whose limits it keeps.
+- **What was wrong:** the thread that supervises the remote processes gives a stopped one 2 s to end and a new one
+  `process_start_timeout_ms` to listen. Both went by the monotonic clock. When the whole machine stood still for longer,
+  the thread woke, found the limit passed and killed the process at once. The process had not run either, or what it
+  had said was not read yet. A stop then lost the failures that the process held (G1433), and a start failed with
+  TRANSPORT_ERROR. Of ten stops that were frozen for 2.5 s, two to six ended in a kill. Under load a test machine
+  stood still for 4.4 s by itself.
+- **Decision:** each limit of that thread goes by a clock of its own (`clock`). The time between two of its looks counts
+  for at most 200 ms, four of its usual turns. So a limit never ends by a standstill alone, and after one the
+  process still has what was left of its time. It covers the stop, the start, the idle end of a process that
+  dials, and the pause before a listener is started again.
+- **What it costs:** where each turn takes longer than 200 ms, as on a machine under heavy load, the limits last longer
+  by as much: 2 s are then ten turns at least.
+- **Sleep:** on Windows the monotonic clock counts while the machine sleeps, so there a sleep used up these limits
+  too. On Linux and macOS it does not.
+- **Not covered:** the limits inside the remote processes, and the Runtime's own.
+- **Tests:** `test_remote_routes`, the cases of this row: a stop, and the start of a listener and of a process that
+  dials, each while the thread is held for longer than the limit. The case of the last read (G1433) no longer repeats
+  rounds in which everything stood still.
+- **Status:** built 2027-01-01.
 
 ### G1465 — A member of a start that had not ended waits for each group's Module Host that still runs
 - **Kind:** GAP · **Specs:** RUNTIME l.2568, l.3413; LOADER §6.1. **Amends** G275, G1303 and G1427.
@@ -24869,6 +24891,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1465 | A member of a start that had not ended waits for each group's Module Host that still runs | GAP | 10 |
 | G1466 | The delete right on a volume's own root is no obstacle | IMPL | 12 |
 | G1468 | A check takes only the files that it reads | IMPL | 12 |
+| G1469 | The supervisor of the remote processes leaves out the time in which it stood still | IMPL | 10 |
 | G1473 | On Windows, a library that a thread has registered with stays loaded | IMPL | 12 |
 | G1474 | A stop of a host group can start its `bootstrap_member` again | IMPL | 10 |
 | G1475 | CI runs in levels: every push, nightly, on demand | SCOPE | 12 |
