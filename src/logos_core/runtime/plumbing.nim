@@ -649,7 +649,10 @@ type
   StateFacts* = object
     ## [IMPL-DECISION G1505] What a retirement of a live instance would keep.
     module*: string
-    facts*: Opt[RetiredFacts] ## without `retiredSeq` and `retiredAt`; none: nothing
+    created*: bool ## false: the configuration names it
+    facts*: Opt[RetiredFacts]
+      ## without `retiredSeq` and `retiredAt`; none: nothing, since it is configured, is
+      ## not from a package or has no state of its own
 
   ExposureField* = enum
     ## [G412; Q4] A field of a listener or export record Runtime Control can

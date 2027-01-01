@@ -6476,6 +6476,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   retired instance, never a match, and makes a new instance of the same module on the same package.
   - **The rule** is one function, `records.stateRefusal`, so that a host's preview and the move cannot differ: the
     same package, the same signer or another key that the caller names, and no version below the floor.
+    A caller that names another key does not forbid the state's own.
   - **It asks no authority.** Who may ask is the host's to say. In logosd that is its owner-only socket and an offline
     switch.
   - **One write decides.** The record of the move is written first, under an id that nothing names yet, then the write

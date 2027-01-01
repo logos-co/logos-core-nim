@@ -2440,7 +2440,7 @@ new instance and moves the source's directory into its fresh assignment. It refu
 | `no-state` | its directory is gone: it was moved before, or purged |
 | `being-moved` | an earlier move of it is made and its rename is still owed; `movingTo` names the instance |
 | `other-package` | the pin names another package than the state's |
-| `other-publisher` | the installed package is not signed by `requireSigner`: the state's own signer, or another key that the owner named |
+| `other-publisher` | the installed package is signed neither by the state's own signer nor by `requireSigner`, another key that the owner named |
 | `floor` | the pin's version is lower than the floor. The same version is taken, another build of it too |
 
 Without a `refusal` the error's code says what it was: `INVALID_PARAMS` for a source that is live or unknown, for
@@ -2464,7 +2464,8 @@ Manager gave no handoff. An error with `unknown` set is none of these: no answer
 `runtimeRetiredStates(rt, module)` lists what the retired instances of a module left, in the order of their
 retirement; without a module it lists all, also those of an earlier build, whose module nobody knows.
 `runtimeInstanceFacts(rt, instance)` gives what a retirement of a live instance would keep, so a host can ask
-before it whether the state could be moved.
+before it whether the state could be moved. `created` is false for an instance that the configuration
+names. Without `facts` a retirement keeps nothing that could be moved on.
 
 ## Observation
 

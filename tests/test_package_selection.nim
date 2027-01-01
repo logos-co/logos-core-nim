@@ -2692,7 +2692,7 @@ when defined(posix):
         let same = e.upgradeInstance(wanted(up, two, "2.0.0"))
         check same.isOk
 
-    test "[IMPL-DECISION G1505] an upgrade is refused, with nothing changed, for another package, signer, module or manifest, for what is not known or not kept, and when its write fails":
+    test "[IMPL-DECISION G1505] an upgrade is refused, with nothing changed, for another package, module or manifest, for what is not known or not kept, and when its write fails":
       let s = site("up-refused")
       var left: string
       let confirmed = BootstrapInstance(
@@ -2704,6 +2704,7 @@ when defined(posix):
         installPkg(pm, "logos.other", "9.0.0")
         check e.start("configured").tryGet.state == msReady
         check e.instanceFacts("configured").tryGet.facts.isNone
+        check not e.instanceFacts("configured").tryGet.created
         check e.instanceFacts("nobody").error.code == ecInvalidParams
         check e.stop("configured").isOk
         left = e.made(rc)
@@ -2722,8 +2723,6 @@ when defined(posix):
         var u = wanted(left, rootOf(pm, "9.0.0", "logos.other"), "9.0.0")
         u.pin.package = "logos.other"
         check refusedWith(u) == (ecInvalidParams, Opt.some(srOtherPackage))
-        check refusedWith(wanted(left, root, signer = @orgPub2)) ==
-          (ecInvalidParams, Opt.some(srOtherPublisher))
         u = wanted(left, root)
         u.module = "probe_module"
         check refusedWith(u) == (ecInvalidParams, Opt.none(StateRefusal))
@@ -2777,6 +2776,10 @@ when defined(posix):
         check named.isOk
         check e.instanceFacts(named.tryGet.instance).tryGet.facts.get.selection.signerPublicKey ==
           @orgPub2
+        # Its own key goes on being accepted when the owner names another one.
+        let up = named.tryGet.instance
+        e.retired(rc, up)
+        check e.upgradeInstance(wanted(up, root, signer = @orgPub1)).isOk
 
     test "[IMPL-DECISION G1506] a move whose rename fails is made: the instance does not start empty, its next start makes the rename, a bootstrap goes on without it, and nobody else gets the state":
       if asRoot():

@@ -9559,8 +9559,8 @@ proc upgradeSource(
     st: State, r: ReplyChannel, u: UpgradeRequest
 ): Opt[tuple[assignment: string, facts: RetiredFacts]] =
   ## [IMPL-DECISION G1505] The state that `u` names, if it may go to its package now. If
-  ## not, `r` has the answer: nothing was changed. `requireSigner` stands for the key: it is
-  ## the state's own, or another one that the owner accepted (`facts` of `retiredStates`).
+  ## not, `r` has the answer: nothing was changed. The package's key is not known yet:
+  ## `upgradeResolved` has it.
   template refuse(refusal: StateRefusal, why: string, to = "") =
     r.answerRefusal(refusal, why, to)
     return Opt.none(tuple[assignment: string, facts: RetiredFacts])
@@ -9615,8 +9615,11 @@ proc upgradeResolved(st: State, pc: PendingCreate, vh: VerifiedHandoff) =
     root = st.cfg.stateRoot.get
     source = st.upgradeSource(pc.q.reply, u).valueOr:
       return
+  # `requireSigner` is the state's own key or another one that the owner accepted. Naming
+  # another one does not forbid the state's own.
   if vh.selection.signerProfile != PackageSigningProfileId or
-      vh.selection.signerPublicKey != u.requireSigner:
+      vh.selection.signerPublicKey notin
+      [u.requireSigner, source.facts.selection.signerPublicKey]:
     pc.q.reply.answerRefusal(srOtherPublisher, "the package has another signer")
     return
   if vh.selection.manifestCommitment.valueRoot != u.expectedRoot:
@@ -9878,6 +9881,7 @@ proc retiredStates(st: State, module: string): seq[RetiredState] =
 
 func instanceFacts(x: Inst): StateFacts =
   result.module = x.record.module
+  result.created = x.created
   if x.keepsState:
     result.facts = Opt.some(
       RetiredFacts(
