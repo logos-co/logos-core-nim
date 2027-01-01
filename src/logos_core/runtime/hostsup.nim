@@ -1834,6 +1834,8 @@ when defined(posix) or defined(windows):
     let s = h.sup
     if s.onLock == nil:
       return false
+    withLock h.lock:
+      h.lockAnswer = laNone # the answer to this question, not to an earlier one
     s.onLock(s.onLockCtx, h)
     withLock h.lock:
       while h.lockAnswer == laNone:
