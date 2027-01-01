@@ -2012,6 +2012,10 @@ when defined(posix) or defined(windows):
       check c.outcome(n, seconds = 1) == "none"
       e.endPassForTests()
       check codeIn(c.outcome(n)) == Opt.some(ecOk)
+      # What was wrong with a call is said by its completion (l.2021).
+      check c.noted("done", "4 ") and c.noted("done", "5 ")
+      check codeIn(c.doneOf(4)) == Opt.some(ecMethodNotFound)
+      check codeIn(c.doneOf(5)) == Opt.some(ecInvalidParams)
       for i in [2, 4, 5]:
         check codeIn(c.run("release-call " & $i)) == Opt.some(ecOk)
       check codeIn(c.run("release 0")) == Opt.some(ecOk)
