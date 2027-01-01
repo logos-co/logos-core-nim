@@ -126,24 +126,30 @@ proc entryKind*(path: string): EntryKind =
     except CatchableError:
       ekOther
 
-proc moveDir*(stateRoot, fromName, toName: string): Result[void, string] =
-  ## [IMPL-DECISION I96] Renames `<state_root>/<fromName>` to
-  ## `<state_root>/<toName>`, then flushes `state_root`. The caller has seen
-  ## that the target does not exist. A link at the source moves as the link.
+proc renameDir*(stateRoot, fromName, toName: string): Result[void, string] =
+  ## [IMPL-DECISION I96] Renames `<state_root>/<fromName>` to `<state_root>/<toName>`. The
+  ## caller has seen that the target does not exist. A link at the source moves as the
+  ## link. On POSIX a power cut may undo it until `state_root` is flushed (`moveDir`).
   let a = dirOf(stateRoot, fromName)
   let b = dirOf(stateRoot, toName)
   when defined(posix):
     if cRename(cstring(a), cstring(b)) != 0:
       return err("cannot rename " & a & " to " & b & ": " & $strerror(errno))
-    syncDir(stateRoot)
   elif defined(windows):
     # Without MOVEFILE_REPLACE_EXISTING: an existing target is an error.
     if moveFileExW(newWideCString(a), newWideCString(b), MOVEFILE_WRITE_THROUGH) == 0:
       return
         err("cannot rename " & a & " to " & b & ": Windows error " & $getLastError())
-    ok()
   else:
-    err("not supported on this platform")
+    return err("not supported on this platform")
+  when defined(lcnTestHooks):
+    noteDisk(doRename, a, b)
+  ok()
+
+proc moveDir*(stateRoot, fromName, toName: string): Result[void, string] =
+  ## `renameDir`, then flushes `state_root`.
+  ?renameDir(stateRoot, fromName, toName)
+  syncDir(stateRoot)
 
 # Copy (part 7b) --------------------------------------------------------------------
 

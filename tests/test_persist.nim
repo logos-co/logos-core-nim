@@ -2208,7 +2208,7 @@ suite "run.persist: what permits something shares a state write as well (RUNTIME
     refuseWritesForTests(false)
     check e.view("k1").isErr and e.view("orch").isErr
     e.finish()
-    # One is refused: those before it stay if their write succeeds, and none otherwise.
+    # [IMPL-DECISION G1435] One is refused: those before it are not made either.
     let bad = BootstrapInstance(instance: 'i'.repeat(200), record: keeper())
     for written in [false, true]:
       e = openAt(base)
@@ -2216,7 +2216,8 @@ suite "run.persist: what permits something shares a state write as well (RUNTIME
       let r = e.bootWith(@[BootstrapInstance(instance: "k1", record: keeper()), bad])
       check r.isErr and r.error.code == ecInvalidParams
       refuseWritesForTests(false)
-      check e.view("k1").isOk == written and e.view("orch").isOk == written
+      check e.view("k1").isErr and e.view("orch").isErr
+      check stored(base).instances.withoutLoader.len == 0
       e.finish()
     e = openAt(base)
     check e.boot(4).tryGet.state == msReady

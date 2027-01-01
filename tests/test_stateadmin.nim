@@ -105,7 +105,8 @@ proc layout(): string =
   ## `a` live with `a-state`; `r` retired with `r-state`; `m` retired, its
   ## state moved to the live `b`; `gone` retired without a directory; `c`
   ## retired after `r`'s state was copied to it (its record kept with its
-  ## tombstone); an operator's `orphan`; an unfinished staging name.
+  ## tombstone); an operator's `orphan`; an unfinished staging name; and the record of a
+  ## move of `a`'s state to `d`, which a start left that was cut off before its commit.
   let base = freshBase()
   writeStore(
     base,
@@ -135,6 +136,12 @@ proc layout(): string =
           epoch: 3_000_000,
         ),
       ),
+      (
+        "d",
+        XferRecord(
+          source: "a", sourceAssignment: "a-state", mode: tmMove, epoch: 3_000_000
+        ),
+      ),
     ],
   )
   fill(stateOf(base, "a-state"), [("data", "aaaa")])
@@ -162,6 +169,8 @@ suite "run.state: offline state list and purge (G143; I96, part 7c)":
 
     check at("a-state").holder == hoLive and at("a-state").instance == "a"
     check at("a-state").present and at("a-state").bytes == 4 and at("a-state").files == 1
+    # [IMPL-DECISION G1435] The state does not name `d`, so nothing was moved.
+    check at("a-state").moved == ""
     check at("b-state").bytes == 5 and at("b-state").files == 2
     check at("b-state").origin == "from m (m-state), move"
     check at("m-state").holder == hoRetired and at("m-state").instance == "m"

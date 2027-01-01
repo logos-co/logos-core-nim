@@ -227,7 +227,11 @@ proc listState*(storeDir, stateRoot: string): Result[seq[StateEntry], StateError
   for target, r in o.xfers:
     let to = o.assignmentOf(target, retired = true)
     let mode = $r.mode
-    if to.isSome and to.get in byName:
+    if to.isNone:
+      # [G1435] A start was cut off before the state named the target: the next one
+      # removes this record, and nothing was moved.
+      continue
+    if to.get in byName:
       at(to.get).origin = "from " & r.source & " (" & r.sourceAssignment & "), " & mode
     if r.sourceAssignment in byName:
       at(r.sourceAssignment).moved = "to " & target & ", " & mode

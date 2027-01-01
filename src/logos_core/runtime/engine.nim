@@ -331,6 +331,8 @@ type
 
   Inst = ref object
     id: string
+    place: uint64
+      ## [G1435] in the inventory, which is in this order; taken when it enters
     record: ModuleRecord
     state: ModuleState
     failure: Opt[Failure]
@@ -843,6 +845,7 @@ type
     realizer: Realizer
     authorizer: Authorizer
     instances: OrderedTable[string, Inst]
+    places: uint64 ## [G1435] the latest `Inst.place`
     attempts: Table[int, Attempt] ## by job id (bind and init jobs)
     teardowns: Table[int, Inst] ## by job id (destroy jobs)
     applies: Table[int, Inst] ## [I87] by job id (apply jobs)
@@ -3216,6 +3219,12 @@ proc takeTurn(st: State, x: Inst, handler: Aside) =
       st.op = other
   )
 
+proc enters(st: State, x: Inst) =
+  ## Into the inventory, as its last.
+  inc st.places
+  x.place = st.places
+  st.instances[x.id] = x
+
 proc writeShared(st: State) =
   ## [G1397] The state write of a pass, if one is due.
   if not st.writeOwed:
@@ -3499,6 +3508,28 @@ proc writeGathered(st: State) =
   st.asideGroups.clear()
   st.writeShared()
   st.actOnOutcomes()
+
+proc dropGathered(st: State, why: EngineError) =
+  ## [IMPL-DECISION G1435] Not written after all: each gathered change is undone as after
+  ## a failed write, and is told `why`. Nothing of them is on the disk or was exposed.
+  st.together = false
+  st.asideGroups.clear()
+  st.writeOwed = false
+  let waiting = move st.waiting
+  var gathered: seq[WaitingChange]
+  for c in waiting:
+    if c.accepts == nil:
+      st.waiting.add(c) # follows from something else, and is written with the next
+      st.writeOwed = true
+    else:
+      gathered.add(c)
+  for i in countdown(gathered.high, 0):
+    gathered[i].inst.restore(gathered[i].saved)
+  for c in gathered:
+    c.inst.awaitsWrite = false
+    c.inst.accepting = false
+  for c in gathered:
+    c.accepts(Opt.some(why))
 
 # Module configuration (step 9; DECISIONS I87) --------------------------------------
 
@@ -8331,11 +8362,10 @@ proc assignmentInUse(st: State, assignment: string, skip = ""): Opt[string] =
 
 type RetireUndo = object
   ## What `retireMutation` changed, to put back when its write fails.
+  ## [G1435] Only its own: several retirements may share one write.
   inst: Inst
-  instances: OrderedTable[string, Inst]
-  keys: seq[CreateKey]
+  keys: seq[(int, CreateKey)] ## its `create_module` keys, and where each was
   tombstone: bool
-  retirements: uint64
 
 func keepsState(x: Inst): bool =
   keepsState(x.created, x.record, x.packageSelection)
@@ -8375,17 +8405,12 @@ proc retireMutation(st: State, y: Inst): RetireUndo =
   ## afterwards, under its own entry. [G1431] A change of the instance that waits for its
   ## write is written first, as before any other change of it.
   discard st.writeEarlier(y)
-  # [Nim drafts 70, 80] `var` copies: a `let` copy of a seq aliases the
-  # original under refc, and the rollback would restore nothing.
-  var instances = st.instances
-  var keys = st.createKeys
   result = RetireUndo(
-    inst: y,
-    instances: instances,
-    keys: keys,
-    tombstone: not isRuntimeForm(y.id) or y.record.stateAssignment.isSome,
-    retirements: st.retirements,
+    inst: y, tombstone: not isRuntimeForm(y.id) or y.record.stateAssignment.isSome
   )
+  for i, k in st.createKeys:
+    if k.instance == y.id:
+      result.keys.add((i, k))
   st.instances.del(y.id)
   if result.tombstone:
     # [IMPL] A Runtime-assigned name without a state assignment never comes
@@ -8417,14 +8442,26 @@ proc retireMutation(st: State, y: Inst): RetireUndo =
   st.createKeys.keepItIf(it.instance != y.id)
 
 proc undoRetire(st: State, u: RetireUndo) =
-  ## The write failed: everything as it was.
-  st.instances = u.instances
-  st.createKeys = u.keys
+  ## The write failed: what `retireMutation` changed is as it was, in its old place.
+  var
+    all: OrderedTable[string, Inst]
+    isBack = false
+  for id, x in st.instances:
+    if not isBack and x.place > u.inst.place:
+      all[u.inst.id] = u.inst
+      isBack = true
+    all[id] = x
+  if not isBack:
+    all[u.inst.id] = u.inst
+  st.instances = all
+  for (i, k) in u.keys:
+    st.createKeys.insert(k, min(i, st.createKeys.len))
   if u.tombstone:
     st.tombstones.del(u.inst.id)
     st.leftLocks.del(u.inst.id)
-    st.kept.del(u.inst.id)
-    st.retirements = u.retirements
+    if u.inst.id in st.kept:
+      st.kept.del(u.inst.id)
+      dec st.retirements
 
 proc initPermSettings(st: State, x: Inst, id: string, pkg: bool) =
   x.settings = initialSettings(
@@ -8445,6 +8482,16 @@ proc freshInstanceId(st: State): Result[string, EngineError] =
   if st.known(id):
     return err(engineError(ecModule, "a fresh instance id collided"))
   ok(id)
+
+proc makesLock(st: State, id: string): bool =
+  ## [IMPL-DECISION G1427, G1435] The restart lock file of the new instance `id` is made.
+  ## Its name is on the disk before the state names the instance.
+  if not st.store.gathers:
+    return makeHostLock(st.cfg.workDir, id)
+  let dirs = makeHostLockFile(st.cfg.workDir, id)
+  if dirs.isSome:
+    st.store.flushBefore(dirs.get)
+  dirs.isSome
 
 proc createInst(
     st: State,
@@ -8472,6 +8519,8 @@ proc createInst(
   ## failed write both are undone.
   ## [G1505] `followUp` is called with the outcome of that write, after this
   ## proc's own part of it; never when the instance is refused before the write.
+  ## [G1435] While the store gathers, the records and the lock file go to the disk with
+  ## that write, just before it.
   if st.shuttingDown:
     return err(engineError(ecNotReady, "the Runtime is shutting down"))
   if not origin.host and not created:
@@ -8557,7 +8606,7 @@ proc createInst(
       if y.providerId == x.providerId:
         return err(engineError(ecModule, "a fresh provider id collided"))
   if record.strategy == stHostedDynamic and st.cfg.workDir.len > 0 and
-      not makeHostLock(st.cfg.workDir, id):
+      not st.makesLock(id):
     # [IMPL-DECISION G1427] Before the commit, so that a restart lock that is missing
     # later always was lost, also for an instance that never ran. Without a module host
     # too: a start is accepted there, and a later run may have one.
@@ -8604,7 +8653,7 @@ proc createInst(
         discard st.store.deleteSide(ConfigSide, id)
         x.config.release()
       return err(engineError(ecModule, SettingsNotPersisted))
-  st.instances[id] = x
+  st.enters(x)
   if key.isSome:
     var k = key.get
     k.instance = id
@@ -15823,110 +15872,135 @@ proc checkTransfers(
     todo.add(true)
   ok(todo)
 
+type Moves = ref object ## [G1435] What the state transfers of one bootstrap left to do.
+  made: bool ## a directory was renamed: the state root is to be flushed
+  failed: Opt[EngineError] ## the first rename that could not be made
+
+proc applyTransfer(
+    st: State, t: StateTransfer, b: BootstrapInstance, moves: Moves
+): Opt[EngineError] =
+  ## One entry of `applyTransfers`.
+  let root = st.cfg.stateRoot.get
+  let y = st.instances.getOrDefault(t.source)
+  let fromAssignment =
+    if y != nil:
+      y.record.stateAssignment.get
+    else:
+      st.tombstones.getOrDefault(t.source).get
+  let toAssignment = b.record.stateAssignment.get
+  # `copy`: the whole tree is staged and flushed before the commit, so a
+  # committed copy is always complete (`sweepTransfers`).
+  let staging = stagingName(toAssignment)
+  var size = TreeSize()
+  proc unstage() =
+    if t.mode == tmCopy:
+      removeTree(root, staging).isOkOr:
+        st.diagnose("the staging copy for " & t.target & " was not removed: " & error)
+
+  if t.mode == tmCopy:
+    if entryKind(dirOf(root, staging)) != ekMissing:
+      removeTree(root, staging).isOkOr:
+        return Opt.some(transferError(ecModule, t, error))
+    let limit = (if t.maxBytes == 0: DefaultTransferBytes else: t.maxBytes)
+    size = copyTree(dirOf(root, fromAssignment), dirOf(root, staging), limit).valueOr:
+      let why = error.message
+      unstage()
+      return Opt.some(transferError(ecModule, t, why))
+    syncDir(root).isOkOr:
+      unstage()
+      return Opt.some(transferError(ecModule, t, error))
+  let rec = XferRecord(
+    source: t.source,
+    sourceAssignment: fromAssignment,
+    mode: t.mode,
+    bytes: size.bytes,
+    files: size.files,
+    epoch: st.epoch,
+    at: uint64(max(getTime().toUnix, 0)),
+  )
+  let bytes = xferBytes(rec).valueOr:
+    unstage()
+    return Opt.some(transferError(ecModule, t, "its record cannot be encoded"))
+  st.store.putSide(XferSide, t.target, bytes).isOkOr:
+    st.diagnose("the transfer record of " & t.target & " was not written: " & error)
+    unstage()
+    return Opt.some(transferError(ecModule, t, "its record could not be persisted"))
+  proc undone() =
+    discard st.store.deleteSide(XferSide, t.target)
+    unstage()
+
+  var isUndone = false
+  st.createInst(
+    b.record,
+    t.target,
+    hostOrigin(),
+    configuration = b.configuration,
+    retiring = y,
+    packagePin = b.record.pendingPackage,
+    pendingProvisioned = b.pendingProvisioned,
+    followUp = proc(refused: Opt[EngineError]) =
+      ## [G1435] Whoever made the write that commits it: the rename hangs on that.
+      if refused.isSome:
+        undone()
+        isUndone = true
+        return
+      if y != nil:
+        st.retireCommitted(y)
+        st.dropFacts(y)
+      st.xfers[t.target] = rec
+      let moved =
+        case t.mode
+        of tmMove:
+          renameDir(root, fromAssignment, toAssignment)
+        of tmCopy:
+          renameDir(root, staging, toAssignment)
+      if moved.isErr:
+        st.diagnose(
+          "the state transfer to " & t.target & " is not complete: " & moved.error
+        )
+        if moves.failed.isNone:
+          moves.failed = Opt.some(transferError(ecModule, t, moved.error))
+        return
+      moves.made = true
+      st.diagnose(
+        "state transfer: " & t.source & " (" & fromAssignment & ") to " & t.target & " (" &
+          toAssignment & "), " & (
+          case t.mode
+          of tmMove:
+            "move"
+          of tmCopy:
+            "copy, " & $size.bytes & " bytes in " & $size.files & " files"
+        )
+      ),
+  ).isOkOr:
+    if not isUndone:
+      undone()
+    return Opt.some(error)
+  Opt.none(EngineError)
+
 proc applyTransfers(
     st: State,
     configured: seq[BootstrapInstance],
     transfers: seq[StateTransfer],
     todo: seq[bool],
+    moves: Moves,
 ): Opt[EngineError] =
-  ## [SPEC RUNTIME l.3411-3418; IMPL-DECISION I96; plan §2.5] Each entry
-  ## still to apply, in order, with its own commit: for `copy`, the source's
-  ## tree copied into its staging directory and flushed (F1: through this
-  ## process, one zeroed buffer); the target's `xfer` record; one write that
-  ## creates the target (`unloaded`, `uninitialized`, its own fresh
-  ## assignment) and retires a live source; then the rename (the source's
-  ## directory, or the staging one). A failure before the commit leaves
-  ## nothing; after it, the next start completes the rename
-  ## (`sweepTransfers`).
-  let root = st.cfg.stateRoot.get
+  ## [SPEC RUNTIME l.3411-3418; IMPL-DECISION I96, G1435; plan §2.5] Each entry still to
+  ## apply, in order: for `copy`, the source's tree copied into its staging directory and
+  ## flushed (F1: through this process, one zeroed buffer); the target's `xfer` record;
+  ## the change that creates the target (`unloaded`, `uninitialized`, its own fresh
+  ## assignment) and retires a live source. One write commits them all with the other
+  ## instances of this bootstrap, or none; the renames follow it (the source's directory,
+  ## or the staging one). A failure before the commit leaves nothing; after it, the next
+  ## start completes what is missing (`sweepTransfers`).
   for i, t in transfers:
     if not todo[i]:
       continue
-    var b: BootstrapInstance
-    for c in configured:
-      if c.instance == t.target:
-        b = c
-    let y = st.instances.getOrDefault(t.source)
-    let fromAssignment =
-      if y != nil:
-        y.record.stateAssignment.get
-      else:
-        st.tombstones.getOrDefault(t.source).get
-    let toAssignment = b.record.stateAssignment.get
-    # `copy`: the whole tree is staged and flushed before the commit, so a
-    # committed copy is always complete (`sweepTransfers`).
-    let staging = stagingName(toAssignment)
-    var size = TreeSize()
-    proc unstage() =
-      if t.mode == tmCopy:
-        removeTree(root, staging).isOkOr:
-          st.diagnose("the staging copy for " & t.target & " was not removed: " & error)
-
-    if t.mode == tmCopy:
-      if entryKind(dirOf(root, staging)) != ekMissing:
-        removeTree(root, staging).isOkOr:
-          return Opt.some(transferError(ecModule, t, error))
-      let limit = (if t.maxBytes == 0: DefaultTransferBytes else: t.maxBytes)
-      size = copyTree(dirOf(root, fromAssignment), dirOf(root, staging), limit).valueOr:
-        let why = error.message
-        unstage()
-        return Opt.some(transferError(ecModule, t, why))
-      syncDir(root).isOkOr:
-        unstage()
-        return Opt.some(transferError(ecModule, t, error))
-    let rec = XferRecord(
-      source: t.source,
-      sourceAssignment: fromAssignment,
-      mode: t.mode,
-      bytes: size.bytes,
-      files: size.files,
-      epoch: st.epoch,
-      at: uint64(max(getTime().toUnix, 0)),
-    )
-    let bytes = xferBytes(rec).valueOr:
-      unstage()
-      return Opt.some(transferError(ecModule, t, "its record cannot be encoded"))
-    st.store.putSide(XferSide, t.target, bytes).isOkOr:
-      st.diagnose("the transfer record of " & t.target & " was not written: " & error)
-      unstage()
-      return Opt.some(transferError(ecModule, t, "its record could not be persisted"))
-    let x = st.createInst(
-      b.record,
-      t.target,
-      hostOrigin(),
-      configuration = b.configuration,
-      retiring = y,
-      packagePin = b.record.pendingPackage,
-      pendingProvisioned = b.pendingProvisioned,
-    ).valueOr:
-      discard st.store.deleteSide(XferSide, t.target)
-      unstage()
-      return Opt.some(error)
-    if y != nil:
-      st.retireCommitted(y)
-      st.dropFacts(y)
-    st.xfers[x.id] = rec
-    let moved =
-      case t.mode
-      of tmMove:
-        moveDir(root, fromAssignment, toAssignment)
-      of tmCopy:
-        moveDir(root, staging, toAssignment)
-    moved.isOkOr:
-      st.diagnose("the state transfer to " & x.id & " is not complete: " & error)
-      return Opt.some(transferError(ecModule, t, error))
-    case t.mode
-    of tmMove:
-      st.diagnose(
-        "state transfer: " & t.source & " (" & fromAssignment & ") to " & t.target & " (" &
-          toAssignment & "), move"
-      )
-    of tmCopy:
-      st.diagnose(
-        "state transfer: " & t.source & " (" & fromAssignment & ") to " & t.target & " (" &
-          toAssignment & "), copy, " & $size.bytes & " bytes in " & $size.files &
-          " files"
-      )
+    for b in configured:
+      if b.instance == t.target:
+        let failed = st.applyTransfer(t, b, moves)
+        if failed.isSome:
+          return failed
   Opt.none(EngineError)
 
 proc takeConfigured(st: State, x: Inst, saved: Saved, said: string, refresh = false) =
@@ -16000,22 +16074,28 @@ proc bootstrap(st: State, q: Request) =
   if unprovisioned.isSome:
     q.reply.answerError(unprovisioned.get.code, unprovisioned.get.message)
     return
-  if q.transfers.len > 0:
-    let failed = st.applyTransfers(q.bootstrap, q.transfers, todo)
-    if failed.isSome:
-      q.reply.answerError(failed.get.code, failed.get.message)
-      return
-  # [IMPL-DECISION G1431] The instances made and updated here share one write. If it
-  # fails none of them is, and the bootstrap is refused. If one of them is refused, those
-  # before it are written and stay, as each did with a write of its own.
+  # [IMPL-DECISION G1431, G1435] The instances transferred, made and updated here share one
+  # write, and their records the flushes before it: all of them or none. If one of them is
+  # refused, or the write fails, the bootstrap is refused and the store is as it was.
+  st.writeShared() # what waited before is no part of it
   st.together = st.putsAside
+  st.store.gather(st.together)
+  let moves = Moves()
   var
     taken: seq[Inst]
     role: Inst
+  template refuse(e: EngineError) =
+    let why = e
+    st.dropGathered(why)
+    st.store.gather(false)
+    q.reply.answerError(why.code, why.message)
+    return
+
   proc writeTaken(): bool =
     ## They are the host's once they are written.
     let gathered = st.waiting.len > 0
     st.writeGathered()
+    st.store.gather(false)
     if gathered and st.storeFailed:
       return false
     for x in taken:
@@ -16025,6 +16105,10 @@ proc bootstrap(st: State, q: Request) =
       st.orchestrator = role
     true
 
+  if q.transfers.len > 0:
+    let failed = st.applyTransfers(q.bootstrap, q.transfers, todo, moves)
+    if failed.isSome:
+      refuse(failed.get)
   for b in q.bootstrap:
     var x = st.instances.getOrDefault(b.instance)
     if x.isNil:
@@ -16036,9 +16120,7 @@ proc bootstrap(st: State, q: Request) =
         packagePin = b.record.pendingPackage,
         pendingProvisioned = b.pendingProvisioned,
       ).valueOr:
-        discard writeTaken()
-        q.reply.answerError(error.code, error.message)
-        return
+        refuse(error)
     elif b.record.pendingPackage.isSome:
       # [5-8] Retain resolved record/selection if already resolved; update
       # pendingProvisioned if not yet resolved.
@@ -16088,16 +16170,25 @@ proc bootstrap(st: State, q: Request) =
         for g in snap.groups:
           for gm in g.members:
             if gm.module == x.record.module:
-              discard writeTaken()
-              q.reply.answerError(
-                ecInvalidParams,
-                "host_groups " & g.name & ": orchestration module " & x.record.module &
-                  " cannot be a group member",
+              refuse(
+                engineError(
+                  ecInvalidParams,
+                  "host_groups " & g.name & ": orchestration module " & x.record.module &
+                    " cannot be a group member",
+                )
               )
-              return
       role = x
   if not writeTaken():
     q.reply.answerError(ecModule, NotPersisted)
+    return
+  if moves.made:
+    # Nothing hangs on this flush: a rename that a power cut undoes is made again by the
+    # next start.
+    syncDir(st.cfg.stateRoot.get).isOkOr:
+      if moves.failed.isNone:
+        moves.failed = Opt.some(engineError(ecModule, "state transfers: " & error))
+  if moves.failed.isSome:
+    q.reply.answerError(moves.failed.get.code, moves.failed.get.message)
     return
   for y in st.instances.values:
     if y.mismatched and y.state == msUnloaded and y.intent == inRequested:
@@ -22595,7 +22686,7 @@ proc restore(st: State, snap: Snapshot) =
     x.seenState = x.state
     when defined(lcnTestHooks):
       x.tableState = x.state
-    st.instances[x.id] = x
+    st.enters(x)
     st.putFacts(x)
   for r in snap.retired:
     st.tombstones[r.instance] = r.stateAssignment

@@ -113,6 +113,11 @@ type
       ## [G1002] the directory did not exist, or held nothing but the lock
       ## file, when this open took the lock: nothing was ever retained in it
     memory: Table[string, seq[byte]] ## in-memory side records, by file name
+    gathering: bool ## [G1435] `putSide` only stages
+    staged: OrderedTable[string, seq[byte]]
+      ## [G1435] side records, by file name, that no write has put on the disk yet
+    owedFlushes: seq[string]
+      ## [G1435] directories with names that the next snapshot counts on
 
 func isPersistent*(s: Store): bool =
   s.dir.len > 0
@@ -938,13 +943,43 @@ proc openStore*(dir: string): Result[(Store, Opt[Snapshot]), string] =
         return err(error)
   ok((Store(dir: dir, lock: lock, wasNew: wasNew), snap))
 
+proc gather*(s: var Store, on: bool) =
+  ## [IMPL-DECISION G1435] From now on, or no longer, side records are staged: the next
+  ## snapshot's write puts them on the disk before itself, all with the same flushes.
+  s.gathering = on and s.isPersistent
+
+func gathers*(s: Store): bool =
+  s.gathering
+
+proc flushBefore*(s: var Store, dirs: openArray[string]) =
+  ## [G1435] The next snapshot counts on names in `dirs`: they are flushed before it.
+  for d in dirs:
+    if d notin s.owedFlushes:
+      s.owedFlushes.add(d)
+
+proc writeStaged(s: var Store): Result[void, string] =
+  ## [IMPL-DECISION G1435] What the snapshot to be written may name is on the disk first:
+  ## the staged side records, and the directories of `flushBefore`. They stay staged when
+  ## that fails, and the next try writes them anew.
+  if s.staged.len == 0 and s.owedFlushes.len == 0:
+    return ok()
+  var files: seq[NamedBytes]
+  for name, bytes in s.staged:
+    files.add((name, bytes))
+  ?writeTogether(s.dir, files, s.owedFlushes)
+  s.staged.clear()
+  s.owedFlushes.setLen(0)
+  ok()
+
 proc write*(s: var Store, snap: Snapshot): Result[void, string] =
-  ## Replaces the snapshot durably; an in-memory store writes nothing.
+  ## Replaces the snapshot durably, after what it may name (`writeStaged`); an in-memory
+  ## store writes nothing.
   let bytes = ?encodeSnapshot(snap)
   if bytes.len > MaxStoreBytes:
     return err("the state store would exceed " & $MaxStoreBytes & " bytes")
   if not s.isPersistent:
     return ok()
+  ?s.writeStaged()
   writeAtomic(s.dir, SnapshotName, bytes)
 
 proc close*(s: var Store) =
@@ -970,7 +1005,8 @@ func validKind(kind: string): bool =
 proc putSide*(
     s: var Store, kind, instance: string, value: openArray[byte]
 ): Result[void, string] =
-  ## Replaces the side record `kind` of `instance`, durably.
+  ## Replaces the side record `kind` of `instance`, durably; while the store `gathers`,
+  ## with the next snapshot.
   doAssert kind.validKind, "a side-record kind is 1 to 16 lowercase letters"
   let bytes = ?encode(LcnRsSide(instance: instance, value: @value))
   if bytes.len > MaxStoreBytes:
@@ -979,11 +1015,19 @@ proc putSide*(
   if not s.isPersistent:
     s.memory[name] = bytes
     return ok()
+  if s.gathering:
+    # Its name is there at once: a launcher that waits for a start sees by the change of
+    # this directory that the start goes on.
+    ?makeTmp(s.dir, name)
+    s.staged[name] = bytes
+    return ok()
   writeAtomic(s.dir, name, bytes)
 
 proc readSide(s: Store, name: string): Result[Opt[LcnRsSide], string] =
   let data =
-    if s.isPersistent:
+    if name in s.staged:
+      Opt.some(s.staged.getOrDefault(name))
+    elif s.isPersistent:
       ?readBounded(s.dir / name, MaxStoreBytes)
     elif name in s.memory:
       Opt.some(s.memory.getOrDefault(name))
@@ -1012,6 +1056,16 @@ proc deleteSide*(s: var Store, kind, instance: string): Result[void, string] =
   if not s.isPersistent:
     s.memory.del(name)
     return ok()
+  if name in s.staged:
+    # Nothing names it yet. The file itself may be there from a write that failed; the
+    # next open would remove it (`reapSides`).
+    s.staged.del(name)
+    ?removeIfPresent(s.dir / name & TmpSuffix)
+    return removeIfPresent(s.dir / name)
+  if s.gathering:
+    # The flush of the next snapshot covers it. Until then a power cut may bring it back,
+    # and the next open removes it, as its instance is not there any more.
+    return removeIfPresent(s.dir / name)
   removeDurably(s.dir, name)
 
 func isSideName(name: string): bool =
@@ -1030,8 +1084,10 @@ func isSideName(name: string): bool =
 proc sideNames(s: Store): seq[string] =
   if s.isPersistent:
     for name in fileNames(s.dir):
-      if name != SnapshotName and name.isSideName:
+      if name != SnapshotName and name.isSideName and name notin s.staged:
         result.add(name)
+    for name in s.staged.keys:
+      result.add(name)
   else:
     for name in s.memory.keys:
       result.add(name)
@@ -1055,14 +1111,17 @@ proc reapSides*(
   ## instances. A side record that does not decode fails the open.
   ## [I96; RUNTIME l.3453] An `xfer` record of a `retired` instance is kept
   ## with its tombstone: retirement erases no audit history.
+  ## [G1435] One flush for all: a record that a power cut brings back is removed again.
   var reaped: seq[string]
   for name in s.sideNames:
     let side = ?s.readSide(name)
     if side.isSome and side.get.instance notin known and
         not (name.startsWith(XferSide & "-") and side.get.instance in retired):
       if s.isPersistent:
-        ?removeDurably(s.dir, name)
+        ?removeIfPresent(s.dir / name)
       else:
         s.memory.del(name)
       reaped.add(side.get.instance)
+  if s.isPersistent and reaped.len > 0:
+    ?syncDir(s.dir)
   ok(reaped)

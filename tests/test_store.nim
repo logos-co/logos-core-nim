@@ -478,6 +478,60 @@ suite "run.store: the Runtime state store [IMPL]":
       check s.getSide("other", "b").tryGet == Opt.some(@[5'u8])
       s.close()
 
+  test "[IMPL-DECISION G1435] staged side records count as present, and are on the disk before the snapshot":
+    proc onDisk(dir, suffix: string): int =
+      for name in fileNames(dir):
+        if name.endsWith(suffix) and name != SnapshotName:
+          inc result
+
+    let dir = freshDir()
+    var (s, _) = openStore(dir).tryGet
+    s.putSide("cfg", "old", [1'u8]).tryGet
+    s.gather(true)
+    check s.gathers
+    s.putSide("cfg", "a", [2'u8]).tryGet
+    s.putSide("cfg", "a", [3'u8, 3]).tryGet
+    s.putSide("cfg", "b", [4'u8]).tryGet
+    s.putSide("prm", "b", [5'u8]).tryGet
+    # Each has its name at once, and no file of it counts yet.
+    check onDisk(dir, ".cbor") == 1 and onDisk(dir, TmpSuffix) == 3
+    check s.getSide("cfg", "a").tryGet == Opt.some(@[3'u8, 3])
+    check s.listSide("cfg").tryGet.len == 3
+    s.deleteSide("cfg", "b").tryGet
+    check s.getSide("cfg", "b").tryGet.isNone
+    check onDisk(dir, TmpSuffix) == 2
+    s.deleteSide("cfg", "old").tryGet
+    check s.getSide("cfg", "old").tryGet.isNone
+    when defined(lcnTestHooks):
+      # A flush fails: no snapshot, no temporary file, and the next try writes all anew.
+      refuseFlushesForTests(true)
+      check s.write(sample()).isErr
+      refuseFlushesForTests(false)
+      check onDisk(dir, TmpSuffix) == 0 and not fileExists(dir / SnapshotName)
+      check s.getSide("cfg", "a").tryGet == Opt.some(@[3'u8, 3])
+    s.write(sample()).tryGet
+    check onDisk(dir, ".cbor") == 2 and onDisk(dir, TmpSuffix) == 0
+    s.gather(false)
+    s.putSide("cfg", "c", [6'u8]).tryGet
+    check onDisk(dir, ".cbor") == 3
+    s.close()
+    var (t, snap) = openStore(dir).tryGet
+    check snap.isSome
+    check t.getSide("cfg", "a").tryGet == Opt.some(@[3'u8, 3])
+    check t.getSide("prm", "b").tryGet == Opt.some(@[5'u8])
+    # Several that nothing names any more go with one flush.
+    when defined(lcnTestHooks) and not defined(windows):
+      let before = flushesForTests()
+      check t.reapSides(toHashSet(["x"])).tryGet.len == 3
+      check flushesForTests() - before == 1
+    t.close()
+    # In memory there is nothing to stage.
+    var (m, _) = openStore("").tryGet
+    m.gather(true)
+    check not m.gathers
+    m.putSide("cfg", "a", [1'u8]).tryGet
+    check m.getSide("cfg", "a").tryGet == Opt.some(@[1'u8])
+
   test "a side record whose name does not match its instance fails":
     let dir = freshDir()
     var (s, _) = openStore(dir).tryGet

@@ -35,7 +35,7 @@
 
 import std/[os, strutils]
 when defined(lcnTestHooks):
-  import std/atomics
+  import std/[atomics, locks]
 import results
 
 when defined(posix):
@@ -64,6 +64,95 @@ type DurableLock* = object ## An exclusive lock on a directory, held until `rele
     fd: cint
   held: bool
 
+when defined(lcnTestHooks):
+  type
+    DiskOpKind* = enum
+      doMake ## a file `path` is there, empty
+      doMakeDir ## a directory `path` is there, empty
+      doWrite ## the file `path` holds `data`
+      doToDrive ## the bytes of `path` are with the drive, not yet on the medium
+      doDrive ## what was brought to the drive of `path` is on the medium
+      doFlush ## the bytes of `path` are on the medium
+      doRename ## `path` is `to` now
+      doRemove ## `path` is gone
+      doFlushDir ## the names in the directory `path` are on the medium
+
+    DiskOp* = object
+      ## [IMPL-DECISION G1435] What a power cut may take away, and when not.
+      kind*: DiskOpKind
+      path*, to*: string
+      data*: seq[byte]
+
+  var
+    flushDelayMs: Atomic[int]
+    refusedWrites: Atomic[bool]
+    refusedAfter: Atomic[int] ## of `writesBegun`
+    writesBegun: Atomic[int]
+    flushesBegun: Atomic[int]
+    refusedFlushes: Atomic[bool]
+    flushesLeft: Atomic[int] ## before one is refused
+    noting: Atomic[bool]
+    noted: seq[DiskOp]
+    notedLock: Lock
+  notedLock.initLock()
+
+  proc setFlushDelayForTests*(ms: int) =
+    ## A slow medium: each flush to it takes `ms` longer. 0 turns it off.
+    flushDelayMs.store(ms)
+
+  proc refuseWritesForTests*(on: bool, after = 0) =
+    ## While `on`, the write of a file fails and leaves the file as it is, once `after`
+    ## more writes have begun.
+    refusedAfter.store(writesBegun.load + after)
+    refusedWrites.store(on)
+
+  proc refuseFlushesForTests*(on: bool, after = 0) =
+    ## While `on`, every flush fails, once `after` more have begun.
+    flushesLeft.store(after)
+    refusedFlushes.store(on)
+
+  proc writesForTests*(): int =
+    ## The files whose replacement has begun so far in this process.
+    writesBegun.load
+
+  proc flushesForTests*(): int =
+    ## The flushes to the medium begun so far in this process, of files and directories.
+    flushesBegun.load
+
+  proc noteDiskForTests*(on: bool) =
+    ## From now on, or no longer, each file operation is noted.
+    {.cast(gcsafe).}:
+      withLock notedLock:
+        noted.setLen(0)
+    noting.store(on)
+
+  proc notedDiskForTests*(): seq[DiskOp] =
+    {.cast(gcsafe).}:
+      withLock notedLock:
+        for op in noted:
+          result.add(op)
+
+  proc noteDisk*(
+      kind: DiskOpKind, path: string, to = "", data: openArray[byte] = []
+  ) {.gcsafe.} =
+    ## [G1435] Also from `hostlock` and `statexfer`, for what they do themselves.
+    if noting.load:
+      {.cast(gcsafe).}:
+        withLock notedLock:
+          noted.add(DiskOp(kind: kind, path: path, to: to, data: @data))
+
+  proc refusesFlush(): bool =
+    ## Each flush begins here: counted, delayed, and refused when a test wants that.
+    flushesBegun += 1
+    let ms = flushDelayMs.load
+    if ms > 0:
+      sleep(ms)
+    refusedFlushes.load and flushesLeft.fetchSub(1) <= 0
+
+  proc refusesWrite(): bool =
+    writesBegun += 1
+    refusedWrites.load and writesBegun.load > refusedAfter.load
+
 when defined(posix):
   var
     LOCK_EX {.importc: "LOCK_EX", header: "<sys/file.h>".}: cint
@@ -73,12 +162,22 @@ when defined(posix):
   proc c_rename(a, b: cstring): cint {.importc: "rename", header: "<stdio.h>".}
   when defined(macosx):
     var F_FULLFSYNC {.importc: "F_FULLFSYNC", header: "<fcntl.h>".}: cint
+    type FileSystemInfo {.importc: "struct statfs", header: "<sys/mount.h>", pure.} = object
+      f_fstypename: array[16, char]
+
+    proc fstatfs(
+      fd: cint, info: var FileSystemInfo
+    ): cint {.importc, header: "<sys/mount.h>".}
 
   func describe(what, path: string, e: cint): string =
     what & " " & path & ": " & $strerror(e)
 
   proc flushFd(fd: cint): cint =
     ## To the medium, not only to the drive.
+    when defined(lcnTestHooks):
+      if refusesFlush():
+        errno = EIO
+        return -1
     when defined(macosx):
       if fcntl(fd, F_FULLFSYNC) == 0:
         return 0
@@ -94,6 +193,8 @@ when defined(posix):
     discard posix.close(fd)
     if rc != 0:
       return err(describe("cannot flush directory", dir, e))
+    when defined(lcnTestHooks):
+      noteDisk(doFlushDir, dir)
     ok()
 
 elif defined(windows):
@@ -281,54 +382,24 @@ proc removeIfPresent*(path: string): Result[void, string] =
   try:
     if fileExists(path):
       removeFile(path)
+      when defined(lcnTestHooks):
+        noteDisk(doRemove, path)
     ok()
   except CatchableError as e:
     err("cannot remove " & path & ": " & e.msg)
 
 # Writing --------------------------------------------------------------------------
 
-when defined(lcnTestHooks):
-  var
-    flushDelayMs: Atomic[int]
-    refusedWrites: Atomic[bool]
-    refusedAfter: Atomic[int] ## of `writesBegun`
-    writesBegun: Atomic[int]
-
-  proc setFlushDelayForTests*(ms: int) =
-    ## A slow medium: each of the two flushes of `writeAtomic` takes `ms`
-    ## longer. 0 turns it off.
-    flushDelayMs.store(ms)
-
-  proc refuseWritesForTests*(on: bool, after = 0) =
-    ## While `on`, `writeAtomic` fails and leaves the file as it is, once `after` more
-    ## writes have begun.
-    refusedAfter.store(writesBegun.load + after)
-    refusedWrites.store(on)
-
-  proc writesForTests*(): int =
-    ## The `writeAtomic` calls begun so far in this process.
-    writesBegun.load
-
-  proc delayFlushes() =
-    let ms = flushDelayMs.load
-    if ms > 0:
-      sleep(2 * ms)
-
-proc writeAtomic*(dir, name: string, data: openArray[byte]): Result[void, string] =
-  ## Replaces `dir/name` with `data`, durably: after a crash the name holds
-  ## the old bytes or the new ones, never a mix.
-  let path = dir / name
-  let tmp = path & TmpSuffix
-  when defined(lcnTestHooks):
-    writesBegun += 1
-    delayFlushes()
-    if refusedWrites.load and writesBegun.load > refusedAfter.load:
-      return err("a test refuses the write of " & path)
-  when defined(posix):
+when defined(posix):
+  proc writeOpen(tmp: string, data: openArray[byte]): Result[cint, string] =
+    ## The temporary file `tmp` with `data`, not flushed and still open. On an error it is
+    ## gone.
     let fd =
       posix.open(cstring(tmp), O_WRONLY or O_CREAT or O_TRUNC or O_CLOEXEC, 0o600)
     if fd < 0:
       return err(describe("cannot create", tmp, errno))
+    when defined(lcnTestHooks):
+      noteDisk(doMake, tmp)
     var off = 0
     while off < data.len:
       let n = posix.write(fd, unsafeAddr data[off], data.len - off)
@@ -340,6 +411,12 @@ proc writeAtomic*(dir, name: string, data: openArray[byte]): Result[void, string
         discard posix.unlink(cstring(tmp))
         return err(describe("cannot write", tmp, e))
       off += n
+    when defined(lcnTestHooks):
+      noteDisk(doWrite, tmp, data = data)
+    ok(fd)
+
+  proc closeFlushed(fd: cint, tmp: string): Result[void, string] =
+    ## Its bytes go to the medium, and it is closed. On an error `tmp` is gone.
     if flushFd(fd) != 0:
       let e = errno
       discard posix.close(fd)
@@ -349,18 +426,30 @@ proc writeAtomic*(dir, name: string, data: openArray[byte]): Result[void, string
       let e = errno
       discard posix.unlink(cstring(tmp))
       return err(describe("cannot close", tmp, e))
+    when defined(lcnTestHooks):
+      noteDisk(doFlush, tmp)
+    ok()
+
+  proc takePlace(tmp, path: string): Result[void, string] =
+    ## `tmp` becomes `path`. On an error it is gone.
     if c_rename(cstring(tmp), cstring(path)) != 0:
       let e = errno
       discard posix.unlink(cstring(tmp))
       return err(describe("cannot rename", tmp, e))
-    flushDir(dir)
-  elif defined(windows):
+    when defined(lcnTestHooks):
+      noteDisk(doRename, tmp, path)
+    ok()
+
+elif defined(windows):
+  proc writeFlushed(tmp: string, data: openArray[byte]): Result[void, string] =
+    ## The temporary file `tmp` with `data`, on the medium. On an error it is gone.
     let wtmp = newWideCString(tmp)
-    let wpath = newWideCString(path)
     let h =
       createFileW(wtmp, GENERIC_WRITE, 0, nil, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
     if h == INVALID_HANDLE_VALUE:
       return err(describe("cannot create", tmp, int32(getLastError())))
+    when defined(lcnTestHooks):
+      noteDisk(doMake, tmp)
     var off = 0
     while off < data.len:
       var written: int32
@@ -371,12 +460,29 @@ proc writeAtomic*(dir, name: string, data: openArray[byte]): Result[void, string
         discard deleteFileW(wtmp)
         return err(describe("cannot write", tmp, e))
       off += int(written)
-    if flushFileBuffers(h) == 0:
-      let e = int32(getLastError())
-      discard closeHandle(h)
+    when defined(lcnTestHooks):
+      noteDisk(doWrite, tmp, data = data)
+    var flushed = flushFileBuffers(h) != 0
+    var e = int32(getLastError())
+    when defined(lcnTestHooks):
+      if refusesFlush():
+        (flushed, e) = (false, ErrorAccessDenied)
+    discard closeHandle(h)
+    if not flushed:
       discard deleteFileW(wtmp)
       return err(describe("cannot flush", tmp, e))
-    discard closeHandle(h)
+    when defined(lcnTestHooks):
+      noteDisk(doFlush, tmp)
+    ok()
+
+  proc takePlace(tmp, path: string): Result[void, string] =
+    ## `tmp` becomes `path`, on the medium. On an error it is gone.
+    let wtmp = newWideCString(tmp)
+    let wpath = newWideCString(path)
+    when defined(lcnTestHooks):
+      if refusesFlush():
+        discard deleteFileW(wtmp)
+        return err(describe("cannot replace", path, ErrorAccessDenied))
     var waited = 0
     var pause = 1
     while moveFileExW(wtmp, wpath, MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH) ==
@@ -388,16 +494,160 @@ proc writeAtomic*(dir, name: string, data: openArray[byte]): Result[void, string
       sleep(pause)
       waited += pause
       pause = min(pause * 2, 50)
+    when defined(lcnTestHooks):
+      noteDisk(doRename, tmp, path)
+      noteDisk(doFlushDir, path.parentDir)
     ok()
+
+proc writeAtomic*(dir, name: string, data: openArray[byte]): Result[void, string] =
+  ## Replaces `dir/name` with `data`, durably: after a crash the name holds
+  ## the old bytes or the new ones, never a mix.
+  let path = dir / name
+  let tmp = path & TmpSuffix
+  when defined(lcnTestHooks):
+    if refusesWrite():
+      return err("a test refuses the write of " & path)
+  when defined(posix):
+    let fd = ?writeOpen(tmp, data)
+    ?closeFlushed(fd, tmp)
+    ?takePlace(tmp, path)
+    flushDir(dir)
+  elif defined(windows):
+    ?writeFlushed(tmp, data)
+    takePlace(tmp, path)
+
+# A group of files -----------------------------------------------------------------
+
+type NamedBytes* = tuple[name: string, data: seq[byte]]
+
+when defined(macosx):
+  proc sharesFlush(fd: cint): Opt[Dev] =
+    ## [IMPL-DECISION G1435] The device of `fd` when one `F_FULLFSYNC` may serve it and
+    ## other files there. fcntl(2): "data that had been fsync'd on the same device before
+    ## is guaranteed to be persisted when this call returns". On APFS only.
+    var info: FileSystemInfo
+    var s: Stat
+    if fstatfs(fd, info) == 0 and $cast[cstring](addr info.f_fstypename[0]) == "apfs" and
+        fstat(fd, s) == 0:
+      return Opt.some(s.st_dev)
+    Opt.none(Dev)
+
+  proc flushDrive(fd: cint): cint =
+    ## Empties the drive's cache. Each file that counts on it had its `fsync`, which is
+    ## the best there is where the call is refused (`flushFd`).
+    when defined(lcnTestHooks):
+      if refusesFlush():
+        errno = EIO
+        return -1
+    if fcntl(fd, F_FULLFSYNC) == 0 or errno in [ENOTSUP, EINVAL, ENOTTY]: 0 else: -1
+
+proc makeTmp*(dir, name: string): Result[void, string] =
+  ## [IMPL-DECISION G1435] The temporary file of `dir/name`, empty: `writeTogether` fills
+  ## it. So whoever watches the directory sees that something goes on.
+  let tmp = dir / name & TmpSuffix
+  when defined(posix):
+    let fd = ?writeOpen(tmp, [])
+    discard posix.close(fd)
+    ok()
+  elif defined(windows):
+    let h = createFileW(
+      newWideCString(tmp),
+      GENERIC_WRITE,
+      0,
+      nil,
+      CREATE_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL,
+      0,
+    )
+    if h == INVALID_HANDLE_VALUE:
+      return err(describe("cannot create", tmp, int32(getLastError())))
+    discard closeHandle(h)
+    when defined(lcnTestHooks):
+      noteDisk(doMake, tmp)
+    ok()
+
+proc writeTogether*(
+    dir: string, files: openArray[NamedBytes], others: openArray[string] = []
+): Result[void, string] =
+  ## [IMPL-DECISION G1435] `writeAtomic` for several files of `dir`, in an order that lets
+  ## them share flushes: the bytes of all, then the names of all, then `dir` and the
+  ## directories `others`. Each file is written anew and flushed with the handle that
+  ## wrote it, so after a failed flush nothing is flushed a second time. An error leaves no
+  ## temporary file; some of the names may be there, and nothing may count on them.
+  var left = newSeqOfCap[string](files.len)
+  for f in files:
+    left.add(dir / f.name & TmpSuffix)
+
+  template refuse(why: string): untyped =
+    for tmp in left:
+      discard removeIfPresent(tmp)
+    return err(why)
+
+  when defined(macosx):
+    var
+      drive: cint = -1 ## the last file that waits for the one flush of the drive
+      device: Dev
+    template closeDrive() =
+      if drive >= 0:
+        discard posix.close(drive)
+        drive = -1
+
+  for i, f in files:
+    when defined(lcnTestHooks):
+      if refusesWrite():
+        when defined(macosx):
+          closeDrive()
+        refuse("a test refuses the write of " & dir / f.name)
+    when defined(posix):
+      let fd = writeOpen(left[i], f.data).valueOr:
+        when defined(macosx):
+          closeDrive()
+        refuse(error)
+      when defined(macosx):
+        let on = fd.sharesFlush
+        if on.isSome and (drive < 0 or on.get == device):
+          closeDrive()
+          (drive, device) = (fd, on.get)
+          if fsync(fd) != 0:
+            let e = errno
+            closeDrive()
+            refuse(describe("cannot flush", left[i], e))
+          when defined(lcnTestHooks):
+            noteDisk(doToDrive, left[i])
+          continue
+      closeFlushed(fd, left[i]).isOkOr:
+        when defined(macosx):
+          closeDrive()
+        refuse(error)
+    elif defined(windows):
+      writeFlushed(left[i], f.data).isOkOr:
+        refuse(error)
+  when defined(macosx):
+    if drive >= 0:
+      let failed = flushDrive(drive) != 0
+      let e = errno
+      closeDrive()
+      if failed:
+        refuse(describe("cannot flush the drive of", dir, e))
+      when defined(lcnTestHooks):
+        noteDisk(doDrive, dir)
+  for i, f in files:
+    takePlace(left[i], dir / f.name).isOkOr:
+      refuse(error)
+  when defined(posix):
+    if files.len > 0:
+      flushDir(dir).isOkOr:
+        refuse(error)
+    for d in others:
+      flushDir(d).isOkOr:
+        refuse(error)
+  ok()
 
 proc removeDurably*(dir, name: string): Result[void, string] =
   ## Removes `dir/name` and flushes the directory, so the removal survives a
   ## crash.
   ?removeIfPresent(dir / name)
-  when defined(posix):
-    flushDir(dir)
-  else:
-    ok()
+  syncDir(dir)
 
 # Append-only files ------------------------------------------------------------------
 

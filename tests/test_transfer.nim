@@ -9,8 +9,10 @@
 ## directory it is given and appends to `inits` there.
 
 import
-  std/
-    [algorithm, atomics, monotimes, os, osproc, sequtils, strutils, times, typedthreads]
+  std/[
+    algorithm, atomics, monotimes, os, osproc, random, sequtils, strutils, times,
+    typedthreads,
+  ]
 when defined(posix):
   import std/posix
 elif defined(windows):
@@ -20,6 +22,9 @@ import unittest2
 import logos_sdk_common/testing/repopaths
 import
   ../src/logos_core/runtime/[artifact, engine, store, store_types, hostlock, statexfer]
+from ../src/logos_core/durable import
+  DiskOp, flushesForTests, noteDiskForTests, notedDiskForTests, refuseFlushesForTests,
+  refuseWritesForTests, TmpSuffix
 import logos_sdk_common/pins
 import logos_sdk_common/abi/types
 import logos_sdk_common/cbor
@@ -29,7 +34,7 @@ import logos_sdk_common/codegen/common_types
 import
   logos_sdk_common/testing/kitruntime,
   logos_sdk/testing/kitbuild,
-  ./support/withoutloader
+  ./support/[coretuner, permfixture, powercut, withoutloader]
 import logos_sdk/testing/fixtures/meter_impl
 import logos_sdk/testing/generated/meter_module_calls
 
@@ -1011,6 +1016,282 @@ suite "run.transfer: a replacement instance filled by move (I96; RUNTIME l.3411-
     check xferOn(base, "b").isSome
     check xferOn(base, "zz").isNone
     e.finish()
+
+# One bootstrap's records (G1435) ------------------------------------------------------
+
+type Group = object ## A start after an update: what it finds, and what it is to make.
+  base: string
+  more: seq[BootstrapInstance]
+  transfers: seq[StateTransfer]
+
+proc groupConfig(base: string): EngineConfig =
+  ## With permission settings for every instance.
+  result = pconfig(base)
+  result.permissions = testProfile
+  for m in ["client_module", "holder_module"]:
+    result.initialSettings.add(InitialSettings(module: m, permissions: @[ambient()]))
+
+proc configured(id: string): BootstrapInstance =
+  ## A hosted instance with a configuration, which never runs: it has all four files, its
+  ## `cfg`, `prm` and, when its state was moved, `xfer` record, and its restart lock.
+  let a = tunerAccepted()
+  result = BootstrapInstance(
+    instance: id, record: hosted(id & "-state"), configuration: Opt.some(a)
+  )
+  result.record.configuration = Opt.some(a.digest)
+
+proc updated(sources: int, fresh = 1): Group =
+  ## `sources` instances `a1`, … that an earlier start made, each with a state, and a
+  ## configuration that replaces each by `b1`, … and adds `c1`, …
+  result.base = freshBase()
+  var old: seq[BootstrapInstance]
+  for i in 1 .. sources:
+    old.add(configured("a" & $i))
+    createDir(stateOf(result.base, "a" & $i & "-state"))
+    writeFile(stateOf(result.base, "a" & $i & "-state") / "data", "state " & $i)
+    result.more.add(configured("b" & $i))
+    result.transfers.add(mv("a" & $i, "b" & $i))
+  for i in 1 .. fresh:
+    result.more.add(configured("c" & $i))
+  var e = openEngine(groupConfig(result.base)).tryGet
+  check e.boot(old).isOk
+  e.finish()
+
+proc start(g: Group, base: string): (Engine, Result[InstanceView, EngineError]) =
+  let e = openEngine(groupConfig(base)).tryGet
+  (e, e.boot(g.more, g.transfers))
+
+type Sides = seq[(string, string, string)]
+
+proc sidesIn(base: string): Sides =
+  ## Each side record: its instance, its file and its bytes.
+  for f in walkDir(storeOf(base), relative = true):
+    if f.path.endsWith(".cbor") and f.path != SnapshotName:
+      let text = readFile(storeOf(base) / f.path)
+      let side = LcnRsSide.decode(text.toOpenArrayByte(0, text.high)).tryGet
+      result.add((side.instance, f.path, text))
+  result.sort()
+
+proc asText(bytes: openArray[byte]): string =
+  for b in bytes:
+    result.add(char(b))
+
+proc isUpdated(g: Group, base: string) =
+  ## The start made all of it: each new instance with its files, each source retired, its
+  ## state moved.
+  check storedIds(base) == sorted(g.more.mapIt(it.instance) & "orch")
+  check retiredOf(base).mapIt(it.instance).sorted == g.transfers.mapIt(it.source).sorted
+  let sides = sidesIn(base)
+  for b in g.more:
+    check sides.filterIt(it[0] == b.instance).len ==
+      (if g.transfers.anyIt(it.target == b.instance): 3 else: 2)
+    check fileExists(lockPath(base / "work", b.instance))
+  for t in g.transfers:
+    check sides.allIt(it[0] != t.source)
+    check not dirExists(stateOf(base, t.source & "-state"))
+    check readFile(stateOf(base, t.target & "-state") / "data") ==
+      "state " & t.target[1 ..^ 1]
+  check toSeq(walkDir(storeOf(base), relative = true)).allIt(
+    not it.path.endsWith(TmpSuffix)
+  )
+
+suite "run.transfer.group: the records of one bootstrap go to the disk together (G1435)":
+  teardown:
+    refuseFlushesForTests(false)
+    refuseWritesForTests(false)
+    noteDiskForTests(false)
+    leftover()
+
+  proc cutEverywhere(g: Group, disk: var Disk, ops: seq[DiskOp], old, fresh: Sides) =
+    ## Each image that a power cut after any of `ops` may leave: whoever the state names
+    ## has all of its files, with the bytes that were meant, before anything opens them.
+    ## `old` and `fresh` are the records before and after. A start on some of the images
+    ## ends as one without a cut.
+    let
+      targets = g.more.mapIt(it.instance)
+      sources = g.transfers.mapIt(it.source)
+      at = work / "cut"
+    var
+      rng = initRand(1435)
+      isNew = 0
+      isOld = 0
+      cuts = 0
+    for i in 0 .. ops.len:
+      if i > 0:
+        disk.apply(ops[i - 1])
+      for image in disk.images(rng):
+        inc cuts
+        checkpoint "image " & $cuts & ", after " & $i & " of " & $ops.len & " operations"
+        let (isThere, bytes) = image.bytesAt("store" / SnapshotName)
+        check isThere or sources.len == 0
+        var ids: seq[string]
+        if isThere:
+          let snap = decodeSnapshot(bytes)
+          check snap.isOk
+          if snap.isErr:
+            continue
+          ids = snap.get.instances.mapIt(it.instance)
+        let hasNew = targets[0] in ids
+        check targets.allIt((it in ids) == hasNew)
+        check sources.allIt((it in ids) != hasNew)
+        if hasNew:
+          inc isNew
+        else:
+          inc isOld
+        for (instance, name, text) in (if hasNew: fresh else: old):
+          if instance in targets or instance in sources:
+            let (isRecord, found) = image.bytesAt("store" / name)
+            if instance in ids and (not isRecord or found.asText != text):
+              checkpoint "the record " & name & " of " & instance
+              fail()
+        for id in ids:
+          if (id in targets or id in sources) and
+              not image.bytesAt("work" / "hosts" / lockName(id)).isThere:
+            checkpoint "the lock of " & id
+            fail()
+        # A start costs some writes.
+        if cuts mod (if Slow > 1: 60 else: 20) == 0:
+          image.putUnder(at)
+          let (again, r) = g.start(at)
+          check r.isOk
+          again.finish()
+          g.isUpdated(at)
+    echo "  ",
+      cuts, " images, ", isOld, " old and ", isNew, " new, of ", ops.len, " operations"
+    check isOld > 50 and isNew > 10
+    removeDir(at)
+
+  test "[RUN-0631] [IMPL-DECISION G1435] a power cut at any moment of a start after an update leaves the old state or the new one, whole, and the next start ends as one without a cut":
+    let g = updated(sources = 2)
+    let old = sidesIn(g.base)
+    var disk = loadDisk(g.base)
+    var e = openEngine(groupConfig(g.base)).tryGet
+    noteDiskForTests(true)
+    check e.boot(g.more, g.transfers).isOk
+    let ops = notedDiskForTests()
+    noteDiskForTests(false)
+    e.finish()
+    g.isUpdated(g.base)
+    g.cutEverywhere(disk, ops, old, sidesIn(g.base))
+
+  test "[RUN-0631] [IMPL-DECISION G1435] the same for the first instances of all, when a start before was killed and left names that no flush has covered":
+    let g = Group(base: freshBase(), more: @[configured("c1"), configured("c2")])
+    var e = openEngine(groupConfig(g.base)).tryGet
+    createDir(g.base / "work") # the host's own
+    let old = sidesIn(g.base)
+    var disk = loadDisk(g.base)
+    noteDiskForTests(true)
+    # The killed start came to its first lock file, and made the directory for it.
+    check makeHostLockFile(g.base / "work", "c1").isSome
+    check e.boot(g.more).isOk
+    let ops = notedDiskForTests()
+    noteDiskForTests(false)
+    e.finish()
+    g.isUpdated(g.base)
+    g.cutEverywhere(disk, ops, old, sidesIn(g.base))
+
+  test "[RUN-0633] [IMPL-DECISION G1435] a write or a flush that fails at any point of it makes nothing and retires nothing, and the next start makes all of it":
+    for flushes in [false, true]:
+      var
+        after = 0
+        refused = 0
+      while true:
+        let g = updated(sources = 2)
+        let before = sidesIn(g.base)
+        let hadStates = contents(g.base / "state")
+        var e = openEngine(groupConfig(g.base)).tryGet
+        let listed = e.list.mapIt(it.instance)
+        if flushes:
+          refuseFlushesForTests(true, after)
+        else:
+          refuseWritesForTests(true, after)
+        let r = e.boot(g.more, g.transfers)
+        refuseFlushesForTests(false)
+        refuseWritesForTests(false)
+        let isMade = e.view("b1").isOk
+        if not isMade:
+          inc refused
+          check r.isErr and r.error.code == ecModule
+          # The inventory in its old order.
+          check e.list.mapIt(it.instance) == listed
+          check e.view("b2").isErr and e.view("c1").isErr
+          check sidesIn(g.base) == before
+          check contents(g.base / "state") == hadStates
+          check toSeq(walkDir(storeOf(g.base), relative = true)).allIt(
+            not it.path.endsWith(TmpSuffix)
+          )
+        else:
+          # The moves' flush, or the orchestration instance's own first write.
+          check r.isErr
+        e.finish()
+        check ("b1" in storedIds(g.base)) == isMade
+        let (again, s) = g.start(g.base)
+        check s.isOk
+        again.finish()
+        g.isUpdated(g.base)
+        if isMade:
+          break
+        inc after
+      # Writes: eight records and the state. Flushes: one or more for the records, those of
+      # the three directories and the two of the state write; on Windows none of a directory.
+      checkpoint $refused & " refused starts"
+      check refused >= (if flushes: 5 else: 9)
+
+  test "[IMPL-DECISION G1435] a refused instance, the last of them, leaves those before it unmade and the transfers unmade":
+    let g = updated(sources = 2)
+    let before = (sidesIn(g.base), contents(g.base / "state"), storedIds(g.base))
+    var e = openEngine(groupConfig(g.base)).tryGet
+    var bad = configured("d")
+    bad.instance = 'i'.repeat(200)
+    let r = e.boot(g.more & bad, g.transfers)
+    check r.isErr and r.error.code == ecInvalidParams
+    for id in ["b1", "b2", "c1", "orch"]:
+      check e.view(id).isOk == (id == "orch")
+    check e.view("a1").isOk and e.view("a2").isOk
+    e.finish()
+    check (sidesIn(g.base), contents(g.base / "state"), storedIds(g.base)) == before
+    let (again, s) = g.start(g.base)
+    check s.isOk
+    again.finish()
+    g.isUpdated(g.base)
+
+  test "[IMPL-DECISION G1435] how many flushes a start after an update takes":
+    proc flushesOf(sources, fresh: int): int =
+      let g = updated(sources, fresh)
+      var e = openEngine(groupConfig(g.base)).tryGet
+      let before = flushesForTests()
+      let began = getMonoTime()
+      check e.boot(g.more, g.transfers).isOk
+      result = flushesForTests() - before
+      echo "  ",
+        sources,
+        " moved and ",
+        fresh,
+        " new: ",
+        result,
+        " flushes, ",
+        (getMonoTime() - began).inMilliseconds,
+        " ms"
+      e.finish()
+      g.isUpdated(g.base)
+
+    # The group: its records, and one flush each for the store's directory, that of the
+    # locks, its parent and the state root. Then four state writes: its own, and three
+    # that start the orchestration instance.
+    const StateWrites = 4 * 2
+    let few = flushesOf(1, 1) # 5 records
+    let many = flushesOf(3, 3) # 15 records
+    when defined(windows):
+      # A flush and a rename written through for each record, and none for a directory.
+      check few <= 2 * 5 + StateWrites and many - few == 2 * 10
+    elif defined(macosx):
+      # On APFS one flush serves all records. Elsewhere each has its own.
+      check (few <= 1 + 4 + StateWrites and many == few) or
+        (few <= 5 + 4 + StateWrites and many - few == 10)
+    else:
+      check few <= 5 + 4 + StateWrites and many - few == 10
+
+# Copy (part 7b) -----------------------------------------------------------------------
 
 proc cp(source, target: string, maxBytes = 0'u64): StateTransfer =
   StateTransfer(source: source, target: target, mode: tmCopy, maxBytes: maxBytes)
