@@ -96,16 +96,19 @@ proc perform*(s: Store, step: Step): Result[void, string] =
   perform(s.dir, step)
 
 proc metaWrite*(m: LcnAsMeta): Result[Step, string] =
-  ok(Step(name: MetaName, data: ?encode(m)))
+  let data = ?encode(m)
+  ok(Step(name: MetaName, data: data))
 
 proc grantWrite*(id: string, g: LcnAsGrant): Result[Step, string] =
-  ok(Step(sub: GrantsDir, name: id & ".cbor", data: ?encode(g)))
+  let data = ?encode(g)
+  ok(Step(sub: GrantsDir, name: id & ".cbor", data: data))
 
 func grantRemoval*(id: string): Step =
   Step(sub: GrantsDir, name: id & ".cbor", removes: true)
 
 proc segmentWrite*(seg: LcnAsSegment): Result[Step, string] =
-  ok(Step(sub: AuditDir, name: segmentName(seg.first), data: ?encode(seg)))
+  let data = ?encode(seg)
+  ok(Step(sub: AuditDir, name: segmentName(seg.first), data: data))
 
 func segmentRemoval*(first: uint64): Step =
   Step(sub: AuditDir, name: segmentName(first), removes: true)
