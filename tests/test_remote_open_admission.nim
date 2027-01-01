@@ -71,8 +71,8 @@ when defined(posix) or defined(windows):
     ]
   import
     ./support/[
-      heldsession, realend, remotepair, requirelog, roomytransport, runningclock,
-      tcptimes,
+      heldsession, ownbindings, realend, remotepair, requirelog, rounds, roomytransport,
+      runningclock, tcptimes,
     ]
   from ./support/fakeca import
     Verdict, allow, fakeCaRecord, fakeCaRegistration, forget, hanging, hold,
@@ -596,16 +596,17 @@ when defined(posix) or defined(windows):
         nil
       else:
         cast[ptr UncheckedArray[uint8]](unsafeAddr params[0])
-    let r = rc.vtable.call(
-      rc, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen
-    )
-    result.code = ErrorCode(r.code)
-    if r.message != nil:
-      result.msg = $r.message
-    if result.code == ecOk and outBuf != nil and outLen > 0:
-      result.bytes = newSeq[byte](int(outLen))
-      copyMem(addr result.bytes[0], outBuf, int(outLen))
-      rc.vtable.releaseResponse(rc, outBuf, outLen)
+    rc.through:
+      let r = rc.vtable.call(
+        rc, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen
+      )
+      result.code = ErrorCode(r.code)
+      if r.message != nil:
+        result.msg = $r.message
+      if result.code == ecOk and outBuf != nil and outLen > 0:
+        result.bytes = newSeq[byte](int(outLen))
+        copyMem(addr result.bytes[0], outBuf, int(outLen))
+        rc.vtable.releaseResponse(rc, outBuf, outLen)
 
   proc nowWallMs(): uint64 =
     let t = getTime()
@@ -4394,21 +4395,28 @@ when defined(posix) or defined(windows):
         release()
         d.letGo()
 
-    test "[RUN-1358] [RUN-1364] [CAP-0544] [CAP-0548] [IMPL-DECISION G1488] [IMPL-DECISION G1489] [IMPL-DECISION G1491] a module's route lease over connect_remote, with a live subscription: it outlives several decisions on both sides with one handle, every event once, and a renewal of its route; when the target's authority refuses the next one the subscription ends, then the lease, each once with NOT_AUTHORISED, also for a consumer that only listens":
-      const ValidMs = (when defined(windows): 8_000 else: 3_000) * Slow
-      for listens in false .. true:
-        checkpoint(if listens: "only listens" else: "calls")
+    proc leaseLives(round: var Round, listens: bool) =
+      ## A lease that only listens, or that calls too, over several decisions of `validMs`
+      ## on both sides, until the target's authority refuses the next one.
+      let ValidMs = round.validMs
+      resetFake()
+      defer:
         resetFake()
-        defer:
-          resetFake()
-        let p = heldPair(dstFakeCa = true)
-        defer:
-          p.close()
+      let p = heldPair(dstFakeCa = true)
+      defer:
+        p.close()
+      var l: KitLease
+      defer:
+        if l != nil:
+          l.close()
+      round.attempt(
+        p.dst.expiredIn & (if l != nil: p.src.routeOver("c1", l.route) else: "")
+      ):
         setScript(
           allow("remote-use", "c1", validMs = ValidMs),
           allow("admission", validMs = ValidMs),
         )
-        let l = newKitLease(
+        l = newKitLease(
           p.c1Rc,
           openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv),
           ContractRoot(p.rcRoot),
@@ -4418,8 +4426,6 @@ when defined(posix) or defined(windows):
             runtime_instance_id: Opt.some(partyB.id), provider: p.meterProv
           ),
         )
-        defer:
-          l.close()
         proc asked(what: string): int =
           received().countIt(
             it.what == what and (what == "admission" or it.consumer == "c1")
@@ -4432,26 +4438,26 @@ when defined(posix) or defined(windows):
         while (asked("admission") < 3 or asked("remote-use") < 6) and
             (getMonoTime() - start).inMilliseconds < 10 * ValidMs:
           if not listens or calls == 0 or asked("admission") >= calls:
-            check l.read(15) == ecOk # the provider publishes one event
+            need l.read(15) == ecOk # the provider publishes one event
             inc calls
             if calls == 2:
-              check l.renew() == ecOk
+              needCode l.renew(), ecOk
           else:
-            check l.look() == ecOk
+            needCode l.look(), ecOk
           sleep(ValidMs div 20)
         # Two addresses depend on the source's decisions, so two are due each time.
-        check asked("admission") >= 3 and asked("remote-use") >= 6
-        check waitUntil(
+        need asked("admission") >= 3 and asked("remote-use") >= 6
+        need waitUntil(
           proc(): bool =
             l.events() == calls
         )
-        check l.route == route
-        check l.told() == newSeq[string]()
+        need l.route == route
+        need l.told() == newSeq[string]()
 
         setScript(
           allow("remote-use", "c1", validMs = ValidMs), rule(vDeny, "admission")
         )
-        check waitUntil(
+        need waitUntil(
           proc(): bool =
             (if listens: l.look() else: l.read(1)) == ecNotAuthorised,
           ValidMs + 5_000,
@@ -4460,19 +4466,28 @@ when defined(posix) or defined(windows):
           "the subscription ended with NOT_AUTHORISED",
           "the lease ended with NOT_AUTHORISED",
         ]
-        check waitUntil(
+        need waitUntil(
           proc(): bool =
             discard l.look()
             l.told().len >= Ended.len
         )
         for _ in 1 .. 5:
-          check l.read(2) == ecNotAuthorised
-          check l.look() == ecNotAuthorised
-          check l.renew() == ecNotAuthorised
-        check l.told() == Ended
-        check l.events() == calls
-        check p.dst.diagnostics().countIt("admitted for provider" in it) == 1
-        check p.dst.diagnostics().countIt("ended (authority-revoked" in it) == 1
+          needCode l.read(2), ecNotAuthorised
+          needCode l.look(), ecNotAuthorised
+          needCode l.renew(), ecNotAuthorised
+        need l.told() == Ended
+        need l.events() == calls
+        need p.dst.diagnostics().countIt("admitted for provider" in it) == 1
+        need p.dst.diagnostics().countIt("ended (authority-revoked" in it) == 1
+
+    test "[RUN-1358] [RUN-1364] [CAP-0544] [CAP-0548] [IMPL-DECISION G1488] [IMPL-DECISION G1489] [IMPL-DECISION G1491] a module's route lease over connect_remote, with a live subscription: it outlives several decisions on both sides with one handle, every event once, and a renewal of its route; when the target's authority refuses the next one the subscription ends, then the lease, each once with NOT_AUTHORISED, also for a consumer that only listens":
+      for listens in false .. true:
+        checkpoint(if listens: "only listens" else: "calls")
+        check inRounds(
+          (when defined(windows): 8_000 else: 3_000),
+          proc(round: var Round) =
+            leaseLives(round, listens),
+        ) == ""
 
     test "[SPEC CA l.1294, l.1305] [CAP-0548] [IMPL-DECISION G376] [IMPL-DECISION G1489] a Capability Authority that cannot store its audit records decides nothing: a live admission lasts to the end of its last decision and no longer, and once they can be stored a consumer is admitted again":
       # A write of the authority may take a fifth of this before an admission ends for

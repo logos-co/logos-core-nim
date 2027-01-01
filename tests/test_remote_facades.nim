@@ -27,7 +27,10 @@ when defined(posix) or defined(windows):
   from ../src/logos_core/runtime/callside import AttemptServices
   import ../src/logos_core/testing/[remotebuild, shortdir, slowdown, tls_fixtures]
   import
-    ./support/[fakeca, freeports, openraces, remotepair, roomytransport, scriptedtarget]
+    ./support/[
+      fakeca, freeports, openraces, ownbindings, remotepair, roomytransport,
+      scriptedtarget,
+    ]
 
   let
     repo = repoRoot(1)
@@ -71,16 +74,17 @@ when defined(posix) or defined(windows):
         nil
       else:
         cast[ptr UncheckedArray[uint8]](unsafeAddr params[0])
-    let r = rc.vtable.call(
-      rc, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen
-    )
-    result.code = ErrorCode(r.code)
-    if r.message != nil:
-      result.msg = $r.message
-    if result.code == ecOk and outBuf != nil and outLen > 0:
-      result.bytes = newSeq[byte](int(outLen))
-      copyMem(addr result.bytes[0], outBuf, int(outLen))
-      rc.vtable.releaseResponse(rc, outBuf, outLen)
+    rc.through:
+      let r = rc.vtable.call(
+        rc, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen
+      )
+      result.code = ErrorCode(r.code)
+      if r.message != nil:
+        result.msg = $r.message
+      if result.code == ecOk and outBuf != nil and outLen > 0:
+        result.bytes = newSeq[byte](int(outLen))
+        copyMem(addr result.bytes[0], outBuf, int(outLen))
+        rc.vtable.releaseResponse(rc, outBuf, outLen)
 
   proc connectRem(
       rc: ptr LogosRuntimeControlBinding,

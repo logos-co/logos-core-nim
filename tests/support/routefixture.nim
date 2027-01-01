@@ -8,7 +8,8 @@
 ## helpers. Module code runs on the engine's workers, so the test modules keep
 ## their state in atomics. Bounds that only limit a wait scale with `Slow`.
 
-import ./[relayfixture, roomytransport], ../../src/logos_core/testing/slowdown
+import
+  ./[ownbindings, relayfixture, roomytransport], ../../src/logos_core/testing/slowdown
 
 # The consumer module --------------------------------------------------------------
 
@@ -105,18 +106,19 @@ proc rcCall(
       discard clientCalls[slot].fetchSub(1)
   var buf: ptr UncheckedArray[uint8]
   var len: csize_t
-  let r = rc.vtable.call(
-    rc,
-    cstring(name),
-    cast[ptr UncheckedArray[uint8]](unsafeAddr params[0]),
-    csize_t(params.len),
-    addr buf,
-    addr len,
-  )
-  result = toResult(r)
-  if buf != nil:
-    result.response = copyBytes(buf, len)
-    rc.vtable.releaseResponse(rc, buf, len)
+  rc.through:
+    let r = rc.vtable.call(
+      rc,
+      cstring(name),
+      cast[ptr UncheckedArray[uint8]](unsafeAddr params[0]),
+      csize_t(params.len),
+      addr buf,
+      addr len,
+    )
+    result = toResult(r)
+    if buf != nil:
+      result.response = copyBytes(buf, len)
+      rc.vtable.releaseResponse(rc, buf, len)
   if result.code == ecOk:
     result.refused = refusalIn(name, result.response)
 
@@ -152,9 +154,14 @@ func rejected(r: RcResult): bool =
 proc clientName(): cstring {.cdecl.} =
   "client_module"
 
+type ClientModule = object ## the context of one initialization
+  slot: int
+  rc: ptr LogosRuntimeControlBinding
+
 proc clientInit(
     input: ptr LogosModuleInitInput, outContext: ptr ptr LogosModuleContext
 ): LogosResult {.cdecl.} =
+  bindingMade(input.runtimeControl)
   let i = clientInits.fetchAdd(1) mod MaxClients
   # A binding's storage is reused once its instance is gone: one slot per pointer.
   for j in 0 ..< MaxClients:
@@ -168,15 +175,16 @@ proc clientInit(
   if initProbe.load:
     {.cast(gcsafe).}:
       initSelfCode.store(ord(rcCall(input.runtimeControl, "get_self", [0xA0'u8]).code))
-  let slot = cast[ptr int](allocShared0(sizeof(int)))
-  slot[] = i
-  outContext[] = cast[ptr LogosModuleContext](slot)
+  let own = createShared(ClientModule)
+  own[] = ClientModule(slot: i, rc: input.runtimeControl)
+  outContext[] = cast[ptr LogosModuleContext](own)
 
 proc clientDestroy(module: ptr LogosModuleContext) {.cdecl.} =
-  let slot = cast[ptr int](module)[]
-  while clientDestroyGate.load or clientCalls[slot].load > 0:
+  let own = cast[ptr ClientModule](module)
+  while clientDestroyGate.load or clientCalls[own.slot].load > 0:
     sleep(1)
-  deallocShared(module)
+  bindingGone(own.rc)
+  freeShared(own)
 
 proc clientTable(): seq[(string, pointer)] =
   @[

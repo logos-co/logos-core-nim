@@ -38,7 +38,10 @@ when defined(posix):
   from logos_sdk_common/codegen/describe import described
   from ../src/logos_core/authority/scopes import sortSet
   import
-    ./support/[bridgepolicy, closingrt, freeports, requirelog, roomytransport, tcptimes]
+    ./support/[
+      bridgepolicy, closingrt, freeports, ownbindings, requirelog, roomytransport,
+      rounds, tcptimes,
+    ]
   from logos_sdk_common/testing/hosttools import deviceTarget, skipWithout
   when not deviceTarget:
     # [G1200] the refresh cap's case only: the scripted target is built for the
@@ -89,11 +92,13 @@ when defined(posix):
     doAssert idx < clientSlots.len
     clientSlots[idx].rc = input.runtimeControl
     clientSlots[idx].inited.store(true)
-    outCtx[] = cast[ptr LogosModuleContext](addr clientSlots[idx])
+    # `resetClients` may forget the slot before the module's end.
+    bindingMade(input.runtimeControl)
+    outCtx[] = cast[ptr LogosModuleContext](input.runtimeControl)
     LogosResult()
 
   proc clientDestroy(ctx: ptr LogosModuleContext) {.cdecl, gcsafe, raises: [].} =
-    discard
+    bindingGone(cast[ptr LogosRuntimeControlBinding](ctx), waitMs = 100)
 
   proc clientStaticSymbols(): seq[(string, pointer)] =
     @[
@@ -625,16 +630,17 @@ when defined(posix):
         nil
       else:
         cast[ptr UncheckedArray[uint8]](unsafeAddr params[0])
-    let r = rc.vtable.call(
-      rc, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen
-    )
-    result.code = ErrorCode(r.code)
-    if r.message != nil:
-      result.msg = $r.message
-    if result.code == ecOk and outBuf != nil and outLen > 0:
-      result.bytes = newSeq[byte](int(outLen))
-      copyMem(addr result.bytes[0], outBuf, int(outLen))
-      rc.vtable.releaseResponse(rc, outBuf, outLen)
+    rc.through:
+      let r = rc.vtable.call(
+        rc, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen
+      )
+      result.code = ErrorCode(r.code)
+      if r.message != nil:
+        result.msg = $r.message
+      if result.code == ecOk and outBuf != nil and outLen > 0:
+        result.bytes = newSeq[byte](int(outLen))
+        copyMem(addr result.bytes[0], outBuf, int(outLen))
+        rc.vtable.releaseResponse(rc, outBuf, outLen)
 
   proc connectRem(
       rc: ptr LogosRuntimeControlBinding,
@@ -3075,7 +3081,7 @@ when defined(posix):
     for (module, instance) in [(MeterModule, MeterId), (VaultModule, VaultId)]:
       if not w.far.modules.anyIt(it.instance == instance):
         continue
-      doAssert startInst(rc, module, instance) == ecOk
+      need startInst(rc, module, instance) == ecOk, instance
       w.ids[instance] = providerIdOf(rc, instance)
       let exported = rcCall(
         rc,
@@ -3091,14 +3097,14 @@ when defined(posix):
           )
         ).tryGet,
       )
-      doAssert exported.code == ecOk, exported.msg
+      need exported.code == ecOk, exported.msg
 
   proc startApp(w: var Bridged) =
     ## A's Runtime with its bridges.
     let (rt, orch) = startInProcRuntime(w.near, withBridge = true)
     w.app = rt
     for i, d in w.defaults:
-      doAssert startInst(orch, d.module, d.instance) == ecOk
+      need startInst(orch, d.module, d.instance) == ecOk, d.instance
       let rc = lastClientRc()
       doAssert rc != orch
       if i == 0:
@@ -3106,7 +3112,8 @@ when defined(posix):
       else:
         w.beside = rc
 
-  proc up(tag: string, c: BridgeCase): Bridged =
+  proc open(w: var Bridged, tag: string, c: BridgeCase) =
+    ## Raises if something does not start; `down` closes what there is then.
     resetClients()
     let
       dir = caseDir(tag)
@@ -3196,12 +3203,12 @@ when defined(posix):
       operatorRules & orchestratorRule(OrchId, @[mayStart(@[MeterId, VaultId])], @[]),
       validity,
     )
-    result.bindings = c.bindings
-    result.far = providerConfig
-    result.through = through
-    result.startProvider()
+    w.bindings = c.bindings
+    w.far = providerConfig
+    w.through = through
+    w.startProvider()
 
-    result.rules =
+    w.rules =
       bridges.mapIt(it.rules).concat &
       orchestratorRule(OrchId, @[], bridges.mapIt(it.orchestrator_scope))
     var appConfig = makeRuntimeConfig(
@@ -3209,18 +3216,21 @@ when defined(posix):
       partyA,
       buildSnapshot([partyB]),
       writeKeyFile(dir / "app", partyA),
-      policyOf(result.rules, validity),
+      policyOf(w.rules, validity),
       facades = facades,
       facadeBounds = true,
     )
     appConfig.core_version = Opt.some(needs.core_version)
     for n in bridges:
       appConfig.modules.add(n.module)
-    result.near = appConfig
-    result.defaults = bridges.mapIt(it.orchestrator_default)
-    result.startApp()
+    w.near = appConfig
+    w.defaults = bridges.mapIt(it.orchestrator_default)
+    w.startApp()
     withLock meterEvCap.lock:
       meterEvCap.count = 0
+
+  proc up(tag: string, c: BridgeCase): Bridged =
+    result.open(tag, c)
 
   func asks(b: BridgeBinding): LogosNSRuntimeControlRouteAccess =
     ## What the bridge's class asks for: exactly its file's lists, all three.
@@ -3308,6 +3318,48 @@ when defined(posix):
 
   proc uses(n: LcnAppBridge): seq[LcnApScope] =
     n.rules.allowed.filterIt(it.kind == LcnApScopeKind.lcn_Ap_remote_use)
+
+  proc listensFar(round: var Round) =
+    ## A bridge renews its route twice in each validity; every decision, here and at the
+    ## provider's Runtime, is valid as long.
+    var
+      w: Bridged
+      h: LogosRouteHandle
+      route: string
+      former = 0'u64
+        ## the route's end before its last renewal; the session's, until that reaches it
+    round.attempt(
+      engineOf(w.app).expiredIn & engineOf(w.provider).expiredIn &
+        routeOver(engineOf(w.app), BridgeId, route) &
+        expired("the route's end before its last renewal", former)
+    ):
+      w.open(
+        "bridge-listens-" & $round.validMs,
+        BridgeCase(
+          bindings: @[farMeter],
+          two: true,
+          optional: true,
+          validityMs: uint64(round.validMs),
+        ),
+      )
+      let r = w.opens(farMeter)
+      need r.code == ecOk, $r.code
+      route = r.route
+      needCode w.handleOf(route, h), ecOk
+      w.bridge.keepFor(h)
+      needCode h.subscribes, ecOk
+      for i in 1 .. 5:
+        sleep(round.validMs div 2)
+        former = engineOf(w.app).srcRouteExpiryForTests(BridgeId, route)
+        let n = w.bridge.renews(route, "ren-" & $i)
+        need n == ecOk, "renewal " & $i & ": " & $n
+        let read = callRoute(
+          addr h, "read", encode(MeterReadRequest(channel: PublishingChannel)).tryGet
+        )
+        need read.code == ecOk, "read " & $i & ": " & $read.code & " " & read.msg
+        need arrives(i)
+    h.releaseKept()
+    w.down()
 
   suite "app bridge: the rules for a provider behind a facade (DECISIONS G1422, G1424)":
     test "[IMPL-DECISION G1424] one address: a route, a call, an event, a renewal and the close, and no more; the optional rules are not needed":
@@ -3739,32 +3791,8 @@ when defined(posix):
       g.vtable.release(addr g)
 
     test "[IMPL-DECISION G1424] a bridge that only listens through a facade keeps its handle and subscription over several validities":
-      # [IMPL] 6 s, above the 5 s that the bridge's class supports.
-      let w = up(
-        "bridge-listens",
-        BridgeCase(bindings: @[farMeter], two: true, optional: true, validityMs: 6_000),
-      )
-      defer:
-        w.down()
-      let r = w.opens(farMeter)
-      require r.code == ecOk
-      var h: LogosRouteHandle
-      require w.handleOf(r.route, h) == ecOk
-      check h.subscribes == ecOk
-      for i in 1 .. 5:
-        sleep(3_000)
-        check rcCall(
-          w.bridge,
-          "renew_route",
-          encode(
-            LogosNSRuntimeControlRenewRouteRequest(
-              route: r.route, request_key: "ren-" & $i
-            )
-          ).tryGet,
-        ).code == ecOk
-        check h.reads(PublishingChannel) == ecOk
-        check arrives(i)
-      h.vtable.release(addr h)
+      # [IMPL] 6 s at first, above the 5 s that the bridge's class supports.
+      check inRounds(6_000, listensFar) == ""
 
   for p in [partyA, partyB, partyC, partyUnenrolled, partyExpired]:
     p.free()

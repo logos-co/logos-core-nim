@@ -18,7 +18,7 @@ import logos_sdk/testing/fixtures/[ledger_impl, meter_impl]
 import logos_sdk/testing/generated/[ledger_module_calls, meter_module_calls]
 import ../src/logos_core/runtime/[engine, host, host_config_types]
 import ../src/logos_core/version
-import ./support/bridgepolicy
+import ./support/[bridgepolicy, ownbindings, rounds]
 
 let
   repo = repoRoot(1)
@@ -172,21 +172,22 @@ proc configured(
 proc latestClient(): ptr LogosRuntimeControlBinding =
   cast[ptr LogosRuntimeControlBinding](clients[(clientInits.load - 1) mod MaxClients].load)
 
-proc world(needs: LcnAppBridge, sites: seq[Site], validityMs = 600_000'u64): World =
-  let (code, message) = configured(needs, sites, validityMs).create(result.rt)
+proc open(w: var World, needs: LcnAppBridge, sites: seq[Site], validityMs: uint64) =
+  ## Raises `Wrong` if a module does not start; `down` closes what there is then.
+  let (code, message) = configured(needs, sites, validityMs).create(w.rt)
   doAssert code == ecOk, message
-  doAssert result.rt.register("client_module", clientTable()) == ecOk
-  doAssert result.rt.register("meter_module", meterModuleStaticSymbols()) == ecOk
-  doAssert result.rt.register("ledger_module", ledgerModuleStaticSymbols()) == ecOk
-  doAssert result.rt.register(RelayModule, relayTable()) == ecOk
-  let s = runtimeStart(result.rt)
+  doAssert w.rt.register("client_module", clientTable()) == ecOk
+  doAssert w.rt.register("meter_module", meterModuleStaticSymbols()) == ecOk
+  doAssert w.rt.register("ledger_module", ledgerModuleStaticSymbols()) == ecOk
+  doAssert w.rt.register(RelayModule, relayTable()) == ecOk
+  let s = runtimeStart(w.rt)
   doAssert s.ec == ecOk, (if s.message == nil: "" else: $s.message)
-  result.e = engineOf(result.rt)
+  w.e = engineOf(w.rt)
   let orch = latestClient()
 
   proc start(module, instance: string) =
     let r = orch.lifecycle("start_module", module, Opt.some(instance))
-    doAssert r.code == ecOk, instance & ": " & $r.code & " " & r.message
+    need r.code == ecOk, instance & ": " & $r.code & " " & r.message
 
   start(CaModule, Ca)
   for s in sites:
@@ -195,8 +196,11 @@ proc world(needs: LcnAppBridge, sites: seq[Site], validityMs = 600_000'u64): Wor
   # As the orchestrator would, from the entry the needs hold for its defaults.
   let d = needs.orchestrator_default
   start(d.module, d.instance)
-  result.bridge = latestClient()
-  doAssert result.bridge != orch
+  w.bridge = latestClient()
+  doAssert w.bridge != orch
+
+proc world(needs: LcnAppBridge, sites: seq[Site]): World =
+  result.open(needs, sites, 600_000)
 
 proc down(w: World) =
   check runtimeRequestShutdown(w.rt).ec == ecOk
@@ -270,6 +274,48 @@ let
 
 proc meterNeeds(): LcnAppBridge =
   needsOf(@[meterAll], atMeter)
+
+proc listens(round: var Round) =
+  ## A bridge renews its route twice in each validity, and in the end no more.
+  var
+    w: World
+    h: LogosRouteHandle
+    over: EndSeen
+    route: string
+    last = high(uint64) ## the route's end, as last told
+  round.attempt(w.e.expiredIn & expired("the route", last)):
+    w.open(meterNeeds(), @[meterSite], uint64(round.validMs))
+    let r = w.opens(meterAll)
+    need r.code == ecOk, r.message
+    route = r.routesOf.routes[0].route
+    last = r.routesOf.routes[0].expires_at.get
+    let (code, made) = w.bridge.materialize(route, meterAll.contract, meterSchema)
+    need code == ecOk, $code
+    h = made
+    w.bridge.keepFor(h)
+    needCode h.observe(addr over), ecOk
+    needCode h.subscribes(Changed), ecOk
+    for i in 1 .. 5:
+      sleep(round.validMs div 2)
+      let n = w.bridge.renew("renewal-" & $i, route)
+      need n.code == ecOk, "renewal " & $i & ": " & $n.code & " " & n.message
+      let until = LogosNSRuntimeControlRenewRouteResponse.decode(n.response).tryGet.route.expires_at.get
+      need until > last
+      last = until
+      needCode h.codeOf(Publishing), ecOk
+      need arrive(i)
+    need over.count.load == 0
+  if round.wrong.len == 0:
+    round.attempt(w.e.expiredIn):
+      need waitUntil(
+        proc(): bool =
+          over.count.load == 1,
+        seconds = round.validMs div 1_000 + 10 * Slow,
+      )
+      need h.codeOf != ecOk
+      need w.bridge.renew("late", route).code != ecOk
+  h.releaseKept()
+  w.down()
 
 suite "app bridge: the rules in one Runtime (DECISIONS G1422)":
   test "the bridge's rules allow its route, a call, an event, a renewal and the close, and no more":
@@ -572,35 +618,8 @@ suite "app bridge: the rules in one Runtime (DECISIONS G1422)":
       w.down()
 
   test "a bridge that only listens keeps its handle and subscription over many validities, and loses both when nobody renews":
-    # [IMPL] 6 s, above the 5 s that the bridge's class supports.
-    let w = world(meterNeeds(), @[meterSite], validityMs = 6_000)
-    let r = w.opens(meterAll)
-    check r.code == ecOk
-    let route = r.routesOf.routes[0].route
-    var h = w.handleOf(r, meterAll)
-    var over: EndSeen
-    check h.observe(addr over) == ecOk
-    check h.subscribes(Changed) == ecOk
-    var last = r.routesOf.routes[0].expires_at.get
-    for i in 1 .. 5:
-      sleep(3_000)
-      let n = w.bridge.renew("renewal-" & $i, route)
-      check n.code == ecOk
-      let until = LogosNSRuntimeControlRenewRouteResponse.decode(n.response).tryGet.route.expires_at.get
-      check until > last
-      last = until
-      check h.codeOf(Publishing) == ecOk
-      check arrive(i)
-    check over.count.load == 0
-    check waitUntil(
-      proc(): bool =
-        over.count.load == 1,
-      seconds = 30,
-    )
-    check h.codeOf != ecOk
-    check w.bridge.renew("late", route).code != ecOk
-    h.release()
-    w.down()
+    # [IMPL] 6 s at first, above the 5 s that the bridge's class supports.
+    check inRounds(6_000, listens) == ""
 
   test "without renew-route the route opens and its renewal is refused":
     var needs = meterNeeds()

@@ -30,7 +30,7 @@ when defined(posix) or defined(windows):
   import
     ../src/logos_core/testing/
       [modulehostbuild, remotebuild, sanitizerenv, shortdir, slowdown, tls_fixtures]
-  import ./support/[freeports, remotepair, scriptedtarget]
+  import ./support/[freeports, ownbindings, remotepair, scriptedtarget]
 
   let
     repo = repoRoot(1)
@@ -89,16 +89,17 @@ when defined(posix) or defined(windows):
         nil
       else:
         cast[ptr UncheckedArray[uint8]](unsafeAddr params[0])
-    let r = rc.vtable.call(
-      rc, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen
-    )
-    result.code = ErrorCode(r.code)
-    if r.message != nil:
-      result.msg = $r.message
-    if result.code == ecOk and outBuf != nil and outLen > 0:
-      result.bytes = newSeq[byte](int(outLen))
-      copyMem(addr result.bytes[0], outBuf, int(outLen))
-      rc.vtable.releaseResponse(rc, outBuf, outLen)
+    rc.through:
+      let r = rc.vtable.call(
+        rc, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen
+      )
+      result.code = ErrorCode(r.code)
+      if r.message != nil:
+        result.msg = $r.message
+      if result.code == ecOk and outBuf != nil and outLen > 0:
+        result.bytes = newSeq[byte](int(outLen))
+        copyMem(addr result.bytes[0], outBuf, int(outLen))
+        rc.vtable.releaseResponse(rc, outBuf, outLen)
 
   proc connectRem(
       rc: ptr LogosRuntimeControlBinding,
@@ -367,11 +368,12 @@ when defined(posix) or defined(windows):
     let idx = chainClientCount
     inc chainClientCount
     chainClients[idx].rc = input.runtimeControl
-    outCtx[] = cast[ptr LogosModuleContext](addr chainClients[idx])
+    bindingMade(input.runtimeControl)
+    outCtx[] = cast[ptr LogosModuleContext](input.runtimeControl)
     LogosResult()
 
   proc chDestroy(ctx: ptr LogosModuleContext) {.cdecl, gcsafe, raises: [].} =
-    discard
+    bindingGone(cast[ptr LogosRuntimeControlBinding](ctx), waitMs = 100)
 
   proc chStaticReg(): StaticRegistration =
     checkStaticRegistration(

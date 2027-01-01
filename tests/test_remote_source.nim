@@ -34,8 +34,10 @@ when defined(posix) or defined(windows):
   from ../src/logos_core/remote/failfold import FoldWindowMs
   from ../src/logos_core/transport/tls/params import FailureCause, HandshakeFailure
   import
-    ./support/
-      [fakeca, freeports, heldsession, openraces, realend, remotepair, scriptedtarget]
+    ./support/[
+      fakeca, freeports, heldsession, openraces, ownbindings, realend, remotepair,
+      scriptedtarget,
+    ]
   when defined(windows):
     import ./support/winproc
 
@@ -71,16 +73,17 @@ when defined(posix) or defined(windows):
         nil
       else:
         cast[ptr UncheckedArray[uint8]](unsafeAddr params[0])
-    let r = rc.vtable.call(
-      rc, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen
-    )
-    result.code = ErrorCode(r.code)
-    if r.message != nil:
-      result.msg = $r.message
-    if result.code == ecOk and outBuf != nil and outLen > 0:
-      result.bytes = newSeq[byte](int(outLen))
-      copyMem(addr result.bytes[0], outBuf, int(outLen))
-      rc.vtable.releaseResponse(rc, outBuf, outLen)
+    rc.through:
+      let r = rc.vtable.call(
+        rc, cstring(meth), p, csize_t(params.len), addr outBuf, addr outLen
+      )
+      result.code = ErrorCode(r.code)
+      if r.message != nil:
+        result.msg = $r.message
+      if result.code == ecOk and outBuf != nil and outLen > 0:
+        result.bytes = newSeq[byte](int(outLen))
+        copyMem(addr result.bytes[0], outBuf, int(outLen))
+        rc.vtable.releaseResponse(rc, outBuf, outLen)
 
   proc connectBytes(
       rc: ptr LogosRuntimeControlBinding,

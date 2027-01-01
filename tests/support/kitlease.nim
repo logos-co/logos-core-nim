@@ -12,6 +12,8 @@ import logos_sdk/kit/[lease, remote, remotereg, routes]
 import logos_sdk/testing/generated/meter_module_calls
 
 type
+  LeaseRefused* = object of CatchableError ## `newKitLease` could not open it.
+
   Told = enum
     toReplaced
     toSubEnd
@@ -54,6 +56,17 @@ proc onReplaced(
 ) {.nimcall, gcsafe, raises: [].} =
   user.tell(toReplaced, ecOk)
 
+proc forget(l: KitLease) =
+  endRegistry(l.registry)
+  deinitLock(l.s.lock)
+  freeShared(l.s)
+
+proc close*(l: KitLease) =
+  ## As a module's stop: the binding's release, which ends all over it.
+  doAssert l.remote.release().isOk
+  doAssert l.set.close().isOk
+  l.forget()
+
 proc newKitLease*(
     rc: ptr LogosRuntimeControlBinding,
     endpoint: seq[byte],
@@ -61,12 +74,17 @@ proc newKitLease*(
     schema: seq[byte],
     provider: LogosNSRuntimeModuleProviderAddress,
 ): KitLease =
-  ## The lease, subscribed: its route is open.
+  ## The lease, subscribed: its route is open. Raises `LeaseRefused`, with nothing left
+  ## of it, if the Runtime refuses the binding or the route.
   result = KitLease(registry: newRegistry(), s: createShared(Shared))
   initLock(result.s.lock)
   var input = LogosModuleInitInput(runtimeControl: rc)
   let services = moduleServices(addr input).withRemotes(result.registry)
-  result.remote = connectRemote(services, endpoint, rcRoot).expect("a remote binding")
+  let remote = connectRemote(services, endpoint, rcRoot)
+  if remote.isErr:
+    result.forget()
+    raise newException(LeaseRefused, "the remote binding: " & $remote.error)
+  result.remote = remote.get
   result.set = newRouteSet(result.remote).expect("a route set")
   result.lease = newLease(
       result.set,
@@ -78,9 +96,11 @@ proc newKitLease*(
       user = result.s,
     )
     .expect("a lease")
-  discard result.lease
-    .subscribe(MeterChangedEvent, onEvent, onSubEnd, user = result.s)
-    .expect("a subscription")
+  let subscribed =
+    result.lease.subscribe(MeterChangedEvent, onEvent, onSubEnd, user = result.s)
+  if subscribed.isErr:
+    result.close()
+    raise newException(LeaseRefused, "the subscription: " & $subscribed.error)
 
 proc read*(l: KitLease, channel: uint32): ErrorCode =
   let r = l.lease.invoke(MeterReadRequest(channel: channel))
@@ -115,11 +135,3 @@ proc told*(l: KitLease): seq[string] =
         "the lease ended with " & $t.code
     )
   release(l.s.lock)
-
-proc close*(l: KitLease) =
-  ## As a module's stop: the binding's release, which ends all over it.
-  doAssert l.remote.release().isOk
-  doAssert l.set.close().isOk
-  endRegistry(l.registry)
-  deinitLock(l.s.lock)
-  freeShared(l.s)

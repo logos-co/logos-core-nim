@@ -282,6 +282,7 @@ proc watcherName(): cstring {.cdecl.} =
 proc watcherInit(
     input: ptr LogosModuleInitInput, outContext: ptr ptr LogosModuleContext
 ): LogosResult {.cdecl.} =
+  bindingMade(input.runtimeControl)
   watcherRc.store(input.runtimeControl)
   let mode = watcherInitMode.load
   if mode != 0:
@@ -294,8 +295,11 @@ proc watcherInit(
     while not watcherInitGo.load:
       sleep(1)
     if mode == 2:
+      bindingGone(rc)
       return LogosResult(code: CErrorCode(ord(ecModule)))
-  outContext[] = cast[ptr LogosModuleContext](allocShared0(16))
+  let own = createShared(pointer)
+  own[] = input.runtimeControl
+  outContext[] = cast[ptr LogosModuleContext](own)
 
 proc watcherDestroy(module: ptr LogosModuleContext) {.cdecl.} =
   watcherInsideAtDestroy.store(watches[3].inside.load)
@@ -304,7 +308,9 @@ proc watcherDestroy(module: ptr LogosModuleContext) {.cdecl.} =
   if id != 0:
     let rc = cast[ptr LogosRuntimeControlBinding](watcherRc.load)
     watcherUnsubCode.store(int(rc.vtable.unsubscribe(rc, LogosSubscriptionId(id)).code))
-  deallocShared(module)
+  let own = cast[ptr pointer](module)
+  bindingGone(cast[ptr LogosRuntimeControlBinding](own[]))
+  freeShared(own)
 
 proc watcherTable(): seq[(string, pointer)] =
   @[

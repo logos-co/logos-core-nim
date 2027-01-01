@@ -31,7 +31,7 @@ when defined(posix) or defined(windows):
     ../../src/logos_core/runtime/
       [authscopes, authz, bindings, engine, plumbing, remoterc, remotesrc, remotesup]
   from ../../src/logos_core/runtime/remoterecords import addressKey
-  import ./roomytransport
+  import ./[ownbindings, roomytransport]
   from ../../src/logos_core/runtime/hostsup import nil
   import
     ../../src/logos_core/testing/
@@ -72,7 +72,9 @@ when defined(posix) or defined(windows):
     doAssert idx < clientSlots.len
     clientSlots[idx].rc = input.runtimeControl
     clientSlots[idx].inited.store(true)
-    outCtx[] = cast[ptr LogosModuleContext](addr clientSlots[idx])
+    # `resetClientSlots` may forget the slot before the module's end.
+    bindingMade(input.runtimeControl)
+    outCtx[] = cast[ptr LogosModuleContext](input.runtimeControl)
     LogosResult()
 
   proc clientDestroy(ctx: ptr LogosModuleContext) {.cdecl, gcsafe, raises: [].} =
@@ -80,6 +82,7 @@ when defined(posix) or defined(windows):
     if gate != nil:
       while not gate[].load:
         sleep(10)
+    bindingGone(cast[ptr LogosRuntimeControlBinding](ctx), waitMs = 100)
 
   proc clientStaticReg*(): StaticRegistration =
     let syms = @[

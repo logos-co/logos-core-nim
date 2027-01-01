@@ -121,15 +121,20 @@ proc probeName(): cstring {.cdecl.} =
 proc probeInit(
     input: ptr LogosModuleInitInput, outContext: ptr ptr LogosModuleContext
 ): LogosResult {.cdecl.} =
+  bindingMade(input.runtimeControl)
   probeEntered.store(true)
   while probeGate.load:
     sleep(1)
   {.cast(gcsafe).}:
     probeCode.store(ord(rcCall(input.runtimeControl, "get_self", [0xA0'u8]).code))
-  outContext[] = cast[ptr LogosModuleContext](allocShared0(16))
+  let own = createShared(pointer)
+  own[] = input.runtimeControl
+  outContext[] = cast[ptr LogosModuleContext](own)
 
 proc probeDestroy(module: ptr LogosModuleContext) {.cdecl.} =
-  deallocShared(module)
+  let own = cast[ptr pointer](module)
+  bindingGone(cast[ptr LogosRuntimeControlBinding](own[]))
+  freeShared(own)
 
 proc probeTable(): seq[(string, pointer)] =
   @[
@@ -619,6 +624,7 @@ suite "run.loader: shutdown (RUNTIME §10.2 l.3714-3730)":
         LogosNSRuntimeControlRouteStateKind.Failed,
       }
     check h.read(5).error.code == ecNotReady
+    rc.stillHeld() # until the Loader's answer, which the stall holds back
     check rc.establish("k2").code == ecNotReady
     h.release()
     e.releaseLoaderStallForTests()

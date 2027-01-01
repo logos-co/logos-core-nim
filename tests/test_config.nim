@@ -615,6 +615,7 @@ proc tunerInit(
     input: ptr LogosModuleInitInput, outContext: ptr ptr LogosModuleContext
 ): LogosResult {.cdecl.} =
   tunerInits += 1
+  bindingMade(input.runtimeControl)
   tunerRc.store(input.runtimeControl)
   withLock tunerLock:
     if tunerBuf != nil:
@@ -628,12 +629,17 @@ proc tunerInit(
   if tunerFail.load:
     result.code = CErrorCode(ord(ecModule))
     result.message = "cannot start"
+    bindingGone(input.runtimeControl)
     return
-  outContext[] = cast[ptr LogosModuleContext](allocShared0(16))
+  let own = createShared(pointer)
+  own[] = input.runtimeControl
+  outContext[] = cast[ptr LogosModuleContext](own)
 
 proc tunerDestroy(module: ptr LogosModuleContext) {.cdecl.} =
   tunerDestroys += 1
-  deallocShared(module)
+  let own = cast[ptr pointer](module)
+  bindingGone(cast[ptr LogosRuntimeControlBinding](own[]))
+  freeShared(own)
 
 proc tunerApply(
     module: ptr LogosModuleContext, cbor: ptr UncheckedArray[uint8], len: csize_t
