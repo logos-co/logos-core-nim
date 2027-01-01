@@ -5326,8 +5326,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     kept or not.
   - **Call records:** a ring of their own (`call_audit.admission_call_records`, 1,024).
   - **The authority's evaluation records:** segments of their own (`audit.admission_records`, 16,384). They are written at
-    a quarter of the unwritten backlog, before their time, so that they never fill it: refusing evaluations there would
-    let strangers shut one another out.
+    a quarter of the unwritten backlog, before their time, so that they do not fill it. Where the disk does not keep up,
+    their evaluations are refused at half of it (G1526), and strangers then do shut one another out.
   - **An event's publication** to a stranger's route is evaluated for the provider (CA l.292-294), once for each
     subscriber, and belongs to the strangers' records all the same. The authority knows it by the route's identifier,
     which begins with `route-open-` for these consumers and for no others.
@@ -6214,8 +6214,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **What it costs the operator:**
   - Each question is an evaluation with its audit record (l.3000): the number of live admissions, in every four fifths
     of the validity or more. The Capability Authority writes these records itself.
-  - An authority or an audit store that stalls for longer than the time ahead now ends admissions with all their
-    routes.
+  - An authority that stalls for longer than the time ahead ends admissions with all their routes. Up to G1526 so did
+    one sync of its audit store that took longer: 3 s with a validity of 15 s. Now it takes 2,048 records that wait.
   - When records can no longer be stored, the decisions given before a write has failed still count: their records are
     kept in memory (G376). An admission then lasts for one validity at most after the last of them. With an authority
     that has little to do, that is up to almost two validities after the fault. A busy one writes later (G376 has no
@@ -8826,7 +8826,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   entry check of `doEvaluate`).
   1. Retention drops only fully written segments, so no acknowledged record is lost to it while writes fail, at any
      `audit.records`; a successful flush applies the bound after.
-  2. No `flushMs` bound is stated: the flush runs once the request queues are empty. A crash loses at most `maxUnwritten`
+  2. No `flushMs` bound is stated: a flush waits for the one before it (G1526). A crash loses at most `maxUnwritten`
      acknowledged records not yet written.
   3. A failure record is attempted always and absent only past the bound (l.1212).
   4. Fable's variant: a failed audit write closes evaluation until a later write succeeds, rather than only after
@@ -8834,6 +8834,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   `sinkLost` is the engine's notification sink, not audit state. This implementation offers one point, so a deployment
   that needs a durable acknowledgement cannot select one. `docs/AUTHORITY-POLICY.md`, "Audit retention";
   `docs/DEPLOYMENT.md`'s duty row; inspection item `cap-audit-ack` (CAP-0439); `cap.persist` tests.
+- **Amended by G1526:** the writes are another thread's. A failed one is known when its answer comes, and a write that
+  hangs is no failure: the bound alone ends decisions then. Strangers fill at most half of it.
 - **Status:** decided 2026-11-19 (owner, `tier5-plans/owner-decisions.md`, the re-pin's P6 row). Built in I111.
 
 ### G377 — The denial codes: coverage, order, the policy format and issuance
@@ -9374,6 +9376,43 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   asked for again after the deadline; and one whose first decision the Runtime saw run out before the clock was set
   back. `test_rcevents_ca`: the event, then denied or allowed.
 - **Status:** built.
+
+### G1526 — The authority writes on a thread of its own, and no decision waits for an audit record
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): CA §9 (l.1294, l.1301, l.1305-1310). Amends G376, G1357 and G1489.
+- **What was wrong:** one thread decided and wrote. While the disk held a sync, nobody got a decision, the Runtime
+  included. Syncs of many seconds were seen on two test machines. Under Open Admission one sync that took longer than
+  the time ahead (G1489) ended every live admission with its routes.
+- **Decision:** once the authority is open, a second thread does all its writing (`authority/writer.nim`). It gets jobs,
+  each a list of files to write or to remove, and does them in the order in which they come. A job ends at its first
+  step that fails.
+  - **Audit records:** the authority hands them over and goes on. One job of them is out at a time. What comes meanwhile
+    goes with the next one. A record that is with the writer still counts as unwritten, so the bound of G376 means what
+    it did.
+  - **Retention:** one job writes the floors, then removes the files below them. A file that could not be removed goes
+    with the next floor, also after a restart.
+  - **A grant that is issued or revoked, and a new policy,** are on the disk before they count, as before. The authority
+    waits for these, and every evaluation with it. While it waits it hands over nothing else. So no `meta.cbor` is made
+    from a policy that is not decided yet: if that policy's write failed and the other one did not, the refused policy
+    would count after a restart.
+  - **A grant whose time is over** is expired in memory at once, and its event goes out. Its document follows without a
+    wait.
+- **A write that hangs is no failure.** Decisions go on until 4,096 records wait. A crash then loses as many: G376 gives
+  that number and no time. There is no limit by time as well, since the bound is what the operator was promised.
+- **Strangers** (Open Admission consumers): once half of the bound is theirs, their evaluations are refused before they
+  begin (l.1301). Such a refusal has no audit record. The Runtime's diagnostics count it with the decisions that
+  strangers did not get (G1357). Everybody else goes on.
+- **What the operator reads:** one line once a write has taken 3 s, with the number of records that wait, at most one a
+  minute, and one line when the disk answers again.
+- **Limits:**
+  - A grant or a policy that comes while the disk stands still holds the authority, as before.
+  - If the power goes while the document of an expired grant waits, and the clock is set back before the next start,
+    that start finds the grant active. `meta.cbor` has the highest time seen, but only as of its own last write.
+  - A stop waits for the disk.
+- **Tests:** `test_authority` ("cap.writer") with a disk that stands still: decisions and their records, the bound, the
+  strangers' half, an expiry, a policy that waits, a policy whose write fails while a floor is due, a removal that
+  fails, and the two lines. `test_remote_open_admission`: an admission over three of its decisions, and another
+  consumer. `test_host_authority`: the two lines in the host's diagnostics.
+- **Status:** built 2027-01-01.
 
 ---
 
@@ -24957,6 +24996,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1505 | The state of a retired app instance moves into a new one while the Runtime runs | IMPL | 6 |
 | G1506 | A move that is decided but not in place holds up only its own instance | IMPL | 6 |
 | G1524 | A purge leaves a record | IMPL | 6 |
+| G1526 | The authority writes on a thread of its own, and no decision waits for an audit record | IMPL | 7 |
 | G1527 | A package error's message is a text on one line, whatever bytes an archive holds | IMPL | 9 |
 
 ---

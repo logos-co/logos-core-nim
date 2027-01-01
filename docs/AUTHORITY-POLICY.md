@@ -707,7 +707,7 @@ records. It is a test input (`tests/test_authority.nim`): it loads as written.
 | Queued module requests | 1,024; a request not started within 30 s is withdrawn (`authority-unavailable`) |
 | Grants kept | 16,384; past it the oldest revoked or expired grant goes, and with all active, issuance is `authority-unavailable` |
 | Audit records kept | `audit.records` (default 65,536), and `audit.admission_records` (default 16,384) of Open Admission consumers |
-| Unwritten audit records | 4,096, of which at most 1,024 of Open Admission consumers, past which only their evaluations fail closed; at 4,096, or while a write of audit state is failing, evaluations are `authority-unavailable` until the backlog is written (Audit retention) |
+| Unwritten audit records | 4,096, of which at most 2,048 of Open Admission consumers, past which only their evaluations are refused; at 4,096, or while a write of audit state is failing, evaluations are `authority-unavailable` until the backlog is written (Audit retention) |
 | Watches | 64, 8 per consumer, 256 queued notifications each |
 | Executions in host groups remembered | 4,096 pairs of an instance and its groups; past it, taking a host group from a rule ends every execution |
 | `list_grants` | default 100, at most 1,000 per page; a cursor lives 600 s and dies at restart |
@@ -757,13 +757,17 @@ starts with no grants (RUNTIME l.3414).
 record counts as retained, as CA l.1208 asks the deployment to define:
 - **Acknowledged at the append.** The record is acknowledged when the authority appends it to its
   log in memory while fewer than 4,096 records (the backlog bound, Limits) wait to be written and no
-  write of audit state is failing; for an Open Admission consumer, also while fewer than 1,024 of theirs
+  write of audit state is failing; for an Open Admission consumer, also while fewer than 2,048 of theirs
   wait. Only then does `evaluate` return its allow or deny. Otherwise the
   evaluation fails closed with `authority-unavailable` and no decision (CA l.1210, l.1214).
-- **Written later.** Records go to `audit/` in the background, once the request queues are empty.
-  No time bound is promised.
+- **Written later.** Records go to `audit/` on a thread of its own, a second after the first of them,
+  and no decision waits for that (DECISIONS G1526). No time bound is promised.
+- **A disk that stands still** is no failed write. Decisions go on meanwhile, up to the backlog bound. A grant
+  that is issued or revoked and a new policy do wait for the disk, and with them every evaluation that comes
+  after. Once a write has taken three seconds, the Runtime's diagnostics say how many records wait, at most once
+  a minute, and they say when the disk answers again.
 - **What a crash loses.** An acknowledged record that the disk write has not reached when the process
-  dies is lost: at most 4,096 records, the backlog bound.
+  dies is lost: at most 4,096 records, the backlog bound. While the disk stands still that many can gather.
 - **A failed write closes evaluation.** From the first failed write of audit state until a later
   write succeeds, every evaluation fails closed. The failure record is still attempted: it is
   appended while the backlog is under the bound, and absent past it (CA l.1211-1212).

@@ -13,8 +13,9 @@
 ## | `grants/<id>.cbor` | the grant, its target's facts, its issue, revoke and expiry records | before each transition takes effect |
 ## | `audit/<16 hex>.cbor` | up to `segmentRecords` other records from the named sequence number | behind, within a second |
 ##
-## A failed write is reported to the caller, which fails closed (`core.nim`).
-## `failNext` and `failAll` inject failures for tests.
+## A change of a file is a `Step`. The open of the authority does its own (`perform`);
+## after it only the writing thread does any (`writer.nim`, G1526). A failed one is
+## reported to the authority, which fails closed (`core.nim`).
 
 {.push raises: [].}
 
@@ -38,8 +39,11 @@ type
   Store* = object
     dir*: string
     lock: DurableLock
-    failNext*: int ## tests: the next `failNext` writes or removals fail
-    failAll*: bool ## tests: every write or removal fails while set
+
+  Step* = object ## One file to write or to remove, in a directory of the store.
+    sub, name: string
+    data: seq[byte]
+    removes: bool
 
   Loaded* = object
     meta*: Opt[LcnAsMeta]
@@ -76,47 +80,35 @@ proc close*(s: var Store) =
   if s.lock.isHeld:
     s.lock.release()
 
-proc injected(s: var Store): bool =
-  if s.failAll:
-    return true
-  if s.failNext > 0:
-    dec s.failNext
-    return true
-  false
-
-proc write(
-    s: var Store, sub, name: string, data: openArray[byte]
-): Result[void, string] =
-  if s.injected:
-    return err("injected write failure")
-  writeAtomic(
-    if sub.len == 0:
-      s.dir
+proc perform*(dir: string, s: Step): Result[void, string] =
+  ## Does `s` under the store's directory `dir`, durably.
+  let at =
+    if s.sub.len == 0:
+      dir
     else:
-      s.dir / sub,
-    name,
-    data,
-  )
+      dir / s.sub
+  if s.removes:
+    removeDurably(at, s.name)
+  else:
+    writeAtomic(at, s.name, s.data)
 
-proc remove(s: var Store, sub, name: string): Result[void, string] =
-  if s.injected:
-    return err("injected removal failure")
-  removeDurably(s.dir / sub, name)
+proc perform*(s: Store, step: Step): Result[void, string] =
+  perform(s.dir, step)
 
-proc writeMeta*(s: var Store, m: LcnAsMeta): Result[void, string] =
-  s.write("", MetaName, ?encode(m))
+proc metaWrite*(m: LcnAsMeta): Result[Step, string] =
+  ok(Step(name: MetaName, data: ?encode(m)))
 
-proc writeGrant*(s: var Store, id: string, g: LcnAsGrant): Result[void, string] =
-  s.write(GrantsDir, id & ".cbor", ?encode(g))
+proc grantWrite*(id: string, g: LcnAsGrant): Result[Step, string] =
+  ok(Step(sub: GrantsDir, name: id & ".cbor", data: ?encode(g)))
 
-proc removeGrant*(s: var Store, id: string): Result[void, string] =
-  s.remove(GrantsDir, id & ".cbor")
+func grantRemoval*(id: string): Step =
+  Step(sub: GrantsDir, name: id & ".cbor", removes: true)
 
-proc writeSegment*(s: var Store, seg: LcnAsSegment): Result[void, string] =
-  s.write(AuditDir, segmentName(seg.first), ?encode(seg))
+proc segmentWrite*(seg: LcnAsSegment): Result[Step, string] =
+  ok(Step(sub: AuditDir, name: segmentName(seg.first), data: ?encode(seg)))
 
-proc removeSegment*(s: var Store, first: uint64): Result[void, string] =
-  s.remove(AuditDir, segmentName(first))
+func segmentRemoval*(first: uint64): Step =
+  Step(sub: AuditDir, name: segmentName(first), removes: true)
 
 proc load*(s: Store): Result[Loaded, string] =
   ## Every file, decoded. Anything that does not decode fails the load: the

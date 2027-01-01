@@ -15,6 +15,9 @@
 ##   withdrawn (dropped unprocessed, no record) and answered
 ##   `authority-unavailable`; a claimed one is waited for, so a caller is never
 ##   told `authority-unavailable` about a change that commits.
+## - **Writing** is another thread's (`writer.nim`; G1526). For its audit records and
+##   what retention removes the CA thread does not wait. For a grant or a policy it does:
+##   those are on the disk before they count.
 ## - **The CA thread never waits on the Runtime thread.** Facts come from
 ##   `SharedFacts` under its own lock, and engine notifications go through the
 ##   sink, which step 8b handles without waiting on the CA.
@@ -33,7 +36,7 @@ import
 import results
 import logos_sdk_common/base/clock
 import ../runtime/bell
-import ./[audit, cursor, facts, grants, ids, persist, policy, scopes, state_types]
+import ./[audit, cursor, facts, grants, ids, policy, scopes, state_types, writer]
 
 export results, clock, facts, scopes, policy
 
@@ -50,7 +53,8 @@ type
     maxUnwritten*: int = 4_096
       ## audit records not yet durable before evaluation fails closed; at a
       ## quarter of it those of Open Admission consumers are written at once
-      ## (`writeAdmissions`)
+      ## (`writeAdmissions`), and at half of it these consumers' evaluations are
+      ## refused (`strangersFull`)
     moduleTimeoutMs*: int = 30_000
     segmentRecords*: int = 256
     flushMs*: int64 = 1_000
@@ -84,6 +88,11 @@ type
     env*: pointer
     notify*:
       proc(env: pointer, ev: sink AuthorityEvent): bool {.nimcall, gcsafe, raises: [].}
+
+  AuthorityNotes* = object
+    ## [IMPL; G1526] Where a line for the operator goes; nil: nowhere. From the CA thread.
+    env*: pointer
+    say*: proc(env: pointer, text: string, warn: bool) {.nimcall, gcsafe, raises: [].}
 
   CallerKind* = enum
     ckNone
@@ -126,6 +135,7 @@ type
     clock*: Clock
     limits*: AuthorityLimits
     sink*: AuthoritySink
+    notes*: AuthorityNotes
     entropy*: EntropyFn
 
   EvaluateRequest* = LogosNSCapabilityAuthorityEvaluateRequest
@@ -193,7 +203,7 @@ type
     of rqTick, rqFlush:
       discard
     of rqInject:
-      failNext: int
+      failAfter, failNext: int
       failAll: bool
       failRecords: bool
     of rqWatch:
@@ -250,6 +260,7 @@ type
     started: Channel[string]
     revision: Atomic[uint64]
     watching: Atomic[int] ## live watches, for tests
+    jobs: Atomic[int] ## that the writer was given, for tests
     moduleTimeoutMs: int
     stateDir: cstring
     nextOpen: ptr AuthorityShared ## the registry of open authorities
@@ -257,6 +268,7 @@ type
   Authority* = ptr AuthorityShared
 
 const
+  StallMs = 3_000'i64
   ErrorText: array[CaCode, string] = [
     "the capability authority is unavailable", "the grant is not active",
     "no such grant", "internal error", "the constraints are invalid",
@@ -467,6 +479,28 @@ type WatchEntry = object
   w: Watch
   consumer: Address
 
+type
+  OutKind = enum
+    okSegments
+    okFloor ## `meta.cbor` for its floors, then the segments that retention dropped
+    okGrant ## the document of a grant whose time is over, or that was owed
+    okGrantRemoval
+    okAwaited ## the authority waits for this one (`await`)
+
+  SegmentMark = object ## A segment whose file will hold its first `records` records.
+    ofAdmissions: bool
+    first: uint64
+    records: int
+
+  Out = object ## A job that is with the writer.
+    case kind: OutKind
+    of okSegments:
+      marks: seq[SegmentMark]
+    of okFloor, okAwaited:
+      discard
+    of okGrant, okGrantRemoval:
+      grant: string
+
 type Ca = object
   sh: ptr AuthorityShared
   cfg: AuthorityConfig
@@ -477,7 +511,16 @@ type Ca = object
   changedAt: uint64
   ids: IdAllocator
   cursorKey: CursorKey
-  store: Store
+  store: Store ## its lock; after the open the writer does all writing
+  writer: Writer
+  outs: Deque[Out] ## what the writer has, in its order
+  segmentsOut, floorOut: bool ## at most one job of each
+  answeredAt: int64
+    ## monotonic ns: the writer's last answer, or when it was last given work
+  stallSaid: bool ## that it stands still
+  stallDue: int64 ## monotonic ns: not said again before
+  awaiting: bool ## [G1526] `await` waits, so no job may be built from memory
+  awaited: Done ## what it waited for
   grants: GrantTable
   log: AuditLog ## of every consumer but those of Open Admission
   admissionLog: AuditLog ## of Open Admission consumers
@@ -490,16 +533,16 @@ type Ca = object
   admissionFloor: uint64 ## the same for `admissionLog`
   nextSeq: uint64
   sinkLost: bool
-  degraded: bool
   pendingGrants: OrderedSet[string] ## grant documents to rewrite
   pendingRemovals: OrderedSet[string] ## grant documents to remove
   metaPending: bool
+  removedSegments: seq[uint64] ## dropped, and their files are not gone yet
   flushDue: Opt[int64] ## monotonic ns
+  retryDue: int64 ## monotonic ns: when what a degraded CA owes is tried again
   watches: seq[WatchEntry]
   failRecords: bool ## tests: no audit record can be made while set
-  auditFailing: bool
-    ## [G376] the last flush left audit state unwritten: evaluation fails
-    ## closed until a flush completes
+  segmentsFailing: bool ## the last write of segments failed (`auditFailing`)
+  grantsOut: int ## changes of grants' documents that are with the writer
   highWaterNow: uint64
     ## [SPEC CA §6] Last observed wall-clock timestamp; before moving on any
     ## sample (including backward clock steps), `now()` latches every active
@@ -515,8 +558,51 @@ proc grantDoc(e: GrantEntry): Result[LcnAsGrant, string] =
   let grant = ?encode(e.grant)
   ok(LcnAsGrant(grant: grant, target: toAs(e.targetFacts), records: toAs(e.records)))
 
-proc writeGrantDoc(ca: var Ca, e: GrantEntry): Result[void, string] =
-  ca.store.writeGrant(e.grant.grant_id, ?grantDoc(e))
+func degraded(ca: Ca): bool =
+  ## [§2.13] A change of a grant's document failed, and is owed.
+  ca.pendingGrants.len > 0 or ca.pendingRemovals.len > 0
+
+func auditFailing(ca: Ca): bool =
+  ## [G376] The last write of audit state failed: evaluation fails closed until one
+  ## succeeds.
+  ca.segmentsFailing or ca.metaPending
+
+proc hand(ca: var Ca, o: sink Out, steps: sink seq[Step]) =
+  if o.kind in {okGrant, okGrantRemoval}:
+    inc ca.grantsOut
+  if ca.outs.len == 0:
+    ca.answeredAt = ca.cfg.clock.monoNs
+  ca.outs.addLast(o)
+  ca.writer.hand(steps)
+  ca.sh.jobs += 1
+
+proc owe(ca: var Ca) =
+  ## Unwritten audit state has its time, if it has none yet.
+  if ca.flushDue.isNone:
+    ca.flushDue = Opt.some(ca.cfg.clock.monoNs + ca.cfg.limits.flushMs * 1_000_000)
+
+proc owesGrants(ca: var Ca) =
+  ## It is tried again after `flushMs`, and before the next grant is issued or revoked.
+  ca.retryDue = ca.cfg.clock.monoNs + ca.cfg.limits.flushMs * 1_000_000
+
+proc handGrant(ca: var Ca, e: GrantEntry) =
+  ## [G1526] Without waiting: the grant is in this state in memory already, and a grant
+  ## whose time is over counts as expired while its document is pending (CA l.812, l.813).
+  let gid = e.grant.grant_id
+  let doc = grantDoc(e)
+  let step =
+    if doc.isOk:
+      grantWrite(gid, doc.get)
+    else:
+      Result[Step, string].err("")
+  if step.isErr: # [IMPL] cannot happen: what is kept matches its schema
+    ca.pendingGrants.incl gid
+    ca.owesGrants()
+    return
+  ca.hand(Out(kind: okGrant, grant: gid), @[step.get])
+
+proc handGrantRemoval(ca: var Ca, gid: string) =
+  ca.hand(Out(kind: okGrantRemoval, grant: gid), @[grantRemoval(gid)])
 
 proc latchExpiredGrants(ca: var Ca, mark: uint64) =
   ## [SPEC CA §6] Once an active grant reaches `mark >= expires_at`, latch its
@@ -535,9 +621,7 @@ proc latchExpiredGrants(ca: var Ca, mark: uint64) =
     ca.grants.byId[gid] = e
     if not e.expiryRecorded and gid notin ca.latchedExpiries:
       ca.latchedExpiries.add(gid)
-    if ca.writeGrantDoc(e).isErr:
-      ca.pendingGrants.incl gid
-      ca.degraded = true
+    ca.handGrant(e)
 
 proc rawWallNow(ca: Ca): uint64 =
   let ms = ca.cfg.clock.wallMs
@@ -609,55 +693,206 @@ proc dropOver(log: var AuditLog, bound: uint64, floor: var uint64): seq[uint64] 
   if result.len > 0:
     floor = log.segments.peekFirst.first
 
+proc handFloor(ca: var Ca) =
+  ## The floors first, then the files below them: a segment that is gone is below the
+  ## floor on the disk, whatever the job comes to.
+  let meta = metaWrite(ca.metaDoc).valueOr: # [IMPL] cannot happen, as above
+    ca.metaPending = true
+    ca.owe()
+    return
+  var steps = @[meta]
+  for first in ca.removedSegments:
+    steps.add(segmentRemoval(first))
+  ca.floorOut = true
+  ca.hand(Out(kind: okFloor), steps)
+
 proc enforceRetention(ca: var Ca) =
   ## [SPEC CA l.1202; §0.1 U6] At most `policy.audit.records` segment records,
   ## across all consumers but those of Open Admission, and at most
   ## `policy.audit.admission_records` of these; the oldest whole segment goes
   ## first. [G376] While writes fail the backlog bound is reached instead.
+  ## [G1526] One job at a time, and none while the authority waits for another: its
+  ## `meta.cbor` would hold a policy that is not decided yet, or the one before it.
+  if ca.awaiting or ca.floorOut:
+    return
   let dropped =
     dropOver(ca.log, ca.policy.auditRecords, ca.auditFloor) &
     dropOver(ca.admissionLog, ca.policy.admissionRecords, ca.admissionFloor)
   if dropped.len > 0:
-    if ca.store.writeMeta(ca.metaDoc).isErr:
-      ca.metaPending = true
-      if ca.flushDue.isNone:
-        ca.flushDue = Opt.some(ca.cfg.clock.monoNs + ca.limits.flushMs * 1_000_000)
-    for first in dropped:
-      # A segment below its log's floor is skipped at load if its removal fails.
-      discard ca.store.removeSegment(first)
+    ca.removedSegments.add(dropped)
+    ca.handFloor()
 
-proc writeSegments(store: var Store, log: var AuditLog, segmentRecords: int): bool =
-  ## Every segment of `log` with unwritten records.
-  for i in 0 ..< log.segments.len:
-    if log.segments[i].written < log.segments[i].records.len:
-      let seg = LcnAsSegment(
-        first: log.segments[i].first, records: toAs(log.segments[i].records)
-      )
-      if store.writeSegment(seg).isErr:
-        return false
-      log.segments[i].written = log.segments[i].records.len
-      log.segments[i].letGo(segmentRecords)
-  true
+proc handSegments(ca: var Ca) =
+  ## Every segment with unwritten records, in one job. What is added to them meanwhile
+  ## goes with the next one.
+  if ca.awaiting or ca.segmentsOut:
+    return
+  var
+    marks: seq[SegmentMark]
+    steps: seq[Step]
+  for ofAdmissions in [false, true]:
+    let log =
+      if ofAdmissions:
+        addr ca.admissionLog
+      else:
+        addr ca.log
+    for i in 0 ..< log[].segments.len:
+      let n = log[].segments[i].records.len
+      if log[].segments[i].written == n:
+        continue
+      let first = log[].segments[i].first
+      let seg = LcnAsSegment(first: first, records: toAs(log[].segments[i].records))
+      let step = segmentWrite(seg).valueOr: # [IMPL] cannot happen, as above
+        ca.segmentsFailing = true
+        ca.owe()
+        return
+      steps.add(step)
+      marks.add(SegmentMark(ofAdmissions: ofAdmissions, first: first, records: n))
+  if steps.len > 0:
+    ca.segmentsOut = true
+    ca.hand(Out(kind: okSegments, marks: marks), steps)
 
-proc flush(ca: var Ca): bool =
-  ## Writes every segment with unwritten records, and pending meta.
-  var good =
-    ca.store.writeSegments(ca.log, ca.limits.segmentRecords) and
-    ca.store.writeSegments(ca.admissionLog, ca.limits.segmentRecords)
-  if good:
-    # [G376] What waited for its write may go now.
-    ca.enforceRetention()
-  if good and ca.metaPending:
-    if ca.store.writeMeta(ca.metaDoc).isOk:
-      ca.metaPending = false
+proc say(ca: Ca, text: string, warn: bool) =
+  if ca.cfg.notes.say != nil:
+    ca.cfg.notes.say(ca.cfg.notes.env, text, warn)
+
+func seconds(ns: int64): string =
+  $(ns div 1_000_000_000) & " s"
+
+proc noteStall(ca: var Ca) =
+  ## [IMPL] One line when the disk has not answered for `StallMs`, at most one a minute,
+  ## and one when it answers again.
+  let now = ca.cfg.clock.monoNs
+  if ca.outs.len == 0 or ca.stallSaid or now < ca.stallDue or
+      now - ca.answeredAt < StallMs * 1_000_000:
+    return
+  ca.stallSaid = true
+  ca.stallDue = now + 60_000_000_000
+  ca.say(
+    "the disk has not answered the capability authority for " &
+      seconds(now - ca.answeredAt) & ": " & $ca.unwritten &
+      " audit records wait to be written, and evaluation stops at " &
+      $ca.cfg.limits.maxUnwritten,
+    warn = true,
+  )
+
+proc took(ca: var Ca, d: Done) =
+  ## The writer's answer to the oldest job that is with it. Starts nothing.
+  let now = ca.cfg.clock.monoNs
+  if ca.stallSaid:
+    ca.stallSaid = false
+    ca.say(
+      "the disk answers the capability authority again, after " &
+        seconds(now - ca.answeredAt),
+      warn = false,
+    )
+  ca.answeredAt = now
+  let o = ca.outs.popFirst()
+  case o.kind
+  of okSegments:
+    ca.segmentsOut = false
+    for i in 0 ..< d.made:
+      let m = o.marks[i]
+      let log =
+        if m.ofAdmissions:
+          addr ca.admissionLog
+        else:
+          addr ca.log
+      for s in log[].segments.mitems:
+        if s.first == m.first:
+          s.written = m.records
+          s.letGo(ca.cfg.limits.segmentRecords)
+          break
+    ca.segmentsFailing = not d.isGood
+    if ca.segmentsFailing:
+      ca.owe()
+  of okFloor:
+    ca.floorOut = false
+    ca.metaPending = d.made == 0
+    if ca.metaPending:
+      ca.owe()
     else:
-      good = false
-  if good or ca.unwritten == 0 and not ca.metaPending:
+      # A file that could not be removed goes with the next floor. It is below this one,
+      # so an open skips it.
+      for _ in 1 ..< d.made:
+        ca.removedSegments.delete(0)
+  of okGrant:
+    dec ca.grantsOut
+    if d.isGood or o.grant notin ca.grants:
+      ca.pendingGrants.excl o.grant
+    else:
+      ca.pendingGrants.incl o.grant
+      ca.owesGrants()
+  of okGrantRemoval:
+    dec ca.grantsOut
+    if d.isGood:
+      ca.pendingRemovals.excl o.grant
+    else:
+      ca.pendingRemovals.incl o.grant
+      ca.owesGrants()
+  of okAwaited:
+    ca.awaited = d
+
+proc settle(ca: var Ca) =
+  ## Waits for every job that is with the writer. The bell is rung for each answer, and
+  ## for requests: the loop looks for those again when this has returned.
+  while ca.outs.len > 0:
+    let d = ca.writer.tryNext
+    if d.isSome:
+      ca.took(d.get)
+    else:
+      ca.noteStall()
+      ca.sh.bell.wait(Opt.some(getMonoTime() + initDuration(milliseconds = 500)))
+
+proc await(ca: var Ca, step: Step): bool =
+  ## [G1526] Waits until `step` is on the disk, or failed. What was handed over before it
+  ## is answered first. Its caller changes no file in any other way meanwhile.
+  ca.awaiting = true
+  ca.hand(Out(kind: okAwaited), @[step])
+  ca.settle()
+  ca.awaiting = false
+  ca.awaited.isGood
+
+proc awaitGrant(ca: var Ca, e: GrantEntry): bool =
+  ## The document of a grant, before its change takes effect.
+  let doc = grantDoc(e)
+  if doc.isOk:
+    let step = grantWrite(e.grant.grant_id, doc.get)
+    if step.isOk:
+      return ca.await(step.get)
+  false
+
+proc collect(ca: var Ca) =
+  ## Takes the answers that are there, and starts what they make due.
+  while ca.outs.len > 0:
+    let d = ca.writer.tryNext
+    if d.isNone:
+      break
+    ca.took(d.get)
+  ca.noteStall()
+  ca.enforceRetention()
+
+proc writeDue(ca: var Ca) =
+  ## The audit flush, once `flushMs` has passed. While the job before it is out, it waits
+  ## for that one's answer.
+  if ca.segmentsOut or ca.flushDue.isNone or ca.cfg.clock.monoNs < ca.flushDue.get:
+    return
+  ca.flushDue = Opt.none(int64)
+  ca.handSegments()
+  if ca.metaPending and not ca.floorOut:
+    ca.handFloor()
+
+proc flush(ca: var Ca) =
+  ## Writes all that is owed, and waits for it.
+  ca.settle()
+  ca.handSegments()
+  ca.settle()
+  ca.enforceRetention()
+  if ca.metaPending and not ca.floorOut:
+    ca.handFloor()
+  ca.settle()
+  if ca.unwritten == 0 and not ca.metaPending:
     ca.flushDue = Opt.none(int64)
-  else:
-    ca.flushDue = Opt.some(ca.cfg.clock.monoNs + ca.limits.flushMs * 1_000_000)
-  ca.auditFailing = not good
-  good
 
 proc writeAdmissions(ca: var Ca) =
   ## [IMPL; G1357] Writes what is owed once the records of Open Admission consumers
@@ -665,7 +900,12 @@ proc writeAdmissions(ca: var Ca) =
   ## evaluations strangers cause within `flushMs`, they leave the others room.
   if not ca.auditFailing and
       ca.admissionLog.unwritten >= max(ca.limits.maxUnwritten div 4, 1):
-    discard ca.flush()
+    ca.handSegments()
+
+proc strangersFull(ca: Ca): bool =
+  ## [G1526] Half of the backlog waits for the disk and is of Open Admission consumers. A
+  ## disk that stands still then closes evaluation for them alone.
+  ca.admissionLog.unwritten >= max(ca.limits.maxUnwritten div 2, 1)
 
 proc recordBehind(
     ca: var Ca, r: AuditRecord, subject: Opt[FactsSnapshot], bounded = false
@@ -685,35 +925,34 @@ proc recordBehind(
     ca.admissionLog.add(sr, ca.limits.segmentRecords)
   else:
     ca.log.add(sr, ca.limits.segmentRecords)
-  if ca.flushDue.isNone:
-    ca.flushDue = Opt.some(ca.cfg.clock.monoNs + ca.limits.flushMs * 1_000_000)
+  ca.owe()
   ca.enforceRetention()
   true
 
-proc retryPending(ca: var Ca): bool =
-  ## [§2.13] Retries every write a degraded CA owes; true when none is left.
-  var done: seq[string]
+proc retryPending(ca: var Ca) =
+  ## Tries again every change of a grant's document that is owed, without waiting. Not
+  ## while such changes are with the writer: their answers may be the ones it is for.
+  if ca.grantsOut > 0:
+    return
+  ca.owesGrants()
   for id in ca.pendingRemovals:
-    if ca.store.removeGrant(id).isOk:
-      done.add id
-  for id in done:
-    ca.pendingRemovals.excl id
-  done.setLen(0)
+    ca.handGrantRemoval(id)
+  var gone: seq[string]
   for id in ca.pendingGrants:
-    if id notin ca.grants:
-      done.add id
-    elif ca.writeGrantDoc(ca.grants.byId.getOrDefault(id)).isOk:
-      done.add id
-  for id in done:
-    ca.pendingGrants.excl id
-  if ca.metaPending and ca.store.writeMeta(ca.metaDoc).isOk:
-    ca.metaPending = false
-  ca.degraded = ca.pendingGrants.len > 0 or ca.pendingRemovals.len > 0
-  not ca.degraded
+    if id in ca.grants:
+      ca.handGrant(ca.grants.byId.getOrDefault(id))
+    else:
+      gone.add(id)
+  for id in gone:
+    ca.pendingGrants.excl(id)
 
 proc writable(ca: var Ca): bool =
-  ## Before a mutating operation: a degraded CA first retries what it owes.
-  not ca.degraded or ca.retryPending()
+  ## Before a mutating operation: a degraded CA first writes what it owes, and waits.
+  if ca.degraded:
+    ca.settle()
+    ca.retryPending()
+    ca.settle()
+  not ca.degraded
 
 # Events -----------------------------------------------------------------------------
 
@@ -1046,6 +1285,12 @@ proc doEvaluate(
       return evaluateError(CaCode.Not_authorised)
   of ckNone:
     return evaluateError(CaCode.Not_authorised)
+  if ofAdmission(req.consumer, req.scopes):
+    ca.writeAdmissions()
+    if ca.strangersFull:
+      # [SPEC CA l.1301; G1526] Refused before evaluation begins, by a limit of the queue:
+      # an admission failure, which has no record.
+      return evaluateError(CaCode.Authority_unavailable)
   var validated = false
   var subject = Opt.none(FactsSnapshot)
 
@@ -1100,8 +1345,6 @@ proc doEvaluate(
   # [G376] No decision while the backlog is full or a write of audit state is
   # failing: its record could not be acknowledged, or would only add to what
   # a crash loses.
-  if ofAdmission(req.consumer, req.scopes):
-    ca.writeAdmissions()
   if not ca.view.available or ca.sinkLost or ca.auditFailing or ca.backlogFull:
     fail(CaCode.Authority_unavailable)
   # [G415; CA §2] Resolve local, forwarded, or admission consumer.
@@ -1313,9 +1556,7 @@ proc makeRoom(ca: var Ca): bool =
   while ca.grants.len >= ca.limits.maxGrants:
     let victim = ca.grants.oldestTerminal(now).valueOr:
       return false
-    if ca.store.removeGrant(victim).isErr:
-      ca.pendingRemovals.incl victim
-      ca.degraded = true
+    ca.handGrantRemoval(victim)
     ca.pendingGrants.excl victim
     ca.grants.remove(victim)
   true
@@ -1364,14 +1605,11 @@ proc commitIssue(
   ).valueOr:
     return err(CaCode.Internal_error)
   let e = GrantEntry(grant: g, targetFacts: targetFacts, records: @[rec])
-  if ca.writeGrantDoc(e).isErr:
-    ca.degraded = true
+  if not ca.awaitGrant(e):
     return err(CaCode.Authority_unavailable)
   if expiresAt.isSome and ca.now >= expiresAt.get:
     # [SPEC CA l.714; §0.1 D7] It expired while it was written.
-    if ca.store.removeGrant(gid).isErr:
-      ca.pendingRemovals.incl gid
-      ca.degraded = true
+    ca.handGrantRemoval(gid)
     return err(CaCode.Invalid_request)
   ca.grants.put(e)
   ca.emit(AuthorityEvent(kind: aeGrantChanged, grant: g))
@@ -1619,8 +1857,7 @@ proc revokeEntry(
     ).valueOr:
       return err(CaCode.Internal_error)
     next.records.add rec
-    if ca.writeGrantDoc(next).isErr:
-      ca.degraded = true
+    if not ca.awaitGrant(next):
       return err(CaCode.Authority_unavailable)
     ca.grants.put(next)
     ca.emit(AuthorityEvent(kind: aeGrantChanged, grant: next.grant))
@@ -2218,7 +2455,9 @@ proc doReplacePolicy(ca: var Ca, bytes: seq[byte]): Result[uint64, string] =
   ca.revision = previous + 1
   ca.changedAt = now
   ?ca.addPolicyRecord(now)
-  if ca.store.writeMeta(ca.metaDoc).isErr:
+  # [G1526] Nothing else is built from this memory until the answer is there (`await`).
+  let meta = metaWrite(ca.metaDoc)
+  if meta.isErr or not ca.await(meta.get):
     (ca.policy, ca.revision, ca.changedAt, ca.policyRecords, ca.nextSeq) = saved
     return err("authority-unavailable: the policy change could not be written")
   ca.metaPending = false
@@ -2263,13 +2502,11 @@ proc finalizeExpiry(ca: var Ca, gid: string, now: uint64) =
     e.records.add rec.get
     e.expiryRecorded = true
   ca.grants.byId[gid] = e
-  if ca.writeGrantDoc(e).isErr:
-    ca.pendingGrants.incl gid
-    ca.degraded = true
+  ca.handGrant(e)
 
-proc processTimers(ca: var Ca) =
+proc processTimers(ca: var Ca, retries = false) =
   ## Expiry transitions (§0.1 D8: the event does not wait for the write), the
-  ## audit flush, and the retries of a degraded CA.
+  ## audit flush, and the retries of a degraded CA, those of a tick at once.
   let now = ca.now
   if ca.latchedExpiries.len > 0:
     let latched = move ca.latchedExpiries
@@ -2283,10 +2520,9 @@ proc processTimers(ca: var Ca) =
     if e.grant.expires_at != Opt.some(at):
       continue
     ca.finalizeExpiry(gid, now)
-  if ca.flushDue.isSome and ca.cfg.clock.monoNs >= ca.flushDue.get:
-    discard ca.flush()
-  if ca.degraded:
-    discard ca.retryPending()
+  ca.writeDue()
+  if ca.degraded and (retries or ca.cfg.clock.monoNs >= ca.retryDue):
+    ca.retryPending()
 
 proc nextWake(ca: var Ca): Opt[MonoTime] =
   ## At most a second away; sooner for a due expiry or flush.
@@ -2301,7 +2537,7 @@ proc nextWake(ca: var Ca): Opt[MonoTime] =
         ms = 1
       else:
         ms = min(ms, max(int64(ne.get) - now, 1))
-  if ca.flushDue.isSome:
+  if ca.flushDue.isSome and not ca.segmentsOut: # its answer rings the bell
     ms = min(ms, max((ca.flushDue.get - ca.cfg.clock.monoNs) div 1_000_000, 1))
   Opt.some(getMonoTime() + initDuration(milliseconds = ms))
 
@@ -2390,7 +2626,13 @@ proc open(
           )
     ca.grants.put(e)
   for e in latchedOnOpen:
-    if ca.writeGrantDoc(e).isErr:
+    let doc = grantDoc(e)
+    let step =
+      if doc.isOk:
+        grantWrite(e.grant.grant_id, doc.get)
+      else:
+        Result[Step, string].err(doc.error)
+    if step.isErr or ca.store.perform(step.get).isErr:
       refuse("grant " & e.grant.grant_id & ": cannot persist latched expiry")
   ca.highWaterNow = now
   var segs = loaded.segments
@@ -2410,6 +2652,9 @@ proc open(
       if not sr.record.ofAdmission:
         admission = false
     if s.first < (if admission: ca.admissionFloor else: ca.auditFloor):
+      # A process that ended, or a removal that failed, left it. It goes with the next
+      # floor.
+      ca.removedSegments.add(s.first)
       continue
     let log = (if admission: addr ca.admissionLog else: addr ca.log)
     for sr in records:
@@ -2438,9 +2683,12 @@ proc open(
       let r = ca.addPolicyRecord(now)
       if r.isErr:
         refuse(r.error)
-  let w = ca.store.writeMeta(ca.metaDoc)
-  if w.isErr:
-    refuse(w.error)
+  let meta = metaWrite(ca.metaDoc).valueOr:
+    refuse(error)
+  ca.store.perform(meta).isOkOr:
+    refuse(error)
+  ca.writer = startWriter(ca.store.dir, sh.bell).valueOr:
+    refuse(error)
   ca.enforceRetention()
   sh.revision.store(ca.revision, moRelease)
   ok()
@@ -2497,16 +2745,18 @@ proc handle(ca: var Ca, q: sink Request) =
       ca.cfg.enrolled = q.enrolledIds
       Reply(kind: rqUpdateEnrolled)
     of rqTick:
-      ca.processTimers()
+      ca.processTimers(retries = true)
+      ca.settle()
+      ca.enforceRetention()
       Reply(kind: rqTick)
     of rqFlush:
-      discard ca.flush()
+      ca.flush()
       Reply(
         kind: rqFlush, encodedHeld: ca.log.encodedHeld + ca.admissionLog.encodedHeld
       )
     of rqInject:
-      ca.store.failNext = q.failNext
-      ca.store.failAll = q.failAll
+      ca.settle()
+      ca.writer.failForTests(q.failAfter, q.failNext, q.failAll)
       ca.failRecords = q.failRecords
       Reply(kind: rqInject)
     of rqWatch:
@@ -2531,6 +2781,10 @@ proc run(ca: var Ca) =
     var worked = true
     while worked:
       worked = false
+      # [G1526] Answers before requests, and a flush that is due also while requests come
+      # without a pause.
+      ca.collect()
+      ca.writeDue()
       while true:
         let q = sh.engineInbox.tryTake()
         if q.isNone:
@@ -2561,11 +2815,12 @@ proc run(ca: var Ca) =
 proc shutdown(ca: var Ca) =
   discard ca.now
   ca.endWatches()
-  discard ca.flush()
-  if ca.degraded:
-    discard ca.retryPending()
-  if not ca.degraded and not ca.auditFailing:
-    discard ca.store.writeMeta(ca.metaDoc)
+  ca.flush()
+  if ca.writable and not ca.auditFailing:
+    let meta = metaWrite(ca.metaDoc)
+    if meta.isOk:
+      discard ca.await(meta.get)
+  ca.writer.stop()
   ca.store.close()
 
 proc caMain(sh: ptr AuthorityShared) {.thread.} =
@@ -2964,8 +3219,13 @@ proc waitChange*(w: Watch, deadline: MonoTime) =
 proc policyRevision*(a: Authority): uint64 =
   a.revision.load(moAcquire)
 
+proc writeJobs*(a: Authority): int =
+  ## Tests: the jobs that the writing thread was given so far.
+  a.jobs.load
+
 proc tick*(a: Authority) =
-  ## Runs the timers now: for tests with a frozen clock.
+  ## Runs the timers now, and waits for the writes that are out: for tests with a frozen
+  ## clock.
   discard a.submit(Request(kind: rqTick), true, nil)
 
 proc flushAudit*(a: Authority): int {.discardable.} =
@@ -2973,11 +3233,19 @@ proc flushAudit*(a: Authority): int {.discardable.} =
   let r = a.submit(Request(kind: rqFlush), true, nil)
   if r.isSome: r.get.encodedHeld else: 0
 
-proc injectWriteFailures*(a: Authority, next = 0, all = false, records = false) =
-  ## Tests: the next `next` writes fail, or all of them while `all`; while
-  ## `records`, no audit record can be made (`internal-error`, CA l.808).
+proc injectWriteFailures*(
+    a: Authority, next = 0, all = false, records = false, after = 0
+) =
+  ## Tests: after `after` more writes the next `next` fail, or all of them while `all`;
+  ## while `records`, no audit record can be made (`internal-error`, CA l.808).
   discard a.submit(
-    Request(kind: rqInject, failNext: next, failAll: all, failRecords: records),
+    Request(
+      kind: rqInject,
+      failAfter: after,
+      failNext: next,
+      failAll: all,
+      failRecords: records,
+    ),
     true,
     nil,
   )

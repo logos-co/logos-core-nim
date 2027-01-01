@@ -14,7 +14,7 @@ import logos_sdk_common/testing/repopaths
 import logos_sdk_common/cbor
 import
   ../src/logos_core/authority/
-    [audit, core, cursor, ids, persist, policy, policy_types, state_types]
+    [audit, core, cursor, ids, persist, policy, policy_types, state_types, writer]
 import logos_sdk_common/iface/accept
 import logos_sdk_common/commitment
 import logos_sdk_common/iface/names
@@ -3280,13 +3280,17 @@ suite "cap.audit: the records of Open Admission consumers are kept apart (CA §9
     var e = open(policyBytes(@[alphaCalls(), admissionRule()]), limits)
     for n in 1 .. 20:
       check e.admit(n).decisionOf.allowed
+      e.a.tick() # no decision waits for the write (G1526): this does
       check n - e.onDisk <= 2
     # The others have the rest of the backlog, and it is full for everyone.
     for _ in 1 .. 6:
       check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
     check e.evaluate("m-a", @[callM1()]).errorOf == CaCode.Authority_unavailable
-    # A stranger's evaluation writes what everyone owes.
-    check e.admit(21).decisionOf.allowed
+    # A stranger's evaluation has all that is owed written.
+    discard e.admit(21)
+    e.a.tick()
+    check e.onDisk == 20
+    check e.admit(22).decisionOf.allowed
     check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
     e.close()
 
@@ -3563,6 +3567,261 @@ suite "cap.watch: ordinary change observation on the CA thread":
     freeChannelSink(e.sink)
     freeClock(e.clock)
     freeSharedFacts(e.facts)
+
+# cap.writer -----------------------------------------------------------------------------
+
+type PolicyJob = object
+  a: Authority
+  policy: seq[byte]
+  outcome: Atomic[int] ## 0 while it waits, else the new revision, or -1: refused
+
+proc replaceIt(j: ptr PolicyJob) {.thread.} =
+  let r = j.a.replacePolicy(j.policy)
+  j.outcome.store(
+    if r.isOk:
+      int(r.get)
+    else:
+      -1
+  )
+
+var notes: Channel[string]
+notes.open()
+
+proc note(env: pointer, text: string, warn: bool) {.nimcall, gcsafe, raises: [].} =
+  {.cast(gcsafe).}:
+    try:
+      notes.send((if warn: "warn: " else: "") & text)
+    except Exception:
+      discard
+
+proc noted(): seq[string] =
+  while true:
+    let (isThere, text) = notes.tryRecv()
+    if not isThere:
+      break
+    result.add(text)
+
+suite "cap.writer: no decision waits for the disk (G1526)":
+  teardown:
+    holdAuthorityWritesForTests(false)
+
+  let selfAudit = inspectRule(anyone(), audit = Opt.some(targetSelf()))
+
+  proc onDisk(e: Env): int =
+    for s in e.segments():
+      result += s.records.len
+
+  proc standsStill(e: Env) =
+    ## The disk stops, with a job in the writer's hands.
+    let before = e.a.writeJobs
+    holdAuthorityWritesForTests(true)
+    e.clock.advance(1_000) # what is owed falls due
+    discard e.get("m-a", "none") # wakes the thread: its own pause is up to a second
+    doAssert eventually(
+      proc(): bool =
+        e.a.writeJobs > before
+    )
+
+  test "[IMPL-DECISION G1526] [CAP-0438] while the disk stands still evaluations are decided and their records read; all of them are on it once it answers":
+    let p = policyBytes(@[alphaCalls(), selfAudit])
+    var e = open(p)
+    check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    e.standsStill()
+    let jobs = e.a.writeJobs
+    for _ in 1 .. 50:
+      check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    check e.query("m-a").len == 51
+    # However much falls due meanwhile, one job of them is out.
+    e.clock.advance(5_000)
+    check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    check e.a.writeJobs == jobs
+    holdAuthorityWritesForTests(false)
+    e.a.flushAudit()
+    check e.onDisk == 52
+    let before = e.query("m-a")
+    e.reopen(p)
+    check same(e.query("m-a"), before)
+    e.close()
+
+  test "[IMPL-DECISION G1526] [CAP-0442] the backlog is the limit as before: full, no decision and no record, until the disk answers":
+    var limits = AuthorityLimits()
+    limits.maxUnwritten = 4
+    var e = open(policyBytes(@[alphaCalls(), selfAudit]), limits)
+    check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    e.standsStill()
+    for _ in 2 .. 4:
+      check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    for _ in 1 .. 3:
+      check e.evaluate("m-a", @[callM1()]).errorOf == CaCode.Authority_unavailable
+    check e.query("m-a").len == 4
+    holdAuthorityWritesForTests(false)
+    e.a.flushAudit()
+    check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    check e.query("m-a").len == 5
+    e.close()
+
+  test "[IMPL-DECISION G1526] half of the backlog is the most that Open Admission consumers fill: then theirs are refused without a record, and the others go on":
+    var limits = AuthorityLimits()
+    limits.maxUnwritten = 8
+    var e = open(policyBytes(@[alphaCalls(), admissionRule(), selfAudit]), limits)
+    check e.admit(1).decisionOf.allowed
+    e.standsStill()
+    for n in 2 .. 4:
+      check e.admit(n).decisionOf.allowed
+    for n in 5 .. 9:
+      check e.admit(n).errorOf == CaCode.Authority_unavailable
+    for _ in 1 .. 4:
+      check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    check e.evaluate("m-a", @[callM1()]).errorOf == CaCode.Authority_unavailable
+    holdAuthorityWritesForTests(false)
+    e.a.flushAudit()
+    check e.segments().mapIt(it.admissions) == @[4, 0]
+    check e.onDisk == 8
+    check e.admit(10).decisionOf.allowed
+    e.close()
+
+  test "[IMPL-DECISION G1526] [CAP-0144] a grant whose time is over ends at once, its event goes out, and its document follows when the disk answers":
+    let p = policyBytes(everythingFor(@["beta"]))
+    var e = open(p)
+    let g = e.issue("m-b", "m-c", @[callM1()], Opt.some(e.now + 2_000)).grantOf.grant_id
+    check e.evaluate("m-c", @[callM1()]).decisionOf.allowed
+    let doc = readFile(e.dir / GrantsDir / g & ".cbor")
+    discard e.sink.drain()
+    e.standsStill()
+    e.clock.advance(1_000)
+    check e.evaluate("m-c", @[callM1()]).decisionOf.denialOf == DenialKind.Grant_expired
+    let ends = proc(): bool =
+      e.sink.drain().anyIt(
+        it.kind == aeGrantChanged and it.grant.statusKind == GrantStatusKind.Expired
+      )
+    check eventually(ends)
+    check readFile(e.dir / GrantsDir / g & ".cbor") == doc
+    holdAuthorityWritesForTests(false)
+    e.a.tick()
+    check readFile(e.dir / GrantsDir / g & ".cbor") != doc
+    e.reopen(p)
+    check e.evaluate("m-c", @[callM1()]).decisionOf.denialOf == DenialKind.Grant_expired
+    e.close()
+
+  test "[IMPL-DECISION G1526] a policy counts when it is on the disk, and not before":
+    let
+      p = policyBytes(@[alphaCalls(), selfAudit])
+      q = policyBytes(@[selfAudit])
+    var e = open(p)
+    check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    e.standsStill()
+    var job = PolicyJob(a: e.a, policy: q)
+    var th: Thread[ptr PolicyJob]
+    let jobs = e.a.writeJobs
+    createThread(th, replaceIt, addr job)
+    check eventually(
+      proc(): bool =
+        e.a.writeJobs == jobs + 1
+    )
+    check job.outcome.load == 0
+    check e.a.policyRevision == 1
+    holdAuthorityWritesForTests(false)
+    joinThread(th)
+    check job.outcome.load == 2
+    check not e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    e.reopen(q)
+    check e.a.policyRevision == 2
+    e.close()
+
+  test "[IMPL-DECISION G1526] a policy whose write fails was never there: what retention writes at that time is built from the one that counts":
+    var limits = AuthorityLimits()
+    limits.segmentRecords = 512
+    let
+      p = policyBytes(@[alphaCalls(), selfAudit], records = Opt.some(1_024'u64))
+      q = policyBytes(@[selfAudit], records = Opt.some(1_024'u64))
+    var e = open(p, limits)
+    for _ in 1 .. 1_030:
+      doAssert e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    # The first segment goes once it is written: a floor is due when the three are. The
+    # write after them fails, and only that one.
+    e.a.injectWriteFailures(next = 1, after = 3)
+    e.standsStill()
+    var job = PolicyJob(a: e.a, policy: q)
+    var th: Thread[ptr PolicyJob]
+    let jobs = e.a.writeJobs
+    createThread(th, replaceIt, addr job)
+    check eventually(
+      proc(): bool =
+        e.a.writeJobs == jobs + 1
+    )
+    holdAuthorityWritesForTests(false)
+    joinThread(th)
+    check job.outcome.load == -1
+    check e.a.policyRevision == 1
+    e.a.flushAudit()
+    let m = e.meta()
+    check m.audit_floor == 512
+    check m.policy.revision == 1
+    check m.policy.digest == loadPolicy(p).get.digest
+    check e.segments().len == 2
+    check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    e.reopen(p, limits)
+    check e.a.policyRevision == 1
+    e.close()
+
+  test "[IMPL-DECISION G1526] a segment that could not be removed is below the floor; it goes with the next one, also after a restart":
+    var limits = AuthorityLimits()
+    limits.segmentRecords = 512
+    let p = policyBytes(@[alphaCalls(), selfAudit], records = Opt.some(1_024'u64))
+    for restarts in [false, true]:
+      var e = open(p, limits)
+      for _ in 1 .. 1_030:
+        doAssert e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+      # Three segments and the floor are written, the removal fails.
+      e.a.injectWriteFailures(next = 1, after = 4)
+      e.a.flushAudit()
+      check e.meta().audit_floor == 512
+      check e.segments().mapIt(it.first) == @[0'u64, 512, 1_024]
+      check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+      if restarts:
+        e.reopen(p, limits)
+        check e.query("m-a").len == 519
+      for _ in 1 .. 512:
+        doAssert e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+      e.a.flushAudit()
+      check e.meta().audit_floor == 1_024
+      check e.segments().mapIt(it.first) == @[1_024'u64, 1_536]
+      e.close()
+
+  test "[IMPL-DECISION G1526] the operator reads once that the disk stands still, and once that it answers again":
+    var e = open(policyBytes(@[alphaCalls(), selfAudit]))
+    closeAuthority(e.a)
+    var cfg = testConfig(
+      e.dir, policyBytes(@[alphaCalls(), selfAudit]), e.facts, e.clock, e.sink.sink
+    )
+    cfg.notes.say = note
+    e.a = openAuthority(cfg).expect("opens")
+    check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    e.standsStill()
+    e.clock.advance(2_000)
+    check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    check noted().len == 0
+    e.clock.advance(1_000)
+    for _ in 1 .. 3:
+      check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    check eventually(
+      proc(): bool =
+        notes.peek > 0
+    )
+    let lines = noted()
+    check lines.len == 1
+    check lines[0].startsWith(
+      "warn: the disk has not answered the capability authority for 3 s: "
+    )
+    check lines[0].endsWith(
+      " audit records wait to be written, and evaluation stops at 4096"
+    )
+    e.clock.advance(1_000)
+    holdAuthorityWritesForTests(false)
+    e.a.tick()
+    check noted() == @["the disk answers the capability authority again, after 4 s"]
+    e.close()
 
 # cap.provider ---------------------------------------------------------------------------
 

@@ -51,6 +51,7 @@ when defined(posix) or defined(windows):
   import logos_sdk/testing/generated/[meter_module_calls, meter_module_types]
   import logos_sdk/testing/fixtures/meter_impl
   import ../src/logos_core/authority/[facts, policy_types, provider, state_types]
+  from ../src/logos_core/authority/writer import holdAuthorityWritesForTests
   from ../src/logos_core/authority/logos_capability_authority_types as ca_types import
     nil
   import ../src/logos_core/remote/carrier
@@ -4489,11 +4490,44 @@ when defined(posix) or defined(windows):
             leaseLives(round, listens),
         ) == ""
 
+    test "[CAP-0544] [IMPL-DECISION G1526] while the disk of the Capability Authority stands still, a live admission is decided again and goes on, and another consumer is admitted":
+      const ValidMs = 3_000 * Slow
+      let p = newOpenPair(admissionValidityMs = uint64(ValidMs))
+      defer:
+        holdAuthorityWritesForTests(false)
+        p.close()
+      let ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+      var rb: LogosRuntimeControlBinding
+      let opened = p.openRoute(ep, p.meterProv, "k-stall", rb)
+      checkpoint opened.msg
+      require opened.code == ecOk
+      var rh: LogosRouteHandle
+      var root = ContractRoot(p.meterRoot)
+      require ErrorCode(
+        rb.vtable.materializeRoute(
+          addr rb,
+          cstring(opened.route),
+          addr root,
+          cast[ptr UncheckedArray[uint8]](unsafeAddr p.meterSchema[0]),
+          csize_t(p.meterSchema.len),
+          addr rh,
+        ).code
+      ) == ecOk
+      check callRouteRead(addr rh, 1).code == ecOk
+      holdAuthorityWritesForTests(true)
+      for n in 1 .. 15: # over three times as long as a decision lasts
+        sleep(ValidMs div 5)
+        check callRouteRead(addr rh, uint32(1 + n)).code == ecOk
+      check p.dst.diagnostics().countIt("ended (authority-expired" in it) == 0
+      var other: LogosRuntimeControlBinding
+      check p.c1Rc.connectOpen(ep, p.rcRoot, other).code == ecOk
+      other.vtable.release(addr other)
+      holdAuthorityWritesForTests(false)
+      check callRouteRead(addr rh, 20).code == ecOk
+      rh.vtable.release(addr rh)
+      rb.vtable.release(addr rb)
+
     test "[SPEC CA l.1294, l.1305] [CAP-0548] [IMPL-DECISION G376] [IMPL-DECISION G1489] a Capability Authority that cannot store its audit records decides nothing: a live admission lasts to the end of its last decision and no longer, and once they can be stored a consumer is admitted again":
-      # A write of the authority may take a fifth of this before an admission ends for
-      # want of an answer, and it is several flushes. A disk that stalls longer makes
-      # this case red without a fault: the admission has then expired before the
-      # records are taken away, and there is none of the question it still asked.
       const ValidMs = max(20_000, 8_000 * Slow)
       let p = newOpenPair(admissionValidityMs = uint64(ValidMs))
       defer:

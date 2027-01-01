@@ -55,9 +55,10 @@ from ../transport/tls/params import defaultTlsConfig, TlsTcpProfile, TlsOpenTcpP
 from ../crypto/cose import MaxCoseKidBytes
 from ../authority/facts import SharedFacts, newSharedFacts, freeSharedFacts
 from ../authority/provider import
-  Address, AuthorityWiring, CaCode, CaError, CommitmentRequirements, Grant, Scope,
-  caError, caStaticRegistration, issueProtectedFor, policyRevisionFor, replacePolicyFor,
-  revokeProtectedFor, unwireAuthority, updateEnrolledFor, wireAuthority
+  Address, AuthorityNotes, AuthorityWiring, CaCode, CaError, CommitmentRequirements,
+  Grant, Scope, caError, caStaticRegistration, issueProtectedFor, policyRevisionFor,
+  replacePolicyFor, revokeProtectedFor, unwireAuthority, updateEnrolledFor,
+  wireAuthority
 from ../package/trustdoc import LcnPackageTrust, acceptedSigning, decodeTrust, encode
 from ./authscopes import AuthorityModule
 from ../orchestration import
@@ -731,6 +732,13 @@ proc sameExportRecords(
       return false
   true
 
+proc sayForAuthority(
+    env: pointer, text: string, warn: bool
+) {.nimcall, gcsafe, raises: [].} =
+  ## [IMPL-DECISION G1526] A line of the Capability Authority for the operator. Its instance
+  ## is destroyed before the engine is.
+  cast[Engine](env).diagnose(text, warn)
+
 proc failedStart(h: ptr HostRuntime, code: ErrorCode, message: string): LogosResult =
   ## What `start` answers when a part of the remote side failed: CANCELLED if a
   ## shutdown was requested, which is then why (as RUNTIME l.3938 has it for one through
@@ -1121,6 +1129,7 @@ proc launch(h: ptr HostRuntime): LogosResult =
           else:
             @[],
         profile: c.permissions,
+        notes: AuthorityNotes(env: e, say: sayForAuthority),
       ),
     ).isOkOr:
       return answer(ecModule, "cannot wire the Capability Authority: " & error)

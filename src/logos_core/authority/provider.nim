@@ -44,6 +44,7 @@ type
     clock*: Clock
     limits*: AuthorityLimits
     profile*: ProfileSource
+    notes*: AuthorityNotes ## used until the instance is destroyed
 
   WiringEntry = object ## One wiring, in shared memory: read from any thread.
     stateDir: cstring
@@ -55,6 +56,7 @@ type
     clock: Clock
     limits: AuthorityLimits
     profile: ProfileSource
+    notes: AuthorityNotes
     authority: Authority
       ## [5-8] live authority while CaModule is initialized; nil otherwise
     inFlight: int
@@ -106,6 +108,7 @@ proc wireAuthority*(stateDir: string, w: AuthorityWiring): Result[void, string] 
   e.clock = w.clock
   e.limits = w.limits
   e.profile = w.profile
+  e.notes = w.notes
   var taken = false
   withLock wiringLock:
     var p = wirings
@@ -279,6 +282,7 @@ proc readWiring(stateDir: string): Opt[AuthorityWiring] =
           clock: p.clock,
           limits: p.limits,
           profile: p.profile,
+          notes: p.notes,
         )
         w.policy = newSeq[byte](p.policyLen)
         if p.policyLen > 0:
@@ -337,6 +341,7 @@ proc initModule(
     clock: w.clock,
     limits: w.limits,
     profile: w.profile,
+    notes: w.notes,
     sink: AuthoritySink(env: env, notify: publishNotify),
   )
   let a = openAuthority(cfg).valueOr:

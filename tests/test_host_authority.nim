@@ -8,7 +8,7 @@
 ## from a policy allow that retains commitments, read and exported as call
 ## evidence through the host (plan case E7).
 
-import std/[atomics, locks, monotimes, os, sequtils, times, typedthreads]
+import std/[atomics, locks, monotimes, os, sequtils, strutils, times, typedthreads]
 import unittest2
 import logos_sdk_common/testing/repopaths
 import ../src/logos_core/runtime/[engine, host]
@@ -33,6 +33,7 @@ import ../src/logos_core/testing/authfixture except
 import logos_sdk/testing/fixtures/meter_impl
 import logos_sdk/testing/generated/meter_module_calls
 import ../src/logos_core/runtime/evidence
+from ../src/logos_core/authority/writer import holdAuthorityWritesForTests
 from ../src/logos_core/permissions import HostAmbient
 from ../src/logos_core/crypto/slhdsa import generateKeyPair
 
@@ -240,6 +241,39 @@ suite "run.host-api: under 8a's Capability Authority (I85; C9)":
     ).isOk
     unwireAuthority(dir / "state" / CaAssignment)
     freeSharedFacts(f)
+
+  test "[IMPL-DECISION G1526] the host's diagnostics say once that the disk does not answer the library's authority, and once that it answers again; decisions go on meanwhile":
+    let rt = create(h4Config(work / "h4-disk"))
+    check rt.register("client", clientTable()) == ecOk
+    check rt.register("meter", meterModuleStaticSymbols()) == ecOk
+    check runtimeStart(rt).ec == ecOk
+    let e = engineOf(rt)
+    let orch = latestClient()
+    check orch.lifecycle("start_module", "logos_capability_authority", Opt.some(Ca)).code ==
+      ecOk
+    proc said(text: string): int =
+      e.diagnostics().countIt(text in it)
+
+    holdAuthorityWritesForTests(true)
+    defer:
+      holdAuthorityWritesForTests(false)
+    # The policy lets the orchestrator ask, not start: one record that waits.
+    check orch.lifecycle("start_module", "meter_module", Opt.some(Meter)).code ==
+      ecNotAuthorised
+    check waitUntil(
+      proc(): bool =
+        said("the disk has not answered the capability authority for") == 1
+    )
+    check orch.lifecycle("start_module", "meter_module", Opt.some(Meter)).code ==
+      ecNotAuthorised
+    check said("the disk answers the capability authority again") == 0
+    holdAuthorityWritesForTests(false)
+    check waitUntil(
+      proc(): bool =
+        said("the disk answers the capability authority again") == 1
+    )
+    check said("the disk has not answered the capability authority for") == 1
+    rt.shutDown()
 
 # Remote trust changes ---------------------------------------------------------------------
 
