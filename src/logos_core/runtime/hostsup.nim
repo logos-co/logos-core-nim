@@ -2876,7 +2876,8 @@ when defined(posix) or defined(windows):
       result.uid = Opt.some(reply.uid)
       result.module = Opt.some(reply.module)
     of rqHostedClosed:
-      result.code = Opt.some(uint8(ord(reply.first)))
+      if not reply.firstFollows:
+        result.code = Opt.some(uint8(ord(reply.first)))
     else:
       discard
 

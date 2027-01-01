@@ -108,7 +108,8 @@ when defined(lcnTestHooks):
     lateTrustMsForTests.store(ms, moRelease)
 
   proc setLateLossMsForTests*(ms: int) =
-    ## This part comes this much later to the end of an Open Admission's connection.
+    ## This part comes this much later to the end of an Open Admission's connection;
+    ## a shorter time counts for one that it holds already.
     lateLossMsForTests.store(ms, moRelease)
 
   proc setCloseCallMsForTests*(ms: int) =
@@ -3788,9 +3789,10 @@ proc handleMsg(r: RemoteSrc, st: var ActorState, m: var SrcMsg): bool =
       let a = st.openByConn.getOrDefault(k)
       if a != nil:
         when defined(lcnTestHooks):
-          let late = lateLossMsForTests.load(moAcquire)
-          if late > 0:
-            sleep(late)
+          let began = getMonoTime()
+          while getMonoTime() - began <
+              initDuration(milliseconds = lateLossMsForTests.load(moAcquire)):
+            sleep(1)
         a.connOpen = false
         r.closeOpenAssoc(
           st,

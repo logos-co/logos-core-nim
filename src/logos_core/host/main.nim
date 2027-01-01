@@ -754,6 +754,8 @@ proc route(f: var seq[byte], receivedFds: var seq[cint], ctruncCount: var int): 
     answered(r.id, answerOf(r))
   of K.lcn_Carrier_route_ended:
     routeEnded(m.arm_lcn_Carrier_route_ended)
+  of K.lcn_Carrier_link_ended:
+    linkEnded(m.arm_lcn_Carrier_link_ended)
   of K.lcn_Carrier_rc_subscription_ended:
     subscriptionEnded(f, m.arm_lcn_Carrier_rc_subscription_ended)
   of K.lcn_Carrier_io_admit_established, K.lcn_Carrier_io_admit_failed,

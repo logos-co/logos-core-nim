@@ -9,7 +9,7 @@
 ;                             hello_refused, sandbox_ack, initialized,
 ;                             init_failed, applied, released, fatal
 ;   lane 1, Runtime Control:  rc_reply, rc_event, async_done, route_ended,
-;                             rc_subscription_ended /
+;                             link_ended, rc_subscription_ended /
 ;                             rc_call, rc_subscribe, rc_unsubscribe,
 ;                             rc_delivered, rc_connect_remote,
 ;                             rc_release_remote, rc_publish,
@@ -74,6 +74,7 @@ lcn.carrier_message =
   lcn.carrier_rc_delivery /
   lcn.carrier_async_done /
   lcn.carrier_route_ended /
+  lcn.carrier_link_ended /
   lcn.carrier_rc_subscription_ended /
   lcn.carrier_io_hello /
   lcn.carrier_io_established /
@@ -516,7 +517,8 @@ lcn.carrier_rc_link_admit = {
 }
 
 ; The connection of `link` ended with `code` (TF-15, G256). The reply's
-; `code` is the handle's first terminal cause (INTERFACE l.1454-1458).
+; `code` is the handle's first terminal cause (INTERFACE l.1454-1458). Without
+; one it is not known yet, and follows: `route_ended` or `link_ended` [G1522].
 lcn.carrier_rc_link_closed = {
   kind: "rc_link_closed",
   id: uint64,
@@ -587,6 +589,15 @@ lcn.carrier_route_ended = {
 }
 
 lcn.carrier_link_first = {
+  link: uint64,
+  first: uint8,
+}
+
+; [IMPL-DECISION G1522] The first terminal cause of a handle whose connection
+; ended before, when its route did not end and the reply to `rc_link_closed`
+; named none.
+lcn.carrier_link_ended = {
+  kind: "link_ended",
   link: uint64,
   first: uint8,
 }

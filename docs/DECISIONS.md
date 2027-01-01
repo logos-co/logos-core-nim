@@ -6108,21 +6108,23 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   Runtime sends for the same end (TRANSPORT §8.1; `tellAdmissionEnd`; that it is this process which sends it is
   `[IMPL]`). So the observer and a new call have this code whether the Runtime sees the close of the session or that of
   the Control connection first. A call under way stays TRANSPORT_ERROR, and `unsubscribe` is LOGOS_OK until the source
-  knows of the end, as below. **One order is left** (open, CR-14; found by reading, no run has shown it): when the other
+  knows of the end, as below. **One order is left** (CR-14; found by reading, no run has shown it): when the other
   Runtime ends the admission, a session's stream can end here before the Control connection does, and without that
-  Runtime's own `ProtocolError`. The observer has TRANSPORT_ERROR then, and a new call has it until the source knows of
-  the end. The specs ask for that code while no cause is known (l.1274; INTERFACE l.1458, l.1460), so what is missing
-  is only the cause; the order is to be closed in a later round. Before, a handle
-  could get TRANSPORT_ERROR for good: the other Runtime's own message comes over another connection than the end of the
-  Control connection, so nothing orders the two. A run under TSan showed it after that Runtime had ended the admission.
+  Runtime's own `ProtocolError`. A new call has TRANSPORT_ERROR then until the source knows of the end, as the specs ask
+  while no cause is known (l.1274; INTERFACE l.1458, l.1460). The observer gets the cause if it is known here within 500
+  ms (G1522). Before, a handle could get TRANSPORT_ERROR for good: the other Runtime's own message comes over another
+  connection than the end of the Control connection, so nothing orders the two. A run under TSan showed it after that
+  Runtime had ended the admission.
   - **Not when this Runtime closes the connection itself,** as at the end of the consumer's initialization or its own:
     the source has the cause then, and the process says nothing.
   - **One try, which holds nothing up** `[IMPL]`. When the consumer reads so slowly that the message finds no room at
-    once, the session closes without it, and the order of the two closes decides as before. The relay has the same limit
-    the other way: when its write to a lost stream fails, what still waits for room on the leg is lost.
+    once, the session closes without it, and the order of the two closes decides as before, now with G1522. The relay
+    has the same limit the other way: when its write to a lost stream fails, what still waits for room on the leg is
+    lost.
 - **When the other Runtime itself is lost,** nobody ends the admission in order, and each connection closes for itself.
-  A session that closes before the Control connection has no known cause, and its handle has TRANSPORT_ERROR and keeps
-  it (INTERFACE l.1458-1460). The same holds when the target process here is lost, which closes all of them.
+  A session that closes before the Control connection has no known cause. Its handle has TRANSPORT_ERROR and keeps it
+  (INTERFACE l.1458-1460), unless the Control connection closes within 500 ms (G1522). The same holds when the target
+  process here is lost, which closes all of them.
 - **What a provider's endpoint wrote before it closed a session is passed on** `[IMPL]`, the `ProtocolError` that names
   the reason with it, also when a message of the peer meets the closed leg first (`remote/leg.nim`). Before, that
   message ended the relay in both directions at once, and the handle could get TRANSPORT_ERROR. A peer that reads
@@ -6529,6 +6531,34 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_runtime_authority` ([IMPL-DECISION G1520]): a start whose decision waits, of an instance that runs or
   does not, with a revision or without, then allowed or refused; the start after that; and a withdrawal.
   `test_remote_facades`: the same for a facade.
+- **Status:** built 2027-01-01.
+
+### G1522 — Under Open Admission, an observer waits half a second for the reason of a handle's end
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §7.5 (l.1274-1280), §9.3.9.2 (l.3002, l.3016); INTERFACE §2.5
+  (l.1457-1465). Beside G1457.
+- **What was wrong:** when the other Runtime ends an Open Admission, its sessions and its Control connection close, and
+  the reason goes to each session in a message of its own. That message can be lost: to a consumer that reads slowly, or
+  because the stream ended first. If the Runtime here then saw the session close before it knew that the admission had
+  ended, the observer of the route handle got TRANSPORT_ERROR, and never anything else. To a consumer that looks like a
+  bad network, and it tries the same route again.
+- **Decision:** when the connection of a handle under Open Admission closes, and nobody knows why, the observer is not
+  told for at most 500 ms `[IMPL]`. If the route ends in that time, it gets that cause. Else it gets TRANSPORT_ERROR,
+  for good.
+  - **The cause that the observer gets is the first one that is recorded** (INTERFACE l.1460). Nothing is recorded while
+    the Runtime waits. The specs set no time for the report (l.1464-1465).
+  - **Nothing else waits.** Calls under way and new operations have TRANSPORT_ERROR at once (RUNTIME l.1274, l.1281).
+    The handle's subscriptions end with the connection, as the loss of a path.
+  - **An observer that is installed during the wait** is accepted, and told at the end of the wait as the others.
+  - **Only for Open Admission.** Under Mutual Runtime Enrollment the loss of a session is no sign of an end.
+- **For a consumer in a Module Host** the answer to `rc_link_closed` names no cause then, and no thread of the host or
+  of the Runtime waits for it. The cause follows with `route_ended`, or with the new message `link_ended`. So the
+  carrier's digest changes, as with every change of it.
+- **Limits:** a real loss of the connection is told half a second later. A reason that arrives later than that is not
+  told to the observer; a new call has it.
+- **Tests:** `test_remote_open_admission` ([IMPL-DECISION G1522]): sessions that close without a reason, in this process
+  and in a Module Host. The Runtime learns the admission's end in time, only its source part does, it learns it too
+  late, or the session alone is lost. Each with a call under way, and the first also with a new call, `unsubscribe` and
+  a late observer.
 - **Status:** built 2027-01-01.
 
 ### G1524 — A purge leaves a record
@@ -25030,6 +25060,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1505 | The state of a retired app instance moves into a new one while the Runtime runs | IMPL | 6 |
 | G1506 | A move that is decided but not in place holds up only its own instance | IMPL | 6 |
 | G1520 | A stop ends the start that came before it and still waits | IMPL | 6 |
+| G1522 | Under Open Admission, an observer waits half a second for the reason of a handle's end | IMPL | 6 |
 | G1524 | A purge leaves a record | IMPL | 6 |
 | G1526 | The authority writes on a thread of its own, and no decision waits for an audit record | IMPL | 7 |
 | G1527 | A package error's message is a text on one line, whatever bytes an archive holds | IMPL | 9 |

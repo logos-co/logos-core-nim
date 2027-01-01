@@ -43,7 +43,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[deques, tables]
+import std/[deques, monotimes, tables]
 import results
 import logos_sdk_common/base/wipe
 import logos_sdk_common/iface/outcome
@@ -109,6 +109,9 @@ type
     state*: LinkState
     observed*: Opt[ErrorCode] ## [Rev R4] the first terminal cause
     routeCause*: Opt[ErrorCode] ## [Rev R4] the route's end cause
+    causeUntil*: Opt[MonoTime]
+      ## [IMPL-DECISION G1522] its connection closed without a reason, under Open
+      ## Admission: until then the route may still end and give `observed` its cause
     held*: bool ## [Rev R5] the handle is returned and not released
     closeSent*: bool ## `cmdClose` was submitted
     connecting*: ReplyChannel ## the materialization, while `lkConnecting`
@@ -193,6 +196,7 @@ proc observe*(l: Link, code: ErrorCode): bool =
   if l.observed.isSome:
     return false
   l.observed = Opt.some(code)
+  l.causeUntil = Opt.none(MonoTime) # [G1522] nothing to wait for any more
   true
 
 func newCallCode*(l: Link): Opt[ErrorCode] =

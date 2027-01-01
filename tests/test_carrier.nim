@@ -192,6 +192,7 @@ proc samples(): seq[LcnCarrierMessage] =
         route: "r-2", code: uint8(ord(ecNotReady)), revoked: false, links: @[]
       )
     ),
+    toMessage(LcnCarrierLinkEnded(link: 1, first: uint8(ord(ecTransport)))),
     toMessage(LcnCarrierAsyncDone(call: 1)),
     toMessage(LcnCarrierRcSubscriptionEnded(sub: 3, code: uint8(ord(ecNotAuthorised)))),
     toMessage(

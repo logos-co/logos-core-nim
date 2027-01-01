@@ -169,6 +169,19 @@ when defined(posix) or defined(windows):
         errorCode(h.vtable.unsubscribe(h, id).code),
     )
 
+  proc observed*(d: DirectHold): HeldSession =
+    ## Observes only.
+    d.code.store(-1)
+    let h = addr d.handle
+    doAssert h.vtable.observeEnd(h, onHeldEnd, addr d.code).code == 0
+    HeldSession(
+      ended: proc(): Opt[ErrorCode] =
+        if d.code.load < 0:
+          Opt.none(ErrorCode)
+        else:
+          errorCode(d.code.load)
+    )
+
   proc letGo*(d: DirectHold) =
     d.handle.vtable.release(addr d.handle)
 
@@ -283,6 +296,19 @@ when defined(posix) or defined(windows):
           codeOf(ends[0].split(' ', 1)[1]),
       unsubscribe: proc(): Opt[ErrorCode] =
         codeOf(h.run("unsubscribe " & $slot & " " & id)),
+    )
+
+  proc observed*(h: HostedHold, slot: int): HeldSession =
+    ## Observes only.
+    let tag = "e" & $slot
+    discard h.ran("observe-end " & $slot & " " & tag)
+    HeldSession(
+      ended: proc(): Opt[ErrorCode] =
+        let ends = h.lines("ends", tag)
+        if ends.len == 0:
+          Opt.none(ErrorCode)
+        else:
+          codeOf(ends[0].split(' ', 1)[1])
     )
 
   proc callAside*(h: HostedHold, slot: int, channel: uint32) =

@@ -941,9 +941,20 @@ proc routeEnded*(m: LcnCarrierRouteEnded) =
   for c in done:
     completeLater(c)
 
+proc linkEnded*(m: LcnCarrierLinkEnded) =
+  ## Main thread: [IMPL-DECISION G1522] the first terminal cause of a handle whose
+  ## connection ended before. Its subscriptions ended with the connection.
+  withLock cl:
+    let l = findLocked(m.link)
+    if l != nil:
+      if not l.hasFirst:
+        l.hasFirst = true
+        l.first = codeOf(m.first)
+      scheduleObserverLocked(l)
+
 proc reportClosed(l: ptr HLink) =
   ## A worker: [Rev R4] the connection's end goes to the Runtime, which
-  ## answers with the handle's first terminal cause.
+  ## answers with the handle's first terminal cause, or sends it later (G1522).
   var code: ErrorCode
   withLock cl:
     code = l.closed

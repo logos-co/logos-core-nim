@@ -160,6 +160,7 @@ arm(
   arm_lcn_Carrier_rc_link_released,
 )
 arm(LcnCarrierRouteEnded, lcn_Carrier_route_ended, arm_lcn_Carrier_route_ended)
+arm(LcnCarrierLinkEnded, lcn_Carrier_link_ended, arm_lcn_Carrier_link_ended)
 arm(
   LcnCarrierRcSubscriptionEnded, lcn_Carrier_rc_subscription_ended,
   arm_lcn_Carrier_rc_subscription_ended,

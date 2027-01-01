@@ -1681,6 +1681,7 @@ type
     uid*: uint32 ## [plan §2.8] rqMaterialize (hosted): the provider's expected peer uid
     module*: string ## [plan §2.8] rqMaterialize (hosted): the provider's module
     first*: ErrorCode ## [plan §2.8] rqHostedClosed: the handle's first terminal cause
+    firstFollows*: bool ## [G1522] the same, when it is not known yet
     remote*: RemoteWork ## [G412] rqRc: the work of a remote record change
     legPath*: string
       ## [G414] rqRemoteRouteHello: the provider's endpoint the leg connects

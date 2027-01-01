@@ -4996,6 +4996,156 @@ when defined(posix) or defined(windows):
         if hosted:
           check p.src.stop("hp").tryGet.state == msUnloaded
 
+    type LostReason = enum ## The session closes without a reason, and then
+      lrLearned = "its Runtime learns in time that the admission ended"
+      lrNoted = "the source knows it in time, and its Runtime has not been told"
+      lrTooLate = "it learns of the admission's end too late"
+      lrAlone = "nothing else ends"
+
+    test "[SPEC RUNTIME §9.3.9.2, l.1274-1280] [SPEC INTERFACE l.1457-1465] [IMPL-DECISION G1522] a session under Open Admission that closes without a reason: a call and an unsubscribe are answered at once, an observer is still installed, and it is told once, that the admission ended if its Runtime learns it within half a second, else the loss of the connection, in this process and in a Module Host":
+      for hosted in [false, true]:
+        resetFake()
+        let p = heldPair(withModuleHost = hosted)
+        defer:
+          openMeterHolds.store(false)
+          loseCloseReasonsForTests(false)
+          setFirstCauseWaitMsForTests(0)
+          setLateCloseMsForTests(0)
+          setLateLossMsForTests(0)
+          p.close()
+          resetFake()
+        let
+          consumer = if hosted: "hp" else: "c1"
+          ep = openBindingBytes(partyB.id, p.ctrlPort, p.invPort, p.meterProv)
+          h =
+            if hosted:
+              p.hostedProbe()
+            else:
+              HostedHold()
+        if hosted:
+          require p.src.start("hp").tryGet.state == msReady
+        for n, how in LostReason.toSeq:
+          checkpoint consumer & ": " & $how
+          loseCloseReasonsForTests(true)
+          let
+            establish = p.establishReq(p.meterProv, "k-lost-" & $n)
+            slot = 2 * n
+            first = DirectHold()
+            second = DirectHold() # on the same route; its observer comes late
+          var
+            rb: LogosRuntimeControlBinding
+            route: string
+            session: HeldSession
+          if hosted:
+            route = h.established(ep, p.rcRoot, establish)
+            for i in [slot, slot + 1]:
+              require h.materialized(i, route, p.meterRoot, p.meterSchema) ==
+                Opt.some(ecOk)
+            session = h.held(slot, "hp")
+          else:
+            require p.c1Rc.connectOpen(ep, p.rcRoot, rb).code == ecOk
+            let est = rcCall(addr rb, "establish_route", establish)
+            require est.code == ecOk
+            route =
+              LogosNSRuntimeControlEstablishRouteResponse.decode(est.bytes).tryGet.routes[
+                0
+              ].route
+            for d in [first, second]:
+              require materializeRoute(
+                addr rb, route, p.meterRoot, p.meterSchema, d.handle
+              ).code == ecOk
+            session = first.held("c1")
+          check session.call(15) == Opt.some(ecOk)
+          check session.awaitEvents(1)
+
+          # A call that the provider holds: its answer tells that the session closed.
+          var
+            caller: Thread[Aside]
+            called: Atomic[int]
+          openMeterHeld.store(0)
+          openMeterHolds.store(true)
+          if hosted:
+            h.callAside(slot, 14)
+          else:
+            createThread(
+              caller, asideMain, Aside(handle: addr first.handle, code: addr called)
+            )
+          require waitUntil(
+            proc(): bool =
+              openMeterHeld.load == 1
+          )
+          const Long = 600_000
+          setLateLossMsForTests(Long)
+          if how in {lrLearned, lrNoted}:
+            setFirstCauseWaitMsForTests(
+              if how == lrLearned:
+                Long
+              else:
+                3_000 * Slow
+            )
+          if how == lrNoted:
+            setLateCloseMsForTests(Long)
+          let began = getMonoTime()
+          if how == lrAlone:
+            check p.dst.closeSessionsForTests(route).isOk
+          else:
+            let token = p.dst.diagnostics().filterIt("admitted for provider" in it)[^1].split(
+              "Open Admission "
+            )[1].split(' ')[0]
+            let driver = p.dstSup.driver
+            driver.close(driver.data, @[token])
+          if hosted:
+            check h.asideEnd() == Opt.some(ecTransport)
+          else:
+            joinThread(caller)
+            check ErrorCode(called.load) == ecTransport
+          openMeterHolds.store(false)
+
+          var late = HeldSession()
+          if how == lrLearned:
+            check session.call(1) == Opt.some(ecTransport)
+            check session.unsubscribe() == Opt.some(ecOk)
+            late =
+              if hosted:
+                h.observed(slot + 1)
+              else:
+                second.observed()
+            check session.ended().isNone and late.ended().isNone
+          if how in {lrLearned, lrNoted}:
+            setLateLossMsForTests(0)
+          let cause = if how in {lrLearned, lrNoted}: ecNotAuthorised else: ecTransport
+          check session.awaitEnd == Opt.some(cause)
+          if how == lrLearned:
+            check late.awaitEnd == Opt.some(cause)
+          else:
+            check getMonoTime() - began >= initDuration(milliseconds = 500)
+          if how == lrNoted:
+            check p.src.srcRouteForTests(consumer, route) == "ready"
+          setLateCloseMsForTests(0)
+          setLateLossMsForTests(0)
+          setFirstCauseWaitMsForTests(0)
+          let ended = if how == lrAlone: "ready" else: "revoked authority-revoked"
+          check waitUntil(
+            proc(): bool =
+              {.cast(gcsafe).}:
+                p.src.srcRouteForTests(consumer, route) == ended
+          )
+          # A later cause does not replace what the observer was told; a new call has
+          # the route's.
+          check session.ended() == Opt.some(cause)
+          check session.call(1) ==
+            Opt.some(if how == lrAlone: ecTransport else: ecNotAuthorised)
+          if hosted:
+            h.letGo(slot)
+            h.letGo(slot + 1)
+            discard h.run("rrelease 0")
+          else:
+            first.letGo()
+            second.letGo()
+            rb.vtable.release(addr rb)
+        if hosted:
+          check p.src.stop("hp").tryGet.state == msUnloaded
+
   partyA.free()
   partyB.free()
   freeContexts()

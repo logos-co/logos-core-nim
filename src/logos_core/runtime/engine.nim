@@ -995,6 +995,8 @@ type
       ## [I90] a transported subscription whose handler was handed an Event and
       ## has not returned: the consumer instance it counts in (`rcHandlers`)
     pubWaits: Table[uint64, PubWait] ## [I90; E2] by `pubTag`
+    causeDue: Deque[Link]
+      ## [G1522] by `causeUntil`; one that has its cause has none, and goes at the next look
     nextPubTag: uint64
     sysTickets: TicketStore[SystemBinding]
       ## [SPEC TRANSPORT §8.1.2; G492; TRN-0331] the live system-service
@@ -16924,6 +16926,40 @@ proc closeCode(st: State, l: Link, code: ErrorCode): ErrorCode =
   else:
     code
 
+const FirstCauseWait = initDuration(milliseconds = 500) ## [IMPL-DECISION G1522]
+
+when defined(lcnTestHooks):
+  var
+    firstCauseWaitMs: Atomic[int]
+    reasonsLost: Atomic[bool]
+
+  proc setFirstCauseWaitMsForTests*(ms: int) =
+    ## Test hook [G1522]: for `FirstCauseWait`; 0 restores it.
+    firstCauseWaitMs.store(ms)
+
+  proc loseCloseReasonsForTests*(on: bool) =
+    ## Test hook [G1522]: a remote session's end comes without the reason that its
+    ## provider gave, as if the frame had been lost on its way.
+    reasonsLost.store(on)
+
+proc mayLearnCause(st: State, l: Link, code: ErrorCode): bool =
+  ## [IMPL-DECISION G1522; SPEC RUNTIME §9.3.9.2, l.1274-1280; INTERFACE l.1457-1465]
+  ## `l` closed and nobody knows why. Under Open Admission the admission may have ended,
+  ## whose news comes by another connection. Its observer is told once, so it is not
+  ## told yet: `linksEnded` gives the cause, or `causeOver` ends the wait. New operations
+  ## and subscriptions do not wait.
+  let r = st.linkRoute(l)
+  if code != ecTransport or not l.remoteSrc or l.observed.isSome or l.routeCause.isSome or
+      r.isNil or r.isTerminal or not r.srcOpen or st.shuttingDown:
+    return false
+  var wait = FirstCauseWait
+  when defined(lcnTestHooks):
+    if firstCauseWaitMs.load > 0:
+      wait = initDuration(milliseconds = firstCauseWaitMs.load)
+  l.causeUntil = Opt.some(getMonoTime() + wait)
+  st.causeDue.addLast(l)
+  true
+
 proc linkClosed(st: State, ev: IoEvent) =
   ## [plan §2.6, §2.8 step 5; Rev R4] The link's connection ended. Calls still
   ## awaiting it were answered TRANSPORT_ERROR by the I/O thread first (T
@@ -16958,9 +16994,13 @@ proc linkClosed(st: State, ev: IoEvent) =
   # Its subscriptions deactivate with it; if the route itself remains ready,
   # `pathLoss = true` lets local `unsubscribe` return LOGOS_OK without firing
   # `observe_subscription_end`.
-  let code = st.closeCode(l, closedCode(ev.cause, ev.code))
+  var closed = closedCode(ev.cause, ev.code)
+  when defined(lcnTestHooks):
+    if l.remoteSrc and reasonsLost.load:
+      closed = ecTransport
+  let code = st.closeCode(l, closed)
   st.endLinkSubs(l, code, pathLoss = l.routeCause.isNone)
-  if (l.held or l.handles.len > 0) and l.observe(code):
+  if (l.held or l.handles.len > 0) and not st.mayLearnCause(l, code) and l.observe(code):
     st.linkObserved(l)
   st.settleLink(l)
 
@@ -17194,7 +17234,11 @@ proc hostedClosed(st: State, l: Link, code: ErrorCode) =
   ## the handle's first cause (`closeCode`).
   if l.state == lkClosed:
     return
-  let effCode = st.closeCode(l, code)
+  var closed = code
+  when defined(lcnTestHooks):
+    if l.remoteSrc and reasonsLost.load:
+      closed = ecTransport
+  let effCode = st.closeCode(l, closed)
   l.state = lkClosed
   if l.remoteSrc and st.shared.remoteSrc != nil and
       st.shared.remoteSrcHooks.linkClosed != nil:
@@ -17206,9 +17250,25 @@ proc hostedClosed(st: State, l: Link, code: ErrorCode) =
     st.shared.remoteSrcHooks.linkClosed(
       st.shared.remoteSrc, l.consumer, l.route, ioConn, true
     )
-  if l.held:
+  if l.held and not st.mayLearnCause(l, effCode):
     discard l.observe(effCode)
   st.hostedFired(l)
+
+proc causeOver(st: State, l: Link) =
+  ## [IMPL-DECISION G1522] The wait of `mayLearnCause` is over. Without a cause by now
+  ## `l` ended by the loss of its connection, for good.
+  l.causeUntil = Opt.none(MonoTime)
+  if st.links.getOrDefault(l.conn) != l or not l.observe(st.closeCode(l, ecTransport)):
+    return # released, or told by the end of its route
+  if not l.hosted:
+    st.linkObserved(l)
+  else:
+    st.hostedFired(l)
+    if l.host != nil:
+      notify(
+        cast[Host](l.host),
+        toMessage(LcnCarrierLinkEnded(link: l.conn, first: uint8(ord(l.observed.get)))),
+      )
 
 proc hostedAdmit(st: State, q: Request) =
   ## [SPEC RUNTIME §4.1, l.1261-1267; INTERFACE §2.5; plan §2.8] One
@@ -17312,12 +17372,15 @@ proc hostedAdmit(st: State, q: Request) =
 
 proc hostedClosedReport(st: State, q: Request) =
   ## The host's report of its connection's end; the reply is the handle's
-  ## first terminal cause.
+  ## first terminal cause, if it is known. Else it follows (G1522).
   let l = st.hostedLink(q)
   if l.isNil:
     q.reply.answer(Reply(first: q.code))
     return
   st.hostedClosed(l, q.code)
+  if l.observed.isNone and l.causeUntil.isSome:
+    q.reply.answer(Reply(firstFollows: true))
+    return
   q.reply.answer(Reply(first: l.observed.get(st.closeCode(l, q.code))))
 
 proc hostedReleased(st: State, q: Request) =
@@ -22429,10 +22492,16 @@ proc checkTransported(st: State, now: MonoTime) =
   for s in due:
     st.sessionExpired(s)
   st.sv.checkDrains(now)
+  while st.causeDue.len > 0 and st.causeDue.peekFirst.causeUntil.get(now) <= now:
+    st.causeOver(st.causeDue.popFirst)
 
 proc nextTransported(st: State): Opt[MonoTime] =
   ## The next of those, on the real monotonic clock.
   var t = st.sv.nextDrain()
+  if st.causeDue.len > 0:
+    let d = st.causeDue.peekFirst.causeUntil.get(getMonoTime())
+    if t.isNone or d < t.get:
+      t = Opt.some(d)
   template monoAt(ns: int64): MonoTime =
     getMonoTime() + initDuration(nanoseconds = max(ns - st.monoNow, 0))
 
