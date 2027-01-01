@@ -199,7 +199,7 @@ proc valueInspector*(s: Shape): ValueInspector =
       source: PackageSource, trust: TrustInput
   ): ValueInspection {.gcsafe, raises: [].} =
     answers.getOrDefault(
-      source.encoded, ValueInspection(kind: ikUnavailable, reason: "no such source")
+      source.encoded, ValueInspection(kind: ikUnavailable, cause: ucStorage)
     )
 
 proc inputOf*(s: Shape, limits: ResolverLimits): ResolverInput =
@@ -374,8 +374,7 @@ proc driveShape*(
         st.source,
         held(
           s.answers.getOrDefault(
-            st.source.encoded,
-            ValueInspection(kind: ikUnavailable, reason: "no such source"),
+            st.source.encoded, ValueInspection(kind: ikUnavailable, cause: ucStorage)
           ),
           not s.unchecked,
         ),

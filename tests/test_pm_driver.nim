@@ -80,7 +80,7 @@ proc add(
     of ikIneligible:
       Inspection(kind: ikIneligible, error: packageError(pecSignature, "not signed"))
     of ikUnavailable:
-      Inspection(kind: ikUnavailable, reason: "absent")
+      Inspection(kind: ikUnavailable, cause: ucStorage)
 
 proc root(name: string, version = ""): RootReference =
   RootReference(
@@ -225,7 +225,7 @@ suite "resolution driver (G405)":
         proc(source: PackageSource): Inspection {.gcsafe, raises: [].} =
           {.cast(gcsafe).}:
             inc retrieved
-          Inspection(kind: ikUnavailable, reason: "x")
+          Inspection(kind: ikUnavailable, cause: ucStorage)
       )
     check r.isErr
     check retrieved == 0
@@ -1075,7 +1075,7 @@ suite "the worker and the spool (G446, G447)":
       Inspection(
         kind: ikIneligible, error: packageError(pecInvalidPackage, "an archive's fault")
       ),
-      Inspection(kind: ikUnavailable, reason: "the archive could not be read"),
+      Inspection(kind: ikUnavailable, cause: ucStorage),
     ]:
       var walked = 0
       for u in x.inputUnits:

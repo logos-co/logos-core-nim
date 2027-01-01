@@ -279,6 +279,10 @@ func noResponse(f: InvocationFailure): bool =
 func reasonOf(f: InvocationFailure): string =
   $f.code & (if f.message.isSome: ": " & f.message.get else: "")
 
+func quotedReason(f: InvocationFailure): string =
+  ## A provider's answer, for a log line: its message is foreign text (G1455).
+  $f.code & (if f.message.isSome: ": " & f.message.get.quoted else: "")
+
 proc releaseIfIdle(s: Shell, l: Link) =
   if l.retiring and l.inflight.len == 0 and not l.handle.isNil:
     let r = s.routeSet.release(l.handle)
@@ -422,7 +426,7 @@ proc askReadiness(s: Shell, l: Link) {.async: (raises: []).} =
   elif r.error.code in {ecTransport, ecNotReady}:
     s.post(routeLost(l.binding, l.route))
   else:
-    s.say("fetch_readiness on " & l.binding & " failed: " & reasonOf(r.error))
+    s.say("fetch_readiness on " & l.binding & " failed: " & quotedReason(r.error))
 
 proc watch(s: Shell, binding: string) =
   let l = s.links.getOrDefault(binding)
@@ -440,7 +444,7 @@ proc watch(s: Shell, binding: string) =
       l.sub = sub.get
       l.subscribed = true
     else:
-      s.say("no readiness subscription on " & binding & ": " & reasonOf(sub.error))
+      s.say("no readiness subscription on " & binding & ": " & quotedReason(sub.error))
   s.tasks.add(s.askReadiness(l))
 
 # Calls ----------------------------------------------------------------------------------
@@ -449,7 +453,7 @@ func answerOf(f: InvocationFailure): Answer =
   if f.code in {ecTransport, ecNotReady}:
     routeGone(reasonOf(f))
   else:
-    invocationError(reasonOf(f))
+    invocationError($f.code, f.message.get(""))
 
 func codeOf(c: LcnNSStorageFetchFailureCodeChoiceKind): FailureCode =
   type K = LcnNSStorageFetchFailureCodeChoiceKind

@@ -370,7 +370,7 @@ when defined(posix) or defined(windows):
       let why =
         case o.inspection.kind
         of ikUnavailable:
-          o.inspection.reason
+          o.failure
         of ikIneligible:
           $o.inspection.error.code & ": " & o.inspection.error.msg
         of ikEligible:
@@ -623,7 +623,8 @@ proc runJob*(
     let opened =
       if path.len == 0:
         Opened(
-          inspection: Inspection(kind: ikUnavailable, reason: "the spool file is gone")
+          inspection: Inspection(kind: ikUnavailable, cause: ucNotKept),
+          failure: "the spool file is gone",
         )
       else:
         let (o, held) = judgePackage(

@@ -509,6 +509,7 @@ type
     bindings: seq[Binding]
     catalogBinding: int
     acquired: bool ## the catalog was accepted or refused this start
+    unread: bool ## [G1455] its last read failed
     acquiring: bool ## a catalog job is queued or running
     acquireBackoff: int
     acquireTimer: uint64
@@ -1016,6 +1017,7 @@ proc apply(
         bi,
         FetchStep(
           kind: skUnavailable,
+          cause: ucUnreachable,
           reason: "the route to the binding's provider is not established",
         ),
         jwNone,
@@ -1093,7 +1095,12 @@ proc failJobs(e: var Engine, bi: int, reason: string, cmds: var seq[Command]) =
   while e.bindings[bi].jobs.len > 0:
     e.bindings[bi].active = true
     e.bindings[bi].jobs[0].wait = jwNone
-    e.apply(bi, FetchStep(kind: skUnavailable, reason: reason), jwNone, cmds)
+    e.apply(
+      bi,
+      FetchStep(kind: skUnavailable, cause: ucUnreachable, reason: reason),
+      jwNone,
+      cmds,
+    )
 
 proc resumeRoute(e: var Engine, bi: int, cmds: var seq[Command]) =
   ## The route is ready: a head job waiting for it issues its call again.
@@ -1156,6 +1163,7 @@ proc catalogDone(e: var Engine, step: FetchStep, cmds: var seq[Command]) =
     if r.get.keptBytes.isSome:
       cmds.add(Command(kind: cmWriteKept, kept: r.get.keptBytes.get))
   of skUnavailable:
+    e.unread = true
     cmds.log("the configured catalog could not be read: " & step.reason)
     let bi = e.catalogBinding
     if e.bindings[bi].usable and e.bindings[bi].readiness == Opt.some(rdReady):
@@ -1164,6 +1172,20 @@ proc catalogDone(e: var Engine, step: FetchStep, cmds: var seq[Command]) =
       e.acquireTimer = e.timer(cmds, TimerTarget(kind: tkAcquire, binding: bi), ms)
   else:
     discard
+
+func noCatalog(e: Engine): PackageError =
+  ## [IMPL-DECISION G1455] No catalog is in use: which of three states it is, in fixed words.
+  ## What went wrong is the operator's log's to tell.
+  let state =
+    if e.acquired:
+      "was refused; the Package Manager's log says why"
+    elif e.unread:
+      "could not be read; the Package Manager's log says why"
+    else:
+      "has not been read yet"
+  packageError(
+    pecPackageUnavailable, "no catalog is in use: the configured catalog " & state
+  )
 
 # Resolution -------------------------------------------------------------------------
 
@@ -1256,12 +1278,7 @@ proc advanceRequest(e: var Engine, request: uint64, cmds: var seq[Command]) =
             "a source names the binding " & source.storage.escape &
               ", which is not configured"
           )
-        d.supply(
-          source,
-          Inspection(
-            kind: ikUnavailable, reason: "the source names no configured binding"
-          ),
-        )
+        d.supply(source, Inspection(kind: ikUnavailable, cause: ucNoStorage))
         continue
       let job = Job(
         id: e.nextId(),
@@ -1306,15 +1323,32 @@ proc supplyTo(
     x: sink Inspection,
     cmds: var seq[Command],
 ) =
-  ## The archive's inspection, to its operation if that is still running. [G446] For a
-  ## refetch, only an unavailable archive comes here: its operation fails.
+  ## The archive's inspection, to its operation if that is still running.
   let d = e.requests.getOrDefault(request)
   if d.isNil:
-    if x.kind == ikUnavailable:
-      e.refetchFailed(request, x.reason, cmds)
     return
   d.supply(source, x)
   e.advanceRequest(request, cmds)
+
+proc supplyNone(
+    e: var Engine,
+    request: uint64,
+    source: PackageSource,
+    cause: UnavailableCause,
+    reason: string,
+    cmds: var seq[Command],
+) =
+  ## [IMPL-DECISION G1455] The archive is not available: `reason` goes to the operator's log,
+  ## `cause` to its operation if that is still running. [G446] An operation that fetched an
+  ## evicted archive again fails.
+  if request notin e.requests:
+    e.refetchFailed(request, reason, cmds)
+    return
+  cmds.log(
+    "an archive from the binding " & source.storage.escape & " is not available: " &
+      reason
+  )
+  e.supplyTo(request, source, Inspection(kind: ikUnavailable, cause: cause), cmds)
 
 proc reserve(e: var Engine, bi: int, size: int64) =
   ## [G446] The head job's archive takes `size` bytes of the share; its first piece
@@ -1543,12 +1577,15 @@ proc onWorked(e: var Engine, r: sink WorkerResult, cmds: var seq[Command]) =
     let d = e.requests.getOrDefault(r.request)
     if d.isNil or r.request notin e.operations:
       return
+    if r.failure.len > 0:
+      # [IMPL-DECISION G1455] It names the file, below the state directory: the log's.
+      cmds.log("an installed package's retained check failed: " & r.failure)
     d.supplyRetained(
       r.record,
       if r.failure.len == 0:
         Result[void, string].ok()
       else:
-        Result[void, string].err(r.failure),
+        Result[void, string].err("its retained artifact bytes are absent or changed"),
     )
     e.advanceRequest(r.request, cmds)
     return
@@ -1587,7 +1624,7 @@ proc onWorked(e: var Engine, r: sink WorkerResult, cmds: var seq[Command]) =
       e.supplyTo(
         request,
         source,
-        Inspection(kind: ikUnavailable, reason: "the archive could not be spooled"),
+        Inspection(kind: ikUnavailable, cause: ucNotKept), # the log has why
         cmds,
       )
       return
@@ -1660,6 +1697,8 @@ proc onWorked(e: var Engine, r: sink WorkerResult, cmds: var seq[Command]) =
       return
     # [G447, G482] Admitted and supplied in the turn it arrives: nothing is decoded. The
     # cache's estimate is by lengths.
+    if r.opened.inspection.kind == ikUnavailable:
+      cmds.log("a spooled archive could not be read: " & r.opened.failure)
     let estimate = r.opened.inspection.estimatedBytes
     let x = e.cache.admit(digest, move r.opened, estimate)
     e.supplyTo(request, source, x, cmds)
@@ -1679,11 +1718,8 @@ proc deliver(
       # written.
       if not e.fetching(job.request) or job.id notin e.spools:
         e.unspool(job.id, cmds)
-        e.supplyTo(
-          job.request,
-          job.source,
-          Inspection(kind: ikUnavailable, reason: "the archive was not spooled"),
-          cmds,
+        e.supplyNone(
+          job.request, job.source, ucNotKept, "the archive was not spooled", cmds
         )
         return
       if not e.spools.getOrDefault(job.id).created:
@@ -1692,12 +1728,7 @@ proc deliver(
       cmds.work(WorkerJob(kind: wjFinish, file: job.id))
     of skUnavailable:
       e.unspool(job.id, cmds)
-      e.supplyTo(
-        job.request,
-        job.source,
-        Inspection(kind: ikUnavailable, reason: step.reason),
-        cmds,
-      )
+      e.supplyNone(job.request, job.source, step.cause, step.reason, cmds)
     else:
       discard
     return
@@ -1708,7 +1739,8 @@ proc deliver(
   of skDone:
     d.supply(job.source, e.cache.inspect(step.bytes, e.input.trust))
   of skUnavailable:
-    d.supply(job.source, Inspection(kind: ikUnavailable, reason: step.reason))
+    e.supplyNone(job.request, job.source, step.cause, step.reason, cmds)
+    return
   else:
     discard
   e.advanceRequest(job.request, cmds)
@@ -1936,7 +1968,7 @@ proc askRetained(e: var Engine, request: uint64, record: int, cmds: var seq[Comm
 proc startResolution(e: var Engine, request: uint64, cmds: var seq[Command]) =
   ## [G449] The operation's resolution, against the snapshot it holds.
   if e.catalog.inUse.isNone:
-    e.fail(request, packageError(pecPackageUnavailable, "no catalog is in use"), cmds)
+    e.fail(request, e.noCatalog, cmds)
     return
   var root: RootReference
   var snap: Snapshot
@@ -2922,9 +2954,7 @@ proc listPackages*(
   let n = e.refuseQuery(request, limit, result).valueOr:
     return
   if e.catalog.inUse.isNone:
-    result.answer(
-      request, responseOf(errorResult(pecPackageUnavailable, "no catalog is in use"))
-    )
+    result.answer(request, responseOf(errorResult(e.noCatalog)))
     return
   e.reclaimCursors(result)
   var start = 0
@@ -3183,9 +3213,7 @@ proc resolve*(e: var Engine, request: uint64, root: RootReference): seq[Command]
       Command(
         kind: cmReply,
         request: request,
-        outcome: Result[Resolution, PackageError].err(
-          packageError(pecPackageUnavailable, "no catalog is in use")
-        ),
+        outcome: Result[Resolution, PackageError].err(e.noCatalog),
       )
     )
     return
@@ -3488,8 +3516,8 @@ func dataOf*(data: openArray[byte]): Answer =
 func failureOf*(code: FailureCode, detail = ""): Answer =
   Answer(kind: akFailure, code: code, detail: detail)
 
-func invocationError*(error: string): Answer =
-  Answer(kind: akError, error: error)
+func invocationError*(error: string, message = ""): Answer =
+  Answer(kind: akError, error: error, message: message)
 
 func routeGone*(error = "the route is no longer usable"): Answer =
   Answer(kind: akRouteLost, error: error)

@@ -134,7 +134,7 @@ proc add(
     of ikIneligible:
       ValueInspection(kind: ikIneligible, error: packageError(code, "test: " & $code))
     of ikUnavailable:
-      ValueInspection(kind: ikUnavailable, reason: "test: the source is unreachable")
+      ValueInspection(kind: ikUnavailable, cause: ucStorage)
 
 proc publicKey(fill: byte): PublicKey =
   for i in 0 ..< PublicKeyBytes:
@@ -187,7 +187,7 @@ proc valueInspector(u: Universe): ValueInspector =
   ): ValueInspection {.gcsafe, raises: [].} =
     u.log.add(str(s.objectLocator))
     outcomes.getOrDefault(
-      s.encoded, ValueInspection(kind: ikUnavailable, reason: "test: no such source")
+      s.encoded, ValueInspection(kind: ikUnavailable, cause: ucStorage)
     )
 
 proc inspector(u: Universe): Inspector =
@@ -2210,9 +2210,7 @@ suite "pkg.resolver: contracts and pins, numbered once (G455, 5-3c-3)":
     let inspect: Inspector = proc(
         s: PackageSource, trust: TrustInput
     ): Inspection {.gcsafe, raises: [].} =
-      kept[].getOrDefault(
-        s.encoded, Inspection(kind: ikUnavailable, reason: "test: no such source")
-      )
+      kept[].getOrDefault(s.encoded, Inspection(kind: ikUnavailable, cause: ucStorage))
     let root = RootReference(package: Opt.some("R"))
     proc once(): seq[string] =
       var c: ResolverCounters
@@ -2388,7 +2386,7 @@ suite "pkg.resolver: the operation bound (G477)":
     ]
     check walked == expected
     check x.inputCount == 6
-    check Inspection(kind: ikUnavailable, reason: "gone").inputCount == 1
+    check Inspection(kind: ikUnavailable, cause: ucStorage).inputCount == 1
     let u = Universe()
     u.install("c", "2.0.0", deps = ["d ^1.0.0 +x"], provides = ["y", "z"])
     walked.setLen(0)

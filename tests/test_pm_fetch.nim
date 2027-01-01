@@ -511,7 +511,8 @@ suite "engine: sources and bindings (G402, G405)":
     w.emit(w.e.resolve(1, RootReference(package: Opt.some("logos.example"))))
     check w.replies.len == 1
     check w.replies[0].outcome.error.code == pecPackageUnavailable
-    check w.replies[0].outcome.error.msg == "no catalog is in use"
+    check w.replies[0].outcome.error.msg ==
+      "no catalog is in use: the configured catalog has not been read yet"
 
   test "[PKG-0167] provenance_object is never read":
     var e = entryOf("logos.example", "1.0.0")

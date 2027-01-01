@@ -11,7 +11,7 @@
 ##   at a character boundary. Callers put in it only the request's own fields, identities and
 ##   versions the caller named or may observe, and fixed text for the cause; never a state
 ##   directory, `local_path`, binding or storage name, locator, trust content or limit value.
-##   Those go to the operator's log (PM l.1514).
+##   Those go to the operator's log (PM l.1519-1520), and so do a provider's own words (G1455).
 ## - **Invocation failures** (PKG-0361, PKG-0362): a package error is an operational result,
 ##   carried in a successful response; what prevents a valid response (the admission bound, a
 ##   damaged installed state, a worker failure, a stop) is `moduleError()`, `MODULE_ERROR` with

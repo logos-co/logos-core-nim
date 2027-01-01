@@ -94,7 +94,7 @@ type
     of ikIneligible:
       error*: PackageError
     of ikUnavailable:
-      reason*: string
+      cause*: UnavailableCause ## never a text: nobody knows what one tells (G1455)
 
   InputUnitKind* = enum
     ## [IMPL-DECISION G477] The kinds of input one record holds, as its walk
@@ -364,7 +364,7 @@ iterator inputUnits*(x: Inspection): InputUnit =
   of ikIneligible:
     yield (iuRecord, x.error.msg.len)
   of ikUnavailable:
-    yield (iuRecord, x.reason.len)
+    yield (iuRecord, 0)
 
 iterator inputUnits*(p: InstalledPackage): InputUnit =
   ## [IMPL-DECISION G477] One installed record's input, unit by unit, as an
@@ -1237,7 +1237,7 @@ proc evaluate(r: var Resolver, id: PackageIdentity): Result[int, PackageError] =
     inc next
     case x[].kind
     of ikUnavailable:
-      return err(packageError(pecPackageUnavailable, $id & ": " & x[].reason))
+      return err(archiveUnavailable($id, x[].cause))
     of ikIneligible:
       e.errors.add(x[].error)
     of ikEligible:
@@ -2010,7 +2010,7 @@ proc sourceRoot(
     return err(pending())
   case x[].kind
   of ikUnavailable:
-    return err(packageError(pecPackageUnavailable, "the root source: " & x[].reason))
+    return err(archiveUnavailable("the root source", x[].cause))
   of ikIneligible:
     return err(x[].error)
   of ikEligible:
@@ -3044,8 +3044,7 @@ proc lgxInspector*(
         ),
       )
     let data = fetch(source).valueOr:
-      return
-        Inspection(kind: ikUnavailable, reason: "the archive could not be retrieved")
+      return Inspection(kind: ikUnavailable, cause: ucStorage)
     let p = openLgx(data, trust, platform, limits, pathRules).valueOr:
       return Inspection(kind: ikIneligible, error: error)
     inspection(p)

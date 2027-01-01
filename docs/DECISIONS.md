@@ -8968,7 +8968,7 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
 - **Status:** built by `track-b-fixes`; unit case `[Fable's findings 3, 8]` in `tests/test_sandbox.nim`; shown on
   Windows. logosd's DEPLOYMENT.md rows 8a and 8b are `basecamp-fixes`' to correct.
 
-### G999 — The live cases must run on Linux and macOS CI
+### G999 — The live cases must run in CI: on Linux at every push, on macOS at night
 - **Kind:** FREE (Fable's fix 10) · **Specs:** none; evidence for G996 to G998.
 - **Decision:** `LCN_SANDBOX_LIVE_REQUIRED=1` turns each live case's skip in `tests/test_sandbox.nim` into a failure,
   and makes `tests/test_loader.nim` require `sandbox` in the advertisement. CI's `nimble` jobs on Linux and macOS set it and
@@ -12263,6 +12263,35 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   `.lcnbd`; their QML resources are flattened (port review I-14).
 - **Status:** in core master since `d8f754cc` (Phase 0A, 2026-12-06), with `tests/test_lcn_pkg.nim`. The code's labels
   cite this row (they cited the plan's BC-C4 before).
+
+### G1455 — What a provider says, and where a file lies, never goes into a `package_error`
+- **Kind:** IMPL, a cure · **Specs** (`91b1e4cd`): PM §14 l.1519 (an error message is diagnostic text only), l.1520
+  (it MUST NOT expose, among others, host paths and backend configuration), PKG-0360; System BCP l.592-593 (who may
+  read a log is the deployment's to say). Beside G402 and G450.
+- **What was wrong.** G450 has a fixed cause in the answer, and three places did not keep to it. Each is shown by a case
+  that is red without the cure:
+  - **an installed package whose file was changed:** the answer named the file with its whole local path, as
+    "/…/install/…/lib/libalpha.so does not match its signed digest";
+  - **an archive whose spool file could not be read:** the answer named the spool file with its whole local path;
+  - **an archive that its provider did not give:** the answer had the provider's own `detail`, quoted, or the message of
+    its invocation error. Quoting cures what a text can do to a terminal. It does not change what the text tells, and
+    nobody knows that: a fetching module may name its list of certificates, which is a host path, or the address that it
+    reached. This answer and the one for an object over its bound also had our own limits in them.
+- **Decision:**
+  - **An archive that is not available has a cause and no text** (`UnavailableCause`, six of them, each a sentence of
+    ours that names a kind and no value). The type has no room for a text, so none can come back by mistake. The answer
+    is "ID: its archive is not available: CAUSE", and "the root source: …" for a supplied source.
+  - **The retained check** answers "the installed ID: its retained artifact bytes are absent or changed".
+  - **The operator's log has the whole reason,** in a line of its own where the reason comes up. A provider's words are
+    cut to 256 bytes, on one line and quoted there. `unavailable` has its `detail` there as well, which was lost before,
+    for an archive and for the catalog.
+  - **With no catalog in use the answer says which of three it is:** the configured catalog has not been read yet, could
+    not be read, or was refused. The last two point to the log. It is the state of now: a read that succeeds ends it,
+    and another binding is another start of the Package Manager. All three methods that need a catalog use it.
+- **Not decided here:** a closed cause by value in the contract of the fetching module, such as "no list of trusted
+  certificates", so that a person can be told that one apart. It changes a contract.
+- **Status:** built. `tests/test_pm_install.nim`, suite "no foreign words and no host path in an answer", and the case
+  of the retained check; `tests/test_pm_fetch.nim`.
 
 ## 10. logosctl, logosd and the session
 
@@ -24415,7 +24444,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G996 | what the operating-system sandbox confines and leaves open; the Linux floor; the one probe and the start check | FREE (owner, 2026-12-09: the floor) | 7 |
 | G997 | a granted path must be canonical | FREE | 7 |
 | G998 | Windows does not advertise `sandbox` | FREE | 7 |
-| G999 | the live cases must run on Linux and macOS CI | FREE | 7 |
+| G999 | the live cases must run in CI: on Linux at every push, on macOS at night | FREE | 7 |
 | G1000 | an outbound leg's descriptor has one owner on every reply | IMPL | 10 |
 | G1001 | destroy closes the remote parts before it frees the engine | IMPL | 10 |
 | G1002 | a missing trust mark in the in-process form: a first start only in a new store | Choice (owner, 2026-12-09) | 10 |
@@ -24611,6 +24640,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1452 | What `send_transaction` checks, and what the operator must set | IMPL | 11 |
 | G1453 | What a public policy class of the blockchain module may hold (amends G476) | Owner | 11 |
 | G1454 | logosd's CI jobs are cut by the times its suites take | IMPL | 12 |
+| G1455 | What a provider says, and where a file lies, never goes into a `package_error` | IMPL | 9 |
 | G1457 | A route that its own Runtime ends gives its handle the cause, also when the connection closes first | IMPL | 5 |
 | G1458 | Under refc, an entry on a foreign thread records the top of its own frame as the stack's bottom | IMPL | 12 |
 | G1459 | Who tells `intents_module` which intents a built-in app uses | IMPL | 11 |

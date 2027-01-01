@@ -21,7 +21,9 @@
 ##
 ## The bytes are untrusted until verified, by the caller: the catalog by its
 ## pinned digest, an archive by `openLgx` (PM l.389, l.397, l.443-444). The
-## provider's `detail` is foreign text, quoted when logged (BCP l.557-558).
+## provider's own words, a `detail` or an invocation error's message, are foreign text:
+## cut and quoted in the operator's log (BCP l.592-593), and never in an answer, which
+## gets an `UnavailableCause` (PM l.1519-1520; G1455).
 ##
 ## **Spooled** (5-5-3; G446, G447): an archive's retrieval keeps no bytes. Each
 ## `read_object` answer is taken as it arrives (`takeChunk`) and the worker
@@ -32,15 +34,19 @@
 
 import std/strutils
 import results
+import logos_sdk_common/base/utf8clip
 import logos_sdk_common/crypto/blake3
+import ../package/errors
 
-export results, blake3
+export results, blake3, UnavailableCause
 
 const
   ReadStep* = 1024 * 1024 ## [SPEC STORAGE-FETCH §4] `read_object`'s largest length
   MaxReadRetries* = 3 ## [IMPL; G402] `unavailable` from `read_object`, in a row
   ReadRetryBackoffMs* = [1_000'u32, 2_000, 4_000]
     ## [IMPL; G402] the wait before each of those retries
+  MaxForeignBytes* = 256
+    ## [IMPL; G1455] of a provider's own words, what the operator's log keeps
 
 type
   FailureCode* = enum
@@ -69,6 +75,7 @@ type
       detail*: string
     of akRouteLost, akError:
       error*: string
+      message*: string ## [G1455] the invocation error's own, which may be the provider's
 
   CallKind* = enum
     ckStat
@@ -95,7 +102,8 @@ type
       bytes*: seq[byte]
       digest*: Blake3Digest
     of skUnavailable:
-      reason*: string
+      cause*: UnavailableCause ## for the caller's answer
+      reason*: string ## for the operator's log only: it may hold a provider's words
 
   Retrieval* = object
     ## One object's retrieval. `maxBytes` is the bound its use sets
@@ -119,9 +127,19 @@ type
       ## spooled: the last `read_object` answer, until taken; a `string`, which refc's
       ## channel copies in one block (`jobs.nim`)
 
-func quoted*(detail: string): string =
-  ## A provider's `detail`, on one line, as foreign text.
-  detail.escape
+func quoted*(text: string): string =
+  ## A provider's own words, cut and on one line, as foreign text.
+  if text.len > MaxForeignBytes:
+    clipUtf8(text, MaxForeignBytes).escape & "..."
+  else:
+    text.escape
+
+func said(answer, words: string): string =
+  ## What was answered, with the provider's own words behind it when it gave any.
+  if words.len > 0:
+    answer & ": " & words.quoted
+  else:
+    answer
 
 proc initRetrieval*(
     locator: openArray[byte], maxBytes: int64, deadlineMs: uint32, spooled = false
@@ -161,12 +179,12 @@ proc takeChunk*(f: var Retrieval): string =
   ## [G447] Spooled: the piece the last `read_object` answered, for the spool file.
   move f.chunk
 
-proc unavailable(f: var Retrieval, reason: string): FetchStep =
+proc unavailable(f: var Retrieval, reason: string, cause = ucStorage): FetchStep =
   f.finished = true
   f.bytes.setLen(0)
   if f.hasher != nil:
     f.hasher[].wipe()
-  FetchStep(kind: skUnavailable, reason: reason)
+  FetchStep(kind: skUnavailable, cause: cause, reason: reason)
 
 proc nextRead(f: var Retrieval): FetchStep =
   if f.offset == f.size:
@@ -186,7 +204,7 @@ proc abandon*(f: var Retrieval, reason: string): FetchStep =
   ## could not be written (G446).
   doAssert not f.finished
   f.chunk.setLen(0)
-  f.unavailable(reason)
+  f.unavailable(reason, ucNotKept)
 
 proc start*(f: var Retrieval): FetchStep =
   ## Step 1: the object's size.
@@ -208,32 +226,33 @@ proc onAnswer*(f: var Retrieval, a: Answer): FetchStep =
   of akRouteLost:
     return FetchStep(kind: skWait, call: c, ms: f.deadlineMs)
   of akError:
-    return f.unavailable(c.what & " failed: " & a.error)
+    return f.unavailable(said(c.what & " failed: " & a.error, a.message))
   of akFailure:
     case a.code
     of fcNotReady:
       return FetchStep(kind: skWait, call: c, ms: f.deadlineMs)
     of fcUnavailable:
       if c.kind == ckStat:
-        return f.unavailable("stat_object answered unavailable")
+        return f.unavailable(said("stat_object answered unavailable", a.detail))
       if f.retries >= MaxReadRetries:
         return f.unavailable(
-          c.what & " answered unavailable " & $(MaxReadRetries + 1) & " times in a row"
+          said(
+            c.what & " answered unavailable " & $(MaxReadRetries + 1) & " times in a row",
+            a.detail,
+          )
         )
       let ms = ReadRetryBackoffMs[f.retries]
       inc f.retries
       return FetchStep(kind: skBackoff, call: c, ms: ms)
     of fcInvalidLength, fcInvalidLocator, fcOutOfRange:
-      var reason = c.what & " answered " & $a.code
-      if a.detail.len > 0:
-        reason.add(": " & a.detail.quoted)
-      return f.unavailable(reason)
+      return f.unavailable(said(c.what & " answered " & $a.code, a.detail))
   of akValue:
     case c.kind
     of ckStat:
       if a.size > uint64(f.maxBytes):
         return f.unavailable(
-          "the object is " & $a.size & " bytes, more than the bound of " & $f.maxBytes
+          "the object is " & $a.size & " bytes, more than the bound of " & $f.maxBytes,
+          ucTooLarge,
         )
       f.size = a.size
       f.sized = true
@@ -259,13 +278,16 @@ proc onWaitExpired*(f: var Retrieval): FetchStep =
   ## A wait of step 4 reached its bound.
   doAssert not f.finished
   f.unavailable(
-    f.pending.what & ": the binding was not usable within " & $f.deadlineMs & " ms"
+    f.pending.what & ": the binding was not usable within " & $f.deadlineMs & " ms",
+    ucUnreachable,
   )
 
 proc onDeadline*(f: var Retrieval): FetchStep =
   ## The outstanding call passed its deadline (step 5).
   doAssert not f.finished
-  f.unavailable(f.pending.what & " passed its deadline of " & $f.deadlineMs & " ms")
+  f.unavailable(
+    f.pending.what & " passed its deadline of " & $f.deadlineMs & " ms", ucLate
+  )
 
 proc resume*(f: var Retrieval): FetchStep =
   ## After a wait or a back-off: the same call again.

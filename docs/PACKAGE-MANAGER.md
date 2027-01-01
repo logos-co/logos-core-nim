@@ -211,7 +211,8 @@ binding's instance with `list_modules` and takes that record's provider.
    route is back, the wait bounded by `read_deadline_ms`.
 5. Anything else ends the retrieval as unavailable: `invalid-locator`, `out-of-range`,
    `invalid-length`, an invocation error, a call past its deadline, or data other than
-   `min(length, size - offset)` bytes. The provider's `detail` is logged as foreign text.
+   `min(length, size - offset)` bytes. What the provider said, a `detail` or the message of an
+   invocation error, goes to the operator's log only, cut to 256 bytes and quoted (G1455).
 6. The bytes are untrusted until verified: the catalog by its pinned digest and decoding, an archive
    by the inspection pass over its spool file (§10; PM l.389, l.397, l.443-444).
 
@@ -302,7 +303,7 @@ This implementation applies the mandatory package-signature and artifact-verific
 
 | Situation | Outcome |
 |---|---|
-| no catalog in use | `package-unavailable` (PM l.1308-1309) |
+| no catalog in use | `package-unavailable` (PM l.1308-1309); the message says whether the configured catalog has not been read yet, could not be read, or was refused (G1455) |
 | a source names no configured binding | the candidate is unavailable; logged once per start |
 | a route not established, or refused | the binding's material is unavailable |
 | `stat_object` answers `unavailable` | the candidate is unavailable, after one call |
@@ -507,7 +508,8 @@ stop reach the operation.
 - **Messages** (PKG-0360) are diagnostic text only, at most 512 bytes, cut at a character boundary.
   They name the request's own fields, the identities and versions the caller named or may observe, and
   a fixed cause. They never name a state directory, `local_path`, binding or storage name, locator,
-  trust content or limit value; those go to the operator's log.
+  trust content or limit value, and never hold a provider's own words (G1455); those go to the
+  operator's log.
 - **Package errors and invocation failures** (PKG-0361, PKG-0362): a package error is an operational
   result, carried in a successful response, and never an authorization decision. What prevents a
   valid response (the admission bound, a damaged installed state, a worker failure, a stop) is

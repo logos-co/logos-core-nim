@@ -207,7 +207,11 @@ proc evaluate(r: var Resolver, id: PackageIdentity): Result[Eval, PackageError] 
     let x = r.inspectSource(source)
     case x.kind
     of ikUnavailable:
-      return err(packageError(pecPackageUnavailable, $id & ": " & x.reason))
+      return err(
+        packageError(
+          pecPackageUnavailable, $id & ": its archive is not available: " & $x.cause
+        )
+      )
     of ikIneligible:
       e.errors.add(x.error)
     of ikEligible:
@@ -582,7 +586,12 @@ proc sourceRoot(
   let x = r.inspectSource(root.source.get)
   case x.kind
   of ikUnavailable:
-    return err(packageError(pecPackageUnavailable, "the root source: " & x.reason))
+    return err(
+      packageError(
+        pecPackageUnavailable,
+        "the root source: its archive is not available: " & $x.cause,
+      )
+    )
   of ikIneligible:
     return err(x.error)
   of ikEligible:

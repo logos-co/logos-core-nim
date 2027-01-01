@@ -517,6 +517,11 @@ suite "the retained check (G448)":
       s.submit(2, install("logos.example"))
       s.w.serve(s.objects, s.calls)
       check s.resultOf(2).errorCode == "artifact-integrity-failed"
+      # [PKG-0360] [IMPL-DECISION G1455] The file's path is the operator's to read.
+      check s.resultOf(2).errorMessage ==
+        "the installed " & $ident("logos.example", "1.0.0") &
+        ": its retained artifact bytes are absent or changed"
+      check s.w.logs.countIt("libalpha.so" in it and dir in it) == 1
       store.close()
     else:
       skip()
@@ -1608,3 +1613,151 @@ when defined(posix) or defined(windows):
         check s.progressOf(1).len == before
         check s.changed == 0
         store.close()
+
+suite "no foreign words and no host path in an answer (G1455; PM §14)":
+  const Foreign = "sentinel /etc/ssl/ca.pem 10.1.2.3"
+
+  proc errorOf(s: Scene, request: uint64): (string, string) =
+    let v = s.resultOf(request)
+    (v.errorCode, v.errorMessage)
+
+  proc inspectSource(s: Scene, name: string): OperationRequest =
+    ## An inspection of a supplied source: the catalog's own one for `name`.
+    OperationRequest(
+      kind: opInspect,
+      root: RootReference(source: Opt.some(entryOf(name, "1.0.0").source)),
+    )
+
+  test "[PKG-0360] [IMPL-DECISION G1455] a provider's words about an archive go to the log, never into the answer":
+    const Codes = [fcInvalidLength, fcInvalidLocator, fcUnavailable, fcOutOfRange]
+    var request = 0'u64
+    var s = scene([(entryOf("app", "1.0.0"), app100)])
+    proc ended(
+        s: var Scene, bySource: bool, about: string, a: Answer, sizedFirst: bool
+    ) =
+      inc request
+      let logged = s.w.logs.len
+      s.submit(
+        request,
+        if bySource:
+          s.inspectSource("app")
+        else:
+          inspect("app"),
+      )
+      if sizedFirst:
+        s.w.handle(answered(s.w.take({cmStat}).call, sized(5)))
+        s.w.handle(answered(s.w.take({cmRead}).call, a))
+      else:
+        s.w.handle(answered(s.w.take({cmStat}).call, a))
+      let (code, msg) = s.errorOf(request)
+      check code == "package-unavailable"
+      check msg.startsWith(about & ": its archive is not available: ")
+      check "sentinel" notin msg
+      check "/etc" notin msg
+      check s.w.logs[logged .. ^1].countIt("\"" & Foreign & "\"" in it) == 1
+
+    for bySource in [false, true]:
+      let about =
+        if bySource:
+          "the root source"
+        else:
+          $ident("app", "1.0.0")
+      for code in Codes:
+        s.ended(bySource, about, failureOf(code, Foreign), sizedFirst = false)
+        if code != fcUnavailable: # asked again after a back-off: below
+          s.ended(bySource, about, failureOf(code, Foreign), sizedFirst = true)
+      # The message of an invocation error is the provider's as well.
+      s.ended(
+        bySource, about, invocationError("MODULE_ERROR", Foreign), sizedFirst = false
+      )
+
+  test "[IMPL-DECISION G1455] a provider's `detail` is cut in the log, and stays on one line":
+    var s = scene([(entryOf("app", "1.0.0"), app100)])
+    let logged = s.w.logs.len
+    s.submit(1, inspect("app"))
+    s.w.handle(
+      answered(
+        s.w.take({cmStat}).call, failureOf(fcUnavailable, "a\nb" & 'x'.repeat(5000))
+      )
+    )
+    let lines = s.w.logs[logged .. ^1].filterIt("answered unavailable" in it)
+    check lines.len == 1
+    check "\"a\\x0Ab" in lines[0]
+    check lines[0].len < 800
+
+  test "[PKG-0360] [IMPL-DECISION G1455] a spool file that cannot be read: its path goes to the log only":
+    var s = scene([(entryOf("app", "1.0.0"), app100)])
+    s.w.holdWork = true
+    s.submit(1, inspect("app"))
+    s.w.serve(s.objects, s.calls)
+    while s.w.work.len > 0 and s.w.work[0].kind != wjOpen:
+      check s.w.runOne()
+    check s.w.work.len == 1
+    for (kind, path) in walkDir(s.w.spoolDir):
+      removeFile(path)
+    s.w.runWork()
+    let (code, msg) = s.errorOf(1)
+    check code == "package-unavailable"
+    check s.w.spoolDir notin msg
+    check msg ==
+      $ident("app", "1.0.0") &
+      ": its archive is not available: it could not be kept on this machine"
+    check s.w.logs.anyIt(s.w.spoolDir in it)
+
+  test "[PKG-0360] [IMPL-DECISION G1455] with no catalog in use the answer says which of the three it is, at every method":
+    const
+      NotYet = "no catalog is in use: the configured catalog has not been read yet"
+      NotRead =
+        "no catalog is in use: the configured catalog could not be read; " &
+        "the Package Manager's log says why"
+      Refused =
+        "no catalog is in use: the configured catalog was refused; " &
+        "the Package Manager's log says why"
+    let reader = Origin(runtime: "node", instance: "reader")
+    var request = 0'u64
+
+    proc said(s: var Scene): seq[string] =
+      ## What `inspect_package`, `list_packages` and a resolution answer.
+      inc request
+      s.submit(request, inspect("app"))
+      result.add(s.errorOf(request)[1])
+      inc request
+      s.w.emit(
+        s.w.e.listPackages(
+          request, reader, Opt.none(string), Opt.none(string), Opt.none(uint16)
+        )
+      )
+      result.add(s.errorOf(request)[1])
+      inc request
+      s.w.emit(s.w.e.resolve(request, pkgRoot("app")))
+      result.add(s.w.replies[^1].outcome.error.msg)
+
+    let doc = catalogBytes([entryOf("app", "1.0.0")])
+    var s = Scene(w: newWorld(doc))
+    s.w.emit(s.w.e.start())
+    check s.said == @[NotYet, NotYet, NotYet]
+    s.w.bringUp()
+    check s.said == @[NotYet, NotYet, NotYet]
+    s.w.handle(answered(s.w.take({cmStat}).call, failureOf(fcUnavailable, Foreign)))
+    check s.said == @[NotRead, NotRead, NotRead]
+    check s.w.logs.countIt("\"" & Foreign & "\"" in it) == 1
+    # It is read after the back-off, and the reason is gone.
+    s.w.handle(fired(s.w.timerFor(AcquireBackoffMs[0])))
+    check s.said == @[NotRead, NotRead, NotRead] # the second read has not ended
+    s.objects = {bytesOf("catalog"): doc}.toTable
+    s.w.serve(s.objects, s.calls)
+    inc request
+    s.w.emit(
+      s.w.e.listPackages(
+        request, reader, Opt.none(string), Opt.none(string), Opt.none(uint16)
+      )
+    )
+    check s.errorOf(request) == ("", "")
+
+    # Another document than the pinned one is refused, for the rest of this start.
+    var t = Scene(w: newWorld(doc))
+    t.w.emit(t.w.e.start())
+    t.w.bringUp()
+    t.objects = {bytesOf("catalog"): bytesOf("another document")}.toTable
+    t.w.serve(t.objects, t.calls)
+    check t.said == @[Refused, Refused, Refused]

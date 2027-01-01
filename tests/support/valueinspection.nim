@@ -25,7 +25,7 @@ type
     of ikIneligible:
       error*: PackageError
     of ikUnavailable:
-      reason*: string
+      cause*: UnavailableCause
 
   ValueInspector* = proc(source: PackageSource, trust: TrustInput): ValueInspection {.
     gcsafe, raises: []
@@ -84,7 +84,7 @@ func matches*(x: Inspection, v: ValueInspection): bool =
   of ikIneligible:
     x.error == v.error
   of ikUnavailable:
-    x.reason == v.reason
+    x.cause == v.cause
 
 func values*(x: Inspection): ValueInspection =
   ## `x` with its contracts decoded back to values: the inverse of `held`.
@@ -106,7 +106,7 @@ func values*(x: Inspection): ValueInspection =
   of ikIneligible:
     result = ValueInspection(kind: ikIneligible, error: x.error)
   of ikUnavailable:
-    result = ValueInspection(kind: ikUnavailable, reason: x.reason)
+    result = ValueInspection(kind: ikUnavailable, cause: x.cause)
 
 func valueUnits*(v: ValueInspection): seq[InputUnit] =
   ## G477's walk as it was over values: the record, each dependency entry followed by the
@@ -123,7 +123,7 @@ func valueUnits*(v: ValueInspection): seq[InputUnit] =
   of ikIneligible:
     result.add((iuRecord, v.error.msg.len))
   of ikUnavailable:
-    result.add((iuRecord, v.reason.len))
+    result.add((iuRecord, 0))
 
 func held*(v: ValueInspection, check = true): Inspection =
   ## `v` as the resolver holds it (`eligibleInspection`), checked against `v` unless `check`
@@ -135,7 +135,7 @@ func held*(v: ValueInspection, check = true): Inspection =
     of ikIneligible:
       Inspection(kind: ikIneligible, error: v.error)
     of ikUnavailable:
-      Inspection(kind: ikUnavailable, reason: v.reason)
+      Inspection(kind: ikUnavailable, cause: v.cause)
   if check:
     doAssert result.matches(v),
       "eligibleInspection holds the values it was given (G482)"

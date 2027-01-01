@@ -95,6 +95,8 @@ type
     kid*: seq[byte]
     key*: PublicKey
     variant*: string
+    failure*: string
+      ## [G1455] why the source could not be read, for the operator's log: it names the file
 
   VerificationCache* = object
     capacity: int
@@ -172,7 +174,7 @@ func estimatedBytes*(x: Inspection): int =
   of ikIneligible:
     result = unitBytes(iuRecord) + x.error.msg.len
   of ikUnavailable:
-    result = unitBytes(iuRecord) + x.reason.len
+    result = unitBytes(iuRecord)
 
 proc judgePackage*(
     source: LgxSource,
@@ -189,7 +191,10 @@ proc judgePackage*(
   let p = inspectLgx(source, trust, platform, limits, pathRules, stop).valueOr:
     if error.code == pecPackageUnavailable:
       return (
-        Opened(inspection: Inspection(kind: ikUnavailable, reason: error.msg)),
+        Opened(
+          inspection: Inspection(kind: ikUnavailable, cause: ucNotKept),
+          failure: error.msg,
+        ),
         Opt.none(LgxPackage),
       )
     return (
