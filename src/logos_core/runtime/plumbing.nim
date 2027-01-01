@@ -1057,7 +1057,9 @@ type
     facts*: SharedFacts
       ## [IMPL] the Capability Authority's attribute source, which the engine
       ## keeps current (8a's `authority/facts.nim`); nil: none. The host owns
-      ## it.
+      ## it, and makes one whenever there is an authority. Without one the authority has
+      ## no signer from the Runtime, so the cached decisions stay when a package's trust
+      ## changes (G1434).
     ordering*: seq[(string, string)]
       ## [SPEC RUNTIME §3.7] accepted lifecycle-ordering constraints as
       ## (prerequisite instance, dependent instance)

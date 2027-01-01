@@ -703,7 +703,7 @@ when defined(windows):
       createDir(folder & "\\b")
       setDacl(folder, "D:P" & mine)
       check protectEndpointBase(folder & "\\b").isOk
-      template defined(letter, target: string, body: untyped) =
+      template withLetter(letter, target: string, body: untyped) =
         check defineDosDeviceW(Raw, newWideCString(letter), newWideCString(target)) != 0
         try:
           body
@@ -720,6 +720,10 @@ when defined(windows):
           check why in r.error.msg
 
       let letter = freeLetter()
+      # The drive's letter may be written small: the definition is compared as it is.
+      let small = folder[0 .. 0].toLowerAscii & folder[1 .. ^1]
+      withLetter(letter, "\\??\\" & small):
+        check checkEndpointBase(letter & "\\b").isOk
       let unknown = "it is not known what " & letter & "\\ stands for"
       # By the device below the drive, which no rule for paths can follow.
       var device: array[512, Utf16Char]
@@ -727,14 +731,14 @@ when defined(windows):
         newWideCString(folder[0 .. 1]), addr device[0], uint32(device.len)
       ) > 0
       let onDevice = $cast[WideCString](addr device[0]) & folder[2 .. ^1]
-      defined(letter, onDevice):
+      withLetter(letter, onDevice):
         refusedAs(letter & "\\b", unknown)
       # By a name that the rules for paths change: they would walk the folder beside it.
       let dotted = base & "\\dotted."
       createDir(base & "\\dotted")
       setDacl(base & "\\dotted", "D:P" & mine)
       check createDirectoryW(newWideCString("\\\\?\\" & dotted), nil) != 0
-      defined(letter, "\\??\\" & dotted):
+      withLetter(letter, "\\??\\" & dotted):
         createDir(letter & "\\b")
         setDacl(letter & "\\", "D:P" & mine)
         setDacl(letter & "\\b", "D:P" & mine)
@@ -744,26 +748,28 @@ when defined(windows):
       # Eight letters in a row are followed, and nine are not.
       var row: seq[string]
       var target = folder
-      for i in 1 .. 9:
-        let next = freeLetter()
-        check defineDosDeviceW(
-          Raw, newWideCString(next), newWideCString("\\??\\" & target)
-        ) != 0
-        row.add(next)
-        target = next & "\\"
-        if i == 8:
-          check checkEndpointBase(next & "\\b").isOk
-        elif i == 9:
-          refusedAs(next & "\\b", "its letter leads through too many others")
-      for i in countdown(row.high, 0):
-        let what =
-          if i == 0:
-            folder
-          else:
-            row[i - 1] & "\\"
-        check defineDosDeviceW(
-          RawRemove, newWideCString(row[i]), newWideCString("\\??\\" & what)
-        ) != 0
+      try:
+        for i in 1 .. 9:
+          let next = freeLetter()
+          check defineDosDeviceW(
+            Raw, newWideCString(next), newWideCString("\\??\\" & target)
+          ) != 0
+          row.add(next)
+          target = next & "\\"
+          if i == 8:
+            check checkEndpointBase(next & "\\b").isOk
+          elif i == 9:
+            refusedAs(next & "\\b", "its letter leads through too many others")
+      finally:
+        for i in countdown(row.high, 0):
+          let what =
+            if i == 0:
+              folder
+            else:
+              row[i - 1] & "\\"
+          check defineDosDeviceW(
+            RawRemove, newWideCString(row[i]), newWideCString("\\??\\" & what)
+          ) != 0
 
     test "[TRN-0353] [IMPL-DECISION G1466] the root of a second drive as Windows formats it is no obstacle; more rights there are":
       let mine = "(A;OICI;FA;;;" & selfSid() & ")"
