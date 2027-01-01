@@ -71,6 +71,19 @@ static size_t lcn_bell_cond_size(void) { return sizeof(pthread_cond_t); }
     LockT = Pthread_mutex
     CondT = Pthread_cond
 
+  # [IMPL-DECISION G1439] A timed wait goes by the monotonic clock, the one that the
+  # deadlines are on. `pthread_cond_timedwait` alone takes a time of the wall clock: set
+  # back by an hour during a wait, that clock would reach the time an hour late.
+  when defined(macosx):
+    proc condWaitRelative(
+      cond: ptr Pthread_cond, mutex: ptr Pthread_mutex, span: ptr Timespec
+    ): cint {.importc: "pthread_cond_timedwait_relative_np", header: "<pthread.h>".}
+
+  else:
+    proc condattrSetClock(
+      attr: ptr Pthread_condattr, clock: ClockId
+    ): cint {.importc: "pthread_condattr_setclock", header: "<pthread.h>".}
+
 proc lockSize(): csize_t {.importc: "lcn_bell_lock_size", nodecl.}
 proc condSize(): csize_t {.importc: "lcn_bell_cond_size", nodecl.}
 
@@ -98,7 +111,14 @@ proc newBell*(): Bell =
     initializeConditionVariable(result.cond)
   else:
     doAssert pthread_mutex_init(result.lock, nil) == 0
-    doAssert pthread_cond_init(result.cond, nil) == 0
+    when defined(macosx):
+      doAssert pthread_cond_init(result.cond, nil) == 0
+    else:
+      var attr: Pthread_condattr
+      doAssert pthread_condattr_init(addr attr) == 0
+      doAssert condattrSetClock(addr attr, CLOCK_MONOTONIC) == 0
+      doAssert pthread_cond_init(result.cond, addr attr) == 0
+      discard pthread_condattr_destroy(addr attr)
 
 proc freeBell*(b: Bell) =
   ## Only once no thread can ring or wait on `b` any more.
@@ -133,20 +153,20 @@ proc waitSlice(b: Bell, ms: int64) =
   when defined(windows):
     discard sleepConditionVariableCS(b.cond, b.lock, uint32(ms))
   else:
-    # [IMPL] An absolute CLOCK_REALTIME time, which every POSIX target accepts;
-    # a clock step only ends this slice early or late, because the caller
-    # measures the deadline on the monotonic clock.
-    var now: Timespec
-    discard clock_gettime(CLOCK_REALTIME, now)
-    var sec = int64(now.tv_sec) + ms div 1000
-    var nsec = int64(now.tv_nsec) + (ms mod 1000) * 1_000_000
+    var at: Timespec
+    when not defined(macosx):
+      discard clock_gettime(CLOCK_MONOTONIC, at)
+    var sec = int64(at.tv_sec) + ms div 1000
+    var nsec = int64(at.tv_nsec) + (ms mod 1000) * 1_000_000
     if nsec >= 1_000_000_000:
       inc sec
       nsec -= 1_000_000_000
-    var at: Timespec
     at.tv_sec = posix.Time(sec)
     at.tv_nsec = typeof(at.tv_nsec)(nsec)
-    discard pthread_cond_timedwait(b.cond, b.lock, addr at)
+    when defined(macosx):
+      discard condWaitRelative(b.cond, b.lock, addr at)
+    else:
+      discard pthread_cond_timedwait(b.cond, b.lock, addr at)
 
 proc wait*(b: Bell, deadline = Opt.none(MonoTime)) =
   ## Returns once `b` has been rung since the previous return, or once

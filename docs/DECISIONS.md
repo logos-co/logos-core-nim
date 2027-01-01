@@ -6577,6 +6577,19 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     `test_stateadmin`: the record of a move that was never decided.
 - **Status:** built 2027-01-01.
 
+### G1439 — The Runtime thread sleeps by the monotonic clock
+- **Kind:** IMPL · **Specs:** none. The same signal wakes the Capability Authority's and the orchestrator's threads.
+- **What was wrong:** on POSIX systems a wait with a deadline was given to the system as a time of the wall clock, in
+  slices of at most a minute. When that clock was set back by an hour during a wait, the thread slept up to an hour
+  longer, unless a message woke it. So deadlines, refreshes and the ends of routes came late. It happens on a machine
+  that starts with a wrong clock and corrects it later. Nothing was let through late, since each use of a decision is
+  checked by itself.
+- **Decision:** the wait goes by the monotonic clock, the one that the deadlines are on: `pthread_condattr_setclock` on
+  Linux and Android, `pthread_cond_timedwait_relative_np` on macOS and iOS. Windows took a span before already.
+- **Tests:** `test_bell`, with a wall clock that is an hour ahead when it is read and right afterwards. The old form
+  waited there until the test rang after 3 s, for a deadline of 0.2 s.
+- **Status:** built 2027-01-01.
+
 ### G1420 — One file says what an app's bridge module needs
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME Appendix A.1, l.4283 (an application's code runs as an admitted
   module instance). **In:** logos-sdk-common, `lcn-common bridge`.
@@ -24836,6 +24849,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1436 | A stopped start has 2 s to end, and a host gets no order before its first messages | IMPL | 10 |
 | G1437 | What is said about a start that a stop has cut, and room for its host's end | IMPL | 10 |
 | G1438 | The guide for a standalone app uses the generated bridge, and its server is a program of its own | IMPL | 6 |
+| G1439 | The Runtime thread sleeps by the monotonic clock | IMPL | 6 |
 | G1450 | When a decision ends on the monotonic clock: one reading, and no end too far | IMPL | 5 |
 | G1451 | `blockchain_module` v4 and its two public interfaces | Owner | 11 |
 | G1452 | What `send_transaction` checks, and what the operator must set | IMPL | 11 |

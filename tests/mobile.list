@@ -8,6 +8,7 @@ ios test_async_lt skip the platform has no unix-stream profile
 android,ios test_audit run
 android,ios test_authority run
 android,ios test_authority_module run
+android,ios test_bell run
 android,ios test_boundary_invariance skip starts logos-module-host, which the host's nim builds, for hosted_dynamic instances a direct-static build refuses (G900)
 android,ios test_bridge_needs run
 android,ios test_bridge_rules run
