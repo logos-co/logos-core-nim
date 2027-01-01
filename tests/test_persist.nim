@@ -2066,10 +2066,13 @@ suite "run.persist: what permits something shares a state write as well (RUNTIME
     let ids = e.createdAll(n)
     setFlushDelayForTests(5)
     var copies: seq[(string, seq[(string, uint64)])]
-    for round in 1 .. 3:
+    # Each round gives one copy at least, and a fast machine no more.
+    var round = 0
+    while round < 3 or copies.len < 9:
+      inc round
       let a = e.hold
       for i, id in ids:
-        a.ask((if round == 2: askStop else: askStart), id)
+        a.ask((if round mod 2 == 0: askStop else: askStart), id)
       e.endPassForTests()
       while true:
         # First what is exposed, then the disk.
@@ -2098,7 +2101,6 @@ suite "run.persist: what permits something shares a state write as well (RUNTIME
         joinThread(t[])
     setFlushDelayForTests(0)
     e.finish()
-    check copies.len >= 4
     for i, (at, exposed) in copies:
       if i mod 4 != 0:
         continue
