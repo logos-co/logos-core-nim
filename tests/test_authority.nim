@@ -3921,7 +3921,8 @@ suite "cap.writer: no decision waits for the disk (G1526)":
       after: int
       active, revoked: seq[string]
       revision: uint64
-      top: uint64 ## a record with this number, or a higher one
+      top: uint64 ## no new record has this number, or a lower one
+      audit: uint64 ## the last record of a consumer but those of Open Admission
 
     proc numbers(e: Env): HashSet[uint64] =
       ## Of the records that an open finds.
@@ -3962,6 +3963,7 @@ suite "cap.writer: no decision waits for the disk (G1526)":
     proc flushed() =
       e.a.flushAudit()
       now.top = max(e.numbers().toSeq)
+      now.audit = e.segments().filterIt(it.admissions == 0)[^1].records[^1].seq
       mark()
 
     proc evaluations(n: int) =
@@ -4039,8 +4041,7 @@ suite "cap.writer: no decision waits for the disk (G1526)":
         c.a.flushAudit()
         let before = c.numbers()
         # The last one is there, or it was let go: it is below the floor.
-        check must.top == 0 or must.top < c.meta().audit_floor or
-          max(before.toSeq) >= must.top
+        check must.top == 0 or must.audit in before or must.audit < c.meta().audit_floor
         check c.evaluate("m-a", @[callM1()]).decisionOf.allowed
         c.reopen(p, limits)
         c.a.flushAudit()

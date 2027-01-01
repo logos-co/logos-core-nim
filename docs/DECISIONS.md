@@ -6405,6 +6405,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_remote_routes` takes 12 MiB out in pieces of 8 KiB, and keeps another queue long, and counts the
   bytes that were moved.
 - **Status:** built 2027-01-01, for `v0.7.0`.
+
 ### G1502 — No pin with another build's root under a live instance
 - **Kind:** IMPL · **Revises** G1038 and one point of G967 · **Specs:** RUNTIME l.3411, l.3483-3490 (a pin selects for
   later creates; an existing instance keeps its selection), l.3723
@@ -9561,6 +9562,8 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   - If the power goes while the document of an expired grant waits, and the clock is set back before the next start,
     that start finds the grant active. `meta.cbor` has the highest time seen, but only as of its own last write.
   - A stop waits for the disk.
+  - A written segment goes for records that may not be on the disk yet. If a policy keeps fewer records than may wait,
+    a crash between the two leaves none. By default 65,536 are kept and 4,096 may wait, so it cannot happen.
 - **Tests:** `test_authority` ("cap.writer") with a disk that stands still: decisions and their records, the bound, the
   strangers' half, an expiry, a policy that waits, a policy whose write fails while a floor is due, a removal that
   fails, one that never succeeds, a queue that is longer than the strangers' half, a floor whose segment is missing, a
