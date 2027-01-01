@@ -1857,6 +1857,69 @@ when defined(posix) or defined(windows):
       waitFor pending.closeWait()
       f.finish()
 
+  suite "run.remote-routes: what waits for a process's channel [IMPL-DECISION G1530]":
+    const Piece = 8 * 1024 # what macOS takes at a time
+
+    proc pattern(at, n: int): seq[byte] =
+      ## `n` bytes of one long sequence, from its byte `at` on.
+      result = newSeq[byte](n)
+      for i in 0 ..< n:
+        result[i] = byte((at + i) mod 251)
+
+    proc take(q: var OutQueue, n, at: int, moved: var int): bool =
+      ## The channel takes `n` bytes, and they are those of the sequence from `at` on. What
+      ## is left was moved when it does not begin where the taken bytes end.
+      let first = q.front
+      let expected = pattern(at, n)
+      result = equalMem(first, unsafeAddr expected[0], n)
+      q.wrote(n)
+      if q.len > 0 and cast[uint](q.front) != cast[uint](first) + uint(n):
+        moved += q.len
+
+    test "[IMPL-DECISION G1530] a long queue that leaves in small pieces copies no more bytes than it has":
+      const Total = 12 * 1024 * 1024
+      var q: OutQueue
+      q.add(pattern(0, Total))
+      var at, moved = 0
+      var right = true
+      while q.len > 0:
+        let n = min(Piece, q.len)
+        right = q.take(n, at, moved) and right
+        at += n
+      check right
+      check at == Total
+      check moved <= Total
+
+    test "[IMPL-DECISION G1530] a queue that is never empty copies no more bytes than it gives, and keeps their order":
+      const
+        Backlog = 1024 * 1024
+        Rounds = 2_000
+      var q: OutQueue
+      q.add(pattern(0, Backlog))
+      var put = Backlog
+      var at, moved = 0
+      var right = true
+      for i in 1 .. Rounds:
+        # As much comes as goes, in frames of other lengths than the pieces.
+        let frame =
+          if i mod 2 == 0:
+            Piece - 100
+          else:
+            Piece + 100
+        q.add(pattern(put, frame))
+        put += frame
+        right = q.take(Piece, at, moved) and right
+        at += Piece
+        right = right and q.len == put - at
+      check right
+      check moved <= at
+      # A process that starts again begins with an empty queue.
+      q.clear()
+      check q.len == 0
+      q.add(pattern(7, 3))
+      check q.take(3, 7, moved)
+      check q.len == 0
+
   suite "run.remote-routes: the supervisor's end [IMPL-DECISION G799]":
     test "[IMPL-DECISION G799] whoever asks the supervisor while it stops, or after, is answered: nobody waits for ever":
       createDir(work / "g799")

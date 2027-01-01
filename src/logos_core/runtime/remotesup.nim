@@ -248,6 +248,12 @@ type
     procId: uint64
     frame: seq[byte]
 
+  OutQueue* = object
+    ## [IMPL-DECISION G1530] The bytes that one process's channel has yet to take, oldest
+    ## first. Exported for the test.
+    bytes: seq[byte]
+    sent: int ## how many of `bytes` are written
+
   ProcState = enum
     psStarting ## spawned, `listening` / `target_ready` not yet answered
     psListening
@@ -271,7 +277,7 @@ type
       winKillSent: bool
     state: ProcState
     reader: FrameReader
-    outq: seq[byte]
+    outq: OutQueue
     waiter: ptr StartReply ## the start waiting for `listening`; nil: none
     deadline: MonoTime ## psStarting: `listening` by then
     killAt: MonoTime ## psStopping: SIGKILL the group then
@@ -299,7 +305,7 @@ type
       winKillSent: bool
     state: ProcState
     reader: FrameReader
-    outq: seq[byte]
+    outq: OutQueue
     waiters: seq[ptr StartReply]
     uses: int
     idleAt: MonoTime
@@ -348,6 +354,34 @@ type
       inproc: InProcSupervisor
 
   RemoteSupervisor* = ptr RemoteSupervisorObj
+
+func len*(q: OutQueue): int =
+  ## What is left to write.
+  q.bytes.len - q.sent
+
+proc add*(q: var OutQueue, frame: openArray[byte]) =
+  q.bytes.add(frame)
+
+proc clear*(q: var OutQueue) =
+  q.bytes.setLen(0)
+  q.sent = 0
+
+proc front*(q: var OutQueue): ptr byte =
+  ## The first of `len` bytes in a row; only while there is one.
+  addr q.bytes[q.sent]
+
+proc wrote*(q: var OutQueue, n: int) =
+  ## [IMPL-DECISION G1530] The channel took `n` more bytes. What is left moves to the
+  ## buffer's beginning only when it is no longer than what was written since the last
+  ## move: all moves together copy no more than is written, however little a system takes
+  ## at a time, and the buffer is at most twice as long as what is left.
+  q.sent += n
+  let left = q.len
+  if left <= q.sent:
+    if left > 0:
+      moveMem(addr q.bytes[0], addr q.bytes[q.sent], left)
+    q.bytes.setLen(left)
+    q.sent = 0
 
 proc freeSharedBuf(b: var SharedBytes, wipeSecret = false) =
   if b.data != nil:
@@ -737,7 +771,7 @@ when defined(posix) or defined(windows):
     inc nextId
     p.id = nextId
     p.reader = newRchReader()
-    p.outq.setLen(0)
+    p.outq.clear()
     p.state = psStarting
     p.deadline = getMonoTime() + times.initDuration(milliseconds = s.startTimeoutMs)
     let snap = LcnRchMessage.decode(s.snapshotBuf.getSharedBytes)
@@ -784,19 +818,19 @@ when defined(posix) or defined(windows):
     ## Writes what is queued; false when the channel failed.
     while p.outq.len > 0 and p.ctl >= 0:
       when defined(posix):
-        let n = posix.write(p.ctl, addr p.outq[0], p.outq.len)
+        let n = posix.write(p.ctl, p.outq.front, p.outq.len)
         if n < 0:
           if errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR:
             return true
           return false
-        p.outq.delete(0 ..< n)
+        p.outq.wrote(n)
       elif defined(windows):
-        let n = sockSend(p.ctl, addr p.outq[0], csize_t(p.outq.len))
+        let n = sockSend(p.ctl, p.outq.front, csize_t(p.outq.len))
         if n < 0:
           if wouldBlock(n):
             return true
           return false
-        p.outq.delete(0 ..< int(n))
+        p.outq.wrote(int(n))
     true
 
   proc handleFrame(s: RemoteSupervisor, p: RemoteProc, body: seq[byte]): bool =
@@ -1129,7 +1163,7 @@ when defined(posix) or defined(windows):
     p.ep = ep
     p.hasEp = true
     p.reader = newRchReader()
-    p.outq.setLen(0)
+    p.outq.clear()
     p.state = psStarting
     p.deadline = getMonoTime() + times.initDuration(milliseconds = s.startTimeoutMs)
     let snap = LcnRchMessage.decode(s.snapshotBuf.getSharedBytes)
@@ -1161,19 +1195,19 @@ when defined(posix) or defined(windows):
   proc flushTarget(p: TargetProc): bool =
     while p.outq.len > 0 and p.ctl >= 0:
       when defined(posix):
-        let n = posix.write(p.ctl, addr p.outq[0], p.outq.len)
+        let n = posix.write(p.ctl, p.outq.front, p.outq.len)
         if n < 0:
           if errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR:
             return true
           return false
-        p.outq.delete(0 ..< n)
+        p.outq.wrote(n)
       elif defined(windows):
-        let n = sockSend(p.ctl, addr p.outq[0], csize_t(p.outq.len))
+        let n = sockSend(p.ctl, p.outq.front, csize_t(p.outq.len))
         if n < 0:
           if wouldBlock(n):
             return true
           return false
-        p.outq.delete(0 ..< int(n))
+        p.outq.wrote(int(n))
     true
 
   proc handleTargetFrame(s: RemoteSupervisor, p: TargetProc, body: seq[byte]): bool =

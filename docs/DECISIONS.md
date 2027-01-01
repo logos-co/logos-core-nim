@@ -6382,6 +6382,23 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   asks for logosd's exit code 0 and for the key holder's count (G410).
 - **Status:** built 2027-01-01, for `v0.7.0`.
 
+### G1530 — A long queue to a remote process does not hold up the others
+- **Kind:** IMPL · **Beside** G411 and G416 · **Specs:** none.
+- **What was wrong:** one thread supervises all `logos_remote` processes. After each write to a process's channel it
+  took the written bytes off the front of that process's queue, which moved the whole rest. macOS takes 8 KiB at a time,
+  so 12 MiB needed 1,536 writes, moved 9 GiB and took 7 s on a fast Mac. The thread did nothing else meanwhile: it gave
+  no signature, so that no handshake ended at any listener, and a stop waited behind the queue until its grace was over,
+  so that the process was killed. An enrolled Runtime can ask for so much at once, and so can many strangers together at
+  a listener with Open Admission. Linux takes megabytes at a time and lost some 30 ms.
+- **Decision:** the queue keeps an index of what is written (`OutQueue`), for listeners and for the processes that dial.
+  What is left moves to the front only when it is no longer than what was written since the last move. So all moves
+  together copy no more than is written, and a queue takes at most twice the room of what is left.
+- **What stays:** the queue itself has no limit, and one turn of the thread writes to a process as long as it takes
+  more.
+- **Tests:** `test_remote_routes` takes 12 MiB out in pieces of 8 KiB, and keeps another queue long, and counts the
+  bytes that were moved.
+- **Status:** built 2027-01-01, for `v0.7.0`.
+
 ### G1420 — One file says what an app's bridge module needs
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME Appendix A.1, l.4283 (an application's code runs as an admitted
   module instance). **In:** logos-sdk-common, `lcn-common bridge`.
@@ -24588,6 +24605,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1499 | A supervisor withdraws a request only while nobody works on the module | IMPL | 6 |
 | G1500 | `logosctl module start` ends with 4 when the module does not run | IMPL | 6 |
 | G1528 | On Windows the Runtime survives a remote process that ends with an error code | IMPL | 6 |
+| G1530 | A long queue to a remote process does not hold up the others | IMPL | 6 |
 
 ---
 
