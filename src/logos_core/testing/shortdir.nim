@@ -59,8 +59,26 @@ proc keepBase(dir: string) =
   if dirExists(dir):
     say("kept for diagnosis: " & dir)
 
+proc mayRaise() {.noinline, raises: [CatchableError].} =
+  discard
+
+proc endErrorMode(e: ref Exception) {.nimcall, tags: [], gcsafe, raises: [].} =
+  ## Runs when an exception that nobody caught ends the program, before the exit
+  ## procedures. With `--exceptions:goto` (orc) they would run as if a call of
+  ## theirs had just raised: the first one that calls something that can raise
+  ## reads an exception that is not there and crashes, and the others never run
+  ## (upstream draft 258). The handler below ends that state: the flag that is
+  ## still set leads to it, though nothing raised.
+  GC_ref(e) # it is printed after this, and the handler drops it
+  try:
+    mayRaise()
+  except Exception:
+    discard
+
 proc registry(): Bases =
   if bases.isNil:
+    if unhandledExceptionHook.isNil:
+      unhandledExceptionHook = endErrorMode
     let b = Bases()
     bases = b
     addExitProc(
