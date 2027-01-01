@@ -114,6 +114,9 @@ type
       ## Admission: until then the route may still end and give `observed` its cause
     held*: bool ## [Rev R5] the handle is returned and not released
     closeSent*: bool ## `cmdClose` was submitted
+    cutAt*: Opt[MonoTime]
+      ## [IMPL-DECISION G1521] when this side closes the connection of an ended route, if
+      ## the provider's has not by then
     connecting*: ReplyChannel ## the materialization, while `lkConnecting`
     calls*: Table[uint64, ReplyChannel] ## synchronous calls, by tag
     asyncs*: Table[uint64, pointer]

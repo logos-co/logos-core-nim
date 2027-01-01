@@ -4179,13 +4179,15 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
     whether the Runtime must end a stopping instance's own calls before destroy (comments document, `3b136443`).
   - **Test:** `test_hosted_routes` S-18b, hosted and direct consumer, a provider that answers its cancellation and one
     that does not.
+  - **The provider's process keeps this bound, so it must run.** When it stands still, the consumer's side ends the
+    connection (G1521).
   - The amended row is on the owner's list for the next approval.
 - **A synchronous route operation has no time limit of its own (2026-12-11, G1071; Fable's ruling,
   `tier5-plans/fable-checks/route-subscribe-no-limit-decision.md`):** while its module runs, a route `call`,
   `subscribe` or `unsubscribe` waits until the provider's result, the route's end, the connection's end, or the
   handle's release by another thread. At the route's end a waiting `subscribe` or `unsubscribe` fails with the route's
   code (NOT_READY for a close, a stop or a shutdown; NOT_AUTHORISED for an authority end), and a `call` gets what the
-  rows above give it (at a consumer's stop, TRANSPORT_ERROR G575's margin before the deadline). A stop closes the
+  rows above give it (at a consumer's stop, TRANSPORT_ERROR inside G575's margin before the deadline). A stop closes the
   stopping instance's routes before `_MODULE_destroy` (RUNTIME l.589), so a destroy that joins such a thread is not
   held by a `subscribe` or an `unsubscribe`, and by a `call` only until that margin. RUNTIME l.3123 leaves the timeout
   policy to the implementation; no bound is added.
@@ -6531,6 +6533,38 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Tests:** `test_runtime_authority` ([IMPL-DECISION G1520]): a start whose decision waits, of an instance that runs or
   does not, with a revision or without, then allowed or refused; the start after that; and a withdrawal.
   `test_remote_facades`: the same for a facade.
+- **Status:** built 2027-01-01.
+
+### G1521 — The consumer's side ends the calls of an ended route when the provider's side does not
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME l.1281, l.3372, l.3661; TRANSPORT l.596; INTERFACE l.1581. Completes
+  G260 and G1071.
+- **What was wrong:** when a route ends because its consumer stops, or closes it, the calls under way may still be
+  answered for a time (G260). The provider's own process counts that time and ends the connection after it. A process
+  that stands still, because it is suspended or its threads hang, ends nothing. So a module that waited inside such a
+  call, and joins that thread in `_MODULE_destroy`, could not be stopped: `stop_module` answered `stopping` at the
+  deadline, and the call stayed until the process went on.
+- **Decision:** the Runtime ends the connection from the consumer's side too, a little later `[IMPL]`. Calls that still
+  wait get TRANSPORT_ERROR, as at every end of a connection (TRANSPORT l.596).
+  - **At a consumer's stop:** in the middle of the margin that the module has left for its destroy, so at most 0.5 s
+    after the provider's side should have ended it.
+  - **After `close_route`,** and when an instance has failed: 0.5 s after the time for the answers.
+  - **When the route was revoked, or its authority is over:** 0.5 s after that. There is no time for answers then: the
+    provider's side is ordered to end the connection at once.
+  - **Not where the provider itself stops, and not at a shutdown:** its process is ended then, and the connection with
+    it.
+  - **Not for a route to another Runtime:** the source side ends those at the margin already (G575), and its handles can
+    share a connection.
+- **A provider that runs notices nothing:** its side is always first.
+- **For a consumer in a Module Host** its Runtime sends the host the new message `link_cut`, and the host closes the
+  connection. So the carrier's digest changes, as with every change of it.
+- **What the module's caller sees** is one answer, the one that it gets today from a provider's side that runs: a
+  waiting call has one reply, and whichever side ends the connection first gives it. The SDKs' route lease passes that
+  TRANSPORT_ERROR on and does not repeat the call. New operations on the handle get the cause of the route's end, as
+  before.
+- **Limits:** a provider in the consumer's own process has no connection that could be ended (G260).
+- **Tests:** `test_hosted_routes` S-18f, S-18g and S-18h: a provider's host that is suspended, with a hosted and a
+  direct consumer, at a stop, after `close_route`, after a revocation and past the authority's end; and after
+  `close_route` a provider that runs, whose answer still comes.
 - **Status:** built 2027-01-01.
 
 ### G1522 — Under Open Admission, an observer waits half a second for the reason of a handle's end
@@ -25061,6 +25095,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1505 | The state of a retired app instance moves into a new one while the Runtime runs | IMPL | 6 |
 | G1506 | A move that is decided but not in place holds up only its own instance | IMPL | 6 |
 | G1520 | A stop ends the start that came before it and still waits | IMPL | 6 |
+| G1521 | The consumer's side ends the calls of an ended route when the provider's side does not | IMPL | 6 |
 | G1522 | Under Open Admission, an observer waits half a second for the reason of a handle's end | IMPL | 6 |
 | G1524 | A purge leaves a record | IMPL | 6 |
 | G1526 | The authority writes on a thread of its own, and no decision waits for an audit record | IMPL | 7 |

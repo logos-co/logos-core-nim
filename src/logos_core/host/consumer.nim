@@ -952,6 +952,18 @@ proc linkEnded*(m: LcnCarrierLinkEnded) =
         l.first = codeOf(m.first)
       scheduleObserverLocked(l)
 
+proc linkCut*(m: LcnCarrierLinkCut) =
+  ## Main thread: [IMPL-DECISION G1521] the connection of a handle whose route has ended
+  ## closes, and what waits on it ends with it (`onClosed`). Such a route is a local one,
+  ## whose handles have a connection each; one that several share is never closed here.
+  withLock cl:
+    let l = findLocked(m.link)
+    if l != nil and l.phase != lpClosed and not l.closeSent and cloop != nil and
+        not hasOtherActiveOnConnLocked(l):
+      l.closeSent = true
+      var cmd = IoCommand(conn: l.ioConn, kind: IoCommandKind.cmdClose)
+      discard loopSubmit(cmd)
+
 proc reportClosed(l: ptr HLink) =
   ## A worker: [Rev R4] the connection's end goes to the Runtime, which
   ## answers with the handle's first terminal cause, or sends it later (G1522).

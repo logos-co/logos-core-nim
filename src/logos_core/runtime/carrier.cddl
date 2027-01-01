@@ -9,7 +9,7 @@
 ;                             hello_refused, sandbox_ack, initialized,
 ;                             init_failed, applied, released, fatal
 ;   lane 1, Runtime Control:  rc_reply, rc_event, async_done, route_ended,
-;                             link_ended, rc_subscription_ended /
+;                             link_ended, link_cut, rc_subscription_ended /
 ;                             rc_call, rc_subscribe, rc_unsubscribe,
 ;                             rc_delivered, rc_connect_remote,
 ;                             rc_release_remote, rc_publish,
@@ -75,6 +75,7 @@ lcn.carrier_message =
   lcn.carrier_async_done /
   lcn.carrier_route_ended /
   lcn.carrier_link_ended /
+  lcn.carrier_link_cut /
   lcn.carrier_rc_subscription_ended /
   lcn.carrier_io_hello /
   lcn.carrier_io_established /
@@ -600,6 +601,14 @@ lcn.carrier_link_ended = {
   kind: "link_ended",
   link: uint64,
   first: uint8,
+}
+
+; [IMPL-DECISION G1521] The route of `link` ended, and the provider's side has
+; not closed the connection in the time it had: the host closes it. The calls
+; that wait on it end TRANSPORT_ERROR.
+lcn.carrier_link_cut = {
+  kind: "link_cut",
+  link: uint64,
 }
 
 ; [SPEC INTERFACE l.1472-1481; DECISIONS G225] The Runtime ended the host's

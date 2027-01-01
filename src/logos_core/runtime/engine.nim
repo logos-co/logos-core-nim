@@ -997,6 +997,7 @@ type
     pubWaits: Table[uint64, PubWait] ## [I90; E2] by `pubTag`
     causeDue: Deque[Link]
       ## [G1522] by `causeUntil`; one that has its cause has none, and goes at the next look
+    cuts: seq[Link] ## [G1521] those with a `cutAt`
     nextPubTag: uint64
     sysTickets: TicketStore[SystemBinding]
       ## [SPEC TRANSPORT §8.1.2; G492; TRN-0331] the live system-service
@@ -2456,6 +2457,7 @@ proc records(st: State): seq[AsyncRec] =
     result.add(a)
 
 proc linksEnded(st: State, r: Route, remoteSrc = false) {.gcsafe.}
+proc closeLink(st: State, l: Link) {.gcsafe.}
 proc keepMaterial(st: State, r: Route, path: string, t: RouteTicket) {.gcsafe.}
 proc linksOfAttemptEnded(st: State, token: string) {.gcsafe.}
 proc endDirect(
@@ -2694,6 +2696,55 @@ proc endRemoteSession(st: State, rs: RemoteSession, why: string, close: bool) =
   else:
     st.diagnose(text)
 
+const CutAfterDrain = initDuration(milliseconds = 500) ## [IMPL-DECISION G1521]
+
+proc cutTime(st: State, r: Route, bound: DrainBound, drained: MonoTime): Opt[MonoTime] =
+  ## [IMPL-DECISION G1521; G260] When the consumer's side of an ended route closes its
+  ## connection itself: after `drained`, the bound of the drain, which the provider's side
+  ## keeps as long as it runs. At a consumer's stop that is half of the margin that its
+  ## module has left. An authority end has no drain, so `drained` is the end itself. None
+  ## where the process of the provider is ended at the bound (its stop, a shutdown).
+  case bound
+  of dbConsumerStop:
+    let margin = inNanoseconds(st.stopDeadlineOf(r.consumer) - drained)
+    Opt.some(drained + initDuration(nanoseconds = max(margin, 0) div 2))
+  of dbFromEnd, dbCleanup, dbNone:
+    Opt.some(drained + CutAfterDrain)
+  of dbProviderStop, dbShutdownGrace:
+    Opt.none(MonoTime)
+
+proc cutLater(st: State, r: Route, bound: DrainBound, drained: MonoTime) =
+  ## [IMPL-DECISION G1521] Not for a route of another Runtime: its source ends its
+  ## connections at the same margin (G575).
+  let at = st.cutTime(r, bound, drained)
+  if r.mode != rmLocalTransport or at.isNone:
+    return
+  for l in st.links.values:
+    if l.route == r.id and l.consumer == r.consumer and not l.remoteSrc and
+        l.state != lkClosed and l.cutAt.isNone:
+      l.cutAt = at
+      st.cuts.add(l)
+
+proc cutLinks(st: State, now: MonoTime) =
+  ## [IMPL-DECISION G1521] The due ones. The calls that wait on such a connection get
+  ## TRANSPORT_ERROR, as at any other end of it (TRANSPORT l.596).
+  if not st.cuts.anyIt(it.cutAt.get <= now):
+    return
+  var due: seq[Link]
+  st.cuts.keepItIf:
+    if it.cutAt.get <= now:
+      due.add(it)
+      false
+    else:
+      true
+  for l in due:
+    if l.state == lkClosed or st.links.getOrDefault(l.conn) != l:
+      continue
+    if not l.hosted:
+      st.closeLink(l)
+    elif l.host != nil:
+      notify(cast[Host](l.host), toMessage(LcnCarrierLinkCut(link: l.conn)))
+
 proc endTransported(st: State, r: Route) =
   ## [plan §2.8 steps 1 and 4; owner batch B 7; G260] A transported route
   ## ended: its tickets are revoked, then each of its sessions is ordered as
@@ -2715,10 +2766,12 @@ proc endTransported(st: State, r: Route) =
         waiting.add(rs)
     for rs in waiting:
       st.endRemoteSession(rs, endOfRoute(r), close = true)
-  if r.sessions.len == 0:
-    return
   let policy = EndPolicies[st.routeEnd(r)]
   let deadline = st.drainDeadline(r, policy.bound)
+  if policy.order != soClose: # that one has no provider's side any more
+    st.cutLater(r, policy.bound, deadline)
+  if r.sessions.len == 0:
+    return
   for conn in r.sessions:
     let s = st.sv.session(conn)
     if s.isNil:
@@ -22494,6 +22547,7 @@ proc checkTransported(st: State, now: MonoTime) =
   st.sv.checkDrains(now)
   while st.causeDue.len > 0 and st.causeDue.peekFirst.causeUntil.get(now) <= now:
     st.causeOver(st.causeDue.popFirst)
+  st.cutLinks(now)
 
 proc nextTransported(st: State): Opt[MonoTime] =
   ## The next of those, on the real monotonic clock.
@@ -22502,6 +22556,9 @@ proc nextTransported(st: State): Opt[MonoTime] =
     let d = st.causeDue.peekFirst.causeUntil.get(getMonoTime())
     if t.isNone or d < t.get:
       t = Opt.some(d)
+  for l in st.cuts:
+    if t.isNone or l.cutAt.get < t.get:
+      t = l.cutAt
   template monoAt(ns: int64): MonoTime =
     getMonoTime() + initDuration(nanoseconds = max(ns - st.monoNow, 0))
 

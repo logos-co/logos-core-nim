@@ -1892,14 +1892,14 @@ when defined(posix) or defined(windows):
     took: Duration ## from the stop's call to its return
     state: int ## the state the stop answered, as `stopReply`
 
-  proc stopWhileWaiting(e: Engine, c: Consumer, n: int): TimedStop =
+  proc stopWhileWaiting(e: Engine, c: Consumer, n: int, seconds = Within): TimedStop =
     ## Stops instance `c` from another thread while the probe's command `n`
-    ## waits; `n`'s answer is awaited for `Within` seconds.
+    ## waits; `n`'s answer is awaited for that long.
     stopReply.store(-2)
     let began = getMonoTime()
     var t: Thread[(Engine, string)]
     createThread(t, stopOn, (e, "c"))
-    result.outcome = c.outcome(n, seconds = Within)
+    result.outcome = c.outcome(n, seconds = seconds)
     joinThread(t)
     result.took = getMonoTime() - began
     result.state = stopReply.load
@@ -2835,6 +2835,157 @@ when defined(posix) or defined(windows):
         check noHostLeft(program)
       else:
         skip()
+
+    test "[IMPL-DECISION G1521] [IMPL-DECISION G260] S-18f a consumer stopped while a thread of its own is inside a synchronous route call, hosted and direct, to a provider whose host stands still: the consumer's side ends the call TRANSPORT_ERROR inside the margin, destroy, which joins that thread, returns, and the stop completes with no cleanup-timeout":
+      ## The provider's side ends such a call at the margin (S-18b), but not
+      ## while its process stands still.
+      when defined(posix):
+        const Deadline = 4 * Slow
+        for hostedConsumer in [true, false]:
+          checkpoint("hosted consumer " & $hostedConsumer)
+          var cfg = hosted()
+          cfg.stopDeadline = initDuration(seconds = Deadline)
+          let dir = cfg.stateOf()
+          var c = cfg.serving()
+          let e = fixtureEngine(cfg)
+          discard e.started(hostedMeter(), "hm")
+          discard e.started(consumerRecord(hostedConsumer), "c")
+          let route = c.establishVia("k")
+          check c.materializeVia(0, route) == Opt.some(ecOk)
+          let n = c.post(readLine(0, 23))
+          check dir.heldAt(1)
+          let pid = e.signalHost("hm", SIGSTOP)
+          check pid > 0
+          let s = e.stopWhileWaiting(c, n, seconds = 2 * Deadline)
+          check codeIn(s.outcome) == Opt.some(ecTransport)
+          check s.state == ord(msUnloaded) # an overrun answers `stopping`
+          check s.took < initDuration(seconds = Deadline)
+          # The provider's side had its time first: not before the margin.
+          check s.took >= initDuration(milliseconds = 1_000 * (Deadline - 1))
+          check not e.diagnostics().anyIt("stop deadline" in it)
+          check c.linesOf("destroyed").len == 1 # it ran to its end
+          if pid > 0:
+            check signalPid(pid, SIGCONT) == 0
+          dir.open()
+          e.finish()
+          check noHostLeft()
+      else:
+        skip() # nothing here stops a process without ending it
+
+    test "[IMPL-DECISION G1521] [IMPL-DECISION G260] S-18g a route closed while a synchronous call waits on it, hosted and direct, to a provider whose host stands still: the call ends TRANSPORT_ERROR once the provider's side had its time, and the consumer goes on; a call to a provider that runs still gets its answer in that time":
+      when defined(posix):
+        const Bound = 2 * Slow
+        for hostedConsumer in [true, false]:
+          checkpoint("hosted consumer " & $hostedConsumer)
+          var cfg = hosted()
+          cfg.stopDeadline = initDuration(seconds = Bound)
+          let dir = cfg.stateOf()
+          var c = cfg.serving()
+          let e = fixtureEngine(cfg)
+          discard e.started(hostedMeter(), "hm")
+          discard e.started(consumerRecord(hostedConsumer), "c")
+          block runs:
+            let route = c.establishVia("k2")
+            check c.materializeVia(1, route) == Opt.some(ecOk)
+            check c.run("aside " & readLine(1, 23)) != "bad"
+            check dir.heldAt(1)
+            check c.closeVia(route) == Opt.some(ecOk)
+            check waitUntil(
+              proc(): bool =
+                fileExists(dir / "cancelled")
+            )
+            dir.open()
+            check readingOf(c.run("aside-end")).isSome
+          for f in ["open", "held", "cancelled"]:
+            removeFile(dir / f)
+          block still:
+            let route = c.establishVia("k1")
+            check c.materializeVia(0, route) == Opt.some(ecOk)
+            check c.run("aside " & readLine(0, 23)) != "bad"
+            check dir.heldAt(1)
+            let pid = e.signalHost("hm", SIGSTOP)
+            check pid > 0
+            let began = getMonoTime()
+            check c.closeVia(route) == Opt.some(ecOk)
+            let line = c.outcome(c.post("aside-end"), seconds = 2 * Bound + Within)
+            let took = getMonoTime() - began
+            check codeIn(line) == Opt.some(ecTransport)
+            check took >= initDuration(seconds = Bound)
+            check took < initDuration(seconds = Bound + Within)
+            # Its handle keeps the route's cause, the first one (INTERFACE l.1460).
+            check codeIn(c.run(readLine(0, 4))) == Opt.some(ecNotReady)
+            if pid > 0:
+              check signalPid(pid, SIGCONT) == 0
+            check waitUntil(
+              proc(): bool =
+                fileExists(dir / "cancelled")
+            )
+            dir.open()
+          e.finish()
+          check noHostLeft()
+      else:
+        skip() # nothing here stops a process without ending it
+
+    test "[RUN-1101] [IMPL-DECISION G1521] S-18h a route revoked, or past its authority, while a synchronous call waits on it, hosted and direct, to a provider whose host stands still: the call ends TRANSPORT_ERROR, and new ones get the authority's code":
+      when defined(posix):
+        for expires in [false, true]:
+          for hostedConsumer in [true, false]:
+            checkpoint("expires " & $expires & ", hosted consumer " & $hostedConsumer)
+            resetFake()
+            var clock = newTestClock()
+            useClock(clock)
+            defer:
+              useClock(systemClock())
+              clock.freeClock()
+            var cfg = hosted(clock = clock)
+            cfg.statics.add(fakeCaRegistration())
+            cfg.authority = Opt.some(
+              AuthorityPolicy(
+                instance: "ca", evaluationDeadline: initDuration(seconds = 60)
+              )
+            )
+            let dir = cfg.stateOf()
+            var c = cfg.serving()
+            let e = fixtureEngine(cfg)
+            discard e.create(fakeCaRecord(), "ca").tryGet
+            check e.start("ca").tryGet.state == msReady
+            discard e.started(hostedMeter(), "hm")
+            discard e.started(consumerRecord(hostedConsumer), "c")
+            setScript(
+              allow("establish-route", validMs = (if expires: 1_000 else: 600_000)),
+              rule(vDeny, "renew-route"),
+            )
+            let route = c.establishVia("k")
+            check c.materializeVia(0, route) == Opt.some(ecOk)
+            check c.run("aside " & readLine(0, 23)) != "bad"
+            check dir.heldAt(1)
+            let pid = e.signalHost("hm", SIGSTOP)
+            check pid > 0
+            let began = getMonoTime()
+            if expires:
+              clock.advance(1_500)
+            else:
+              check c.renewVia("r", route) == Opt.some(ecNotAuthorised)
+            # Each look is a request, after which the Runtime thread checks its deadlines
+            # on the test clock.
+            check waitUntil(
+              proc(): bool =
+                e.routeOf(route).get.state.kind ==
+                  LogosNSRuntimeControlRouteStateKind.Revoked
+            )
+            check codeIn(c.outcome(c.post("aside-end"))) == Opt.some(ecTransport)
+            let took = getMonoTime() - began
+            # The provider's side has its time first.
+            check took >= initDuration(milliseconds = 500)
+            check took < initDuration(seconds = Within)
+            check codeIn(c.run(readLine(0, 4))) == Opt.some(ecNotAuthorised)
+            if pid > 0:
+              check signalPid(pid, SIGCONT) == 0
+            dir.open()
+            e.finish()
+            check noHostLeft()
+      else:
+        skip() # nothing here stops a process without ending it
 
     test "[IMPL-DECISION G1071] S-18e a hosted consumer's route ends after the Runtime admitted its unsubscribe and before the host looked up the subscription: the unsubscribe fails NOT_READY with the route's cause, as a direct handle's does, not INVALID_PARAMS":
       ## The route's end deactivated the subscription; the lookup found none
