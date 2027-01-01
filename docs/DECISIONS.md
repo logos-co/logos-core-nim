@@ -15496,9 +15496,10 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **No host is started or joined for a start that is cancelled before:** the Module Loader looks at the cancellation
   there too. From that look up to `init` it answers CANCELLED for a cancelled start, also where the end of its host is
   what failed. What a host said itself is still named: a refused carrier protocol, a failed sandbox. Before, some of
-  these places answered with a failed realization. The stop ends the same way; the diagnostics now have the line that
-  every cancelled `realize` has. No case pins the answer between the host's start and `init`: P-5i can get it by two
-  paths.
+  these places answered with a failed realization. The stop ends the same way. No case pins the answer between the
+  host's start and `init`: P-5i can get it by two paths.
+- **Such a start is no failed call (2027-01-01):** the diagnostics no longer say "the realize call for X failed with
+  CANCELLED" when a stop asked for it. The Runtime still asks the Loader what was made (LOADER l.630-631).
 - **A member that did not join yet has nothing that could be ended:** its start gives itself up at one of the Loader's
   looks, and the Runtime writes no line of its own about it, as it does for a host of its own that is not started yet.
   In the join it is a member of the shared host already, so beside a neighbour that runs it is left alone too. If that

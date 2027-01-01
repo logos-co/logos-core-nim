@@ -1693,8 +1693,8 @@ else:
         checkpoint diag.join(" | ")
         let m = e.view("m1").get
         check m.state == msUnloaded and m.failure.isNone
-        # Nothing is ended for it: its start gives itself up.
-        check diag == @["the realize call for m1 failed with CANCELLED"]
+        # Nothing is ended for it, and nothing failed: its start gives itself up.
+        check diag.len == 0
         check hostEnds().len == ends
         check not fileExists(cfg.stateRoot.get / "m1" / "inits")
         if beside:

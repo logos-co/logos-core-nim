@@ -607,6 +607,8 @@ type
     ## handler obtains every decision before its first mutation; when one
     ## needs an evaluation the request is parked and its handler runs again
     ## once the evaluations answer, finding the decisions made so far here.
+    ## Whoever makes one the running operation again drops first what does not hold
+    ## any more (`dropStale`, G1434): `decide` itself does not look.
     q: Request
     decided: Table[string, AuthzAnswer]
     reserved: Table[string, string]
@@ -20806,10 +20808,11 @@ proc realized(st: State, a: Attempt, reply: LoaderReply) =
   of lrFailed:
     # [SPEC LOADER l.630-631; RUNTIME l.3655; plan §2.9] An invocation
     # failure is not a Loader error: `get_status` says whether anything was
-    # made.
-    st.diagnose(
-      "the realize call for " & x.id & " failed with " & $reply.invocation.code
-    )
+    # made. [IMPL-DECISION G1437] CANCELLED is what a stop asked for: nothing failed.
+    if not (a.cancelled and reply.invocation.code == ecCancelled):
+      st.diagnose(
+        "the realize call for " & x.id & " failed with " & $reply.invocation.code
+      )
     st.resolve(LoaderCall(kind: lcStatus, inst: x, attempt: a))
   of lrInvalid, lrSucceeded, lrCapabilities, lrNone:
     invalid(

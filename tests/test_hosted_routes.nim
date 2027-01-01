@@ -962,8 +962,7 @@ when defined(posix) or defined(windows):
         check v.state == msUnloaded and v.failure.isNone
         let diag = e.diagnostics().filterIt(" h " in it)
         checkpoint diag.join(" | ")
-        check diag.countIt("the realize call for h failed with CANCELLED" in it) == 1
-        check diag.len == 1 + ord(late)
+        check diag.len == ord(late) # a call that the stop has cut is no failure
         check hostEnds().len == ends
         check not fileExists(dir / "inits")
         check e.start("h").tryGet.state == msReady
@@ -3349,6 +3348,8 @@ when defined(posix) or defined(windows):
       )
       if opened.message != nil:
         checkpoint("connect_remote said: " & $opened.message)
+      # A `require` that fails ends the whole program: no later test of the file runs, and
+      # no `defer`. What an opening gives is used right after it, so going on would crash.
       require ErrorCode(opened.code) == ecOk
       var held: Held
       held.hold.store(true)
