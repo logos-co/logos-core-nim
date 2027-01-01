@@ -6390,6 +6390,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   no signature, so that no handshake ended at any listener, and a stop waited behind the queue until its grace was over,
   so that the process was killed. An enrolled Runtime can ask for so much at once, and so can many strangers together at
   a listener with Open Admission. Linux takes megabytes at a time and lost some 30 ms.
+- **Seen in** G1433's case, once on a slow Mac: the two peers that the listener should refuse got no answer within the
+  10 s of their handshake, so it counted two timeouts and no refusal. No count was lost.
 - **Decision:** the queue keeps an index of what is written (`OutQueue`), for listeners and for the processes that dial.
   What is left moves to the front only when it is no longer than what was written since the last move. So all moves
   together copy no more than is written, and a queue takes at most twice the room of what is left.
