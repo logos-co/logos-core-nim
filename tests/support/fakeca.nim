@@ -62,6 +62,7 @@ type
     vNoValidity ## an allow without `valid_until`
     vHangDeny ## as `vHang`, then denies
     vHangError ## as `vHang`, then the `error` arm
+    vHangLater ## as `vHang`, at a gate of its own: until `releaseLater`
 
   RcNarrow* = object
     ## [I86] One allowed Runtime Control scope: the requested one with these
@@ -137,7 +138,8 @@ var
     ## published in a `policy_changed`
   hangGate: Atomic[bool]
   hangPasses: Atomic[int] ## `vHang` evaluations the closed gate still lets through
-  hanging*: Atomic[int] ## evaluations waiting at the gate
+  laterGate: Atomic[bool]
+  hanging*: Atomic[int] ## evaluations waiting at a gate
   sawCancel*: Atomic[int] ## hung evaluations that saw their invocation cancelled
   inits*: Atomic[int]
   failInit*: Atomic[bool]
@@ -360,6 +362,13 @@ proc hold*(passes = 0) =
 proc release*() =
   hangGate.store(false)
 
+proc holdLater*() =
+  ## `vHangLater` evaluations wait until `releaseLater`.
+  laterGate.store(true)
+
+proc releaseLater*() =
+  laterGate.store(false)
+
 proc tick*(): int =
   ## One step of the order every evaluation is recorded in, for a probe.
   order.fetchAdd(1) + 1
@@ -423,6 +432,7 @@ proc resetFake*() =
   ## A new authority: no script, no records, policy revision 0, the gate open.
   setScript()
   release()
+  releaseLater()
   forget()
   revision.store(0)
   failInit.store(false)
@@ -815,10 +825,11 @@ proc fakeDispatch(
         )
     if r.verdict == vHang and hangGate.load and hangPasses.fetchSub(1) > 0:
       r.verdict = vAllow
-    if r.verdict in {vHang, vHangDeny, vHangError}:
+    if r.verdict in {vHang, vHangDeny, vHangError, vHangLater}:
       hanging += 1
       var seen = false
-      while hangGate.load:
+      let later = r.verdict == vHangLater
+      while (if later: laterGate.load else: hangGate.load):
         if not seen and inv != nil and inv.vtable.isCancelled(inv):
           seen = true
           sawCancel += 1

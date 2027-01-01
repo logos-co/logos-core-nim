@@ -19,6 +19,8 @@ import logos_sdk_common/testing/repopaths
 import ./support/requirelog
 from ../src/logos_core/durable import writesForTests
 import ../src/logos_core/runtime/[dcache, engine]
+from ../src/logos_core/authority/facts import
+  SharedFacts, freeSharedFacts, newSharedFacts
 from ../src/logos_core/runtime/authz import monoEnd, monoIn
 from ../src/logos_core/testing/pmfixture import nil
 import logos_sdk_common/abi/types
@@ -99,11 +101,16 @@ proc startCa(e: Engine, orch: ptr LogosRuntimeControlBinding) =
   check orch.lifecycle("start_module", CaModuleName, Opt.some(Ca)).code == ecOk
   check e.bound
 
-proc ready(meter = true): (Engine, ptr LogosRuntimeControlBinding) =
+proc ready(
+    meter = true, facts: SharedFacts = nil
+): (Engine, ptr LogosRuntimeControlBinding) =
   ## Bootstrapped, the authority bound, the meter ready (started by the host)
-  ## unless `meter` is false.
+  ## unless `meter` is false. `facts`: the attribute source, which a host gives
+  ## its Runtime with an authority.
   fresh()
-  let e = newEngine(caConfig())
+  var cfg = caConfig()
+  cfg.facts = facts
+  let e = newEngine(cfg)
   let orch = e.boot()
   e.startCa(orch)
   if meter:
@@ -1267,20 +1274,40 @@ suite "run.authority: parked operations (CA §8; I75)":
     e.finish()
 
   test "[CAP-0342] [CAP-0343] [IMPL-DECISION G1434] a route among two candidates is not made on the allow for one that ended while the other one was decided":
-    let (e, orch) = ready()
+    let facts = newSharedFacts("")
+    let (e, orch) = ready(facts = facts)
     check e.create(meter(), "meter2").isOk
     check e.start("meter2").tryGet.state == msReady
+    const Package = "logos.meter"
+    let otherSigner =
+      pmfixture.trustBytes(pmfixture.trustOf([pmfixture.anchorOf("other", [Package])]))
     var policy = 0'u64
-    for (noticed, all) in [(false, true), (true, true), (true, false)]:
-      checkpoint (if noticed: "a notice" else: "ran out") &
-        (if all: ", every provider" else: ", one provider")
+    for (how, all) in [
+      ("ran out", true),
+      ("a notice", true),
+      ("a notice", false),
+      ("its signer was withdrawn", true),
+      ("its signer was withdrawn", false),
+      ("its grant ended", true),
+      ("its grant ended", false),
+    ]:
+      checkpoint how & (if all: ", every provider" else: ", one provider")
+      let noticed = how != "ran out"
       let routes = e.routes().len
+      # Both providers' signer: a decision that does not rest on it goes on to count.
+      if how == "its signer was withdrawn":
+        for m in [Meter, "meter2"]:
+          e.setPackageSignerForTests(m, Package, newSeq[byte](pmfixture.PublicKeyBytes))
       forget()
       hold(1) # the first one that comes is allowed at once, the other one waits
       var either = rule(vHang, "establish-route")
       either.validMs = 1000
+      # Only what was decided about the candidates hangs on this grant. So the method's
+      # own decision comes from the cache, and the operation does not run again.
+      if how == "its grant ended":
+        either.grants = @["gc"]
       setScript(either)
-      park(orch, "establish_route", establishReq("two" & $noticed & $all, all = all))
+      park(orch, "establish_route", establishReq("two " & how & $all, all = all))
       check waitHanging()
       check waitUntil(
         proc(): bool =
@@ -1288,7 +1315,14 @@ suite "run.authority: parked operations (CA §8; I75)":
       )
       check count("establish-route") == 2
       setScript(rule(vDeny, "establish-route"))
-      if noticed:
+      if how == "its grant ended":
+        check publish(
+          GrantChangedName,
+          grantChanged("gc", GrantStatusKind.Revoked, Orch, e.runtimeInstanceId),
+        )
+      elif how == "its signer was withdrawn":
+        check e.invalidatePackageTrust(otherSigner).isOk
+      elif noticed:
         inc policy
         check publish(PolicyChangedName, policyChanged(policy - 1, policy))
       else:
@@ -1305,6 +1339,7 @@ suite "run.authority: parked operations (CA §8; I75)":
         check count("establish-route") == 3
         check e.routes().len == routes + 1
     e.finish()
+    freeSharedFacts(facts)
 
   test "[CAP-0342] [CAP-0260] [IMPL-DECISION G1434] two decisions of one operation that never hold together end it as NOT_AUTHORISED, after eight rounds":
     let (e, orch) = ready()
@@ -2341,6 +2376,65 @@ suite "run.authority: route re-authorization (CA l.895-944; S8b-2 interim)":
     check e.diagnostics().anyIt("authority was withdrawn" in it)
     h.release()
     h2.release()
+    e.finish()
+
+  test "[CAP-0342] [CAP-0260] [IMPL-DECISION G1434] a request that waited for a start which it joined, or for its route to be decided again, is not handled on its own decision that ran out meanwhile":
+    let (e, orch) = ready()
+    block: # The start that it joined is refused. It would begin one of its own now.
+      check e.create(client(), "m1").isOk
+      let other = e.client("m2")
+      forget()
+      hold()
+      setScript(rule(vHangDeny, "execute"), allow("rc:start_module", validMs = 1000))
+      park(orch, "start_module", startReq("m1"), slot = 0)
+      check waitHanging()
+      park(other, "start_module", startReq("m1"), slot = 1)
+      check waitUntil(
+        proc(): bool =
+          count("rc:start_module") == 2 and e.evaluationsForTests == 1
+      )
+      setScript(rule(vDeny, "rc:start_module"))
+      clk.advance(1500)
+      release()
+      check parkedCode(0) == ecNotAuthorised
+      check parkedCode(1) == ecNotAuthorised
+      check count("rc:start_module") == 3
+      check count("execute") == 1
+      check e.view("m1").tryGet.state == msUnloaded
+    block: # Its decision came while the route was being decided again.
+      let c = e.client("m3")
+      setScript(allow("establish-route", grants = @["ga"]))
+      let r = c.routeId("k")
+      var h = c.handle(r)
+      forget()
+      hold()
+      holdLater()
+      var call = rule(vHang, "call")
+      call.validMs = 1000
+      setScript(call, rule(vHangLater, "renew-route"))
+      bgDone.store(false)
+      var t: Thread[ptr LogosRouteHandle]
+      createThread(t, background, addr h)
+      check waitHanging()
+      check publish(
+        GrantChangedName,
+        grantChanged("ga", GrantStatusKind.Revoked, "m3", e.runtimeInstanceId),
+      )
+      check waitHanging(2)
+      release()
+      check waitUntil(
+        proc(): bool =
+          hanging.load == 1 and e.evaluationsForTests == 1
+      )
+      check not bgDone.load
+      setScript(rule(vDeny, "call"))
+      clk.advance(1500)
+      releaseLater()
+      joinThread(t)
+      check ErrorCode(bgCode.load) == ecNotAuthorised
+      check count("call") == 2
+      check e.isReady(r)
+      h.release()
     e.finish()
 
 # Routed calls to the authority's methods -------------------------------------------------
