@@ -22845,6 +22845,26 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
 - **Tests:** `tools/ci/plan.py --self-test`, which each run's `plan` job starts with; each Nix job compares its shard count with
   `flake.nix`'s. The 81 jobs of the list before are all in the new one (compared once, 2026-12-28).
 
+### G1468 — A check takes only the files that it reads
+- **Kind:** IMPL · **Specs:** none. **Adds to** G1475: what a change runs again, not which jobs there are.
+- **What was wrong:** every suite and every program was built from the whole tree, its documents too. So one changed
+  line in this file gave all 627 checks and packages new names, and all of them were built and run again.
+- **Decision** (`nix/core.nix`):
+  - **A program** takes the tree without documents, conformance ledgers, Nix files and tests.
+  - **A suite** takes the tree without documents, conformance ledgers, Nix files and the other suites, and its own
+    file over it. Its own text says what else it reads: a suite that it includes (`./test_x`) and a document by its
+    name (`X.md`). Nobody keeps a list.
+  - **A file that is missing makes the check red,** since a build in the sandbox sees nothing else. So a check cannot
+    be green because it read less than before, except a suite that walks through `tests` or `docs` and takes what it
+    finds. None does, and one that is to do so takes the whole tree.
+- **What a changed line runs again on x86_64 Linux,** of 627: in this file 27, in `HOST-CONFIG.md` 67, in
+  `tests/test_events.nim` 48, in `tests/support` 616, in `src` 625.
+- **Not narrowed:** the lints and the spec gates (they read the documents), the builds for phones,
+  `kit-toolchains-isolated`.
+- **Tests:** each of the 111 suites with an orc check on macOS passes `nim check` in a tree of exactly the files that
+  its check gets. What a suite reads while it runs, its check shows.
+- **Status:** built 2027-01-01.
+
 ### G1477 — A live host group takes a module that a change of its definition adds
 - **Kind:** the owner, 2026-12-28 ("Yes, build it") · **Specs:** RUNTIME §5.3 as amended (RUN-A007, RUN-A014, RUN-A015; the
   amendment's Appendix E, D32); §10.2; LOADER §6.1. **Amends** G1300 to G1306 where they keep such a module out of the running host.
@@ -24828,6 +24848,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1464 | On Windows a library loads below any folder name, and a failed load says why | IMPL | 12 |
 | G1465 | A member of a start that had not ended waits for each group's Module Host that still runs | GAP | 10 |
 | G1466 | The delete right on a volume's own root is no obstacle | IMPL | 12 |
+| G1468 | A check takes only the files that it reads | IMPL | 12 |
 | G1473 | On Windows, a library that a thread has registered with stays loaded | IMPL | 12 |
 | G1474 | A stop of a host group can start its `bootstrap_member` again | IMPL | 10 |
 | G1475 | CI runs in levels: every push, nightly, on demand | SCOPE | 12 |

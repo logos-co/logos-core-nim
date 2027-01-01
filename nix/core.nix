@@ -163,7 +163,7 @@ let
     nimDerivation {
       pname = "lcn-member";
       version = coreVersion;
-      src = tree.nimSources;
+      src = programSource;
       nativeBuildInputs = lib.optional isWindows buildP.python3;
       buildPhase =
         if isWindows then
@@ -271,7 +271,7 @@ let
     nimDerivation {
       pname = "liblogos-runtime";
       version = coreVersion;
-      src = tree.nimSources;
+      src = programSource;
       nativeBuildInputs = [ lcnGen ] ++ lib.optional isWindows buildP.python3;
       buildPhase =
         if isWindows then
@@ -368,7 +368,7 @@ let
     nimDerivation {
       pname = "logos-module-host";
       version = coreVersion;
-      src = tree.nimSources;
+      src = programSource;
       nativeBuildInputs = lib.optional isWindows buildP.python3;
       buildPhase =
         if isWindows then
@@ -399,6 +399,64 @@ let
       meta.mainProgram = "logos-module-host";
     };
   testFiles = sdk.lib.testFilesIn tree.root tree.tests;
+  # [IMPL-DECISION G1468] What a build or a suite takes of the tree, so that a change of
+  # something else does not build or run it again. A program takes `programSource`: no document
+  # and no test. A suite takes the tree without the documents, the conformance ledgers, the Nix
+  # files and the suites (`suiteBase`, one path for all of them), and its own files over it
+  # (`suiteOwn`). Nobody keeps a list: a suite's own text says what else it reads, a suite that it
+  # includes ("./test_x") and a document by its name ("X.md"). In the sandbox a file that is
+  # missing makes the check red.
+  # [IMPL] The limit: a suite that walks through `tests` or `docs` would see only its own part.
+  # None does. One that is to do it takes `tree.nimSources`.
+  sourceOf =
+    fileset:
+    lib.fileset.toSource {
+      inherit (tree) root;
+      inherit fileset;
+    };
+  suiteBaseFiles = lib.fileset.difference tree.root (
+    lib.fileset.unions (
+      map (p: lib.fileset.maybeMissing (tree.root + "/${p}")) (
+        [
+          ".github"
+          "README.md"
+          "conformance"
+          "docs"
+          "flake.lock"
+          "flake.nix"
+          "nix"
+        ]
+        ++ testFiles
+      )
+    )
+  );
+  suiteBase = sourceOf suiteBaseFiles;
+  programSource = sourceOf (
+    lib.fileset.difference suiteBaseFiles (lib.fileset.maybeMissing (tree.root + "/${tree.tests}"))
+  );
+  suiteOwn =
+    file:
+    let
+      named = pattern: text: lib.concatLists (lib.filter lib.isList (builtins.split pattern text));
+      textOf = f: builtins.readFile (tree.root + "/${f}");
+      present = lib.filter (f: builtins.pathExists (tree.root + "/${f}"));
+      included = present (
+        map (suite: "${tree.tests}/${suite}.nim") (named "\\./(test_[a-z0-9_]+)" (textOf file))
+      );
+      documents = present (
+        map (name: "docs/${name}") (
+          lib.concatMap (f: named "([A-Z0-9-]+\\.md)" (textOf f)) ([ file ] ++ included)
+        )
+      );
+    in
+    sourceOf (lib.fileset.unions (map (f: tree.root + "/${f}") ([ file ] ++ included ++ documents)));
+  # The attributes of a derivation that unpacks `suiteBase` and the files of these suites.
+  suiteParts = files: {
+    src = suiteBase;
+    postUnpack = lib.concatMapStrings (file: ''
+      cp -r --no-preserve=mode ${suiteOwn file}/. "$sourceRoot/"
+    '') files;
+  };
   # [DECISIONS G670] What spectrace reads of core (nix/sdk.nix's `specTreeOf`): its conformance tree
   # (ledgers, claims, inspection, the owners' pending list), its suites, its sources (its two
   # generated modules, and the code sites the re-pin's list names), its docs (the decision rows the
@@ -443,7 +501,7 @@ let
       logosModuleHost = nimDerivation {
         pname = "logos-module-host";
         version = coreVersion;
-        src = tree.nimSources;
+        src = programSource;
         buildPhase = ''
           runHook preBuild
           nim c -d:release --outdir:build/bin ${tree.src}/logos_module_host.nim
@@ -463,7 +521,7 @@ let
       logosRemote = nimDerivation {
         pname = "logos-remote";
         version = coreVersion;
-        src = tree.nimSources;
+        src = programSource;
         buildPhase = ''
           runHook preBuild
           nim c --mm:orc -d:release --outdir:build/bin ${tree.src}/logos_remote.nim
@@ -479,7 +537,7 @@ let
       lcnPkg = nimDerivation {
         pname = "lcn-pkg";
         version = coreVersion;
-        src = tree.nimSources;
+        src = programSource;
         buildPhase = ''
           runHook preBuild
           nim c -d:release --outdir:build/bin ${tree.src}/lcn_pkg.nim
@@ -496,7 +554,7 @@ let
       lcnAppConfig = nimDerivation {
         pname = "lcn-app-config";
         version = coreVersion;
-        src = tree.nimSources;
+        src = programSource;
         buildPhase = ''
           runHook preBuild
           nim c -d:release -d:lcnCoreRevision=${tree.revision or ""} --outdir:build/bin ${tree.src}/lcn_app_config.nim
@@ -520,7 +578,7 @@ let
         nimDerivation {
           pname = "liblogos-runtime";
           version = coreVersion;
-          src = tree.nimSources;
+          src = programSource;
           buildPhase = ''
             runHook preBuild
             mkdir -p build/lib
@@ -1005,12 +1063,13 @@ let
         # [DECISIONS G1503] Core is compiled with orc only, so no suite has a refc run.
         lib.filterAttrs (name: _: !(lib.hasSuffix "-refc" name)) (t.suiteChecks {
           inherit nimDerivation;
-          src = tree.nimSources;
+          src = suiteBase;
           files = testFiles;
           dlopenSuites = sdk.lib.dlopenSuitesIn tree.root;
           extra =
             file:
-            lib.optionalAttrs (baseNameOf file == "test_remote_tls.nim") {
+            { inherit (suiteParts [ file ]) postUnpack; }
+            // lib.optionalAttrs (baseNameOf file == "test_remote_tls.nim") {
               # The independent TLS peer (DECISIONS G128): test only.
               LCN_TLS_PEER_PYTHON = "${tlsPeerPython}/bin/python3";
               LCN_TLS_PEER_OPENSSL = "${pkgs.openssl.bin}/bin/openssl";
@@ -1095,7 +1154,7 @@ let
         suite:
         lib.nameValuePair "${suite}-kit-refc" (nimDerivation {
           name = "${suite}-kit-refc";
-          src = tree.nimSources;
+          inherit (suiteParts [ "${tree.tests}/${suite}.nim" ]) src postUnpack;
           # `refckit` is imported into each of these libraries and compiles under refc only. The
           # variant's directory (`-sw`) shows that a library was built with the switches at all.
           buildPhase = ''
@@ -1146,11 +1205,15 @@ let
       storageSwitches = "--threads:on --tlsEmulation:off --opt:speed --excessiveStackTrace:on -d:metrics -d:nimTypeNames --styleCheck:usages --styleCheck:error --fieldChecks:on --warningAsError:ProveField:on --legacy:procParamTypeBackendAliases -d:withoutPCRE -d:nimOldCaseObjects -d:chronosHandleException -d:release";
       # logos-delivery d20ee361's library set (`config.nims`, `library/config.nims`).
       deliverySwitches = "--threads:on --deepcopy:on -d:nimOldCaseObjects -d:nimTypeNames -d:metrics";
+      kitParts = suiteParts [
+        "${tree.tests}/test_hosted_routes.nim"
+        "${tree.tests}/test_kit_mixed.nim"
+      ];
       kitToolchains =
         set: switches:
         nimDerivation {
           name = "kit-toolchains-${set}";
-          src = tree.nimSources;
+          inherit (kitParts) src postUnpack;
           buildPhase = ''
             runHook preBuild
             ${prepareSdkKit}
@@ -1224,7 +1287,7 @@ let
           "${name}: core's lock moved ${lib.concatStringsSep ", " (builtins.attrNames moved)}, which ${v.set} locks at core's old revision: the variant needs a fetch for it";
         nimDerivation {
           inherit name;
-          src = tree.nimSources;
+          inherit (kitParts) src postUnpack;
           buildPhase = ''
             runHook preBuild
             fail() { echo "${name}: $*" >&2; exit 1; }
