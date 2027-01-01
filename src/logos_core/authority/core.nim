@@ -812,10 +812,14 @@ proc took(ca: var Ca, d: Done) =
     if ca.metaPending:
       ca.owe()
     else:
-      # A file that could not be removed goes with the next floor. It is below this one,
-      # so an open skips it.
+      # A file that could not be removed goes with a later floor, and last, so that it
+      # keeps none behind it. It is below this one, so an open skips it.
       for _ in 1 ..< d.made:
         ca.removedSegments.delete(0)
+      if not d.isGood:
+        let first = ca.removedSegments[0]
+        ca.removedSegments.delete(0)
+        ca.removedSegments.add(first)
   of okGrant:
     dec ca.grantsOut
     if d.isGood or o.grant notin ca.grants:
@@ -2454,12 +2458,17 @@ proc doReplacePolicy(ca: var Ca, bytes: seq[byte]): Result[uint64, string] =
   ca.policy = p
   ca.revision = previous + 1
   ca.changedAt = now
-  ?ca.addPolicyRecord(now)
-  # [G1526] Nothing else is built from this memory until the answer is there (`await`).
-  let meta = metaWrite(ca.metaDoc)
-  if meta.isErr or not ca.await(meta.get):
+  var written = ca.addPolicyRecord(now)
+  if written.isOk:
+    # [G1526] Nothing else is built from this memory until the answer is there (`await`).
+    let meta = metaWrite(ca.metaDoc)
+    if meta.isErr or not ca.await(meta.get):
+      written = Result[void, string].err(
+        "authority-unavailable: the policy change could not be written"
+      )
+  if written.isErr:
     (ca.policy, ca.revision, ca.changedAt, ca.policyRecords, ca.nextSeq) = saved
-    return err("authority-unavailable: the policy change could not be written")
+    return err(written.error)
   ca.metaPending = false
   ca.sh.revision.store(ca.revision, moRelease)
   ca.emit(
@@ -2663,11 +2672,11 @@ proc open(
     if log[].segments.len > 0:
       log[].segments.peekLast.written = log[].segments.peekLast.records.len
       log[].segments.peekLast.letGo(ca.limits.segmentRecords)
-  ca.nextSeq =
-    if any:
-      maxSeq + 1
-    else:
-      0
+  # Not below a floor: one may name a segment that never came to the disk, and what an
+  # open finds below it counts as gone.
+  ca.nextSeq = max(ca.auditFloor, ca.admissionFloor)
+  if any:
+    ca.nextSeq = max(ca.nextSeq, maxSeq + 1)
   # The policy (§2.5): kept with an equal digest, else the next revision.
   if loaded.meta.isNone:
     ca.revision = 1
@@ -2778,14 +2787,17 @@ proc tryTake(ch: var Channel[Request]): Opt[Request] =
 proc run(ca: var Ca) =
   let sh = ca.sh
   while true:
+    template writes() =
+      # [G1526] Answers before each request, and a flush that is due also while requests
+      # come without a pause: the bounds count what waits for the disk, not for this loop.
+      ca.collect()
+      ca.writeDue()
+
     var worked = true
     while worked:
       worked = false
-      # [G1526] Answers before requests, and a flush that is due also while requests come
-      # without a pause.
-      ca.collect()
-      ca.writeDue()
       while true:
+        writes()
         let q = sh.engineInbox.tryTake()
         if q.isNone:
           break
@@ -2805,6 +2817,7 @@ proc run(ca: var Ca) =
       while left:
         left = false
         for ch in [addr sh.engineInbox, addr sh.moduleInbox]:
+          writes()
           let q = ch[].tryTake()
           if q.isSome:
             ca.handle(q.get)

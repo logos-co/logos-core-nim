@@ -21,6 +21,7 @@ import logos_sdk_common/iface/names
 from ../src/logos_core/runtime/authscopes import evaluateRequest
 from ../src/logos_core/runtime/authz import AuthzAction, AuthzRequest
 from ../src/logos_core/runtime/forwarded import admissionConsumerId
+from ../src/logos_core/durable import noteDiskForTests, notedDiskForTests
 from logos_sdk_common/contracts/rc_types import
   rcDocuments, LogosNSRuntimeControlExecutionSelectionImplementationChoice,
   LogosNSRuntimeControlExecutionSelectionImplementationChoiceKind,
@@ -30,8 +31,8 @@ from logos_sdk_common/contracts/rc_types import
   LogosNSRuntimeControlExecutionSelectionPackageMap,
   LogosNSRuntimeControlExecutionSelectionSignerMap
 import
-  ../src/logos_core/testing/authfixture,
-  ./support/[cafake, permfixture],
+  ../src/logos_core/testing/[authfixture, slowdown],
+  ./support/[cafake, permfixture, powercut],
   logos_sdk/testing/kitbuild
 
 let
@@ -3103,12 +3104,12 @@ proc admissionRule(): LcnApRule =
     ),
   )
 
-proc admit(e: Env, n: int): EvaluateResponse =
+proc admit(a: Authority, n: int): EvaluateResponse =
   ## The evaluation that the `n`th anonymous connection causes.
   var id = newSeq[byte](32)
   for i in 0 ..< 4:
     id[i] = byte((n shr (8 * i)) and 255)
-  e.a.evaluate(
+  a.evaluate(
     systemCaller(),
     EvaluateRequest(
       consumer: toConsumer(AdmissionRef(target_runtime: Rt, admission_id: id)),
@@ -3125,9 +3126,14 @@ proc admit(e: Env, n: int): EvaluateResponse =
     ),
   )
 
+proc admit(e: Env, n: int): EvaluateResponse =
+  e.a.admit(n)
+
 proc segments(e: Env): seq[LcnAsSegment] =
   ## The audit segments on disk, by their first record.
   for name in walkDir(e.dir / AuditDir, relative = true):
+    if name.kind != pcFile:
+      continue
     let data = readFile(e.dir / AuditDir / name.path)
     result.add(decode(LcnAsSegment, data.toOpenArrayByte(0, data.high)).get)
   result.sort(
@@ -3584,6 +3590,18 @@ proc replaceIt(j: ptr PolicyJob) {.thread.} =
       -1
   )
 
+type AdmitJob = object
+  a: Authority
+  n: int
+  allowed: Atomic[bool]
+
+proc admitIt(j: ptr AdmitJob) {.thread.} =
+  let r = j.a.admit(j.n)
+  j.allowed.store(
+    r.kind == LogosNSCapabilityAuthorityEvaluateResponseKind.Map_decision and
+      r.decisionOf.allowed
+  )
+
 var notes: Channel[string]
 notes.open()
 
@@ -3604,6 +3622,8 @@ proc noted(): seq[string] =
 suite "cap.writer: no decision waits for the disk (G1526)":
   teardown:
     holdAuthorityWritesForTests(false)
+    answerAtOnceForTests(false)
+    noteDiskForTests(false)
 
   let selfAudit = inspectRule(anyone(), audit = Opt.some(targetSelf()))
 
@@ -3787,6 +3807,224 @@ suite "cap.writer: no decision waits for the disk (G1526)":
       check e.meta().audit_floor == 1_024
       check e.segments().mapIt(it.first) == @[1_024'u64, 1_536]
       e.close()
+
+  test "[IMPL-DECISION G1526] a queue of requests that is longer than the strangers' half refuses none of them while the disk keeps up":
+    var limits = AuthorityLimits()
+    limits.maxUnwritten = 8
+    var e = open(
+      policyBytes(everythingFor(@["beta"]) & @[admissionRule(), selfAudit]), limits
+    )
+    # A disk that takes no time: what waits is only what the thread did not look at.
+    answerAtOnceForTests(true)
+    gate.store(false)
+    inSink.store(false)
+    e.sink.setHook(blockSink)
+    var holder = ProtectedJob(a: e.a)
+    var th: Thread[ptr ProtectedJob]
+    createThread(th, protectedIssue, addr holder)
+    check eventually(
+      proc(): bool =
+        inSink.load
+    )
+    const Strangers = 12
+    var
+      jobs: array[Strangers, AdmitJob]
+      ths: array[Strangers, Thread[ptr AdmitJob]]
+    for i in 0 ..< Strangers:
+      jobs[i].a = e.a
+      jobs[i].n = i + 1
+      createThread(ths[i], admitIt, addr jobs[i])
+    check eventually(
+      proc(): bool =
+        e.a.queuedRequests.engine == Strangers
+    )
+    gate.store(true)
+    joinThread(th)
+    var allowed = 0
+    for i in 0 ..< Strangers:
+      joinThread(ths[i])
+      if jobs[i].allowed.load:
+        inc allowed
+    check allowed == Strangers
+    e.sink.setHook(nil)
+    e.close()
+
+  test "[IMPL-DECISION G1526] a segment that can never be removed keeps none of the others":
+    var limits = AuthorityLimits()
+    limits.segmentRecords = 512
+    let p = policyBytes(@[alphaCalls(), selfAudit], records = Opt.some(1_024'u64))
+    var e = open(p, limits)
+    proc fill(records: int) =
+      for _ in 1 .. records:
+        doAssert e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+      e.a.flushAudit()
+
+    defer:
+      keepSegmentForTests(-1)
+    keepSegmentForTests(0)
+    fill(1_030)
+    check e.meta().audit_floor == 512
+    for floor in [1_024'u64, 1_536, 2_048]:
+      fill(512)
+      check e.meta().audit_floor == floor
+    # Each removal behind it came at most one floor late.
+    let left = e.segments().mapIt(it.first)
+    checkpoint $left
+    check left[0] == 0 and left[^2 ..^ 1] == @[2_048'u64, 2_560] and left.len <= 4
+    # Once it can go, it does.
+    keepSegmentForTests(-1)
+    fill(1_024)
+    check e.segments()[0].first >= 2_048
+    e.close()
+
+  test "[IMPL-DECISION G1526] a floor may come to the disk before the segment it names: what a process that ended there leaves takes new records, and keeps them":
+    var limits = AuthorityLimits()
+    limits.segmentRecords = 512
+    let p = policyBytes(@[alphaCalls(), selfAudit], records = Opt.some(1_024'u64))
+    var e = open(p, limits)
+    for _ in 1 .. 512:
+      doAssert e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    e.a.flushAudit()
+    # No clock moves, so these wait, and the first segment goes before them.
+    for _ in 1 .. 518:
+      doAssert e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+    check eventually(
+      proc(): bool =
+        e.meta().audit_floor == 512 and e.segments().len == 0
+    )
+    # It writes nothing more, as if it were killed here.
+    e.a.injectWriteFailures(all = true)
+    e.reopen(p, limits)
+    check e.query("m-a").len == 0
+    for records in 1 .. 2:
+      check e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+      e.reopen(p, limits)
+      check e.query("m-a").len == records
+    e.close()
+
+  test "[IMPL-DECISION G1526] [IMPL-DECISION G1435] a power cut at any moment leaves a state that opens, with every answer that was given, and with numbers that no record had":
+    var limits = AuthorityLimits()
+    limits.segmentRecords = 512
+    let
+      rules = everythingFor(@["beta"]) & @[alphaCalls(), admissionRule()]
+      p = policyBytes(rules, records = Opt.some(1_024'u64))
+      q = policyBytes(rules, records = Opt.some(1_025'u64))
+    var e = open(p, limits)
+    closeAuthority(e.a)
+    var disk = loadDisk(e.dir)
+    noteDiskForTests(true)
+    e.a = openTest(e.dir, p, e.facts, e.clock, e.sink.sink, limits, profile = e.profile)
+
+    type Mark = object ## What every image after the first `after` operations has.
+      after: int
+      active, revoked: seq[string]
+      revision: uint64
+      top: uint64 ## a record with this number, or a higher one
+
+    proc numbers(e: Env): HashSet[uint64] =
+      ## Of the records that an open finds.
+      let m = e.meta()
+      for s in e.segments():
+        if s.first < (if s.admissions > 0: m.admission_floor.get(0)
+        else: m.audit_floor):
+          continue
+        for r in s.records:
+          doAssert not result.containsOrIncl(r.seq), "a number twice: " & $r.seq
+      for r in m.policy_records:
+        doAssert not result.containsOrIncl(r.seq), "a number twice: " & $r.seq
+
+    var
+      marks: seq[Mark]
+      now = Mark(revision: 1)
+    proc mark() =
+      now.after = notedDiskForTests().len
+      marks.add(now)
+
+    proc flushed() =
+      e.a.flushAudit()
+      now.top = max(e.numbers().toSeq)
+      mark()
+
+    proc evaluations(n: int) =
+      for _ in 1 .. n:
+        doAssert e.evaluate("m-a", @[callM1()]).decisionOf.allowed
+
+    let g = e.issue("m-b", "m-c", @[callM1()]).grantOf.grant_id
+    now.active = @[g]
+    mark()
+    evaluations(600)
+    for n in 1 .. 20:
+      doAssert e.admit(n).decisionOf.allowed
+    flushed()
+    evaluations(700) # a floor that goes ahead of the segment it names
+    check eventually(
+      proc(): bool =
+        e.meta().audit_floor > 0
+    )
+    let h = e.issue("m-b", "m-c", @[callM1()]).grantOf.grant_id
+    now.active.add(h)
+    mark()
+    discard e.revoke("m-b", g).grantOf
+    now.active = @[h]
+    now.revoked = @[g]
+    mark()
+    flushed()
+    check e.a.replacePolicy(q).isOk
+    now.revision = 2
+    mark()
+    evaluations(600)
+    flushed()
+    let ops = notedDiskForTests()
+    noteDiskForTests(false)
+    e.close()
+
+    var
+      rng = initRand(1526)
+      cuts = 0
+      opened = 0
+    let at = freshDir()
+    for i in 0 .. ops.len:
+      if i > 0:
+        disk.apply(ops[i - 1])
+      var must = Mark(revision: 1)
+      for m in marks:
+        if m.after <= i:
+          must = m
+      for image in disk.images(rng):
+        inc cuts
+        # The thread sanitizer and its like make an open dear.
+        if Slow > 1 and cuts mod 5 != 0:
+          continue
+        inc opened
+        checkpoint "image " & $cuts & ", after " & $i & " of " & $ops.len & " operations"
+        image.putUnder(at)
+        var c = open(p, limits, dir = at)
+        check c.a.policyRevision >= must.revision
+        for id in must.active:
+          # It may be revoked already: the next operations are that.
+          let s = c.get("m-b", id).grantOf.statusKind
+          check s == GrantStatusKind.Active or s == GrantStatusKind.Revoked
+        for id in must.revoked:
+          check c.get("m-b", id).grantOf.statusKind == GrantStatusKind.Revoked
+        # What the next process writes is there for the one after it, with a higher number
+        # than all before it, and only what is below a floor is gone.
+        c.a.flushAudit()
+        let before = c.numbers()
+        check must.top == 0 or max(before.toSeq) >= must.top
+        check c.evaluate("m-a", @[callM1()]).decisionOf.allowed
+        c.reopen(p, limits)
+        c.a.flushAudit()
+        let after = c.numbers()
+        let fresh = (after - before).toSeq
+        check fresh.len == 1
+        check before.len == 0 or fresh[0] > max(before.toSeq)
+        let m = c.meta()
+        for x in before - after:
+          check x < max(m.audit_floor, m.admission_floor.get(0))
+        c.close()
+    echo "  ", cuts, " images, ", opened, " opened, of ", ops.len, " operations"
+    check opened > 50
+    removeDir(at)
 
   test "[IMPL-DECISION G1526] the operator reads once that the disk stands still, and once that it answers again":
     var e = open(policyBytes(@[alphaCalls(), selfAudit]))

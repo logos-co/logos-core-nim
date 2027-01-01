@@ -39,11 +39,22 @@ type
   Writer* = ptr WriterShared
 
 when defined(lcnTestHooks):
-  var held: Atomic[bool]
+  var
+    held, atOnce: Atomic[bool]
+    keptSegment: Atomic[int64] ## + 1; 0: none
 
   proc holdAuthorityWritesForTests*(on: bool) =
     ## A disk that stands still for every authority of this process, while `on`.
     held.store(on)
+
+  proc answerAtOnceForTests*(on: bool) =
+    ## A disk that takes no time: while `on`, whoever looks for an answer finds it there.
+    atOnce.store(on)
+
+  proc keepSegmentForTests*(first: int64) =
+    ## No removal of the segment that begins with the record `first` succeeds, as when
+    ## another program has its file open on Windows; -1: each does.
+    keptSegment.store(first + 1)
 
 proc fails(w: Writer): bool =
   if w.failAll.load > 0:
@@ -71,6 +82,9 @@ proc work(w: ptr WriterShared) {.thread.} =
       when defined(lcnTestHooks):
         while held.load:
           sleep(1)
+        let kept = keptSegment.load
+        if kept > 0 and s == segmentRemoval(uint64(kept - 1)):
+          break
       if w.fails or perform(dir, s).isErr:
         break
       inc done.made
@@ -107,8 +121,11 @@ proc hand*(w: Writer, steps: sink seq[Step]) =
     discard # [IMPL] cannot happen for these value-only messages
 
 proc tryNext*(w: Writer): Opt[Done] =
-  ## The next answer, if it is there. The bell is rung after each.
+  ## The next answer, if it is there. The bell is rung after each. A job is out.
   try:
+    when defined(lcnTestHooks):
+      if atOnce.load:
+        return Opt.some(w.answers.recv())
     let (isThere, d) = w.answers.tryRecv()
     if isThere:
       return Opt.some(d)

@@ -9389,13 +9389,18 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
     goes with the next one. A record that is with the writer still counts as unwritten, so the bound of G376 means what
     it did.
   - **Retention:** one job writes the floors, then removes the files below them. A file that could not be removed goes
-    with the next floor, also after a restart.
+    with the next floor, also after a restart. It is tried last then, so that it holds back none of the others.
+  - **Between two requests** of one turn the authority takes the writer's answers and hands over what is due. So a burst
+    meets a bound only when the disk is behind, and not because nobody looked.
   - **A grant that is issued or revoked, and a new policy,** are on the disk before they count, as before. The authority
     waits for these, and every evaluation with it. While it waits it hands over nothing else. So no `meta.cbor` is made
     from a policy that is not decided yet: if that policy's write failed and the other one did not, the refused policy
     would count after a restart.
   - **A grant whose time is over** is expired in memory at once, and its event goes out. Its document follows without a
     wait.
+- **After a restart** the numbers of new records start above the floors, also where no record that is kept has so high a
+  one. A floor can be on the disk before the segment that it names. Numbers below it would be skipped at the start after
+  that, with their records.
 - **A write that hangs is no failure.** Decisions go on until 4,096 records wait. A crash then loses as many: G376 gives
   that number and no time. There is no limit by time as well, since the bound is what the operator was promised.
 - **Strangers** (Open Admission consumers): once half of the bound is theirs, their evaluations are refused before they
@@ -9410,8 +9415,9 @@ of Track B and its review of the fixes; drafted in `tier5-plans/track-b-rows.md`
   - A stop waits for the disk.
 - **Tests:** `test_authority` ("cap.writer") with a disk that stands still: decisions and their records, the bound, the
   strangers' half, an expiry, a policy that waits, a policy whose write fails while a floor is due, a removal that
-  fails, and the two lines. `test_remote_open_admission`: an admission over three of its decisions, and another
-  consumer. `test_host_authority`: the two lines in the host's diagnostics.
+  fails, one that never succeeds, a queue that is longer than the strangers' half, a floor whose segment is missing, a
+  power cut at any moment, and the two lines. `test_remote_open_admission`: an admission over three of its decisions,
+  and another consumer. `test_host_authority`: the two lines in the host's diagnostics.
 - **Status:** built 2027-01-01.
 
 ---
