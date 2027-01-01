@@ -1242,8 +1242,8 @@ when defined(lcnTestHooks):
     ## [IMPL] A test seam, `LCN_TEST_SERVE=<at>,<file>` (unset: none): when
     ## `serveEndpoint` comes to `at`, it creates `<file>` and waits until
     ## `<file>.go` exists, so that a case can bring an order at that moment (G1432;
-    ## `test_module_host` H-29, H-30). At `fail`, where the outcome of the serve is
-    ## known, true has it fail.
+    ## `test_module_host` H-29, H-30). True has the step fail: at `submit` the loop takes
+    ## no listener, at `fail` it cannot serve it, at `thread` the order thread cannot start.
     let seam = getEnv("LCN_TEST_SERVE")
     if not seam.startsWith(at & ","):
       return false
@@ -1254,7 +1254,7 @@ when defined(lcnTestHooks):
       discard
     while not fileExists(marker & ".go"):
       sleep(5)
-    at == "fail"
+    at in ["submit", "fail", "thread"]
 
 proc notServing() =
   ## Lifecycle thread: the serve failed, and the queue has no reader.
@@ -1332,6 +1332,12 @@ proc serveEndpoint*(
   sv.loop = startTransport(config, loopEvent, cast[pointer](currentMember())).valueOr:
     notServing()
     return err(error)
+  template giveUp(why: string) =
+    ## The loop runs already, and may listen: it ends here, as the serve failed.
+    notServing()
+    closeLoop()
+    return err(why)
+
   var cmd = IoCommand(
     kind: IoCommandKind.cmdServe,
     endpoint: HostEndpoint,
@@ -1340,7 +1346,7 @@ proc serveEndpoint*(
     contract: served.primary,
   )
   if loopSubmit(cmd) != sbOk:
-    return err("the transport loop did not take the listener")
+    giveUp("the transport loop did not take the listener")
   if system.isSome:
     var sys = IoCommand(
       kind: IoCommandKind.cmdServe,
@@ -1353,7 +1359,10 @@ proc serveEndpoint*(
       serveSystem: true,
     )
     if loopSubmit(sys) != sbOk:
-      return err("the transport loop did not take the system-service listener")
+      giveUp("the transport loop did not take the system-service listener")
+  when defined(lcnTestHooks):
+    if serveSeamForTests("submit"):
+      giveUp("the transport loop did not take the listener (a test)")
   var failed = ""
   withLock sv.lock:
     while sv.serve == ssWaiting:
@@ -1366,13 +1375,14 @@ proc serveEndpoint*(
     if serveSeamForTests("fail"):
       failed = "a test asked for it"
   if failed.len > 0 or sv.serve != ssListening:
-    notServing()
-    closeLoop()
-    return err("the listener cannot be served: " & failed)
+    giveUp("the listener cannot be served: " & failed)
+  when defined(lcnTestHooks):
+    if serveSeamForTests("thread"):
+      giveUp("the order thread cannot start (a test)")
   try:
     createThread(sv.submitter, submitMain, currentMember())
   except Exception:
-    return err("the order thread cannot start")
+    giveUp("the order thread cannot start")
   sv.submitterMade = true
   ok()
 

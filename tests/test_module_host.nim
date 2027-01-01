@@ -619,12 +619,13 @@ when defined(posix) or defined(windows):
           check K.lcn_Carrier_released in r.kinds(K.lcn_Carrier_released)
           check r.waitExit() and r.exitedWith == 0
 
-    test "[IMPL-DECISION G1432] H-30 the Runtime ends the endpoint of a module that serves no more: after its start failed, after its serve failed, and right after its release was asked for; each host ends as ever":
+    test "[IMPL-DECISION G1432] H-30 the Runtime ends the endpoint of a module that serves no more: after its start failed, after a step of its serve failed, and right after its release was asked for; nothing listens, and each host ends as ever":
       type K = LcnCarrierMessageKind
       let stopServing = toMessage(LcnCarrierIoStopServing())
-      for why in ["no listener", "no such module", "serve"]:
+      for why in ["no listener", "no such module", "submit", "fail", "thread"]:
         checkpoint why
-        if why == "serve" and hostFormC():
+        let isServe = why in ["submit", "fail", "thread"]
+        if isServe and hostFormC():
           continue # the seam is the plain host's, built with test hooks
         let ep = newEndpoint()
         defer:
@@ -632,11 +633,10 @@ when defined(posix) or defined(windows):
         let marker = work / "serve-fails"
         writeFile(marker & ".go", "")
         var r = startHost(
-          (if why == "serve": moduleHostProgramWithHooks() else: host),
+          (if isServe: moduleHostProgramWithHooks() else: host),
           listener = (if why == "no listener": cint(-1)
           else: ep.listener),
-          env = (if why == "serve": @["LCN_TEST_SERVE=fail," & marker]
-          else: @[]),
+          env = (if isServe: @["LCN_TEST_SERVE=" & why & "," & marker] else: @[]),
         )
         defer:
           r.stop()
@@ -647,6 +647,9 @@ when defined(posix) or defined(windows):
             module = (if why == "no such module": "other_module" else: "meter_module"),
           )
         )
+        if isServe:
+          # The loop is closed before the failure is reported.
+          check not takesConnections(ep.path)
         check r.send(stopServing)
         check not r.waitExit(200) # it waits for the Runtime, which ends it
         r.closeCarrier()

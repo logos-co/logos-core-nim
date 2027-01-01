@@ -15403,13 +15403,16 @@ and `k1-p1-work-review.md`. Nothing here is built in core or logosd.
   the moment between is refused by the Runtime, which has no such endpoint any more.
 - **After a serve that failed** nothing is served again, and the order is noted without effect. After a module has stopped serving,
   what still comes is queued and nobody reads it.
+- **A serve that fails ends its transport loop first (2027-01-01),** whichever step failed. Before, only a listener
+  that could not be served did so. When the loop took no order, or the thread for the orders did not start, the loop
+  ran on and the endpoint still took connections that nobody answered, until the module was released.
 - **Any other order** for a module that serves nothing is an error still: it needs a session. It ends that member (`other`,
   RUN-A011) and no longer the process, unless the module is the only one there.
 - **What changes for a host with one module:** it used to be gone at once. Now its initialization ends first, within the startup and
   stop deadlines, and the module is destroyed and released as after any other start.
 - **Not done here:** other errors of one member still end the process, as when no thread can be started for it.
 - **Tests:** `test_module_host` H-29 (the order at every moment of the start, with one endpoint and with two), H-30 (after a start
-  or a serve that failed, and beside the release), H-31; `test_host_groups` HG-35, HG-36, HG-37.
+  or a serve that failed at each of its steps, and beside the release), H-31; `test_host_groups` HG-35, HG-36, HG-37.
 
 ### G1436 — A stopped start has 2 s to end, and a host gets no order before its first messages
 - **Kind:** IMPL · **Specs** (`513c8faa`): RUNTIME l.574-577, l.628-633, l.1756, l.3915, l.4030-4036; LOADER
