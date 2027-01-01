@@ -6542,8 +6542,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   ended, the observer of the route handle got TRANSPORT_ERROR, and never anything else. To a consumer that looks like a
   bad network, and it tries the same route again.
 - **Decision:** when the connection of a handle under Open Admission closes, and nobody knows why, the observer is not
-  told for at most 500 ms `[IMPL]`. If the route ends in that time, it gets that cause. Else it gets TRANSPORT_ERROR,
-  for good.
+  told for at most 500 ms `[IMPL]`. If the route ends in that time, it gets that cause. If the session's own time
+  passed in the wait, it gets NOT_AUTHORISED, since that is a known end, and a renewal is what helps then. Else it gets
+  TRANSPORT_ERROR, for good.
   - **The cause that the observer gets is the first one that is recorded** (INTERFACE l.1460). Nothing is recorded while
     the Runtime waits. The specs set no time for the report (l.1464-1465).
   - **Nothing else waits.** Calls under way and new operations have TRANSPORT_ERROR at once (RUNTIME l.1274, l.1281).
