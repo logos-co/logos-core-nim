@@ -6567,7 +6567,8 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Limits:** a provider in the consumer's own process has no connection that could be ended (G260).
 - **Tests:** `test_hosted_routes` S-18f, S-18g and S-18h: a provider's host that is suspended, with a hosted and a
   direct consumer, at a stop, after `close_route`, after a revocation and past the authority's end; and after
-  `close_route` a provider that runs, whose answer still comes.
+  `close_route` a provider that runs, whose answer still comes. The three are skipped where a process cannot be
+  suspended: on Windows nothing shows the cut, which is the same code there.
 - **Status:** built 2027-01-01.
 
 ### G1522 — Under Open Admission, an observer waits half a second for the reason of a handle's end
