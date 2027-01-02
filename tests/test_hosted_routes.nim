@@ -25,7 +25,7 @@
 ## with `Slow`.
 
 when defined(posix) or defined(windows):
-  import std/[atomics, monotimes, os, sequtils, strutils, times, typedthreads]
+  import std/[atomics, monotimes, os, sequtils, strutils, tables, times, typedthreads]
   when defined(posix):
     import std/posix except Time
   when defined(windows):
@@ -1890,6 +1890,15 @@ when defined(posix) or defined(windows):
     took: Duration ## from the stop's call to its return
     state: int ## the state the stop answered, as `stopReply`
 
+  proc stopConsumerOn(a: (Engine, ptr Atomic[int])) {.thread.} =
+    let r = a[0].stop("c")
+    a[1][].store(
+      if r.isOk:
+        ord(r.get.state)
+      else:
+        -1
+    )
+
   proc stopWhileWaiting(e: Engine, c: Consumer, n: int, seconds = Within): TimedStop =
     ## Stops instance `c` from another thread while the probe's command `n`
     ## waits; `n`'s answer is awaited for that long.
@@ -2992,6 +3001,66 @@ when defined(posix) or defined(windows):
             dir.open()
           e.finish()
           check noHostLeft()
+      else:
+        skip() # nothing here stops a process without ending it
+
+    test "[IMPL-DECISION G1521] [IMPL-DECISION G260] S-18i a consumer stopped just after its route ended, by its own close_route or by the provider's stop, while a synchronous call still waits on it, hosted and direct, to a provider that stands still or takes its time: the call ends inside the stop's margin, not at the later time that the first end had set, and the stop completes with no cleanup-timeout":
+      when defined(posix):
+        const Deadline = 4 * Slow
+        for closed in [true, false]:
+          for still in [true, false]:
+            for hostedConsumer in [true, false]:
+              checkpoint(
+                "closed " & $closed & ", stands still " & $still & ", hosted consumer " &
+                  $hostedConsumer
+              )
+              var cfg = hosted()
+              cfg.stopDeadline = initDuration(seconds = 3 * Deadline)
+              cfg.stopDeadlines.byInstance["c"] = initDuration(seconds = Deadline)
+              let dir = cfg.stateOf()
+              var c = cfg.serving()
+              let e = fixtureEngine(cfg)
+              discard e.started(hostedMeter(), "hm")
+              discard e.started(consumerRecord(hostedConsumer), "c")
+              let route = c.establishVia("k")
+              check c.materializeVia(0, route) == Opt.some(ecOk)
+              check c.run("aside " & readLine(0, 23)) != "bad"
+              check dir.heldAt(1)
+              let pid = e.signalHost("hm", (if still: SIGSTOP else: cint(0)))
+              check pid > 0
+              var other: Thread[(Engine, string)]
+              # From here calls are answered for three times as long as the stop below has.
+              if closed:
+                check c.closeVia(route) == Opt.some(ecOk)
+              else:
+                createThread(other, stopOn, (e, "hm"))
+                check waitUntil(
+                  proc(): bool =
+                    e.view("hm").tryGet.state == msStopping
+                )
+              let n = c.post("aside-end")
+              check c.outcome(n, seconds = 1) == "none" # the control: it waits
+              let began = getMonoTime()
+              var mine: Thread[(Engine, ptr Atomic[int])]
+              var answer: Atomic[int]
+              createThread(mine, stopConsumerOn, (e, addr answer))
+              check codeIn(c.outcome(n, seconds = 2 * Deadline)) == Opt.some(
+                ecTransport
+              )
+              joinThread(mine)
+              let took = getMonoTime() - began
+              check answer.load == ord(msUnloaded) # an overrun answers `stopping`
+              check took < initDuration(seconds = Deadline)
+              # The provider's side had its time first: not before the margin.
+              check took >= initDuration(milliseconds = 1_000 * (Deadline - 1))
+              check c.linesOf("destroyed").len == 1 # it ran to its end
+              if still:
+                check signalPid(pid, SIGCONT) == 0
+              dir.open()
+              if not closed:
+                joinThread(other)
+              e.finish()
+              check noHostLeft()
       else:
         skip() # nothing here stops a process without ending it
 

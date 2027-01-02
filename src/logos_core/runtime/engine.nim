@@ -2698,6 +2698,10 @@ proc endRemoteSession(st: State, rs: RemoteSession, why: string, close: bool) =
 
 const CutAfterDrain = initDuration(milliseconds = 500) ## [IMPL-DECISION G1521]
 
+func inMargin(drained, deadline: MonoTime): MonoTime =
+  ## [IMPL-DECISION G1521] The middle of the margin between the two (`insideStop`).
+  drained + initDuration(nanoseconds = max(inNanoseconds(deadline - drained), 0) div 2)
+
 proc cutTime(st: State, r: Route, bound: DrainBound, drained: MonoTime): Opt[MonoTime] =
   ## [IMPL-DECISION G1521; G260] When the consumer's side of an ended route closes its
   ## connection itself: after `drained`, the bound of the drain, which the provider's side
@@ -2706,8 +2710,7 @@ proc cutTime(st: State, r: Route, bound: DrainBound, drained: MonoTime): Opt[Mon
   ## where the process of the provider is ended at the bound (its stop, a shutdown).
   case bound
   of dbConsumerStop:
-    let margin = inNanoseconds(st.stopDeadlineOf(r.consumer) - drained)
-    Opt.some(drained + initDuration(nanoseconds = max(margin, 0) div 2))
+    Opt.some(inMargin(drained, st.stopDeadlineOf(r.consumer)))
   of dbFromEnd, dbCleanup, dbNone:
     Opt.some(drained + CutAfterDrain)
   of dbProviderStop, dbShutdownGrace:
@@ -2724,6 +2727,26 @@ proc cutLater(st: State, r: Route, bound: DrainBound, drained: MonoTime) =
         l.state != lkClosed and l.cutAt.isNone:
       l.cutAt = at
       st.cuts.add(l)
+
+proc cutWithStop(st: State, x: Inst) =
+  ## [IMPL-DECISION G1521; G260] `x` stops, with its deadline set. A route that had ended
+  ## before, by `close_route` or with its provider, gave its calls a time that can reach
+  ## beyond that deadline, or none at all. Now they end at the latest as they do where the
+  ## stop itself ends the route.
+  let
+    deadline = x.stopDeadline.get
+    at = inMargin(insideStop(deadline), deadline)
+  for l in st.links.values:
+    if l.consumer != x.id or l.remoteSrc or l.state == lkClosed:
+      continue
+    let r = st.routes.getOrDefault(l.route)
+    if r.isNil or r.mode != rmLocalTransport:
+      continue
+    if l.cutAt.isNone:
+      st.cuts.add(l)
+    elif l.cutAt.get <= at:
+      continue
+    l.cutAt = Opt.some(at)
 
 proc cutLinks(st: State, now: MonoTime) =
   ## [IMPL-DECISION G1521] The due ones. The calls that wait on such a connection get
@@ -8271,6 +8294,7 @@ proc stopInstance(
     # when the instance enters `stopping`; shutdown has its own grace. Its
     # figure is the instance's own (IMPL-DECISION G561).
     x.stopDeadline = Opt.some(st.newStopDeadline(x))
+    st.cutWithStop(x)
   st.limitInit(x)
   if st.shared.remoteSrc != nil and st.shared.remoteSrcHooks.onBeginStop != nil:
     # [DECISIONS G575] Close admission on this consumer's remote Runtime

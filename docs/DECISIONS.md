@@ -6552,13 +6552,18 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   - **At a consumer's stop:** in the middle of the margin that the module has left for its destroy, so at most 0.5 s
     after the provider's side should have ended it.
   - **After `close_route`,** and when an instance has failed: 0.5 s after the time for the answers.
+  - **When the consumer stops after its route has ended,** by `close_route` or because the provider stops or failed: at
+    the latest as at a consumer's stop. The time that the first end gave can reach beyond the stop's deadline. Then a
+    module that had just closed its route, or whose own stop deadline is the shorter one, overran it, also with a
+    provider that runs and takes its time.
   - **When the route was revoked, or its authority is over:** 0.5 s after that. There is no time for answers then: the
     provider's side is ordered to end the connection at once.
   - **Not where the provider itself stops, and not at a shutdown:** its process is ended then, and the connection with
-    it.
+    it. At a shutdown that is the end of the grace, for both sides. A close before it changes nothing for the worse.
   - **Not for a route to another Runtime:** the source side ends those at the margin already (G575), and its handles can
     share a connection.
-- **A provider that runs notices nothing:** its side is always first.
+- **A provider that runs notices nothing:** its side is first, but for a consumer's stop after the route's end. There
+  its call is cancelled when the consumer's side closes the connection.
 - **For a consumer in a Module Host** its Runtime sends the host the new message `link_cut`, and the host closes the
   connection. So the carrier's digest changes, as with every change of it.
 - **What the module's caller sees** is one answer, the one that it gets today from a provider's side that runs: a
@@ -6568,9 +6573,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Limits:** a provider in the consumer's own process has no connection that could be ended (G260).
 - **Tests:** `test_hosted_routes` S-18f, S-18g and S-18h: a provider's host that is suspended, with a hosted and a
   direct consumer, at a stop, after `close_route`, after a revocation and past the authority's end; and after
-  `close_route` a provider that runs, whose answer still comes. The three are skipped where a process cannot be
-  suspended: on Windows nothing shows the cut, which is the same code there.
-- **Status:** built 2027-01-01.
+  `close_route` a provider that runs, whose answer still comes. S-18i: a stop after the route's end. The four are
+  skipped where a process cannot be suspended: on Windows nothing shows the cut, which is the same code there.
+- **Status:** built 2027-01-01; the stop after the route's end 2027-01-02.
 
 ### G1522 — Under Open Admission, an observer waits half a second for the reason of a handle's end
 - **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §7.5 (l.1274-1280), §9.3.9.2 (l.3002, l.3016); INTERFACE §2.5
