@@ -891,6 +891,7 @@ sequenceDiagram
 | [PACKAGE-MANAGER.md](PACKAGE-MANAGER.md) | `logos_package_manager` internals: protected input, pinned catalog, `lcn.storage_fetch` retrieval, verification cache, resumable resolution, spooling, and installed state. |
 | [MOBILE.md](MOBILE.md) | Direct-static embedding guide for Android (API 33+) and iOS (15.0+), mandatory host rules, in-process remote transport, backup exclusions, and module matrix. |
 | [STANDALONE-APP.md](STANDALONE-APP.md) | Step-by-step tutorial on hosting `liblogos_runtime` inside a standalone C++20 application with Rust and C++20 modules and hybrid remote facades. |
+| [STANDALONE-APP-PUBLIC.md](STANDALONE-APP-PUBLIC.md) | Such an application for a provider that is offered to everyone (Open Admission), without a key. Linux and macOS. |
 | [CONFORMANCE.md](CONFORMANCE.md) | `spectrace` requirement ledgers, multi-package claim ownership, and Tier 1–5 conformance verification records. |
 | [SPEC-STATUS.md](SPEC-STATUS.md) | Detailed status ledger across Tiers 1–5, spec re-pins, and resolved/open interims. |
 | [DECISIONS.md](DECISIONS.md) | Numbered architectural and implementation decisions (`D*`, `G*`, `I*`) referenced throughout source code and docs. |

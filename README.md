@@ -58,6 +58,7 @@ nimble --useSystemNim regen
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — comprehensive architecture guide: mental model, subsystem deep dives, Mermaid diagrams, and exact specification traceability across all 12 Logos Core specs.
 - [docs/STANDALONE-APP.md](docs/STANDALONE-APP.md) — step-by-step tutorial on hosting Logos Core inside a standalone C++20 application with Nix, Rust and C++20 modules, and remote Runtimes.
+- [docs/STANDALONE-APP-PUBLIC.md](docs/STANDALONE-APP-PUBLIC.md) — such an application for a provider that is offered to everyone (Open Admission): no key, a module that holds the connection, and what a person sees while the provider is away. Linux and macOS.
 - [docs/SPEC-STATUS.md](docs/SPEC-STATUS.md) — spec status and roadmap.
 - [docs/CONFORMANCE.md](docs/CONFORMANCE.md) — conformance claims and verification.
 - [docs/HOST-CONFIG.md](docs/HOST-CONFIG.md) — host configuration and orchestrator.

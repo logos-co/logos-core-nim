@@ -142,6 +142,7 @@ A Runtime can offer a provider to callers that it does not know: **Open Admissio
 the app there, and the app needs no key ([HOST-CONFIG.md](HOST-CONFIG.md), `remote`). The connection is made by a module
 of the app with `connect_remote`, and never by the bridge: it waits for the network, which a call from an app's window
 must not do. So the app calls its own module over its bridge, and that module uses the provider.
+[STANDALONE-APP-PUBLIC.md](STANDALONE-APP-PUBLIC.md) is such an app, whole.
 
 Two files again, so that nobody types an address or a key twice (DECISIONS G1539, G1542):
 
