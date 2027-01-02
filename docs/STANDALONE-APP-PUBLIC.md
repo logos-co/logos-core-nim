@@ -410,8 +410,8 @@ using cbor::Value;
 using ::logos::client::RelayModuleClient;
 using Bytes = std::vector<std::uint8_t>;
 
-// The id of the app's module in this Runtime. The bridge's is in its file. Both stay the same from one version of the app to
-// the next, unless a contract or a configuration schema changed.
+// The id of the app's module in this Runtime. The bridge's is in its file. Both stay the same from one version of the app
+// to the next, unless a contract or a configuration schema changed.
 constexpr std::string_view kRelay = "relay";
 
 inline Bytes read_bytes(const fs::path& file) {
@@ -451,25 +451,22 @@ inline Value allow(Value subject, std::vector<Value> scopes) {
     return map({{"kind", text("allow")}, {"subject", std::move(subject)}, {"scopes", set(std::move(scopes))}});
 }
 
-// A file that lcn-app-config wrote (APP-BRIDGE.md).
-class Needs {
-public:
-    Needs(const fs::path& file, std::string_view format) : name_(file.string()) {
-        auto read = cbor::decode(read_bytes(file));
-        if (!read) throw std::runtime_error(name_ + " is no CBOR value");
-        root_ = std::move(*read);
-        if (at("format").text_view() != format) throw std::runtime_error(name_ + " is no " + std::string(format));
-    }
-    const Value& at(std::string_view key) const {
-        const Value* value = root_.find(key);
-        if (value == nullptr) throw std::runtime_error(name_ + " has no " + std::string(key));
-        return *value;
-    }
+// What a file that lcn-app-config wrote has at `key`.
+inline const Value& at(const Value& file, std::string_view key) {
+    const Value* value = file.find(key);
+    if (value == nullptr) throw std::runtime_error("a file of lcn-app-config has no " + std::string(key));
+    return *value;
+}
 
-private:
-    std::string name_;
-    Value root_;
-};
+// A file that lcn-app-config wrote (APP-BRIDGE.md).
+inline Value read_needs(const fs::path& file, std::string_view format) {
+    auto read = cbor::decode(read_bytes(file));
+    if (!read) throw std::runtime_error(file.string() + " is no CBOR value");
+    if (at(*read, "format").text_view() != format) {
+        throw std::runtime_error(file.string() + " is no " + std::string(format));
+    }
+    return std::move(*read);
+}
 
 inline Value commitment(std::initializer_list<std::pair<std::string_view, std::span<const std::uint8_t>>> roots) {
     std::vector<cbor::Entry> entries{
@@ -524,9 +521,9 @@ inline std::string runtime_id(const fs::path& base) {
 // `bridge_file`: `lcn-app-config bridge`'s output, a part of the app. `relay_file`: `lcn-app-config remote-module`'s.
 // `state`: a folder of the app's own.
 inline Bytes config(const fs::path& bridge_file, const fs::path& relay_file, const fs::path& state) {
-    const Needs bridge(bridge_file, "logos-core-nim.app-bridge.v1");
-    const Needs relay(relay_file, "logos-core-nim.remote-module.v1");
-    if (bridge.at("core_version").text_view() != relay.at("core_version").text_view()) {
+    const Value bridge = read_needs(bridge_file, "logos-core-nim.app-bridge.v1");
+    const Value relay = read_needs(relay_file, "logos-core-nim.remote-module.v1");
+    if (at(bridge, "core_version").text_view() != at(relay, "core_version").text_view()) {
         throw std::runtime_error("the bridge's rules and the module's are of two versions of logos-core-nim");
     }
     fs::create_directories(state);
@@ -535,8 +532,8 @@ inline Bytes config(const fs::path& bridge_file, const fs::path& relay_file, con
 
     // The bridge's rules and the module's are generated. By hand: the authority's own, and the orchestrator's one rule,
     // which lets it start the three modules.
-    std::vector<Value> rules = bridge.at("rules").items();
-    for (const Value& rule : relay.at("rules").items()) rules.push_back(rule);
+    std::vector<Value> rules = at(bridge, "rules").items();
+    for (const Value& rule : at(relay, "rules").items()) rules.push_back(rule);
     rules.push_back(allow(map({{"modules", texts({"logos_capability_authority"})}}),
                           {map({{"kind", text("provider-access")},
                                 {"contract", text("capability-authority")},
@@ -549,7 +546,7 @@ inline Bytes config(const fs::path& bridge_file, const fs::path& relay_file, con
          map({{"kind", text("module-execution")},
               {"targets", map({{"instances", texts({"ca", kRelay})}})},
               {"actions", texts({"start"})}}),
-         bridge.at("orchestrator_scope")}));
+         at(bridge, "orchestrator_scope")}));
 
     // Every module of this app is compiled into it.
     const auto built_in = [](std::string_view module) {
@@ -561,7 +558,7 @@ inline Bytes config(const fs::path& bridge_file, const fs::path& relay_file, con
     authority.module = "logos_capability_authority";
     authority.instance = "ca";
     start.authority = authority;
-    const Value& own = bridge.at("orchestrator_default");
+    const Value& own = at(bridge, "orchestrator_default");
     start.defaults.emplace();
     for (const auto& [module, instance] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
              {"relay_module", kRelay}, {own.find("module")->text_view(), own.find("instance")->text_view()}}) {
@@ -572,13 +569,13 @@ inline Bytes config(const fs::path& bridge_file, const fs::path& relay_file, con
     }
 
     ::relay_module::Config endpoint;
-    const auto bytes = relay.at("endpoint").data();
+    const auto bytes = at(relay, "endpoint").data();
     endpoint.endpoint.assign(bytes.begin(), bytes.end());
 
     namespace orch_gen = ::logos::sdk::gen::desc_lcn_orchestrator;
     namespace relay_gen = ::logos::sdk::gen::desc_relay_module;
     return cbor::encode(map({
-        {"core_version", bridge.at("core_version")},
+        {"core_version", at(bridge, "core_version")},
         {"runtime", map({{"work_dir", text((base / "work").string())},
                          {"state_root", text((base / "state").string())},
                          {"store_dir", text((base / "store").string())},
@@ -604,7 +601,7 @@ inline Bytes config(const fs::path& bridge_file, const fs::path& relay_file, con
                   {"module", text("logos_capability_authority")},
                   {"implementation", built_in("logos_capability_authority")},
                   {"state_assignment", text("ca")}}),
-             bridge.at("module"),
+             at(bridge, "module"),
              map({{"instance", text(kRelay)},
                   {"module", text("relay_module")},
                   {"implementation", built_in("relay_module")},
@@ -615,7 +612,7 @@ inline Bytes config(const fs::path& bridge_file, const fs::path& relay_file, con
                   {"provisioned_configuration", encoded(endpoint)}}),
          })},
         // No key and no certificate: `in_process` is there and empty.
-        {"remote", map({{"in_process", map({})}, {"snapshot", relay.at("snapshot")}})},
+        {"remote", map({{"in_process", map({})}, {"snapshot", at(relay, "snapshot")}})},
     }));
 }
 
