@@ -655,6 +655,19 @@ when defined(windows):
           if linked.isErr:
             check named & " is a reparse point" in linked.error.msg
           check runCmdOk("subst " & letter & " /D")
+        # So is a link to the root of a volume: through it the letter would pass for a whole
+        # drive, above which nothing is looked at. Nothing leaves that link in the folder.
+        let toRoot = work / "toroot"
+        check makeJunction(toRoot, epBase[0 .. 1] & "\\")
+        try:
+          check runCmdOk("subst " & letter & " " & quoteShell(toRoot))
+          let asRoot = checkEndpointBase(letter & epBase[2 .. ^1])
+          check asRoot.isErr
+          if asRoot.isErr:
+            check letter & "\\ is a reparse point" in asRoot.error.msg
+          check runCmdOk("subst " & letter & " /D")
+        finally:
+          check runCmdOk("cmd /c rmdir " & quoteShell(toRoot)) # the link alone
         # Letters whose folder is gone, the second by way of the first: refused at once.
         let gone = work / "gone"
         createDir(gone)
