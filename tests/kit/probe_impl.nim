@@ -123,7 +123,8 @@ type
     server, aside: Thread[ptr Probe]
     burst: array[16, Thread[ptr Burst]]
     bursts: array[16, Burst]
-    burstCount: int ## only the command thread reads it
+    burstCount: int
+      ## only the command thread reads it, and the destroy after that one ended
     burstReady: Atomic[int]
     routes: array[16, LogosRouteHandle]
     remotes: array[8, LogosRuntimeControlBinding]
@@ -305,6 +306,7 @@ proc startBurst(p: ptr Probe, w: seq[string]): string =
       inc p.burstCount
     "0 "
   except IOError, OSError, ResourceExhaustedError:
+    p.burstReady.store(0) # those that run wait for no other
     "bad"
 
 proc endAside(p: ptr Probe): string =
@@ -562,11 +564,6 @@ proc command(p: ptr Probe, line: string): string =
       return p.endAside()
     of "burst":
       return p.startBurst(w)
-    of "burst-end":
-      for i in 0 ..< p.burstCount:
-        joinThread(p.burst[i])
-      p.burstCount = 0
-      return "0 "
     else:
       return "bad"
   except ValueError, IndexDefect:
@@ -844,6 +841,9 @@ proc probeDestroy(
     p.serving.store(false)
     joinThread(p.server)
     p.served = false
+    for i in 0 ..< p.burstCount:
+      joinThread(p.burst[i])
+    p.burstCount = 0
   var commands: seq[string]
   try:
     commands = readFile(p.dir / "probe.cmd").splitLines
