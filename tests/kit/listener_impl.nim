@@ -28,6 +28,7 @@ import logos_sdk/testing/generated/beacon_module_kit
 import logos_sdk/testing/generated/meter_module_calls
 import logos_sdk/kit/routes
 from logos_sdk_common/base/entry import threadEntered
+import ./notes
 
 type
   Shared = object ## Plain data in shared memory: handlers run on any thread (refc).
@@ -45,13 +46,7 @@ proc dirOf(s: ptr Shared): string =
     copyMem(addr result[0], addr s.dir[0], s.dirLen)
 
 proc note(s: ptr Shared, file, line: string) =
-  var f: File
-  if open(f, s.dirOf / file, fmAppend):
-    try:
-      f.write(line & "\n")
-    except IOError:
-      discard
-    f.close()
+  addNote(s.dirOf, file, line)
 
 proc codeOf[T](r: Result[T, InvocationFailure]): int =
   if r.isOk:

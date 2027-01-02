@@ -34,6 +34,7 @@ when defined(posix) or defined(windows):
   import ../../src/logos_core/runtime/[authz, remotesrc]
   import ../../src/logos_core/testing/slowdown
   import ./fakeca
+  import ../kit/notes
 
   type
     HeldSession* = object
@@ -223,10 +224,7 @@ when defined(posix) or defined(windows):
 
   proc lines(h: HostedHold, file, tag: string): seq[string] =
     ## What a callback of the probe wrote under `tag`.
-    try:
-      readFile(h.dir / file).splitLines.filterIt(it.startsWith(tag & " "))
-    except IOError:
-      @[]
+    notesOf(h.dir, file).filterIt(it.startsWith(tag & " "))
 
   proc answered*(h: HostedHold, name: string, params: openArray[byte]): seq[byte] =
     ## The response to a call over the binding that `established` kept.

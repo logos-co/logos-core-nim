@@ -95,6 +95,7 @@ when defined(posix):
   from std/posix import Pthread, pthread_detach
 import logos_sdk_common/abi/types
 import logos_sdk/codegen/kitrt
+import ./notes
 
 when defined(asan) or defined(tsan) or defined(msan):
   proc sanitizerPrintStackTrace() {.importc: "__sanitizer_print_stack_trace", cdecl.}
@@ -137,12 +138,7 @@ proc dir(p: ptr Probe): string =
 proc note(p: ptr Probe, file, line: string) =
   if p.dirLen == 0:
     return
-  try:
-    let f = open(p.dir / file, fmAppend)
-    f.writeLine(line)
-    f.close()
-  except IOError, OSError:
-    discard
+  addNote(p.dir, file, line)
 
 func hex(p: ptr UncheckedArray[uint8], n: csize_t): string =
   for i in 0 ..< int(n):

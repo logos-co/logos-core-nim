@@ -22,6 +22,7 @@ when defined(posix) or defined(windows):
     import std/osproc
   import unittest2
   import logos_sdk_common/testing/repopaths
+  import ./kit/notes
   import results
   import logos_sdk_common/abi/types
   import logos_sdk_common/iface/outcome
@@ -66,10 +67,7 @@ when defined(posix) or defined(windows):
     writeFile(result / "probe.cmd", commands.join("\n") & "\n")
 
   proc lines(dir, file: string): seq[string] =
-    try:
-      readFile(dir / file).splitLines.filterIt(it.len > 0)
-    except IOError:
-      @[]
+    notesOf(dir, file)
 
   proc initMsg(
       dir: string, module = "probe_module", path = probe, live = false
@@ -118,6 +116,48 @@ when defined(posix) or defined(windows):
     else:
       let st = execShellCmd(command)
       st
+
+  type Noting = object
+    dir: cstring
+    thread: int
+    go: ptr Atomic[bool]
+
+  proc noting(n: Noting) {.thread.} =
+    while not n.go[].load:
+      cpuRelax()
+    addNote($n.dir, "many", "line " & $n.thread)
+
+  suite "host.module: the lines that a test's module writes down (tests/kit/notes.nim)":
+    test "[IMPL] lines of 64 threads at once are all there, in each of 30 rounds":
+      var short: seq[string]
+      for round in 1 .. 30:
+        let dir = stateDir()
+        var
+          go: Atomic[bool]
+          threads: array[64, Thread[Noting]]
+        for i in 0 .. threads.high:
+          createThread(
+            threads[i], noting, Noting(dir: cstring(dir), thread: i, go: addr go)
+          )
+        go.store(true)
+        joinThreads(threads)
+        let want = (0 .. threads.high).toSeq.mapIt("line " & $it)
+        if dir.notesOf("many").sorted != want.sorted:
+          short.add($round & ": " & $dir.notesOf("many").len)
+      check short.len == 0
+
+    test "[IMPL] a line that cannot be written down fails the suite that reads, with its words":
+      let dir = stateDir()
+      addNote(dir, "events", "one")
+      check dir.notesOf("events") == @["one"] and dir.notesOf("inits").len == 0
+      createDir(dir / "inits") # no file of that name can be opened
+      addNote(dir, "inits", "init")
+      var said = ""
+      try:
+        discard dir.notesOf("events")
+      except AssertionDefect as e:
+        said = e.msg
+      check "could not write down: inits [init]: " in said
 
   suite "host.module: startup (plan §2.2)":
     test "[IMPL] H-1 started without a carrier on fd 3, or with fd 3 not a socket: exit 2":

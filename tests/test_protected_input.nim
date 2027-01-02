@@ -11,6 +11,7 @@ when defined(posix):
   import std/[atomics, monotimes, os, sequtils, strutils, tables, times, typedthreads]
   import unittest2
   import logos_sdk_common/testing/repopaths
+  import ./kit/notes
   import
     ../src/logos_core/runtime/[engine, host, host_config, host_config_types, sidetable]
   import logos_sdk_common/abi/[checks, types]
@@ -94,10 +95,7 @@ when defined(posix):
     writeFile(result / "probe.cmd", commands.join("\n") & "\n")
 
   proc lines(dir, file: string): seq[string] =
-    try:
-      readFile(dir / file).splitLines.filterIt(it.len > 0)
-    except IOError:
-      @[]
+    notesOf(dir, file)
 
   proc reservedLeft(dir: string): seq[string] =
     ## The reserved name and its temporary names still in `dir`.

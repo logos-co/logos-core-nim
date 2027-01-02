@@ -18,6 +18,7 @@ when defined(posix):
   import unittest2
   import logos_sdk_common/testing/repopaths
   import ./support/requirelog
+  import ./kit/notes
   import ../src/logos_core/testing/sanitizerenv
   import ../src/logos_core/runtime/engine
   import logos_sdk_common/abi/types
@@ -141,10 +142,7 @@ when defined(posix):
       i += 2
 
   proc linesOf(dir, file: string): seq[string] =
-    try:
-      readFile(dir / file).splitLines.filterIt(it.len > 0)
-    except IOError:
-      @[]
+    notesOf(dir, file)
 
   type Consumer = object ## The probe's command files.
     dir: string

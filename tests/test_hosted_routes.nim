@@ -33,6 +33,7 @@ when defined(posix) or defined(windows):
   import unittest2
   import logos_sdk_common/testing/repopaths
   import ./support/requirelog
+  import ./kit/notes
   import ../src/logos_core/testing/sanitizerenv
   import ../src/logos_core/runtime/[engine, hostsup]
   import logos_sdk_common/abi/types
@@ -1747,10 +1748,7 @@ when defined(posix) or defined(windows):
       ""
 
   proc linesOf(c: Consumer, file: string): seq[string] =
-    try:
-      readFile(c.dir / file).splitLines.filterIt(it.len > 0)
-    except IOError:
-      @[]
+    notesOf(c.dir, file)
 
   proc noted(c: Consumer, file, prefix: string, n = 1, seconds = Answer): bool =
     ## `file` has `n` lines that start with `prefix`.

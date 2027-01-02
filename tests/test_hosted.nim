@@ -23,6 +23,7 @@ when defined(posix) or defined(windows):
     import ../src/logos_core/testing/childbuild
   import unittest2
   import logos_sdk_common/testing/repopaths
+  import ./kit/notes
   import ../src/logos_core/testing/sanitizerenv
   when defined(linux):
     import ../src/logos_core/testing/corelimits
@@ -122,10 +123,7 @@ when defined(posix) or defined(windows):
     cfg.prepareAt("p", commands)
 
   proc lines(dir, file: string): seq[string] =
-    try:
-      readFile(dir / file).splitLines.filterIt(it.len > 0)
-    except IOError:
-      @[]
+    notesOf(dir, file)
 
   func hex(b: openArray[byte]): string =
     for x in b:

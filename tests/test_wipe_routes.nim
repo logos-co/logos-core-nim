@@ -1114,6 +1114,7 @@ when defined(posix):
   import logos_sdk_common/crypto/blake3
   import ../src/logos_core/runtime/hostsup
   import ../src/logos_core/testing/[childbuild, modulehostbuild]
+  import ./kit/notes
   from ./support/trnowner import fastConfig, Ms
   from ../src/logos_core/host/state import ExitWipeAudit
 
@@ -1368,10 +1369,7 @@ when defined(posix):
       ""
 
   proc linesOf(c: Consumer, file: string): seq[string] =
-    try:
-      readFile(c.dir / file).splitLines.filterIt(it.len > 0)
-    except IOError:
-      @[]
+    notesOf(c.dir, file)
 
   proc establishVia(c: var Consumer, e: Engine, instance, key: string): string =
     ## The probe's `establish_route` to `instance`'s vault: its line.

@@ -18,6 +18,7 @@ when defined(posix) or defined(windows):
   import std/[algorithm, atomics, monotimes, os, sequtils, strutils, tables, times]
   import unittest2
   import logos_sdk_common/testing/repopaths
+  import ./kit/notes
   import ../src/logos_core/testing/sanitizerenv
   import ../src/logos_core/runtime/engine
   import ../src/logos_core/runtime/[hostlock, hostsup, settings, store]
@@ -117,10 +118,7 @@ when defined(posix) or defined(windows):
     writeFile(result / "probe.cmd", commands.join("\n") & "\n")
 
   proc lines(dir, file: string): seq[string] =
-    try:
-      readFile(dir / file).splitLines.filterIt(it.len > 0)
-    except IOError:
-      @[]
+    notesOf(dir, file)
 
   func unhex(s: string): seq[byte] =
     var i = 0
