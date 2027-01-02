@@ -36,7 +36,7 @@ import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/hash/hashinput
 import ../runtime/[entryframe, firstfresh, hostio, subend]
 import ../transport/io/api except decodeMessage
-import ./[consumer, endpoint, selected, state, steptrace]
+import ./[consumer, dispatchcount, endpoint, selected, state, steptrace]
 
 # Statuses ------------------------------------------------------------------------------
 
@@ -77,7 +77,8 @@ type
     ch: Channel[seq[byte]]
     lock: Lock
     done: Cond ## signalled when `pending` reaches 0
-    idle, count, max: int
+    counts: DispatchCounts ## [IMPL-DECISION I146, G1543]
+    max: int
     pending: int ## frames posted whose callback has not returned
     threads: array[MaxCompletionWorkers, Thread[ptr Pool]]
     run: proc(f: seq[byte]) {.nimcall, gcsafe, raises: [].}
@@ -213,14 +214,12 @@ proc poolLoop(p: ptr Pool) =
       return
     if f.len == 0:
       return
-    withLock p.lock:
-      dec p.idle
     # [DECISIONS G466] Under test hooks the first frame to each module callback
     # runs on a new thread.
     var a = FrameArgs(p: p, f: addr f)
     firstOnFreshThread(frameKey(f), runFrameAt, addr a, markHostThread)
     withLock p.lock:
-      inc p.idle
+      discard p.counts.finished()
       dec p.pending
       if p.pending == 0:
         broadcast(p.done)
@@ -242,16 +241,14 @@ proc newPool(
 
 proc post(p: ptr Pool, f: seq[byte]) =
   ## Main thread: one callback frame; the pool grows while every worker is busy.
-  var grow = false
+  ## [IMPL-DECISION G1543] A worker counts as busy from the post on.
+  var claim: tuple[kind: DispatchClaim, index: int]
   withLock p.lock:
     inc p.pending
-    if p.idle == 0 and p.count < p.max:
-      grow = true
-      inc p.count
-      inc p.idle
-  if grow:
+    claim = p.counts.claim(p.max)
+  if claim.kind == dcGrow:
     try:
-      createThread(p.threads[p.count - 1], poolMain, p)
+      createThread(p.threads[claim.index], poolMain, p)
     except Exception:
       carrierLost("a callback worker cannot start")
   try:
@@ -267,7 +264,7 @@ proc awaitIdle(p: ptr Pool) =
 proc stopPool(p: ptr Pool) =
   var n: int
   withLock p.lock:
-    n = p.count
+    n = p.counts.count
   for _ in 0 ..< n:
     try:
       p.ch.send(@[])

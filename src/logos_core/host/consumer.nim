@@ -76,7 +76,7 @@ import ../transport/io/sock
 import
   ../runtime/[callcheck, entryframe, firstfresh, hostio, subend],
   logos_sdk_common/contracts/rc_types
-import ./[state, steptrace]
+import ./[dispatchcount, state, steptrace]
 
 const
   MaxWorkers = 16 ## [IMPL] consumer handlers, observers and completions at once
@@ -282,7 +282,8 @@ type
     ch: Channel[Job]
     lock: Lock
     done: Cond
-    idle, count, pending: int
+    counts: DispatchCounts ## [IMPL-DECISION I146, G1543]
+    pending: int ## jobs posted and not ended
     threads: array[MaxWorkers, Thread[Member]]
 
   EarlyEnd = object
@@ -522,33 +523,27 @@ proc workerMain(m: Member) {.thread.} =
       break
     if j.kind == jkQuit:
       break
-    withLock workers.lock:
-      dec workers.idle
     # [DECISIONS G466] Under test hooks the first job to each module callback
     # runs on a new thread.
     var a = JobAt(member: m, job: addr j)
     firstOnFreshThread(jobKey(j), runJobAt, addr a, markHostThread)
     withLock workers.lock:
-      inc workers.idle
+      discard workers.counts.finished()
       dec workers.pending
       if workers.pending == 0:
         broadcast(workers.done)
   releasePerThread()
 
 proc post(j: Job) =
-  ## Any thread: one job; the pool grows while every worker is busy.
-  var grow = false
-  var slot = 0
+  ## Any thread: one job; the pool grows while every worker is busy. [IMPL-DECISION G1543]
+  ## A worker counts as busy from the post on, not only once it has taken the job.
+  var claim: tuple[kind: DispatchClaim, index: int]
   withLock workers.lock:
     inc workers.pending
-    if workers.idle == 0 and workers.count < MaxWorkers:
-      grow = true
-      slot = workers.count
-      inc workers.count
-      inc workers.idle
-  if grow:
+    claim = workers.counts.claim(MaxWorkers)
+  if claim.kind == dcGrow:
     try:
-      createThread(workers.threads[slot], workerMain, currentMember())
+      createThread(workers.threads[claim.index], workerMain, currentMember())
     except Exception:
       carrierLost("a consumer worker cannot start")
   try:
@@ -2745,7 +2740,7 @@ proc stopConsumer*() =
   awaitConsumer()
   var n: int
   withLock workers.lock:
-    n = workers.count
+    n = workers.counts.count
   for _ in 0 ..< n:
     try:
       workers.ch.send(Job(kind: jkQuit))

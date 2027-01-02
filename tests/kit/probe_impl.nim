@@ -106,15 +106,23 @@ type
     text: array[32, char]
     len: int
 
+  Burst = object ## One call of `burst`, with its probe.
+    probe: ptr Probe
+    num: int
+
   Probe = object ## Plain data in shared memory: entries run on any thread (refc).
     dirBuf: array[1024, char] ## the state directory; empty: none
     dirLen: int
     rc: ptr LogosRuntimeControlBinding
-    blockDestroy, blockHandler, blockSubEnd, quitHandler: bool
+    blockDestroy, blockHandler, blockSubEnd, blockEnd, quitHandler: bool
     handled, inside: Atomic[int]
     serving: Atomic[bool]
     served: bool
     server, aside: Thread[ptr Probe]
+    burst: array[16, Thread[ptr Burst]]
+    bursts: array[16, Burst]
+    burstCount: int ## only the command thread reads it
+    burstReady: Atomic[int]
     routes: array[16, LogosRouteHandle]
     remotes: array[8, LogosRuntimeControlBinding]
     calls: array[16, LogosAsyncCall]
@@ -221,6 +229,8 @@ proc onRouteEvent(
 proc onRouteEnd(reason: CErrorCode, userData: pointer) {.lcnCallback.} =
   let t = cast[ptr Tag](userData)
   t.probe.note("ends", t.label & " " & $int64(reason))
+  if t.probe.blockEnd:
+    waitGo(t.probe.dir, "go-end")
 
 proc onSubEnd(
     id: LogosSubscriptionId, reason: CErrorCode, userData: pointer
@@ -261,6 +271,36 @@ proc startAside(p: ptr Probe, line: string): string =
   try:
     writeFile(p.dir / "aside", line)
     createThread(p.aside, asideMain, p)
+    "0 "
+  except IOError, OSError, ResourceExhaustedError:
+    "bad"
+
+proc burstMain(b: ptr Burst) {.thread.} =
+  let p = b.probe
+  var w: seq[string]
+  try:
+    w = readFile(p.dir / ("burst-" & $b.num)).split(' ')
+  except IOError, OSError:
+    discard
+  discard p.burstReady.fetchSub(1)
+  while p.burstReady.load > 0: # the calls begin as close together as they can
+    cpuRelax()
+  p.note("bursts", $b.num & " " & (if w.len == 2: p.rcLine(w[0], w[1])
+    else: "bad"))
+
+proc startBurst(p: ptr Probe, w: seq[string]): string =
+  ## Through files, as `startAside`.
+  let n = w.len - 2
+  if p.burstCount != 0 or n notin 1 .. p.burst.len:
+    return "bad"
+  try:
+    for i in 0 ..< n:
+      writeFile(p.dir / ("burst-" & $i), w[1] & " " & w[i + 2])
+    p.burstReady.store(n)
+    for i in 0 ..< n:
+      p.bursts[i] = Burst(probe: p, num: i)
+      createThread(p.burst[i], burstMain, addr p.bursts[i])
+      inc p.burstCount
     "0 "
   except IOError, OSError, ResourceExhaustedError:
     "bad"
@@ -518,6 +558,13 @@ proc command(p: ptr Probe, line: string): string =
       return p.startAside(line.split(' ', 1)[1])
     of "aside-end":
       return p.endAside()
+    of "burst":
+      return p.startBurst(w)
+    of "burst-end":
+      for i in 0 ..< p.burstCount:
+        joinThread(p.burst[i])
+      p.burstCount = 0
+      return "0 "
     else:
       return "bad"
   except ValueError, IndexDefect:
@@ -647,6 +694,8 @@ proc probeInit(
       p.blockHandler = true
     of "block-subend":
       p.blockSubEnd = true
+    of "block-end":
+      p.blockEnd = true
     of "quit-handler":
       p.quitHandler = true
     else:
@@ -678,7 +727,7 @@ proc probeInit(
       return
     of "block-init":
       waitGo(p.dir)
-    of "block-destroy", "block-handler", "block-subend", "quit-handler":
+    of "block-destroy", "block-handler", "block-subend", "block-end", "quit-handler":
       discard # set above
     of "fork-holder":
       # [DECISIONS G1465] A process that outlives this host and keeps what the host has

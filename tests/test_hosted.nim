@@ -593,6 +593,71 @@ when defined(posix) or defined(windows):
       check direct.len == 0
       check hosted == direct
 
+    test "[IMPL-DECISION G1543] S-19a an Event handler that does not return holds up no handler of another subscription":
+      const Subs = 4 # the host's `MaxEventWorkers`
+      let cfg = hostedConfig()
+      let dir = cfg.prepare(
+        "subscribe " & ModuleStateEv,
+        "subscribe " & ModuleStateEv,
+        "subscribe " & ModuleStateEv,
+        "subscribe " & ModuleStateEv,
+        "block-handler",
+      )
+      let e = fixtureEngine(cfg)
+      discard e.create(probe(), "p").tryGet
+      check e.start("p").tryGet.state == msReady
+      # Each handler writes its line and then waits.
+      proc begun(): int =
+        lines(dir, "events").countIt(it.startsWith(ModuleStateEv))
+
+      check waitUntil(
+        proc(): bool =
+          begun() == Subs
+      )
+      writeFile(dir / "go-handler", "")
+      e.finish()
+
+    test "[IMPL-DECISION G1543] S-19b Runtime Control calls of a module that begin at once: one that is not answered yet holds up no other":
+      const Calls = 8
+      let cfg = hostedConfig()
+      let dir = cfg.prepare("serve")
+      let e = fixtureEngine(cfg)
+      discard e.create(probe(), "p").tryGet
+      check e.start("p").tryGet.state == msReady
+      var
+        dirs: seq[string]
+        line = "burst start_module"
+      for i in 0 ..< Calls:
+        let m = "b" & $i
+        dirs.add cfg.prepareAt(m, "block-init")
+        discard e.create(probe(hosted = false, state = m), m).tryGet
+        line.add " " &
+          hex(
+            encode(
+              LogosNSRuntimeControlStartModuleRequest(
+                module: "probe_module", instance: Opt.some(m)
+              )
+            ).tryGet
+          )
+      writeFile(dir / "cmd-1.tmp", line)
+      moveFile(dir / "cmd-1.tmp", dir / "cmd-1")
+      # Each start waits in its module's `_MODULE_init`.
+      proc begun(): int =
+        dirs.countIt(fileExists(it / "inits"))
+
+      check waitUntil(
+        proc(): bool =
+          begun() == Calls
+      )
+      for d in dirs:
+        writeFile(d / "go", "")
+      check waitUntil(
+        proc(): bool =
+          lines(dir, "bursts").len == Calls
+      )
+      check lines(dir, "bursts").allIt(it.split(' ')[1] == "0")
+      e.finish()
+
     test "[IMPL-DECISION G267] S-19 a stop releases the host only once an event handler still running has returned: `_MODULE_destroy` comes after it":
       var cfg = hostedConfig()
       let dir = cfg.prepare("subscribe " & ModuleStateEv, "block-handler")

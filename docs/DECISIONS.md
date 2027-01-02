@@ -6623,6 +6623,28 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   under way that waits.
 - **Status:** checked by that test 2027-01-01.
 
+### G1543 — A callback or a request that waits holds up no other one in a Module Host
+- **Kind:** IMPL · **Completes** I146 · **Specs** (`91b1e4cd`): INTERFACE l.1410 (handlers of distinct subscriptions
+  may run at once), l.1947 (so may operations through distinct handles).
+- **What was wrong:** three groups of worker threads grew only while no worker was idle, and a worker counted as idle
+  until it had taken its job. Of two jobs that came within that moment the second got no worker of its own. It began
+  when a running job ended, or when any later job came to the same group. The specs ask for no more than that, but there
+  was no bound for it: if the first callback waited for the second, and nothing else came, neither ended before the
+  module's stop. The three groups:
+  - **the handlers of Runtime Control Events** in a Module Host (at most 4 at once);
+  - **the handlers, the observers of an end and the completions** of a hosted module's routes (at most 16);
+  - **the Runtime's workers for the requests of all its Module Hosts** (at most 64). Here one module's slow request
+    could hold up another module's.
+- **Seen in 0.7.0:** of 4 handlers that blocked 3 ran, and of 8 `start_module` calls that began at once 6 or 7. After
+  20 s the rest still waited.
+- **Decision:** these three count as the group for a module's incoming calls does since I146 (`host/dispatchcount.nim`):
+  each job is claimed when it is posted, by an idle worker, by a new one, or, at the bound, by the next one to end.
+- **What stays:** the bounds themselves. A module whose 4 Event handlers all wait gets no further Event until one ends.
+  The Runtime's own groups of workers count what they have given out, and never had this fault.
+- **Tests:** `test_hosted` S-19a (Event handlers) and S-19b (requests), `test_hosted_routes` C-4b (observers): red with
+  the counting before.
+- **Status:** built 2027-01-02.
+
 ### G1524 — A purge leaves a record
 - **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §9.3 (a retirement preserves the state until its separately
   authorized disposal); BCP l.395-400. Amends G143 and I96.
@@ -25263,6 +25285,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1521 | The consumer's side ends the calls of an ended route when the provider's side does not | IMPL | 6 |
 | G1522 | Under Open Admission, an observer waits half a second for the reason of a handle's end | IMPL | 6 |
 | G1523 | What of a hosted module's prepared calls waits for the Runtime, and what does not | IMPL | 5 |
+| G1543 | A callback or a request that waits holds up no other one in a Module Host | IMPL | 6 |
 | G1524 | A purge leaves a record | IMPL | 6 |
 | G1525 | The store has the name of a member's Module Host before the member's initialization | IMPL | 7 |
 | G1526 | The authority writes on a thread of its own, and no decision waits for an audit record | IMPL | 7 |

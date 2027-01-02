@@ -1,4 +1,7 @@
-## The Module Host's dispatch pool, its counts (DECISIONS I146) [IMPL].
+## The Module Host's dispatch pool, its counts (DECISIONS I146) [IMPL]. Since
+## [IMPL-DECISION G1543] also those of the workers for a module's callbacks
+## (`consumer`, `rcbinding`) and of the Runtime's for its hosts' requests
+## (`../runtime/hostsup`).
 ##
 ## Every job posted to the pool is claimed, under the pool's lock, at the post:
 ## by an idle worker, by a new worker whose thread index the claim takes, or,

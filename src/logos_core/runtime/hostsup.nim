@@ -66,7 +66,7 @@ import ../transport/io/api except decodeMessage
 import ../transport/io/sock
 import ./[carrier, carrierid, callside, events, hostio, hostlock, subend]
 import ./plumbing except Request
-import ../host/steptrace
+import ../host/[dispatchcount, steptrace]
 
 when defined(posix):
   import std/posix
@@ -497,8 +497,7 @@ type
     closing: Atomic[bool]
     jobs: Channel[ProxyJob]
     workers: array[MaxProxyWorkers, Thread[HostSupervisor]]
-    workerCount, idle: int
-    queued: int ## jobs sent and not yet taken, under `lock`
+    counts: DispatchCounts ## [IMPL-DECISION I146, G1543] of `workers`, under `lock`
     onEnd: EndNotify
     onEndCtx: pointer
     onLock: LockNotify
@@ -3674,9 +3673,6 @@ when defined(posix) or defined(windows):
         return
       if j.host == nil:
         return
-      withLock s.lock:
-        dec s.idle
-        dec s.queued
       if j.host.enterOp():
         stepTrace("host " & $j.host.pid & " request " & jobTrace(j.msg) & " runs")
         runJob(j.host, j.msg)
@@ -3685,7 +3681,7 @@ when defined(posix) or defined(windows):
         stepTrace("host " & $j.host.pid & " request " & jobTrace(j.msg) & " dropped")
       dropHost(j.host)
       withLock s.lock:
-        inc s.idle
+        discard s.counts.finished()
 
   proc workerMain(s: HostSupervisor) {.thread.} =
     workerLoop(s)
@@ -3693,31 +3689,29 @@ when defined(posix) or defined(windows):
 
   proc enqueue(s: HostSupervisor, h: Host, m: sink LcnCarrierMessage) =
     ## Supervision thread: a request for a proxy worker; the pool grows while
-    ## every worker is busy, up to its bound.
+    ## every worker is busy, up to its bound. [IMPL-DECISION G1543] A worker counts as
+    ## busy from here on, not only once it has taken the request: of two that come at
+    ## once the second would else wait for the first one's answer.
     retain(h)
-    var grow = false
+    var claim: tuple[kind: DispatchClaim, index: int]
     withLock s.lock:
-      inc s.queued
-      if s.idle == 0 and s.workerCount < MaxProxyWorkers:
-        grow = true
-        inc s.workerCount
-        inc s.idle
+      claim = s.counts.claim(MaxProxyWorkers)
       stepTrace(
-        "host " & $h.pid & " request " & jobTrace(m) & " received: " & $s.queued &
-          " queued, " & $s.idle & " worker(s) idle of " & $s.workerCount
+        "host " & $h.pid & " request " & jobTrace(m) & " received: " & $s.counts.waiting &
+          " waiting, " & $s.counts.idle & " worker(s) idle of " & $s.counts.count
       )
-    if grow:
+    if claim.kind == dcGrow:
       try:
-        createThread(s.workers[s.workerCount - 1], workerMain, s)
+        createThread(s.workers[claim.index], workerMain, s)
       except Exception:
-        withLock s.lock:
-          dec s.workerCount
-          dec s.idle
+        withLock s.lock: # the next worker that ends a request takes it
+          dec s.counts.count
+          inc s.counts.waiting
     try:
       s.jobs.send(ProxyJob(host: h, msg: m))
     except Exception:
       withLock s.lock:
-        dec s.queued
+        discard s.counts.finished()
       dropHost(h)
 
   proc asyncOp(h: Host, m: LcnCarrierMessage) =
@@ -4901,7 +4895,7 @@ when defined(posix) or defined(windows):
     withLock s.lock:
       result =
         s.hosts != nil or s.spawns != nil or s.groups != nil or s.groupSpawns != nil or
-        s.queued > 0 or s.idle < s.workerCount
+        s.counts.waiting > 0 or s.counts.idle < s.counts.count
 
   proc closeSupervisor*(s: HostSupervisor) =
     ## [plan §2.3] At engine close: every live host is ended and reaped, then
@@ -4942,7 +4936,7 @@ when defined(posix) or defined(windows):
         discard
       var n: int
       withLock s.lock:
-        n = s.workerCount
+        n = s.counts.count
       for _ in 0 ..< n:
         try:
           s.jobs.send(ProxyJob())

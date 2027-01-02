@@ -2234,6 +2234,31 @@ when defined(posix) or defined(windows):
       check codeIn(c.run("release 0")) == Opt.some(ecOk)
       e.finish()
 
+    test "[IMPL-DECISION G1543] C-4b an observer that does not return holds up no observer of another handle":
+      const Handles = 4
+      let cfg = hosted()
+      var c = cfg.serving(extra = "block-end\n")
+      let e = fixtureEngine(cfg)
+      discard e.started(meter(), "m")
+      discard e.started(consumerRecord(), "c")
+      let route = c.establishVia("k")
+      for i in 0 ..< Handles:
+        if i > 0: # a ticket for each
+          check c.renewVia("r" & $i, route) == Opt.some(ecOk)
+        check c.materializeVia(i, route) == Opt.some(ecOk)
+        check codeIn(c.run("observe-end " & $i & " e" & $i)) == Opt.some(ecOk)
+      check e.stop("m").tryGet.state == msUnloaded
+      # Each writes its line and then waits.
+      check waitUntil(
+        proc(): bool =
+          c.linesOf("ends").len == Handles,
+        Answer,
+      )
+      writeFile(c.dir / "go-end", "")
+      for i in 0 ..< Handles:
+        check codeIn(c.run("release " & $i)) == Opt.some(ecOk)
+      e.finish()
+
     test "[RUN-0805] [RUN-0256] [RUN-0837] [RUN-0838] [RUN-1101] C-5 a hosted provider's host killed during a hosted consumer's call: the call is TRANSPORT_ERROR, the end is reported once and never changes, and the failed route answers NOT_READY":
       let cfg = hosted()
       let mdir = cfg.stateOf()
