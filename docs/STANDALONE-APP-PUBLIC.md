@@ -410,6 +410,10 @@ using cbor::Value;
 using ::logos::client::RelayModuleClient;
 using Bytes = std::vector<std::uint8_t>;
 
+// The id of the app's module in this Runtime. The bridge's is in its file. Both stay the same from one version of the app to
+// the next, unless a contract or a configuration schema changed.
+constexpr std::string_view kRelay = "relay";
+
 inline Bytes read_bytes(const fs::path& file) {
     std::ifstream in(file, std::ios::binary);
     if (!in) throw std::runtime_error("cannot read " + file.string());
@@ -543,7 +547,7 @@ inline Bytes config(const fs::path& bridge_file, const fs::path& relay_file, con
         {map({{"kind", text("runtime-control")},
               {"methods", texts({"get_readiness", "get_self", "list_modules", "recover_module", "start_module"})}}),
          map({{"kind", text("module-execution")},
-              {"targets", map({{"instances", texts({"ca", "relay"})}})},
+              {"targets", map({{"instances", texts({"ca", kRelay})}})},
               {"actions", texts({"start"})}}),
          bridge.at("orchestrator_scope")}));
 
@@ -560,7 +564,7 @@ inline Bytes config(const fs::path& bridge_file, const fs::path& relay_file, con
     const Value& own = bridge.at("orchestrator_default");
     start.defaults.emplace();
     for (const auto& [module, instance] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
-             {"relay_module", "relay"}, {own.find("module")->text_view(), own.find("instance")->text_view()}}) {
+             {"relay_module", kRelay}, {own.find("module")->text_view(), own.find("instance")->text_view()}}) {
         ::lcn_orchestrator::Default entry;
         entry.module = std::string(module);
         entry.instance = std::string(instance);
@@ -601,11 +605,11 @@ inline Bytes config(const fs::path& bridge_file, const fs::path& relay_file, con
                   {"implementation", built_in("logos_capability_authority")},
                   {"state_assignment", text("ca")}}),
              bridge.at("module"),
-             map({{"instance", text("relay")},
+             map({{"instance", text(kRelay)},
                   {"module", text("relay_module")},
                   {"implementation", built_in("relay_module")},
                   {"primary_contract", commitment({{"schema_root", RelayModuleClient::contract_root}})},
-                  {"state_assignment", text("relay")},
+                  {"state_assignment", text(kRelay)},
                   {"configuration",
                    declaration("relay_module.config", schemas::kRelay, relay_gen::configuration_roots)},
                   {"provisioned_configuration", encoded(endpoint)}}),
@@ -1053,8 +1057,8 @@ logosctl remote export enable 127.0.0.1:19445 "$PROVIDER" --profile logos.remote
 
 ## 3. The app
 
-`lcn-app-config remote-module` makes the module's part from the provider's file. `relay` is the instance's name in
-`app_config.hpp`. It prints nothing secret, and the app has nothing else to be given:
+`lcn-app-config remote-module` makes the module's part from the provider's file. `relay` is the instance's id,
+`kRelay` in `app_config.hpp`. The file has nothing secret, and the app needs nothing else:
 
 ```sh
 lcn-app-config remote-module counter.provider --instance:relay --out:relay.cbor
@@ -1103,9 +1107,10 @@ Type `1` now, and it says `[app] not added: there is no connection`. Then start 
 logosctl daemon start --wait-ready
 ```
 
-The app finds it at its next try, after a minute or so at most, and shows `connected: 0`: this small `counter_module` keeps its numbers in memory, so the
-node's restart set it back, and the app shows what is true now. Between the two there may be one line with `the provider does
-not take this app now`. The node listens before its module runs, and until then it answers like that.
+The app finds it at its next try, after a minute or so at most, and shows `connected: 0`. This small `counter_module` keeps
+its numbers in memory, so the node's restart set it back, and the app shows what is true now. Between the two there may be one
+line with `the provider does not take this app now`. The node listens before its module runs, and until then it answers like
+that.
 
 The operator can also take the offer back:
 
@@ -1119,7 +1124,8 @@ logosctl remote export disable 127.0.0.1:19445 "$PROVIDER" --profile logos.remot
 [app] the provider does not take this app now; the last value was 0; next try in about 10 s
 ```
 
-First the app only hears that its connection ended, and the next try tells it more. With `enable` in place of `disable` the app comes back by itself.
+First the app only hears that its connection ended, and the next try tells it more. With `enable` in place of `disable` the
+app comes back by itself.
 
 Close the app with the end of its input (Ctrl-D). That takes no time in any of the four states, also while it waits for an
 address that says nothing: the Runtime ends the module's `connect_remote` when it stops the module.
@@ -1148,6 +1154,11 @@ follows from that:
 - **The app's file is made at build time** from it. When the node's address or certificate changes, the app needs a new one.
   [APP-BRIDGE.md](APP-BRIDGE.md), "When to make them again", has the cases, and what to do when the app moves to another
   provider (`--former`).
+- **The next version of your app starts on the state of this one.** If you changed `relay_module.cddl` by then, give both
+  instances new ids: `kRelay` in `app_config.hpp`, `--instance` of `remote-module`, and `--instance` and `--local` in
+  `flake.nix`, for example `relay-2` and `bridge-2`. After a change of `relay_config.cddl` it is `relay-2` alone. Without that
+  the new version says `the bridge's module is not running` on each device that had the old one, and never on yours if you
+  always start with an empty folder ([APP-BRIDGE.md](APP-BRIDGE.md), "The next version of an app").
 - **More than one provider:** one `relay_module` instance for each is the simplest way. All their anchors and records go
   into one snapshot, which the app then makes itself.
 - **Windows:** see the top of this page.

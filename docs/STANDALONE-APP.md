@@ -2002,6 +2002,8 @@ What happened under the hood:
 3. The bridge opened a route to `counter` and one to `tally`. `host_app` subscribed to `counter.ticked_event` and called `record_batch("orders", {10, 25, 5})` through it.
 4. `TallyModule` forwarded `10`, `25`, and `5` to the Rust `counter_module` over IPC; each increment published a `counter.ticked_event` (`10`, `35`, `40`) straight into `host_app`'s C++ lambda callback and returned the final batch summary (`count=3`, `latest_total=40`) to `main()`.
 
+> **If you change a contract or a configuration schema later,** the Runtime does not run the instance that it has on record with the old one: that module needs a new instance id, or while you develop an empty state folder, which the `rm -rf` above makes. The same holds for each version of your app that you ship. See [APP-BRIDGE.md](APP-BRIDGE.md), "The next version of an app".
+
 ---
 
 ## Step 8: Example 2 — Hybrid Local + Remote Runtime (Same Machine or Separate Machine)

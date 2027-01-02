@@ -216,6 +216,24 @@ it whose `--revision` is at least two higher than that of the one it gave as for
 **An app with two such providers, or with enrolled Runtimes too,** puts the anchors and records of all into one snapshot
 by itself ([REMOTE.md](REMOTE.md)): the program makes one for a single provider.
 
+## The next version of an app
+
+The next version of an app starts on the store of the version before. The Runtime there has a record of each instance. If
+what the app says of an instance now is not what the record says, the Runtime does not run that instance: it stays `unloaded`
+with `static-binding-mismatch`. `start` itself does not fail, and what the app sees is a bridge that never gets ready
+([HOST-CONFIG.md](HOST-CONFIG.md), "Instances and the configuration"). So for the next version:
+
+- **Only code changed, or a value in a module's configuration:** there is nothing to do.
+- **A module's contract or the schema of its configuration changed:** give the module a new instance id, `relay-2` for
+  `relay`. **A contract that the bridge uses changed:** the bridge needs a new one too. The ids are in the app's configuration
+  and in the options `--instance` and `--local` of `bridge` and `remote-module`.
+- **The module has files of its own:** the new instance gets them with `state_transfers` ([HOST-CONFIG.md](HOST-CONFIG.md),
+  "State transfer to a replacement instance"). Without it the new instance starts with an empty folder.
+
+The old instances stay in the store and are not run, since no rule names them any more. `lcn_orchestrator` asks for them at
+each start and prints `NOT_AUTHORISED`, which is right. If the person goes back to the version before, it finds them there,
+except one whose state was moved.
+
 ## Schema
 
 `src/logos_core/orchestration/app_bridge.cddl` and `app_remote.cddl`. The types named `lcn.app_*` that are not here are the host
