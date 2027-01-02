@@ -168,7 +168,8 @@ jobs:
   # One job per OS, Nimble test task and shard of the suites (`LCN_SHARD`, logos_core.nimble), almost
   # all of it compiling suites one after another: 191 minutes in all on ca0fd4d0 (135 on dc2e7ef),
   # and one shard 39 minutes on one run and 74 on the next. Linux runs five shards and macOS three;
-  # more shards, not a longer limit, since the suites keep growing.
+  # more shards, not a longer limit, since the suites keep growing. Only macOS has 120 minutes: its
+  # runners are the slowest and the most uneven, and one took 76 on the run of 0.7.0.
   # The Nimble path from the same checkout, so it cannot rot (R2). `live` runs for each push: the lock,
   # the installs, and the cases that only this path can test, since a Nix build runs in a sandbox of
   # its own. The group `test` is all suites, which the Nix jobs run too.
