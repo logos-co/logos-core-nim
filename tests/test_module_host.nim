@@ -123,7 +123,10 @@ when defined(posix) or defined(windows):
     go: ptr Atomic[bool]
 
   proc noting(n: Noting) {.thread.} =
-    while not n.go[].load:
+    # Keep it relaxed: TSan takes a lock of its own for any other atomic read, and readers
+    # pass a waiting writer there. With 24 threads on four processors the store below had
+    # not returned after 20 s; with relaxed reads it took no measurable time, also with 64.
+    while not n.go[].load(moRelaxed):
       cpuRelax()
     addNote($n.dir, "many", "line " & $n.thread)
 

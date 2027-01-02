@@ -286,7 +286,10 @@ proc burstMain(b: ptr Burst) {.thread.} =
   except IOError, OSError:
     discard
   discard p.burstReady.fetchSub(1)
-  while p.burstReady.load > 0: # the calls begin as close together as they can
+  # The calls begin as close together as they can. Keep it relaxed: TSan takes a lock of its
+  # own for any other atomic read, so the threads in this loop could hold up those that still
+  # count down: eight readers held up a store for up to 445 ms on two processors.
+  while p.burstReady.load(moRelaxed) > 0:
     cpuRelax()
   p.note("bursts", $b.num & " " & (if w.len == 2: p.rcLine(w[0], w[1])
     else: "bad"))

@@ -879,6 +879,7 @@ sequenceDiagram
   - `lint-nostorage`: Enforces that `pm/` and `package/` never link a storage implementation library (it also checks every dependency list).
   - `mobile-audit` (`logos-sdk-common`'s `tools/libaudit.py`): run while installing the Android runtime libraries (`logos-runtime-android-{x86_64,arm64}`, which are checks where Android outputs exist) and by the `build-ios-runtime` app, which is not a check. It enforces exact symbol export lists, dynamic links to platform libraries only (Android: libc, libm, libdl, liblog; iOS: libSystem, libc++), 16 KiB Android page alignment, and zero `dlopen`/`dlsym`/`fork`/`exec*` references.
   - Per-suite flake checks `<suite>-{orc,orc-release}`, plus `-asan`, `-tsan` and `-msan` on Linux, and `<suite>-kit-refc` for the suites that load modules: an ORC host with its modules built with `refc`. The first ones exist as nimble tasks too: `test`, `test_release` (orc with `-d:release`), `test_asan`, `test_tsan`, `test_msan`.
+  - No check has a time limit of its own: a suite that hangs runs until its CI job's limit (`.github/ci-matrix.json`), and in a build by hand until somebody ends it.
 
 ### Deep-Dive Documentation Index
 
