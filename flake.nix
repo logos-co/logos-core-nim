@@ -230,7 +230,7 @@
               {
                 orc-spec = 4;
                 refc = 2;
-                orc-release = 3;
+                orc-release = 4;
                 asan = 5;
                 tsan = 4;
                 msan = 5;
