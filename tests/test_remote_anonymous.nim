@@ -2239,8 +2239,12 @@ when defined(posix) or defined(windows):
           waitFor s.leg.closeWait()
           f.hangUp(a)
         check f.settled
+        check until(f.e.evaluationsForTests == 0) # so no question is on its way
 
       callers(3)
+      # Both observers are asked about once. A worker's first decode takes some 10 ms,
+      # so the second question may come after the strangers are gone.
+      check until(others().countIt(it.endsWith(ListRoutes)) == 2)
       let before = others()
       callers(12)
       check others() == before
@@ -2290,18 +2294,23 @@ when defined(posix) or defined(windows):
       )
       f.watch()
       let began = Moment.now()
+      proc turns(): int =
+        int((Moment.now() - began).nanoseconds div (Interval * 1_000_000))
+
       for i in 1 .. 25:
         f.visit()
       check f.settled
       # The first change is told at once, the others in the turns that passed.
       check until(hints() >= 1)
-      let turns = int((Moment.now() - began).nanoseconds div (Interval * 1_000_000))
       let first = hints()
-      check first in 1 .. 1 + turns
-      # What came after the last of them.
+      check first in 1 .. 1 + turns()
+      # The last of it is told too, whether or not a turn has just passed.
+      f.visit()
+      check f.settled
+      let most = 2 + turns()
       check until(hints() > first)
       os.sleep(2 * Interval)
-      check hints() <= first + 2
+      check hints() <= most
       check asked() == 1
       f.finish()
 
@@ -2452,8 +2461,7 @@ when defined(posix) or defined(windows):
       f.visit(f.vaultP)
       check f.settled
       release()
-      check until(hanging.load == 0)
-      check f.settled # what was decided is handled
+      check until(f.e.evaluationsForTests == 0) # what was decided is handled
       check hints() == 0
       f.visit()
       check until(hints() == 1)
