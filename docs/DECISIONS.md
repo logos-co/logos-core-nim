@@ -6570,6 +6570,7 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   waiting call has one reply, and whichever side ends the connection first gives it. The SDKs' route lease passes that
   TRANSPORT_ERROR on and does not repeat the call. New operations on the handle get the cause of the route's end, as
   before.
+- **In 0.7.0** the consumer's side ends no such call, in none of these cases (read in its code, not run).
 - **Limits:** a provider in the consumer's own process has no connection that could be ended (G260).
 - **Tests:** `test_hosted_routes` S-18f, S-18g and S-18h: a provider's host that is suspended, with a hosted and a
   direct consumer, at a stop, after `close_route`, after a revocation and past the authority's end; and after
@@ -6985,6 +6986,66 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   SDK nor the Rust SDK. `lcn-node` builds them, compares the rules written by hand with those of `lcn-app-config`, and
   runs both examples. It also runs the generated class against this Runtime with its Capability Authority: providers
   that come late, stand still, die or withdraw their trust, a call that the app gives up, and the app's end in a call.
+
+### G1531 — Every call of the Rust bridge is a prepared one, and there is no worker
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): INTERFACE l.1946, l.2052, l.2053. **In:** logos-sdk-rust,
+  `logos_sdk::host`. Follows G1420.
+- **What C++ needs:** a blocking call holds its route's handle, so a bridge with blocking calls needs a worker thread
+  with a route of its own, and a rule about which thread of the app may do what.
+- **Decision:** the bridge's module makes every call on its own thread, prepares it and waits for nothing. A method
+  gives a `Call`, and the app takes the answer as it likes: `wait()` parks its thread, `.await` works on any executor,
+  `start(f)` returns at once. So no call holds up another, a subscription or a renewal, and the stop of the module
+  never waits for one: it cancels each, and its caller is told `CANCELLED`.
+- A call waits in the background for a route that is being renewed. Its timeout begins when it is sent. At most 1,024
+  calls are under way in one bridge; the next answers `NOT_READY`.
+- A call that comes beside the module's stop is not sent and says `NOT_READY`. `CANCELLED` means that it was sent, and
+  may have reached the provider.
+- The app's closures and its executor's wakers are code of the app's. They run on one thread of the bridge's, never on
+  the module's and never under a lock.
+- What waits is refused with `NOT_READY` on a thread that the app marks (`no_wait_thread`), on a module's thread, and
+  in every callback of the bridge.
+
+### G1532 — A binding with methods and events has two routes in the Rust bridge
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): INTERFACE l.1946 (the operations on one handle run one at a time); RUNTIME
+  l.3157 (an empty list permits nothing). **In:** logos-sdk-rust.
+- **Why:** the Runtime's `subscribe` can wait for a provider on another Runtime until that one is given up, and every
+  call on the same handle would wait behind it.
+- **Decision:** one lease asks for the methods with empty event lists, the other for the events with an empty method
+  list. Both are covered by the one rule that `lcn-app-config bridge` makes, so no rule changes. The binding is
+  `Ready` when both have a handle.
+- Each route is refused the other's half with `NOT_AUTHORISED`: rows `two-routes` and `facade-two-routes` of
+  `tests/host-rows`, over the real core.
+- Behind a facade each route has a connection of its own (B9), so such a binding takes two of the listener's
+  `max_inbound`.
+- A subscription that the app has ended and whose `unsubscribe` is refused (the lease does so when its route gets a
+  new handle at that moment) is silent for the app at once. The binding's thread asks the Runtime again after 50 ms
+  and after twice the pause each time, up to 5 s, until it is ended or the module stops.
+- In Runtime Control and in the diagnostics the app shows up with two routes to such a module, as a C++ app does that
+  uses its worker.
+
+### G1533 — The crate `logos-runtime`, and a Runtime that keeps its bridges
+- **Kind:** IMPL · **Specs** (`91b1e4cd`): RUNTIME §13, l.4246, l.4268. **In:** logos-sdk-rust,
+  `crates/logos-runtime`.
+- **Decision:** the six Host Embedding functions have a safe wrapper in a crate of its own. In `logos-sdk` they would
+  be undefined symbols in every module's library, which is linked with `-z defs`, and a cargo feature is switched on
+  for a whole workspace.
+- `Runtime` holds a clone of each bridge until it is destroyed, so the app can drop its own at any time. Only
+  `request_shutdown` and `wait_for_shutdown` take `&self`, so no other two of the six can overlap.
+- Its drop ends the Runtime too. Where nothing may wait, it asks for the shutdown and leaves the rest to a thread of
+  its own.
+- After a failed `request_shutdown(&self)` or `wait_for_shutdown(&self)` the drop still asks and waits. It frees the
+  bridges only after a shutdown and a destruction that both succeeded; a repeated wait gives the same result (l.4267).
+- If the Runtime does not end, nothing is freed and `Error::must_exit` says that the process has to end:
+  `exit_at_once`, which runs no destructor and no `atexit` function.
+
+### G1534 — The Rust bridge has only the methods that its file names
+- **Kind:** IMPL · **In:** logos-sdk-rust, `logos-sdk-gen bridge`. Follows G1420.
+- **Decision:** a binding's type has a method for each method and event in the `.bridge` file, and none for the
+  others. A call that the rules would refuse does not compile. In C++ the accessor gives the contract's whole client,
+  and the refusal comes at run time.
+- The generator refuses what C++'s refuses, `open-admission`, and a file whose binding would have two functions of one
+  name (a method `subscribe_x` and an event `x`). Behind a facade it leaves out a method with a marked payload and
+  says so in a comment.
 
 ### G1426 — lcn-node keeps the operator's own rules and settings in a file of the operator's
 - **Kind:** Decision (owner, 2026-12-26), for `lcn-node` · **Specs:** RUNTIME l.2640; CONFIGURATION l.144-145. Goes
@@ -25068,6 +25129,10 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1001 | destroy closes the remote parts before it frees the engine | IMPL | 10 |
 | G1002 | a missing trust mark in the in-process form: a first start only in a new store | Choice (owner, 2026-12-09) | 10 |
 | G1003 | the in-process form of `logos.remote.tls-tcp` on mobile | Choice (owner, 2026-12-09: B1 on mobile); FREE | 10 |
+| G1531 | Every call of the Rust bridge is a prepared one, and there is no worker | IMPL | 6 |
+| G1532 | A binding with methods and events has two routes in the Rust bridge | IMPL | 6 |
+| G1533 | The crate `logos-runtime`, and a Runtime that keeps its bridges | IMPL | 6 |
+| G1534 | The Rust bridge has only the methods that its file names | IMPL | 6 |
 | G1539 | What a provider for everyone and a module that uses it need is made, not written | IMPL | 10 |
 | G1540 | An app that only connects under Open Admission needs no key and no certificate | IMPL | 10 |
 | G1541 | What a module does while its provider for everyone is away | IMPL | 10 |
