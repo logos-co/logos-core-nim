@@ -555,6 +555,9 @@ when defined(posix):
       ("darwin-aarch64", "darwin", "aarch64"),
       ("darwin-x86_64", "darwin", "x86_64"),
     ]
+    ThisSystem =
+      (when defined(macosx): "darwin-" else: "linux-") &
+      (when defined(arm64): "aarch64" else: "x86_64")
 
   let
     hostProgram = moduleHostProgram()
@@ -622,8 +625,12 @@ when defined(posix):
       extraData = "",
       implements: seq[Digest] = @[],
       requests = true,
+      others: seq[seq[byte]] = @[],
   ): seq[byte] =
-    ## Builds a real signed LGX package containing `binBytes` for every host variant.
+    ## Builds a real signed LGX package with `binBytes` in this system's variant. The
+    ## others hold a few bytes: a sanitizer's library is over 5 MB packed, and with four
+    ## of them each call to the Package Manager fetched and checked 21 MB. With `others`
+    ## they hold those libraries.
     ## Without `requests` its manifest requests no permission.
     let binRel =
       when defined(macosx):
@@ -669,14 +676,15 @@ when defined(posix):
           ),
         )
       )
-    var artList = @[
+    proc binary(bytes: seq[byte]): CborValue =
       cborMap(
         (cbor("id"), cbor(artId)),
         (cbor("kind"), cbor("module-binary")),
         (cbor("path"), cbor(binRel)),
-        (cbor("hash"), cbor(blake3(binBytes))),
+        (cbor("hash"), cbor(blake3(bytes))),
       )
-    ]
+
+    var artList = @[binary(binBytes)]
     var vFiles = @[(binRel, binBytes)]
     if withConfig:
       let spec = tunerSpec()
@@ -727,7 +735,18 @@ when defined(posix):
     # Artifacts must be strictly increasing by id (PM §4).
     var variants: seq[CborValue]
     var dirs: seq[(string, seq[(string, seq[byte])])]
+    var other = 0
     for (vid, osName, archName) in Hosts:
+      var library = binBytes
+      if vid != ThisSystem:
+        library =
+          if others.len > 0:
+            others[other]
+          else:
+            bytesOf("no library for " & vid)
+        inc other
+      artList[0] = binary(library)
+      vFiles[0][1] = library
       variants.add(
         cborMap(
           (cbor("id"), cbor(vid)),
@@ -757,6 +776,7 @@ when defined(posix):
       extraExtends: seq[Digest] = @[],
       extraData = "",
       requests = true,
+      others: seq[seq[byte]] = @[],
   ): seq[byte] =
     buildModulePackage(
       name,
@@ -771,6 +791,7 @@ when defined(posix):
       withConfig = false,
       extraData = extraData,
       requests = requests,
+      others = others,
     )
 
   # Build the signed LGX packages once (SLH-DSA signing takes ~1s each).
@@ -781,6 +802,15 @@ when defined(posix):
   bogusExt[0] = 0xEE
   let
     pkgMeter100 = buildMeterPackage("logos.meter", "1.0.0", "org1", orgKey1)
+    # A real library for each system, and only this system's is the meter: to choose
+    # another variant shows.
+    pkgMeter100Full = buildMeterPackage(
+      "logos.meter",
+      "1.0.0",
+      "org1",
+      orgKey1,
+      others = @[tunerBytes, probeBytes, fakeBytes],
+    )
     pkgMeter100Key2 = buildMeterPackage("logos.meter", "1.0.0", "org2", orgKey2)
     pkgMeter100AltCommit =
       buildMeterPackage("logos.meter", "1.0.0", "org1", orgKey1, extraData = "changed")
@@ -1137,7 +1167,7 @@ when defined(posix):
         "f",
         catMain,
         [
-          ("meter-1.0.0", pkgMeter100),
+          ("meter-1.0.0", pkgMeter100Full),
           ("meter-2.0.0", pkgMeter200),
           ("tuner-1.0.0", pkgTuner100),
         ],
