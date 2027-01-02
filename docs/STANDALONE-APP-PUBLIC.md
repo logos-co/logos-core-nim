@@ -514,7 +514,13 @@ inline std::string runtime_id(const fs::path& base) {
         if (i == 4 || i == 6 || i == 8 || i == 10) id += '-';
         id += hex;
     }
-    std::ofstream(file) << id;
+    // Written beside the file and renamed: if the app is killed now, the next start must not read half an id.
+    const fs::path fresh = base / "runtime-id.new";
+    std::ofstream out(fresh, std::ios::trunc);
+    out << id;
+    out.close();
+    if (!out) throw std::runtime_error("cannot write " + fresh.string());
+    fs::rename(fresh, file);
     return id;
 }
 
