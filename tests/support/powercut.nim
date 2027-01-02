@@ -56,7 +56,9 @@ proc load(path: string, isDir: bool): Node =
     for kind, name in walkDir(path, relative = true):
       result.names[name] = load(path / name, kind == pcDir)
     result.kept = result.names
-  else:
+  elif path.extractFilename != LockName:
+    # Nothing is ever written to a store's lock file, and on Windows nobody else can
+    # read it while an engine is open.
     for c in readFile(path):
       result.bytes.add(byte(c))
 
