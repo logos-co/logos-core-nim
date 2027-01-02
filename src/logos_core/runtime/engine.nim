@@ -19649,6 +19649,11 @@ when defined(lcnTestHooks):
       # issued from now on live at most `q.generation` ms; 0: the default.
       st.remoteTicketLife = int64(q.generation) * 1_000_000
       q.reply.answer(Reply())
+    of "causes-awaited":
+      # `causesAwaitedForTests`
+      q.reply.answer(
+        Reply(generation: uint64(st.causeDue.countIt(it.causeUntil.isSome)))
+      )
     of "open-kept":
       # `openKeptForTests`: what the Runtime holds for Open Admission consumers.
       var n: OpenKept
@@ -23982,6 +23987,10 @@ when defined(lcnTestHooks):
   proc openKeptForTests*(e: Engine): OpenKept =
     ## A test hook: what the Runtime holds for Open Admission consumers now.
     e.call(Request(kind: rqTransportHook, reason: "open-kept")).id.toOpenKept
+
+  proc causesAwaitedForTests*(e: Engine): int =
+    ## Test hook [G1522]: the closed links that wait for the reason of their end now.
+    int(e.call(Request(kind: rqTransportHook, reason: "causes-awaited")).generation)
 
   proc widenRouteForTests*(e: Engine, route: string) =
     ## A test hook: `route` permits every method of its contract from now on,

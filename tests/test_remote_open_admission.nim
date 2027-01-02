@@ -5112,6 +5112,14 @@ when defined(posix) or defined(windows):
                 second.observed()
             check session.ended().isNone and late.ended().isNone
           if how in {lrLearned, lrNoted}:
+            # The call is answered before the Runtime knows that its connection closed.
+            # In this process both handles have the same one.
+            let waiting = if hosted: 2 else: 1
+            check waitUntil(
+              proc(): bool =
+                {.cast(gcsafe).}:
+                  p.src.causesAwaitedForTests == waiting
+            )
             setLateLossMsForTests(0)
           let cause = if how in {lrLearned, lrNoted}: ecNotAuthorised else: ecTransport
           check session.awaitEnd == Opt.some(cause)
