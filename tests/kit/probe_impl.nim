@@ -67,7 +67,8 @@
 ## exists), `sub-end-rc <tag>` (`observe_subscription_end` on the binding
 ## during `_MODULE_init`, reports appended to `subends` as for `sub-end`; its
 ## result appended to `inits`), `block-handler` (each handler, a route's Event handler included,
-## waits until `<state_dir>/go-handler` exists), `block-subend` (each
+## waits until `<state_dir>/go-handler` exists, the n-th Event handler also until
+## `go-handler-<n>`, counted from 0), `block-subend` (each
 ## subscription-end handler, after its line, waits until `<state_dir>/go-subend`
 ## exists), `fork-holder` (POSIX: a process that outlives the host and keeps its
 ## restart lock), `quit-init <n>` (exit from
@@ -115,6 +116,7 @@ type
     dirLen: int
     rc: ptr LogosRuntimeControlBinding
     blockDestroy, blockHandler, blockSubEnd, blockEnd, quitHandler: bool
+    blocked: Atomic[int] ## Event handlers that `blockHandler` held, counted
     handled, inside: Atomic[int]
     serving: Atomic[bool]
     served: bool
@@ -650,7 +652,9 @@ proc onEvent(
     if int64(r.code) == 0:
       p.rc.vtable.releaseResponse(p.rc, outBuf, outLen)
   if p.blockHandler:
-    waitGo(p.dir, "go-handler")
+    let own = "go-handler-" & $p.blocked.fetchAdd(1)
+    while not (fileExists(p.dir / "go-handler") or fileExists(p.dir / own)):
+      sleep(5)
   discard p.inside.fetchSub(1)
 
 proc probeName(): cstring {.

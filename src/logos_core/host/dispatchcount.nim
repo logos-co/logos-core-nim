@@ -33,6 +33,17 @@ func claim*(c: var DispatchCounts, cap: int): tuple[kind: DispatchClaim, index: 
     inc c.waiting
     (dcWaiting, -1)
 
+func notStarted*(c: var DispatchCounts) =
+  ## [IMPL-DECISION G1543] The thread of the worker that the last claim added did not
+  ## start. Its job goes to a worker that became idle meanwhile, else it waits for the
+  ## next one to finish. Only where one thread posts: a claim in between would have
+  ## taken the next thread index.
+  dec c.count
+  if c.idle > 0:
+    dec c.idle
+  else:
+    inc c.waiting
+
 func finished*(c: var DispatchCounts): bool =
   ## A worker's job ended: true when it takes a waiting job next, false when
   ## it now counts as idle.

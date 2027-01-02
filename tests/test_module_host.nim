@@ -1864,6 +1864,21 @@ suite "host.module: the dispatch pool's counts (DECISIONS I146)":
     check not c.finished()
     check c.idle == 2 and c.count == 2 and c.waiting == 0
 
+  test "[IMPL-DECISION G1543] the job of a worker whose thread does not start goes to one that became idle meanwhile, else it waits for the next to finish":
+    var c: DispatchCounts
+    check c.claim(2).kind == dcGrow
+    check c.claim(2).kind == dcGrow
+    check not c.finished() # the first worker is idle before the second's thread fails
+    c.notStarted()
+    check c.count == 1 and c.idle == 0 and c.waiting == 0
+    let again = c.claim(2)
+    check again.kind == dcGrow and again.index == 1
+    c.notStarted()
+    check c.count == 1 and c.idle == 0 and c.waiting == 1
+    check c.finished()
+    check not c.finished()
+    check c.idle == 1 and c.waiting == 0
+
   test "[IMPL-DECISION I146] in every order of four posts and the workers' receives, four blocking calls all run; the counting before I146 leaves one queued in some order":
     check walk(cap = 64, jobs = 4, ends = false).ok
     check walk(cap = 4, jobs = 4, ends = false).ok

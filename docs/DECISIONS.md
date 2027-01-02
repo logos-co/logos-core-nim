@@ -6636,18 +6636,30 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
   when a running job ended, or when any later job came to the same group. The specs ask for no more than that, but there
   was no bound for it: if the first callback waited for the second, and nothing else came, neither ended before the
   module's stop. The three groups:
-  - **the handlers of Runtime Control Events** in a Module Host (at most 4 at once);
+  - **the handlers of Runtime Control Events** in a Module Host (at most 4 at once), and the completions of its prepared
+    Runtime Control calls (at most 64), which use the same code;
   - **the handlers, the observers of an end and the completions** of a hosted module's routes (at most 16);
   - **the Runtime's workers for the requests of all its Module Hosts** (at most 64). Here one module's slow request
     could hold up another module's.
-- **Seen in 0.7.0:** of 4 handlers that blocked 3 ran, and of 8 `start_module` calls that began at once 6 or 7. After
-  20 s the rest still waited.
+- **It is in 0.7.0.** Of jobs that all waited and came at the same moment, so many ran there, and the rest still waited
+  after 20 s:
+
+  | Group | Came at once | Ran |
+  |---|---|---|
+  | Event handlers | 4 | 3 |
+  | Observers of an end | 4 | 3 |
+  | `start_module` calls | 8 | 6 or 7 |
+
 - **Decision:** these three count as the group for a module's incoming calls does since I146 (`host/dispatchcount.nim`):
   each job is claimed when it is posted, by an idle worker, by a new one, or, at the bound, by the next one to end.
-- **What stays:** the bounds themselves. A module whose 4 Event handlers all wait gets no further Event until one ends.
+  If the new worker's thread cannot start, the Runtime gives the request to a worker that became idle meanwhile, else to
+  the next one to end. A Module Host ends then, as before.
+- **What stays:** the bounds themselves, as in I146. With 4 Event handlers, 16 callbacks of a module's routes, or 64
+  requests of all hosted modules that all take long, the next one waits until one ends.
   The Runtime's own groups of workers count what they have given out, and never had this fault.
 - **Tests:** `test_hosted` S-19a (Event handlers) and S-19b (requests), `test_hosted_routes` C-4b (observers): red with
-  the counting before.
+  the counting before. `test_hosted` S-19c: one Event handler more than the bound waits, and begins when one returns.
+  `test_module_host`: the counts when a thread does not start.
 - **Status:** built 2027-01-02.
 
 ### G1524 — A purge leaves a record

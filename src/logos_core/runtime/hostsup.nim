@@ -3704,9 +3704,8 @@ when defined(posix) or defined(windows):
       try:
         createThread(s.workers[claim.index], workerMain, s)
       except Exception:
-        withLock s.lock: # the next worker that ends a request takes it
-          dec s.counts.count
-          inc s.counts.waiting
+        withLock s.lock:
+          s.counts.notStarted()
     try:
       s.jobs.send(ProxyJob(host: h, msg: m))
     except Exception:

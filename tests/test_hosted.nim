@@ -617,6 +617,38 @@ when defined(posix) or defined(windows):
       writeFile(dir / "go-handler", "")
       e.finish()
 
+    test "[IMPL-DECISION G1543] S-19c with as many Event handlers waiting as the host runs at once, the next one waits, and begins as soon as one returns":
+      const Most = 4 # the host's `MaxEventWorkers`
+      let cfg = hostedConfig()
+      let dir = cfg.prepare(
+        "subscribe " & ModuleStateEv,
+        "subscribe " & ModuleStateEv,
+        "subscribe " & ModuleStateEv,
+        "subscribe " & ModuleStateEv,
+        "subscribe " & ModuleStateEv,
+        "block-handler",
+      )
+      let e = fixtureEngine(cfg)
+      discard e.create(probe(), "p").tryGet
+      check e.start("p").tryGet.state == msReady
+      proc begun(): int =
+        lines(dir, "events").countIt(it.startsWith(ModuleStateEv))
+
+      check waitUntil(
+        proc(): bool =
+          begun() == Most
+      )
+      sleep(300)
+      check begun() == Most
+      # One of the four returns, the others go on waiting.
+      writeFile(dir / "go-handler-0", "")
+      check waitUntil(
+        proc(): bool =
+          begun() == Most + 1
+      )
+      writeFile(dir / "go-handler", "")
+      e.finish()
+
     test "[IMPL-DECISION G1543] S-19b Runtime Control calls of a module that begin at once: one that is not answered yet holds up no other":
       const Calls = 8
       let cfg = hostedConfig()
