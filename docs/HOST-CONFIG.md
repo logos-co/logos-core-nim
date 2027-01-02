@@ -330,16 +330,20 @@ lcn.app_open_admission = {
   ? max_outgoing_per_consumer: uint32,
 }
 
-; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.
+; [G125 (b)] In-process remote transport, and this Runtime's own credential:
 ; key_file: PKCS#8 DER ML-DSA-65 private key (regular non-symlink, mode 0600,
-; owned by current uid, SPKI matching certificate). Exactly one of certificate
-; and certificate_file (DER X.509 certificate) is required.
+; owned by current uid, SPKI matching certificate), with exactly one of
+; certificate and certificate_file (DER X.509 certificate).
+; [G1540] The key and the certificate come together or not at all. Without them
+; this Runtime connects under Open Admission alone, where the connecting side
+; shows no certificate (TRANSPORT §8.4.3): an enabled listener and a started
+; facade are refused, and so is every connection under Mutual Runtime Enrollment.
 ; trust_reestablish_revision [G1002]: read only when
 ; <store_dir>/remote-trust-mark.cbor is missing from a store that is not new;
 ; it must equal the snapshot's revision, and the start then writes the mark
 ; from the snapshot. Remove it after that start.
 lcn.app_remote_in_process = {
-  key_file: lcn.app_path,
+  ? key_file: lcn.app_path,
   ? certificate: bstr .size (1..16384),
   ? certificate_file: lcn.app_path,
   ? trust_reestablish_revision: uint64,
@@ -961,8 +965,21 @@ the host may instead configure `remote.in_process` to run `logos.remote.tls-tcp`
     `openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -outform DER -out key.p8`
     (`openssl pkey` with the same `-provparam` converts a key). The file's raw bytes are wiped after
     loading and the in-memory `MlDsa65Key` is freed on `logos_runtime_destroy`.
-  - Exactly one of `certificate` (inline DER bytes) or `certificate_file` (regular non-symlink DER file,
-    owned by the current user, not group/world-writable) must be present.
+  - With `key_file`, exactly one of `certificate` (inline DER bytes) or `certificate_file` (regular non-symlink
+    DER file, owned by the current user, not group/world-writable) must be present.
+  - **Without a key (G1540):** an app that only connects to providers for everyone leaves `key_file` and the
+    certificate out: `in_process: {}`. Under Open Admission the connecting side shows no certificate (TRANSPORT
+    §8.4.3). One of the two alone is refused (`LOGOS_ERR_INVALID_PARAMS`). Without them:
+    - an enabled listener and a facade with `started: true` are refused when the configuration is read, and with
+      `LOGOS_ERR_TRANSPORT` when Runtime Control turns one on later;
+    - `connect_remote` to an address of `logos.remote.tls-tcp` is refused with `LOGOS_ERR_NOT_AUTHORISED` before
+      anything is sent, whether the target is enrolled or not;
+    - each of these errors names the key and the certificate as what is missing.
+  - **An app that gets a key later (G1540)** keeps its store, its modules' state and its `runtime_instance_id`. Give
+    `key_file` and the certificate at the next start, and add the enrollments to the snapshot. Its trust mark is there
+    already, so that start is no first start of remote (G1002, below). The Runtimes that the app should reach then
+    enroll it with the new key. Nothing that it did before under Open Admission is tied to the key, and a later start
+    without the key only loses the mutual connections.
   - Both `logos.remote.tls-tcp` and `logos.remote.open.tls-tcp` are supported (`quic` listeners and `quic`
     facade targets are refused).
   - **Durable trust continuity and exposure persistence (`store_dir`):** Before the snapshot becomes

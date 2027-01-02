@@ -49,6 +49,8 @@ type RcOutcome = outcome.Outcome
 
 const
   NotEnrolled = "enrollment" ## in a `RefusalKey`: no Runtime is in that key
+  NoCredential = "credential" ## [G1540] likewise
+  OfAnyRuntime = [NotEnrolled, NoCredential]
   StopPollMs = 5 ## [IMPL] poll interval while deadlines are active
   LaneStopMs = 2_000 ## [IMPL] for running callbacks when the Runtime closes
   LastCallMs = 2_000
@@ -1099,13 +1101,13 @@ proc noteRefused(r: RemoteSrc, consumer, targetRuntime, what, how: string) =
   ## refusal under a decision apart from no decision (RUN-0589, l.3146). The
   ## Runtime is the one the consumer asked for. Refusals of the same consumer
   ## and kind are folded (`failfold.nim`), since a module may ask in a loop: all
-  ## that are not enrolled together, the others per Runtime, of which there are
-  ## no more than are enrolled.
+  ## that are not enrolled together, and all for want of a credential; the others
+  ## per Runtime, of which there are no more than are enrolled.
   r.tell(
     SrcMsg(
       kind: smRefused,
       textA: consumer,
-      textB: (if what == NotEnrolled: what
+      textB: (if what in OfAnyRuntime: what
       else: what & " " & targetRuntime),
       textC:
         "connect_remote to the Runtime " & shown(targetRuntime) & ": " & how &
@@ -3288,7 +3290,7 @@ proc reportRefused(
     discard st.refusedLast.pop(k, last)
     r.engine.diagnose(
       last & " (" & $count & " since the last such line" &
-        (if k[1] == NotEnrolled: ", of any Runtime)" else: ")")
+        (if k[1] in OfAnyRuntime: ", of any Runtime)" else: ")")
     )
 
 proc hasActiveDeadlines(st: ActorState): bool =
@@ -5715,6 +5717,19 @@ proc openRcConn(
       )
     exportBytes = ca_types.encode(decInp.admission.get).valueOr:
       return err(callError(ecModule, "cannot encode export_reference", flOwn))
+  if profile != RemoteOpenTlsTcp and r.sup.lacksCredential():
+    # [SPEC TRANSPORT §8.4; IMPL-DECISION G1540] Without a private key nothing proves
+    # who this Runtime is. Asked before the trust check, so that the answer, which
+    # names what is missing, says nothing about the target.
+    if not skipLocalAuth:
+      r.noteRefused(consumer, targetRuntime, NoCredential, "no credential")
+    return err(
+      callError(
+        ecNotAuthorised,
+        "a connection under Mutual Runtime Enrollment " & NeedsCredential,
+        flOwn,
+      )
+    )
   # Step 6: trust check BEFORE Open Admission conflict check (`CORE3D-F3(c)`)
   # and BEFORE target acquisition / dialing.
   let enr = r.ask(SrcMsg(kind: smCheckEnroll, textA: targetRuntime, textB: profile))

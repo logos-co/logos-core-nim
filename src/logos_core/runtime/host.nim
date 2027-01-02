@@ -44,7 +44,7 @@ when InProcessRemote:
   import std/tables
   import logos_sdk_common/base/wipe
   from ../transport/tls/mldsa65 import MlDsa65Key, fromPkcs8, spkiDer, free
-  from ../transport/tls/signing import TlsRole, SignResult
+  from ../transport/tls/signing import TlsRole, SignResult, unavailable
   from ../transport/tls/signsvc import
     ProcessSigning, SignCount, newProcessSigning, signWith, monoNs
   from ../transport/tls/x509 import readCertificate
@@ -126,8 +126,9 @@ type
     kidLen: int
 
   InProcCredBox = object
-    ## [G125 (b); CAP-0230, CAP-0401] In-process `logos.remote.tls-tcp`
-    ## credential loaded and validated at `create`; key freed/wiped at `destroy`.
+    ## [G125 (b); CAP-0230, CAP-0401] The in-process remote transport's credential,
+    ## loaded and validated at `create`; key freed/wiped at `destroy`. There is none
+    ## where the configuration gives none (G1540).
     when InProcessRemote:
       key: MlDsa65Key
       certificate: seq[byte]
@@ -136,7 +137,7 @@ type
     ## [G125 (b) A-C5] Per-process signing rate-limit table owned by the
     ## in-process remote supervisor's `signThread` and cleared on `signEnd`.
     when InProcessRemote:
-      key: MlDsa65Key ## borrowed from `HostRuntime.inProcCred`
+      key: MlDsa65Key ## borrowed from `HostRuntime.inProcCred`; nil: none (G1540)
       limits: Table[uint64, ProcessSigning]
       count: SignCount
 
@@ -328,7 +329,8 @@ proc runtimeCreate*(
     box.kidLen = setting.kid.len
   when InProcessRemote:
     var credBox: ptr InProcCredBox = nil
-    if c.remote.isSome and c.remote.get.inProcess.isSome:
+    if c.remote.isSome and c.remote.get.inProcess.isSome and
+        c.remote.get.inProcess.get.keyFile.isSome:
       let ip = c.remote.get.inProcess.get
       let certBytes =
         if ip.certificate.isSome:
@@ -346,7 +348,7 @@ proc runtimeCreate*(
           clear(box.key)
           freeShared(box)
         return answer(ecInvalidParams, "remote.in_process certificate: " & error)
-      var keyBytes = readPrivateFile("remote.in_process.key_file", ip.keyFile, 8192).valueOr:
+      var keyBytes = readPrivateFile("remote.in_process.key_file", ip.keyFile.get, 8192).valueOr:
         if box != nil:
           clear(box.key)
           freeShared(box)
@@ -691,6 +693,8 @@ when InProcessRemote:
     ## [G125 (b) A-C5] Runs on the in-process supervisor's `signThread`;
     ## maintains an independent `ProcessSigning` rate limit per `process` id.
     let sb = cast[ptr InProcSignBox](data)
+    if sb.key == nil:
+      return unavailable()
     {.cast(gcsafe).}:
       var p = sb.limits.getOrDefault(process, newProcessSigning(role))
       result = signWith(sb.key, p.role, alg, input, p.limit, sb.count, signsvc.monoNs())
@@ -892,7 +896,8 @@ proc launch(h: ptr HostRuntime): LogosResult =
     effectiveExports = rc.exports
     when InProcessRemote:
       if rc.inProcess.isSome:
-        if h.inProcCred == nil:
+        let hasCredential = rc.inProcess.get.keyFile.isSome
+        if hasCredential != (h.inProcCred != nil):
           return answer(ecModule, "in-process remote credential was not loaded")
         let storeDir = c.storeDir.get
         # [G1002] A first judgement of the store's newness; the start judges
@@ -913,10 +918,12 @@ proc launch(h: ptr HostRuntime): LogosResult =
         effectiveExports = expPlan.exports
         hasInProcPersistence = true
         let sb = createShared(InProcSignBox)
-        sb.key = h.inProcCred.key
+        if hasCredential:
+          sb.key = h.inProcCred.key
         let expSink = newInProcExposureSink(storeDir, expPlan.digests)
         let hooks = RemoteHooks(
-          certificate: h.inProcCred.certificate,
+          certificate: (if hasCredential: h.inProcCred.certificate
+          else: newSeq[byte]()),
           sign: inProcSignHook,
           signData: sb,
           signEnd: inProcSignEndHook,

@@ -365,6 +365,7 @@ type
     engine: Engine ## [G571] where failed handshakes are recorded; nil: nowhere
     when InProcessRemote:
       inproc: InProcSupervisor
+      noCredential: bool ## [G1540] set before anyone has the supervisor
 
   RemoteSupervisor* = ptr RemoteSupervisorObj
 
@@ -1898,11 +1899,21 @@ when InProcessRemote:
     let s = createShared(RemoteSupervisorObj)
     s.hooks = hooks
     s.inproc = ip
+    s.noCredential = hooks.certificate.len == 0
     s
 
 func isInProcess*(s: RemoteSupervisor): bool =
   when InProcessRemote:
     s != nil and s.inproc != nil
+  else:
+    false
+
+func lacksCredential*(s: RemoteSupervisor): bool =
+  ## [IMPL-DECISION G1540] An in-process Runtime whose configuration gives no key: it
+  ## connects under Open Admission alone. Remote processes always have a certificate
+  ## (`runtimeSetRemoteHooks`).
+  when InProcessRemote:
+    s != nil and s.noCredential
   else:
     false
 

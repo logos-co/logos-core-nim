@@ -167,8 +167,9 @@ type
       ## registration of it is refused; false when the field is absent
 
   RemoteInProcessConfig* = object
-    ## [G125 (b)] In-process `logos.remote.tls-tcp` credential configuration.
-    keyFile*: string
+    ## [G125 (b)] The in-process remote transport and its credential.
+    keyFile*: Opt[string]
+      ## [G1540] absent: no credential, and then no certificate is given either
     certificate*: Opt[seq[byte]]
     certificateFile*: Opt[string]
     trustReestablishRevision*: Opt[uint64]
@@ -1082,13 +1083,18 @@ proc checkRemote(
         )
       )
     let ip = x.in_process.get
-    ?checkPath("remote.in_process.key_file", ip.key_file)
-    if ip.certificate.isSome == ip.certificate_file.isSome:
-      return err(
-        configError(
-          "remote.in_process requires exactly one of certificate and certificate_file"
+    # [IMPL-DECISION G1540] A key and its certificate, or neither of them.
+    if ip.key_file.isSome:
+      ?checkPath("remote.in_process.key_file", ip.key_file.get)
+      if ip.certificate.isSome == ip.certificate_file.isSome:
+        return err(
+          configError(
+            "remote.in_process.key_file requires exactly one of certificate and certificate_file"
+          )
         )
-      )
+    elif ip.certificate.isSome or ip.certificate_file.isSome:
+      return
+        err(configError("remote.in_process gives a certificate and no key_file for it"))
     if ip.certificate_file.isSome:
       ?checkPath("remote.in_process.certificate_file", ip.certificate_file.get)
     rc.inProcess = Opt.some(
@@ -1100,6 +1106,9 @@ proc checkRemote(
       )
     )
   let hasRemoteBackend = c.remoteProgram.isSome or rc.inProcess.isSome
+  # [IMPL-DECISION G1540] Only an in-process Runtime can be without one: a host with
+  # `remote_program` gives its certificate with the hooks.
+  let hasCredential = rc.inProcess.isNone or rc.inProcess.get.keyFile.isSome
   if x.facade_freshness_ms.isSome:
     let ms = x.facade_freshness_ms.get
     if ms < MinFacadeFreshnessMs or ms > MaxFacadeFreshnessMs:
@@ -1221,6 +1230,9 @@ proc checkRemote(
             "remote.listeners: an enabled listener needs runtime.remote_program or remote.in_process"
           )
         )
+      if not hasCredential:
+        return
+          err(configError("remote.listeners: an enabled listener " & NeedsCredential))
       if v.address.isQuic:
         return err(
           configError(
@@ -1318,6 +1330,8 @@ proc checkRemote(
             what & ": a started facade needs runtime.remote_program or remote.in_process"
           )
         )
+      if started and not hasCredential:
+        return err(configError(what & ": a started facade " & NeedsCredential))
       if started and tAddr.isQuic:
         return err(
           configError(

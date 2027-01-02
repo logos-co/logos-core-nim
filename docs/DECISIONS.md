@@ -14170,6 +14170,36 @@ Tier 5, for mobile), from Fable's code review of Track A and the owner's two ans
 - **Commit:** the documents commit of this branch (REMOTE.md, MOBILE.md, ARCHITECTURE.md, SPEC-STATUS.md, the
   `remoteinproc.nim` header).
 
+### G1540 — An app that only connects under Open Admission needs no key and no certificate
+- **Kind:** IMPL · **Revises** one point of G125 (b) · **Beside** G1002 and G1003 · **Specs** (`91b1e4cd`): TRANSPORT
+  §8.4.3 ("The target Runtime MUST NOT request a TLS client certificate and the source Runtime MUST NOT send one.
+  Neither profile authenticates a source Runtime identity."), §8.4 (the table of connection failures); RUNTIME
+  §9.3.7.1 ("Open Admission neither requires a trust record for the source Runtime nor enrolls either Runtime with the
+  other")
+- **What was wrong:** `remote.in_process` demanded `key_file` and a certificate, and without them it refused every
+  connection. Under Open Admission nobody asks for them, and the code never sent them. So an app that only uses
+  providers for everyone had to make a key at its first start, keep it out of backups and protect it, for nothing.
+- **Decision:** the key and the certificate come together or not at all. One of them alone is refused when the
+  configuration is read. Without them the Runtime makes connections under Open Admission, and refuses what needs them,
+  with an error that names the key and the certificate as what is missing (`NeedsCredential`):
+  - an enabled listener and a facade with `started: true` in the configuration: `INVALID_PARAMS`. A facade always
+    uses Mutual Runtime Enrollment (RUNTIME §9.3.10). A listener needs a certificate under either profile.
+  - a listener or a facade that Runtime Control turns on later: `TRANSPORT_ERROR`, as for every one that cannot start.
+  - `connect_remote` under Mutual Runtime Enrollment: `NOT_AUTHORISED`. The table of §8.4 has that code for a proof of
+    private-key possession that fails. It is given after the consumer's own authority and before the trust check, so
+    that the answer is the same for every target. The operator's log has a line, folded as the refusals of targets that
+    are not enrolled.
+- **A key that comes later:** the next start gives both. The store, the modules' state and the Runtime's id stay, since
+  nothing under Open Admission is tied to a key. The trust mark is there from the first start, so that start is not
+  refused as the first one with remote in an old store is (G1002).
+- **What stays:** with both nothing changes. Remote processes (`runtime.remote_program`) always have a certificate,
+  since `setRemoteHooks` refuses hooks without one. What G1003 says of a memory error holds for the modules and the
+  app's own memory also without a key.
+- **Tests:** `test_remote_inproc` ("run.remote_inproc.nokey"): the configuration; a route and a call to a provider for
+  everyone, and each refusal, where the enrolled target saw no connection; three starts of one store, without the key,
+  with it and without it.
+- **Status:** built 2027-01-02.
+
 ### G1004 — Where the in-process suite runs; what MOBILE.md may claim
 - **Kind:** [IMPL] record · **Specs:** none.
 - **Description:** `tests/mobile.list` l.77 says `test_remote_inproc` runs on Android and iOS, but no CI job builds
@@ -24924,6 +24954,7 @@ These were set while writing the plan, are not spec matters, and can be vetoed a
 | G1001 | destroy closes the remote parts before it frees the engine | IMPL | 10 |
 | G1002 | a missing trust mark in the in-process form: a first start only in a new store | Choice (owner, 2026-12-09) | 10 |
 | G1003 | the in-process form of `logos.remote.tls-tcp` on mobile | Choice (owner, 2026-12-09: B1 on mobile); FREE | 10 |
+| G1540 | An app that only connects under Open Admission needs no key and no certificate | IMPL | 10 |
 | G1004 | where the in-process suite runs; what MOBILE.md may claim | IMPL | 10 |
 | G1005 | one snapshot revision in the in-process form, merged key by key | FREE | 10 |
 | G1006 | a TLS close started before a stop is not awaited | IMPL | 10 |

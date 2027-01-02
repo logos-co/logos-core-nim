@@ -73,7 +73,7 @@ type
     trustBox*: TrustBox
     runtime*: string ## the one target Runtime this core serves
     cfg*: TlsConfig
-    ctx*: TlsContext
+    ctx*: TlsContext ## nil: no credential, so no mutual connection is made (G1540)
     openCtx*: TlsContext
       ## [SPEC TRANSPORT §8.4.3] Client-cert-free PQ TLS 1.3 context for
       ## `logos.remote.open.tls-tcp` (ALPN `"logos.remote.open.tls-tcp"`).
@@ -264,6 +264,9 @@ proc dialAndHello(
     dialSigner = nil
     dialCfg.alpn = TlsOpenTcpProfile
     dialCfg.firstFrameLimit = OpenFirstFrameLimit
+  elif dialCtx == nil:
+    # [SPEC TRANSPORT §8.4] no private key to prove the possession of
+    return err((ecNotAuthorised, "no credential for a mutual connection"))
   var lastFail = Opt.none(HandshakeFailure)
   let onFail = proc(f: HandshakeFailure) {.gcsafe, raises: [].} =
     lastFail = Opt.some(f)

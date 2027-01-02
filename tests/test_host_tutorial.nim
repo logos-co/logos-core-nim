@@ -646,7 +646,7 @@ when defined(linux) or defined(macosx):
           snapshot_file: Opt.some(srvDir / "trust.cbor"),
           in_process: Opt.some(
             LcnAppRemoteInProcess(
-              key_file: srvDir / "key.p8",
+              key_file: Opt.some(srvDir / "key.p8"),
               certificate_file: Opt.some(srvDir / "cert.der"),
             )
           ),
@@ -701,7 +701,7 @@ when defined(linux) or defined(macosx):
           snapshot_file: Opt.some(cliDir / "trust.cbor"),
           in_process: Opt.some(
             LcnAppRemoteInProcess(
-              key_file: cliDir / "key.p8",
+              key_file: Opt.some(cliDir / "key.p8"),
               certificate_file: Opt.some(cliDir / "cert.der"),
             )
           ),

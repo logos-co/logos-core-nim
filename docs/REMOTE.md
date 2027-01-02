@@ -532,6 +532,10 @@ symbols per G409), `logos.remote.tls-tcp` can run in-process inside `liblogos_ru
   in-process code only when it is trusted for that deployment: a deployment of this form takes BoringSSL
   and every module it links as trusted. The owner accepted this for mobile on 2026-12-09 ("yes" to B1 on
   mobile); desktop keeps G410.
+- **Without a key (G1540):** an app that only connects to others under Open Admission needs no credential, since the
+  connecting side shows no certificate there (TRANSPORT §8.4.3). It gives neither `key_file` nor a certificate, and
+  there is then no key that a memory error could reach. Listeners, facades and connections to enrolled Runtimes are
+  refused with an error that names what is missing ([HOST-CONFIG.md](HOST-CONFIG.md), `remote`).
 - **Thread and signing layout:** One chronos event-loop thread (`inprocThread`) runs the shared TLS 1.3
   listener and target cores (`remote/listener_core.nim`, `remote/target_core.nim`) over `SO_NOSIGPIPE`
   TCP sockets (on Darwin/iOS) with `BORINGSSL_ZERO_RECORD_BUFFERS` enabled (G327) and `remotemarked.refusesMarked`

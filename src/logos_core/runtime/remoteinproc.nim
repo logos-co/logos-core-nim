@@ -409,6 +409,9 @@ proc signMain(s: InProcSupervisor) {.thread.} =
 type LoopState = ref object
   sup: InProcSupervisor
   trust: TrustSnapshot
+  hasCredential: bool
+    ## [G1540] without one the three contexts are nil, and only a connection under Open
+    ## Admission can be made: it has a context of its own in `TargetCore`
   serverCtx: TlsContext
   openServerCtx: TlsContext
   clientCtx: TlsContext
@@ -583,6 +586,9 @@ proc startOneListener(
   if existing != nil and not existing.stopping:
     st.sup.answerReply(reply, ecOk, run = existing.id)
     return
+  if not st.hasCredential:
+    st.sup.answerReply(reply, ecTransport, message = "a listener " & NeedsCredential)
+    return
   if st.trust.isNil or st.serverCtx.isNil:
     st.sup.answerReply(
       reply, ecTransport, message = "in-process TLS listener context is not initialized"
@@ -684,7 +690,11 @@ proc acquireOneTarget(
       inc existing.uses
     st.sup.answerReply(reply, ecOk, run = existing.id)
     return
-  if st.trust.isNil or st.clientCtx.isNil:
+  if isFacade and not st.hasCredential:
+    # a facade is always a mutual one (RUNTIME §9.3.10)
+    st.sup.answerReply(reply, ecTransport, message = "a facade " & NeedsCredential)
+    return
+  if st.trust.isNil or (st.hasCredential and st.clientCtx.isNil):
     st.sup.answerReply(
       reply, ecTransport, message = "in-process TLS client context is not initialized"
     )
@@ -959,13 +969,17 @@ proc runInProcLoop(s: InProcSupervisor) =
   let snapMsg = LcnRchMessage.decode(snapBytes)
   if snapMsg.isOk and snapMsg.get.kind == LcnRchMessageKind.lcn_Rch_snapshot:
     trust = snapshotOf(snapMsg.get.arm_lcn_Rch_snapshot).get(nil)
-  let serverCtx = newTlsContext(tlsServer, certBytes).get(nil)
-  let openServerCtx =
-    newOpenServerTlsContext(certBytes, alpn = TlsOpenTcpProfile).get(nil)
-  let clientCtx = newTlsContext(tlsClient, certBytes).get(nil)
+  let hasCredential = certBytes.len > 0
+  var serverCtx, openServerCtx, clientCtx: TlsContext
+  if hasCredential:
+    serverCtx = newTlsContext(tlsServer, certBytes).get(nil)
+    openServerCtx =
+      newOpenServerTlsContext(certBytes, alpn = TlsOpenTcpProfile).get(nil)
+    clientCtx = newTlsContext(tlsClient, certBytes).get(nil)
   let st = LoopState(
     sup: s,
     trust: trust,
+    hasCredential: hasCredential,
     serverCtx: serverCtx,
     openServerCtx: openServerCtx,
     clientCtx: clientCtx,
@@ -1016,7 +1030,8 @@ proc newInProcSupervisor*(
     tls = defaultTlsConfig(),
 ): InProcSupervisor =
   ## Starts `inprocThread` (1 chronos loop) and `signThread` (1 signing worker).
-  ## `tls`: the listeners' and targets' limits (G1200).
+  ## `tls`: the listeners' and targets' limits (G1200). An empty `certificate`: no
+  ## credential, for connections under Open Admission alone (G1540).
   let sig = ThreadSignalPtr.new().valueOr:
     return nil
   let s = createShared(InProcSupervisorObj)

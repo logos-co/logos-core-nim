@@ -293,16 +293,20 @@ lcn.app_open_admission = {
   ? max_outgoing_per_consumer: uint32,
 }
 
-; [G125 (b)] In-process logos.remote.tls-tcp credential configuration.
+; [G125 (b)] In-process remote transport, and this Runtime's own credential:
 ; key_file: PKCS#8 DER ML-DSA-65 private key (regular non-symlink, mode 0600,
-; owned by current uid, SPKI matching certificate). Exactly one of certificate
-; and certificate_file (DER X.509 certificate) is required.
+; owned by current uid, SPKI matching certificate), with exactly one of
+; certificate and certificate_file (DER X.509 certificate).
+; [G1540] The key and the certificate come together or not at all. Without them
+; this Runtime connects under Open Admission alone, where the connecting side
+; shows no certificate (TRANSPORT §8.4.3): an enabled listener and a started
+; facade are refused, and so is every connection under Mutual Runtime Enrollment.
 ; trust_reestablish_revision [G1002]: read only when
 ; <store_dir>/remote-trust-mark.cbor is missing from a store that is not new;
 ; it must equal the snapshot's revision, and the start then writes the mark
 ; from the snapshot. Remove it after that start.
 lcn.app_remote_in_process = {
-  key_file: lcn.app_path,
+  ? key_file: lcn.app_path,
   ? certificate: bstr .size (1..16384),
   ? certificate_file: lcn.app_path,
   ? trust_reestablish_revision: uint64,

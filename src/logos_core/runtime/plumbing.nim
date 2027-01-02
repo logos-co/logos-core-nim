@@ -910,6 +910,12 @@ const
   MinProcessStartTimeoutMs* = 1_000'u32
   MaxProcessStartTimeoutMs* = 600_000'u32
 
+  NeedsCredential* =
+    "needs this Runtime's own key and certificate (remote.in_process.key_file, and " &
+    "certificate or certificate_file)"
+    ## [IMPL-DECISION G1540] what a listener, a facade and a connection under Mutual
+    ## Runtime Enrollment are refused with where the configuration gives neither
+
 type
   RemoteFacadeTarget* = object
     ## [5-7b; RUN-0286, RUN-0529, RUN-0530, RUN-1175] The remote target of a

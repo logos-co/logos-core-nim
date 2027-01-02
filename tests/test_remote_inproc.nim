@@ -39,8 +39,8 @@ when defined(posix):
   from ../src/logos_core/authority/scopes import sortSet
   import
     ./support/[
-      bridgepolicy, closingrt, freeports, ownbindings, requirelog, roomytransport,
-      rounds, tcptimes,
+      bridgepolicy, closingrt, freeports, openprovider, ownbindings, requirelog,
+      roomytransport, rounds, tcptimes,
     ]
   from logos_sdk_common/testing/hosttools import deviceTarget, skipWithout
   when not deviceTarget:
@@ -441,7 +441,7 @@ when defined(posix):
       var v = staticModule(VaultId, VaultModule, "vault")
       v.primary_contract = Opt.some(SchemaCommitment(schema_root: @vaultRoot))
       mods.add(v)
-    var inProc = LcnAppRemoteInProcess(key_file: keyPath)
+    var inProc = LcnAppRemoteInProcess(key_file: Opt.some(keyPath))
     if useCertFile:
       inProc.certificate_file = Opt.some(writeCertFile(dir, selfParty))
     else:
@@ -531,7 +531,11 @@ when defined(posix):
     runtimeRegisterBinding(rt, addr b).ec
 
   proc startInProcRuntime(
-      c: LcnAppConfig, withMeter = false, withVault = false, withBridge = false
+      c: LcnAppConfig,
+      withMeter = false,
+      withVault = false,
+      withBridge = false,
+      meterTakesAll = false,
   ): tuple[rt: ptr LogosRuntimeHandle, rc: ptr LogosRuntimeControlBinding] =
     var rt: ptr LogosRuntimeHandle
     let cr = createRaw(c, rt)
@@ -543,7 +547,14 @@ when defined(posix):
       echo "startInProcRuntime: register client failed: ", r1
       raise newException(ValueError, "register client failed: " & $r1)
     if withMeter:
-      let r2 = registerBinding(rt, "meter", meterModuleStaticSymbols())
+      # `meterTakesAll`: it takes consumers under Open Admission
+      let r2 =
+        if meterTakesAll:
+          registerBinding(
+            rt, "meter", takingAdmissions(0, MeterModule, meterModuleStaticSymbols())
+          )
+        else:
+          registerBinding(rt, "meter", meterModuleStaticSymbols())
       if r2 != ecOk:
         echo "startInProcRuntime: register meter failed: ", r2
         raise newException(ValueError, "register meter failed: " & $r2)
@@ -2063,7 +2074,439 @@ when defined(posix):
       check not fileExists(markPath)
 
   # ========================================================================================
-  # Suite 5: Live teardown (A-C7), peer rejection, G340 signal invariance, zero fd leaks (A-C6)
+  # Suite 5: An app without a key and a certificate (DECISIONS G1540)
+  # ========================================================================================
+
+  proc withoutCredential(c: LcnAppConfig): LcnAppConfig =
+    result = c
+    result.remote.get.in_process = Opt.some(LcnAppRemoteInProcess())
+
+  proc openAddr(port: uint16): LcnRtRemoteListenerAddress =
+    result = cfgTlsAddr(port)
+    result.arm_lcn_Rt_tls_tcp_runtime_address.profile = TlsOpenTcpProfile
+
+  proc openAnd(open, mutual: openArray[Party], snapshotRev = 1'u64): seq[byte] =
+    ## A trust snapshot: `open` trusted as targets under Open Admission, `mutual`
+    ## enrolled.
+    var
+      anchors: seq[LcnRchAnchor]
+      records: seq[LcnRchRecord]
+      seen: seq[string]
+    proc add(p: Party, profile: Opt[string]) =
+      if p.anchorId notin seen:
+        seen.add(p.anchorId)
+        anchors.add(LcnRchAnchor(id: p.anchorId, certificate: p.cert))
+      records.add(
+        LcnRchRecord(
+          runtime_instance_id: p.id,
+          profile: profile,
+          revision: 1,
+          status: LcnRchRecordStatusChoice(kind: LcnRchRecordStatusChoiceKind.Active),
+          anchor: Opt.some(p.anchorId),
+          keys: @[p.spki],
+        )
+      )
+
+    for p in open:
+      add(p, Opt.some(TlsOpenTcpProfile))
+    for p in mutual:
+      add(p, Opt.none(string))
+    LcnRchMessage(
+      kind: LcnRchMessageKind.lcn_Rch_snapshot,
+      arm_lcn_Rch_snapshot:
+        LcnRchSnapshot(revision: snapshotRev, anchors: anchors, records: records),
+    ).encode.tryGet
+
+  proc apOpen(port: uint16): LcnApRemoteAddress =
+    LcnApRemoteAddress(
+      kind: LcnApRemoteAddressKind.Tls_tcp,
+      arm_Tls_tcp: LcnApRemoteAddressARTlsTcpMap(
+        profile: TlsOpenTcpProfile, host: "127.0.0.1", port: port
+      ),
+    )
+
+  proc withRule(p: LcnAuthorityPolicy, r: LcnApRule): LcnAuthorityPolicy =
+    result = p
+    result.rules.add(r)
+    sortRules(result.rules)
+
+  proc allow(subject: LcnApSubject, scopes: seq[LcnApScope]): LcnApRule =
+    var sorted = scopes
+    sortScopes(sorted)
+    LcnApRule(
+      kind: LcnApRuleKind.lcn_Ap_allow,
+      arm_lcn_Ap_allow: LcnApAllow(subject: subject, scopes: sorted),
+    )
+
+  type PublicProvider = object
+    ## Runtime B: its meter for everyone at `open` (Runtime Control) and `legs`, and
+    ## for the enrolled at `mutual`.
+    rt: ptr LogosRuntimeHandle
+    rc: ptr LogosRuntimeControlBinding
+    open, legs, mutual: uint16
+    provider: string
+
+  proc publicProvider(dir: string): PublicProvider =
+    result = PublicProvider(open: freePort(), legs: freePort(), mutual: freePort())
+    let
+      base = buildPolicy(@[partyA.id], @[meterRoot])
+      cfg = makeRuntimeConfig(
+        dir,
+        partyB,
+        buildSnapshot([partyA]),
+        writeKeyFile(dir, partyB),
+        base,
+        listeners = @[
+          LcnRcRemoteListenerRecord(
+            address: openAddr(result.open), enabled: true, runtime_control_enabled: true
+          ),
+          LcnRcRemoteListenerRecord(
+            address: openAddr(result.legs),
+            enabled: true,
+            runtime_control_enabled: false,
+          ),
+          cfgListener(result.mutual),
+        ],
+        withMeter = true,
+      )
+    (result.rt, result.rc) =
+      startInProcRuntime(cfg, withMeter = true, meterTakesAll = true)
+    doAssert startMod(result.rc, MeterModule) == ecOk
+    result.provider = providerIdOf(result.rc, MeterId)
+    doAssert setExport(result.rc, result.mutual, result.provider, true) == ecOk
+    var at = rcTlsAddr(result.legs)
+    at.arm_logos_NS_runtime_Tls_tcp_runtime_address.profile = TlsOpenTcpProfile
+    let exported = rcCall(
+      result.rc,
+      "set_provider_export",
+      encode(
+        LogosNSRuntimeControlSetProviderExportRequest(
+          `export`: LogosNSRuntimeControlProviderExportRecord(
+            listener: at,
+            provider: LogosNSRuntimeModuleProviderAddress(provider: result.provider),
+            enabled: true,
+          )
+        )
+      ).tryGet,
+    )
+    doAssert exported.code == ecOk, exported.msg
+    let
+      everyone = LcnApSubject(admission: Opt.some(true))
+      policy = base.withRule(
+        allow(
+          everyone,
+          @[
+            LcnApScope(
+              kind: LcnApScopeKind.lcn_Ap_admission,
+              arm_lcn_Ap_admission: LcnApAdmission(
+                `export`: LcnApExportReference(
+                  listener: apOpen(result.legs), provider: result.provider
+                ),
+                validity_ms: Opt.some(600_000'u64),
+              ),
+            ),
+            LcnApScope(
+              kind: LcnApScopeKind.lcn_Ap_runtime_control,
+              arm_lcn_Ap_runtime_control: LcnApRuntimeControl(),
+            ),
+            LcnApScope(
+              kind: LcnApScopeKind.lcn_Ap_provider_access,
+              arm_lcn_Ap_provider_access: LcnApProviderAccess(
+                contract: contractComm(meterRoot), actions: allProviderActions()
+              ),
+            ),
+          ],
+        )
+      )
+    discard runtimeReplacePolicy(result.rt, encode(policy).tryGet).tryGet
+
+  proc mayUse(b: PublicProvider): LcnAuthorityPolicy =
+    ## The app's policy: both ways to B.
+    buildPolicy(@[], @[meterRoot], @[(partyB.id, b.mutual)]).withRule(
+      allow(
+        LcnApSubject(),
+        @[
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_remote_use,
+            arm_lcn_Ap_remote_use: LcnApRemoteUse(
+              binding: LcnApRemoteBinding(
+                runtime_instance_id: partyB.id,
+                address: apOpen(b.open),
+                admission: Opt.some(
+                  LcnApExportReference(listener: apOpen(b.legs), provider: b.provider)
+                ),
+              )
+            ),
+          )
+        ],
+      )
+    )
+
+  proc connectOpen(
+      rc: ptr LogosRuntimeControlBinding,
+      b: PublicProvider,
+      outB: var LogosRuntimeControlBinding,
+  ): tuple[code: ErrorCode, msg: string] =
+    proc at(port: uint16): ca_types.LogosNSRuntimeRemoteListenerAddress =
+      ca_types.LogosNSRuntimeRemoteListenerAddress(
+        kind:
+          ca_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+        arm_logos_NS_runtime_Tls_tcp_runtime_address: ca_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+          host: "127.0.0.1", port: port, profile: TlsOpenTcpProfile
+        ),
+      )
+
+    let ep = ca_types.encode(
+      ca_types.LogosNSCapabilityAuthorityRemoteBindingInput(
+        runtime_instance_id: partyB.id,
+        address: at(b.open),
+        admission: Opt.some(
+          ca_types.LogosNSRuntimeExportReference(
+            listener: at(b.legs), provider: b.provider
+          )
+        ),
+      )
+    ).tryGet
+    var root = ContractRoot(rcRoot)
+    let r = rc.vtable.connectRemote(
+      rc,
+      cast[ptr UncheckedArray[uint8]](unsafeAddr ep[0]),
+      csize_t(ep.len),
+      addr root,
+      addr outB,
+    )
+    (ErrorCode(r.code), (if r.message == nil: "" else: $r.message))
+
+  proc readsOnce(rb: ptr LogosRuntimeControlBinding, key, provider: string): ErrorCode =
+    ## A route over `rb`, its handle, and one call.
+    let est = establishOn(rb, key, meterRoot, Opt.some(provider))
+    if est.code != ecOk:
+      return est.code
+    var h: LogosRouteHandle
+    let mat =
+      materializeOn(rb, est.resp.routes[0].route, meterRoot, meterSchemaBytes, h)
+    if mat.code != ecOk:
+      echo "  materialize ", key, ": ", mat.code, " ", mat.msg
+      return mat.code
+    defer:
+      h.vtable.release(addr h)
+    callRoute(addr h, "read", encode(MeterReadRequest(channel: 1)).tryGet).code
+
+  proc linesWith(rt: ptr LogosRuntimeHandle, part: string): int =
+    for d in runtimeDiagnosticsAfter(rt, 0).entries:
+      if part in $d:
+        inc result
+
+  suite "run.remote_inproc.nokey: an app that has no key and no certificate (DECISIONS G1540)":
+    test "[IMPL-DECISION G1540] a key and its certificate come together or not at all; an enabled listener and a started facade are refused without them, and the error says what is missing":
+      let
+        dir = caseDir("nokey-config")
+        key = writeKeyFile(dir, partyA)
+        cert = writeCertFile(dir, partyA)
+        snap = openAnd([partyB], [partyC])
+        pol = buildPolicy(@[], @[meterRoot])
+        facade = LcnAppRemoteFacade(
+          provider: "fac-meter",
+          module: MeterModule,
+          primary_contract: SchemaCommitment(schema_root: @meterRoot),
+          target: LcnAppRemoteFacadeTarget(
+            runtime_instance_id: partyC.id, address: cfgTlsAddr(9443)
+          ),
+          started: Opt.some(true),
+        )
+      proc refusal(c: LcnAppConfig): string =
+        ## Why `create` refuses `c`; "" where it does not.
+        var rt: ptr LogosRuntimeHandle
+        let r = createRaw(c, rt)
+        if r.code == ecOk:
+          check runtimeDestroy(rt).ec == ecOk
+          return ""
+        check r.code == ecInvalidParams
+        r.msg
+
+      proc config(
+          inProc: LcnAppRemoteInProcess,
+          listeners: seq[LcnRcRemoteListenerRecord] = @[],
+          facades: seq[LcnAppRemoteFacade] = @[],
+      ): LcnAppConfig =
+        result = makeRuntimeConfig(
+          dir / "a", partyA, snap, key, pol, listeners = listeners, facades = facades
+        )
+        result.remote.get.in_process = Opt.some(inProc)
+
+      let
+        none = LcnAppRemoteInProcess()
+        whole = LcnAppRemoteInProcess(
+          key_file: Opt.some(key), certificate: Opt.some(partyA.cert)
+        )
+      check refusal(config(none)) == ""
+      check refusal(config(whole)) == ""
+      # one of the two
+      check "key_file requires exactly one of certificate and certificate_file" in
+        refusal(config(LcnAppRemoteInProcess(key_file: Opt.some(key))))
+      check "a certificate and no key_file" in
+        refusal(config(LcnAppRemoteInProcess(certificate: Opt.some(partyA.cert))))
+      check "a certificate and no key_file" in
+        refusal(config(LcnAppRemoteInProcess(certificate_file: Opt.some(cert))))
+      # what needs them
+      for open in [false, true]:
+        var listener = cfgListener(9443)
+        if open:
+          listener.address = openAddr(9443)
+        let why = refusal(config(none, listeners = @[listener]))
+        check "remote.listeners" in why and NeedsCredential in why
+        check refusal(config(whole, listeners = @[listener])) == ""
+        listener.enabled = false
+        check refusal(config(none, listeners = @[listener])) == ""
+      let why = refusal(config(none, facades = @[facade]))
+      check "remote.facades (fac-meter)" in why and NeedsCredential in why
+      check refusal(config(whole, facades = @[facade])) == ""
+      var stopped = facade
+      stopped.started = Opt.some(false)
+      check refusal(config(none, facades = @[stopped])) == ""
+
+    test "[SPEC TRANSPORT §8.4.3] [IMPL-DECISION G1540] without a key the app reaches a provider for everyone: connection, route, call; an enrolled target, a listener and a facade are refused, with what is missing, and nobody is contacted":
+      resetClients()
+      let
+        dir = caseDir("nokey-live")
+        b = publicProvider(dir / "b")
+      defer:
+        stopAndDestroy(b.rt)
+      let silent = silentListener()
+      defer:
+        discard posix.close(silent.fd)
+      var policy = b.mayUse()
+      policy = policy.withRule(
+        allow(
+          LcnApSubject(),
+          @[
+            LcnApScope(
+              kind: LcnApScopeKind.lcn_Ap_remote_use,
+              arm_lcn_Ap_remote_use:
+                LcnApRemoteUse(binding: inprocRemoteUseBinding(partyC.id, silent.port)),
+            )
+          ],
+        )
+      )
+      let off = LcnRcRemoteListenerRecord(
+        address: cfgTlsAddr(freePort()), enabled: false, runtime_control_enabled: false
+      )
+      var idle = LcnAppRemoteFacade(
+        provider: "fac-meter",
+        module: MeterModule,
+        primary_contract: SchemaCommitment(schema_root: @meterRoot),
+        target: LcnAppRemoteFacadeTarget(
+          runtime_instance_id: partyC.id, address: cfgTlsAddr(silent.port)
+        ),
+      )
+      let (rtA, rcA) = startInProcRuntime(
+        makeRuntimeConfig(
+          dir / "a",
+          partyA,
+          openAnd([partyB], [partyC]),
+          "",
+          policy,
+          listeners = @[off],
+          facades = @[idle],
+        )
+          .withoutCredential()
+      )
+      defer:
+        stopAndDestroy(rtA)
+
+      var open: LogosRuntimeControlBinding
+      let conn = connectOpen(rcA, b, open)
+      must conn.code == ecOk, $conn.code & " " & conn.msg
+      check readsOnce(addr open, "nokey-1", b.provider) == ecOk
+      open.vtable.release(addr open)
+
+      # An enrolled Runtime, one that is not enrolled: the same answer, before the
+      # trust check, and the enrolled one saw no connection.
+      check posix.fcntl(silent.fd.cint, F_SETFL, O_NONBLOCK) == 0
+      for (runtime, port) in [(partyC.id, silent.port), (partyB.id, b.mutual)]:
+        var mutual: LogosRuntimeControlBinding
+        let refused = connectRem(rcA, runtime, port, mutual)
+        check refused.code == ecNotAuthorised
+        check NeedsCredential in refused.msg
+        check mutual.vtable == nil
+      check posix.accept(silent.fd, nil, nil).cint < 0
+      # One line for the operator; the second refusal is counted with it, for later.
+      check waitUntil(
+        proc(): bool =
+          linesWith(rtA, ": no credential for consumer " & OrchId) == 1
+      )
+
+      # A listener turned on and a facade started while it runs
+      let on = rcCall(
+        rcA,
+        "set_remote_listener",
+        encode(
+          LogosNSRuntimeControlSetRemoteListenerRequest(
+            listener: LogosNSRuntimeControlRemoteListenerRecord(
+              address: rcTlsAddr(off.address.arm_lcn_Rt_tls_tcp_runtime_address.port),
+              enabled: true,
+              runtime_control_enabled: true,
+            )
+          )
+        ).tryGet,
+      )
+      check on.code == ecTransport
+      check "a listener " & NeedsCredential in on.msg
+      let started = rcCall(
+        rcA,
+        "start_module",
+        encode(
+          LogosNSRuntimeControlStartModuleRequest(
+            module: MeterModule,
+            provider:
+              Opt.some(LogosNSRuntimeModuleProviderAddress(provider: "fac-meter")),
+          )
+        ).tryGet,
+      )
+      check started.code == ecTransport
+      check "a facade " & NeedsCredential in started.msg
+
+      # and what works still works
+      let again = connectOpen(rcA, b, open)
+      must again.code == ecOk, $again.code & " " & again.msg
+      check readsOnce(addr open, "nokey-2", b.provider) == ecOk
+      open.vtable.release(addr open)
+
+    test "[IMPL-DECISION G1540] an app that gets a key later keeps its store and its Runtime id: the next start has both kinds of connection, and one without the key again has the first":
+      resetClients()
+      let
+        dir = caseDir("nokey-later")
+        b = publicProvider(dir / "b")
+      defer:
+        stopAndDestroy(b.rt)
+      let
+        aDir = dir / "a"
+        key = writeKeyFile(dir, partyA)
+        before = openAnd([partyB], [], snapshotRev = 1)
+        after = openAnd([partyB], [partyB], snapshotRev = 2)
+      for (round, withKey, snapshot) in [
+        (1, false, before), (2, true, after), (3, false, after)
+      ]:
+        checkpoint("start " & $round)
+        var cfg = makeRuntimeConfig(aDir, partyA, snapshot, key, b.mayUse())
+        if not withKey:
+          cfg = cfg.withoutCredential()
+        let (rtA, rcA) = startInProcRuntime(cfg)
+        defer:
+          stopAndDestroy(rtA)
+        var open, mutual: LogosRuntimeControlBinding
+        let o = connectOpen(rcA, b, open)
+        must o.code == ecOk, $o.code & " " & o.msg
+        check readsOnce(addr open, "later-open-" & $round, b.provider) == ecOk
+        open.vtable.release(addr open)
+        let m = connectRem(rcA, partyB.id, b.mutual, mutual)
+        check m.code == (if withKey: ecOk else: ecNotAuthorised)
+        if m.code == ecOk:
+          check readsOnce(addr mutual, "later-mutual-" & $round, b.provider) == ecOk
+          mutual.vtable.release(addr mutual)
+
+  # ========================================================================================
+  # Suite 6: Live teardown (A-C7), peer rejection, G340 signal invariance, zero fd leaks (A-C6)
   # ========================================================================================
 
   suite "run.remote_inproc.security: A-C7 live teardown, peer rejection, G340 signals, and A-C6 fd stability":
@@ -3006,7 +3449,7 @@ when defined(posix):
       )
 
   # ========================================================================================
-  # Suite 7: What an app's bridge needs for a provider behind a facade (G1422, G1424)
+  # Suite 8: What an app's bridge needs for a provider behind a facade (G1422, G1424)
   # ========================================================================================
 
   # The bridge is this file's client module on the entry `bridgeNeeds` returns, in the app's
