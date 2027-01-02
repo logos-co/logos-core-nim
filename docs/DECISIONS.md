@@ -6995,7 +6995,9 @@ behaviour it leaves open; all were chosen fail-closed so evil-peer tests are una
 - **Decision:** the bridge's module makes every call on its own thread, prepares it and waits for nothing. A method
   gives a `Call`, and the app takes the answer as it likes: `wait()` parks its thread, `.await` works on any executor,
   `start(f)` returns at once. So no call holds up another, a subscription or a renewal, and the stop of the module
-  never waits for one: it cancels each, and its caller is told `CANCELLED`.
+  never waits for one: it cancels each, and its caller is told `CANCELLED`. At a shutdown it may be told
+  `TRANSPORT_ERROR` instead: the Runtime ends the routes of what it stops before the stop itself, and the first end
+  counts (INTERFACE l.2034, l.2052; RUNTIME §10.2, l.1281).
 - A call waits in the background for a route that is being renewed. Its timeout begins when it is sent. At most 1,024
   calls are under way in one bridge; the next answers `NOT_READY`.
 - A call that comes beside the module's stop is not sent and says `NOT_READY`. `CANCELLED` means that it was sent, and
