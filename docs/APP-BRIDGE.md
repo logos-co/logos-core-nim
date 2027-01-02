@@ -1,4 +1,4 @@
-# An app's bridge module: its rules and entries
+# An app's bridge module, and a module that uses a public provider: rules and entries
 
 An application that contains the Runtime ([HOST-CONFIG.md](HOST-CONFIG.md)) calls other modules through a
 module of its own, its **bridge**. The Host Embedding API starts and stops the Runtime, and nothing more: a
@@ -17,7 +17,7 @@ from one file:
 
 This page is the part of this repository: the two formats of `lcn-app-config`, where each value goes, and what
 the rules do not cover (DECISIONS G1422 to G1424). An app written in Nim calls the same functions, in
-`logos_core/orchestration/bridgeneeds`.
+`logos_core/orchestration/bridgeneeds` and, for a public provider, `logos_core/orchestration/remoteneeds`.
 
 ## A provider in the app's own Runtime
 
@@ -133,11 +133,91 @@ the instance. Otherwise it prints a note, and you add the name by hand.
   still has it as enabled. The program reads only the configuration, so it can write such a listener into the file.
 - *A provider that the other Runtime only passes on*, a facade of its own. The app would need `remote-use` for
   the third Runtime, and that one's operator a rule for the app.
-- *Open Admission.* `lcn-common bridge` knows the reach `open-admission`, and this version makes no rules for it.
+- *Open Admission.* `lcn-common bridge` knows the reach `open-admission`, and this version makes no rules for it. A
+  module of the app's own can use such a provider, and the next section has its rules.
+
+## A provider for everyone
+
+A Runtime can offer a provider to callers that it does not know: **Open Admission** (RUNTIME §9.3.9). Nobody enrolls
+the app there, and the app needs no key ([HOST-CONFIG.md](HOST-CONFIG.md), `remote`). The connection is made by a module
+of the app with `connect_remote`, and never by the bridge: it waits for the network, which a call from an app's window
+must not do. So the app calls its own module over its bridge, and that module uses the provider.
+
+Two files again, so that nobody types an address or a key twice (DECISIONS G1539, G1542):
+
+| File | Made by | Read by |
+|---|---|---|
+| a public provider's file (`logos-core-nim.public-provider.v1`) | `lcn-app-config public-provider`, by the provider's operator | `lcn-app-config remote-module`, by everyone who writes an app for it |
+| the module's file (`logos-core-nim.remote-module.v1`) | `lcn-app-config remote-module` | the app's own configuration generator |
+
+1. **On the provider's side.** The operator of any Runtime can do this; the reference daemon has each value.
+
+   ```bash
+   lcn-app-config public-provider counter_module.lcnbd --runtime:RUNTIME_ID --instance:counter-1 --provider:PROVIDER_ID \
+     --control:node.example:7443 --listener:node.example:7444 --certificate:cert.der \
+     --out:counter.provider --rules:rules
+   ```
+
+   It writes the file for everyone, and prints the rules for that Runtime's own policy. Their subject is `admission`:
+   every caller that comes in this way. They allow points 1 to 4 above, for the contract's methods and events or for
+   those of `--methods` and `--events`, and the `admission` of this one export. They have no `discover`: an admission
+   names its provider, so there is nothing to discover, and every answer is the same without it. `--rules` writes each
+   rule to a file of its own too. What the program refuses, no app could use: a module that was not described with
+   `--accepts-admission-reference`, or a certificate that an app's Runtime would not accept.
+
+   The file has nothing secret, and nothing signs it: who can change it can send an app's users to another Runtime.
+   Give it out, and fetch it, as you do source code.
+
+2. **On the app's side**, from that file:
+
+   ```bash
+   lcn-app-config remote-module counter.provider --instance:relay-1 --out:relay.cbor
+   ```
+
+   | Value | Where it goes |
+   |---|---|
+   | `core_version` | `core_version`, as the bridge's |
+   | `rules` | `policy.policy.rules`. One rule: the module may use that Runtime, for that provider |
+   | `snapshot` | `remote.snapshot`. `remote.in_process` beside it is `{}` |
+   | `endpoint` | The module's own configuration. It gives these bytes to `connect_remote` |
+
+**One `remote-use` scope, not two.** Its `address` is the listener of Runtime Control, and its `admission` names the
+provider with the listener that it is exported through. For an enrolled Runtime there is one scope for each address
+(above). Here two scopes without an `admission` do not even load. The endpoint is the same value, and the authority
+compares the two byte for byte.
+
+**What the module is told while the provider is away.** No file is wrong in any of these, and the same one works again:
+
+| State of the provider | The module's call | Code |
+|---|---|---|
+| It is stopped, and its Runtime runs | `establish_route` | `NOT_READY` |
+| Its Runtime is gone, or the network is | `connect_remote` | `TRANSPORT_ERROR` |
+| Its Runtime is back and has not started or exported it yet | `connect_remote` | `NOT_AUTHORISED` |
+
+The last is also the answer where a rule is missing for good. The Runtime does not tell a stranger which of them it is, so
+a module goes on trying after it too, only more slowly.
+
+**When to make them again.** The app is refused after one of these, until it has the new file:
+
+- an address or the certificate changes. With another certificate the operator gives a higher `--revision`, since an
+  app's Runtime refuses a changed snapshot that has the old one. A Runtime has one certificate at a time, so there is no
+  overlap: send the new file to the apps before the change;
+- the provider gets a new id. It keeps its id when its Runtime restarts, and loses it when that Runtime's stored state is
+  lost or the instance is made again.
+
+**When an app moves to a provider of another Runtime** (another `runtime_instance_id`), its next version gives the last file
+of the old one too, and every version after it: `--former:old.provider`. The old Runtime is then in the snapshot as revoked.
+Without it that version does not start at all on a device that ran the one before, because a Runtime refuses a snapshot that
+leaves out an enrollment it once took ([REMOTE.md](REMOTE.md)). The snapshot's own revision is the sum of the revisions in
+it, so it rises with each of these changes and nobody counts it. To go *back* to a former Runtime, the app needs a file of
+it whose `--revision` is at least two higher than that of the one it gave as former.
+
+**An app with two such providers, or with enrolled Runtimes too,** puts the anchors and records of all into one snapshot
+by itself ([REMOTE.md](REMOTE.md)): the program makes one for a single provider.
 
 ## Schema
 
-`src/logos_core/orchestration/app_bridge.cddl`. The types named `lcn.app_*` that are not here are the host
+`src/logos_core/orchestration/app_bridge.cddl` and `app_remote.cddl`. The types named `lcn.app_*` that are not here are the host
 configuration's ([HOST-CONFIG.md](HOST-CONFIG.md)), and `lcn.ap_*` the authority policy's
 ([AUTHORITY-POLICY.md](AUTHORITY-POLICY.md)). Each file is one Logos deterministic-CBOR value.
 
@@ -200,5 +280,48 @@ lcn.app_provider = {
   control: lcn.ap_remote_address,
   ; the listener its provider is exported through
   listener: lcn.ap_remote_address,
+}
+```
+
+```cddl
+; logos-core-nim.public-provider.v1 and logos-core-nim.remote-module.v1
+; (DECISIONS G1539, G1542): the files lcn-app-config writes for a module that
+; uses a provider which is there for everyone (Open Admission), each one Logos
+; deterministic-CBOR value. docs/APP-BRIDGE.md documents them. The other types
+; they name are the app configuration's (runtime/host_config.cddl) and the
+; authority policy's (authority/policy.cddl).
+
+; One provider that a Runtime offers to everyone, written on that Runtime's side
+; and given to every app that uses it. It holds no secret.
+lcn.public_provider = {
+  format: "logos-core-nim.public-provider.v1",
+  runtime_instance_id: tstr .size 36,
+  ; the listener of its Runtime Control
+  control: lcn.ap_remote_address,
+  ; the listener its provider is exported through
+  listener: lcn.ap_remote_address,
+  ; the provider's id there
+  provider: tstr .size (1..128),
+  ; the contract that it is offered with
+  contract: logos.schema_commitment,
+  ; the Runtime's own certificate, DER
+  certificate: bstr .size (1..16384),
+  ; higher in each file with another certificate
+  revision: uint64,
+}
+
+; What an app's configuration needs for its module that uses one.
+lcn.remote_module = {
+  format: "logos-core-nim.remote-module.v1",
+  ; for core_version (G1423)
+  core_version: tstr .size (1..64),
+  ; the source revision of the tool, where its build knew it: for people
+  ? core_revision: tstr .size (1..64),
+  ; for the policy's rules
+  rules: [* lcn.ap_rule],
+  ; for remote.snapshot
+  snapshot: bstr .size (1..16842752),
+  ; for the module's own configuration: what it gives to connect_remote
+  endpoint: bstr .size (1..65536),
 }
 ```

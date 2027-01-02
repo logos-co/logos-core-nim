@@ -1,0 +1,10 @@
+deny {"admission": true}
+    {"kind": "runtime-control", "methods": []}
+allow {"instances": ["meter-1"]}
+    {"access": {"publish_events": [<meter.changed_event>]}, "actions": ["publish-event"], "contract": contract meter, "kind": "provider-access"}
+allow {"admission": true}
+    {"export": {"listener": {"host": "provider.example", "port": 7002, "profile": "logos.remote.open.tls-tcp", "server_name": "meter.example", "transport": "tls-tcp"}, "provider": "p-5f0c"}, "kind": "admission"}
+    {"kind": "runtime-control", "methods": ["close_route", "renew_route", "establish_route"]}
+    {"access": {"methods": [<meter.read>]}, "actions": ["call"], "contract": contract meter, "kind": "provider-access", "providers": {"instances": ["meter-1"]}}
+    {"access": {"subscribe_events": [<meter.changed_event>]}, "actions": ["subscribe-event"], "contract": contract meter, "kind": "provider-access", "providers": {"instances": ["meter-1"]}}
+    {"access": {"methods": [<meter.read>], "publish_events": [<meter.changed_event>], "subscribe_events": [<meter.changed_event>]}, "actions": ["renew-route", "establish-route"], "contract": contract meter, "kind": "provider-access", "providers": {"instances": ["meter-1"]}}

@@ -83,45 +83,24 @@ proc refusalOf[T](r: Result[T, string]): string =
 # The rules as text --------------------------------------------------------------------
 
 proc named(text: string): string =
-  ## `text` with each commitment and declaration root replaced by its name.
-  result = text
-  for d in [meterDescription, ledgerDescription, probeDescription]:
-    let c = SchemaCommitment(schema_root: @(d.primary.get.root))
-    result =
-      result.replace(toDiag(toCbor(c)), "contract " & d.primary.get.model.namespace)
-    for doc in d.documents:
-      for decl in doc.model.declarations:
-        result = result.replace(
-          "h'" & toHex(declarationRoot(doc.model, decl)) & "'", "<" & decl.name & ">"
-        )
+  text.named([meterDescription, ledgerDescription, probeDescription])
 
 proc shownNeeds(n: LcnAppBridge): string =
   ## Without the version and revision, which are the build's.
-  proc rule(r: LcnApRule): string =
-    # The function makes allow and deny rules; an issue rule has neither arm.
-    let (kind, subject, scopes) =
-      if r.isAllow:
-        ("allow ", r.arm_lcn_Ap_allow.subject, r.arm_lcn_Ap_allow.scopes)
-      else:
-        ("deny ", r.arm_lcn_Ap_deny.subject, r.arm_lcn_Ap_deny.scopes)
-    result = kind & toDiag(toCbor(subject)) & "\n"
-    for s in scopes:
-      result.add("    " & toDiag(toCbor(s)) & "\n")
-
   var text = "module " & toDiag(toCbor(n.module)) & "\n"
   text.add("orchestrator_default " & toDiag(toCbor(n.orchestrator_default)) & "\n")
   text.add("orchestrator_scope " & toDiag(toCbor(n.orchestrator_scope)) & "\n")
   for f in n.facades.get(@[]):
     text.add("facade " & toDiag(toCbor(f)) & "\n")
   for r in n.rules:
-    text.add(rule(r))
+    text.add(shownRule(r))
   for o in n.operators.get(@[]):
     text.add("operator of " & o.runtime_instance_id & "\n")
     for r in o.rules:
-      text.add("  " & rule(r))
+      text.add("  " & shownRule(r))
     text.add("  optional\n")
     for r in o.optional:
-      text.add("  " & rule(r))
+      text.add("  " & shownRule(r))
   named(text)
 
 proc goldenNeeds(): LcnAppBridge =

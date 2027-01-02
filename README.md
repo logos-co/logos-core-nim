@@ -62,7 +62,7 @@ nimble --useSystemNim regen
 - [docs/CONFORMANCE.md](docs/CONFORMANCE.md) — conformance claims and verification.
 - [docs/HOST-CONFIG.md](docs/HOST-CONFIG.md) — host configuration and orchestrator.
 - [docs/AUTHORITY-POLICY.md](docs/AUTHORITY-POLICY.md) — Capability Authority policy format.
-- [docs/APP-BRIDGE.md](docs/APP-BRIDGE.md) — the rules and entries for the module through which an app calls others (`lcn-app-config`).
+- [docs/APP-BRIDGE.md](docs/APP-BRIDGE.md) — the rules and entries for the module through which an app calls others, and for one that uses a provider for everyone (`lcn-app-config`).
 - [docs/PERMISSIONS.md](docs/PERMISSIONS.md) — permission profile.
 - [docs/REMOTE.md](docs/REMOTE.md) — remote Runtime transport (`tls-tcp`).
 - [docs/MOBILE.md](docs/MOBILE.md) — mobile embedding guide (Android and iOS), host rules, floors, limits, and module matrix.

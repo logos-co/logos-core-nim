@@ -39,6 +39,7 @@ from ../authority/scopes import sortSet
 import ../runtime/host_config_types
 from ../runtime/rcaddress import isOpenAdmissionProfile
 import ../version
+import ./routerules
 
 export results, bridge
 
@@ -68,131 +69,6 @@ func localProvider*(alias, instance: string): BridgeProvider =
 
 func facadeProvider*(alias, module: string, p: LcnAppProvider): BridgeProvider =
   BridgeProvider(alias: alias, facade: true, module: module, provider: p)
-
-# Scopes ----------------------------------------------------------------------------
-
-func commitment(b: BridgeBinding): SchemaCommitment =
-  SchemaCommitment(schema_root: @(b.contract))
-
-proc asSet[T](xs: seq[T]): seq[T] =
-  ## `xs` as the policy format's sets are: strictly ascending by encoding.
-  var
-    sorted = xs
-    last: seq[byte]
-  sortSet(sorted)
-  for x in sorted:
-    let e = encodeCbor(toCbor(x))
-    if e != last:
-      result.add(x)
-    last = e
-
-func roots(xs: seq[Digest]): Opt[seq[LcnApDecl]] =
-  ## The list of these declarations; `readBridge` has checked its order, which
-  ## is that of their encodings too, all being 32 bytes long.
-  Opt.some(xs.mapIt(LcnApDecl(kind: LcnApDeclKind.Bstr, arm_Bstr: @it)))
-
-proc access(
-    b: BridgeBinding,
-    actions: seq[LcnApActionKind],
-    providers = Opt.none(LcnApSelector),
-    lists = Opt.none(LcnApAccess),
-): LcnApScope =
-  LcnApScope(
-    kind: LcnApScopeKind.lcn_Ap_provider_access,
-    arm_lcn_Ap_provider_access: LcnApProviderAccess(
-      contract: LcnApProviderAccessContractChoice(
-        kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
-        arm_logos_Schema_commitment: b.commitment,
-      ),
-      actions: asSet(actions.mapIt(LcnApAction(kind: it))),
-      providers: providers,
-      access: lists,
-    ),
-  )
-
-proc bindingScopes(b: BridgeBinding, provider: LcnApSelector): seq[LcnApScope] =
-  ## Scopes 2 to 5 of `b`, whose provider the rules know as `provider`.
-  let p = Opt.some(provider)
-  result.add(
-    b.access(
-      @[LcnApActionKind.Establish_route, LcnApActionKind.Renew_route],
-      p,
-      Opt.some(
-        LcnApAccess(
-          methods: roots(b.methods),
-          publish_events: roots(b.events),
-          subscribe_events: roots(b.events),
-        )
-      ),
-    )
-  )
-  if b.methods.len > 0:
-    result.add(
-      b.access(
-        @[LcnApActionKind.Call], p, Opt.some(LcnApAccess(methods: roots(b.methods)))
-      )
-    )
-  if b.events.len > 0:
-    result.add(
-      b.access(
-        @[LcnApActionKind.Subscribe_event],
-        p,
-        Opt.some(LcnApAccess(subscribe_events: roots(b.events))),
-      )
-    )
-  result.add(b.access(@[LcnApActionKind.Discover]))
-
-proc runtimeControl(
-    methods: openArray[string], targets = Opt.none(LcnApSelector)
-): LcnApScope =
-  LcnApScope(
-    kind: LcnApScopeKind.lcn_Ap_runtime_control,
-    arm_lcn_Ap_runtime_control: LcnApRuntimeControl(
-      methods: Opt.some(
-        asSet(methods.mapIt(LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: it)))
-      ),
-      targets: targets,
-    ),
-  )
-
-func remoteUse(runtime: string, address: LcnApRemoteAddress): LcnApScope =
-  LcnApScope(
-    kind: LcnApScopeKind.lcn_Ap_remote_use,
-    arm_lcn_Ap_remote_use: LcnApRemoteUse(
-      binding: LcnApRemoteBinding(runtime_instance_id: runtime, address: address)
-    ),
-  )
-
-proc allow(subject: LcnApSubject, scopes: seq[LcnApScope]): LcnApRule =
-  LcnApRule(
-    kind: LcnApRuleKind.lcn_Ap_allow,
-    arm_lcn_Ap_allow: LcnApAllow(subject: subject, scopes: asSet(scopes)),
-  )
-
-proc noControlEvent(subject: LcnApSubject): LcnApRule =
-  ## Rule 6 for a bridge. A pattern with an empty method list and no event list
-  ## matches each request for an event and none for a method (G701).
-  LcnApRule(
-    kind: LcnApRuleKind.lcn_Ap_deny,
-    arm_lcn_Ap_deny: LcnApDeny(subject: subject, scopes: @[runtimeControl([])]),
-  )
-
-proc publishes(b: BridgeBinding, instance: string): seq[LcnApRule] =
-  ## Rule 7 of `b`, whose provider is `instance` in the policy's own Runtime.
-  ## The contract is the route's, which is the binding's own, also where the
-  ## provider's is a later one that extends it.
-  if b.events.len > 0:
-    result.add(
-      allow(
-        LcnApSubject(instances: Opt.some(@[instance])),
-        @[
-          b.access(
-            @[LcnApActionKind.Publish_event],
-            lists = Opt.some(LcnApAccess(publish_events: roots(b.events))),
-          )
-        ],
-      )
-    )
 
 # The bridge's needs ----------------------------------------------------------------
 
@@ -282,16 +158,25 @@ proc bridgeNeeds*(b: Bridge, at: BridgePlace): Result[LcnAppBridge, string] =
     )
     let p = at.providers.filterIt(it.alias == x.alias)[0]
     if not p.facade:
-      scopes.add(x.bindingScopes(LcnApSelector(instances: Opt.some(@[p.instance]))))
+      scopes.add(
+        (
+          x.bindingScopes(LcnApSelector(instances: Opt.some(@[p.instance]))) &
+          x.discovers
+        )
+      )
       rules.add(x.publishes(p.instance))
       continue
     # [IMPL-DECISION G1424] The app's Runtime knows a facade by its module
     # alone. It asks its authority about each address it connects to: that of
     # the provider's Runtime Control, and that of the listener the route names.
-    scopes.add(x.bindingScopes(LcnApSelector(modules: Opt.some(@[p.module]))))
+    scopes.add(
+      (x.bindingScopes(LcnApSelector(modules: Opt.some(@[p.module]))) & x.discovers)
+    )
     let there = p.provider.runtime_instance_id
     for address in [p.provider.control, p.provider.listener]:
-      scopes.add(remoteUse(there, address))
+      scopes.add(
+        remoteUse(LcnApRemoteBinding(runtime_instance_id: there, address: address))
+      )
     let target = ?LcnRtRemoteListenerAddress.fromCbor(toCbor(p.provider.control))
     facades.add(
       LcnAppBridgeFacade(
@@ -307,7 +192,10 @@ proc bridgeNeeds*(b: Bridge, at: BridgePlace): Result[LcnAppBridge, string] =
       i = asked.len
       asked.add(Asked(runtime: there, scopes: @[runtimeControl(BridgeRouteMethods)]))
     asked[i].scopes.add(
-      x.bindingScopes(LcnApSelector(instances: Opt.some(@[p.provider.instance])))
+      (
+        x.bindingScopes(LcnApSelector(instances: Opt.some(@[p.provider.instance]))) &
+        x.discovers
+      )
     )
     asked[i].publishers.add(x.publishes(p.provider.instance))
     if p.provider.instance notin asked[i].instances:

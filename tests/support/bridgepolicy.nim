@@ -3,11 +3,13 @@
 ## case that shows what goes wrong without a rule edits that output. So the cases
 ## test the function's rules, not rules written beside it.
 
-import std/[os, sequtils]
+import std/[os, sequtils, strutils]
 import results
+import logos_sdk_common/base/hex
 import logos_sdk_common/cbor
-import logos_sdk_common/codegen/[bridge, describe]
+import logos_sdk_common/codegen/[bridge, common_types, describe]
 import logos_sdk_common/hash/hashinput
+import logos_sdk_common/iface/accept
 import logos_sdk_common/testing/testdirs
 import ../../src/logos_core/authority/scopes
 import ../../src/logos_core/orchestration/bridgeneeds
@@ -23,6 +25,30 @@ proc descriptionIn*(file: string): Described =
 proc bound*(text: string, d: Described): BridgeBinding =
   ## `text` as `lcn-common bridge --bind` takes it, for the contract `d`.
   bindingOf(parseBind(text).tryGet, d).tryGet.binding
+
+proc named*(text: string, descriptions: openArray[Described]): string =
+  ## `text` with each commitment and declaration root of these replaced by its name.
+  result = text
+  for d in descriptions:
+    let c = SchemaCommitment(schema_root: @(d.primary.get.root))
+    result =
+      result.replace(toDiag(toCbor(c)), "contract " & d.primary.get.model.namespace)
+    for doc in d.documents:
+      for decl in doc.model.declarations:
+        result = result.replace(
+          "h'" & toHex(declarationRoot(doc.model, decl)) & "'", "<" & decl.name & ">"
+        )
+
+proc shownRule*(r: LcnApRule): string =
+  ## The functions make allow and deny rules; an issue rule has neither arm.
+  let (kind, subject, scopes) =
+    if r.kind == LcnApRuleKind.lcn_Ap_allow:
+      ("allow ", r.arm_lcn_Ap_allow.subject, r.arm_lcn_Ap_allow.scopes)
+    else:
+      ("deny ", r.arm_lcn_Ap_deny.subject, r.arm_lcn_Ap_deny.scopes)
+  result = kind & toDiag(toCbor(subject)) & "\n"
+  for s in scopes:
+    result.add("    " & toDiag(toCbor(s)) & "\n")
 
 proc edited*(
     rules: seq[LcnApRule], edit: proc(r: LcnApRule): seq[LcnApRule]

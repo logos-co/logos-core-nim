@@ -1,0 +1,40 @@
+; logos-core-nim.public-provider.v1 and logos-core-nim.remote-module.v1
+; (DECISIONS G1539, G1542): the files lcn-app-config writes for a module that
+; uses a provider which is there for everyone (Open Admission), each one Logos
+; deterministic-CBOR value. docs/APP-BRIDGE.md documents them. The other types
+; they name are the app configuration's (runtime/host_config.cddl) and the
+; authority policy's (authority/policy.cddl).
+
+; One provider that a Runtime offers to everyone, written on that Runtime's side
+; and given to every app that uses it. It holds no secret.
+lcn.public_provider = {
+  format: "logos-core-nim.public-provider.v1",
+  runtime_instance_id: tstr .size 36,
+  ; the listener of its Runtime Control
+  control: lcn.ap_remote_address,
+  ; the listener its provider is exported through
+  listener: lcn.ap_remote_address,
+  ; the provider's id there
+  provider: tstr .size (1..128),
+  ; the contract that it is offered with
+  contract: logos.schema_commitment,
+  ; the Runtime's own certificate, DER
+  certificate: bstr .size (1..16384),
+  ; higher in each file with another certificate
+  revision: uint64,
+}
+
+; What an app's configuration needs for its module that uses one.
+lcn.remote_module = {
+  format: "logos-core-nim.remote-module.v1",
+  ; for core_version (G1423)
+  core_version: tstr .size (1..64),
+  ; the source revision of the tool, where its build knew it: for people
+  ? core_revision: tstr .size (1..64),
+  ; for the policy's rules
+  rules: [* lcn.ap_rule],
+  ; for remote.snapshot
+  snapshot: bstr .size (1..16842752),
+  ; for the module's own configuration: what it gives to connect_remote
+  endpoint: bstr .size (1..65536),
+}

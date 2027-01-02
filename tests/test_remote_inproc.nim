@@ -37,6 +37,7 @@ when defined(posix):
   from ../src/logos_core/transport/tls/mldsa65 import toPkcs8
   from logos_sdk_common/codegen/describe import described
   from ../src/logos_core/authority/scopes import sortSet
+  import ../src/logos_core/orchestration/remoteneeds
   import
     ./support/[
       bridgepolicy, closingrt, freeports, openprovider, ownbindings, requirelog,
@@ -4236,6 +4237,420 @@ when defined(posix):
     test "[IMPL-DECISION G1424] a bridge that only listens through a facade keeps its handle and subscription over several validities":
       # [IMPL] 6 s at first, above the 5 s that the bridge's class supports.
       check inRounds(6_000, listensFar) == ""
+
+  # ========================================================================================
+  # Suite 9: What an app's module needs for a provider for everyone (G1539, G1542)
+  # ========================================================================================
+
+  # The provider's operator makes the file and the rules with `publicProvider`, the app's
+  # developer the module's part with `remoteModule`, and nothing else is in the two
+  # policies but each Runtime's rule for its orchestrator. The app has no key.
+
+  const EveryoneModule = "relay-1" ## the app's module, this file's client
+
+  type
+    Everyone = object ## B's Runtime, with its meter for everyone
+      rt: ptr LogosRuntimeHandle
+      rc: ptr LogosRuntimeControlBinding
+      offered: Offered
+      config: LcnAppConfig
+      through: uint16 ## the listener that the meter is exported through
+
+    Reach = enum ## how far a module of the app comes
+      atConnect
+      atRoute
+      atHandle
+      atCall
+      atSubscribe
+      atEvent ## it is subscribed, and nothing arrives
+      atNothing ## all of it works
+
+    EveryoneEdit = object ## what a case takes out of the two policies
+      what: string
+      here, there: proc(rules: seq[LcnApRule]): seq[LcnApRule]
+      fails: Reach
+
+  let publicMeter = block:
+    var d = described(meterSet)
+    d.acceptsAdmissionReference = true
+    d
+
+  proc providersOwnRule(): LcnApRule =
+    ## B's orchestrator starts and stops the meter.
+    var runs = mayStart(@[MeterId])
+    runs.arm_lcn_Ap_module_execution.actions.add(
+      LcnApModuleExecutionActionsLIChoice(
+        kind: LcnApModuleExecutionActionsLIChoiceKind.Stop
+      )
+    )
+    sortSet(runs.arm_lcn_Ap_module_execution.actions)
+    orchestratorRule(OrchId, @[runs], @[])
+
+  proc allows(b: Everyone, rules: seq[LcnApRule]) =
+    ## B's policy: `rules` and its orchestrator's.
+    let policy = policyOf(rules & providersOwnRule())
+    need runtimeReplacePolicy(b.rt, encode(policy).tryGet).isOk
+
+  proc exports(b: Everyone, provider: string): ErrorCode =
+    var at = rcTlsAddr(b.through)
+    at.arm_logos_NS_runtime_Tls_tcp_runtime_address.profile = TlsOpenTcpProfile
+    let request = LogosNSRuntimeControlSetProviderExportRequest(
+      `export`: LogosNSRuntimeControlProviderExportRecord(
+        listener: at,
+        provider: LogosNSRuntimeModuleProviderAddress(provider: provider),
+        enabled: true,
+      )
+    )
+    rcCall(b.rc, "set_provider_export", encode(request).tryGet).code
+
+  proc forEveryone(dir: string): Everyone =
+    ## As an operator does it: start, learn the provider's id, export it, and then add
+    ## the rules.
+    let
+      control = freePort()
+      legs = freePort()
+    var listeners = @[
+      LcnRcRemoteListenerRecord(
+        address: openAddr(control), enabled: true, runtime_control_enabled: true
+      ),
+      LcnRcRemoteListenerRecord(
+        address: openAddr(legs), enabled: true, runtime_control_enabled: false
+      ),
+    ]
+    sortSet(listeners)
+    result.through = legs
+    result.config = makeRuntimeConfig(
+      dir,
+      partyB,
+      buildSnapshot([partyA]),
+      writeKeyFile(dir, partyB),
+      policyOf(@[providersOwnRule()]),
+      listeners = listeners,
+      withMeter = true,
+    )
+    (result.rt, result.rc) =
+      startInProcRuntime(result.config, withMeter = true, meterTakesAll = true)
+    need startInst(result.rc, MeterModule, MeterId) == ecOk, MeterId
+    let provider = providerIdOf(result.rc, MeterId)
+    need result.exports(provider) == ecOk, "export"
+    result.offered = publicProvider(
+      publicMeter,
+      parseBind("provider=x").tryGet,
+      PublicPlace(
+        runtime: partyB.id,
+        instance: MeterId,
+        provider: provider,
+        control: openAddress("127.0.0.1:" & $control).tryGet,
+        listener: openAddress("127.0.0.1:" & $legs).tryGet,
+        certificate: partyB.cert,
+        revision: 1,
+      ),
+    ).tryGet
+    result.allows(result.offered.rules)
+
+  proc appFor(
+      dir: string, b: Everyone, edit: proc(rules: seq[LcnApRule]): seq[LcnApRule] = nil
+  ): tuple[
+    rt: ptr LogosRuntimeHandle,
+    module: ptr LogosRuntimeControlBinding,
+    endpoint: seq[byte],
+  ] =
+    ## The app, from the operator's file alone.
+    let
+      file = readPublicProvider(encodeProvider(b.offered.file).tryGet).tryGet
+      needs = remoteModule(file, EveryoneModule).tryGet
+      rules =
+        if edit == nil:
+          needs.rules
+        else:
+          edit(needs.rules)
+    var config = makeRuntimeConfig(
+        dir,
+        partyA,
+        needs.snapshot,
+        "",
+        policyOf(rules & orchestratorRule(OrchId, @[mayStart(@[EveryoneModule])], @[])),
+      )
+      .withoutCredential()
+    config.core_version = Opt.some(needs.core_version)
+    config.modules.add(
+      LcnAppModule(
+        instance: EveryoneModule,
+        module: ClientModule,
+        implementation: LcnAppImplementation(
+          kind: LcnAppImplementationKind.Direct_static,
+          arm_Direct_static:
+            LcnAppImplementationARDirectStaticMap(binding: ClientModule),
+        ),
+      )
+    )
+    let (rt, orch) = startInProcRuntime(config, withBridge = true)
+    need startInst(orch, ClientModule, EveryoneModule) == ecOk, EveryoneModule
+    let module = lastClientRc()
+    doAssert module != orch
+    (rt, module, needs.endpoint)
+
+  proc connects(
+      rc: ptr LogosRuntimeControlBinding,
+      endpoint: seq[byte],
+      outB: var LogosRuntimeControlBinding,
+  ): tuple[code: ErrorCode, msg: string] =
+    var root = ContractRoot(rcRoot)
+    let r = rc.vtable.connectRemote(
+      rc,
+      cast[ptr UncheckedArray[uint8]](unsafeAddr endpoint[0]),
+      csize_t(endpoint.len),
+      addr root,
+      addr outB,
+    )
+    (ErrorCode(r.code), (if r.message == nil: "" else: $r.message))
+
+  proc offeredBinding(b: Everyone): BridgeBinding =
+    ## What a module asks for: the file's own contract, methods and events.
+    bindingOf(parseBind("provider=x,reach=open-admission").tryGet, publicMeter).tryGet.binding
+
+  proc reaches(
+      module: ptr LogosRuntimeControlBinding,
+      endpoint: seq[byte],
+      b: Everyone,
+      key: string,
+  ): tuple[at: Reach, code: ErrorCode, msg: string] =
+    ## Connects, opens a route, calls, subscribes and waits for an event.
+    withLock meterEvCap.lock:
+      meterEvCap.count = 0
+    var there: LogosRuntimeControlBinding
+    let c = module.connects(endpoint, there)
+    if c.code != ecOk:
+      return (atConnect, c.code, c.msg)
+    defer:
+      there.vtable.release(addr there)
+    let binding = b.offeredBinding
+    let r = establishOn(addr there, key, binding.contract, access = binding.asks)
+    if r.code != ecOk:
+      return (atRoute, r.code, r.msg)
+    var h: LogosRouteHandle
+    let m = handleOf(addr there, r.resp.routes[0].route, h, binding)
+    if m != ecOk:
+      return (atHandle, m, "")
+    defer:
+      h.vtable.release(addr h)
+    let read = h.reads
+    if read != ecOk:
+      return (atCall, read, "")
+    let sub = h.subscribes
+    if sub != ecOk:
+      return (atSubscribe, sub, "")
+    let asked = h.reads(PublishingChannel)
+    if asked != ecOk:
+      return (atEvent, asked, "the call that makes it")
+    let until = getMonoTime() + initDuration(milliseconds = 3_000 * Slow)
+    while not eventsAre(1):
+      if getMonoTime() > until:
+        return (atEvent, ecOk, "")
+      sleep(20)
+    (atNothing, ecOk, "")
+
+  proc scopesWithout(
+      drop: proc(s: LcnApScope): bool
+  ): proc(rules: seq[LcnApRule]): seq[LcnApRule] =
+    result = proc(rules: seq[LcnApRule]): seq[LcnApRule] =
+      rules.withScopes(
+        proc(s: LcnApScope): seq[LcnApScope] =
+          if drop(s):
+            @[]
+          else:
+            @[s]
+      )
+
+  suite "a module that uses a provider for everyone: its rules (DECISIONS G1539, G1540, G1542)":
+    test "[IMPL-DECISION G1539] with the two files' rules alone, and no key: the connection, a route, a call, an event, a renewal and the close, and no more":
+      resetClients()
+      let dir = caseDir("everyone")
+      let b = forEveryone(dir / "b")
+      defer:
+        stopAndDestroy(b.rt)
+      let app = appFor(dir / "a", b)
+      defer:
+        stopAndDestroy(app.rt)
+      withLock meterEvCap.lock:
+        meterEvCap.count = 0
+
+      var there: LogosRuntimeControlBinding
+      let c = app.module.connects(app.endpoint, there)
+      must c.code == ecOk, $c.code & " " & c.msg
+      defer:
+        there.vtable.release(addr there)
+      let binding = b.offeredBinding
+      let r = establishOn(addr there, "k-1", binding.contract, access = binding.asks)
+      must r.code == ecOk, $r.code & " " & r.msg
+      let route = r.resp.routes[0].route
+      var h: LogosRouteHandle
+      require handleOf(addr there, route, h, binding) == ecOk
+      check h.reads == ecOk
+      # The provider cannot learn who calls: this channel reads the caller, and the
+      # module that asks gets an error.
+      check h.reads(18'u32) == ecModule
+      check h.subscribes == ecOk
+      check h.reads(PublishingChannel) == ecOk
+      check arrives(1)
+      check renews(addr there, route, "ren-1") == ecOk
+      check h.reads == ecOk
+
+      # A request without lists asks for everything, which no rule allows.
+      check establishOn(addr there, "wide", meterRoot).code == ecNotAuthorised
+      for (name, request) in [
+        ("list_modules", encode(LogosNSRuntimeControlListModulesRequest()).tryGet),
+        (
+          "describe_provider",
+          encode(
+            LogosNSRuntimeControlDescribeProviderRequest(
+              provider:
+                LogosNSRuntimeModuleProviderAddress(provider: b.offered.file.provider)
+            )
+          ).tryGet,
+        ),
+        (
+          "stop_module",
+          encode(
+            LogosNSRuntimeControlStopModuleRequest(
+              module: MeterModule, instance: Opt.some(MeterId)
+            )
+          ).tryGet,
+        ),
+      ]:
+        checkpoint(name)
+        check rcCall(addr there, name, request).code == ecNotAuthorised
+      for event in [ModuleStateEvent, InventoryEvent]:
+        var id: LogosSubscriptionId
+        check ErrorCode(
+          there.vtable.subscribe(addr there, cstring(event), onRcEvent, nil, addr id).code
+        ) == ecNotAuthorised
+      check rcCall(
+        addr there,
+        "close_route",
+        encode(LogosNSRuntimeControlCloseRouteRequest(route: route)).tryGet,
+      ).code == ecOk
+      h.vtable.release(addr h)
+
+    test "[IMPL-DECISION G1539] what fails without each of them":
+      resetClients()
+      let dir = caseDir("everyone-without")
+      let b = forEveryone(dir / "b")
+      defer:
+        stopAndDestroy(b.rt)
+      let cases = [
+        EveryoneEdit(what: "nothing left out", fails: atNothing),
+        EveryoneEdit(
+          what: "the app's own rule",
+          here: proc(rules: seq[LcnApRule]): seq[LcnApRule] =
+            @[],
+          fails: atConnect,
+        ),
+        EveryoneEdit(
+          what: "admission",
+          there: scopesWithout(
+            proc(s: LcnApScope): bool =
+              s.kind == LcnApScopeKind.lcn_Ap_admission
+          ),
+          fails: atConnect,
+        ),
+        EveryoneEdit(
+          what: "the Runtime Control methods of a route",
+          there: scopesWithout(
+            proc(s: LcnApScope): bool =
+              s.kind == LcnApScopeKind.lcn_Ap_runtime_control
+          ),
+          fails: atRoute,
+        ),
+        EveryoneEdit(
+          what: "establish-route",
+          there: scopesWithout(
+            proc(s: LcnApScope): bool =
+              s.has(LcnApActionKind.Establish_route)
+          ),
+          fails: atRoute,
+        ),
+        EveryoneEdit(
+          what: "call",
+          there: scopesWithout(
+            proc(s: LcnApScope): bool =
+              s.has(LcnApActionKind.Call)
+          ),
+          fails: atCall,
+        ),
+        EveryoneEdit(
+          what: "subscribe-event",
+          there: scopesWithout(
+            proc(s: LcnApScope): bool =
+              s.has(LcnApActionKind.Subscribe_event)
+          ),
+          fails: atSubscribe,
+        ),
+        EveryoneEdit(
+          what: "publish-event",
+          there: scopesWithout(
+            proc(s: LcnApScope): bool =
+              s.has(LcnApActionKind.Publish_event)
+          ),
+          fails: atEvent,
+        ),
+      ]
+      for i, c in cases:
+        checkpoint("without " & c.what)
+        b.allows(
+          if c.there == nil:
+            b.offered.rules
+          else:
+            c.there(b.offered.rules)
+        )
+        let app = appFor(dir / ("a" & $i), b, c.here)
+        let got = app.module.reaches(app.endpoint, b, "k-" & $i)
+        stopAndDestroy(app.rt)
+        checkpoint($got)
+        check got.at == c.fails
+        check got.code ==
+          (if c.fails in {atEvent, atNothing}: ecOk else: ecNotAuthorised)
+
+    test "[IMPL-DECISION G1539, G1541] what a module is told while the provider is away: stopped, its Runtime gone, its Runtime back without it; and the same file works again after each":
+      resetClients()
+      let dir = caseDir("everyone-away")
+      var b = forEveryone(dir / "b")
+      defer:
+        stopAndDestroy(b.rt)
+      let app = appFor(dir / "a", b)
+      defer:
+        stopAndDestroy(app.rt)
+      proc told(key: string, at: Reach, code: ErrorCode) =
+        checkpoint(key)
+        let got = app.module.reaches(app.endpoint, b, key)
+        checkpoint($got)
+        check got.at == at
+        check got.code == code
+
+      told("running", atNothing, ecOk)
+      let stop = LogosNSRuntimeControlStopModuleRequest(
+        module: MeterModule, instance: Opt.some(MeterId)
+      )
+      require rcCall(b.rc, "stop_module", encode(stop).tryGet).code == ecOk
+      # No rule lets everyone `discover`, and a caller who may open the route learns
+      # that its provider is not there.
+      told("stopped", atRoute, ecNotReady)
+      require startInst(b.rc, MeterModule, MeterId) == ecOk
+      told("started", atNothing, ecOk)
+
+      stopAndDestroy(b.rt)
+      b.rt = nil
+      told("its Runtime gone", atConnect, ecTransport)
+      (b.rt, b.rc) =
+        startInProcRuntime(b.config, withMeter = true, meterTakesAll = true)
+      b.allows(b.offered.rules)
+      check b.exports(b.offered.file.provider) == ecOk
+      # [SPEC RUNTIME §9.3.9] Nobody is admitted to a provider that is not there, and
+      # the answer does not say so: it is the one for a missing rule.
+      told("its Runtime back", atConnect, ecNotAuthorised)
+      require startInst(b.rc, MeterModule, MeterId) == ecOk
+      check providerIdOf(b.rc, MeterId) == b.offered.file.provider
+      told("both back", atNothing, ecOk)
 
   for p in [partyA, partyB, partyC, partyUnenrolled, partyExpired]:
     p.free()

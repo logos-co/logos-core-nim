@@ -26,6 +26,10 @@ template appBridgePrimary*(): string =
   ## configuration's
   coreSchemas / "orchestration" / "app_bridge.cddl"
 
+template appRemotePrimary*(): string =
+  ## likewise, for a module that uses a provider for everyone (G1539)
+  coreSchemas / "orchestration" / "app_remote.cddl"
+
 template policyPrimary*(): string =
   coreSchemas / "authority" / "policy.cddl"
 
